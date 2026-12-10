@@ -52,9 +52,11 @@ inline constexpr u16 kVendorIntel = 0x8086;
 inline constexpr u16 kVendorRealtek = 0x10EC;
 inline constexpr u16 kVendorBroadcom = 0x14E4;
 inline constexpr u16 kVendorMarvell = 0x11AB;
+inline constexpr u16 kVendorAquantia = 0x1D6A; // Marvell/Aquantia AQtion 10G/5G
 inline constexpr u16 kVendorMellanox = 0x15B3;
 inline constexpr u16 kVendorRedHatVirt = 0x1AF4; // virtio-net
 inline constexpr u16 kVendorAmd = 0x1022;        // AMD PCnet (VirtualBox default NIC)
+inline constexpr u16 kVendorQualcomm = 0x17CB;   // Qualcomm Technologies (ath11k/ath12k PCIe Wi-Fi 6/6E/7)
 
 namespace nic_ids
 {
@@ -76,6 +78,8 @@ enum class WirelessBackend : u8
     BroadcomBcma,
     BroadcomBrcmfmac,
     MediaTekMt76,
+    QualcommAth11k,
+    QualcommAth12k,
 };
 
 using WirelessBackendMask = u16;
@@ -271,6 +275,8 @@ constexpr bool IntelIsIgbId(u16 did)
     case 0x1523: // I350 serdes
     case 0x1524: // I350 sgmii
     case 0x1533: // I210 copper
+    case 0x1534: // I210 copper OEM1
+    case 0x1535: // I210 copper IT
     case 0x1536: // I210 fiber
     case 0x1537: // I210 serdes
     case 0x1538: // I210 sgmii
@@ -479,6 +485,79 @@ constexpr bool IntelIsE1000eId(u16 did)
     default:
         return false;
     }
+}
+
+// Modern PCH I219-LM/V subset of e1000e (2016-2026: SPT through NVL).
+// Distinct from the two QEMU-emulated functional profiles (0x100E / 0x10D3).
+constexpr bool IntelIsI219Id(u16 did)
+{
+    switch (did)
+    {
+    case 0x156F: // i219-LM (SPT)
+    case 0x1570: // i219-V (SPT)
+    case 0x15B7: // i219-LM2
+    case 0x15B8: // i219-V2
+    case 0x15B9: // i219-LM3
+    case 0x15BB: // i219-LM7 (CNP)
+    case 0x15BC: // i219-V7
+    case 0x15BD: // i219-LM6
+    case 0x15BE: // i219-V6
+    case 0x15D6: // i219-V5
+    case 0x15D7: // i219-LM4
+    case 0x15D8: // i219-V4
+    case 0x15DF: // i219-LM8 (ICP)
+    case 0x15E0: // i219-V8
+    case 0x15E1: // i219-LM9
+    case 0x15E2: // i219-V9
+    case 0x15E3: // i219-LM5
+    case 0x0D4E: // i219-LM10
+    case 0x0D4F: // i219-V10
+    case 0x0D4C: // i219-LM11
+    case 0x0D4D: // i219-V11
+    case 0x0D53: // i219-LM12
+    case 0x0D55: // i219-V12
+    case 0x15FB: // i219-LM13
+    case 0x15FC: // i219-V13
+    case 0x15F9: // i219-LM14
+    case 0x15FA: // i219-V14
+    case 0x15F4: // i219-LM15
+    case 0x15F5: // i219-V15
+    case 0x1A1E: // i219-LM16
+    case 0x1A1F: // i219-V16
+    case 0x1A1C: // i219-LM17
+    case 0x1A1D: // i219-V17
+    case 0x550A: // i219-LM18
+    case 0x550B: // i219-V18
+    case 0x550C: // i219-LM19
+    case 0x550D: // i219-V19
+    case 0x550E: // i219-LM20
+    case 0x550F: // i219-V20
+    case 0x5510: // i219-LM21
+    case 0x5511: // i219-V21
+    case 0x0DC7: // i219-LM22
+    case 0x0DC8: // i219-V22
+    case 0x0DC5: // i219-LM23
+    case 0x0DC6: // i219-V23
+    case 0x57A0: // i219-LM24
+    case 0x57A1: // i219-V24
+    case 0x57B3: // i219-LM25
+    case 0x57B4: // i219-V25
+    case 0x57B7: // i219-LM27
+    case 0x57B8: // i219-V27
+    case 0x57B9: // i219-LM29
+    case 0x57BA: // i219-V29
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// True iff the Intel wired device belongs to the modern igb/igc/I219 cohort
+/// handled by the dedicated BAR0 probe & descriptor-ring scaffold in
+/// `intel_wired.{h,cpp}`. Never overlaps with `IntelE1000BringUpEligible`.
+constexpr bool IntelWiredExtendedProbeEligible(u16 did)
+{
+    return IntelIsIgbId(did) || IntelIsIgcId(did) || IntelIsI219Id(did);
 }
 
 constexpr IntelWiredFamily IntelWiredFamilyFromDeviceId(u16 did)
@@ -789,29 +868,311 @@ constexpr bool RealtekWirelessProbeEligible(u16 did)
     return false;
 }
 
-/// Wired Realtek family tag ("realtek-unknown" fallback keeps the
-/// historic behaviour for IDs we can't classify).
-constexpr const char* RealtekWiredTag(u16 did)
+/// Specific Realtek rtw89 Wi-Fi 6/6E/7 PCIe chip family classification.
+/// Narrower than `RealtekWirelessBackendFromDeviceId` (which tracks the full
+/// upstream rtw89 candidate list); this names the four Wave 25 staging targets.
+enum class Rtw89ChipFamily : u8
+{
+    None = 0,
+    Rtl8852a, // RTL8852AE Wi-Fi 6 (10EC:8852)
+    Rtl8852b, // RTL8852BE Wi-Fi 6 (10EC:B852)
+    Rtl8852c, // RTL8852CE Wi-Fi 6E (10EC:C852)
+    Rtl8922a, // RTL8922AE Wi-Fi 7 (10EC:8922)
+};
+
+constexpr Rtw89ChipFamily Rtw89ChipFamilyFromDeviceId(u16 did)
 {
     switch (did)
     {
-    case 0x8139:
-        return "rtl8139";
-    case 0x8168:
-    case 0x8169:
-        return "rtl8169";
-    case 0x8136:
-        return "rtl8101e";
-    case 0x8125:
-        return "rtl8125-2.5g";
+    case 0x8852:
+        return Rtw89ChipFamily::Rtl8852a;
+    case 0xB852:
+        return Rtw89ChipFamily::Rtl8852b;
+    case 0xC852:
+        return Rtw89ChipFamily::Rtl8852c;
+    case 0x8922:
+        return Rtw89ChipFamily::Rtl8922a;
+    default:
+        return Rtw89ChipFamily::None;
+    }
+}
+
+constexpr const char* Rtw89ChipTag(u16 did)
+{
+    switch (Rtw89ChipFamilyFromDeviceId(did))
+    {
+    case Rtw89ChipFamily::Rtl8852a:
+        return "rtw89-8852ae";
+    case Rtw89ChipFamily::Rtl8852b:
+        return "rtw89-8852be";
+    case Rtw89ChipFamily::Rtl8852c:
+        return "rtw89-8852ce";
+    case Rtw89ChipFamily::Rtl8922a:
+        return "rtw89-8922ae";
+    case Rtw89ChipFamily::None:
     default:
         return nullptr;
     }
 }
 
+constexpr const char* Rtw89FirmwarePath(u16 did)
+{
+    switch (Rtw89ChipFamilyFromDeviceId(did))
+    {
+    case Rtw89ChipFamily::Rtl8852a:
+        return "rtw89/rtw8852a_fw.bin";
+    case Rtw89ChipFamily::Rtl8852b:
+        return "rtw89/rtw8852b_fw-1.bin";
+    case Rtw89ChipFamily::Rtl8852c:
+        return "rtw89/rtw8852c_fw.bin";
+    case Rtw89ChipFamily::Rtl8922a:
+        return "rtw89/rtw8922a_fw.bin";
+    case Rtw89ChipFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+enum class RealtekWiredFamily : u8
+{
+    None = 0,
+    Rtl8139,  // RTL8139 10/100 legacy PCI
+    Rtl8101e, // RTL8101E/8102E/8105E/8106E 10/100 PCIe (0x8136)
+    Rtl8168,  // RTL8111/8168/8169 1GbE (0x8168, 0x8161, 0x8167, 0x8169, 0x8162, 0x2502, 0x2600)
+    Rtl8125,  // RTL8125 / 8125B / 8125BG / 8125D / Killer E3000 2.5GbE (0x8125, 0x3000)
+    Rtl8126,  // RTL8126A 5GbE (0x8126)
+    Rtl8127,  // RTL8127 10GbE (0x8127)
+};
+
+/// Explicit Linux r8169 / 8139too wired Realtek PCI device-ID classification.
+/// Never overlaps with Realtek wireless IDs.
+constexpr RealtekWiredFamily RealtekWiredFamilyFromDeviceId(u16 did)
+{
+    switch (did)
+    {
+    case 0x8139:
+        return RealtekWiredFamily::Rtl8139;
+    case 0x8136:
+        return RealtekWiredFamily::Rtl8101e;
+    case 0x2502: // RTL8168 OEM
+    case 0x2600: // RTL8168 OEM
+    case 0x8161: // RTL8111/8168 OEM
+    case 0x8162: // RTL8168/8111
+    case 0x8167: // RTL8169SC/8110SC
+    case 0x8168: // RTL8111/8168B..H
+    case 0x8169: // RTL8169/8169S/8169SB
+        return RealtekWiredFamily::Rtl8168;
+    case 0x8125: // RTL8125 / 8125B / 8125BG / 8125D
+    case 0x3000: // Killer E3000 / RTL8125B OEM
+        return RealtekWiredFamily::Rtl8125;
+    case 0x8126: // RTL8126A 5GbE
+        return RealtekWiredFamily::Rtl8126;
+    case 0x8127: // RTL8127 10GbE
+        return RealtekWiredFamily::Rtl8127;
+    default:
+        return RealtekWiredFamily::None;
+    }
+}
+
+constexpr const char* RealtekWiredFamilyTag(RealtekWiredFamily family)
+{
+    switch (family)
+    {
+    case RealtekWiredFamily::Rtl8139:
+        return "rtl8139";
+    case RealtekWiredFamily::Rtl8101e:
+        return "rtl8101e";
+    case RealtekWiredFamily::Rtl8168:
+        return "rtl8169";
+    case RealtekWiredFamily::Rtl8125:
+        return "rtl8125-2.5g";
+    case RealtekWiredFamily::Rtl8126:
+        return "rtl8126-5g";
+    case RealtekWiredFamily::Rtl8127:
+        return "rtl8127-10g";
+    case RealtekWiredFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+/// Wired Realtek family tag (nullptr for unknown/wireless IDs; `RealtekNicTag`
+/// maps nullptr to "realtek-unknown").
+constexpr const char* RealtekWiredTag(u16 did)
+{
+    return RealtekWiredFamilyTag(RealtekWiredFamilyFromDeviceId(did));
+}
+
+/// True for the RTL8125 / 8125B / 8125BG / 8125D / Killer E3000 / RTL8126
+/// multi-gigabit family handled by `rtl8125.{h,cpp}`.
+constexpr bool RealtekIs8125FamilyId(u16 did)
+{
+    const RealtekWiredFamily family = RealtekWiredFamilyFromDeviceId(did);
+    return family == RealtekWiredFamily::Rtl8125 || family == RealtekWiredFamily::Rtl8126;
+}
+
+/// Functional bring-up eligibility for RTL8125/8125BG/8126 real hardware.
+/// Accepts valid OEM motherboard subsystem IDs (ASRock, ASUS, Gigabyte, MSI,
+/// Realtek reference, etc.) while rejecting unplugged all-ones config tuples.
 constexpr bool Realtek8125BringUpEligible(u16 did, u16 subsystem_vendor, u16 subsystem_device, u8 revision)
 {
-    return did == 0x8125 && subsystem_vendor == kVendorRealtek && subsystem_device == 0x0123 && revision == 0x05;
+    return RealtekIs8125FamilyId(did) && subsystem_vendor != 0xFFFFu && subsystem_device != 0xFFFFu &&
+           revision != 0xFFu;
+}
+
+// ---------------------------------------------------------------
+// Marvell / Aquantia wired (atlantic, vendor 0x1D6A).
+// ---------------------------------------------------------------
+
+enum class AquantiaWiredFamily : u8
+{
+    None = 0,
+    Aqc107, // AQC107 / AQC107S 10GBASE-T
+    Aqc108, // AQC108 / AQC108S 5GBASE-T
+    Aqc111, // AQC111 / AQC111S 5GBASE-T
+    Aqc113, // AQC113 / AQC113C / AQC113CS 10GBASE-T (Atlantic 2)
+};
+
+constexpr AquantiaWiredFamily AquantiaWiredFamilyFromDeviceId(u16 did)
+{
+    switch (did)
+    {
+    case 0x07B1: // AQC107
+    case 0x87B1: // AQC107S
+        return AquantiaWiredFamily::Aqc107;
+    case 0x08B1: // AQC108
+    case 0x88B1: // AQC108S
+        return AquantiaWiredFamily::Aqc108;
+    case 0x11B1: // AQC111
+    case 0x91B1: // AQC111S
+        return AquantiaWiredFamily::Aqc111;
+    case 0x04C0: // AQC113
+    case 0x14C0: // AQC113C
+    case 0x94C0: // AQC113CS
+        return AquantiaWiredFamily::Aqc113;
+    default:
+        return AquantiaWiredFamily::None;
+    }
+}
+
+constexpr const char* AquantiaWiredFamilyTag(AquantiaWiredFamily family)
+{
+    switch (family)
+    {
+    case AquantiaWiredFamily::Aqc107:
+        return "aqc107-10g";
+    case AquantiaWiredFamily::Aqc108:
+        return "aqc108-5g";
+    case AquantiaWiredFamily::Aqc111:
+        return "aqc111-5g";
+    case AquantiaWiredFamily::Aqc113:
+        return "aqc113-10g";
+    case AquantiaWiredFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+constexpr const char* AquantiaWiredTag(u16 did)
+{
+    return AquantiaWiredFamilyTag(AquantiaWiredFamilyFromDeviceId(did));
+}
+
+// ---------------------------------------------------------------
+// Broadcom wired (tg3, vendor 0x14E4).
+// ---------------------------------------------------------------
+
+enum class BroadcomWiredFamily : u8
+{
+    None = 0,
+    Bcm57xxTg3, // NetXtreme / NetLink Gigabit Ethernet (Linux tg3)
+};
+
+/// Explicit Linux `tg3` PCI device-ID table (no numeric range match).
+constexpr bool BroadcomIsTg3Id(u16 did)
+{
+    switch (did)
+    {
+    case 0x1644: // BCM5700
+    case 0x1645: // BCM5701
+    case 0x1646: // BCM5702
+    case 0x1647: // BCM5703
+    case 0x1648: // BCM5704C
+    case 0x1649: // BCM5704S
+    case 0x164D: // BCM5702FE
+    case 0x1653: // BCM5705
+    case 0x1654: // BCM5705_2
+    case 0x1659: // BCM5721
+    case 0x165A: // BCM5722
+    case 0x165B: // BCM5723
+    case 0x165D: // BCM5705M
+    case 0x165E: // BCM5705M_2
+    case 0x165F: // BCM5720
+    case 0x1665: // BCM5717C
+    case 0x1668: // BCM5714C
+    case 0x1669: // BCM5714S
+    case 0x166A: // BCM5780
+    case 0x166B: // BCM5780S
+    case 0x1672: // BCM5754M
+    case 0x1673: // BCM5755M
+    case 0x1674: // BCM5756ME
+    case 0x1677: // BCM5751
+    case 0x1678: // BCM5715C
+    case 0x1679: // BCM5715S
+    case 0x167A: // BCM5754
+    case 0x167B: // BCM5755
+    case 0x167D: // BCM5751M
+    case 0x167E: // BCM5751F
+    case 0x167F: // BCM5787F
+    case 0x1680: // BCM5761E
+    case 0x1681: // BCM5761
+    case 0x1682: // BCM57762 (Thunderbolt GbE)
+    case 0x1684: // BCM5764M
+    case 0x1686: // BCM57766
+    case 0x1687: // BCM5762
+    case 0x1688: // BCM5761S
+    case 0x1689: // BCM5761SE
+    case 0x1690: // BCM57760
+    case 0x1691: // BCM57788
+    case 0x1692: // BCM57780
+    case 0x1693: // BCM5787M
+    case 0x1694: // BCM57790
+    case 0x1696: // BCM5782
+    case 0x1698: // BCM5784M
+    case 0x1699: // BCM5785G
+    case 0x169A: // BCM5786
+    case 0x169B: // BCM5787
+    case 0x169C: // BCM5788
+    case 0x169D: // BCM5789
+    case 0x16B0: // BCM57761
+    case 0x16B1: // BCM57781
+    case 0x16B2: // BCM57791
+    case 0x16B3: // BCM57786
+    case 0x16B4: // BCM57765
+    case 0x16B5: // BCM57785
+    case 0x16B6: // BCM57795
+    case 0x16B7: // BCM57782
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr BroadcomWiredFamily BroadcomWiredFamilyFromDeviceId(u16 did)
+{
+    return BroadcomIsTg3Id(did) ? BroadcomWiredFamily::Bcm57xxTg3 : BroadcomWiredFamily::None;
+}
+
+constexpr const char* BroadcomWiredTag(u16 did)
+{
+    switch (BroadcomWiredFamilyFromDeviceId(did))
+    {
+    case BroadcomWiredFamily::Bcm57xxTg3:
+        return "bcm57xx-tg3";
+    case BroadcomWiredFamily::None:
+    default:
+        return nullptr;
+    }
 }
 
 // ---------------------------------------------------------------
@@ -1028,6 +1389,116 @@ constexpr u32 BcmChipNameFormat(u16 chip_id, char* buf, u32 buf_len)
 }
 
 // ---------------------------------------------------------------
+// Qualcomm ath11k / ath12k wireless (vendor 0x17CB).
+// ---------------------------------------------------------------
+
+enum class QualcommWirelessFamily : u8
+{
+    None = 0,
+    Qca6390, // QCA6390 Wi-Fi 6 (17CB:1101, ath11k)
+    Wcn6855, // WCN6855 Wi-Fi 6E (17CB:1103, ath11k)
+    Qcn9074, // QCN9074 Wi-Fi 6E (17CB:1104, ath11k)
+    Wcn7850, // WCN7850 Wi-Fi 7 (17CB:1107, ath12k)
+};
+
+/// Explicit Qualcomm ath11k/ath12k PCIe device-ID classification.
+constexpr QualcommWirelessFamily QualcommWirelessFamilyFromDeviceId(u16 did)
+{
+    switch (did)
+    {
+    case 0x1101:
+        return QualcommWirelessFamily::Qca6390;
+    case 0x1103:
+        return QualcommWirelessFamily::Wcn6855;
+    case 0x1104:
+        return QualcommWirelessFamily::Qcn9074;
+    case 0x1107:
+        return QualcommWirelessFamily::Wcn7850;
+    default:
+        return QualcommWirelessFamily::None;
+    }
+}
+
+constexpr WirelessBackend QualcommWirelessBackendFromDeviceId(u16 did)
+{
+    switch (QualcommWirelessFamilyFromDeviceId(did))
+    {
+    case QualcommWirelessFamily::Qca6390:
+    case QualcommWirelessFamily::Wcn6855:
+    case QualcommWirelessFamily::Qcn9074:
+        return WirelessBackend::QualcommAth11k;
+    case QualcommWirelessFamily::Wcn7850:
+        return WirelessBackend::QualcommAth12k;
+    case QualcommWirelessFamily::None:
+    default:
+        return WirelessBackend::None;
+    }
+}
+
+constexpr const char* QualcommWirelessTag(u16 did)
+{
+    switch (QualcommWirelessBackendFromDeviceId(did))
+    {
+    case WirelessBackend::QualcommAth11k:
+        return "ath11k-pci";
+    case WirelessBackend::QualcommAth12k:
+        return "ath12k-pci";
+    default:
+        return nullptr;
+    }
+}
+
+constexpr const char* QualcommWirelessChipTag(u16 did)
+{
+    switch (QualcommWirelessFamilyFromDeviceId(did))
+    {
+    case QualcommWirelessFamily::Qca6390:
+        return "ath11k-qca6390";
+    case QualcommWirelessFamily::Wcn6855:
+        return "ath11k-wcn6855";
+    case QualcommWirelessFamily::Qcn9074:
+        return "ath11k-qcn9074";
+    case QualcommWirelessFamily::Wcn7850:
+        return "ath12k-wcn7850";
+    case QualcommWirelessFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+/// Qualcomm ath11k/ath12k PCIe MHI/BHI registers reside in BAR0.
+/// Classification metadata only — never authorizes live MMIO.
+constexpr u8 QualcommWirelessPreferredMmioBar(u16 did)
+{
+    return QualcommWirelessBackendFromDeviceId(did) == WirelessBackend::None ? kInvalidPciBar : 0;
+}
+
+/// Live MMIO remains strictly fail-closed [HW-GATED] until hardware bring-up is audited.
+constexpr bool QualcommWirelessProbeEligible(u16 did)
+{
+    (void)did;
+    return false;
+}
+
+constexpr const char* QualcommFirmwarePath(u16 did)
+{
+    switch (QualcommWirelessFamilyFromDeviceId(did))
+    {
+    case QualcommWirelessFamily::Qca6390:
+        return "ath11k/QCA6390/hw2.0/amss.bin";
+    case QualcommWirelessFamily::Wcn6855:
+        return "ath11k/WCN6855/hw2.0/amss.bin";
+    case QualcommWirelessFamily::Qcn9074:
+        return "ath11k/QCN9074/hw1.0/amss.bin";
+    case QualcommWirelessFamily::Wcn7850:
+        return "ath12k/WCN7850/hw2.0/amss.bin";
+    case QualcommWirelessFamily::None:
+    default:
+        return nullptr;
+    }
+}
+
+// ---------------------------------------------------------------
 // Family-string heuristics.
 // ---------------------------------------------------------------
 
@@ -1057,7 +1528,8 @@ constexpr bool NicFamilyLooksWireless(const char* family)
            StrPrefixMatches(family, "mt7915") || StrPrefixMatches(family, "mt7916") ||
            StrPrefixMatches(family, "mt7921") || StrPrefixMatches(family, "mt7922") ||
            StrPrefixMatches(family, "mt7925") || StrPrefixMatches(family, "mt7902") ||
-           StrPrefixMatches(family, "mt7920") || StrPrefixMatches(family, "mt7927");
+           StrPrefixMatches(family, "mt7920") || StrPrefixMatches(family, "mt7927") ||
+           StrPrefixMatches(family, "ath11k") || StrPrefixMatches(family, "ath12k");
 }
 
 } // namespace nic_ids

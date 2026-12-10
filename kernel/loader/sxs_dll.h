@@ -98,10 +98,12 @@ inline constexpr u32 kSxsMaxLoads = 48;
 /// any allocation.
 inline constexpr u64 kSxsMaxDllBytes = 64ull * 1024 * 1024;
 
-/// Total bytes this module will hold in its never-freed file cache.
-/// Reached => further side-by-side loads fail closed. Bounded to
-/// 80 MiB inside the 128 MiB `kKernelHeapBytes` pool so boot state
-/// plus a concurrent ~24 MiB `peexec_buf` read never OOM `KMalloc`.
+/// Total bytes this module will hold in its refcounted LRU file cache.
+/// When a new load would exceed the budget (or all cache slots are
+/// full), unreferenced (`ref_count == 0`) entries are evicted in LRU
+/// order before refusing the load. Bounded to 80 MiB inside the 128 MiB
+/// `kKernelHeapBytes` pool so boot state plus a concurrent ~24 MiB
+/// `peexec_buf` read never OOM `KMalloc`.
 inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
 
 /// Derive the search directory from the path an image was read
@@ -141,9 +143,32 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
 /// than being an invisible internal number.
 u64 SxsCacheBytes();
 
-/// Boot-time self-test: exercises path derivation, the 8.3
-/// fallback, and the budget arithmetic. Emits `[sxs-selftest] PASS`
-/// on success and a `FAIL <step>` line otherwise.
+/// Active entries currently held by the SxS file cache.
+u32 SxsCacheEntryCount();
+
+/// Decrement the refcount for a previously cached SxS DLL buffer.
+/// Safe to call with pointers not owned by the SxS cache (no-op).
+/// Entries whose refcount reaches zero become eligible for LRU eviction.
+void SxsCacheRelease(const u8* bytes);
+
+/// Evict all currently unreferenced (`ref_count == 0`) entries from the
+/// SxS file cache, freeing their backing buffers and returning the number
+/// of entries evicted.
+u32 SxsCacheEvictUnused();
+
+/// Derive the plain DOS 8.3 short name for `name` (e.g. "UnityPlayer.dll"
+/// -> "UNITYPLA.DLL").
+void SxsShortName83(const char* name, char* out, u64 cap);
+
+/// Derive the VFAT `~N` tilde-disambiguated 8.3 short name for `name`
+/// with 1-based collision index `numeric_tail` (e.g. "UnityPlayer.dll",
+/// tail=1 -> "UNITYP~1.DLL", tail=10 -> "UNITY~10.DLL"). Returns false
+/// on invalid arguments (`numeric_tail == 0` or `> 999999`, or `cap < 13`).
+bool SxsShortName83Tilde(const char* name, u32 numeric_tail, char* out, u64 cap);
+
+/// Boot-time self-test: exercises path derivation, the 8.3 and `~1`
+/// tilde fallbacks, and cache budget/eviction arithmetic. Emits
+/// `[sxs-selftest] PASS` on success and a `FAIL <step>` line otherwise.
 void SxsSelfTest();
 
 } // namespace duetos::loader

@@ -70,6 +70,11 @@ struct KEvent
     sched::Condvar cv;
     bool manual_reset;
     bool signaled;
+    /// Count of `KEventSet` calls (wraps). Read/written under `inner`.
+    /// Lets a waiter that snapshotted it before blocking recognise a
+    /// Set that was already undone by a Reset (PulseEvent) by the time
+    /// it reacquired the mutex -- see KEventWaitTimedSince.
+    u64 set_epoch;
 };
 
 /// Allocate + zero-init + KObjectInit a fresh KEvent. Caller
@@ -107,6 +112,22 @@ KEventWaitResult KEventWait(KEvent* e);
 /// Backs the timed-wait variant of WaitForSingleObject on an
 /// event handle through `SYS_EVENT_WAIT`.
 KEventWaitResult KEventWaitTimed(KEvent* e, u64 ticks);
+
+/// Snapshot `set_epoch` under the inner mutex. Pair with
+/// KEventWaitTimedSince to build a wait that cannot miss a pulse that
+/// lands after the snapshot. Returns 0 for a null event.
+u64 KEventSetEpoch(KEvent* e);
+
+/// Like KEventWaitTimed (`infinite` ignores `ticks`), but for a
+/// MANUAL-reset event the wait is also satisfied when any Set happened
+/// after `epoch_snapshot` was taken, even if a Reset has since cleared
+/// `signaled` (PulseEvent semantics: a pulse releases every thread
+/// that was waiting when it fired). Auto-reset events ignore the
+/// snapshot -- a Set there is a single token consumed by exactly one
+/// waiter, so treating an already-consumed Set as ours would let two
+/// waiters both succeed on one signal. Backs the atomic
+/// SignalObjectAndWait path in SYS_WIN32_EXT_OP.
+KEventWaitResult KEventWaitTimedSince(KEvent* e, u64 ticks, bool infinite, u64 epoch_snapshot);
 
 /// Non-blocking peek at the signaled state. Locks the inner
 /// mutex briefly. Returns the current value of `signaled` —

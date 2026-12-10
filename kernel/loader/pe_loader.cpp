@@ -191,6 +191,7 @@ struct PeHeaders
     u16 section_count;
     u16 opt_header_size;
     u64 image_base;
+    u64 preferred_image_base;
     u64 image_size;
     u64 entry_rva;
     // Bitness picked up from the optional-header magic. PE32 (i386)
@@ -438,6 +439,7 @@ void CopyValidatedPeImage(const ::duetos::loader::exec_meta::DuetosPeImage& imag
     out.image_size = image.image_size;
     out.entry_rva = image.entry_rva;
     out.image_base = image.image_base;
+    out.preferred_image_base = image.image_base;
     out.section_base = image.section_base;
     out.is_pe32 = (image.is_pe32 != 0);
     out.data_dir_offset = image.data_dir_offset;
@@ -545,37 +547,31 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
     {
         // PE sections occasionally share a 4 KiB page with their neighbour
         // (small SectionAlignment, or one section's BSS tail spilling
-        // into the next section's first page). Reuse the existing
-        // mapping on conflict — copy the bytes into the existing frame
-        // and skip a duplicate AddressSpaceMapUserPage call.
-        const PhysAddr existing = AddressSpaceLookupUserFrame(as, page_va);
-        const bool reusing = existing != kNullFrame;
-        const PhysAddr frame = reusing ? existing : AllocateFrame().value_or(kNullFrame);
-        if (frame == kNullFrame)
-            return false;
-        auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
-        // AllocateFrame hands out zeroed frames; the bytes we
-        // don't overwrite below stay zero, which serves as
-        // both the PE "BSS" tail and any raw-size < virt-size
-        // padding. On the reuse path, the previous section's
-        // bytes already live there — leave them alone.
-
-        // Intersect this page with the section's mapped raw (file)
-        // bytes (`copy_bytes = min(raw_size, in_mem)`). Only the intersection is copied.
+        // into the next section's first page). Probe via O(1) page-table
+        // walk and route overlapping-page writes through mutation-locked
+        // `loader::ImageDirectWriteBytes`.
+        const bool reusing = AddressSpaceProbePte(as, page_va) != kNullFrame;
         const u64 page_end = page_va + kPageSize;
         const u64 raw_mem_end = seg_va + copy_bytes;
         const u64 copy_lo = (seg_va > page_va) ? seg_va : page_va;
         const u64 copy_hi = (raw_mem_end < page_end) ? raw_mem_end : page_end;
-        if (copy_hi > copy_lo)
-        {
-            const u64 page_off = copy_lo - page_va;
-            const u64 file_off = raw_off + (copy_lo - seg_va);
-            const u64 n = copy_hi - copy_lo;
-            for (u64 i = 0; i < n; ++i)
-                frame_direct[page_off + i] = file[file_off + i];
-        }
         if (!reusing)
         {
+            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            if (frame == kNullFrame)
+                return false;
+            auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
+            // AllocateFrame hands out zeroed frames; the bytes we don't
+            // overwrite stay zero (PE BSS tail / raw < virt padding).
+            // The frame is private and unpublished until MapUserPage.
+            if (copy_hi > copy_lo)
+            {
+                const u64 page_off = copy_lo - page_va;
+                const u64 file_off = raw_off + (copy_lo - seg_va);
+                const u64 n = copy_hi - copy_lo;
+                for (u64 i = 0; i < n; ++i)
+                    frame_direct[page_off + i] = file[file_off + i];
+            }
             (void)AddressSpaceMapUserPage(as, page_va, frame, flags);
             // Probe the leaf PTE as a defensive invariant check: absent
             // means the map was refused, so FreeFrame and fail the load.
@@ -592,6 +588,13 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
         }
         else
         {
+            if (copy_hi > copy_lo)
+            {
+                const u64 file_off = raw_off + (copy_lo - seg_va);
+                const u64 n = copy_hi - copy_lo;
+                if (!loader::ImageDirectWriteBytes(as, copy_lo, file + file_off, n))
+                    return false;
+            }
             // GS-03 (loader-3, CWE-281): two PE sections sharing this
             // 4 KiB page would otherwise keep only the FIRST section's
             // protection — the later section's bytes could land in an
@@ -648,20 +651,20 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
     {
         // Headers and the first section can share a page when the
         // optional header's SizeOfHeaders + sections fit in fewer
-        // bytes than SectionAlignment. Reuse the existing mapping.
-        const PhysAddr existing = AddressSpaceLookupUserFrame(as, page_va);
-        const bool reusing = existing != kNullFrame;
-        const PhysAddr frame = reusing ? existing : AllocateFrame().value_or(kNullFrame);
-        if (frame == kNullFrame)
-            return false;
-        auto* direct = static_cast<u8*>(PhysToVirt(frame));
+        // bytes than SectionAlignment. Probe via O(1) page-table walk
+        // and write reused pages via mutation-locked ImageDirectWriteBytes.
+        const bool reusing = AddressSpaceProbePte(as, page_va) != kNullFrame;
         const u64 file_off = page_va - image_base;
         const u64 remain = (file_off < sizeof_headers) ? (sizeof_headers - file_off) : 0;
         const u64 n = remain < kPageSize ? remain : kPageSize;
-        for (u64 i = 0; i < n; ++i)
-            direct[i] = file[file_off + i];
         if (!reusing)
         {
+            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            if (frame == kNullFrame)
+                return false;
+            auto* direct = static_cast<u8*>(PhysToVirt(frame));
+            for (u64 i = 0; i < n; ++i)
+                direct[i] = file[file_off + i];
             AddressSpaceMapUserPage(as, page_va, frame, kPagePresent | kPageUser | kPageNoExecute);
             if ((AddressSpaceProbePteRaw(as, page_va) & kPagePresent) == 0)
             {
@@ -672,6 +675,11 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
                 return false;
             }
             if (!guard.Track(page_va))
+                return false;
+        }
+        else if (n > 0)
+        {
+            if (!loader::ImageDirectWriteBytes(as, page_va, file + file_off, n))
                 return false;
         }
     }
@@ -1783,20 +1791,12 @@ bool SeedSecurityCookie(const u8* file, u64 file_len, const PeHeaders& h, duetos
     // Only the low 48 bits are kept on x64 (MSVC zeroes the high
     // 16 to keep the cookie usable as a SEH key) — match that.
     cookie &= 0x0000FFFFFFFFFFFFULL;
-    // Write the cookie 8 bytes via the same per-page lookup the
-    // relocation walker uses, so a page-straddle works correctly.
-    for (u64 b = 0; b < 8; ++b)
+    // Write the 8-byte cookie through mutation-locked, page-straddle-safe
+    // ImageDirectWriteLe (failure-atomic preflight, matching SeedSecurityCookieStream).
+    if (!loader::ImageDirectWriteLe(as, cookie_va, 8, cookie))
     {
-        const u64 va = cookie_va + b;
-        const u64 page_va = va & ~0xFFFULL;
-        const mm::PhysAddr frame = mm::AddressSpaceLookupUserFrame(as, page_va);
-        if (frame == mm::kNullFrame)
-        {
-            SerialWrite("[pe-load] /GS cookie va unmapped — skipping seed\n");
-            return true; // best-effort; keep loading.
-        }
-        auto* direct = static_cast<u8*>(mm::PhysToVirt(frame));
-        direct[va & 0xFFFULL] = u8((cookie >> (b * 8)) & 0xFF);
+        SerialWrite("[pe-load] /GS cookie va unmapped — skipping seed\n");
+        return true; // best-effort; keep loading.
     }
     SerialWrite("[pe-load] step3c /GS cookie seeded va=");
     SerialWriteHex(cookie_va);
@@ -2947,6 +2947,39 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
 //     touch, which is the whole point of delay-loading.
 //
 // Returns false only for the malformed cases above.
+// Resolve a DLL name (or its static API-set host) to the mapped base VA of a
+// preloaded/SxS DLL so delay-load `rvaHmod` slots cache the real HMODULE.
+u64 FindPreloadedDllBaseForDelayHmod(const char* dll_name, const DllImage* preloaded_dlls, u64 preloaded_dll_count)
+{
+    if (dll_name == nullptr || preloaded_dlls == nullptr || preloaded_dll_count == 0)
+        return 0;
+    auto find_exact = [&](const char* target) -> u64
+    {
+        for (u64 i = 0; i < preloaded_dll_count; ++i)
+        {
+            const DllImage& img = preloaded_dlls[i];
+            if (!img.has_exports || img.base_va == 0)
+                continue;
+            const char* have = PeExportsDllName(img.exports);
+            if (have != nullptr && DllNameEqCI(have, target))
+                return img.base_va;
+        }
+        return 0;
+    };
+    if (const u64 direct = find_exact(dll_name); direct != 0)
+        return direct;
+    if (IsApiSetContract(dll_name))
+    {
+        const char* host = nullptr;
+        if (::duetos::loader::ApiSetResolveStatic(dll_name, &host) && host != nullptr)
+        {
+            if (const u64 via_host = find_exact(host); via_host != 0)
+                return via_host;
+        }
+    }
+    return 0;
+}
+
 bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
                          const DllImage* preloaded_dlls, u64 preloaded_dll_count)
 {
@@ -2975,7 +3008,7 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
     for (u32 d = 0; d < kMaxDelayDescriptors && d < dir.size / kDelayDescriptorSize; ++d)
     {
         DelayDescriptor desc{};
-        const DelayDescStatus ds = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);
+        DelayDescStatus ds = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);
         if (ds == DelayDescStatus::Terminator || ds == DelayDescStatus::IndexOverflow)
             break;
         if (ds == DelayDescStatus::Incomplete)
@@ -2983,14 +3016,25 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             SerialWrite("[pe-delay] descriptor truncated by end-of-file\n");
             return false;
         }
+        bool is_vc6_abs = false;
+        if (ds == DelayDescStatus::NotRvaForm)
+        {
+            DelayDescriptor normalized{};
+            const DelayDescStatus ns =
+                NormalizeVc6DelayDescriptor(desc, h.preferred_image_base, h.image_size, normalized);
+            if (ns == DelayDescStatus::Ok)
+            {
+                desc = normalized;
+                ds = DelayDescStatus::Ok;
+                is_vc6_abs = true;
+            }
+            else
+            {
+                ds = ns;
+            }
+        }
         if (ds != DelayDescStatus::Ok)
         {
-            // GAP: the VC6 absolute-VA descriptor form (dlattrRva
-            // clear) is not bound — no linker has emitted it since
-            // VC7, and binding it needs a separate VA-vs-RVA fixup
-            // path. Descriptors missing a name/IAT/INT table are
-            // unbindable by construction. Both leave the image's
-            // own helper in charge, so skipping is safe.
             SerialLineGuard guard;
             SerialWrite("[pe-delay] descriptor skipped status=");
             SerialWrite(DelayDescStatusName(ds));
@@ -3023,9 +3067,22 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             const u64 int_ent_off = int_off + u64(fn_idx) * ent_bytes;
             if (int_ent_off + ent_bytes > file_len)
                 break;
-            const u64 ent = h.is_pe32 ? u64(LeU32(file + int_ent_off)) : LeU64(file + int_ent_off);
+            u64 ent = h.is_pe32 ? u64(LeU32(file + int_ent_off)) : LeU64(file + int_ent_off);
             if (ent == 0)
                 break;
+            if (is_vc6_abs)
+            {
+                u64 norm_ent = 0;
+                if (!NormalizeVc6DelayThunkEntry(ent, h.is_pe32, h.preferred_image_base, h.image_size, norm_ent))
+                {
+                    SerialLineGuard guard;
+                    SerialWrite("[pe-delay] ");
+                    SerialWrite(dll_name);
+                    SerialWrite(": VC6 INT entry VA out of bounds\n");
+                    return false;
+                }
+                ent = norm_ent;
+            }
 
             u32 import_ordinal = 0;
             const char* fn_name = nullptr;
@@ -3095,6 +3152,32 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
                                 fn_name);
         }
 
+        // Populate the descriptor's `rvaHmod` cache slot with the loaded
+        // module's base VA so delay-load helpers / unload queries observe the
+        // bound HMODULE instead of NULL.
+        if (desc.hmod_rva != 0 && dll_bound > 0)
+        {
+            if (!loader::ImageRangeInBounds(desc.hmod_rva, ent_bytes, h.image_size))
+            {
+                SerialLineGuard guard;
+                SerialWrite("[pe-delay] ");
+                SerialWrite(dll_name);
+                SerialWrite(": rvaHmod outside image\n");
+                return false;
+            }
+            u64 hmod = FindPreloadedDllBaseForDelayHmod(dll_name, preloaded_dlls, preloaded_dll_count);
+            if (hmod == 0 && !h.is_pe32)
+                hmod = win32::kWin32ThunksVa;
+            if (hmod != 0 && !loader::ImageDirectWriteLe(as, h.image_base + u64(desc.hmod_rva), ent_bytes, hmod))
+            {
+                SerialLineGuard guard;
+                SerialWrite("[pe-delay] ");
+                SerialWrite(dll_name);
+                SerialWrite(": rvaHmod VA not mapped\n");
+                return false;
+            }
+        }
+
         SerialLineGuard guard;
         SerialWrite("[pe-delay] ");
         SerialWrite(dll_name);
@@ -3103,11 +3186,6 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
         SerialWrite("\n");
     }
 
-    // GAP: `rvaHmod` is left at zero. It is the helper's HMODULE
-    // cache; nothing reads it once the slots are bound, and
-    // __FUnloadDelayLoadedDLL2 (the only other consumer) is not
-    // implemented. Revisit if a real binary is observed unloading a
-    // delay-loaded DLL.
     core::LogWithValue(core::LogLevel::Info, "pe-delay", "delay imports bound", bound);
     core::CleanroomTraceRecord("pe-loader", "delay-imports-resolved", h.image_base, bound, skipped);
     SerialWrite("[pe-delay] total bound=");
@@ -3259,7 +3337,7 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
 
         for (u64 page_va = start; page_va < end; page_va += kPageSize)
         {
-            const PhysAddr existing = AddressSpaceLookupUserFrame(as, page_va);
+            const PhysAddr existing = AddressSpaceProbePte(as, page_va);
             if (existing == kNullFrame)
             {
                 const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
@@ -3337,7 +3415,12 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
                 u64 take = kPageSize - page_off;
                 if (take > hi - off)
                     take = hi - off;
-                const PhysAddr frame = AddressSpaceLookupUserFrame(c->as, page_va);
+                // Category A (Pre-Publication Exclusive): PeLoadInternal
+                // already asserted AddressSpaceIsExclusivePrePublication(as)
+                // (`refcount == 1 && active_cpu_mask == 0`), so no concurrent
+                // task can unmap or observe this AS and O(1) PTE walk avoids
+                // an O(N^2) linear scan across large streamed images.
+                const PhysAddr frame = AddressSpaceProbePte(c->as, page_va);
                 if (frame == kNullFrame)
                 {
                     c->error = true;
@@ -3635,11 +3718,42 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
         if (!ReadUserSpan(as, h.image_base + u64(dir.rva) + u64(d) * kDelayDescriptorSize, raw_desc, sizeof(raw_desc)))
             return false;
         DelayDescriptor desc{};
-        const DelayDescStatus ds = ReadDelayDescriptor(raw_desc, sizeof(raw_desc), 0, 0, desc);
+        DelayDescStatus ds = ReadDelayDescriptor(raw_desc, sizeof(raw_desc), 0, 0, desc);
         if (ds == DelayDescStatus::Terminator || ds == DelayDescStatus::IndexOverflow)
             break;
         if (ds == DelayDescStatus::Incomplete)
             return false;
+        bool is_vc6_abs = false;
+        u64 vc6_base = h.image_base;
+        if (ds == DelayDescStatus::NotRvaForm)
+        {
+            // ApplyRelocationsFromMappedAs has already patched absolute VAs in
+            // the mapped image to `h.image_base`; normalize against `h.image_base`
+            // first and fall back to `h.preferred_image_base` only if the
+            // descriptor was not relocated.
+            DelayDescriptor normalized{};
+            DelayDescStatus ns = NormalizeVc6DelayDescriptor(desc, h.image_base, h.image_size, normalized);
+            if (ns == DelayDescStatus::Ok)
+            {
+                vc6_base = h.image_base;
+            }
+            else if (h.image_base != h.preferred_image_base)
+            {
+                ns = NormalizeVc6DelayDescriptor(desc, h.preferred_image_base, h.image_size, normalized);
+                if (ns == DelayDescStatus::Ok)
+                    vc6_base = h.preferred_image_base;
+            }
+            if (ns == DelayDescStatus::Ok)
+            {
+                desc = normalized;
+                ds = DelayDescStatus::Ok;
+                is_vc6_abs = true;
+            }
+            else
+            {
+                ds = ns;
+            }
+        }
         if (ds != DelayDescStatus::Ok)
         {
             ++skipped;
@@ -3660,9 +3774,16 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
             u8 ent_raw[8] = {};
             if (!ReadUserSpan(as, h.image_base + int_slot_rva, ent_raw, ent_bytes))
                 return false;
-            const u64 ent = h.is_pe32 ? u64(LeU32(ent_raw)) : LeU64(ent_raw);
+            u64 ent = h.is_pe32 ? u64(LeU32(ent_raw)) : LeU64(ent_raw);
             if (ent == 0)
                 break;
+            if (is_vc6_abs)
+            {
+                u64 norm_ent = 0;
+                if (!NormalizeVc6DelayThunkEntry(ent, h.is_pe32, vc6_base, h.image_size, norm_ent))
+                    return false;
+                ent = norm_ent;
+            }
 
             u32 import_ordinal = 0;
             const char* fn_name = nullptr;
@@ -3687,6 +3808,16 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
                 return false;
             ++dll_bound;
             ++bound;
+        }
+        if (desc.hmod_rva != 0 && dll_bound > 0)
+        {
+            if (!loader::ImageRangeInBounds(desc.hmod_rva, ent_bytes, h.image_size))
+                return false;
+            u64 hmod = FindPreloadedDllBaseForDelayHmod(dll_name, preloaded_dlls, preloaded_dll_count);
+            if (hmod == 0 && !h.is_pe32)
+                hmod = win32::kWin32ThunksVa;
+            if (hmod != 0 && !loader::ImageDirectWriteLe(as, h.image_base + u64(desc.hmod_rva), ent_bytes, hmod))
+                return false;
         }
         SerialLineGuard guard;
         SerialWrite("[pe-delay] ");
@@ -4085,6 +4216,12 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     r.ok = false;
     if (as == nullptr || file == nullptr || file_len == 0 || total_file_len < file_len)
         return r;
+    // Category A (Pre-Publication Exclusive): PeLoad / PeLoadStream populate
+    // a newly created AddressSpace before ProcessCreate publishes it. Assert
+    // exclusive ownership (`refcount == 1 && active_cpu_mask == 0`) up front
+    // so streaming direct-map copies cannot race any concurrent task.
+    KASSERT(duetos::mm::AddressSpaceIsExclusivePrePublication(as), "loader/pe",
+            "PeLoad requires an exclusive pre-publication AddressSpace");
     // Reject preloaded_dlls inconsistencies: a non-zero count with a
     // null table would deref garbage when the import resolver
     // chases forwarders. Either both populated or both empty.
@@ -4588,24 +4725,25 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             constexpr u64 kTeb32OffPeb = 0x30;
             constexpr u64 kTeb32OffStackBase = 0x04;
             constexpr u64 kTeb32OffStackLimit = 0x08;
+            constexpr u64 kTeb32OffDeallocationStack = 0xE0C;
             constexpr u32 kSehSentinel = 0xFFFFFFFFu;
             // ExceptionList = 0xFFFFFFFF
             for (u64 b = 0; b < 4; ++b)
                 teb_direct[0x00 + b] = static_cast<u8>((kSehSentinel >> (b * 8)) & 0xFF);
-            // StackBase / StackLimit (low 32 bits of the user VAs).
-            // GAP: Windows keeps StackLimit at the LIVE lowest committed
-            // page and rewrites it on every stack growth. We publish the
-            // spawn-time commit edge and never update it, so a long-running
-            // 32-bit PE reads a StackLimit that is conservatively high
-            // (it under-reports how much stack is already committed).
-            // Nothing in our CRT surface reads it today — revisit when a
-            // 32-bit PE is observed depending on it.
+            // StackBase / StackLimit / DeallocationStack (low 32 bits of the
+            // user VAs). StackLimit starts at the initial committed bottom
+            // (`plan.commit_lo`) and is updated live by `UserStackServiceFault`
+            // -> `SyncTebStackLimit` (`kernel/proc/user_stack.cpp`) on every
+            // demand-growth page down to `plan.reserve_lo` (above the guard
+            // pages `[plan.guard_lo, plan.reserve_lo)`).
             const u32 stack_top32 = static_cast<u32>(plan.top);
             const u32 stack_va32 = static_cast<u32>(plan.commit_lo);
+            const u32 stack_reserve32 = static_cast<u32>(plan.reserve_lo);
             for (u64 b = 0; b < 4; ++b)
             {
                 teb_direct[kTeb32OffStackBase + b] = static_cast<u8>((stack_top32 >> (b * 8)) & 0xFF);
                 teb_direct[kTeb32OffStackLimit + b] = static_cast<u8>((stack_va32 >> (b * 8)) & 0xFF);
+                teb_direct[kTeb32OffDeallocationStack + b] = static_cast<u8>((stack_reserve32 >> (b * 8)) & 0xFF);
             }
             auto write_u32 = [&](u64 off, u32 val)
             {
@@ -5205,12 +5343,20 @@ void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
             proc->tls_cb_count = 0;
             for (u32 i = 0; i < Process::kTlsMaxCallbacks; ++i)
                 proc->tls_callbacks[i] = 0;
+#if defined(_MSC_VER)
+            std::atomic_ref<bool>(proc->tls_present).store(false, std::memory_order_release);
+#else
             __atomic_store_n(&proc->tls_present, false, __ATOMIC_RELEASE);
+#endif
         }
         u32 trimmed = existing;
         while (trimmed > 0 && proc->tls_modules[trimmed - 1].active == 0)
             --trimmed;
+#if defined(_MSC_VER)
+        std::atomic_ref<u32>(proc->tls_module_count).store(trimmed, std::memory_order_release);
+#else
         __atomic_store_n(&proc->tls_module_count, trimmed, __ATOMIC_RELEASE);
+#endif
     }
 
     if (proc->as != nullptr)

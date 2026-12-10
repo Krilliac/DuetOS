@@ -162,6 +162,80 @@ inline constexpr u64 kOpDumpContention = 7;
 inline constexpr u64 kOpDumpInputReplay = 8;
 inline constexpr u64 kOpGetSystemDefault = 9;
 inline constexpr u64 kOpSetSystemDefault = 10;
+inline constexpr u64 kOpQueryProcessImagePath = 11;
+
+// Upper bound on caller buffer capacity for kOpQueryProcessImagePath.
+inline constexpr u64 kQueryProcessImagePathMaxCap = 4096;
+
+// True iff `handle` names the calling process itself (NULL or Win32
+// GetCurrentProcess() pseudo-handle (HANDLE)-1).
+inline constexpr bool IsSelfProcessHandle(u64 handle)
+{
+    return handle == 0ULL || handle == static_cast<u64>(-1);
+}
+
+// Format a process's Win32 drive-qualified image path into `out` (always
+// NUL-terminated when `out != nullptr && out_cap > 0`). Returns the full
+// untruncated character count excluding NUL.
+inline u64 FormatProcessImagePath(const char* sxs_dir, const char* name, char* out, u64 out_cap)
+{
+    const char* leaf = (name != nullptr && name[0] != '\0') ? name : "UNKNOWN.EXE";
+    u64 pos = 0;
+    auto emit = [&](char ch)
+    {
+        if (out != nullptr && out_cap > 0 && pos + 1 < out_cap)
+            out[pos] = ch;
+        ++pos;
+    };
+    auto emit_norm = [&](const char* s)
+    {
+        for (u64 i = 0; s[i] != '\0'; ++i)
+            emit(s[i] == '/' ? '\\' : s[i]);
+    };
+
+    const bool has_drive = (leaf[0] != '\0' && leaf[1] == ':');
+    if (has_drive)
+    {
+        emit_norm(leaf);
+    }
+    else if (leaf[0] == '/' || leaf[0] == '\\')
+    {
+        emit('X');
+        emit(':');
+        emit_norm(leaf);
+    }
+    else
+    {
+        emit('X');
+        emit(':');
+        emit('\\');
+        if (sxs_dir != nullptr && sxs_dir[0] != '\0')
+        {
+            u64 start = 0;
+            while (sxs_dir[start] == '/' || sxs_dir[start] == '\\')
+                ++start;
+            u64 end = start;
+            while (sxs_dir[end] != '\0')
+                ++end;
+            while (end > start && (sxs_dir[end - 1] == '/' || sxs_dir[end - 1] == '\\'))
+                --end;
+            if (end > start)
+            {
+                for (u64 i = start; i < end; ++i)
+                    emit(sxs_dir[i] == '/' ? '\\' : sxs_dir[i]);
+                emit('\\');
+            }
+        }
+        emit_norm(leaf);
+    }
+
+    if (out != nullptr && out_cap > 0)
+    {
+        const u64 term = (pos < out_cap - 1) ? pos : (out_cap - 1);
+        out[term] = '\0';
+    }
+    return pos;
+}
 
 // ---------- Per-process record types ----------
 struct FlightRecord

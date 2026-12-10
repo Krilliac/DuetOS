@@ -1,0 +1,988 @@
+#include "i18n/live_ui_hooks.h"
+
+#include "accessibility/screen_reader.h"
+#include "arch/x86_64/serial.h"
+#include "debug/probes.h"
+#include "sync/spinlock.h"
+
+#if !defined(DUETOS_HOST_TEST)
+#include "arch/x86_64/timer.h"
+#include "drivers/video/framebuffer.h"
+#include "drivers/video/sound_cue.h"
+#endif
+
+namespace duetos::i18n
+{
+
+namespace
+{
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define IME_LIVE_NOINLINE __declspec(noinline)
+#else
+#define IME_LIVE_NOINLINE __attribute__((noinline))
+#endif
+
+constexpr u32 kOverlayPadX = 6u;
+constexpr u32 kOverlayPadY = 4u;
+constexpr u32 kOverlayHeaderH = 14u;
+constexpr u32 kOverlayRowH = 12u;
+constexpr u32 kOverlayGapY = 2u;
+constexpr u32 kOverlayMinW = 96u;
+constexpr u32 kOverlayMaxW = 280u;
+constexpr u32 kOverlayGlyphW = 8u;
+
+#if !defined(DUETOS_HOST_TEST)
+constexpr u32 kOverlayBgRgb = 0x00161E2Bu;
+constexpr u32 kOverlayHeaderBgRgb = 0x001E293Bu;
+constexpr u32 kOverlayBorderRgb = 0x0038BDF8u;
+constexpr u32 kOverlaySelBgRgb = 0x001E3A5Fu;
+constexpr u32 kOverlayFgRgb = 0x00E8EDF2u;
+constexpr u32 kOverlaySelFgRgb = 0x00FFFFFFu;
+constexpr u32 kOverlayMutedRgb = 0x0094A3B8u;
+#endif
+
+enum class HwAudioCueArmMode : u8
+{
+    Auto = 0,     // auto-armed once TimerTicks() > 0 (kernel) or always (host test)
+    Armed = 1,    // explicitly armed (e.g. desktop / KbdReaderTask live)
+    Disarmed = 2, // explicitly disarmed
+};
+
+// Leaf spinlock guarding only this TU's cached overlay, narration diagnostics,
+// deferred audio-cue latch, and counters. Never held across calls to
+// GlobalImeInputBridge(), GlobalA11yCompositor(), framebuffer draws, sound
+// cues, or serial writes.
+constinit sync::SpinLock g_live_hooks_lock{};
+constinit ImeOverlayState g_cached_overlay{};
+constinit char g_last_narration[accessibility::kUtteranceTextCap] = {};
+constinit bool g_last_narration_assertive = false;
+constinit UiLiveHookStats g_stats{};
+constinit bool g_suppress_hw_audio_cues = false;
+constinit HwAudioCueArmMode g_hw_audio_arm_mode = HwAudioCueArmMode::Auto;
+constinit u32 g_audio_cue_defer_depth = 0u;
+constinit bool g_pending_audio_cue = false;
+constinit bool g_pending_audio_cue_assertive = false;
+
+bool IsHardwareAudioCueArmedLocked() noexcept
+{
+    if (g_hw_audio_arm_mode == HwAudioCueArmMode::Armed)
+    {
+        return true;
+    }
+    if (g_hw_audio_arm_mode == HwAudioCueArmMode::Disarmed)
+    {
+        return false;
+    }
+#if defined(DUETOS_HOST_TEST)
+    return true;
+#else
+    return arch::TimerTicks() > 0u;
+#endif
+}
+
+bool EmitAudioCueUnlocked(bool assertive)
+{
+#if defined(DUETOS_HOST_TEST)
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    if (g_audio_cue_defer_depth > 0u)
+    {
+        g_pending_audio_cue = true;
+        if (assertive)
+        {
+            g_pending_audio_cue_assertive = true;
+        }
+        return false;
+    }
+    if (g_suppress_hw_audio_cues || !IsHardwareAudioCueArmedLocked())
+    {
+        ++g_stats.audio_cues_suppressed;
+        return false;
+    }
+    ++g_stats.audio_cues_emitted;
+    return true;
+#else
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        if (g_audio_cue_defer_depth > 0u)
+        {
+            g_pending_audio_cue = true;
+            if (assertive)
+            {
+                g_pending_audio_cue_assertive = true;
+            }
+            return false;
+        }
+        if (g_suppress_hw_audio_cues || !IsHardwareAudioCueArmedLocked())
+        {
+            ++g_stats.audio_cues_suppressed;
+            return false;
+        }
+    }
+
+    if (!drivers::video::SoundCueIsEnabled())
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        ++g_stats.audio_cues_suppressed;
+        return false;
+    }
+    if (assertive)
+    {
+        drivers::video::SoundCueChime();
+    }
+    else
+    {
+        drivers::video::SoundCueClick();
+    }
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    ++g_stats.audio_cues_emitted;
+    return true;
+#endif
+}
+
+void CopyStrBounded(char* dst, u32 cap, const char* src) noexcept;
+
+u32 DrainNarrationsCore(bool emit_audio_cue, bool force_defer)
+{
+    auto& comp = accessibility::GlobalA11yCompositor();
+    char buf[accessibility::kUtteranceTextCap] = {};
+    char last_buf[accessibility::kUtteranceTextCap] = {};
+    u32 drained = 0u;
+    bool any_assertive = false;
+    bool last_assertive = false;
+
+    for (u32 step = 0u; step < accessibility::kMaxUtterances; ++step)
+    {
+        bool is_assertive = false;
+        if (!comp.DrainNextNarration(buf, accessibility::kUtteranceTextCap, &is_assertive))
+        {
+            break;
+        }
+        ++drained;
+        CopyStrBounded(last_buf, accessibility::kUtteranceTextCap, buf);
+        if (is_assertive)
+        {
+            any_assertive = true;
+        }
+        last_assertive = is_assertive;
+    }
+
+    if (drained == 0u)
+    {
+        return 0u;
+    }
+
+    bool deferred = false;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        CopyStrBounded(g_last_narration, accessibility::kUtteranceTextCap, last_buf);
+        g_last_narration_assertive = last_assertive;
+        g_stats.narrations_drained += drained;
+        if (force_defer || (emit_audio_cue && g_audio_cue_defer_depth > 0u))
+        {
+            g_pending_audio_cue = true;
+            if (any_assertive)
+            {
+                g_pending_audio_cue_assertive = true;
+            }
+            deferred = true;
+        }
+    }
+
+    if (emit_audio_cue && !deferred)
+    {
+        (void)EmitAudioCueUnlocked(any_assertive);
+    }
+
+    return drained;
+}
+
+// Static scratch buffer for the boot self-test to keep stack frames < 2 KiB.
+constinit ImeOverlayState g_selftest_overlay{};
+
+void CopyStrBounded(char* dst, u32 cap, const char* src) noexcept
+{
+    if (dst == nullptr || cap == 0u)
+    {
+        return;
+    }
+    u32 i = 0u;
+    if (src != nullptr)
+    {
+        while (i + 1u < cap && src[i] != '\0')
+        {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+void AppendStrBounded(char* dst, u32 cap, u32& pos, const char* src) noexcept
+{
+    if (dst == nullptr || src == nullptr || cap == 0u)
+    {
+        return;
+    }
+    u32 i = 0u;
+    while (pos + 1u < cap && src[i] != '\0')
+    {
+        dst[pos++] = src[i++];
+    }
+    dst[pos] = '\0';
+}
+
+void AppendDecBounded(char* dst, u32 cap, u32& pos, u32 val) noexcept
+{
+    char tmp[12] = {};
+    u32 n = 0u;
+    if (val == 0u)
+    {
+        tmp[n++] = '0';
+    }
+    else
+    {
+        while (val > 0u && n < static_cast<u32>(sizeof(tmp)))
+        {
+            tmp[n++] = static_cast<char>('0' + (val % 10u));
+            val /= 10u;
+        }
+    }
+    while (n > 0u && pos + 1u < cap)
+    {
+        dst[pos++] = tmp[--n];
+    }
+    if (cap > 0u)
+    {
+        dst[pos] = '\0';
+    }
+}
+
+u32 Utf8DisplayCells(const char* s) noexcept
+{
+    if (s == nullptr)
+    {
+        return 0u;
+    }
+    u32 cells = 0u;
+    for (u32 i = 0u; s[i] != '\0' && i < 128u; ++i)
+    {
+        const u8 b = static_cast<u8>(s[i]);
+        // Skip UTF-8 continuation bytes (10xxxxxx).
+        if ((b & 0xC0u) == 0x80u)
+        {
+            continue;
+        }
+        cells += (b < 0x80u) ? 1u : 2u;
+    }
+    return cells;
+}
+
+const char* ModeBadgeText(drivers::input::ime::ImeMode mode) noexcept
+{
+    using drivers::input::ime::ImeMode;
+    switch (mode)
+    {
+    case ImeMode::RomajiKana:
+        return "[JP] ";
+    case ImeMode::DeadKeyLatin:
+        return "[DK] ";
+    case ImeMode::DirectAscii:
+    default:
+        return "[IME] ";
+    }
+}
+
+bool StrContainsLocal(const char* haystack, const char* needle) noexcept
+{
+    if (haystack == nullptr || needle == nullptr)
+    {
+        return false;
+    }
+    if (needle[0] == '\0')
+    {
+        return true;
+    }
+    for (u32 h = 0u; haystack[h] != '\0'; ++h)
+    {
+        u32 i = 0u;
+        while (needle[i] != '\0' && haystack[h + i] == needle[i])
+        {
+            ++i;
+        }
+        if (needle[i] == '\0')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool StrEqLocal(const char* a, const char* b) noexcept
+{
+    if (a == nullptr || b == nullptr)
+    {
+        return false;
+    }
+    u32 i = 0u;
+    while (a[i] != '\0' && b[i] != '\0')
+    {
+        if (a[i] != b[i])
+        {
+            return false;
+        }
+        ++i;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+void EmitLiveHooksSelfTestFail(const char* stage)
+{
+    arch::SerialWrite("[ime-a11y-hooks-selftest] FAIL (");
+    arch::SerialWrite(stage);
+    arch::SerialWrite(")\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2208u);
+}
+
+IME_LIVE_NOINLINE bool SelfTestWindowA11yLifecycle()
+{
+    using namespace duetos::accessibility;
+
+    UiResetLiveHooks(true, true);
+
+    UiNotifyWindowOpened(301u, "Notes", 40, 50, 480, 320, 0u);
+    if (GlobalA11yCompositor().WindowCount() != 1u || NodeCount() != 1u)
+    {
+        return false;
+    }
+
+    UiNotifyWindowFocused(301u, 110, 140, 18u, 0u);
+    const u32 root_node = GlobalA11yCompositor().ResolveNode(301u);
+    if (root_node == kInvalidNodeId || GetFocusedNode() != root_node)
+    {
+        return false;
+    }
+
+    ImeFocusTarget target{};
+    if (!GlobalImeInputBridge().GetFocusTarget(0u, &target) || target.window_id != 301u || target.anchor_x != 110 ||
+        target.anchor_y != 140 || target.cursor_height != 18u)
+    {
+        return false;
+    }
+
+    // Focusing an enabled screen-reader window must have drained the focus utterance.
+    char nar[kUtteranceTextCap] = {};
+    bool assertive = true;
+    if (!UiGetLastDrainedNarration(nar, kUtteranceTextCap, &assertive) || assertive || !StrContainsLocal(nar, "Notes"))
+    {
+        return false;
+    }
+
+    UiNotifyWindowClosed(301u);
+    if (GlobalA11yCompositor().WindowCount() != 0u || NodeCount() != 0u)
+    {
+        return false;
+    }
+    if (!GlobalImeInputBridge().GetFocusTarget(0u, &target) || target.window_id != 0u)
+    {
+        return false;
+    }
+    return true;
+}
+
+IME_LIVE_NOINLINE bool SelfTestImeKeyHookAndOverlayLayout()
+{
+    using namespace duetos::accessibility;
+    using namespace duetos::drivers::input::ime;
+
+    UiResetLiveHooks(true, true);
+    UiNotifyWindowOpened(401u, "Editor", 20, 20, 600, 400, 0u);
+    UiNotifyWindowFocused(401u, 120, 200, 16u, 0u);
+
+    if (!ApplySettingsLocaleSelection(0u, "ja-JP", true))
+    {
+        return false;
+    }
+    (void)UiDrainNarrationsToCue(false);
+
+    (void)UiProcessKeyThroughIme(0u, static_cast<u16>('k'), false, &g_selftest_overlay);
+    const ImeResult r_ka = UiProcessKeyThroughIme(0u, static_cast<u16>('a'), false, &g_selftest_overlay);
+    if (r_ka.outcome != ImeOutcome::Composing || !r_ka.consumed || !g_selftest_overlay.visible ||
+        g_selftest_overlay.candidate_count < 3u || !StrEqLocal(g_selftest_overlay.preedit, "\xE3\x81\x8B"))
+    {
+        return false;
+    }
+
+    // Cached overlay snapshot must mirror the live composing overlay.
+    ImeOverlayState cached{};
+    if (!UiGetCachedImeOverlay(&cached) || !cached.visible || cached.window_id != 401u ||
+        cached.candidate_count != g_selftest_overlay.candidate_count)
+    {
+        return false;
+    }
+
+    // Candidate announcement must have been posted and drained cleanly.
+    const u32 drained_comp = UiDrainNarrationsToCue(false);
+    char nar[kUtteranceTextCap] = {};
+    if (drained_comp == 0u || !UiGetLastDrainedNarration(nar, kUtteranceTextCap) || !StrContainsLocal(nar, "IME"))
+    {
+        return false;
+    }
+
+    // Verify overlay rect computation (normal placement + bottom-right clamping/flip).
+    const ImeOverlayRect normal_rect = ComputeImeOverlayRect(1024u, 768u, g_selftest_overlay);
+    if (!normal_rect.valid || normal_rect.x != 120u || normal_rect.y != 220u || normal_rect.x + normal_rect.w > 1024u ||
+        normal_rect.y + normal_rect.h > 768u || normal_rect.visible_candidates != g_selftest_overlay.candidate_count)
+    {
+        return false;
+    }
+
+    ImeOverlayState corner_ov = g_selftest_overlay;
+    corner_ov.anchor_x = 1000;
+    corner_ov.anchor_y = 750;
+    const ImeOverlayRect corner_rect = ComputeImeOverlayRect(1024u, 768u, corner_ov);
+    if (!corner_rect.valid || corner_rect.x + corner_rect.w > 1024u || corner_rect.y + corner_rect.h > 768u ||
+        corner_rect.y + corner_rect.h > 750u)
+    {
+        return false;
+    }
+
+    // Commit via Enter clears the cached overlay and queues a commit announcement.
+    const ImeResult r_commit = UiProcessKeyThroughIme(0u, kImeKeyEnter, false, &g_selftest_overlay);
+    if (r_commit.outcome != ImeOutcome::Committed || !r_commit.consumed || g_selftest_overlay.visible ||
+        !StrEqLocal(r_commit.committed, "\xE3\x81\x8B"))
+    {
+        return false;
+    }
+    if (UiGetCachedImeOverlay(&cached))
+    {
+        return false;
+    }
+
+    const u32 drained_commit = UiDrainNarrationsToCue(false);
+    if (drained_commit == 0u || !UiGetLastDrainedNarration(nar, kUtteranceTextCap) ||
+        !StrContainsLocal(nar, "\xE3\x81\x8B"))
+    {
+        return false;
+    }
+
+    UiNotifyWindowClosed(401u);
+    return NodeCount() == 0u;
+}
+
+} // namespace
+
+drivers::input::ime::ImeResult UiProcessKeyThroughIme(u32 session_id, u16 keycode, bool is_release,
+                                                      ImeOverlayState* out_overlay)
+{
+    using drivers::input::ime::ImeOutcome;
+    using drivers::input::ime::ImeResult;
+
+    auto& bridge = GlobalImeInputBridge();
+    const bool was_composing = bridge.IsSessionComposing(session_id);
+
+    ImeOverlayState snap{};
+    const ImeResult res = bridge.RouteKey(session_id, keycode, is_release, &snap);
+
+    if (out_overlay != nullptr)
+    {
+        *out_overlay = snap;
+    }
+
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        ++g_stats.keys_routed;
+        if (session_id < kMaxLocaleSessions)
+        {
+            g_cached_overlay = snap;
+        }
+        if (res.outcome == ImeOutcome::Composing)
+        {
+            ++g_stats.ime_composing;
+        }
+        else if (res.outcome == ImeOutcome::Committed && was_composing)
+        {
+            ++g_stats.ime_commits;
+        }
+        else if (res.outcome == ImeOutcome::Cancelled)
+        {
+            ++g_stats.ime_cancels;
+        }
+    }
+
+    // Notify screen reader on composition/candidate/commit/cancel transitions
+    // without spamming on idle DirectAscii/DeadKeyLatin pass-through characters.
+    auto& comp = accessibility::GlobalA11yCompositor();
+    if (comp.IsScreenReaderEnabled())
+    {
+        char msg[accessibility::kUtteranceTextCap] = {};
+        u32 pos = 0u;
+        bool should_announce = false;
+
+        if (res.outcome == ImeOutcome::Composing)
+        {
+            if (snap.candidate_count > 0u && snap.selected_candidate < snap.candidate_count)
+            {
+                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "IME candidate ");
+                AppendDecBounded(msg, accessibility::kUtteranceTextCap, pos, snap.selected_candidate + 1u);
+                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "/");
+                AppendDecBounded(msg, accessibility::kUtteranceTextCap, pos, snap.candidate_count);
+                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, ": ");
+                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, snap.candidates[snap.selected_candidate]);
+                should_announce = true;
+            }
+            else if (snap.preedit_len > 0u)
+            {
+                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "IME preedit: ");
+                AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, snap.preedit);
+                should_announce = true;
+            }
+        }
+        else if (res.outcome == ImeOutcome::Committed && was_composing && res.committed_len > 0u)
+        {
+            AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "IME commit: ");
+            AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, res.committed);
+            should_announce = true;
+        }
+        else if (res.outcome == ImeOutcome::Cancelled)
+        {
+            AppendStrBounded(msg, accessibility::kUtteranceTextCap, pos, "IME cancelled");
+            should_announce = true;
+        }
+
+        if (should_announce)
+        {
+            (void)comp.Announce(msg, accessibility::LivePoliteness::Polite);
+        }
+    }
+
+    return res;
+}
+
+void UiNotifyWindowOpened(u32 window_id, const char* title, i32 x, i32 y, i32 w, i32 h, u32 session_id)
+{
+    if (window_id == accessibility::kInvalidWindowId)
+    {
+        return;
+    }
+
+    const u32 uw = (w > 0) ? static_cast<u32>(w) : 0u;
+    const u32 uh = (h > 0) ? static_cast<u32>(h) : 0u;
+    const accessibility::A11yRect bounds{x, y, uw, uh};
+
+    auto& comp = accessibility::GlobalA11yCompositor();
+    if (comp.ResolveNode(window_id) != accessibility::kInvalidNodeId)
+    {
+        (void)comp.SetWindowBounds(window_id, bounds);
+    }
+    else
+    {
+        (void)comp.RegisterWindow(window_id, (title != nullptr) ? title : "", bounds, session_id);
+    }
+
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    ++g_stats.windows_opened;
+}
+
+void UiNotifyWindowFocused(u32 window_id, i32 anchor_x, i32 anchor_y, u32 cursor_h, u32 session_id,
+                           bool emit_audio_cue_now)
+{
+    auto& comp = accessibility::GlobalA11yCompositor();
+    auto& ime = GlobalImeInputBridge();
+
+    if (window_id == accessibility::kInvalidWindowId)
+    {
+        (void)comp.ClearFocus();
+        (void)ime.ClearFocusTarget(session_id);
+    }
+    else
+    {
+        (void)comp.FocusWindow(window_id);
+        (void)ime.SetFocusTarget(session_id, window_id, anchor_x, anchor_y, cursor_h);
+    }
+
+    ImeOverlayState snap{};
+    const bool have_snap = ime.GetOverlayState(session_id, &snap);
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        if (have_snap)
+        {
+            g_cached_overlay = snap;
+        }
+        ++g_stats.windows_focused;
+    }
+
+    if (emit_audio_cue_now)
+    {
+        (void)UiDrainNarrationsToCue(true);
+    }
+    else
+    {
+        (void)UiDrainNarrationsDeferred();
+    }
+}
+
+void UiNotifyWindowClosed(u32 window_id)
+{
+    if (window_id == accessibility::kInvalidWindowId)
+    {
+        return;
+    }
+
+    (void)accessibility::GlobalA11yCompositor().CloseWindow(window_id);
+
+    auto& ime = GlobalImeInputBridge();
+    for (u32 s = 0u; s < kMaxLocaleSessions; ++s)
+    {
+        ImeFocusTarget target{};
+        if (ime.GetFocusTarget(s, &target) && target.window_id == window_id)
+        {
+            (void)ime.ClearFocusTarget(s);
+        }
+    }
+
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    if (g_cached_overlay.window_id == window_id)
+    {
+        g_cached_overlay = ImeOverlayState{};
+    }
+    ++g_stats.windows_closed;
+}
+
+ImeOverlayRect ComputeImeOverlayRect(u32 fb_w, u32 fb_h, const ImeOverlayState& overlay) noexcept
+{
+    ImeOverlayRect out{};
+    if (!overlay.visible || fb_w < 64u || fb_h < 32u)
+    {
+        return out;
+    }
+
+    u32 vis_cands = (overlay.candidate_count <= drivers::input::ime::kMaxCandidates)
+                        ? overlay.candidate_count
+                        : drivers::input::ime::kMaxCandidates;
+
+    const u32 badge_cells = Utf8DisplayCells(ModeBadgeText(overlay.mode));
+    u32 max_cells = badge_cells + Utf8DisplayCells(overlay.preedit);
+    for (u32 i = 0u; i < vis_cands; ++i)
+    {
+        // "N. " prefix (3 ASCII cells) + candidate text cells.
+        const u32 row_cells = 3u + Utf8DisplayCells(overlay.candidates[i]);
+        if (row_cells > max_cells)
+        {
+            max_cells = row_cells;
+        }
+    }
+
+    u32 box_w = max_cells * kOverlayGlyphW + 2u * kOverlayPadX;
+    if (box_w < kOverlayMinW)
+    {
+        box_w = kOverlayMinW;
+    }
+    if (box_w > kOverlayMaxW)
+    {
+        box_w = kOverlayMaxW;
+    }
+    if (box_w > fb_w)
+    {
+        box_w = fb_w;
+    }
+
+    auto compute_height = [](u32 cands) noexcept -> u32 {
+        return kOverlayPadY + kOverlayHeaderH + ((cands > 0u) ? (kOverlayGapY + cands * kOverlayRowH) : 0u) +
+               kOverlayPadY;
+    };
+
+    u32 box_h = compute_height(vis_cands);
+    while (box_h > fb_h && vis_cands > 0u)
+    {
+        --vis_cands;
+        box_h = compute_height(vis_cands);
+    }
+    if (box_h > fb_h)
+    {
+        box_h = fb_h;
+    }
+
+    const i64 max_x = static_cast<i64>(fb_w - box_w);
+    i64 px = static_cast<i64>(overlay.anchor_x);
+    if (px < 0)
+    {
+        px = 0;
+    }
+    else if (px > max_x)
+    {
+        px = max_x;
+    }
+
+    const u32 cursor_h = (overlay.cursor_height > 0u) ? overlay.cursor_height : 16u;
+    const i64 max_y = static_cast<i64>(fb_h - box_h);
+    const i64 below_y = static_cast<i64>(overlay.anchor_y) + static_cast<i64>(cursor_h) + 4;
+    i64 py = 0;
+    if (below_y >= 0 && below_y <= max_y)
+    {
+        py = below_y;
+    }
+    else if (below_y > max_y)
+    {
+        const i64 above_y = static_cast<i64>(overlay.anchor_y) - static_cast<i64>(box_h) - 4;
+        if (above_y >= 0 && above_y <= max_y)
+        {
+            py = above_y;
+        }
+        else
+        {
+            py = (above_y < 0) ? 0 : max_y;
+        }
+    }
+    else
+    {
+        py = 0;
+    }
+
+    out.valid = true;
+    out.x = static_cast<u32>(px);
+    out.y = static_cast<u32>(py);
+    out.w = box_w;
+    out.h = box_h;
+    out.header_h = kOverlayHeaderH;
+    out.row_h = kOverlayRowH;
+    out.visible_candidates = vis_cands;
+    return out;
+}
+
+bool UiRenderImeCandidateOverlay(u32 fb_w, u32 fb_h, const ImeOverlayState& overlay)
+{
+    const ImeOverlayRect r = ComputeImeOverlayRect(fb_w, fb_h, overlay);
+    if (!r.valid)
+    {
+        return false;
+    }
+
+#if !defined(DUETOS_HOST_TEST)
+    if (drivers::video::FramebufferAvailable())
+    {
+        using drivers::video::FramebufferDrawRect;
+        using drivers::video::FramebufferDrawString;
+        using drivers::video::FramebufferFillRect;
+
+        FramebufferFillRect(r.x, r.y, r.w, r.h, kOverlayBgRgb);
+        FramebufferDrawRect(r.x, r.y, r.w, r.h, kOverlayBorderRgb, 1u);
+
+        if (r.w > 2u && r.h > 2u)
+        {
+            const u32 hdr_h = (r.header_h + 2u <= r.h) ? r.header_h : (r.h - 2u);
+            FramebufferFillRect(r.x + 1u, r.y + 1u, r.w - 2u, hdr_h, kOverlayHeaderBgRgb);
+        }
+
+        const u32 max_chars = (r.w > 2u * kOverlayPadX) ? ((r.w - 2u * kOverlayPadX) / kOverlayGlyphW) : 0u;
+        const u32 buf_cap = (max_chars + 1u < 64u) ? (max_chars + 1u) : 64u;
+        if (max_chars > 0u)
+        {
+            char line[64] = {};
+            u32 pos = 0u;
+            AppendStrBounded(line, buf_cap, pos, ModeBadgeText(overlay.mode));
+            AppendStrBounded(line, buf_cap, pos, overlay.preedit);
+            FramebufferDrawString(r.x + kOverlayPadX, r.y + kOverlayPadY, line, kOverlayFgRgb, kOverlayHeaderBgRgb);
+
+            for (u32 i = 0u; i < r.visible_candidates; ++i)
+            {
+                const u32 row_y = r.y + kOverlayPadY + r.header_h + kOverlayGapY + i * r.row_h;
+                if (row_y + 8u > r.y + r.h)
+                {
+                    break;
+                }
+                const bool selected = (i == overlay.selected_candidate);
+                const u32 row_bg = selected ? kOverlaySelBgRgb : kOverlayBgRgb;
+                const u32 row_fg = selected ? kOverlaySelFgRgb : kOverlayMutedRgb;
+                if (selected && r.w > 4u)
+                {
+                    FramebufferFillRect(r.x + 2u, row_y, r.w - 4u, r.row_h, row_bg);
+                }
+
+                pos = 0u;
+                line[0] = '\0';
+                AppendDecBounded(line, buf_cap, pos, i + 1u);
+                AppendStrBounded(line, buf_cap, pos, ". ");
+                AppendStrBounded(line, buf_cap, pos, overlay.candidates[i]);
+                FramebufferDrawString(r.x + kOverlayPadX, row_y + 2u, line, row_fg, row_bg);
+            }
+        }
+    }
+#endif
+
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    ++g_stats.overlays_rendered;
+    return true;
+}
+
+bool UiGetCachedImeOverlay(ImeOverlayState* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    *out = g_cached_overlay;
+    return out->visible;
+}
+
+bool UiRenderCachedImeOverlay(u32 fb_w, u32 fb_h)
+{
+    ImeOverlayState snap{};
+    if (!UiGetCachedImeOverlay(&snap))
+    {
+        return false;
+    }
+    return UiRenderImeCandidateOverlay(fb_w, fb_h, snap);
+}
+
+u32 UiDrainNarrationsToCue(bool emit_audio_cue)
+{
+    return DrainNarrationsCore(emit_audio_cue, false);
+}
+
+u32 UiDrainNarrationsDeferred()
+{
+    return DrainNarrationsCore(false, true);
+}
+
+void UiArmHardwareAudioCues(bool armed)
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    g_hw_audio_arm_mode = armed ? HwAudioCueArmMode::Armed : HwAudioCueArmMode::Disarmed;
+}
+
+bool UiHardwareAudioCuesArmed()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return IsHardwareAudioCueArmedLocked();
+}
+
+void UiEnterAudioCueDefer()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    ++g_audio_cue_defer_depth;
+}
+
+void UiLeaveAudioCueDefer()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    if (g_audio_cue_defer_depth > 0u)
+    {
+        --g_audio_cue_defer_depth;
+    }
+}
+
+bool UiHasPendingAudioCue()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return g_pending_audio_cue;
+}
+
+bool UiFlushPendingAudioCues()
+{
+    bool assertive = false;
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        if (!g_pending_audio_cue || g_audio_cue_defer_depth > 0u)
+        {
+            return false;
+        }
+        assertive = g_pending_audio_cue_assertive;
+        g_pending_audio_cue = false;
+        g_pending_audio_cue_assertive = false;
+    }
+    return EmitAudioCueUnlocked(assertive);
+}
+
+void UiNotifyHidKeyInjected(u32 session_id, u16 keycode, u8 modifiers, bool is_release)
+{
+    (void)session_id;
+    (void)is_release;
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    ++g_stats.hid_keys_injected;
+    g_stats.last_hid_keycode = keycode;
+    g_stats.last_hid_modifiers = modifiers;
+}
+
+bool UiGetLastDrainedNarration(char* out, u32 cap, bool* out_assertive)
+{
+    if (out == nullptr || cap == 0u)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    CopyStrBounded(out, cap, g_last_narration);
+    if (out_assertive != nullptr)
+    {
+        *out_assertive = g_last_narration_assertive;
+    }
+    return g_last_narration[0] != '\0';
+}
+
+UiLiveHookStats UiGetLiveHookStats()
+{
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    return g_stats;
+}
+
+void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
+{
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_cached_overlay = ImeOverlayState{};
+        g_last_narration[0] = '\0';
+        g_last_narration_assertive = false;
+        g_stats = UiLiveHookStats{};
+        g_hw_audio_arm_mode = HwAudioCueArmMode::Auto;
+        g_audio_cue_defer_depth = 0u;
+        g_pending_audio_cue = false;
+        g_pending_audio_cue_assertive = false;
+    }
+
+    if (reset_bridges)
+    {
+        accessibility::GlobalA11yCompositor().Reset(true, screen_reader_enabled);
+        GlobalImeInputBridge().Reset();
+        ResetLocaleState();
+    }
+}
+
+void ImeA11yLiveHooksSelfTest()
+{
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_suppress_hw_audio_cues = true;
+    }
+
+    if (!SelfTestWindowA11yLifecycle())
+    {
+        UiResetLiveHooks(true, false);
+        {
+            sync::SpinLockGuard guard(g_live_hooks_lock);
+            g_suppress_hw_audio_cues = false;
+        }
+        EmitLiveHooksSelfTestFail("window-a11y-lifecycle");
+        return;
+    }
+
+    if (!SelfTestImeKeyHookAndOverlayLayout())
+    {
+        UiResetLiveHooks(true, false);
+        {
+            sync::SpinLockGuard guard(g_live_hooks_lock);
+            g_suppress_hw_audio_cues = false;
+        }
+        EmitLiveHooksSelfTestFail("ime-key-overlay-cue");
+        return;
+    }
+
+    UiResetLiveHooks(true, false);
+    {
+        sync::SpinLockGuard guard(g_live_hooks_lock);
+        g_suppress_hw_audio_cues = false;
+    }
+    arch::SerialWrite("[ime-a11y-hooks-selftest] PASS (ime-key-hook+window-a11y+overlay-rect+narration-cue)\n");
+}
+
+} // namespace duetos::i18n

@@ -1,6 +1,8 @@
 // DuetFS journal — atomic-commit log against torn writes (v5).
 //
-// Layout (lives at JOURNAL_LBA, JOURNAL_BLOCKS blocks long):
+// Layout (lives at the superblock's validated `DiskLayout::journal_lba`
+// — 7 on images <= 4 MiB, shifted further out by each extra CRC-table
+// block on larger images — JOURNAL_BLOCKS blocks long):
 //
 //   block 0    descriptor — magic, state, txn_id, op_count, per-op
 //              (target_lba, payload_crc) pairs, descriptor CRC
@@ -44,35 +46,43 @@
 //     for v5 — every internal caller writes <= 1 metadata block per
 //     mutation).
 
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
-    BLOCK_SIZE, JOURNAL_BLOCKS, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_LBA, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY,
-    MAX_JOURNAL_OPS, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA,
+    DiskLayout, BLOCK_SIZE, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY, MAX_JOURNAL_OPS,
+    SUPERBLOCK_LBA,
 };
 use crate::fs::{FsError, FsResult};
 
-/// Validate that a journal target LBA lies inside the volume and does NOT
-/// overwrite the superblock (already validated before replay), the journal
-/// itself (which would corrupt subsequent replay slots mid-apply), or the
-/// snapshot region.
-pub(crate) fn is_valid_journal_target(target_lba: u32, jlba: u32, total_blocks: u32) -> bool {
-    if target_lba == SUPERBLOCK_LBA || target_lba >= total_blocks {
+/// Validate that a journal target LBA lies inside the volume
+/// (`total_blocks`, already clamped to the device by the caller) and
+/// does NOT overwrite the superblock (already validated before
+/// replay), the journal itself (which would corrupt subsequent replay
+/// slots mid-apply), or the snapshot slot. The journal and snapshot
+/// ranges come from the superblock's validated `DiskLayout`, so they
+/// track the multi-block CRC table's shifting offsets.
+pub(crate) fn is_valid_journal_target(target_lba: u32, layout: &DiskLayout, total_blocks: u32) -> bool {
+    if target_lba == SUPERBLOCK_LBA || target_lba >= total_blocks || target_lba >= layout.total_blocks {
         return false;
     }
-    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
-        return false;
-    };
-    if (jlba..journal_end).contains(&target_lba) {
+    if layout.is_journal_lba(target_lba) {
         return false;
     }
-    if (JOURNAL_LBA..JOURNAL_LBA + JOURNAL_BLOCKS).contains(&target_lba) {
-        return false;
-    }
-    if (SNAPSHOT_LBA..SNAPSHOT_LBA + SNAPSHOT_BLOCKS).contains(&target_lba) {
+    if layout.is_snapshot_lba(target_lba) {
         return false;
     }
     true
+}
+
+/// Volume bound for journal I/O: the layout's `total_blocks`,
+/// clamped to the device, and only if the journal itself fits.
+fn journal_bound<D: BlockDevice + ?Sized>(dev: &D, layout: &DiskLayout) -> Option<u32> {
+    let effective_blocks = layout.total_blocks.min(dev.block_count());
+    let journal_end = layout.journal_lba.checked_add(layout.journal_blocks)?;
+    if layout.journal_blocks as usize != MAX_JOURNAL_OPS + 1 || journal_end > effective_blocks {
+        return None;
+    }
+    Some(effective_blocks)
 }
 
 #[repr(C)]
@@ -106,8 +116,8 @@ impl JournalDescriptor {
 }
 
 fn read_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<JournalDescriptor> {
-    let mut block = [0u8; BLOCK_SIZE];
-    dev.read_block(jlba, &mut block).map_err(|_| FsError::Io)?;
+    let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+    dev.read_block(jlba, &mut *block).map_err(|_| FsError::Io)?;
     let mut d = JournalDescriptor::empty();
     let raw = unsafe {
         core::slice::from_raw_parts_mut(
@@ -120,7 +130,7 @@ fn read_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<
 }
 
 fn write_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, d: &JournalDescriptor) -> FsResult<()> {
-    let mut block = [0u8; BLOCK_SIZE];
+    let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     let raw = unsafe {
         core::slice::from_raw_parts(
             (d as *const JournalDescriptor) as *const u8,
@@ -128,7 +138,7 @@ fn write_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, d: &Journal
         )
     };
     block[..raw.len()].copy_from_slice(raw);
-    dev.write_block(jlba, &block).map_err(|_| FsError::Io)
+    dev.write_block(jlba, &*block).map_err(|_| FsError::Io)
 }
 
 fn compute_descriptor_crc(d: &JournalDescriptor) -> u32 {
@@ -143,27 +153,30 @@ fn compute_descriptor_crc(d: &JournalDescriptor) -> u32 {
     crc32(raw)
 }
 
-/// Apply `ops` atomically through the journal at `jlba` (length
-/// `JOURNAL_BLOCKS`). On a successful return every target LBA holds
-/// its new payload. On error, target LBAs may be in any state but
-/// `replay` on next mount restores invariants.
-pub fn apply<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, txn_id: u32, ops: &[(u32, &[u8])]) -> FsResult<()> {
+/// Apply `ops` atomically through the journal described by `layout`
+/// (`layout.journal_lba`, `JOURNAL_BLOCKS` long). On a successful
+/// return every target LBA holds its new payload. On error, target
+/// LBAs may be in any state but `replay` on next mount restores
+/// invariants.
+pub fn apply<D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    layout: &DiskLayout,
+    txn_id: u32,
+    ops: &[(u32, &[u8])],
+) -> FsResult<()> {
     if ops.is_empty() {
         return Ok(());
     }
     if ops.len() > MAX_JOURNAL_OPS {
         return Err(FsError::Invalid);
     }
-    let total_blocks = dev.block_count();
-    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+    let Some(total_blocks) = journal_bound(dev, layout) else {
         return Err(FsError::Invalid);
     };
-    if journal_end > total_blocks {
-        return Err(FsError::Invalid);
-    }
+    let jlba = layout.journal_lba;
     // Validate every target and payload length before touching disk.
     for (target, payload) in ops.iter() {
-        if payload.len() != BLOCK_SIZE || !is_valid_journal_target(*target, jlba, total_blocks) {
+        if payload.len() != BLOCK_SIZE || !is_valid_journal_target(*target, layout, total_blocks) {
             return Err(FsError::Invalid);
         }
     }
@@ -186,11 +199,11 @@ pub fn apply<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, txn_id: u32, ops: 
     d.descriptor_crc = compute_descriptor_crc(&d);
     write_descriptor(dev, jlba, &d)?;
     // 3. Apply payloads to their target LBAs.
-    let mut buf = [0u8; BLOCK_SIZE];
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     for (i, target_lba) in targets.iter().copied().enumerate().take(ops.len()) {
         let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
-        dev.write_block(target_lba, &buf).map_err(|_| FsError::Io)?;
+        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
+        dev.write_block(target_lba, &*buf).map_err(|_| FsError::Io)?;
     }
     // 4. Clear.
     let cleared = JournalDescriptor::empty();
@@ -201,7 +214,11 @@ pub fn apply<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, txn_id: u32, ops: 
 /// Replay any committed-but-unfinished transaction. Called from
 /// Fs::open. Returns the next txn_id to issue (one past the
 /// committed one, or 1 if the journal was empty).
-pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, total_blocks: u32) -> FsResult<u32> {
+pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, layout: &DiskLayout) -> FsResult<u32> {
+    let jlba = layout.journal_lba;
+    if journal_bound(dev, layout).is_none() {
+        return Err(FsError::Corrupt);
+    }
     let d = read_descriptor(dev, jlba)?;
     if d.magic != JOURNAL_DESCRIPTOR_MAGIC || d.state != JOURNAL_STATE_COMMITTED {
         // EMPTY or unrecognised — sanitise to EMPTY and pick a txn_id
@@ -226,24 +243,20 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, total_blocks: u32
     if (d.op_count as usize) > MAX_JOURNAL_OPS {
         return Err(FsError::Corrupt);
     }
-    let effective_blocks = total_blocks.min(dev.block_count());
-    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+    let Some(effective_blocks) = journal_bound(dev, layout) else {
         return Err(FsError::Corrupt);
     };
-    if journal_end > effective_blocks {
-        return Err(FsError::Corrupt);
-    }
     // Verify EVERY target LBA and payload CRC before applying ANY write so a
     // hostile committed descriptor can never overwrite the superblock, the
     // journal itself, the snapshot slot, or out-of-range blocks.
-    let mut buf = [0u8; BLOCK_SIZE];
+    let mut buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
     for i in 0..d.op_count as usize {
-        if !is_valid_journal_target(d.targets[i], jlba, effective_blocks) {
+        if !is_valid_journal_target(d.targets[i], layout, effective_blocks) {
             return Err(FsError::Corrupt);
         }
         let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
-        if crc32(&buf) != d.payload_crcs[i] {
+        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
+        if crc32(&*buf) != d.payload_crcs[i] {
             // Torn payload — abort replay; leave descriptor as
             // COMMITTED so fsck (or a subsequent mount with intact
             // payloads) can finish the apply.
@@ -253,8 +266,8 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, total_blocks: u32
     // Apply.
     for i in 0..d.op_count as usize {
         let slot_lba = jlba + 1 + i as u32;
-        dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
-        dev.write_block(d.targets[i], &buf).map_err(|_| FsError::Io)?;
+        dev.read_block(slot_lba, &mut *buf).map_err(|_| FsError::Io)?;
+        dev.write_block(d.targets[i], &*buf).map_err(|_| FsError::Io)?;
     }
     // Clear.
     let cleared = JournalDescriptor::empty();
@@ -276,22 +289,19 @@ pub fn peek_descriptor<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsRes
 /// production path.
 pub fn inject_committed_for_test<D: BlockDevice + ?Sized>(
     dev: &mut D,
-    jlba: u32,
+    layout: &DiskLayout,
     txn_id: u32,
     ops: &[(u32, &[u8])],
 ) -> FsResult<()> {
     if ops.is_empty() || ops.len() > MAX_JOURNAL_OPS {
         return Err(FsError::Invalid);
     }
-    let total_blocks = dev.block_count();
-    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+    let Some(total_blocks) = journal_bound(dev, layout) else {
         return Err(FsError::Invalid);
     };
-    if journal_end > total_blocks {
-        return Err(FsError::Invalid);
-    }
+    let jlba = layout.journal_lba;
     for (target, payload) in ops.iter() {
-        if payload.len() != BLOCK_SIZE || !is_valid_journal_target(*target, jlba, total_blocks) {
+        if payload.len() != BLOCK_SIZE || !is_valid_journal_target(*target, layout, total_blocks) {
             return Err(FsError::Invalid);
         }
     }

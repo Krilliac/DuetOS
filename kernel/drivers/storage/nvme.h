@@ -1,5 +1,8 @@
 #pragma once
 
+#include "drivers/storage/nvme_ns.h"
+#include "drivers/storage/nvme_quirks.h"
+#include "power/suspend.h"
 #include "util/types.h"
 
 /*
@@ -73,13 +76,19 @@
 namespace duetos::drivers::storage
 {
 
-/// Discover and bring up the first NVMe controller on the PCI
-/// bus. Registers the controller's namespace 1 as a block device
-/// on success. Logs one banner line per phase so boot-log grep
-/// can follow progress. No-op when no NVMe controller exists.
-/// Idempotent: returns early when the controller is already
-/// online (the fault-domain restart path runs Teardown first).
+/// Discover and bring up up to `kMaxNvmeControllers` (4) NVMe controllers
+/// on the PCI bus. Registers each controller's active namespaces as block
+/// devices (`nvme0n1..n8`, `nvme1n1..n8`, ...). Logs one banner line per
+/// phase so boot-log grep can follow progress. No-op when no NVMe
+/// controller exists. Idempotent: returns early when already initialized
+/// (the fault-domain restart path runs Teardown first).
 void NvmeInit();
+
+/// Global fail-closed write lock (`no-disk-write=1` cmdline safety).
+/// When enabled, refuses all NVMe block writes, discards, and panic-time
+/// crash-dump / fix-journal disk writes with zero hardware commands issued.
+void NvmeSetNoDiskWrite(bool enable);
+bool NvmeNoDiskWriteEnabled();
 
 /// Free the controller's DMA-backed queues, staging buffer, and
 /// PRP list, then reset every cached field so a subsequent
@@ -88,6 +97,14 @@ void NvmeInit();
 /// framebuffer document for their MMIO mappings + block
 /// handles). Idempotent.
 void NvmeTeardown();
+
+/// S3 suspend hooks. Prepare refuses when any I/O is in flight; otherwise
+/// disables CC.EN (waiting for CSTS.RDY=0), masks MSI-X, and clears PCI BME
+/// while retaining mapped MMIO and DMA queue/staging buffers. Resume
+/// re-programs the controller over existing MMIO/DMA buffers without calling
+/// `mm::MapMmio` or allocating frames.
+::duetos::power::SuspendVerdict NvmeSuspendPrepare();
+void NvmeSuspendResume();
 
 /// Boot-time self-test: if an NVMe block device exists, reads
 /// LBA 0 and asserts the first 8 bytes match the marker
@@ -104,6 +121,60 @@ void NvmeSelfTest();
 /// within one beat instead of only at the next I/O. Silent when the
 /// controller is healthy.
 void NvmeHealthPoll();
+
+// -------------------------------------------------------------
+// Live hot-unplug detach + re-attach recovery (Wave 19).
+// -------------------------------------------------------------
+
+inline constexpr u32 kNvmeMmioGone = 0xFFFFFFFFu;
+inline constexpr u32 kNvmeCstsReady = 1u << 0;
+inline constexpr u32 kNvmeCstsCfs = 1u << 1;
+
+enum class NvmeHotplugAction : u8
+{
+    None = 0,
+    Detach,
+    Reattach,
+};
+
+/// True when a freshly read CSTS register indicates surprise-removal
+/// (all-ones MMIO decode) or Controller Fatal Status (CFS).
+constexpr bool NvmeCstsIsGone(u32 csts)
+{
+    return csts == kNvmeMmioGone || (csts & kNvmeCstsCfs) != 0u;
+}
+
+/// Pure transition classifier for NVMe hot-unplug / hot-reattach polling.
+/// `pending_detach` covers mid-I/O surprise removal where `SubmitAndWait`
+/// latched `online = false` while holding a queue lock and deferred full
+/// detach + block-handle teardown to the hotplug poll.
+constexpr NvmeHotplugAction NvmeEvaluateHotplugTransition(bool was_online, bool was_detached, u32 csts,
+                                                          bool pending_detach = false)
+{
+    if (pending_detach)
+        return NvmeHotplugAction::Detach;
+    if (was_online && NvmeCstsIsGone(csts))
+        return NvmeHotplugAction::Detach;
+    if (!was_online && was_detached && !NvmeCstsIsGone(csts))
+        return NvmeHotplugAction::Reattach;
+    return NvmeHotplugAction::None;
+}
+
+/// Cleanly detach the NVMe controller: drain in-flight I/O, quiesce CC.EN
+/// when MMIO is decoded, mask MSI-X, and unregister all active `nvme0n1..nK`
+/// block handles without leaking MMIO or crashing in-flight callers.
+/// Idempotent: returns false if already detached and offline.
+bool NvmeHandleDetach();
+
+/// Re-attach a detached NVMe controller: restore PCI BAR0/BME, reset CC.EN,
+/// reprogram admin queues over existing DMA pages, re-run Identify Controller
+/// + CNS=0x02 Active Namespace List, recreate I/O SQ/CQ, and re-register
+/// `nvme0n1..nK` block handles. Preserves S3 zero-MapMmio/zero-KMalloc caches.
+bool NvmeReattach();
+
+/// Live hotplug poll: detaches on surprise-removal/CFS and attempts clean
+/// re-attach once a detached controller returns valid non-CFS CSTS.
+void NvmeHotplugPoll();
 
 /// Translate an NVMe status-code-type / status-code pair into a
 /// short human-readable name. SCT 0 = Generic Command Status,
@@ -153,12 +224,66 @@ inline constexpr u64 kNvmeDumpReservedSectors = 8192; // 4 MiB at 512B sectors
 /// NvmePanicWriteDump.
 bool NvmeAvailable();
 
-/// Sector size of namespace 1 (512 or 4096 in v0). 0 if no
-/// namespace.
+/// Block-layer handle for the primary namespace (index 0 / nvme0n1).
+/// Returns kBlockHandleInvalid (0xFFFFFFFFu) when offline or no namespace.
+u32 NvmeBlockHandle();
+
+/// Sector size of namespace 0 (512..4096). 0 if no namespace.
 u32 NvmeNamespaceSectorSize();
 
-/// Sector count of namespace 1. 0 if no namespace.
+/// Sector count of namespace 0. 0 if no namespace.
 u64 NvmeNamespaceSectorCount();
+
+/// Number of active namespaces enumerated and registered (0..kNvmeMaxNamespaces).
+u32 NvmeNamespaceCount();
+
+/// Read-only descriptor for active namespace slot `idx` (0 .. NvmeNamespaceCount()-1).
+/// Returns nullptr when offline or `idx` is out of range.
+const NvmeNamespaceDesc* NvmeNamespaceInfo(u32 idx);
+
+/// Block-layer handle for active namespace slot `idx` (0 .. NvmeNamespaceCount()-1).
+/// Returns kBlockHandleInvalid (0xFFFFFFFFu) when offline or `idx` is out of range.
+u32 NvmeBlockHandleAt(u32 idx);
+
+// -------------------------------------------------------------
+// Multi-controller (0 .. kMaxNvmeControllers-1) & telemetry surface (Wave 23).
+// -------------------------------------------------------------
+
+/// Number of discovered NVMe controllers tracked by the driver (0..kMaxNvmeControllers).
+u32 NvmeControllerCount();
+
+/// True iff controller slot `ctrl_idx` is currently online.
+bool NvmeControllerOnline(u32 ctrl_idx);
+
+/// Number of active namespaces on controller `ctrl_idx`.
+u32 NvmeControllerNamespaceCount(u32 ctrl_idx);
+
+/// Read-only descriptor for namespace `ns_idx` on controller `ctrl_idx`.
+const NvmeNamespaceDesc* NvmeControllerNamespaceInfo(u32 ctrl_idx, u32 ns_idx);
+
+/// Block-layer handle for namespace `ns_idx` on controller `ctrl_idx`.
+u32 NvmeControllerBlockHandleAt(u32 ctrl_idx, u32 ns_idx);
+
+/// Read-only Identify Controller capability snapshot (HMB/APST/MDTS/SANICAP/VWC)
+/// for controller `ctrl_idx`, or nullptr if out of range / not initialized.
+const NvmeControllerCaps* NvmeControllerCapsInfo(u32 ctrl_idx);
+
+/// Read-only CMB (Controller Memory Buffer) decode for controller `ctrl_idx`,
+/// or nullptr if out of range / not initialized.
+const NvmeCmbInfo* NvmeControllerCmbInfo(u32 ctrl_idx);
+
+/// Issue a read-only Admin `Get Log Page` (LID 0x02 SMART/Health Information)
+/// command against controller `ctrl_idx` and decode into `*out`. Returns true
+/// on success; safe to call on any online controller (returns false when
+/// offline, out of range, or unsupported).
+bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out);
+
+/// Issue a multi-range NVM Dataset Management / TRIM (Opcode 0x09, AD=1)
+/// command against namespace slot `ns_idx` on controller `ctrl_idx`.
+/// Strictly refuses with zero hardware commands issued when `no-disk-write` /
+/// `BootNoDiskWrite()` is active, controller/namespace is offline, or any range
+/// overflows namespace capacity.
+bool NvmeSubmitDsmTrim(u32 ctrl_idx, u32 ns_idx, const NvmeDsmRange* ranges, u32 range_count);
 
 /// First LBA of the reserved crash-dump region — the start of the
 /// DuetOS-owned kDuetCrashDumpTypeGuid partition, bounds-checked sane.

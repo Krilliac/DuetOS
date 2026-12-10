@@ -28,6 +28,7 @@ typedef unsigned int size_t;
 #define SYS_FILE_FSTAT 24
 #define SYS_FILE_WRITE 43
 #define SYS_FILE_CREATE 44
+#define SYS_FILE_TRUNCATE 232
 
 /* Defined in msvcrt_32.c. */
 extern struct _msvcrt_iobuf _iob[3];
@@ -73,12 +74,20 @@ __declspec(dllexport) void* fopen(const char* path, const char* mode)
     }
     else if (mode_kind == MSVCRT32_MODE_WRITE)
     {
-        /* GAP: no truncation primitive — opening an existing file with "w"
-         * preserves old trailing bytes beyond what is overwritten, matching
-         * kernel32_32::CreateFileA(CREATE_ALWAYS). */
+        /* "w" truncates: create the file if it is new, otherwise open the
+         * existing one and cut it to zero length (SYS_FILE_TRUNCATE) so no
+         * old trailing bytes survive. A file that cannot be truncated
+         * (read-only backing) fails the fopen, as on Windows. */
         h = (unsigned)duet_syscall4(SYS_FILE_CREATE, (unsigned)(unsigned long)norm, (unsigned)len, 0u, 0u);
         if (!msvcrt32_is_file_handle(h))
+        {
             h = (unsigned)duet_syscall2(SYS_FILE_OPEN, (unsigned)(unsigned long)norm, (unsigned)len);
+            if (msvcrt32_is_file_handle(h) && duet_syscall2(SYS_FILE_TRUNCATE, h, 0u) != 0)
+            {
+                (void)duet_syscall1(SYS_FILE_CLOSE, h);
+                return (void*)0;
+            }
+        }
     }
     else
     {

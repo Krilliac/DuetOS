@@ -19,6 +19,8 @@
 typedef unsigned long long size_t;
 typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16, 16 bits */
 
+#include "msvcrt_exc.h"
+
 /* Clang recognises a subset of the str* builtins but not every
  * wcs* name (wcscpy / wcschr aren't in its builtin list). Only
  * list the names clang actually knows; -fno-builtin on the
@@ -1279,7 +1281,145 @@ static int msvcrt_fmt_int(char* tmp, unsigned long long v, int base, int upper)
 #define va_end __builtin_va_end
 #define va_arg_ptr(ap, type) (__builtin_va_arg(ap, type))
 
-static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
+/* Emit one Unicode scalar as UTF-8. The wide printf family formats into
+ * a narrow UTF-8 scratch buffer (see msvcrt_vfmt_ex with wide=1) and
+ * msvcrt_utf8_to_utf16 widens the result, so every UTF-16 argument
+ * survives the round trip. */
+static void msvcrt_emit_utf8(char* buf, size_t cap, size_t* pos, unsigned cp)
+{
+    if (cp < 0x80u)
+    {
+        msvcrt_emit_char(buf, cap, pos, (char)cp);
+    }
+    else if (cp < 0x800u)
+    {
+        msvcrt_emit_char(buf, cap, pos, (char)(0xC0u | (cp >> 6)));
+        msvcrt_emit_char(buf, cap, pos, (char)(0x80u | (cp & 0x3Fu)));
+    }
+    else if (cp < 0x10000u)
+    {
+        msvcrt_emit_char(buf, cap, pos, (char)(0xE0u | (cp >> 12)));
+        msvcrt_emit_char(buf, cap, pos, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        msvcrt_emit_char(buf, cap, pos, (char)(0x80u | (cp & 0x3Fu)));
+    }
+    else
+    {
+        msvcrt_emit_char(buf, cap, pos, (char)(0xF0u | (cp >> 18)));
+        msvcrt_emit_char(buf, cap, pos, (char)(0x80u | ((cp >> 12) & 0x3Fu)));
+        msvcrt_emit_char(buf, cap, pos, (char)(0x80u | ((cp >> 6) & 0x3Fu)));
+        msvcrt_emit_char(buf, cap, pos, (char)(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+/* Decode the UTF-16 scalar at s (s[0] != 0). Returns the units consumed
+ * (1 or 2); a lone surrogate decodes to U+FFFD. */
+static int msvcrt_utf16_next(const wchar_t16* s, unsigned* cp)
+{
+    const unsigned u = s[0];
+    if (u >= 0xD800u && u <= 0xDBFFu && s[1] >= 0xDC00u && s[1] <= 0xDFFFu)
+    {
+        *cp = 0x10000u + ((u - 0xD800u) << 10) + (unsigned)(s[1] - 0xDC00u);
+        return 2;
+    }
+    *cp = (u >= 0xD800u && u <= 0xDFFFu) ? 0xFFFDu : u;
+    return 1;
+}
+
+/* Narrow a UTF-16 format string to UTF-8 (NUL-terminated, truncated at
+ * a whole-character boundary to fit `cap` bytes). */
+static void msvcrt_wfmt_to_utf8(const wchar_t16* wfmt, char* out, size_t cap)
+{
+    size_t pos = 0;
+    size_t wi = 0;
+    while (wfmt[wi])
+    {
+        unsigned cp;
+        const int units = msvcrt_utf16_next(wfmt + wi, &cp);
+        size_t need = 4;
+        if (cp < 0x80u)
+            need = 1;
+        else if (cp < 0x800u)
+            need = 2;
+        else if (cp < 0x10000u)
+            need = 3;
+        if (pos + need + 1 > cap)
+            break;
+        size_t scratch = 0;
+        char tmp[4];
+        msvcrt_emit_utf8(tmp, sizeof(tmp) + 1, &scratch, cp);
+        for (size_t k = 0; k < need; ++k)
+            out[pos++] = tmp[k];
+        wi += (size_t)units;
+    }
+    out[pos] = 0;
+}
+
+/* Widen UTF-8 produced by the wide formatter into UTF-16. Writes at
+ * most cap-1 units plus a NUL, never splits a surrogate pair, drops a
+ * truncated trailing sequence, and returns the units written. */
+static size_t msvcrt_utf8_to_utf16(const char* s, size_t n, wchar_t16* out, size_t cap)
+{
+    size_t o = 0;
+    size_t i = 0;
+    while (i < n && cap > 0)
+    {
+        const unsigned b0 = (unsigned char)s[i];
+        unsigned cp = b0;
+        size_t len = 1;
+        if (b0 >= 0xF0u)
+        {
+            len = 4;
+            cp = b0 & 0x07u;
+        }
+        else if (b0 >= 0xE0u)
+        {
+            len = 3;
+            cp = b0 & 0x0Fu;
+        }
+        else if (b0 >= 0xC0u)
+        {
+            len = 2;
+            cp = b0 & 0x1Fu;
+        }
+        if (i + len > n)
+            break;
+        for (size_t k = 1; k < len; ++k)
+            cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3Fu);
+        const size_t units = cp >= 0x10000u ? 2 : 1;
+        if (o + units + 1 > cap)
+            break;
+        if (units == 2)
+        {
+            cp -= 0x10000u;
+            out[o++] = (wchar_t16)(0xD800u + (cp >> 10));
+            out[o++] = (wchar_t16)(0xDC00u + (cp & 0x3FFu));
+        }
+        else
+        {
+            out[o++] = (wchar_t16)cp;
+        }
+        i += len;
+    }
+    if (cap > 0)
+        out[o] = 0;
+    return o;
+}
+
+/* Narrow-argument byte in the wide formatter: bytes >= 0x80 are
+ * Latin-1 / ACP characters, so they widen to U+0080..U+00FF. In the
+ * narrow formatter the byte passes through untouched. */
+static void msvcrt_emit_arg_byte(char* buf, size_t cap, size_t* pos, char c, int wide)
+{
+    if (wide && (unsigned char)c >= 0x80u)
+        msvcrt_emit_utf8(buf, cap, pos, (unsigned char)c);
+    else
+        msvcrt_emit_char(buf, cap, pos, c);
+}
+
+/* wide == 0: narrow printf semantics (%s = char*, %ls / %S = wchar_t16*).
+ * wide == 1: wide printf semantics for the UTF-8 scratch pass (%s / %ls /
+ * %c are UTF-16 arguments, %hs / %S / %C are narrow). */
+static int msvcrt_vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide)
 {
     size_t pos = 0;
     while (*fmt)
@@ -1335,7 +1475,24 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
             }
         }
         int mod = 0; /* 0=int, 1=long, 2=long long, 3=size_t */
-        if (*fmt == 'I')
+        int hflag = 0;
+        int wflag = 0;
+        if (*fmt == 'h')
+        {
+            hflag = 1;
+            ++fmt;
+            if (*fmt == 'h')
+            {
+                hflag = 2;
+                ++fmt;
+            }
+        }
+        else if (*fmt == 'w')
+        {
+            wflag = 1;
+            ++fmt;
+        }
+        else if (*fmt == 'I')
         {
             ++fmt;
             if (fmt[0] == '6' && fmt[1] == '4')
@@ -1375,17 +1532,61 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
         switch (spec)
         {
         case 'c':
+        case 'C':
         {
-            char c = (char)va_arg_ptr(ap, int);
+            /* Argument is UTF-16 for %lc / %wc, and for the plain %c
+             * of the wide family; %C and %hc flip the default. */
+            int arg_wide = (spec == 'C') ? !wide : wide;
+            if (mod == 1 || wflag)
+                arg_wide = 1;
+            if (hflag)
+                arg_wide = 0;
+            const int raw = va_arg_ptr(ap, int);
             if (!left)
                 msvcrt_emit_pad(buf, cap, &pos, width, 1, pad);
-            msvcrt_emit_char(buf, cap, &pos, c);
+            if (arg_wide)
+                msvcrt_emit_utf8(buf, cap, &pos, (unsigned)(wchar_t16)raw);
+            else
+                msvcrt_emit_arg_byte(buf, cap, &pos, (char)raw, wide);
             if (left)
                 msvcrt_emit_pad(buf, cap, &pos, width, 1, ' ');
             break;
         }
         case 's':
+        case 'S':
         {
+            int arg_wide = (spec == 'S') ? !wide : wide;
+            if (mod == 1 || wflag)
+                arg_wide = 1;
+            if (hflag)
+                arg_wide = 0;
+            if (arg_wide)
+            {
+                const wchar_t16* ws = va_arg_ptr(ap, const wchar_t16*);
+                static const wchar_t16 kNullW[] = {'(', 'n', 'u', 'l', 'l', ')', 0};
+                if (!ws)
+                    ws = kNullW;
+                /* Width and precision count characters, not UTF-16 units. */
+                size_t units = 0;
+                int nch = 0;
+                while (ws[units] && (prec < 0 || nch < prec))
+                {
+                    unsigned cp;
+                    units += (size_t)msvcrt_utf16_next(ws + units, &cp);
+                    ++nch;
+                }
+                if (!left)
+                    msvcrt_emit_pad(buf, cap, &pos, width, nch, pad);
+                for (size_t u = 0; u < units;)
+                {
+                    unsigned cp;
+                    u += (size_t)msvcrt_utf16_next(ws + u, &cp);
+                    msvcrt_emit_utf8(buf, cap, &pos, cp);
+                }
+                if (left)
+                    msvcrt_emit_pad(buf, cap, &pos, width, nch, ' ');
+                break;
+            }
             const char* s = va_arg_ptr(ap, const char*);
             if (!s)
                 s = "(null)";
@@ -1394,7 +1595,8 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
                 ++n;
             if (!left)
                 msvcrt_emit_pad(buf, cap, &pos, width, (int)n, pad);
-            msvcrt_emit_str(buf, cap, &pos, s, n);
+            for (size_t k = 0; k < n; ++k)
+                msvcrt_emit_arg_byte(buf, cap, &pos, s[k], wide);
             if (left)
                 msvcrt_emit_pad(buf, cap, &pos, width, (int)n, ' ');
             break;
@@ -1411,6 +1613,10 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
                 v = va_arg_ptr(ap, long);
             else
                 v = va_arg_ptr(ap, int);
+            if (hflag == 1)
+                v = (short)v;
+            else if (hflag == 2)
+                v = (signed char)v;
             int neg = 0;
             unsigned long long u;
             if (v < 0)
@@ -1442,6 +1648,10 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
                 v = va_arg_ptr(ap, unsigned long);
             else
                 v = va_arg_ptr(ap, unsigned int);
+            if (hflag == 1)
+                v = (unsigned short)v;
+            else if (hflag == 2)
+                v = (unsigned char)v;
             int base = (spec == 'u') ? 10 : 16;
             int upper = (spec == 'X');
             int n = msvcrt_fmt_int(tmp, v, base, upper);
@@ -1473,6 +1683,159 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
     return (int)pos;
 }
 
+static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
+{
+    return msvcrt_vfmt_ex(buf, cap, fmt, ap, 0);
+}
+
+/* ------------------------------------------------------------------
+ * Uncapped formatting for the stream / wide printf family.
+ *
+ * The formatter counts the full length even when it truncates, so a
+ * call formats into the caller's stack scratch first; output that does
+ * not fit is formatted again, from a va_copy, into an exact-size
+ * SYS_HEAP_ALLOC block. Console output then goes out in
+ * MSVCRT_WRITE_CHUNK pieces. Nothing is truncated; only a failed
+ * allocation (reported as -1, with the stack prefix still written)
+ * limits a call. Ownership: the heap block belongs to the MsvcrtText
+ * and is freed by msvcrt_text_release.
+ * ------------------------------------------------------------------ */
+
+#define MSVCRT_WRITE_CHUNK 4096u
+
+typedef struct
+{
+    char* p;
+    int n;    /* bytes in p (excluding NUL); -1 when the full text could not be produced */
+    int heap; /* p came from msvcrt_scratch_alloc */
+} MsvcrtText;
+
+static void* msvcrt_scratch_alloc(size_t n)
+{
+    long long p;
+    __asm__ volatile("int $0x80" : "=a"(p) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)n) : "memory");
+    return (void*)p;
+}
+
+static void msvcrt_scratch_free(void* p)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
+                     : "memory");
+}
+
+static void msvcrt_text_release(MsvcrtText* t)
+{
+    if (t->heap && t->p)
+        msvcrt_scratch_free(t->p);
+    t->p = (char*)0;
+    t->heap = 0;
+}
+
+static MsvcrtText msvcrt_vfmt_full(char* stack, size_t cap, const char* fmt, va_list ap, int wide)
+{
+    MsvcrtText t;
+    va_list again;
+    __builtin_va_copy(again, ap);
+    const int n = msvcrt_vfmt_ex(stack, cap, fmt, ap, wide);
+    t.p = stack;
+    t.n = n;
+    t.heap = 0;
+    if (n < 0 || (size_t)n < cap)
+    {
+        /* Fits, or the text is longer than INT_MAX (msvcrt_vfmt_ex's
+         * byte count wrapped negative): never size a buffer from that
+         * count, where (size_t)n + 1 would wrap too. The stack holds the
+         * first cap-1 bytes, as on an allocation failure. */
+        if (n < 0)
+            t.n = -1;
+        va_end(again);
+        return t;
+    }
+    char* big = (char*)msvcrt_scratch_alloc((size_t)n + 1u);
+    if (!big)
+    {
+        va_end(again);
+        t.n = -1; /* stack holds the first cap-1 bytes */
+        return t;
+    }
+    (void)msvcrt_vfmt_ex(big, (size_t)n + 1u, fmt, again, wide);
+    va_end(again);
+    t.p = big;
+    t.heap = 1;
+    return t;
+}
+
+/* UTF-8 bytes the narrowed form of `wfmt` needs (excluding the NUL). */
+static size_t msvcrt_wfmt_utf8_len(const wchar_t16* wfmt)
+{
+    size_t bytes = 0;
+    size_t wi = 0;
+    while (wfmt[wi])
+    {
+        unsigned cp;
+        wi += (size_t)msvcrt_utf16_next(wfmt + wi, &cp);
+        bytes += (cp < 0x80u) ? 1u : (cp < 0x800u) ? 2u : (cp < 0x10000u) ? 3u : 4u;
+    }
+    return bytes;
+}
+
+/* Narrow a whole wide format: into `stack` when it fits, else into a
+ * heap block (t.heap). t.n == -1 when the allocation failed (the stack
+ * copy is then the truncated prefix). */
+static MsvcrtText msvcrt_wfmt_full(const wchar_t16* wfmt, char* stack, size_t cap)
+{
+    MsvcrtText t;
+    const size_t need = msvcrt_wfmt_utf8_len(wfmt) + 1u;
+    t.p = stack;
+    t.heap = 0;
+    t.n = 0;
+    if (need > cap)
+    {
+        char* big = (char*)msvcrt_scratch_alloc(need);
+        if (big)
+        {
+            t.p = big;
+            t.heap = 1;
+            cap = need;
+        }
+        else
+        {
+            t.n = -1;
+        }
+    }
+    msvcrt_wfmt_to_utf8(wfmt, t.p, cap);
+    return t;
+}
+
+/* Console write in bounded pieces. */
+static void msvcrt_write_chunked(const char* p, size_t n)
+{
+    while (n > 0)
+    {
+        const size_t k = n < MSVCRT_WRITE_CHUNK ? n : MSVCRT_WRITE_CHUNK;
+        msvcrt_sys_write(1, p, (long long)k);
+        p += k;
+        n -= k;
+    }
+}
+
+/* Emit formatted text to a stream (fwrite) or the console (f == 0);
+ * returns the printf result. */
+static int msvcrt_emit_text(void* f, MsvcrtText* t, size_t stack_cap)
+{
+    const int full = t->n;
+    const size_t len = (full >= 0) ? (size_t)full : (stack_cap > 0 ? stack_cap - 1u : 0u);
+    if (f)
+        fwrite(t->p, 1, len, f);
+    else
+        msvcrt_write_chunked(t->p, len);
+    msvcrt_text_release(t);
+    return full;
+}
+
 __declspec(dllexport) int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap)
 {
     return msvcrt_vfmt(buf, cap, fmt, ap);
@@ -1494,78 +1857,70 @@ __declspec(dllexport) int snprintf(char* buf, size_t cap, const char* fmt, ...)
 
 __declspec(dllexport) int vfprintf(void* f, const char* fmt, va_list ap)
 {
+    if (!f || !fmt)
+        return -1;
     char buf[1024];
-    int n = msvcrt_vfmt(buf, sizeof(buf), fmt, ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    fwrite(buf, 1, (size_t)n, f);
-    return n;
+    MsvcrtText t = msvcrt_vfmt_full(buf, sizeof(buf), fmt, ap, 0);
+    return msvcrt_emit_text(f, &t, sizeof(buf));
 }
 
 __declspec(dllexport) int fprintf(void* f, const char* fmt, ...)
 {
-    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    int n = msvcrt_vfmt(buf, sizeof(buf), fmt, ap);
+    const int n = vfprintf(f, fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    fwrite(buf, 1, (size_t)n, f);
     return n;
 }
 
 __declspec(dllexport) int vprintf(const char* fmt, va_list ap)
 {
+    if (!fmt)
+        return -1;
     char buf[1024];
-    int n = msvcrt_vfmt(buf, sizeof(buf), fmt, ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    msvcrt_sys_write(1, buf, (long long)n);
-    return n;
+    MsvcrtText t = msvcrt_vfmt_full(buf, sizeof(buf), fmt, ap, 0);
+    return msvcrt_emit_text((void*)0, &t, sizeof(buf));
 }
 
 __declspec(dllexport) int printf(const char* fmt, ...)
 {
-    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    int n = msvcrt_vfmt(buf, sizeof(buf), fmt, ap);
+    const int n = vprintf(fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    msvcrt_sys_write(1, buf, (long long)n);
     return n;
 }
 
-/* _vsnwprintf — where.exe wide variant. Format the ASCII result
- * via the narrow vfmt, then widen byte->u16.
- * GAP: non-ASCII format output (multibyte / wide %ls) is not
- * handled — each narrow byte is zero-extended. where.exe's usage
- * text is pure ASCII so this suffices; revisit if a wide caller
- * needs real UTF-16 formatting. */
+/* _vsnwprintf - wide printf. The UTF-16 format is narrowed to UTF-8,
+ * formatted with the wide-semantics pass (%s / %ls / %c take UTF-16
+ * arguments, %hs / %S / %C take narrow ones), and the UTF-8 result is
+ * widened back, so non-ASCII literals and arguments round-trip. Format
+ * and output are uncapped (msvcrt_wfmt_full / msvcrt_vfmt_full spill
+ * to the heap past the stack scratch); only `cap` bounds the result. */
 __declspec(dllexport) int _vsnwprintf(wchar_t16* buf, size_t cap, const wchar_t16* wfmt, va_list ap)
 {
-    if (!buf || cap == 0)
+    if (!buf || cap == 0 || !wfmt)
         return 0;
-    /* Narrow the format string (ASCII band only). */
-    char nfmt[512];
-    size_t fi = 0;
-    while (wfmt[fi] && fi < sizeof(nfmt) - 1)
+    char nfmt_stack[512];
+    MsvcrtText fmt = msvcrt_wfmt_full(wfmt, nfmt_stack, sizeof(nfmt_stack));
+    if (fmt.n < 0)
     {
-        nfmt[fi] = (char)(wfmt[fi] & 0xFF);
-        ++fi;
+        msvcrt_text_release(&fmt);
+        buf[0] = 0;
+        return -1;
     }
-    nfmt[fi] = 0;
     char nbuf[1024];
-    int n = msvcrt_vfmt(nbuf, sizeof(nbuf), nfmt, ap);
-    if (n > (int)sizeof(nbuf) - 1)
-        n = (int)sizeof(nbuf) - 1;
-    size_t i = 0;
-    for (; i < (size_t)n && i < cap - 1; ++i)
-        buf[i] = (wchar_t16)(unsigned char)nbuf[i];
-    buf[i] = 0;
-    return (int)i;
+    MsvcrtText out = msvcrt_vfmt_full(nbuf, sizeof(nbuf), fmt.p, ap, 1);
+    msvcrt_text_release(&fmt);
+    if (out.n < 0)
+    {
+        msvcrt_text_release(&out);
+        buf[0] = 0;
+        return -1;
+    }
+    const int units = (int)msvcrt_utf8_to_utf16(out.p, (size_t)out.n, buf, cap);
+    msvcrt_text_release(&out);
+    return units;
 }
 
 /* Re-export memcpy/memmove/memset from msvcrt — vcruntime140 already
@@ -2349,12 +2704,47 @@ __declspec(dllexport) int _wcsnicoll(const wchar_t16* a, const wchar_t16* b, siz
     return 0;
 }
 
+/* Locale model: the only locale with data in this CRT is "C" (ASCII
+ * ctype, "." decimal point, no grouping). setlocale accepts "C", "POSIX"
+ * and "" (the user-default locale, which is "C" here) for LC_ALL (0) and
+ * each category LC_COLLATE..LC_TIME (1..5); any other name, or a
+ * category outside 0..5, fails with NULL instead of pretending to
+ * switch. A NULL locale queries the current name, which is always "C". */
+static int msvcrt_locale_is_c(const char* s)
+{
+    if (s[0] == 0)
+        return 1;
+    if (s[0] == 'C' && s[1] == 0)
+        return 1;
+    return s[0] == 'P' && s[1] == 'O' && s[2] == 'S' && s[3] == 'I' && s[4] == 'X' && s[5] == 0;
+}
+
 __declspec(dllexport) char* setlocale(int category, const char* locale)
 {
-    (void)category;
-    (void)locale;
-    static char c_loc[] = "C";
-    return c_loc;
+    static char c_locale[] = "C";
+    if (category < 0 || category > 5)
+        return (char*)0;
+    if (!locale)
+        return c_locale;
+    return msvcrt_locale_is_c(locale) ? c_locale : (char*)0;
+}
+
+/* _wsetlocale - setlocale with a UTF-16 locale name (same model). */
+__declspec(dllexport) wchar_t16* _wsetlocale(int category, const wchar_t16* locale)
+{
+    static wchar_t16 c_locale_w[2] = {'C', 0};
+    if (category < 0 || category > 5)
+        return (wchar_t16*)0;
+    if (!locale)
+        return c_locale_w;
+    char narrow[8];
+    unsigned i = 0;
+    for (; i < 7u && locale[i] != 0; ++i)
+        narrow[i] = (locale[i] < 0x80u) ? (char)locale[i] : '?';
+    if (locale[i] != 0)
+        return (wchar_t16*)0;
+    narrow[i] = 0;
+    return msvcrt_locale_is_c(narrow) ? c_locale_w : (wchar_t16*)0;
 }
 
 struct msvcrt_lconv
@@ -2455,19 +2845,38 @@ __declspec(dllexport) size_t strftime(char* str, size_t maxsize, const char* fmt
                                         tm->tm_mday, tm->tm_mon, tm->tm_year, tm->tm_wday, tm->tm_yday);
 }
 
+/* UTF-16 code units the UTF-8 text p[0..n) widens to. */
+static int msvcrt_utf8_units(const char* p, int n)
+{
+    int units = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const unsigned char b = (unsigned char)p[i];
+        if ((b & 0xC0u) != 0x80u)
+            units += (b >= 0xF0u) ? 2 : 1;
+    }
+    return units;
+}
+
+/* _vscwprintf - exact UTF-16 unit count of the formatted output, however
+ * long (the full text is produced and counted, never estimated). */
 __declspec(dllexport) int _vscwprintf(const wchar_t16* format, va_list arglist)
 {
     if (!format)
-        return 0;
-    char nfmt[512];
-    size_t fi = 0;
-    while (format[fi] && fi < sizeof(nfmt) - 1)
+        return -1;
+    char nfmt_stack[512];
+    MsvcrtText fmt = msvcrt_wfmt_full(format, nfmt_stack, sizeof(nfmt_stack));
+    if (fmt.n < 0)
     {
-        nfmt[fi] = (char)(format[fi] & 0xFF);
-        ++fi;
+        msvcrt_text_release(&fmt);
+        return -1;
     }
-    nfmt[fi] = 0;
-    return msvcrt_vfmt((char*)0, 0, nfmt, arglist);
+    char nbuf[1024];
+    MsvcrtText out = msvcrt_vfmt_full(nbuf, sizeof(nbuf), fmt.p, arglist, 1);
+    msvcrt_text_release(&fmt);
+    const int units = (out.n < 0) ? -1 : msvcrt_utf8_units(out.p, out.n);
+    msvcrt_text_release(&out);
+    return units;
 }
 
 __declspec(dllexport) int vswprintf_s(wchar_t16* buf, size_t cap, const wchar_t16* wfmt, va_list ap)
@@ -2475,26 +2884,33 @@ __declspec(dllexport) int vswprintf_s(wchar_t16* buf, size_t cap, const wchar_t1
     return _vsnwprintf(buf, cap, wfmt, ap);
 }
 
-__declspec(dllexport) int fwprintf(void* f, const wchar_t16* wfmt, ...)
+/* fwprintf / vfwprintf - the stream receives UTF-8 (this CRT's narrow
+ * streams are byte streams); the result is the wide-character count. */
+__declspec(dllexport) int vfwprintf(void* f, const wchar_t16* wfmt, va_list ap)
 {
     if (!wfmt || !f)
         return -1;
-    char nfmt[512];
-    size_t fi = 0;
-    while (wfmt[fi] && fi < sizeof(nfmt) - 1)
+    char nfmt_stack[512];
+    MsvcrtText fmt = msvcrt_wfmt_full(wfmt, nfmt_stack, sizeof(nfmt_stack));
+    if (fmt.n < 0)
     {
-        nfmt[fi] = (char)(wfmt[fi] & 0xFF);
-        ++fi;
+        msvcrt_text_release(&fmt);
+        return -1;
     }
-    nfmt[fi] = 0;
     char nbuf[1024];
+    MsvcrtText out = msvcrt_vfmt_full(nbuf, sizeof(nbuf), fmt.p, ap, 1);
+    msvcrt_text_release(&fmt);
+    const int units = (out.n < 0) ? -1 : msvcrt_utf8_units(out.p, out.n);
+    (void)msvcrt_emit_text(f, &out, sizeof(nbuf));
+    return units;
+}
+
+__declspec(dllexport) int fwprintf(void* f, const wchar_t16* wfmt, ...)
+{
     va_list ap;
     va_start(ap, wfmt);
-    int n = msvcrt_vfmt(nbuf, sizeof(nbuf), nfmt, ap);
+    const int n = vfwprintf(f, wfmt, ap);
     va_end(ap);
-    if (n > (int)sizeof(nbuf) - 1)
-        n = (int)sizeof(nbuf) - 1;
-    fwrite(nbuf, 1, (size_t)n, f);
     return n;
 }
 
@@ -3020,14 +3436,86 @@ __declspec(dllexport) void _assert(const char* msg, const char* file, unsigned i
     (void)line;
 }
 
+static MsvcrtLockTable g_msvcrt_lock_table;
+
+static unsigned long long msvcrt_current_tid(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) /* SYS_GETPID */ : "memory");
+    return (unsigned long long)rv;
+}
+
+static void msvcrt_yield_cpu(void)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) /* SYS_YIELD */ : "memory");
+}
+
 __declspec(dllexport) void _lock(int locknum)
 {
-    (void)locknum;
+    msvcrt_lock_acquire(&g_msvcrt_lock_table, locknum, msvcrt_current_tid(), msvcrt_yield_cpu);
 }
 
 __declspec(dllexport) void _unlock(int locknum)
 {
-    (void)locknum;
+    msvcrt_lock_release(&g_msvcrt_lock_table, locknum, msvcrt_current_tid());
+}
+
+/* ------------------------------------------------------------------
+ * Real MSVC x64 std::exception (24-byte layout + 2-slot vtable)
+ * ------------------------------------------------------------------ */
+
+static void* msvcrt_exception_scalar_dtor(MsvcrtException* self, unsigned int flags);
+__attribute__((used)) const char* msvcrt_exception_what(const MsvcrtException* self);
+
+static const void* const g_msvcrt_exception_vtable[2] = {
+    (const void*)msvcrt_exception_scalar_dtor,
+    (const void*)msvcrt_exception_what,
+};
+
+static void* msvcrt_exception_scalar_dtor(MsvcrtException* self, unsigned int flags)
+{
+    if (self)
+        self->vptr = g_msvcrt_exception_vtable;
+    return msvcrt_exc_scalar_dtor(self, flags, msvcrt_op_delete);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_default(MsvcrtException* self)
+{
+    return msvcrt_exc_ctor_default(self, g_msvcrt_exception_vtable);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_copy(MsvcrtException* self, const MsvcrtException* other)
+{
+    return msvcrt_exc_ctor_copy(self, g_msvcrt_exception_vtable, other, msvcrt_op_new);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_cstr(MsvcrtException* self, const char* const* msg)
+{
+    return msvcrt_exc_ctor_cstr(self, g_msvcrt_exception_vtable, msg, msvcrt_op_new);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_cstr_nocopy(MsvcrtException* self, const char* const* msg,
+                                                                         int nocopy_tag)
+{
+    return msvcrt_exc_ctor_cstr_nocopy(self, g_msvcrt_exception_vtable, msg, nocopy_tag);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_copy_assign(MsvcrtException* self, const MsvcrtException* other)
+{
+    return msvcrt_exc_copy_assign(self, other, msvcrt_op_new, msvcrt_op_delete);
+}
+
+__attribute__((used)) void msvcrt_exception_dtor(MsvcrtException* self)
+{
+    if (self)
+        self->vptr = g_msvcrt_exception_vtable;
+    msvcrt_exc_dtor(self, msvcrt_op_delete);
+}
+
+__attribute__((used)) const char* msvcrt_exception_what(const MsvcrtException* self)
+{
+    return msvcrt_exc_what(self);
 }
 
 __declspec(dllexport) int _set_error_mode(int mode)

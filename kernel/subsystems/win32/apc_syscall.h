@@ -11,11 +11,11 @@
  * the target's alertable-wait poll calls SYS_DRAIN_USER_APC, and
  * the (pfn, data) pair surfaces in user mode for invocation.
  *
- * Cross-process delivery is GAP today: SYS_QUEUE_USER_APC rejects
- * tids whose owning Process is not the caller's. NtQueueApcThread
- * with a foreign thread handle gets the same -1 return; consumers
- * fall back to whatever "best effort" the user-space queue
- * provides.
+ * Cross-process delivery: SYS_QUEUE_USER_APC accepts a foreign thread
+ * handle (from the kCapDebug-gated NtOpenThread) or a raw foreign TID
+ * only when the caller holds kCapDebug, and appends to the TARGET
+ * process's queue; the target drains it on its next alertable wait.
+ * Without kCapDebug a foreign target is refused with -1.
  */
 
 namespace duetos::arch
@@ -31,5 +31,10 @@ void DoQueueUserApc(arch::TrapFrame* frame);
 
 /// SYS_DRAIN_USER_APC handler. See syscall.h for the contract.
 void DoDrainUserApc(arch::TrapFrame* frame);
+
+/// Non-destructively report whether the calling task currently has at least
+/// one queued user-mode APC waiting in its process's `apc_slots[]` table.
+/// Used by `NtDoTestAlert` (`subsystems/translation/translate.cpp`).
+bool HasPendingUserApcForCurrentTask();
 
 } // namespace duetos::subsystems::win32

@@ -124,7 +124,7 @@ must use an explicit trusted elevation surface first.
 | `DuetSecretsFile` envelope              | REAL — `security/persistence.{h,cpp}`, round-trip + tamper KATs |
 | Auth snapshot (export / import)         | REAL — `security/auth.{h,cpp}::Auth{Export,Import}Snapshot`     |
 | RBAC snapshot (export / import)         | REAL — `security/rbac.{h,cpp}::Rbac{Export,Import}Snapshot`     |
-| On-disk persistence (`/system/secrets/`)| DEFERRED — needs writable system FS slice                       |
+| RBAC persistence (`/system/secrets/rbac.duet`) | REAL — sealed via `RbacSavePersisted` / `RbacLoadPersisted` (`RbacSetPersistenceBackend`, Ramfs/RamVol + fallback sealed store) |
 
 ## Per-cap admin gating (v0.3)
 
@@ -321,18 +321,17 @@ struct PasswordHashRecordV2 {
 
 ## Known Limits / GAPs
 
-- **Role + membership tables are in-memory only** — `RbacInit` re-seeds
-  the built-in roles and memberships on every boot, so any runtime
-  `roleadd` / `roledel` / `RoleRegister` change is lost on reboot
-  ([`rbac.cpp:302`](../../kernel/security/rbac.cpp)). Carries a
-  `FIX_NOTE_GAP` marker so the fix journal flags it at runtime.
-  Persistence is blocked on a writable system FS + the
-  `/system/secrets/` layout (see *Persistence* above) and tracked in
-  [`wiki/reference/Roadmap.md`](../reference/Roadmap.md).
-- **On-disk persistence (`/system/secrets/`) is deferred** — the
-  encrypted-at-rest, TPM-sealed envelope and the installer-driven
-  first-boot flow that replaces hardcoded seeding both wait on the same
-  writable-system-FS slice.
+- **RBAC persistence backend & SMP locking:** `RbacInit` loads and verifies a sealed
+  `DuetSecretsFile` snapshot at `/system/secrets/rbac.duet` (failing closed to
+  seeded built-in roles + sealing an initial snapshot if absent/tampered/corrupt),
+  and role/membership mutations auto-persist. As of Wave 11, all role/membership
+  table operations are serialized under `g_rbac_lock` with zero heap/crypto/VFS/log
+  calls inside the spinlock, verified by real-TU tamper + reboot tests in
+  `tests/host/test_security_pentest_hardening.cpp`. Persistent across-reboot disk
+  backing above RamVol/Ramfs mounts onto `/system/secrets/` once root-pivot mounts
+  a writable DuetFS system volume.
+- **Hardware key sealing:** TPM NV/seal wrapping for the snapshot key awaits
+  the hardware TPM CRB/PCR sealing slice.
 
 ## Related pages
 

@@ -172,7 +172,8 @@ __attribute__((noinline)) static int bt_a(void)
  * frame-based __try/__except engine (__C_specific_handler /
  * RtlUnwindEx) ships and is exported for real MSVC-toolchain PEs
  * (Chrome's vcruntime) but cannot be smoke-tested under mingw —
- * see the T6-02 GAP note.
+ * no mingw-built fixture exercises it; that coverage needs an
+ * MSVC-toolchain PE.
  *
  * CONTEXT offsets (Microsoft x64): Rcx=0x80, R11=0xD0. ---- */
 

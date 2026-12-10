@@ -133,20 +133,42 @@ static int unwind_one(void* c)
  * decline (EXCEPTION_CONTINUE_SEARCH). Chrome / V8 / Crashpad rely
  * on VEH heavily.
  *
- * GAP: the registry is a fixed array with no lock — correct for
- * single-threaded callers; a real cross-thread Add/Remove race is
- * the multiprocess-sandbox slice's concern. Revisit when threaded
- * Chrome procs land. ---- */
+ * The registry is a fixed 32-entry array guarded by a spinlock: Add and
+ * Remove mutate it under the lock, and dispatch snapshots it under the
+ * lock and calls the handlers with the lock released, so a handler may
+ * itself Add/Remove (or fault) without deadlocking. A 33rd Add returns
+ * NULL. ---- */
 typedef long(__attribute__((ms_abi)) * PVECTORED_HANDLER)(void* /*ExceptionPointers*/);
 
 #define VEH_MAX 32
 static PVECTORED_HANDLER g_veh[VEH_MAX];
 static unsigned g_veh_count;
+static volatile int g_veh_lock;
+
+static void veh_lock(void)
+{
+    while (__atomic_exchange_n(&g_veh_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+        while (__atomic_load_n(&g_veh_lock, __ATOMIC_RELAXED) != 0)
+            __builtin_ia32_pause();
+    }
+}
+
+static void veh_unlock(void)
+{
+    __atomic_store_n(&g_veh_lock, 0, __ATOMIC_RELEASE);
+}
 
 __declspec(dllexport) void* RtlAddVectoredExceptionHandler(unsigned long First, void* Handler)
 {
-    if (Handler == (void*)0 || g_veh_count >= VEH_MAX)
+    if (Handler == (void*)0)
         return (void*)0;
+    veh_lock();
+    if (g_veh_count >= VEH_MAX)
+    {
+        veh_unlock();
+        return (void*)0;
+    }
     if (First)
     {
         for (unsigned i = g_veh_count; i > 0; --i)
@@ -158,11 +180,13 @@ __declspec(dllexport) void* RtlAddVectoredExceptionHandler(unsigned long First, 
         g_veh[g_veh_count] = (PVECTORED_HANDLER)Handler;
     }
     ++g_veh_count;
+    veh_unlock();
     return Handler; /* handle == the handler pointer */
 }
 
 __declspec(dllexport) unsigned long RtlRemoveVectoredExceptionHandler(void* Handle)
 {
+    veh_lock();
     for (unsigned i = 0; i < g_veh_count; ++i)
     {
         if ((void*)g_veh[i] == Handle)
@@ -170,9 +194,11 @@ __declspec(dllexport) unsigned long RtlRemoveVectoredExceptionHandler(void* Hand
             for (unsigned j = i + 1; j < g_veh_count; ++j)
                 g_veh[j - 1] = g_veh[j];
             --g_veh_count;
+            veh_unlock();
             return 1;
         }
     }
+    veh_unlock();
     return 0;
 }
 
@@ -184,9 +210,15 @@ static int call_vectored(void* ExceptionRecord, void* ContextRecord)
     void* ep[2];
     ep[0] = ExceptionRecord;
     ep[1] = ContextRecord;
-    for (unsigned i = 0; i < g_veh_count; ++i)
+    PVECTORED_HANDLER snap[VEH_MAX];
+    veh_lock();
+    const unsigned count = g_veh_count;
+    for (unsigned i = 0; i < count; ++i)
+        snap[i] = g_veh[i];
+    veh_unlock();
+    for (unsigned i = 0; i < count; ++i)
     {
-        long d = g_veh[i](ep);
+        long d = snap[i](ep);
         if (d == -1) /* EXCEPTION_CONTINUE_EXECUTION */
             return 1;
         /* 0 = EXCEPTION_CONTINUE_SEARCH → next handler. */

@@ -14,6 +14,8 @@
  * this cap; per-bucket locks remain a follow-up optimization.
  */
 
+#include "net/ipv6.h"
+#include "net/socket.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
@@ -94,6 +96,23 @@ DUETOS_NO_SANITIZE_WRAP u32 BucketHash(NetInterfaceBinding binding, Ipv4Address 
     return h & (kTcbBuckets - 1);
 }
 
+DUETOS_NO_SANITIZE_WRAP u32 BucketHashV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 local_port,
+                                         const Ipv6Address& remote_ip6, u16 peer_port)
+{
+    u32 h = 5381u;
+    h = ((h << 5) + h) + 6u; // domain separator from IPv4
+    h = ((h << 5) + h) + binding.iface_index;
+    h = ((h << 5) + h) + u32(binding.generation);
+    h = ((h << 5) + h) + u32(binding.generation >> 32);
+    h = ((h << 5) + h) + local_port;
+    h = ((h << 5) + h) + peer_port;
+    for (u32 i = 0; i < 16; ++i)
+        h = ((h << 5) + h) + local_ip6.octets[i];
+    for (u32 i = 0; i < 16; ++i)
+        h = ((h << 5) + h) + remote_ip6.octets[i];
+    return h & (kTcbBuckets - 1);
+}
+
 // ML-02 (net-0): RFC 6528 keyed initial sequence number. Replaces the
 // predictable LCG (NowTicks * prime) that leaked the ISN to any off-path
 // attacker who could estimate the coarse boot-relative tick (CWE-330).
@@ -111,6 +130,21 @@ DUETOS_NO_SANITIZE_WRAP u32 GenIsn(Ipv4Address local_ip, u16 local_port, Ipv4Add
     mix(local_port);
     mix(peer_port);
     // Fold the 64-bit hash down to 32 bits, then add the coarse clock.
+    const u32 keyed = u32(h ^ (h >> 32));
+    return u32(NowTicks() >> 6) + keyed;
+}
+
+DUETOS_NO_SANITIZE_WRAP u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_port, const Ipv6Address& remote_ip6,
+                                     u16 peer_port)
+{
+    u64 h = 0xCBF29CE484222325ull ^ g_isn_secret ^ 0x0606060606060606ull;
+    const auto mix = [&h](u64 v) DUETOS_NO_SANITIZE_WRAP { h = (h ^ v) * 0x100000001B3ull; };
+    for (u32 i = 0; i < 16; ++i)
+        mix(local_ip6.octets[i]);
+    for (u32 i = 0; i < 16; ++i)
+        mix(remote_ip6.octets[i]);
+    mix(local_port);
+    mix(peer_port);
     const u32 keyed = u32(h ^ (h >> 32));
     return u32(NowTicks() >> 6) + keyed;
 }
@@ -149,7 +183,8 @@ Tcb* TcbFromId(TcbId id)
 void BucketInsert(u32 idx)
 {
     Tcb& t = g_tcbs[idx];
-    const u32 h = BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
+    const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
+                            : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     t.bucket_next = g_buckets[h];
     g_buckets[h] = u8(idx);
 }
@@ -157,7 +192,8 @@ void BucketInsert(u32 idx)
 void BucketRemove(u32 idx)
 {
     Tcb& t = g_tcbs[idx];
-    const u32 h = BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
+    const u32 h = t.is_ipv6 ? BucketHashV6(t.interface_binding, t.local_ip6, t.local_port, t.remote_ip6, t.peer_port)
+                            : BucketHash(t.interface_binding, t.local_ip, t.local_port, t.peer_ip, t.peer_port);
     u8* prev = &g_buckets[h];
     while (*prev != kBucketNone)
     {
@@ -178,9 +214,26 @@ u32 LookupExact(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_por
     while (idx != kBucketNone)
     {
         Tcb& t = g_tcbs[idx];
-        if (t.in_use && !t.is_listener && NetInterfaceBindingEqual(t.interface_binding, binding) &&
+        if (t.in_use && !t.is_listener && !t.is_ipv6 && NetInterfaceBindingEqual(t.interface_binding, binding) &&
             t.local_port == local_port && t.peer_port == peer_port && IpEq(t.local_ip, local_ip) &&
             IpEq(t.peer_ip, peer_ip))
+            return idx;
+        idx = t.bucket_next;
+    }
+    return kTcbCap;
+}
+
+u32 LookupExactV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 local_port,
+                  const Ipv6Address& remote_ip6, u16 peer_port)
+{
+    const u32 h = BucketHashV6(binding, local_ip6, local_port, remote_ip6, peer_port);
+    u8 idx = g_buckets[h];
+    while (idx != kBucketNone)
+    {
+        Tcb& t = g_tcbs[idx];
+        if (t.in_use && !t.is_listener && t.is_ipv6 && NetInterfaceBindingEqual(t.interface_binding, binding) &&
+            t.local_port == local_port && t.peer_port == peer_port && Ipv6AddressEqual(t.local_ip6, local_ip6) &&
+            Ipv6AddressEqual(t.remote_ip6, remote_ip6))
             return idx;
         idx = t.bucket_next;
     }
@@ -192,11 +245,28 @@ u32 LookupListener(NetInterfaceBinding binding, u16 local_port)
     for (u32 i = 0; i < kTcbCap; ++i)
     {
         Tcb& t = g_tcbs[i];
-        if (t.in_use && !t.initializing && t.is_listener && NetInterfaceBindingEqual(t.interface_binding, binding) &&
-            t.local_port == local_port)
+        if (t.in_use && !t.initializing && t.is_listener && !t.is_ipv6 &&
+            NetInterfaceBindingEqual(t.interface_binding, binding) && t.local_port == local_port)
             return i;
     }
     return kTcbCap;
+}
+
+u32 LookupListenerV6(NetInterfaceBinding binding, const Ipv6Address& dst_ip6, u16 local_port)
+{
+    u32 wildcard_match = kTcbCap;
+    for (u32 i = 0; i < kTcbCap; ++i)
+    {
+        Tcb& t = g_tcbs[i];
+        if (!t.in_use || t.initializing || !t.is_listener || !t.is_ipv6 ||
+            !NetInterfaceBindingEqual(t.interface_binding, binding) || t.local_port != local_port)
+            continue;
+        if (Ipv6AddressEqual(t.local_ip6, dst_ip6))
+            return i;
+        if (Ipv6AddressIsZero(t.local_ip6) && wildcard_match == kTcbCap)
+            wildcard_match = i;
+    }
+    return wildcard_match;
 }
 
 u32 AllocSlot()
@@ -251,6 +321,9 @@ void ResetTcbStorage(Tcb& t)
         t.local_mac.octets[i] = 0;
     for (u32 i = 0; i < 6; ++i)
         t.peer_mac.octets[i] = 0;
+    t.is_ipv6 = false;
+    t.local_ip6 = {};
+    t.remote_ip6 = {};
     t.refs = 0;
     t.initializing = false;
     t.backlog_max = 0;
@@ -286,6 +359,7 @@ void ResetTcbStorage(Tcb& t)
     t.peer_ce_pending = false;
     t.sent_cwr = false;
     t.ecn_react_seq = 0;
+    AccEcnReset(t.accecn);
     t.ts_recent = 0;
     t.ts_recent_age_ticks = 0;
     t.mss_send = kDefaultMss;
@@ -505,6 +579,7 @@ TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_
             *out_peer_port = ct->peer_port;
         ++g_stats.accepts;
         sync::SpinLockRelease(g_tcb_lock, flags);
+        SocketNotifyActivity();
         return child_id;
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
@@ -611,11 +686,11 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     BucketInsert(idx);
     ++g_stats.connects;
     // Send the SYN with options (MSS, WS, TS, SACK-Permitted) +
-    // RFC-3168 ECN-Setup-SYN flags (ECE=1, CWR=1). The peer's
-    // SYN-ACK confirms ECN by echoing ECE=1, CWR=0; a peer that
-    // doesn't know ECN clears both bits and the connection runs
-    // as classic TCP. Either way the protocol negotiation is
-    // backward-compatible.
+    // RFC-9768 AccECN SYN flags (AE=1, CWR=1, ECE=1). An AccECN peer
+    // replies with Table 2 feedback (010/011/100/110); a classic RFC
+    // 3168 ECN peer ignores AE and echoes ECE=1, CWR=0 (seamless
+    // classic fallback); a non-ECN peer clears all three bits.
+    AccEcnInitClientSyn(t.accecn);
     SendSegment(t, kFlagSyn | kFlagEce | kFlagCwr, t.iss, 0, nullptr, 0);
     // Arm retransmit.
     t.rtx_deadline = NowTicks() + t.rto_ticks;
@@ -691,6 +766,8 @@ i32 Send(TcbId id, const u8* data, u32 len)
     t->sndbuf_count += take;
     DrainSendBuffer(*t);
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (take > 0)
+        SocketNotifyActivity();
     return i32(take);
 }
 
@@ -738,6 +815,8 @@ i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
         SendSegment(*t, kFlagAck, t->snd_nxt, t->rcv_nxt, nullptr, 0);
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (take > 0)
+        SocketNotifyActivity();
     return i32(take);
 }
 
@@ -755,6 +834,7 @@ void Close(TcbId id)
     {
         DropTcb(u32(t - &g_tcbs[0]));
         sync::SpinLockRelease(g_tcb_lock, flags);
+        SocketNotifyActivity();
         return;
     }
     if (t->tx_closed)
@@ -781,6 +861,7 @@ void Close(TcbId id)
         t->rtx_deadline = NowTicks() + t->rto_ticks;
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
+    SocketNotifyActivity();
 }
 
 void Abort(TcbId id)
@@ -800,6 +881,7 @@ void Abort(TcbId id)
     }
     DropTcb(u32(t - &g_tcbs[0]));
     sync::SpinLockRelease(g_tcb_lock, flags);
+    SocketNotifyActivity();
 }
 
 void Retain(TcbId id)
@@ -824,6 +906,7 @@ void Release(TcbId id)
     }
     if (t->refs > 0)
         --t->refs;
+    bool notified_release = false;
     if (t->refs == 0)
     {
         // Listener, or a connection already past the handshake
@@ -833,6 +916,7 @@ void Release(TcbId id)
         if (t->is_listener || t->state == State::Closed || t->state == State::TimeWait)
         {
             DropTcb(u32(t - &g_tcbs[0]));
+            notified_release = true;
         }
         else if (!t->tx_closed)
         {
@@ -853,9 +937,12 @@ void Release(TcbId id)
                 t->state = State::LastAck;
                 t->rtx_deadline = NowTicks() + t->rto_ticks;
             }
+            notified_release = true;
         }
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (notified_release)
+        SocketNotifyActivity();
 }
 
 bool Alive(TcbId id)
@@ -876,6 +963,48 @@ State GetState(TcbId id)
     return t->state;
 }
 
+u32 BacklogCount(TcbId listener)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* lp = TcbFromId(listener);
+    if (lp == nullptr || !lp->is_listener || lp->backlog_count == 0)
+        return 0;
+    u32 ready = 0;
+    u32 cursor = lp->backlog_tail;
+    for (u32 i = 0; i < lp->backlog_count && i < kListenBacklogMax; ++i)
+    {
+        const TcbId child_id = lp->backlog_ring[cursor];
+        cursor = (cursor + 1) % kListenBacklogMax;
+        Tcb* ct = TcbFromId(child_id);
+        if (ct != nullptr && ct->in_use && ct->state == State::Established)
+            ++ready;
+    }
+    return ready;
+}
+
+u32 RecvPendingBytes(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr || t->is_listener)
+        return 0;
+    return t->rcvbuf_count;
+}
+
+u32 SendFreeBytes(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr || t->is_listener || t->tx_closed)
+        return 0;
+    if (t->state != State::Established && t->state != State::CloseWait)
+        return 0;
+    return (t->sndbuf_count < kSndBufBytes) ? (kSndBufBytes - t->sndbuf_count) : 0;
+}
+
 bool PeerClosed(TcbId id)
 {
     using namespace internal;
@@ -883,7 +1012,7 @@ bool PeerClosed(TcbId id)
     Tcb* t = TcbFromId(id);
     if (t == nullptr)
         return true;
-    return t->peer_fin_seen && t->rcvbuf_count == 0;
+    return (t->peer_fin_seen || t->state == State::Closed) && t->rcvbuf_count == 0;
 }
 
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port)
@@ -912,6 +1041,270 @@ bool GetPeerEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port)
     if (out_port != nullptr)
         *out_port = t->peer_port;
     return true;
+}
+
+namespace
+{
+
+bool MacIsValidUnicastLocal(const MacAddress& m)
+{
+    if ((m.octets[0] & 0x01u) != 0u)
+        return false;
+    u8 any = 0u;
+    for (u32 i = 0; i < 6; ++i)
+        any = static_cast<u8>(any | m.octets[i]);
+    return any != 0u;
+}
+
+} // namespace
+
+TcbId ListenV6(u32 iface_index, const Ipv6Address& local_ip6, u16 local_port, u32 backlog)
+{
+    using namespace internal;
+    if (backlog == 0)
+        backlog = 1;
+    if (backlog > kListenBacklogMax)
+        backlog = kListenBacklogMax;
+    if (local_port == 0 || local_ip6.octets[0] == 0xFFu)
+        return kInvalidTcbId;
+    const StackInterfacePinGuard interface_guard(iface_index);
+    if (!interface_guard)
+        return kInvalidTcbId;
+    const NetInterfaceSnapshot& interface = interface_guard.snapshot();
+
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    for (u32 i = 0; i < kTcbCap; ++i)
+    {
+        const Tcb& existing = g_tcbs[i];
+        if (existing.in_use && !existing.initializing && existing.is_listener && existing.is_ipv6 &&
+            NetInterfaceBindingEqual(existing.interface_binding, interface.binding) &&
+            existing.local_port == local_port &&
+            (Ipv6AddressIsZero(existing.local_ip6) || Ipv6AddressIsZero(local_ip6) ||
+             Ipv6AddressEqual(existing.local_ip6, local_ip6)))
+        {
+            sync::SpinLockRelease(g_tcb_lock, flags);
+            return kInvalidTcbId;
+        }
+    }
+    const u32 idx = AllocSlot();
+    if (idx == kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
+    Tcb& t = g_tcbs[idx];
+    const u8 gen = u8(t.generation + 1);
+    ResetTcbStorage(t);
+    t.generation = gen;
+    t.in_use = true;
+    t.is_listener = true;
+    t.is_ipv6 = true;
+    t.state = State::Listen;
+    t.interface_binding = interface.binding;
+    t.local_ip6 = local_ip6;
+    t.local_mac = interface.mac;
+    t.local_port = local_port;
+    t.backlog_max = backlog;
+    t.refs = 1;
+    t.bucket_next = kBucketNone;
+    ++g_stats.listens;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    return MakeId(idx, gen);
+}
+
+TcbId AcceptNonblockingV6(TcbId listener, Ipv6Address* out_peer_ip6, u16* out_peer_port)
+{
+    using namespace internal;
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    Tcb* lp = TcbFromId(listener);
+    if (lp == nullptr || !lp->is_listener || !lp->is_ipv6)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
+    while (lp->backlog_count != 0)
+    {
+        const TcbId child_id = lp->backlog_ring[lp->backlog_tail];
+        lp->backlog_tail = (lp->backlog_tail + 1) % kListenBacklogMax;
+        --lp->backlog_count;
+        Tcb* ct = TcbFromId(child_id);
+        if (ct == nullptr || !ct->in_use || !ct->is_ipv6 || ct->state != State::Established)
+            continue;
+        if (out_peer_ip6 != nullptr)
+            *out_peer_ip6 = ct->remote_ip6;
+        if (out_peer_port != nullptr)
+            *out_peer_port = ct->peer_port;
+        ++g_stats.accepts;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        SocketNotifyActivity();
+        return child_id;
+    }
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    return kInvalidTcbId;
+}
+
+TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 local_port,
+                const MacAddress* peer_mac_opt)
+{
+    using namespace internal;
+    if (dst_port == 0 || Ipv6AddressIsZero(dst_ip6) || dst_ip6.octets[0] == 0xFFu)
+        return kInvalidTcbId;
+    const StackInterfacePinGuard interface_guard(iface_index);
+    if (!interface_guard)
+        return kInvalidTcbId;
+    const NetInterfaceSnapshot& interface = interface_guard.snapshot();
+
+    MacAddress peer_mac{};
+    bool have_mac = false;
+    if (peer_mac_opt != nullptr)
+    {
+        if (!MacIsValidUnicastLocal(*peer_mac_opt))
+            return kInvalidTcbId;
+        peer_mac = *peer_mac_opt;
+        have_mac = true;
+    }
+#if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+    if (!have_mac)
+    {
+        ipv6::NdpEntry ndp_entry{};
+        if (ipv6::GlobalNdpLookup(iface_index, dst_ip6, NowTicks(), &ndp_entry) &&
+            MacIsValidUnicastLocal(ndp_entry.mac))
+        {
+            peer_mac = ndp_entry.mac;
+            have_mac = true;
+        }
+        else
+        {
+            ipv6::SlaacInterfaceState slaac_st{};
+            if (ipv6::GlobalSlaacGetInterfaceState(iface_index, &slaac_st) && slaac_st.has_default_router &&
+                slaac_st.has_default_router_mac && MacIsValidUnicastLocal(slaac_st.default_router_mac))
+            {
+                peer_mac = slaac_st.default_router_mac;
+                have_mac = true;
+            }
+        }
+    }
+#endif
+    if (!have_mac)
+        return kInvalidTcbId;
+
+    const Ipv6Address local_ip6 = Ipv6SelectSourceAddress(iface_index, dst_ip6);
+    if (Ipv6AddressIsZero(local_ip6))
+        return kInvalidTcbId;
+
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    if (local_port == 0)
+    {
+        local_port = AllocEphemeralPort();
+        if (local_port == 0)
+        {
+            sync::SpinLockRelease(g_tcb_lock, flags);
+            return kInvalidTcbId;
+        }
+    }
+    if (LookupExactV6(interface.binding, local_ip6, local_port, dst_ip6, dst_port) != kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
+    const u32 idx = AllocSlot();
+    if (idx == kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
+    Tcb& t = g_tcbs[idx];
+    const u8 gen = u8(t.generation + 1);
+    ResetTcbStorage(t);
+    t.generation = gen;
+    t.in_use = true;
+    t.initializing = true;
+    t.local_port = local_port;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    if (!AllocTcbBuffers(t))
+    {
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        t.local_port = 0;
+        t.in_use = false;
+        t.initializing = false;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
+    flags = sync::SpinLockAcquire(g_tcb_lock);
+    if (LookupExactV6(interface.binding, local_ip6, local_port, dst_ip6, dst_port) != kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        FreeTcbBuffers(t);
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        t.local_port = 0;
+        t.in_use = false;
+        t.initializing = false;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
+    t.generation = gen;
+    t.initializing = false;
+    t.is_listener = false;
+    t.is_ipv6 = true;
+    t.state = State::SynSent;
+    t.interface_binding = interface.binding;
+    t.local_ip6 = local_ip6;
+    t.remote_ip6 = dst_ip6;
+    t.local_mac = interface.mac;
+    t.peer_mac = peer_mac;
+    t.local_port = local_port;
+    t.peer_port = dst_port;
+    t.refs = 1;
+    t.iss = GenIsnV6(t.local_ip6, t.local_port, t.remote_ip6, t.peer_port);
+    t.snd_una = t.iss;
+    t.snd_nxt = t.iss + 1;
+    t.ecn_react_seq = t.iss;
+    t.rcv_wnd = kRcvBufBytes;
+    t.mss_send = kDefaultMssV6;
+    t.cwnd = 4u * kDefaultMssV6;
+    BucketInsert(idx);
+    ++g_stats.connects;
+    AccEcnInitClientSyn(t.accecn);
+    SendSegment(t, kFlagSyn | kFlagEce | kFlagCwr, t.iss, 0, nullptr, 0);
+    t.rtx_deadline = NowTicks() + t.rto_ticks;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    return MakeId(idx, gen);
+}
+
+bool GetLocalEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr || !t->is_ipv6)
+        return false;
+    if (out_ip6 != nullptr)
+        *out_ip6 = t->local_ip6;
+    if (out_port != nullptr)
+        *out_port = t->local_port;
+    return true;
+}
+
+bool GetPeerEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr || !t->is_ipv6)
+        return false;
+    if (out_ip6 != nullptr)
+        *out_ip6 = t->remote_ip6;
+    if (out_port != nullptr)
+        *out_port = t->peer_port;
+    return true;
+}
+
+bool IsIpv6(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    return t != nullptr && t->is_ipv6;
 }
 
 sched::WaitQueue* RecvWaitQueue(TcbId id)

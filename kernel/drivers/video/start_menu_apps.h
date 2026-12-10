@@ -90,4 +90,143 @@ bool StartMenuAppsResolveLaunchEx(u32 action_id, ShortcutKind* out_kind, ThemeRo
 /// FAT32 isn't mounted. Prints PASS / FAIL / SKIP to COM1.
 void StartMenuAppsSelfTest();
 
+// ---------------------------------------------------------------------------
+// Wave 17: Category, Pinned, ABI-badge, and enumeration helpers for the
+// Two-Column Aero-Fluent Start Menu (backwards-compatible with legacy APIs).
+// ---------------------------------------------------------------------------
+
+enum class StartMenuAppCategory : u8
+{
+    Core = 0,
+    System = 1,
+    Developer = 2,
+    Productivity = 3,
+    Utility = 4,
+    UserApp = 5,
+};
+
+enum class StartMenuAppAbi : u8
+{
+    Duet = 0, // Matches ShellAbiKind::Duet
+    Pe64 = 1, // Matches ShellAbiKind::Pe64
+    Elf = 2,  // Matches ShellAbiKind::Elf
+};
+
+struct StartMenuAppInfo
+{
+    const char* label;
+    ShortcutKind kind;
+    ThemeRole role;
+    StartMenuAppAbi abi;
+    StartMenuAppCategory category;
+    bool pinned;
+    u32 action_id;
+    const char* path;
+    const char* args;
+};
+
+[[nodiscard]] constexpr StartMenuAppAbi StartMenuAbiFromShortcutKind(ShortcutKind kind) noexcept
+{
+    switch (kind)
+    {
+    case ShortcutKind::Pe:
+        return StartMenuAppAbi::Pe64;
+    case ShortcutKind::Elf:
+        return StartMenuAppAbi::Elf;
+    case ShortcutKind::Role:
+    default:
+        return StartMenuAppAbi::Duet;
+    }
+}
+
+[[nodiscard]] constexpr const char* StartMenuAbiBadgeLabel(StartMenuAppAbi abi) noexcept
+{
+    switch (abi)
+    {
+    case StartMenuAppAbi::Pe64:
+        return "PE64";
+    case StartMenuAppAbi::Elf:
+        return "ELF";
+    case StartMenuAppAbi::Duet:
+    default:
+        return "DUET";
+    }
+}
+
+[[nodiscard]] constexpr StartMenuAppCategory StartMenuCategoryForRole(ThemeRole role) noexcept
+{
+    switch (role)
+    {
+    case ThemeRole::Terminal:
+    case ThemeRole::Files:
+    case ThemeRole::Browser:
+    case ThemeRole::Settings:
+        return StartMenuAppCategory::Core;
+    case ThemeRole::TaskManager:
+    case ThemeRole::LogView:
+    case ThemeRole::Sysmon:
+    case ThemeRole::NotifyCenter:
+    case ThemeRole::About:
+        return StartMenuAppCategory::System;
+    case ThemeRole::HexView:
+    case ThemeRole::GfxDemo:
+        return StartMenuAppCategory::Developer;
+    case ThemeRole::Notes:
+    case ThemeRole::Calendar:
+    case ThemeRole::ImageView:
+        return StartMenuAppCategory::Productivity;
+    case ThemeRole::Calculator:
+    case ThemeRole::Clock:
+    case ThemeRole::CharMap:
+    case ThemeRole::Help:
+    default:
+        return StartMenuAppCategory::Utility;
+    }
+}
+
+[[nodiscard]] constexpr const char* StartMenuCategoryLabel(StartMenuAppCategory cat) noexcept
+{
+    switch (cat)
+    {
+    case StartMenuAppCategory::Core:
+        return "Core";
+    case StartMenuAppCategory::System:
+        return "System";
+    case StartMenuAppCategory::Developer:
+        return "Developer";
+    case StartMenuAppCategory::Productivity:
+        return "Productivity";
+    case StartMenuAppCategory::Utility:
+        return "Utility";
+    case StartMenuAppCategory::UserApp:
+    default:
+        return "Installed";
+    }
+}
+
+[[nodiscard]] constexpr bool StartMenuIsDefaultPinnedRole(ThemeRole role) noexcept
+{
+    switch (role)
+    {
+    case ThemeRole::Terminal:
+    case ThemeRole::Files:
+    case ThemeRole::Browser:
+    case ThemeRole::Notes:
+    case ThemeRole::Calculator:
+    case ThemeRole::Settings:
+    case ThemeRole::Sysmon:
+    case ThemeRole::Help:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Number of discovered `/APPS/*.MNF` manifest shortcuts currently loaded.
+u32 StartMenuAppCount();
+
+/// Inspect the `index`-th discovered `/APPS/*.MNF` shortcut with resolved ABI,
+/// category, pinned hint, and borrowed static strings (valid until next scan).
+bool StartMenuAppAt(u32 index, StartMenuAppInfo* out);
+
 } // namespace duetos::drivers::video

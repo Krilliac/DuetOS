@@ -511,4 +511,99 @@ u32 CoalesceSameButtonPackets(PacketT& acc, bool& pending_valid, PacketT& pendin
     return merged;
 }
 
+// ---------------------------------------------------------------------------
+// Wave 17: Duet Aero Studio Alt+Tab HUD palette & 2px ABI stripe tokens.
+// Pure constexpr so host tests validate dark/light Aero tokens without
+// pulling kernel `theme.h`.
+// ---------------------------------------------------------------------------
+
+inline constexpr u8 kAltTabAeroAbiStripeHeight = 2u;
+inline constexpr u32 kAltTabAeroCardRadius = 8u;
+inline constexpr u32 kAltTabAeroPanelRadius = 10u;
+
+struct AltTabAeroPalette
+{
+    u32 panel_bg;
+    u32 panel_border;
+    u32 panel_specular_argb;
+    u32 card_fill;
+    u32 card_fill_selected;
+    u32 card_fill_hovered;
+    u32 card_border;
+    u32 card_border_selected;
+    u32 card_border_hovered;
+    u32 title_fg;
+    u32 muted_fg;
+    u8 panel_glass_alpha;
+    u8 abi_stripe_height;
+};
+
+[[nodiscard]] constexpr AltTabAeroPalette ResolveAltTabAeroPalette(bool light_surface) noexcept
+{
+    if (light_surface)
+    {
+        return AltTabAeroPalette{
+            .panel_bg = 0x00DCEAF8u,
+            .panel_border = 0x00B8D0ECu,
+            .panel_specular_argb = 0xF2FFFFFFu,
+            .card_fill = 0x00EDF5FDu,
+            .card_fill_selected = 0x00D2E6FAu,
+            .card_fill_hovered = 0x00E2EFFBu,
+            .card_border = 0x00B0C8E4u,
+            .card_border_selected = 0x000EA5E9u,
+            .card_border_hovered = 0x007CB8E8u,
+            .title_fg = 0x000F172Au,
+            .muted_fg = 0x00475569u,
+            .panel_glass_alpha = 224u,
+            .abi_stripe_height = kAltTabAeroAbiStripeHeight,
+        };
+    }
+    return AltTabAeroPalette{
+        .panel_bg = 0x000F1624u,
+        .panel_border = 0x00334666u,
+        .panel_specular_argb = 0x47FFFFFFu,
+        .card_fill = 0x00162034u,
+        .card_fill_selected = 0x001E3A5Fu,
+        .card_fill_hovered = 0x0022324Cu,
+        .card_border = 0x002B3D5Cu,
+        .card_border_selected = 0x0038BDF8u,
+        .card_border_hovered = 0x004B668Eu,
+        .title_fg = 0x00E6EDF7u,
+        .muted_fg = 0x0094A3B8u,
+        .panel_glass_alpha = 230u,
+        .abi_stripe_height = kAltTabAeroAbiStripeHeight,
+    };
+}
+
+/// 0x00RRGGBB Aero Studio accent for Alt+Tab cards & ABI pills:
+///   - Native (DUET): Teal (#2DD4BF dark / #0D9488 light)
+///   - Win32  (PE64): Amber (#F59E0B dark / #D97706 light)
+///   - Linux  (ELF):  Violet (#A78BFA dark / #7C3AED light)
+[[nodiscard]] constexpr u32 AltTabAeroAbiAccentRgb(AltTabAbi abi, bool light_surface = false) noexcept
+{
+    if (light_surface)
+    {
+        switch (abi)
+        {
+        case AltTabAbi::Win32:
+            return 0x00D97706u;
+        case AltTabAbi::Linux:
+            return 0x007C3AEDu;
+        case AltTabAbi::Native:
+        default:
+            return 0x000D9488u;
+        }
+    }
+    switch (abi)
+    {
+    case AltTabAbi::Win32:
+        return 0x00F59E0Bu;
+    case AltTabAbi::Linux:
+        return 0x00A78BFAu;
+    case AltTabAbi::Native:
+    default:
+        return 0x002DD4BFu;
+    }
+}
+
 } // namespace duetos::drivers::video

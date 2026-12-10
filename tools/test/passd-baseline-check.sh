@@ -7,7 +7,7 @@
 # by the 60s timeout is a pre-existing condition (likely just slow boot)
 # or an unintended side effect of the PaintAll-removal fix.
 set -euo pipefail
-cd /root/source/DuetOS
+cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 PARENT_SHA="${PARENT_SHA:-4caab695}"
 TIMEOUT="${DUETOS_TIMEOUT:-60}"

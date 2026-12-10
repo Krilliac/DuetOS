@@ -61,4 +61,18 @@ void AuroraWallpaperRestoreCorners(u32 x, u32 y, u32 w, u32 h, u32 radius);
 /// detected automatically from the accent pair.
 void AuroraWallpaperInvalidate();
 
+/// True when the O(1) pre-blurred wallpaper surface cache is populated and
+/// valid for the current framebuffer geometry and theme palette.
+[[nodiscard]] bool AuroraWallpaperHasPreblurred() noexcept;
+
+/// Sample a single 0x00RRGGBB pixel from the pre-blurred wallpaper cache at
+/// `(x, y)` (clamped to cache bounds). Returns 0 when the cache is cold.
+[[nodiscard]] u32 AuroraWallpaperPreblurredSample(u32 x, u32 y) noexcept;
+
+/// Composite `[x, x+w) x [y, y+h)` of the O(1) pre-blurred wallpaper surface
+/// tinted by `(tint_argb, glass_alpha)` into the active framebuffer / compose
+/// shadow buffer. Falls back to `FramebufferBlendFill` if the pre-blurred
+/// cache is unavailable. No-op on empty rects or when `!FramebufferAvailable()`.
+void AuroraWallpaperBlitPreblurredGlass(u32 x, u32 y, u32 w, u32 h, u32 tint_argb, u8 glass_alpha) noexcept;
+
 } // namespace duetos::drivers::video

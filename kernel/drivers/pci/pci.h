@@ -34,7 +34,10 @@
 namespace duetos::drivers::pci
 {
 
-constexpr u64 kMaxDevices = 64;
+constexpr u64 kMaxDevices = 128;
+constexpr u32 kMaxEcamWindows = 16;
+constexpr u64 kMaxEcamBytesPerEntry = 64ULL * 1024ULL * 1024ULL; // 64 MiB = 64 buses
+constexpr u64 kMaxEcamTotalBytes = 64ULL * 1024ULL * 1024ULL;    // bounded MMIO arena budget
 
 struct DeviceAddress
 {
@@ -90,6 +93,13 @@ u32 PciConfigRead32(DeviceAddress addr, u8 offset);
 u16 PciConfigRead16(DeviceAddress addr, u8 offset);
 u8 PciConfigRead8(DeviceAddress addr, u8 offset);
 void PciConfigWrite32(DeviceAddress addr, u8 offset, u32 value);
+
+/// Extended 12-bit PCIe ECAM configuration reads (`offset` in `0x000..0xFFC`).
+/// Offsets `< 0x100` work over both ECAM and legacy 0xCF8/0xCFC; offsets
+/// `>= 0x100` require an active ECAM mapping and return all-ones otherwise.
+u32 PciConfigReadExt32(DeviceAddress addr, u16 offset);
+u16 PciConfigReadExt16(DeviceAddress addr, u16 offset);
+u8 PciConfigReadExt8(DeviceAddress addr, u16 offset);
 
 // -----------------------------------------------------------------
 // BAR (Base Address Register) inspection.
@@ -234,6 +244,254 @@ constexpr Bar DecodeBarProbe(u8 index, u32 original_low, u32 original_high, u32 
                ._pad = false};
 }
 
+/// True iff `bar` is a valid MMIO BAR that starts at or extends above 4 GiB
+/// (typical for modern 8/16/32 GiB GPU VRAM / ReBAR windows). Overflow-safe.
+constexpr bool BarIsAbove4GiB(const Bar& bar)
+{
+    constexpr u64 k4GiB = 0x100000000ULL;
+    if (bar.size == 0ULL || bar.is_io)
+    {
+        return false;
+    }
+    return bar.address >= k4GiB || bar.size > (k4GiB - bar.address);
+}
+
+struct EcamWindowPlan
+{
+    u64 phys_base = 0;
+    u64 map_bytes = 0;
+    u16 segment_group = 0;
+    u8 start_bus = 0;
+    u8 mapped_end_bus = 0;
+    bool valid = false;
+};
+
+/// Compute the bounded ECAM MMIO mapping span for one ACPI MCFG entry without
+/// exhausting the kernel MMIO arena.
+constexpr EcamWindowPlan PlanEcamWindow(u64 base_address, u16 segment_group, u8 start_bus, u8 end_bus, u64 budget_bytes,
+                                        u64 per_entry_cap_bytes = kMaxEcamBytesPerEntry)
+{
+    constexpr u64 kBytesPerBus = 1ULL << 20u; // 1 MiB per bus (256 funcs * 4 KiB)
+    if (base_address == 0ULL || end_bus < start_bus || budget_bytes < kBytesPerBus ||
+        per_entry_cap_bytes < kBytesPerBus)
+    {
+        return EcamWindowPlan{};
+    }
+    const u64 bus_count = static_cast<u64>(end_bus - start_bus) + 1ULL;
+    const u64 cap = (budget_bytes < per_entry_cap_bytes) ? budget_bytes : per_entry_cap_bytes;
+    const u64 max_buses = cap >> 20u;
+    const u64 mapped_buses = (bus_count <= max_buses) ? bus_count : max_buses;
+    if (mapped_buses == 0ULL)
+    {
+        return EcamWindowPlan{};
+    }
+    return EcamWindowPlan{
+        .phys_base = base_address,
+        .map_bytes = mapped_buses << 20u,
+        .segment_group = segment_group,
+        .start_bus = start_bus,
+        .mapped_end_bus = static_cast<u8>(static_cast<u64>(start_bus) + mapped_buses - 1ULL),
+        .valid = true,
+    };
+}
+
+/// Byte offset inside an ECAM aperture starting at `start_bus` (PCIe §7.2.2).
+constexpr u64 EcamByteOffset(u8 start_bus, DeviceAddress addr, u16 offset)
+{
+    const u64 rel_bus = static_cast<u64>(addr.bus - start_bus);
+    return (rel_bus << 20u) | (static_cast<u64>(addr.device & 0x1Fu) << 15u) |
+           (static_cast<u64>(addr.function & 0x07u) << 12u) | static_cast<u64>(offset & 0xFFFu);
+}
+
+struct PcieExtCapHeader
+{
+    u16 cap_id = 0;
+    u8 version = 0;
+    u8 _pad = 0;
+    u16 next_offset = 0;
+    bool valid = false;
+    bool empty = false;
+};
+
+/// Decode one 32-bit PCIe extended capability header (`cap_id:16 | ver:4 | next:12`).
+/// Clamps misaligned, out-of-range, or self-looping `next_offset` pointers to 0.
+constexpr PcieExtCapHeader DecodeExtCapHeader(u32 raw_dword, u16 current_offset)
+{
+    PcieExtCapHeader out{};
+    if (current_offset < 0x100u || current_offset > 0xFFCu || (current_offset & 0x3u) != 0u)
+    {
+        return out;
+    }
+    if (raw_dword == 0x00000000u || raw_dword == 0xFFFFFFFFu)
+    {
+        out.empty = true;
+        return out;
+    }
+    const u16 cap_id = static_cast<u16>(raw_dword & 0xFFFFu);
+    const u8 version = static_cast<u8>((raw_dword >> 16u) & 0xFu);
+    const u16 raw_next = static_cast<u16>((raw_dword >> 20u) & 0xFFFu);
+    const bool next_ok =
+        raw_next >= 0x100u && raw_next <= 0xFFCu && (raw_next & 0x3u) == 0u && raw_next != current_offset;
+    out.cap_id = cap_id;
+    out.version = version;
+    out.next_offset = next_ok ? raw_next : u16{0};
+    out.valid = true;
+    return out;
+}
+
+inline constexpr u32 ReadConfigLe32(const u8* buf, usize offset)
+{
+    return static_cast<u32>(buf[offset + 0]) | (static_cast<u32>(buf[offset + 1]) << 8u) |
+           (static_cast<u32>(buf[offset + 2]) << 16u) | (static_cast<u32>(buf[offset + 3]) << 24u);
+}
+
+inline constexpr u16 ReadConfigLe16(const u8* buf, usize offset)
+{
+    return static_cast<u16>(static_cast<u16>(buf[offset + 0]) | (static_cast<u16>(buf[offset + 1]) << 8u));
+}
+
+/// Pure cycle-safe walker over a 4 KiB PCIe ECAM configuration buffer.
+/// Returns the offset (`0x100..0xFFC`) of the first matching extended
+/// capability, or 0 if absent / malformed.
+constexpr u16 FindExtCapabilityInConfig(const u8* ecam_buf, usize ecam_len, u16 ext_cap_id)
+{
+    if (ecam_buf == nullptr || ecam_len < 0x104u || ext_cap_id == 0u)
+    {
+        return 0u;
+    }
+    u8 visited[128]{}; // 1024 dword slots across 4 KiB ECAM
+    u16 cursor = 0x100u;
+    for (u32 hop = 0u; hop < 256u; ++hop)
+    {
+        if (static_cast<usize>(cursor) + 4u > ecam_len || (cursor & 0x3u) != 0u)
+        {
+            return 0u;
+        }
+        const u32 slot = static_cast<u32>(cursor >> 2u);
+        if ((visited[slot >> 3u] & static_cast<u8>(1u << (slot & 7u))) != 0u)
+        {
+            return 0u; // cycle detected
+        }
+        visited[slot >> 3u] |= static_cast<u8>(1u << (slot & 7u));
+
+        const PcieExtCapHeader hdr = DecodeExtCapHeader(ReadConfigLe32(ecam_buf, cursor), cursor);
+        if (!hdr.valid)
+        {
+            return 0u;
+        }
+        if (hdr.cap_id == ext_cap_id)
+        {
+            return cursor;
+        }
+        if (hdr.next_offset == 0u)
+        {
+            return 0u;
+        }
+        cursor = hdr.next_offset;
+    }
+    return 0u;
+}
+
+/// Decode PCIe Max Payload Size (Device Capabilities[2:0] / Device Control[7:5]).
+/// Valid encodings 0..5 map to 128..4096 bytes; reserved encodings return 0.
+constexpr u16 DecodePcieMaxPayloadBytes(u8 encoded)
+{
+    if (encoded > 5u)
+    {
+        return 0u;
+    }
+    return static_cast<u16>(128u << encoded);
+}
+
+/// Nominal per-lane transfer rate in MT/s for PCIe link generation 1..6.
+constexpr u32 PcieLinkSpeedMtPerSec(u8 gen)
+{
+    switch (gen)
+    {
+    case 1u:
+        return 2500u;
+    case 2u:
+        return 5000u;
+    case 3u:
+        return 8000u;
+    case 4u:
+        return 16000u;
+    case 5u:
+        return 32000u;
+    case 6u:
+        return 64000u;
+    default:
+        return 0u;
+    }
+}
+
+constexpr const char* PcieLinkGenName(u8 gen)
+{
+    switch (gen)
+    {
+    case 1u:
+        return "Gen1";
+    case 2u:
+        return "Gen2";
+    case 3u:
+        return "Gen3";
+    case 4u:
+        return "Gen4";
+    case 5u:
+        return "Gen5";
+    case 6u:
+        return "Gen6";
+    default:
+        return "Gen?";
+    }
+}
+
+constexpr bool PcieLinkWidthValid(u8 width)
+{
+    return width == 1u || width == 2u || width == 4u || width == 8u || width == 12u || width == 16u || width == 32u;
+}
+
+/// Decode PCIe Resizable BAR Control[13:8] size code `N` (`1 MiB << N`).
+constexpr u64 DecodeRebarSizeBytes(u8 encoded_n)
+{
+    if (encoded_n > 43u)
+    {
+        return 0ULL;
+    }
+    return 1ULL << (20u + static_cast<u32>(encoded_n));
+}
+
+/// Decode the largest BAR size advertised in Resizable BAR Capability[31:4].
+/// Bit `4 + k` (`k` in `0..27`) advertises `1 MiB << k` (1 MiB .. 128 TiB).
+constexpr u64 DecodeRebarMaxSupportedBytes(u32 cap_reg)
+{
+    const u32 mask = cap_reg >> 4u;
+    if (mask == 0u)
+    {
+        return 0ULL;
+    }
+    u32 highest_bit = 0u;
+    for (u32 bit = 0u; bit < 28u; ++bit)
+    {
+        if ((mask & (1u << bit)) != 0u)
+        {
+            highest_bit = bit;
+        }
+    }
+    return 1ULL << (20u + highest_bit);
+}
+
+/// Extract the Number of Resizable BARs field (entry 0 Control[7:5], valid 1..6).
+constexpr u8 DecodeRebarEntryCount(u32 first_ctrl_reg)
+{
+    const u32 count = (first_ctrl_reg >> 5u) & 0x7u;
+    if (count < 1u || count > 6u)
+    {
+        return 0u;
+    }
+    return static_cast<u8>(count);
+}
+
 } // namespace detail
 
 /// Read and size BAR `index` (0..5) on a header-type-0 endpoint.
@@ -265,6 +523,141 @@ Bar PciReadBar(DeviceAddress addr, u8 index);
 constexpr u8 kPciCapMsi = 0x05;
 constexpr u8 kPciCapPcie = 0x10;
 constexpr u8 kPciCapMsix = 0x11;
+
+// Common PCIe Extended Capability IDs (ECAM offset 0x100..0xFFC).
+constexpr u16 kPciExtCapAer = 0x0001u;
+constexpr u16 kPciExtCapAcs = 0x000Du;
+constexpr u16 kPciExtCapAts = 0x000Fu;
+constexpr u16 kPciExtCapSriov = 0x0010u;
+constexpr u16 kPciExtCapResizableBar = 0x0015u;
+constexpr u16 kPciExtCapSecondaryPcie = 0x0019u;
+constexpr u16 kPciExtCapL1PmSubstates = 0x001Eu;
+constexpr u16 kPciExtCapDataLinkFeature = 0x0025u;
+constexpr u16 kPciExtCapPhysLayer16Gt = 0x0026u; // PCIe 4.0
+constexpr u16 kPciExtCapPhysLayer32Gt = 0x002Au; // PCIe 5.0
+
+/// Decoded PCIe Capability (0x10) link generation, lane width, and MaxPayload.
+struct PcieLinkInfo
+{
+    u8 cap_offset;
+    u8 pcie_version;
+    u8 device_port_type;
+    u8 max_link_gen;       // 1..6 (Gen1..Gen6), 0 if unknown
+    u8 current_link_gen;   // 1..6 (Gen1..Gen6), 0 if unknown
+    u8 max_link_width;     // 1, 2, 4, 8, 12, 16, 32 (0 if unknown)
+    u8 current_link_width; // 1, 2, 4, 8, 12, 16, 32 (0 if unknown)
+    u8 _pad;
+    u16 max_payload_supported_bytes; // 128..4096 (0 if invalid)
+    u16 max_payload_bytes;           // 128..4096 (0 if invalid)
+};
+
+/// One BAR descriptor inside the PCIe Resizable BAR Extended Capability (0x0015).
+struct PcieResizableBarEntry
+{
+    u8 bar_index;          // 0..5
+    u8 current_size_shift; // N where size = 1 MiB << N
+    u16 _pad;
+    u32 supported_sizes_mask; // bits 27:0 = 1 MiB << bit (from Cap[31:4])
+    u64 current_size_bytes;   // 1ULL << (20 + current_size_shift)
+    u64 max_supported_bytes;  // largest advertised size in supported_sizes_mask
+};
+
+/// Decoded PCIe Resizable BAR Extended Capability (0x0015) table.
+struct PcieResizableBarInfo
+{
+    u16 ext_cap_offset; // 0x100..0xFFC, 0 if absent
+    u8 entry_count;     // 0..6
+    u8 _pad;
+    PcieResizableBarEntry entries[6];
+};
+
+namespace detail
+{
+
+/// Pure decoder for standard PCIe Capability (0x10) register values.
+constexpr PcieLinkInfo DecodePcieLinkInfo(u8 cap_offset, u16 pcie_caps, u32 dev_caps, u16 dev_ctrl, u32 link_caps,
+                                          u16 link_status)
+{
+    const u8 max_gen = static_cast<u8>(link_caps & 0xFu);
+    const u8 cur_gen = static_cast<u8>(link_status & 0xFu);
+    const u8 max_w = static_cast<u8>((link_caps >> 4u) & 0x3Fu);
+    const u8 cur_w = static_cast<u8>((link_status >> 4u) & 0x3Fu);
+    return PcieLinkInfo{
+        .cap_offset = cap_offset,
+        .pcie_version = static_cast<u8>(pcie_caps & 0xFu),
+        .device_port_type = static_cast<u8>((pcie_caps >> 4u) & 0xFu),
+        .max_link_gen = (max_gen >= 1u && max_gen <= 6u) ? max_gen : u8{0},
+        .current_link_gen = (cur_gen >= 1u && cur_gen <= 6u) ? cur_gen : u8{0},
+        .max_link_width = PcieLinkWidthValid(max_w) ? max_w : u8{0},
+        .current_link_width = PcieLinkWidthValid(cur_w) ? cur_w : u8{0},
+        ._pad = 0,
+        .max_payload_supported_bytes = DecodePcieMaxPayloadBytes(static_cast<u8>(dev_caps & 0x7u)),
+        .max_payload_bytes = DecodePcieMaxPayloadBytes(static_cast<u8>((dev_ctrl >> 5u) & 0x7u)),
+    };
+}
+
+/// Pure decoder for one PCIe Resizable BAR (Cap, Control) register pair.
+constexpr PcieResizableBarEntry DecodeRebarEntry(u32 cap_reg, u32 ctrl_reg)
+{
+    const u8 bar_idx = static_cast<u8>(ctrl_reg & 0x7u);
+    const u8 size_n = static_cast<u8>((ctrl_reg >> 8u) & 0x3Fu);
+    return PcieResizableBarEntry{
+        .bar_index = bar_idx,
+        .current_size_shift = size_n,
+        ._pad = 0,
+        .supported_sizes_mask = cap_reg >> 4u,
+        .current_size_bytes = DecodeRebarSizeBytes(size_n),
+        .max_supported_bytes = DecodeRebarMaxSupportedBytes(cap_reg),
+    };
+}
+
+/// Pure decoder for PCIe Resizable BAR Extended Capability (0x0015) from a 4 KiB
+/// ECAM configuration buffer.
+constexpr PcieResizableBarInfo DecodeResizableBarFromConfig(const u8* ecam_buf, usize ecam_len)
+{
+    PcieResizableBarInfo out{};
+    const u16 off = FindExtCapabilityInConfig(ecam_buf, ecam_len, kPciExtCapResizableBar);
+    if (off == 0u || static_cast<usize>(off) + 12u > ecam_len)
+    {
+        return out;
+    }
+    const u32 ctrl0 = ReadConfigLe32(ecam_buf, static_cast<usize>(off) + 8u);
+    const u8 count = DecodeRebarEntryCount(ctrl0);
+    if (count == 0u)
+    {
+        return out;
+    }
+    out.ext_cap_offset = off;
+    u8 valid_entries = 0u;
+    for (u8 i = 0u; i < count; ++i)
+    {
+        const usize entry_off = static_cast<usize>(off) + 4u + static_cast<usize>(i) * 8u;
+        if (entry_off + 8u > ecam_len)
+        {
+            break;
+        }
+        const u32 cap_reg = ReadConfigLe32(ecam_buf, entry_off);
+        const u32 ctrl_reg = ReadConfigLe32(ecam_buf, entry_off + 4u);
+        const PcieResizableBarEntry entry = DecodeRebarEntry(cap_reg, ctrl_reg);
+        if (entry.bar_index >= 6u)
+        {
+            continue;
+        }
+        out.entries[valid_entries++] = entry;
+    }
+    out.entry_count = valid_entries;
+    return out;
+}
+
+} // namespace detail
+
+/// Read standard PCIe Capability (0x10) link speed, width, and MaxPayload.
+/// Returns false if the device does not expose a PCIe capability.
+bool PciReadPcieLinkInfo(DeviceAddress addr, PcieLinkInfo* out);
+
+/// Read PCIe Resizable BAR Extended Capability (0x0015) via ECAM.
+/// Returns false if ECAM is unavailable or the capability is absent.
+bool PciReadResizableBarInfo(DeviceAddress addr, PcieResizableBarInfo* out);
 
 /// Find the first standard capability with the given ID. Returns
 /// the config-space offset where that capability's header lives

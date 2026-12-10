@@ -1,25 +1,31 @@
-// DuetFS — boot bring-up + self-test.
+// DuetFS — boot bring-up + root-boot handoff + self-test.
 //
 // DuetFsBoot creates the kernel's primary DuetFS volume on a 256 KiB
-// RAM block device, formats it (mkfs), seeds /etc/version with the
-// kernel build banner, and registers it in the VFS mount table at
-// "/duetfs". Subsequent reads + writes go through the same Rust
-// crate FFI any other caller would use — there's no privileged path.
+// RAM block device, formats it (mkfs), seeds the root-boot layout
+// (/etc, /bin, /system, /tmp, /etc/version, /etc/root_mode), registers
+// it in the VFS mount table at "/duetfs", and scans kernel block
+// devices to mount any on-disk v9 DuetFS volumes at "/disks/duetfs<N>".
 //
-// DuetFsSelfTest exercises the full v1 surface (mkfs, create file,
-// write, read back, mkdir, nested file, lookup, unlink, truncate)
-// against a SCRATCH RAM disk so the boot mount stays untouched.
+// DuetFsSelfTest exercises the full v9 surface (mkfs, create, write,
+// read, readdir, unlink, truncate, multi-extent, SB/block CRC, fsck +
+// repair, symlinks + loop detection, hard links, journal apply + torn-
+// write replay, AES-256-XTS, Argon2id, LZ4, snapshots, xattrs, and
+// idempotent root-layout seeding) against a SCRATCH RAM disk so the
+// boot mount stays untouched. All large scratch buffers live on the
+// kernel heap (`SelfTestScratch`) and sub-phases are split with
+// `[[gnu::noinline]]` so `-O0` debug builds keep stack frames tiny.
 
-#include "arch/x86_64/hypervisor.h"
-#include "util/build_config.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#include "diag/fix_journal.h"
 #include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/mount.h"
+#include "fs/object_generation.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
+#include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "util/types.h"
 
 namespace duetos::fs::duetfs
@@ -38,6 +44,28 @@ bool BytesEqual(const u8* a, const char* literal, usize n)
         }
     }
     return true;
+}
+
+void ZeroBytes(u8* dst, usize len)
+{
+    for (usize i = 0; i < len; ++i)
+    {
+        dst[i] = 0;
+    }
+}
+
+usize BoundedStrLen(const char* s, usize max_len)
+{
+    if (s == nullptr)
+    {
+        return 0;
+    }
+    usize n = 0;
+    while (n < max_len && s[n] != '\0')
+    {
+        ++n;
+    }
+    return n;
 }
 
 void Expect(bool cond, const char* what)
@@ -118,191 +146,96 @@ u32 ReadNodeXattrLba(const u8* image, u32 node_id)
     return ReadNodeField(image, node_id, kNodeXattrExtentOffset);
 }
 
-// Boot RAM disk handle (set by DuetFsBoot, used by the VFS routing
-// vtable in mount.cpp). u32 max == "unmounted".
-constinit u32 g_boot_handle = 0xFFFFFFFFu;
+// Boot RAM disk + on-disk mount registry state.
+constinit sync::SpinLock g_mount_registry_lock = {};
+constinit u32 g_boot_handle = kBootHandleSentinel;
+constinit bool g_boot_mounted = false;
+constinit DiskMountRegistry g_disk_mounts = {};
 
 // Boot RAM disk + scratch RAM disk live in .bss. mkfs zeroes them
-// in place via the block-device read/write callbacks — no heap
-// allocation in this slice.
-alignas(8) u8 g_boot_image[kBootImageBytes];
-alignas(8) u8 g_scratch_image[kBootImageBytes];
+// in place via the block-device read/write callbacks.
+alignas(16) u8 g_boot_image[kBootImageBytes];
+alignas(16) u8 g_scratch_image[kBootImageBytes];
 
-void SeedEtc(const Device& dev)
+struct ScopedSelfTestScratch
 {
-    // /etc dir
-    u32 etc_id = 0;
-    u32 st = duetfs_create_path(&dev, reinterpret_cast<const u8*>("/etc"), 5, kKindDir, &etc_id);
-    ExpectStatus(st, kStatusOk, "boot mkdir /etc failed");
+    SelfTestScratch* ptr = nullptr;
 
-    // /etc/version file
-    u32 ver_id = 0;
-    st = duetfs_create_path(&dev, reinterpret_cast<const u8*>("/etc/version"), 13, kKindFile, &ver_id);
-    ExpectStatus(st, kStatusOk, "boot create /etc/version failed");
+    explicit ScopedSelfTestScratch(SelfTestScratch* p) : ptr(p) {}
+    ~ScopedSelfTestScratch()
+    {
+        if (ptr != nullptr)
+        {
+            duetos::mm::KFree(ptr);
+        }
+    }
+    ScopedSelfTestScratch(const ScopedSelfTestScratch&) = delete;
+    ScopedSelfTestScratch& operator=(const ScopedSelfTestScratch&) = delete;
+};
 
-    const char banner[] = "DuetFS v1 (kernel boot)\n";
-    usize wrote = 0;
-    st = duetfs_write_at(&dev, ver_id, 0, banner, sizeof(banner) - 1, &wrote);
-    ExpectStatus(st, kStatusOk, "boot write /etc/version failed");
-    Expect(wrote == sizeof(banner) - 1, "boot write /etc/version short");
+bool EnsureRootDir(const Device& dev, const char* path, usize path_with_nul)
+{
+    u32 id = 0;
+    const u32 st = duetfs_create_path(&dev, reinterpret_cast<const u8*>(path), path_with_nul, kKindDir, &id);
+    if (st == kStatusOk)
+    {
+        return true;
+    }
+    if (st == kStatusNameExists)
+    {
+        LookupResult res{};
+        const u32 lst = duetfs_lookup(&dev, reinterpret_cast<const u8*>(path), path_with_nul, &res);
+        return lst == kStatusOk && res.kind == kKindDir;
+    }
+    return false;
 }
 
-} // namespace
-
-u32 BootHandle()
+bool EnsureRootFile(const Device& dev, const char* path, usize path_with_nul, const char* content, usize content_len)
 {
-    return g_boot_handle;
+    u32 file_id = 0;
+    u32 prev_size = 0;
+    const u32 st = duetfs_create_path(&dev, reinterpret_cast<const u8*>(path), path_with_nul, kKindFile, &file_id);
+    if (st == kStatusNameExists)
+    {
+        LookupResult res{};
+        const u32 lst = duetfs_lookup(&dev, reinterpret_cast<const u8*>(path), path_with_nul, &res);
+        if (lst != kStatusOk || res.kind != kKindFile)
+        {
+            return false;
+        }
+        file_id = res.node_id;
+        prev_size = res.size_bytes;
+    }
+    else if (st != kStatusOk)
+    {
+        return false;
+    }
+
+    if (content_len > 0)
+    {
+        usize wrote = 0;
+        const u32 wst = duetfs_write_at(&dev, file_id, 0, content, content_len, &wrote);
+        if (wst != kStatusOk || wrote != content_len)
+        {
+            return false;
+        }
+    }
+    if (prev_size > content_len)
+    {
+        if (duetfs_truncate(&dev, file_id, static_cast<u32>(content_len)) != kStatusOk)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
-Device DeviceForMountHandle(u32 block_handle)
+// -----------------------------------------------------------------
+// Self-test sub-phases (`[[gnu::noinline]]`, tiny stack frames).
+// -----------------------------------------------------------------
+
+[[gnu::noinline]] void SelfTestPhaseCore(const Device& scratch, u32* out_hello_id)
 {
-    if (block_handle == kBootHandleSentinel)
-    {
-        return MakeMemoryDevice(g_boot_image, kBootImageBytes, false);
-    }
-    return MakeBlockHandleDevice(block_handle);
-}
-
-u32 DuetFsBoot()
-{
-    // 1. Register the boot RAM block device. 4 KiB sector, 64 sectors
-    //    = 256 KiB. Kernel's RamBlockDeviceCreate copies the storage
-    //    into its own buffer, so we hand it ours and don't keep a
-    //    second pointer.
-    //
-    // Actually: RamBlockDeviceCreate allocates its OWN buffer per
-    //    the block.cpp implementation. So we need to use a memory
-    //    Device pointing at g_boot_image directly, NOT a kernel ram
-    //    block-device. The block-device adapter is exercised by the
-    //    self-test on a second RAM disk allocated through the kernel
-    //    block layer.
-    Device dev = MakeMemoryDevice(g_boot_image, kBootImageBytes, false);
-
-    // 2. Format.
-    const u32 mkfs_st = duetfs_mkfs(&dev);
-    if (mkfs_st != kStatusOk)
-    {
-        duetos::core::PanicWithValue("duetfs/boot", "mkfs failed", mkfs_st);
-    }
-
-    // 3. Seed /etc/version. Useful both as a smoke test and as a
-    //    well-known kernel-readable file callers can grep for to
-    //    confirm DuetFS is alive.
-    SeedEtc(dev);
-
-    // 4. Register in the VFS mount table. The block_handle field is
-    //    overloaded: for memory-backed mounts, we use a sentinel
-    //    handle (UINT32_MAX) and the routing layer (mount.cpp's
-    //    DuetFsLookup) maps it back to MakeMemoryDevice via the same
-    //    g_boot_image pointer. A future slice will land a registry
-    //    of duetfs mounts so multiple volumes can coexist.
-    g_boot_handle = 0xFFFFFFFFu;
-    const auto mid = duetos::fs::VfsMount("/duetfs", duetos::fs::FsType::DuetFs, g_boot_handle);
-    if (mid == duetos::fs::kInvalidMountId)
-    {
-        duetos::core::Panic("duetfs/boot", "VfsMount /duetfs failed");
-    }
-    KLOG_INFO("duetfs/boot", "OK — /duetfs mounted (256 KiB RAM, /etc/version seeded)");
-
-    // Probe every registered kernel block device. Anything that
-    // already holds a v2 DuetFS superblock gets mounted; blank
-    // devices are left alone (auto-mkfs of a real disk is too
-    // destructive to do silently). Skip partition-view handles —
-    // they show up as their own entries and we'd double-count.
-    //
-    // GAP: skipped under an emulator while the v5+ probe path is
-    // diagnosed — KVM hosts have wedged the boot tail right after
-    // the OK line above when iterating real devices through
-    // duetfs_probe (Rust). The boot mount itself is up; only the
-    // auto-mount of on-disk DuetFS volumes is gated. Re-enable
-    // once a runtime probe localises the wedge.
-    FIX_NOTE_GAP("fs/duetfs.cpp:EmulatorProbeSkip", "localise Rust duetfs_probe emulator boot-tail wedge");
-    KLOG_ONCE_WARN("fs", "fix-journal hot: localise Rust duetfs_probe emulator boo");
-    if (arch::IsEmulator())
-    {
-        arch::SerialWrite("[duetfs/boot] emulator detected — skipping on-disk probe loop\n");
-        return g_boot_handle;
-    }
-    const u32 dev_count = drivers::storage::BlockDeviceCount();
-    u32 mounted = 0;
-    for (u32 h = 0; h < dev_count; ++h)
-    {
-        if (drivers::storage::BlockDeviceIsPartition(h))
-        {
-            continue;
-        }
-        if (drivers::storage::BlockDeviceSectorCount(h) < kMinDiskBlocks)
-        {
-            continue;
-        }
-        if (!ProbeBlockHandle(h))
-        {
-            continue;
-        }
-        char mp[24] = {};
-        // Build "/disks/duetfs<N>" — N up to 999 is plenty.
-        const char prefix[] = "/disks/duetfs";
-        for (u32 i = 0; i < sizeof(prefix) - 1; ++i)
-        {
-            mp[i] = prefix[i];
-        }
-        u32 n = mounted;
-        u32 digits[3] = {};
-        u32 nd = 0;
-        do
-        {
-            digits[nd++] = n % 10;
-            n /= 10;
-        } while (n != 0 && nd < 3);
-        for (u32 i = 0; i < nd; ++i)
-        {
-            mp[sizeof(prefix) - 1 + i] = static_cast<char>('0' + digits[nd - 1 - i]);
-        }
-        mp[sizeof(prefix) - 1 + nd] = '\0';
-        const auto pmid = duetos::fs::VfsMount(mp, duetos::fs::FsType::DuetFs, h);
-        if (pmid != duetos::fs::kInvalidMountId)
-        {
-            // ProbeBlockHandle verified DuetFS magic, superblock CRC32,
-            // and the DuetOS owner GUID; register the disk-backed volume
-            // with the block-layer write chokepoint so writes succeed
-            // under ownedwrite=advisory|deny.
-            drivers::storage::BlockOwnedRegionAdd(h, 0, drivers::storage::BlockDeviceSectorCount(h), "duetfs-disk");
-            ++mounted;
-            KLOG_INFO_V("duetfs/boot", "mounted on-disk DuetFS at /disks/duetfsN; handle", h);
-        }
-    }
-    if (mounted > 0)
-    {
-        KLOG_INFO_V("duetfs/boot", "on-disk DuetFS volumes mounted", mounted);
-    }
-    return g_boot_handle;
-}
-
-void DuetFsSelfTest()
-{
-    // Gap: the v5+ surface (journal / encryption / LZ4 / snapshot /
-    // xattrs) wedges the qemu-smoke matrix on KVM hosts via a
-    // pattern we haven't fully diagnosed (RIP=-1 right after
-    // entering the self-test). The v3 surface (sections 1-14) is
-    // exercised on bare metal and passes locally with TCG; under
-    // an emulator we skip the whole self-test until the v5+
-    // wedge has a proper fix. The boot mount's mkfs + seed runs
-    // unconditionally above (DuetFsBoot), so /duetfs is still
-    // live for callers — only the scratch self-test is gated.
-    // Skip the known-wedged v5+ surface under any VMM, AND on
-    // unoptimised debug builds. A VMM whose hypervisor CPUID leaf is
-    // hidden (VirtualBox with no paravirt interface) reads as bare
-    // metal via IsEmulator(), so the debug-build guard is what keeps
-    // dev boots on such hosts off the wedge — same reasoning as the
-    // auth-pentest / password-hash debug-skips.
-    if (arch::IsEmulator() || duetos::core::kIsDebugBuild)
-    {
-        arch::SerialWrite("[duetfs/selftest] emulator or debug build — skipping (v5+ surface known-wedged)\n");
-        return;
-    }
-
-    Device scratch = MakeMemoryDevice(g_scratch_image, kBootImageBytes, false);
-
     // 1. mkfs round-trip.
     Expect(duetfs_probe(&scratch) == 0, "fresh buffer probed as valid before mkfs");
     ExpectStatus(duetfs_mkfs(&scratch), kStatusOk, "mkfs failed");
@@ -397,28 +330,33 @@ void DuetFsSelfTest()
     Expect(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/.."), 4, &res) == kStatusInvalid,
            "/.. unexpectedly accepted");
 
-    // 8. Multi-extent grow. Truncate up past one extent's worth of
-    //    blocks — the grow path should append a new extent rather
-    //    than realloc-and-copy. Verify the file still reads back
-    //    correctly across the extent boundary.
+    *out_hello_id = hello_id;
+}
+
+[[gnu::noinline]] void SelfTestPhaseMultiExtentAndFsck(const Device& scratch, u32 hello_id, SelfTestScratch& buf)
+{
+    LookupResult res{};
+    usize wrote = 0;
+    usize got = 0;
+
+    // 8. Multi-extent grow using off-stack 12 KiB pattern + readback buffers.
     u32 big_id = 0;
     ExpectStatus(duetfs_create_path(&scratch, reinterpret_cast<const u8*>("/big.bin"), 9, kKindFile, &big_id),
                  kStatusOk, "create /big.bin failed");
-    // Write a recognisable 12 KiB pattern that spans 3 blocks. The
-    // initial extent is 1 block; the second 4 KiB triggers grow.
-    u8 pattern[12 * 1024];
-    for (u32 i = 0; i < sizeof(pattern); ++i)
+    u8* pattern = buf.buf_a;
+    u8* readback = buf.buf_b;
+    for (u32 i = 0; i < kSelfTestBigBytes; ++i)
     {
         pattern[i] = static_cast<u8>((i * 7 + 13) & 0xFF);
+        readback[i] = 0;
     }
-    ExpectStatus(duetfs_write_at(&scratch, big_id, 0, pattern, sizeof(pattern), &wrote), kStatusOk,
+    ExpectStatus(duetfs_write_at(&scratch, big_id, 0, pattern, kSelfTestBigBytes, &wrote), kStatusOk,
                  "write /big.bin failed");
-    Expect(wrote == sizeof(pattern), "big write short");
-    u8 readback[12 * 1024] = {};
-    ExpectStatus(duetfs_read_file(&scratch, big_id, 0, readback, sizeof(readback), &got), kStatusOk,
+    Expect(wrote == kSelfTestBigBytes, "big write short");
+    ExpectStatus(duetfs_read_file(&scratch, big_id, 0, readback, kSelfTestBigBytes, &got), kStatusOk,
                  "read /big.bin failed");
-    Expect(got == sizeof(pattern), "big read short");
-    for (u32 i = 0; i < sizeof(pattern); ++i)
+    Expect(got == kSelfTestBigBytes, "big read short");
+    for (u32 i = 0; i < kSelfTestBigBytes; ++i)
     {
         if (readback[i] != pattern[i])
         {
@@ -426,15 +364,12 @@ void DuetFsSelfTest()
         }
     }
 
-    // 9. CRC32 corruption detection. Flip a bit in the on-disk
-    //    superblock; the next probe should reject it (kStatusCorrupt
-    //    on Fs::open).
-    g_scratch_image[8] ^= 0x01u; // anywhere outside magic; trips CRC
+    // 9. CRC32 corruption detection on superblock.
+    g_scratch_image[8] ^= 0x01u;
     Expect(duetfs_probe(&scratch) == 0, "probe accepted a CRC-corrupted SB");
-    g_scratch_image[8] ^= 0x01u; // restore; subsequent ops resume
+    g_scratch_image[8] ^= 0x01u;
 
-    // 10. fsck on a clean post-mkfs FS — should report zero leaks
-    //     AND zero per-block CRC mismatches AND zero link-count drift.
+    // 10. fsck on a clean FS + parent-id cycle detection.
     FsckReport rep{};
     ExpectStatus(duetfs_fsck(&scratch, /*repair=*/0u, &rep), kStatusOk, "fsck clean failed");
     Expect(rep.leaked_blocks == 0 && rep.missing_blocks == 0 && rep.bad_extents == 0,
@@ -443,10 +378,6 @@ void DuetFsSelfTest()
     Expect(rep.link_count_mismatch == 0, "fsck found link_count drift on clean FS");
     Expect(rep.orphan_nodes == 0, "fsck found orphan nodes on clean FS");
 
-    // Parent-id cycle detection. Corrupt /hello.txt's parent_id to
-    // point at itself; the root dir entry still reaches the node,
-    // so only the parent-chain walk catches this. Restore the field
-    // before continuing so the rest of the self-test stays clean.
     WriteNodeField(g_scratch_image, hello_id, kNodeParentIdOffset, hello_id);
     rep = FsckReport{};
     ExpectStatus(duetfs_fsck(&scratch, /*repair=*/0u, &rep), kStatusOk, "fsck parent-cycle probe failed");
@@ -456,8 +387,7 @@ void DuetFsSelfTest()
     ExpectStatus(duetfs_fsck(&scratch, /*repair=*/0u, &rep), kStatusOk, "fsck post-cycle-restore failed");
     Expect(rep.orphan_nodes == 0, "fsck parent-cycle restore left orphan count");
 
-    // 11. Symbolic link: create /linkme.txt pointing at /big.bin,
-    //     read it back through readlink + lookup the symlink.
+    // 11. Symbolic link + lookup_follow + self-cycle detection.
     u32 sym_id = 0;
     ExpectStatus(duetfs_create_symlink(&scratch, reinterpret_cast<const u8*>("/linkme.txt"), 12,
                                        reinterpret_cast<const u8*>("/big.bin"), 9, &sym_id),
@@ -470,45 +400,30 @@ void DuetFsSelfTest()
                  "lookup symlink failed");
     Expect(res.kind == kKindSymlink, "lookup symlink kind wrong");
 
-    // 11b. Auto-symlink resolution: `duetfs_lookup_follow` follows
-    //      the final symlink and surfaces the resolved target (big.bin)
-    //      rather than the symlink node itself. Cycle detection: feed
-    //      it a self-cycle and observe kStatusSymlinkLoop.
-    LookupResult fres = {};
+    LookupResult fres{};
     ExpectStatus(duetfs_lookup_follow(&scratch, reinterpret_cast<const u8*>("/linkme.txt"), 12, &fres), kStatusOk,
                  "lookup_follow symlink failed");
     Expect(fres.kind == kKindFile, "lookup_follow returned non-file kind");
     Expect(fres.node_id != sym_id, "lookup_follow did not pivot off the symlink");
-    // Build a self-cycle: /cycle -> /cycle. Resolution must abort at
-    // MAX_SYMLINK_HOPS hops with kStatusSymlinkLoop, not run forever.
     u32 cycle_id = 0;
     ExpectStatus(duetfs_create_symlink(&scratch, reinterpret_cast<const u8*>("/cycle"), 7,
                                        reinterpret_cast<const u8*>("/cycle"), 7, &cycle_id),
                  kStatusOk, "create self-cycle symlink failed");
     Expect(duetfs_lookup_follow(&scratch, reinterpret_cast<const u8*>("/cycle"), 7, &fres) == kStatusSymlinkLoop,
            "self-cycle did not surface kStatusSymlinkLoop");
-    // Remove the cycle so the rest of the self-test doesn't drag a
-    // dangling-loop sentinel through subsequent fsck passes.
     ExpectStatus(duetfs_unlink_path(&scratch, reinterpret_cast<const u8*>("/cycle"), 7), kStatusOk,
                  "unlink self-cycle symlink failed");
 
-    // 12. Hard link: create /hl.bin (same name as the source so v3's
-    //     name-must-match rule holds — first need to create a fresh
-    //     file under that name then link a second dirent to it).
+    // 12. Hard link across directories.
     u32 hl_id = 0;
     ExpectStatus(duetfs_create_path(&scratch, reinterpret_cast<const u8*>("/hl.bin"), 8, kKindFile, &hl_id), kStatusOk,
                  "create /hl.bin failed");
-    // hl.bin's parent is root. Add a hard link in /etc (rebuilding
-    // /etc since we unlinked it earlier).
     u32 etc2_id = 0;
     ExpectStatus(duetfs_create_path(&scratch, reinterpret_cast<const u8*>("/etc"), 5, kKindDir, &etc2_id), kStatusOk,
                  "rebuild /etc failed");
-    // v3's hard-link rule: the target's name must equal the new
-    // path's last component. So link /hl.bin into /etc/hl.bin.
     ExpectStatus(duetfs_link(&scratch, reinterpret_cast<const u8*>("/hl.bin"), 8,
                              reinterpret_cast<const u8*>("/etc/hl.bin"), 12),
                  kStatusOk, "duetfs_link failed");
-    // Lookup both paths — same node id, link_count == 2.
     ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/hl.bin"), 8, &res), kStatusOk,
                  "lookup /hl.bin post-link failed");
     Expect(res.node_id == hl_id, "hardlink node_id mismatch");
@@ -516,41 +431,38 @@ void DuetFsSelfTest()
                  "lookup /etc/hl.bin post-link failed");
     Expect(res.node_id == hl_id, "hardlink dual-path node_id mismatch");
 
-    // 13. Per-block CRC corruption detection. Flip a byte in a known
-    //     data block (the root dir's child-id block at LBA = data_lba)
-    //     and run fsck — should report exactly one block_crc_mismatch.
-    g_scratch_image[kDataLba * kBlockSize] ^= 0x01u; // data_lba = 15 in v5
+    // 13. Per-block CRC corruption detection on root dir block (kDataLba = 22).
+    g_scratch_image[kDataLba * kBlockSize] ^= 0x01u;
     Expect(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/hello.txt"), 11, &res) == kStatusCorrupt,
            "read-time CRC check missed data-block corruption");
     rep = FsckReport{};
     ExpectStatus(duetfs_fsck(&scratch, /*repair=*/0u, &rep), kStatusOk, "fsck post-corrupt failed");
     Expect(rep.block_crc_mismatch >= 1, "fsck missed per-block CRC corruption");
-    g_scratch_image[kDataLba * kBlockSize] ^= 0x01u; // restore (data_lba = 15 in v5)
+    g_scratch_image[kDataLba * kBlockSize] ^= 0x01u;
 
-    // 14. fsck repair: run with repair=1, then a second clean pass
-    //     should report zero again.
+    // 14. fsck repair + clean re-check.
     rep = FsckReport{};
     ExpectStatus(duetfs_fsck(&scratch, /*repair=*/1u, &rep), kStatusOk, "fsck repair failed");
     Expect(rep.repaired == 1, "fsck didn't claim repaired");
     rep = FsckReport{};
     ExpectStatus(duetfs_fsck(&scratch, /*repair=*/0u, &rep), kStatusOk, "post-repair fsck failed");
     Expect(rep.block_crc_mismatch == 0, "post-repair still has CRC mismatch");
+}
 
+[[gnu::noinline]] void SelfTestPhaseJournal(const Device& scratch, SelfTestScratch& buf)
+{
     // 15. Journal happy-path: write a known block via duetfs_journal_apply,
-    //     read it back through duetfs_block_read, then check that the
-    //     descriptor state is back to 0 (apply finished).
+    //     read it back through duetfs_block_read, verify descriptor cleared.
     {
-        u8 jpayload[kBlockSize] = {};
+        u8* jpayload = buf.buf_a;
+        u8* jread = buf.buf_b;
         for (u32 i = 0; i < kBlockSize; ++i)
         {
             jpayload[i] = static_cast<u8>((i * 31 + 5) & 0xFF);
+            jread[i] = 0;
         }
-        // Pick an unused tail block — the boot image's last block is
-        // always free post-mkfs (we only allocate the root extent +
-        // hello.txt's headroom + big.bin's 3 blocks + linkme + hl + etc).
         const u32 tail_lba = kBootImageBlocks - 1;
         ExpectStatus(duetfs_journal_apply(&scratch, tail_lba, jpayload), kStatusOk, "journal_apply happy-path failed");
-        u8 jread[kBlockSize] = {};
         ExpectStatus(duetfs_block_read(&scratch, tail_lba, jread), kStatusOk, "block_read post-journal_apply failed");
         for (u32 i = 0; i < kBlockSize; ++i)
         {
@@ -559,34 +471,31 @@ void DuetFsSelfTest()
                 duetos::core::PanicWithValue("duetfs/selftest", "journal_apply readback mismatch", i);
             }
         }
-        // Descriptor cleared.
         Expect(duetfs_journal_state(&scratch) == 0, "journal state non-zero post-apply");
     }
 
-    // 16. Journal torn-write recovery: inject a COMMITTED descriptor
-    //     pointing at a target block but DON'T finish the apply. The
-    //     descriptor state should be 1 (committed). A subsequent
-    //     duetfs_probe / duetfs_lookup re-opens the FS — Fs::open
-    //     replays the journal and the target block reflects the
-    //     staged payload.
+    // 16. Journal torn-write recovery: inject COMMITTED descriptor without
+    //     applying; verify read-only `duetfs_probe` preserves journal state,
+    //     then trigger `Fs::open` via `duetfs_lookup` to replay the txn.
     {
-        u8 torn_payload[kBlockSize] = {};
+        u8* torn_payload = buf.buf_a;
+        u8* pre = buf.block_c;
+        u8* mid = buf.block_d;
+        u8* post = buf.block_e;
         for (u32 i = 0; i < kBlockSize; ++i)
         {
             torn_payload[i] = static_cast<u8>(0xA0u ^ (i & 0xFFu));
+            pre[i] = 0;
+            mid[i] = 0;
+            post[i] = 0;
         }
         const u32 tail_lba = kBootImageBlocks - 2;
-        // Read the tail block's pre-injection contents.
-        u8 pre[kBlockSize] = {};
         ExpectStatus(duetfs_block_read(&scratch, tail_lba, pre), kStatusOk, "pre-injection block_read failed");
 
-        // Inject — descriptor goes COMMITTED; tail_lba unchanged on disk.
         ExpectStatus(duetfs_journal_inject_for_test(&scratch, tail_lba, torn_payload), kStatusOk,
                      "journal inject failed");
         Expect(duetfs_journal_state(&scratch) == 1, "journal state not COMMITTED after inject");
 
-        // Tail block STILL holds pre-injection contents — apply hasn't run yet.
-        u8 mid[kBlockSize] = {};
         ExpectStatus(duetfs_block_read(&scratch, tail_lba, mid), kStatusOk, "mid block_read failed");
         bool unchanged_pre_replay = true;
         for (u32 i = 0; i < kBlockSize; ++i)
@@ -599,12 +508,16 @@ void DuetFsSelfTest()
         }
         Expect(unchanged_pre_replay, "tail block changed before replay");
 
-        // Trigger Fs::open via duetfs_probe — replays the journal.
+        // duetfs_probe inspects only block 0 (read-only, no Fs::open replay).
         Expect(duetfs_probe(&scratch) == 1, "probe failed pre-replay");
+        Expect(duetfs_journal_state(&scratch) == 1, "read-only probe unexpectedly cleared journal");
+
+        // Trigger Fs::open via duetfs_lookup — replays the committed journal txn.
+        LookupResult replay_res{};
+        ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/"), 2, &replay_res), kStatusOk,
+                     "lookup failed during journal replay");
         Expect(duetfs_journal_state(&scratch) == 0, "journal state non-zero post-replay");
 
-        // Tail block now reflects the injected payload.
-        u8 post[kBlockSize] = {};
         ExpectStatus(duetfs_block_read(&scratch, tail_lba, post), kStatusOk, "post block_read failed");
         for (u32 i = 0; i < kBlockSize; ++i)
         {
@@ -614,27 +527,25 @@ void DuetFsSelfTest()
             }
         }
     }
+}
 
-    // 17. Crypto primitives: AES-256-XTS round-trip — encrypt then
-    //     decrypt should restore the original bytes.
+[[gnu::noinline]] void SelfTestPhaseCryptoAndLz4(const Device& scratch, SelfTestScratch& buf)
+{
+    // 17. AES-256-XTS round-trip on off-stack 4 KiB buffers.
     {
         u8 key[kXtsKeyBytes] = {};
         for (u32 i = 0; i < kXtsKeyBytes; ++i)
         {
             key[i] = static_cast<u8>(0x40u + i);
         }
-        u8 plain[kBlockSize] = {};
+        u8* plain = buf.block_c;
+        u8* cipher = buf.block_d;
         for (u32 i = 0; i < kBlockSize; ++i)
         {
             plain[i] = static_cast<u8>((i * 11 + 17) & 0xFF);
-        }
-        u8 cipher[kBlockSize] = {};
-        for (u32 i = 0; i < kBlockSize; ++i)
-        {
             cipher[i] = plain[i];
         }
         ExpectStatus(duetfs_xts_encrypt_block(key, /*sector=*/42, cipher), kStatusOk, "xts encrypt failed");
-        // Differs from plaintext.
         bool any_diff = false;
         for (u32 i = 0; i < kBlockSize; ++i)
         {
@@ -645,7 +556,6 @@ void DuetFsSelfTest()
             }
         }
         Expect(any_diff, "xts encrypt produced identity");
-        // Round-trip back.
         ExpectStatus(duetfs_xts_decrypt_block(key, /*sector=*/42, cipher), kStatusOk, "xts decrypt failed");
         for (u32 i = 0; i < kBlockSize; ++i)
         {
@@ -656,9 +566,7 @@ void DuetFsSelfTest()
         }
     }
 
-    // 18. Argon2id KDF determinism: same password+salt+params => same key.
-    //     Use deliberately-tiny params (8 KiB, 1 iter, 1 lane) — proven
-    //     correctness without paying ~100 ms in boot self-test path.
+    // 18. Argon2id KDF determinism (8 KiB, 1 iter, 1 lane).
     {
         const u8 pw1[] = "correct horse battery staple";
         const u8 salt[16] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
@@ -678,7 +586,6 @@ void DuetFsSelfTest()
                 duetos::core::PanicWithValue("duetfs/selftest", "argon2id determinism failed", i);
             }
         }
-        // Different password → different key.
         const u8 pw2[] = "incorrect horse battery staple";
         u8 k3[kXtsKeyBytes] = {};
         ExpectStatus(duetfs_kdf_argon2id(pw2, sizeof(pw2) - 1, salt, sizeof(salt),
@@ -696,45 +603,36 @@ void DuetFsSelfTest()
         Expect(diff_pw, "argon2id different passwords produced same key");
     }
 
-    // 19. LZ4 round-trip on a redundant payload — compressed size
-    //     should be smaller than uncompressed; decompression should
-    //     reproduce the original bytes verbatim. Then write the
-    //     compressed bytes through duetfs_write_at, read them back
-    //     through duetfs_read_file, decompress, and verify — proving
-    //     LZ4 + DuetFS storage compose end-to-end.
+    // 19. LZ4 round-trip + DuetFS storage composition using off-stack buffers.
     {
-        constexpr usize kPayloadLen = 4096;
-        u8 lz_plain[kPayloadLen] = {};
-        // Highly redundant pattern: 16-byte phrase repeated. LZ4
-        // compresses this near-trivially (>20× ratio).
+        constexpr usize kPayloadLen = kSelfTestLz4PayloadBytes;
+        constexpr usize kCompressCap = kSelfTestLz4CompressCap;
+        u8* lz_plain = buf.block_c;
+        u8* compressed = buf.buf_a;
+        u8* decompressed = buf.block_d;
+        u8* lz_readback = buf.buf_b;
+        u8* final_decomp = buf.block_e;
+
         const char phrase[] = "duetfs/lz4 v7! ";
         for (usize i = 0; i < kPayloadLen; ++i)
         {
             lz_plain[i] = static_cast<u8>(phrase[i % (sizeof(phrase) - 1)]);
+            decompressed[i] = 0;
+            final_decomp[i] = 0;
         }
+        ZeroBytes(compressed, kCompressCap);
+        ZeroBytes(lz_readback, kCompressCap);
+
         const usize bound = duetfs_lz4_compress_bound(kPayloadLen);
-        // `bound` is the impl's reported worst case — the source of
-        // truth, not a hand-coded guess. The old check assumed the
-        // canonical LZ4 bound (n + n/255 + 16 ≈ +144); the actual
-        // backend (lz4_flex get_maximum_output_size + 4) is more
-        // conservative (~1.1·n + ~20 ≈ +430 for 4 KiB), which legitimately
-        // exceeds the old kPayloadLen+256 ceiling AND the old 4352 buffer.
-        // Sanity-check only that it's positive and not absurd: no
-        // LZ4-family compressor expands past ~1.1×, so 2·n+64 is a
-        // never-false-positive cap that still catches 0 / garbage.
-        constexpr usize kCompressCap = 2 * kPayloadLen + 64;
         Expect(bound > 0 && bound <= kCompressCap, "lz4 bound out of range");
-        u8 compressed[kCompressCap] = {};
-        Expect(bound <= sizeof(compressed), "lz4 bound exceeds local buffer");
         usize comp_len = 0;
-        ExpectStatus(duetfs_lz4_compress(lz_plain, kPayloadLen, compressed, sizeof(compressed), &comp_len), kStatusOk,
+        ExpectStatus(duetfs_lz4_compress(lz_plain, kPayloadLen, compressed, kCompressCap, &comp_len), kStatusOk,
                      "lz4_compress failed");
         Expect(comp_len > 0 && comp_len < kPayloadLen, "lz4_compress produced no shrink");
 
-        u8 decompressed[kPayloadLen] = {};
         usize decomp_len = 0;
-        ExpectStatus(duetfs_lz4_decompress(compressed, comp_len, decompressed, sizeof(decompressed), &decomp_len),
-                     kStatusOk, "lz4_decompress failed");
+        ExpectStatus(duetfs_lz4_decompress(compressed, comp_len, decompressed, kPayloadLen, &decomp_len), kStatusOk,
+                     "lz4_decompress failed");
         Expect(decomp_len == kPayloadLen, "lz4 decompressed size wrong");
         for (usize i = 0; i < kPayloadLen; ++i)
         {
@@ -744,8 +642,6 @@ void DuetFsSelfTest()
             }
         }
 
-        // FS round-trip: write the compressed bytes into a new file
-        // through duetfs_write_at, read them back, decompress, verify.
         u32 lz_id = 0;
         ExpectStatus(duetfs_create_path(&scratch, reinterpret_cast<const u8*>("/lz4.bin"), 9, kKindFile, &lz_id),
                      kStatusOk, "create /lz4.bin failed");
@@ -753,15 +649,13 @@ void DuetFsSelfTest()
         ExpectStatus(duetfs_write_at(&scratch, lz_id, 0, compressed, comp_len, &lz_wrote), kStatusOk,
                      "write /lz4.bin failed");
         Expect(lz_wrote == comp_len, "lz4 fs write short");
-        u8 lz_readback[4352] = {};
         usize lz_got = 0;
-        ExpectStatus(duetfs_read_file(&scratch, lz_id, 0, lz_readback, sizeof(lz_readback), &lz_got), kStatusOk,
+        ExpectStatus(duetfs_read_file(&scratch, lz_id, 0, lz_readback, kCompressCap, &lz_got), kStatusOk,
                      "read /lz4.bin failed");
         Expect(lz_got == comp_len, "lz4 fs read short");
-        u8 final_decomp[kPayloadLen] = {};
         usize final_len = 0;
-        ExpectStatus(duetfs_lz4_decompress(lz_readback, lz_got, final_decomp, sizeof(final_decomp), &final_len),
-                     kStatusOk, "lz4 final decompress failed");
+        ExpectStatus(duetfs_lz4_decompress(lz_readback, lz_got, final_decomp, kPayloadLen, &final_len), kStatusOk,
+                     "lz4 final decompress failed");
         Expect(final_len == kPayloadLen, "lz4 final decompressed size wrong");
         for (usize i = 0; i < kPayloadLen; ++i)
         {
@@ -771,13 +665,14 @@ void DuetFsSelfTest()
             }
         }
     }
+}
 
-    // 20. Snapshot round-trip: create a marker file, take a
-    //     snapshot, modify the FS (create another file + write to
-    //     existing file), restore the snapshot, verify the modified
-    //     state is gone and the snapshotted state is back.
+[[gnu::noinline]] void SelfTestPhaseSnapshotAndXattr(const Device& scratch, u32 hello_id)
+{
+    LookupResult res{};
+
+    // 20. Snapshot round-trip.
     {
-        // Pre-snapshot state: create /snap_pre.bin with known bytes.
         u32 pre_id = 0;
         ExpectStatus(duetfs_create_path(&scratch, reinterpret_cast<const u8*>("/snap_pre.bin"), 14, kKindFile, &pre_id),
                      kStatusOk, "create /snap_pre.bin failed");
@@ -786,12 +681,10 @@ void DuetFsSelfTest()
         ExpectStatus(duetfs_write_at(&scratch, pre_id, 0, pre_payload, sizeof(pre_payload) - 1, &sw), kStatusOk,
                      "pre-snapshot write failed");
 
-        // Take the snapshot.
         Expect(duetfs_snapshot_present(&scratch) == 0, "snapshot already present pre-create");
         ExpectStatus(duetfs_snapshot_create(&scratch, /*ts_ns=*/123456789u), kStatusOk, "snapshot_create failed");
         Expect(duetfs_snapshot_present(&scratch) == 1, "snapshot not present post-create");
 
-        // Modify post-snapshot: add /snap_post.bin and overwrite snap_pre.
         u32 post_id = 0;
         ExpectStatus(
             duetfs_create_path(&scratch, reinterpret_cast<const u8*>("/snap_post.bin"), 15, kKindFile, &post_id),
@@ -800,7 +693,6 @@ void DuetFsSelfTest()
         ExpectStatus(duetfs_write_at(&scratch, pre_id, 0, overwrite_payload, sizeof(overwrite_payload) - 1, &sw),
                      kStatusOk, "post-snapshot write failed");
 
-        // Verify the post-snapshot state is in effect.
         ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/snap_post.bin"), 15, &res), kStatusOk,
                      "post-snapshot lookup failed");
         u8 snap_buf[32] = {};
@@ -809,31 +701,18 @@ void DuetFsSelfTest()
                      "post-snapshot read failed");
         Expect(BytesEqual(snap_buf, "post-overwrite", sizeof(overwrite_payload) - 1), "post-snapshot content wrong");
 
-        // Restore the snapshot.
         ExpectStatus(duetfs_snapshot_restore(&scratch), kStatusOk, "snapshot_restore failed");
-
-        // Snapshot stays present after restore (slot keeps its copy).
         Expect(duetfs_snapshot_present(&scratch) == 1, "snapshot vanished after restore");
-
-        // /snap_post.bin should be gone (it was created post-snapshot).
         Expect(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/snap_post.bin"), 15, &res) == kStatusNotFound,
                "post-snapshot file survived restore");
 
-        // /snap_pre.bin's content should be "pre-snapshot" again.
-        for (u32 i = 0; i < sizeof(snap_buf); ++i)
-            snap_buf[i] = 0;
+        ZeroBytes(snap_buf, sizeof(snap_buf));
         ExpectStatus(duetfs_read_file(&scratch, pre_id, 0, snap_buf, sizeof(snap_buf), &rg), kStatusOk,
                      "post-restore read failed");
         Expect(BytesEqual(snap_buf, "pre-snapshot", sizeof(pre_payload) - 1), "post-restore content wrong");
     }
 
     // 21. xattr / ACL round-trip on /hello.txt.
-    //     a. Set system.posix_acl_access (mock 8-byte ACL payload).
-    //     b. Set user.note (variable-length).
-    //     c. Get + verify each.
-    //     d. List names and verify both appear.
-    //     e. Remove user.note, verify list shrinks.
-    //     f. Probe a missing xattr (kStatusNotFound).
     {
         const char* xpath = "/hello.txt";
         const u8 acl_value[8] = {0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0xFF, 0xFF};
@@ -853,7 +732,6 @@ void DuetFsSelfTest()
                                       reinterpret_cast<const u8*>(note_value), note_value_len),
                      kStatusOk, "xattr_set note failed");
 
-        // Get acl.
         u8 xbuf[64] = {};
         usize xlen = 0;
         ExpectStatus(duetfs_xattr_get(&scratch, reinterpret_cast<const u8*>(xpath), 11,
@@ -865,25 +743,19 @@ void DuetFsSelfTest()
             Expect(xbuf[i] == acl_value[i], "xattr acl content mismatch");
         }
 
-        // Get note.
-        for (usize i = 0; i < sizeof(xbuf); ++i)
-            xbuf[i] = 0;
+        ZeroBytes(xbuf, sizeof(xbuf));
         ExpectStatus(duetfs_xattr_get(&scratch, reinterpret_cast<const u8*>(xpath), 11,
                                       reinterpret_cast<const u8*>(note_name), note_name_len, xbuf, sizeof(xbuf), &xlen),
                      kStatusOk, "xattr_get note failed");
         Expect(xlen == note_value_len, "xattr note wrong size");
         Expect(BytesEqual(xbuf, note_value, note_value_len), "xattr note content mismatch");
 
-        // List — both names, NUL-separated.
         u8 lbuf2[128] = {};
         usize llen = 0;
         ExpectStatus(duetfs_xattr_list(&scratch, reinterpret_cast<const u8*>(xpath), 11, lbuf2, sizeof(lbuf2), &llen),
                      kStatusOk, "xattr_list failed");
-        // Each name + 1 byte NUL.
         Expect(llen == acl_name_len + 1 + note_name_len + 1, "xattr_list size wrong");
 
-        // Corrupt the xattr block itself. All xattr consumers should
-        // return kStatusCorrupt before parsing or rewriting records.
         const u32 xattr_lba = ReadNodeXattrLba(g_scratch_image, hello_id);
         Expect(xattr_lba >= kDataLba, "xattr lba missing before corruption probe");
         g_scratch_image[xattr_lba * kBlockSize] ^= 0x01u;
@@ -904,24 +776,444 @@ void DuetFsSelfTest()
                "xattr_remove rewrote CRC-corrupted block");
         g_scratch_image[xattr_lba * kBlockSize] ^= 0x01u;
 
-        // Remove note.
         ExpectStatus(duetfs_xattr_remove(&scratch, reinterpret_cast<const u8*>(xpath), 11,
                                          reinterpret_cast<const u8*>(note_name), note_name_len),
                      kStatusOk, "xattr_remove note failed");
-        // Re-list — only acl now.
         llen = 0;
         ExpectStatus(duetfs_xattr_list(&scratch, reinterpret_cast<const u8*>(xpath), 11, lbuf2, sizeof(lbuf2), &llen),
                      kStatusOk, "xattr_list post-remove failed");
         Expect(llen == acl_name_len + 1, "xattr_list post-remove size wrong");
 
-        // Probe missing xattr.
         Expect(duetfs_xattr_get(&scratch, reinterpret_cast<const u8*>(xpath), 11,
                                 reinterpret_cast<const u8*>(note_name), note_name_len, xbuf, sizeof(xbuf),
                                 &xlen) == kStatusNotFound,
                "xattr_get of removed name returned ok");
     }
+}
 
-    KLOG_INFO("duetfs/selftest", "OK — v8 xattrs + snapshots + LZ4 + AES-XTS + Argon2 + journal + CRC passed");
+[[gnu::noinline]] void SelfTestPhaseRootSeedIdempotent(const Device& scratch)
+{
+    // 22. Idempotent root-boot layout seeding on a volume that already has /etc.
+    const char banner[] = "DuetOS selftest v9\n";
+    SeedBootRootLayout(scratch, banner);
+    SeedBootRootLayout(scratch, banner);
+
+    LookupResult res{};
+    ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/etc"), 5, &res), kStatusOk, "root /etc missing");
+    Expect(res.kind == kKindDir, "root /etc not dir");
+    ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/bin"), 5, &res), kStatusOk, "root /bin missing");
+    Expect(res.kind == kKindDir, "root /bin not dir");
+    ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/system"), 8, &res), kStatusOk,
+                 "root /system missing");
+    Expect(res.kind == kKindDir, "root /system not dir");
+    ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/tmp"), 5, &res), kStatusOk, "root /tmp missing");
+    Expect(res.kind == kKindDir, "root /tmp not dir");
+
+    ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/etc/version"), 13, &res), kStatusOk,
+                 "root /etc/version missing");
+    Expect(res.kind == kKindFile && res.size_bytes == sizeof(banner) - 1, "root /etc/version size mismatch");
+    u8 vbuf[64] = {};
+    usize vgot = 0;
+    ExpectStatus(duetfs_read_file(&scratch, res.node_id, 0, vbuf, sizeof(vbuf), &vgot), kStatusOk,
+                 "root /etc/version read failed");
+    Expect(vgot == sizeof(banner) - 1 && BytesEqual(vbuf, banner, vgot), "root /etc/version content mismatch");
+
+    ExpectStatus(duetfs_lookup(&scratch, reinterpret_cast<const u8*>("/etc/root_mode"), 15, &res), kStatusOk,
+                 "root /etc/root_mode missing");
+    Expect(res.kind == kKindFile && res.size_bytes == 7, "root /etc/root_mode size mismatch");
+    ZeroBytes(vbuf, sizeof(vbuf));
+    ExpectStatus(duetfs_read_file(&scratch, res.node_id, 0, vbuf, sizeof(vbuf), &vgot), kStatusOk,
+                 "root /etc/root_mode read failed");
+    Expect(vgot == 7 && BytesEqual(vbuf, "duetfs\n", 7), "root /etc/root_mode content mismatch");
+
+    FsckReport rep{};
+    ExpectStatus(duetfs_fsck(&scratch, /*repair=*/0u, &rep), kStatusOk, "post-seed fsck failed");
+    Expect(rep.leaked_blocks == 0 && rep.missing_blocks == 0 && rep.bad_extents == 0 && rep.block_crc_mismatch == 0 &&
+               rep.link_count_mismatch == 0 && rep.orphan_nodes == 0,
+           "post-seed fsck reported inconsistency");
+}
+
+} // namespace
+
+u32 BootHandle()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+    const u32 h = g_boot_handle;
+    sync::SpinLockRelease(g_mount_registry_lock, flags);
+    return h;
+}
+
+bool IsBootMounted()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+    const bool mounted = g_boot_mounted;
+    sync::SpinLockRelease(g_mount_registry_lock, flags);
+    return mounted;
+}
+
+u32 DiskMountCount()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+    const u32 n = g_disk_mounts.Count();
+    sync::SpinLockRelease(g_mount_registry_lock, flags);
+    return n;
+}
+
+u32 DiskMountHandle(u32 index)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+    const u32 h = g_disk_mounts.Handle(index);
+    sync::SpinLockRelease(g_mount_registry_lock, flags);
+    return h;
+}
+
+const char* DiskMountPoint(u32 index)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+    const char* mp = g_disk_mounts.MountPoint(index);
+    sync::SpinLockRelease(g_mount_registry_lock, flags);
+    return mp;
+}
+
+bool ResolveRootPivotTarget(const char* cmdline, u32* out_block_handle, char* out_mount_path, usize mount_cap)
+{
+    bool boot_mounted = false;
+    DiskMountRegistry snapshot{};
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+        boot_mounted = g_boot_mounted;
+        snapshot = g_disk_mounts;
+        sync::SpinLockRelease(g_mount_registry_lock, flags);
+    }
+    return ResolveRootPivotTargetFromRegistry(cmdline, boot_mounted, snapshot, out_block_handle, out_mount_path,
+                                              mount_cap);
+}
+
+void SeedBootRootLayout(const Device& dev, const char* release_banner)
+{
+    if (dev.read == nullptr || dev.write == nullptr || dev.block_count < kMinDiskBlocks || dev.read_only != 0)
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout skipped (invalid or read-only device)");
+        return;
+    }
+
+    if (!EnsureRootDir(dev, "/etc", 5))
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout: ensure /etc failed");
+        return;
+    }
+    if (!EnsureRootDir(dev, "/bin", 5))
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout: ensure /bin failed");
+    }
+    if (!EnsureRootDir(dev, "/system", 8))
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout: ensure /system failed");
+    }
+    if (!EnsureRootDir(dev, "/tmp", 5))
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout: ensure /tmp failed");
+    }
+
+    const char kFallbackBanner[] = "DuetFS v9 (kernel boot)\n";
+    const char* banner = kFallbackBanner;
+    usize banner_len = sizeof(kFallbackBanner) - 1u;
+    if (release_banner != nullptr && release_banner[0] != '\0')
+    {
+        const usize n = BoundedStrLen(release_banner, kBlockSize);
+        if (n > 0)
+        {
+            banner = release_banner;
+            banner_len = n;
+        }
+    }
+
+    if (!EnsureRootFile(dev, "/etc/version", 13, banner, banner_len))
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout: ensure /etc/version failed");
+    }
+    const char kRootMode[] = "duetfs\n";
+    if (!EnsureRootFile(dev, "/etc/root_mode", 15, kRootMode, sizeof(kRootMode) - 1u))
+    {
+        KLOG_WARN("duetfs/root", "SeedBootRootLayout: ensure /etc/root_mode failed");
+    }
+}
+
+void DuetFsMountDiskVolumes()
+{
+    // Probe every registered kernel block device. Anything that
+    // already holds a valid v9 DuetFS superblock (magic, version,
+    // DuetOS owner GUID, DiskLayout, CRC32) gets mounted at
+    // /disks/duetfs<N>; blank or non-DuetFS devices fast-reject on
+    // block 0 via the page-aligned DMA bounce buffer in
+    // ProbeBlockHandle (auto-mkfs of a real disk is too destructive
+    // to do silently). Skip partition-view handles and handles
+    // already registered in `g_disk_mounts`.
+    const u32 dev_count = drivers::storage::BlockDeviceCount();
+    u32 newly_mounted = 0;
+    for (u32 h = 0; h < dev_count; ++h)
+    {
+        if (h == kBootHandleSentinel)
+        {
+            continue;
+        }
+        if (drivers::storage::BlockDeviceIsPartition(h))
+        {
+            continue;
+        }
+        const u32 ssz = drivers::storage::BlockDeviceSectorSize(h);
+        if (ssz == 0 || (kBlockSize % ssz) != 0)
+        {
+            continue;
+        }
+        const u64 block_count = drivers::storage::BlockDeviceSectorCount(h) / (kBlockSize / ssz);
+        if (block_count < kMinDiskBlocks)
+        {
+            continue;
+        }
+
+        char mp[kDiskMountPathCap] = {};
+        bool skip = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+            if (g_disk_mounts.ContainsHandle(h) || !g_disk_mounts.NextMountPath(mp, sizeof(mp)))
+            {
+                skip = true;
+            }
+            sync::SpinLockRelease(g_mount_registry_lock, flags);
+        }
+        if (skip)
+        {
+            continue;
+        }
+
+        if (!ProbeBlockHandle(h))
+        {
+            continue;
+        }
+
+        const auto pmid = duetos::fs::VfsMount(mp, duetos::fs::FsType::DuetFs, h);
+        if (pmid != duetos::fs::kInvalidMountId)
+        {
+            // ProbeBlockHandle verified DuetFS magic, superblock CRC32,
+            // and the DuetOS owner GUID; register the disk-backed volume
+            // with the block-layer write chokepoint so writes succeed
+            // under ownedwrite=advisory|deny.
+            drivers::storage::BlockOwnedRegionAdd(h, 0, drivers::storage::BlockDeviceSectorCount(h), "duetfs-disk");
+            bool registered = false;
+            {
+                const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+                registered = g_disk_mounts.Register(h);
+                sync::SpinLockRelease(g_mount_registry_lock, flags);
+            }
+            if (registered)
+            {
+                ++newly_mounted;
+                KLOG_INFO_V("duetfs/boot", "mounted on-disk DuetFS at /disks/duetfsN; handle", h);
+            }
+        }
+    }
+    if (newly_mounted > 0)
+    {
+        KLOG_INFO_V("duetfs/boot", "on-disk DuetFS volumes mounted", newly_mounted);
+    }
+}
+
+Device DeviceForMountHandle(u32 block_handle)
+{
+    if (block_handle == kBootHandleSentinel)
+    {
+        return MakeMemoryDevice(g_boot_image, kBootImageBytes, false);
+    }
+    return MakeBlockHandleDevice(block_handle);
+}
+
+u32 DuetFsBoot()
+{
+    // 1. Wrap the .bss-resident 256 KiB boot RAM volume directly.
+    Device dev = MakeMemoryDevice(g_boot_image, kBootImageBytes, false);
+
+    // 2. Format.
+    const u32 mkfs_st = duetfs_mkfs(&dev);
+    if (mkfs_st != kStatusOk)
+    {
+        duetos::core::PanicWithValue("duetfs/boot", "mkfs failed", mkfs_st);
+    }
+
+    // 3. Seed root-boot layout (/etc, /bin, /system, /tmp, /etc/version, /etc/root_mode).
+    SeedBootRootLayout(dev, "DuetFS v9 (kernel boot)\n");
+    LookupResult ver_check{};
+    const u32 ver_st = duetfs_lookup(&dev, reinterpret_cast<const u8*>("/etc/version"), 13, &ver_check);
+    if (ver_st != kStatusOk || ver_check.kind != kKindFile)
+    {
+        duetos::core::PanicWithValue("duetfs/boot", "boot seed /etc/version failed", ver_st);
+    }
+
+    // 4. Register in the VFS mount table at /duetfs.
+    const auto mid = duetos::fs::VfsMount("/duetfs", duetos::fs::FsType::DuetFs, kBootHandleSentinel);
+    if (mid == duetos::fs::kInvalidMountId)
+    {
+        duetos::core::Panic("duetfs/boot", "VfsMount /duetfs failed");
+    }
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_mount_registry_lock);
+        g_boot_handle = kBootHandleSentinel;
+        g_boot_mounted = true;
+        sync::SpinLockRelease(g_mount_registry_lock, flags);
+    }
+    KLOG_INFO("duetfs/boot", "OK — /duetfs mounted (256 KiB RAM, root layout seeded)");
+
+    // 5. Probe and mount any pre-formatted on-disk v9 DuetFS volumes.
+    DuetFsMountDiskVolumes();
+    return kBootHandleSentinel;
+}
+
+namespace
+{
+
+// (mount handle, node id) -> generation; see duetfs.h "Node generations".
+constinit ObjectGenerationMap g_node_gens{};
+constinit sched::Mutex g_node_gens_lock{};
+// Serializes the tracked unlink / rename wrappers, so the link-count check
+// and the operation it decides on are not interleaved with another tracked
+// unlink of the same node's other name. Outer to g_node_gens_lock.
+constinit sched::Mutex g_tracked_unlink_lock{};
+
+u64 NodeGenerationKey(u32 mount_handle, u32 node_id)
+{
+    // +1 keeps the key non-zero (0 = empty bucket) for handle 0 / node 0.
+    return ((static_cast<u64>(mount_handle) + 1u) << 32) | node_id;
+}
+
+// Retire `node_id`: give it a fresh generation. False on OOM.
+bool RetireNode(u32 mount_handle, u32 node_id)
+{
+    sched::MutexLock(&g_node_gens_lock);
+    const bool ok = g_node_gens.Set(NodeGenerationKey(mount_handle, node_id), NextObjectGeneration());
+    sched::MutexUnlock(&g_node_gens_lock);
+    return ok;
+}
+
+// Look `path` up without following a final symlink (unlink / rename act on
+// the link itself). False on a miss.
+bool LookupNodeNoFollow(const Device* dev, const u8* path, usize path_max, u32* node_id_out)
+{
+    LookupResult r{};
+    if (duetfs_lookup(dev, path, path_max, &r) != kStatusOk || r.kind == kKindMiss)
+        return false;
+    *node_id_out = r.node_id;
+    return true;
+}
+
+// Make sure the generation map already holds a key for `node_id`, so the
+// post-success RetireNode is an in-place update that cannot fail (only a NEW
+// key can hit OOM / the cap). Stores the current generation: no observable
+// change. False on OOM.
+bool ReserveNodeGeneration(u32 mount_handle, u32 node_id)
+{
+    sched::MutexLock(&g_node_gens_lock);
+    const u64 key = NodeGenerationKey(mount_handle, node_id);
+    const bool ok = g_node_gens.Set(key, g_node_gens.Get(key, 0));
+    sched::MutexUnlock(&g_node_gens_lock);
+    return ok;
+}
+
+// Decide, BEFORE an unlink / rename-over, whether removing one name of
+// `node_id` frees it (its last hard link): only then does the id become
+// reusable by another file, so only then is it retired -- and only AFTER the
+// operation succeeded (a failed unlink must leave the node and every fd /
+// mapping of it untouched). Removing one of several links never retires.
+// `*retire_out` = retire after success. kStatusOk or the failure status (the
+// operation must then not run).
+u32 PrepareRetireIfLastLink(const Device* dev, u32 mount_handle, u32 node_id, bool* retire_out)
+{
+    *retire_out = false;
+    u32 links = 0;
+    const u32 st = duetfs_node_link_count(dev, node_id, &links);
+    if (st != kStatusOk)
+        return st;
+    if (links > 1)
+        return kStatusOk;
+    if (!ReserveNodeGeneration(mount_handle, node_id))
+        return kStatusIo;
+    *retire_out = true;
+    return kStatusOk;
+}
+
+} // namespace
+
+u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id)
+{
+    sched::MutexLock(&g_node_gens_lock);
+    const u64 gen = g_node_gens.Get(NodeGenerationKey(mount_handle, node_id), 0);
+    sched::MutexUnlock(&g_node_gens_lock);
+    return gen;
+}
+
+u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max)
+{
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 victim = 0;
+    bool retire = false;
+    u32 st = kStatusOk;
+    if (LookupNodeNoFollow(dev, path, path_max, &victim))
+        st = PrepareRetireIfLastLink(dev, mount_handle, victim, &retire);
+    if (st == kStatusOk)
+        st = duetfs_unlink_path(dev, path, path_max);
+    // Retire only once the last name is really gone (the key was reserved
+    // above, so this update cannot fail).
+    if (st == kStatusOk && retire)
+        (void)RetireNode(mount_handle, victim);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
+u32 DuetFsRenameTracked(const Device* dev, u32 mount_handle, const u8* old_path, usize old_max, const u8* new_path,
+                        usize new_max)
+{
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 src = 0;
+    u32 victim = 0;
+    u32 st = kStatusOk;
+    const bool have_src = LookupNodeNoFollow(dev, old_path, old_max, &src);
+    // Only the replaced target can lose a name, and only its last one frees
+    // it; renaming a name onto another link of the same node frees nothing.
+    bool retire = false;
+    if (LookupNodeNoFollow(dev, new_path, new_max, &victim) && (!have_src || victim != src))
+        st = PrepareRetireIfLastLink(dev, mount_handle, victim, &retire);
+    if (st == kStatusOk)
+        st = duetfs_rename(dev, old_path, old_max, new_path, new_max);
+    // The replaced target is retired only after the rename succeeded.
+    if (st == kStatusOk && retire)
+        (void)RetireNode(mount_handle, victim);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
+void DuetFsSelfTest()
+{
+    ZeroBytes(g_scratch_image, kBootImageBytes);
+
+    void* raw_scratch = duetos::mm::KMalloc(sizeof(SelfTestScratch));
+    if (raw_scratch == nullptr)
+    {
+        duetos::core::Panic("duetfs/selftest", "KMalloc SelfTestScratch failed");
+    }
+    ScopedSelfTestScratch scratch_guard(static_cast<SelfTestScratch*>(raw_scratch));
+    ZeroBytes(reinterpret_cast<u8*>(scratch_guard.ptr), sizeof(SelfTestScratch));
+
+    Device scratch = MakeMemoryDevice(g_scratch_image, kBootImageBytes, false);
+
+    u32 hello_id = 0;
+    SelfTestPhaseCore(scratch, &hello_id);
+    SelfTestPhaseMultiExtentAndFsck(scratch, hello_id, *scratch_guard.ptr);
+    SelfTestPhaseJournal(scratch, *scratch_guard.ptr);
+    SelfTestPhaseCryptoAndLz4(scratch, *scratch_guard.ptr);
+    SelfTestPhaseSnapshotAndXattr(scratch, hello_id);
+    SelfTestPhaseRootSeedIdempotent(scratch);
+
+    arch::SerialWrite("[duetfs/selftest] PASS\n");
+    KLOG_INFO("duetfs/selftest", "OK — v9 xattrs + snapshots + LZ4 + AES-XTS + Argon2 + journal + CRC passed");
 }
 
 } // namespace duetos::fs::duetfs

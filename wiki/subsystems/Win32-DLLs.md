@@ -151,6 +151,12 @@ named export is real. Page-level limits:
   preloads at spawn (the emulator skip-list is the only trim).
 - No full writable TEB yet; `GetLastError` uses a scheduler slot.
 - Win32 privilege APIs are facades (see above); they do not gate.
+- Wave 22 wired ring-3 syscalls across `user32`/`comctl32`
+  (`SYS_WIN_CONTROLS_DISPATCH = 236`, `[controls-syscall-selftest] PASS`),
+  `d2d1`/`dwrite` (`SYS_D2D_CALL = 237`, `[d2d-syscall-selftest] PASS`),
+  `kernel32` IOCP/APC/FLS paths (`test_win32_iocp_apc_wave22`), and
+  PE32 32-bit `kernel32_32`/`user32_32`/`msvcrt_32_wide` residuals
+  (`test_pe32_residuals_wave22`).
 
 ## DLL Authoring Conventions
 
@@ -179,14 +185,14 @@ named export is real. Page-level limits:
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
-| `advapi32_32` | 72 | `userland/libs/advapi32_32/` |
-| `advapi32` | 122 | `userland/libs/advapi32/` |
+| `advapi32_32` | 92 | `userland/libs/advapi32_32/` |
+| `advapi32` | 147 | `userland/libs/advapi32/` |
 | `avrt` | 5 | `userland/libs/avrt/` |
 | `bcrypt_32` | 1 | `userland/libs/bcrypt_32/` |
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
 | `bcrypt` | 13 | `userland/libs/bcrypt/` |
 | `comctl32_32` | 5 | `userland/libs/comctl32_32/` |
-| `comctl32` | 56 | `userland/libs/comctl32/` |
+| `comctl32` | 58 | `userland/libs/comctl32/` |
 | `comdlg32_32` | 1 | `userland/libs/comdlg32_32/` |
 | `comdlg32` | 19 | `userland/libs/comdlg32/` |
 | `comtest` | 2 | `userland/libs/comtest/` |
@@ -209,34 +215,34 @@ named export is real. Page-level limits:
 | `dwrite` | 1 | `userland/libs/dwrite/` |
 | `dxgi` | 6 | `userland/libs/dxgi/` |
 | `faultrep` | 3 | `userland/libs/faultrep/` |
-| `gdi32_32` | 66 | `userland/libs/gdi32_32/` |
-| `gdi32` | 119 | `userland/libs/gdi32/` |
+| `gdi32_32` | 72 | `userland/libs/gdi32_32/` |
+| `gdi32` | 127 | `userland/libs/gdi32/` |
 | `gdiplus` | 51 | `userland/libs/gdiplus/` |
 | `hid` | 26 | `userland/libs/hid/` |
 | `imm32_32` | 20 | `userland/libs/imm32_32/` |
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
-| `iphlpapi` | 56 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 229 | `userland/libs/kernel32_32/` |
-| `kernel32` | 618 | `userland/libs/kernel32/` |
+| `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
+| `kernel32_32` | 243 | `userland/libs/kernel32_32/` |
+| `kernel32` | 625 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
 | `msvcp140` | 159 | `userland/libs/msvcp140/` |
-| `msvcrt_32` | 150 | `userland/libs/msvcrt_32/` |
+| `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 210 | `userland/libs/msvcrt/` |
-| `ntdll_32` | 77 | `userland/libs/ntdll_32/` |
-| `ntdll` | 620 | `userland/libs/ntdll/` |
+| `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
+| `ntdll` | 621 | `userland/libs/ntdll/` |
 | `ole32_32` | 24 | `userland/libs/ole32_32/` |
-| `ole32` | 39 | `userland/libs/ole32/` |
+| `ole32` | 52 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
 | `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
 | `opengl32` | 111 | `userland/libs/opengl32/` |
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |
-| `rpcrt4` | 22 | `userland/libs/rpcrt4/` |
+| `rpcrt4` | 35 | `userland/libs/rpcrt4/` |
 | `secur32` | 34 | `userland/libs/secur32/` |
 | `setupapi` | 45 | `userland/libs/setupapi/` |
 | `shcore` | 6 | `userland/libs/shcore/` |
@@ -250,13 +256,13 @@ named export is real. Page-level limits:
 | `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 389 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
-| `user32_32` | 165 | `userland/libs/user32_32/` |
-| `user32` | 366 | `userland/libs/user32/` |
+| `user32_32` | 167 | `userland/libs/user32_32/` |
+| `user32` | 368 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
 | `vcruntime140_32` | 26 | `userland/libs/vcruntime140_32/` |
-| `vcruntime140` | 37 | `userland/libs/vcruntime140/` |
+| `vcruntime140` | 38 | `userland/libs/vcruntime140/` |
 | `version_32` | 10 | `userland/libs/version_32/` |
 | `version` | 16 | `userland/libs/version/` |
 | `vulkan_1` | 0 | `userland/libs/vulkan_1/` |
@@ -267,7 +273,7 @@ named export is real. Page-level limits:
 | `winmm` | 32 | `userland/libs/winmm/` |
 | `wldap32` | 16 | `userland/libs/wldap32/` |
 | `ws2_32_32` | 41 | `userland/libs/ws2_32_32/` |
-| `ws2_32` | 69 | `userland/libs/ws2_32/` |
+| `ws2_32` | 70 | `userland/libs/ws2_32/` |
 | `wtsapi32` | 20 | `userland/libs/wtsapi32/` |
 | `xaudio2_8` | 3 | `userland/libs/xaudio2_8/` |
 | `xinput1_3` | 11 | `userland/libs/xinput1_3/` |

@@ -3,6 +3,23 @@
 namespace duetos::env
 {
 
+namespace
+{
+
+// Q16 encodings of the imitation detectors' rule thresholds, shared by
+// the hand-initialised hidden biases (kImitation.b1) and the boundary
+// snap in ExtractFeatures. 0.10 is not dyadic, so the mem detector's
+// bias is the smallest Q16 value above it (6554 = 0.100006); the load
+// detector's 1.0 is exact.
+constexpr i32 kMemFreeThresholdQ16 = 6554;
+constexpr i32 kLoadPerCpuThresholdQ16 = 65536;
+
+// The snap below reproduces the autonomic rule's predicates, which are
+// pinned to these values (autonomic.h kMemPressurePctFree, Q11 loadavg).
+static_assert(kMemPressurePctFree == 10, "kMemFreeThresholdQ16 encodes a 10% free floor");
+
+} // namespace
+
 void NetForward(const NetParams& p, const i32 feat[kNetIn], i32 logits[kNetOut])
 {
     // Layer 1: hidden = ReLU( ((feat · W1) >> kQWeight) + b1 ).
@@ -44,6 +61,18 @@ void ExtractFeatures(const AutoInputs& in, i32 feat[kNetIn])
     if (in.total_frames != 0)
     {
         feat[0] = static_cast<i32>((static_cast<i64>(in.free_frames) << kQFeature) / static_cast<i64>(in.total_frames));
+        // Bit-exact rule agreement. The mem detector fires iff
+        // feat[0] < kMemFreeThresholdQ16; a true fraction in the sub-LSB
+        // band [0.10, 0.100006) floors to 6553 and would fire while the
+        // rule (autonomic.cpp, same integer expression as here) does
+        // not. Snap that band up onto the threshold (a <= 1 LSB move).
+        // The opposite band cannot occur: rule-true means
+        // free/total < 0.10 < 6553.6/65536, which floors to <= 6553.
+        const bool rule_mem_pressure = (in.free_frames * 100u) / in.total_frames < kMemPressurePctFree;
+        if (!rule_mem_pressure && feat[0] < kMemFreeThresholdQ16)
+        {
+            feat[0] = kMemFreeThresholdQ16;
+        }
     }
     else
     {
@@ -62,6 +91,17 @@ void ExtractFeatures(const AutoInputs& in, i32 feat[kNetIn])
         if (per_cpu > kFeatCap)
         {
             per_cpu = kFeatCap;
+        }
+        // Bit-exact rule agreement. The cpu detector fires iff
+        // feat[2] > kLoadPerCpuThresholdQ16; the rule fires iff
+        // loadavg > cpu_online * 1.0 (Q11). The truncating division
+        // floors a true ratio in (1.0, 1.0 + 1 LSB) to exactly 1.0, so
+        // the rule fires and the net does not; snap it 1 LSB above.
+        // Rule-false means ratio <= 1.0, which never floors above it.
+        const bool rule_cpu_saturated = in.loadavg_1min_q11 > in.cpu_online * (static_cast<u32>(1) << kQLoadavg);
+        if (rule_cpu_saturated && per_cpu <= kLoadPerCpuThresholdQ16)
+        {
+            per_cpu = kLoadPerCpuThresholdQ16 + 1;
         }
         feat[2] = static_cast<i32>(per_cpu);
     }
@@ -104,10 +144,10 @@ constexpr NetActionMap kNetActionMap[kNetOut] = {
 // Slice 3 makes the output layer (w2/b2) adapt online; the hidden
 // detectors stay fixed. This literal is also the decay PRIOR the online
 // update regularizes back toward (the safe floor the learner can't escape).
-// GAP: thresholds are exact only to the Q16 LSB — b1[0]=6554 is 0.100006,
-// not 0.10, so a free-fraction in [0.10, 0.100006) disagrees with the
-// rule at the sub-LSB boundary. Immaterial off the boundary; revisit if a
-// Slice-3 agreement metric needs bit-exact thresholds.
+// Thresholds: b1[0]=6554 is 0.100006, not 0.10 (0.10 is not dyadic), and
+// the Q16 floor of load-per-cpu can land exactly on 1.0 for a ratio just
+// above it. ExtractFeatures snaps both sub-LSB bands onto the side the
+// rule decides, so the imitation net agrees with the rule bit-exactly.
 constexpr i16 kBig = 32767; // ~8.0 (Q12) — any positive detector -> decisive logit
 constexpr NetParams kImitation = {
     // w1[in][hidden] (Q12)
@@ -116,8 +156,8 @@ constexpr NetParams kImitation = {
         {0, 4096, 0},  // thermal       -> h1 (thermal), +1.0
         {0, 0, 4096},  // load-per-cpu  -> h2 (cpu), +1.0
     },
-    // b1[hidden] (Q16): +0.10, -0.5, -1.0
-    {6554, -32768, -65536},
+    // b1[hidden] (Q16): +0.10 (as 0.100006), -0.5, -1.0
+    {kMemFreeThresholdQ16, -32768, -kLoadPerCpuThresholdQ16},
     // w2[hidden][out] (Q12)
     {
         {kBig, 0, 0},    // h0 -> MemReclaim

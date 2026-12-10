@@ -2,6 +2,11 @@
 
 #include "util/types.h"
 
+#if defined(_MSC_VER)
+#include <atomic>
+#include <intrin.h>
+#endif
+
 /*
  * DuetOS — quiescent-state RCU, v0 (plan B1.4).
  *
@@ -72,7 +77,13 @@ template <u32 MaxCpus> struct RcuGraceTracker
     void RecordQuiescentTick(u32 cpu)
     {
         if (cpu < MaxCpus)
+        {
+#if defined(_MSC_VER)
+            std::atomic_ref<u64>(cpu_qs_ticks[cpu]).fetch_add(1, std::memory_order_release);
+#else
             __atomic_add_fetch(&cpu_qs_ticks[cpu], 1, __ATOMIC_RELEASE);
+#endif
+        }
     }
 
     // Caller holds the GP state lock. Returns the grace-period number that
@@ -110,13 +121,21 @@ template <u32 MaxCpus> struct RcuGraceTracker
         {
             if (!gp_wait_cpu[c])
                 continue;
+#if defined(_MSC_VER)
+            const u64 observed = std::atomic_ref<u64>(cpu_qs_ticks[c]).load(std::memory_order_acquire);
+#else
             const u64 observed = __atomic_load_n(&cpu_qs_ticks[c], __ATOMIC_ACQUIRE);
+#endif
             if (observed <= gp_start_qs[c])
                 return false;
         }
 
         const u64 next_completed = gp_completed + 1;
+#if defined(_MSC_VER)
+        std::atomic_ref<u64>(gp_completed).store(next_completed, std::memory_order_release);
+#else
         __atomic_store_n(&gp_completed, next_completed, __ATOMIC_RELEASE);
+#endif
 
         if (gp_requested > next_completed)
         {
@@ -131,7 +150,14 @@ template <u32 MaxCpus> struct RcuGraceTracker
         return true;
     }
 
-    bool IsGraceCompleted(u64 target_gp) const { return __atomic_load_n(&gp_completed, __ATOMIC_ACQUIRE) >= target_gp; }
+    bool IsGraceCompleted(u64 target_gp) const
+    {
+#if defined(_MSC_VER)
+        return std::atomic_ref<u64>(*const_cast<u64*>(&gp_completed)).load(std::memory_order_acquire) >= target_gp;
+#else
+        return __atomic_load_n(&gp_completed, __ATOMIC_ACQUIRE) >= target_gp;
+#endif
+    }
 
   private:
     void SnapshotOnlineLocked(const bool* online_cpus, u32 limit)
@@ -142,14 +168,22 @@ template <u32 MaxCpus> struct RcuGraceTracker
         {
             const bool is_online = (online_cpus != nullptr) ? online_cpus[c] : (c == 0);
             gp_wait_cpu[c] = is_online;
+#if defined(_MSC_VER)
+            gp_start_qs[c] = is_online ? std::atomic_ref<u64>(cpu_qs_ticks[c]).load(std::memory_order_acquire) : 0;
+#else
             gp_start_qs[c] = is_online ? __atomic_load_n(&cpu_qs_ticks[c], __ATOMIC_ACQUIRE) : 0;
+#endif
             if (is_online)
                 any = true;
         }
         if (!any)
         {
             gp_wait_cpu[0] = true;
+#if defined(_MSC_VER)
+            gp_start_qs[0] = std::atomic_ref<u64>(cpu_qs_ticks[0]).load(std::memory_order_acquire);
+#else
             gp_start_qs[0] = __atomic_load_n(&cpu_qs_ticks[0], __ATOMIC_ACQUIRE);
+#endif
         }
     }
 };
@@ -161,12 +195,20 @@ template <u32 MaxCpus> struct RcuGraceTracker
 /// with `volatile`-loaded pointers the barrier is sufficient.
 inline void RcuReadLock()
 {
+#if defined(_MSC_VER)
+    _ReadWriteBarrier();
+#else
     asm volatile("" ::: "memory");
+#endif
 }
 
 inline void RcuReadUnlock()
 {
+#if defined(_MSC_VER)
+    _ReadWriteBarrier();
+#else
     asm volatile("" ::: "memory");
+#endif
 }
 
 /// Defer `cb(arg)` until a grace period after this call. The

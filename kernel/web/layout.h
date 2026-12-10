@@ -36,8 +36,10 @@
  *     inverse of the anonymous-block wrapping that wraps loose inline
  *     siblings around a block). The split fragments carry the inline
  *     element's own style.
- *   - <img> -> ImageBox sized by width/height style if present else a
- *     default placeholder; carries the src attr for the painter.
+ *   - <img> -> inline replaced-element ImageBox (or block-level when styled
+ *     `display: block`) sized by CSS `width`/`height` or HTML `width`/`height`
+ *     attributes with aspect-ratio fallback, baseline-aligned on inline lines;
+ *     carries the src attr for the painter.
  *   - Vertical margin collapsing (CSS2 §8.3.1), ADJACENT SIBLINGS: the
  *     bottom margin of an in-flow block and the top margin of the next
  *     in-flow block sibling collapse — the gap between them is the larger
@@ -63,38 +65,31 @@
  *     above) — they all pass THROUGH the zero-height box to the next
  *     sibling as one collapsed margin.
  *   - Flexbox formatting (`display: flex` and `display: inline-flex`, in
- *     `layout_flex.cpp`): `flex-direction` (row/row-reverse/column/
- *     column-reverse), `flex-wrap` (nowrap/wrap/wrap-reverse), `flex-flow`,
- *     `justify-content` (flex-start/flex-end/center/space-between/
- *     space-around/space-evenly), `align-items` and per-item `align-self`
- *     (stretch/flex-start/flex-end/center), `flex-grow`, `flex-shrink`,
- *     `flex-basis` (auto/px/%/em/rem/0), `flex` shorthand, `gap`/`row-gap`/
- *     `column-gap`, `min-width`/`max-width`/`min-height`/`max-height`
- *     clamping during flex distribution and cross-axis sizing, nested flex
- *     containers, and anonymous text flex items. All flex math is
- *     integer/fixed-point and overflow-saturated.
+ *     `layout_flex.cpp`): `flex-direction`, `flex-wrap`, `flex-flow`,
+ *     `justify-content`, `align-items` & `align-self` (including `baseline`),
+ *     `align-content` (flex-start/flex-end/center/space-between/space-around/
+ *     stretch), `order` stable item sorting, `flex-grow`/`flex-shrink`/
+ *     `flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap`,
+ *     `min/max` clamping, flex item `margin: auto` free-space absorption,
+ *     nested flex containers, and anonymous text flex items.
+ *   - Block `margin: auto` horizontal centering, per-edge borders, and
+ *     block-in-inline split decoration re-draw (border/padding/background).
+ *   - Positioning (`static`/`relative`/`absolute`/`fixed`/`sticky`), `z-index`
+ *     paint-order sorting & stacking contexts, `overflow` clip-rect emission,
+ *     and `float: left|right` with inline line-shortening & `clear`.
+ *   - CSS Grid (`display: grid` / `inline-grid`, `grid-template-columns`/
+ *     `grid-template-rows` with `px`/`%`/`fr`/`auto`/`repeat()`, `gap`,
+ *     `grid-column-start/end`, `grid-row-start/end`, `grid-column`/`grid-row`
+ *     shorthands, spanning, explicit & auto placement) and HTML Tables
+ *     (`<table>`/`<thead>`/`<tbody>`/`<tfoot>`/`<tr>`/`<td>`/`<th>` with
+ *     `colspan`, `rowspan`, column sizing, row heights, borders & padding).
  *
- * GAP (deliberately out of scope for this slice): parent-child collapsing
- * only re-seats the parent's border box by the FIRST-LEVEL collapse (the
- * direct child's resolved top margin); if that first child ALSO has an open
- * top edge and its OWN first grandchild carries a larger top margin, the
- * deeper collapse-through is laid out correctly for the descendants but the
- * parent's border box is not hoisted by the extra grandchild margin (the
- * common single-level case the engine targets is exact). Likewise the
- * peek treats a block-in-inline split's leading block as a zero-margin
- * anonymous fragment, so a parent collapsing into a block-in-inline first
- * child does not hoist by that inner block's top margin. Clearance is not
- * modelled (no floats yet), so margins never fail to collapse for that
- * reason. Remaining Flexbox GAPs: `order`, `align-content`,
- * `align-items: baseline`, and flex item `margin: auto` free-space
- * absorption. Also out of scope: inline-box DECORATION
- * splitting (the block-in-inline split stacks the inline element's text
- * but does NOT re-draw the split inline element's own borders/padding/
- * background on the before/after fragments); floats; position
- * (absolute/relative/fixed/sticky); grid; tables; z-index /
- * stacking contexts; overflow/scroll clipping; proportional/measured fonts
- * (monospace only); inline-block sizing nuances; vertical-align; bidi/RTL;
- * writing-modes.
+ * box-sizing: border-box is honored in the block, float and absolute-position
+ * paths (width, height, min and max variants; px and %). GAP: flex items, grid items and
+ * tables size as content-box. Parent-child margin collapse-through is verified
+ * to nest several levels (test_web_layout_pass2). Also out of scope: proportional/
+ * measured fonts (monospace only); inline-block sizing nuances; vertical-
+ * align keywords beyond baseline; bidi/RTL; writing-modes.
  *
  * Memory discipline (kernel rules: no naked new/delete, no libc): the
  * DisplayList, its item array, and any scratch all come from the
@@ -174,5 +169,13 @@ DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewpor
 /// Emits `[layout-selftest] PASS (...)`; on the first failed sub-check
 /// fires KBP_PROBE_V(kBootSelftestFail, <#>) and emits a FAIL line.
 void LayoutSelfTest();
+
+namespace layout_detail
+{
+/// Resolve content `(outW, outH)` for an `<img>` replaced element from CSS
+/// `width`/`height`, HTML `width`/`height` attributes, aspect-ratio fallback,
+/// and `min/max` constraints. Defined in `layout_inline.cpp`.
+void ResolveImageDimensions(const Node* node, const ComputedStyle& s, i32 cbWidth, i32 cbHeight, i32& outW, i32& outH);
+} // namespace layout_detail
 
 } // namespace duetos::web

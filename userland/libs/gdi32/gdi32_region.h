@@ -383,18 +383,30 @@ static inline int GdiRgnXor(const GdiRgnRect* a, int an, const GdiRgnRect* b, in
     return nab + nba;
 }
 
-/* 1 if the two rect lists are identical (same count, same rects in
- * the same order). gdi32 stores single-rect and bounding-box regions
- * in a canonical order, so order-sensitive comparison is correct for
- * the cases this v0 produces; EqualRgn on two independently-built
- * complex regions with differently-ordered (but set-equal) rect lists
- * is the documented GAP. */
+/* 1 if the two rect lists cover the same set of pixels. Identical
+ * lists (same count, same rects, same order) answer immediately; lists
+ * that differ in shape or order are compared as sets: a == b exactly
+ * when a \ b and b \ a are both empty, so two independently-built
+ * regions with differently-ordered or differently-split (but
+ * set-equal) rect lists still compare equal. Lists longer than
+ * GDI_RGN_WORK_CAP rects, or whose difference overflows the subtract
+ * work buffers, cannot be set-compared and fall back to the
+ * order-sensitive answer (a false "not equal" is possible only there).
+ * Inputs must be normalized, non-empty, half-open rects. */
 static inline int GdiRgnEqual(const GdiRgnRect* a, int an, const GdiRgnRect* b, int bn)
 {
-    if (an != bn)
-        return 0;
-    for (int i = 0; i < an; ++i)
+    int identical = (an == bn);
+    for (int i = 0; identical && i < an; ++i)
         if (a[i].left != b[i].left || a[i].top != b[i].top || a[i].right != b[i].right || a[i].bottom != b[i].bottom)
-            return 0;
+            identical = 0;
+    if (identical)
+        return 1;
+    if (an < 0 || bn < 0 || an > GDI_RGN_WORK_CAP || bn > GDI_RGN_WORK_CAP)
+        return 0;
+    GdiRgnRect scratch[GDI_RGN_WORK_CAP];
+    if (GdiRgnSubtract(a, an, b, bn, scratch, GDI_RGN_WORK_CAP) != 0)
+        return 0; /* a has area outside b, or the work buffers overflowed */
+    if (GdiRgnSubtract(b, bn, a, an, scratch, GDI_RGN_WORK_CAP) != 0)
+        return 0;
     return 1;
 }

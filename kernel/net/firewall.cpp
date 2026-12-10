@@ -35,6 +35,11 @@ constinit u64 g_log_total = 0;
 // oldest `last_use_ticks`.
 constinit ConntrackEntry g_conntrack[kConntrackCap] = {};
 
+// Optional NAT hook (net/nat.cpp). Snapshotted under g_firewall_lock
+// and invoked strictly outside the lock so firewall and NAT locks
+// never nest.
+constinit FwNatHookFn g_nat_hook = nullptr;
+
 // How many active exceptions came from `fw-allow=` boot tokens.
 // Surfaced by `firewall status` so a pre-authorised boot is never
 // mistaken for a clean one.
@@ -109,8 +114,15 @@ bool IpEq(Ipv4Address a, Ipv4Address b)
 bool ConntrackTupleMatch(const ConntrackEntry& e, Proto proto, Ipv4Address local_ip, u16 local_port,
                          Ipv4Address peer_ip, u16 peer_port)
 {
-    return e.active && e.proto == proto && IpEq(e.local_ip, local_ip) && e.local_port == local_port &&
+    return e.active && !e.is_ipv6 && e.proto == proto && IpEq(e.local_ip, local_ip) && e.local_port == local_port &&
            IpEq(e.peer_ip, peer_ip) && e.peer_port == peer_port;
+}
+
+bool ConntrackTupleMatchV6(const ConntrackEntry& e, Proto proto, const Ipv6Address& local_ip6, u16 local_port,
+                           const Ipv6Address& peer_ip6, u16 peer_port)
+{
+    return e.active && e.is_ipv6 && e.proto == proto && Ipv6AddressEqual(e.local_ip6, local_ip6) &&
+           e.local_port == local_port && Ipv6AddressEqual(e.peer_ip6, peer_ip6) && e.peer_port == peer_port;
 }
 
 u32 TtlSecsForState(Proto proto, TcpState state)
@@ -238,15 +250,110 @@ void ConntrackInsertOrRefreshLocked(Proto proto, Ipv4Address local_ip, u16 local
     initial_state = TcpStateAfterEgress(initial_state, tcp_flags);
     const u32 ttl_secs = TtlSecsForState(proto, initial_state);
     g_conntrack[slot].active = true;
+    g_conntrack[slot].is_ipv6 = false;
     g_conntrack[slot].proto = proto;
     g_conntrack[slot].local_ip = local_ip;
+    g_conntrack[slot].local_ip6 = Ipv6Address{};
     g_conntrack[slot].local_port = local_port;
     g_conntrack[slot].peer_ip = peer_ip;
+    g_conntrack[slot].peer_ip6 = Ipv6Address{};
     g_conntrack[slot].peer_port = peer_port;
     g_conntrack[slot].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
     g_conntrack[slot].last_use_ticks = now;
     g_conntrack[slot].tcp_state = initial_state;
     ++g_stats.conntrack_inserts;
+}
+
+void ConntrackInsertOrRefreshV6Locked(Proto proto, const Ipv6Address& local_ip6, u16 local_port,
+                                      const Ipv6Address& peer_ip6, u16 peer_port, u8 tcp_flags, u64 now)
+{
+    if (proto != Proto::Tcp && proto != Proto::Udp)
+    {
+        return;
+    }
+    u32 free_idx = kConntrackCap;
+    u32 lru_idx = 0;
+    u64 lru_ticks = ~u64(0);
+    for (u32 i = 0; i < kConntrackCap; ++i)
+    {
+        if (g_conntrack[i].active &&
+            ConntrackTupleMatchV6(g_conntrack[i], proto, local_ip6, local_port, peer_ip6, peer_port))
+        {
+            g_conntrack[i].tcp_state = TcpStateAfterEgress(g_conntrack[i].tcp_state, tcp_flags);
+            const u32 ttl_secs = TtlSecsForState(proto, g_conntrack[i].tcp_state);
+            g_conntrack[i].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
+            g_conntrack[i].last_use_ticks = now;
+            return;
+        }
+        if (!g_conntrack[i].active && free_idx == kConntrackCap)
+        {
+            free_idx = i;
+        }
+        if (g_conntrack[i].active && g_conntrack[i].last_use_ticks < lru_ticks)
+        {
+            lru_ticks = g_conntrack[i].last_use_ticks;
+            lru_idx = i;
+        }
+    }
+
+    u32 slot;
+    if (free_idx != kConntrackCap)
+    {
+        slot = free_idx;
+    }
+    else
+    {
+        slot = lru_idx;
+        ++g_stats.conntrack_evictions;
+    }
+    TcpState initial_state = (proto == Proto::Tcp) ? TcpState::New : TcpState::Established;
+    initial_state = TcpStateAfterEgress(initial_state, tcp_flags);
+    const u32 ttl_secs = TtlSecsForState(proto, initial_state);
+    g_conntrack[slot].active = true;
+    g_conntrack[slot].is_ipv6 = true;
+    g_conntrack[slot].proto = proto;
+    g_conntrack[slot].local_ip = Ipv4Address{};
+    g_conntrack[slot].local_ip6 = local_ip6;
+    g_conntrack[slot].local_port = local_port;
+    g_conntrack[slot].peer_ip = Ipv4Address{};
+    g_conntrack[slot].peer_ip6 = peer_ip6;
+    g_conntrack[slot].peer_port = peer_port;
+    g_conntrack[slot].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
+    g_conntrack[slot].last_use_ticks = now;
+    g_conntrack[slot].tcp_state = initial_state;
+    ++g_stats.conntrack_inserts;
+}
+
+bool ConntrackLookupReverseV6Locked(Proto proto, const Ipv6Address& ingress_src_ip6, u16 ingress_src_port,
+                                    const Ipv6Address& ingress_dst_ip6, u16 ingress_dst_port, u8 tcp_flags, u64 now)
+{
+    if (proto != Proto::Tcp && proto != Proto::Udp)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < kConntrackCap; ++i)
+    {
+        ConntrackEntry& e = g_conntrack[i];
+        if (!e.active)
+        {
+            continue;
+        }
+        if (now >= e.expiry_ticks)
+        {
+            e.active = false;
+            continue;
+        }
+        if (ConntrackTupleMatchV6(e, proto, ingress_dst_ip6, ingress_dst_port, ingress_src_ip6, ingress_src_port))
+        {
+            e.tcp_state = TcpStateAfterIngress(e.tcp_state, tcp_flags);
+            const u32 ttl_secs = TtlSecsForState(proto, e.tcp_state);
+            e.expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
+            e.last_use_ticks = now;
+            ++g_stats.conntrack_hits;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ConntrackLookupReverseLocked(Proto proto, Ipv4Address ingress_src_ip, u16 ingress_src_port,
@@ -357,18 +464,74 @@ DenialRecord LogDenialLocked(Direction dir, Proto proto, Ipv4Address src_ip, Ipv
     r.ticks = now;
     r.dir = dir;
     r.proto = proto;
+    r.is_ipv6 = false;
     r.src_ip = src_ip;
     r.dst_ip = dst_ip;
+    r.src_ip6 = Ipv6Address{};
+    r.dst_ip6 = Ipv6Address{};
     r.src_port = src_port;
     r.dst_port = dst_port;
     r.matched_rule = matched_rule;
     return r;
 }
 
+DenialRecord LogDenialV6Locked(Direction dir, Proto proto, const Ipv6Address& src_ip6, const Ipv6Address& dst_ip6,
+                               u16 src_port, u16 dst_port, u32 matched_rule, u64 now)
+{
+    const u64 seq = g_log_total++;
+    DenialRecord& r = g_log[seq % kFwLogCap];
+    r.sequence = seq + 1;
+    r.ticks = now;
+    r.dir = dir;
+    r.proto = proto;
+    r.is_ipv6 = true;
+    r.src_ip = Ipv4Address{};
+    r.dst_ip = Ipv4Address{};
+    r.src_ip6 = src_ip6;
+    r.dst_ip6 = dst_ip6;
+    r.src_port = src_port;
+    r.dst_port = dst_port;
+    r.matched_rule = matched_rule;
+    return r;
+}
+
+bool RuleMatchesV6(const Rule& r, Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip,
+                   u16 src_port, u16 dst_port)
+{
+    if (!r.active || r.dir != dir || !ProtoMatch(r.proto, proto))
+    {
+        return false;
+    }
+    if (r.is_ipv6)
+    {
+        if (!Ipv6PrefixMatch(r.src_ip6, r.src_prefix6, src_ip) || !Ipv6PrefixMatch(r.dst_ip6, r.dst_prefix6, dst_ip))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        // IPv4-prefix rules never match native IPv6 addresses; only wildcard-IP
+        // (0.0.0.0/0 -> 0.0.0.0/0) port/proto rules apply across families.
+        if (r.src.mask_bits != 0 || r.dst.mask_bits != 0)
+        {
+            return false;
+        }
+    }
+    if (proto == Proto::Tcp || proto == Proto::Udp)
+    {
+        if (!PortInRange(r.src_port, src_port) || !PortInRange(r.dst_port, dst_port))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool RuleMatches(const Rule& r, Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port,
                  u16 dst_port)
 {
-    if (!r.active)
+    if (!r.active || r.is_ipv6)
     {
         return false;
     }
@@ -408,6 +571,10 @@ bool RuleMatches(const Rule& r, Direction dir, Proto proto, Ipv4Address src_ip, 
 
 u32 FwAddLocked(const Rule& rule)
 {
+    if (rule.is_ipv6 && (rule.src_prefix6 > 128u || rule.dst_prefix6 > 128u))
+    {
+        return kFwMaxRules;
+    }
     for (u32 i = 0; i < kFwMaxRules; ++i)
     {
         if (!g_rules[i].active)
@@ -458,6 +625,83 @@ void ConntrackReset()
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
     ConntrackResetLocked();
     sync::SpinLockRelease(g_firewall_lock, flags);
+}
+
+void FwRegisterNatHook(FwNatHookFn hook)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    g_nat_hook = hook;
+    sync::SpinLockRelease(g_firewall_lock, flags);
+}
+
+FwNatHookFn FwGetNatHook()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    const FwNatHookFn hook = g_nat_hook;
+    sync::SpinLockRelease(g_firewall_lock, flags);
+    return hook;
+}
+
+Action FwEvaluatePacket(Direction dir, u8* ip_pkt, u64 ip_len, u32* matched_index)
+{
+    if (ip_pkt == nullptr || ip_len < 20u)
+        return Action::Deny;
+    const u8 version = static_cast<u8>(ip_pkt[0] >> 4);
+    const u32 ihl = static_cast<u32>(ip_pkt[0] & 0x0Fu) * 4u;
+    if (version != 4u || ihl < 20u || static_cast<u64>(ihl) > ip_len)
+        return Action::Deny;
+
+    const FwNatHookFn hook = FwGetNatHook();
+    if (dir == Direction::Ingress && hook != nullptr)
+    {
+        if (!hook(Direction::Ingress, ip_pkt, ip_len))
+            return Action::Deny;
+    }
+
+    const u8 raw_proto = ip_pkt[9];
+    Proto proto = Proto::Any;
+    u16 src_port = 0;
+    u16 dst_port = 0;
+    u8 tcp_flags = 0;
+    const u64 l4_len = ip_len - static_cast<u64>(ihl);
+    const u8* l4 = ip_pkt + ihl;
+
+    if (raw_proto == kIpProtoTcp)
+    {
+        proto = Proto::Tcp;
+        if (l4_len >= 20u)
+        {
+            src_port = static_cast<u16>((static_cast<u16>(l4[0]) << 8) | l4[1]);
+            dst_port = static_cast<u16>((static_cast<u16>(l4[2]) << 8) | l4[3]);
+            tcp_flags = l4[13];
+        }
+    }
+    else if (raw_proto == kIpProtoUdp)
+    {
+        proto = Proto::Udp;
+        if (l4_len >= 8u)
+        {
+            src_port = static_cast<u16>((static_cast<u16>(l4[0]) << 8) | l4[1]);
+            dst_port = static_cast<u16>((static_cast<u16>(l4[2]) << 8) | l4[3]);
+        }
+    }
+    else if (raw_proto == kIpProtoIcmp)
+    {
+        proto = Proto::Icmp;
+    }
+
+    const Ipv4Address src_ip = {{ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]}};
+    const Ipv4Address dst_ip = {{ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]}};
+    const Action verdict = FwEvaluate(dir, proto, src_ip, dst_ip, src_port, dst_port, tcp_flags, matched_index);
+    if (verdict != Action::Allow)
+        return verdict;
+
+    if (dir == Direction::Egress && hook != nullptr)
+    {
+        if (!hook(Direction::Egress, ip_pkt, ip_len))
+            return Action::Deny;
+    }
+    return Action::Allow;
 }
 
 u32 ConntrackSnapshot(ConntrackEntry* out, u32 cap)
@@ -550,12 +794,73 @@ void FwSetDefaultPolicy(Direction dir, Action action)
     sync::SpinLockRelease(g_firewall_lock, flags);
 }
 
+bool Ipv6PrefixMatch(const Ipv6Address& prefix, u8 prefix_bits, const Ipv6Address& addr)
+{
+    if (prefix_bits > 128u)
+    {
+        return false;
+    }
+    const u32 full_bytes = static_cast<u32>(prefix_bits) / 8u;
+    const u32 rem_bits = static_cast<u32>(prefix_bits) % 8u;
+    for (u32 i = 0; i < full_bytes; ++i)
+    {
+        if (prefix.octets[i] != addr.octets[i])
+        {
+            return false;
+        }
+    }
+    if (rem_bits != 0u)
+    {
+        const u8 mask = static_cast<u8>(0xFFu << (8u - rem_bits));
+        if ((prefix.octets[full_bytes] & mask) != (addr.octets[full_bytes] & mask))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 u32 FwAdd(const Rule& rule)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
     const u32 index = FwAddLocked(rule);
     sync::SpinLockRelease(g_firewall_lock, flags);
     return index;
+}
+
+u32 FwAddRuleV6(const FwRuleV6& rule)
+{
+    if (rule.src_prefix6 > 128u || rule.dst_prefix6 > 128u)
+    {
+        return kFwMaxRules;
+    }
+    Rule unified{};
+    unified.active = true;
+    unified.is_ipv6 = true;
+    unified.dir = rule.dir;
+    unified.proto = rule.proto;
+    unified.src_ip6 = rule.src_ip6;
+    unified.src_prefix6 = rule.src_prefix6;
+    unified.dst_ip6 = rule.dst_ip6;
+    unified.dst_prefix6 = rule.dst_prefix6;
+    unified.src_port = rule.src_port;
+    unified.dst_port = rule.dst_port;
+    unified.action = rule.action;
+    unified.exception = rule.exception;
+    return FwAdd(unified);
+}
+
+void FwClearRulesV6()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    for (u32 i = 0; i < kFwMaxRules; ++i)
+    {
+        if (g_rules[i].active && g_rules[i].is_ipv6)
+        {
+            g_rules[i] = Rule{};
+        }
+    }
+    sync::SpinLockRelease(g_firewall_lock, flags);
 }
 
 void FwRemove(u32 index)
@@ -639,7 +944,7 @@ bool FwExceptionFromDenial(u64 sequence, u32* out_index)
     if (sequence_live)
     {
         const DenialRecord& d = g_log[(sequence - 1) % kFwLogCap];
-        if (d.sequence == sequence)
+        if (d.sequence == sequence && !d.is_ipv6)
         {
             ExceptionSpec spec{};
             spec.egress = (d.dir == Direction::Egress);
@@ -820,6 +1125,71 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
         *matched_index = matched;
     if (show_toast)
         duetos::drivers::video::NotifyShowKind(toast_text, duetos::drivers::video::NotifyKind::Warning);
+    return verdict;
+}
+
+Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u16 src_port,
+                    u16 dst_port, u8 tcp_flags, u32* matched_index)
+{
+    const u64 now = ::duetos::time::TickCount();
+    bool explicit_match = false;
+    u32 matched = kFwMaxRules;
+    Action verdict = Action::Allow;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_firewall_lock);
+    if (dir == Direction::Ingress)
+        ++g_stats.ingress_checked;
+    else
+        ++g_stats.egress_checked;
+
+    for (u32 i = 0; i < kFwMaxRules; ++i)
+    {
+        if (RuleMatchesV6(g_rules[i], dir, proto, src_ip, dst_ip, src_port, dst_port))
+        {
+            explicit_match = true;
+            matched = i;
+            ++g_rules[i].hits;
+            verdict = g_rules[i].action;
+            if (verdict == Action::Allow && dir == Direction::Egress)
+            {
+                ConntrackInsertOrRefreshV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+            }
+            else if (verdict == Action::Deny)
+            {
+                if (dir == Direction::Ingress)
+                    ++g_stats.ingress_denied;
+                else
+                    ++g_stats.egress_denied;
+                (void)LogDenialV6Locked(dir, proto, src_ip, dst_ip, src_port, dst_port, i, now);
+            }
+            break;
+        }
+    }
+
+    if (!explicit_match)
+    {
+        verdict = dir == Direction::Ingress ? g_default_in : g_default_out;
+        if (dir == Direction::Egress && verdict == Action::Allow)
+            ConntrackInsertOrRefreshV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+
+        if (dir == Direction::Ingress && verdict == Action::Deny &&
+            ConntrackLookupReverseV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now))
+        {
+            verdict = Action::Allow;
+        }
+        else if (verdict == Action::Deny)
+        {
+            if (dir == Direction::Ingress)
+                ++g_stats.ingress_denied;
+            else
+                ++g_stats.egress_denied;
+            (void)LogDenialV6Locked(dir, proto, src_ip, dst_ip, src_port, dst_port, kFwMaxRules, now);
+        }
+    }
+    sync::SpinLockRelease(g_firewall_lock, flags);
+
+    if (matched_index != nullptr)
+        *matched_index = matched;
     return verdict;
 }
 

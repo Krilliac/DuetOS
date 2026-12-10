@@ -24,7 +24,9 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "time/timekeeper.h"
 #include "drivers/usb/xhci_internal.h"
+#include "drivers/usb/usb_audio.h"
 #include "drivers/input/hid_gamepad.h"
 
 namespace duetos::drivers::usb::xhci::internal
@@ -44,6 +46,12 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
 {
     __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
     __atomic_store_n(&dev.in_use, false, __ATOMIC_RELEASE);
+    for (u32 e = 0; e < kMaxHidInterfacesPerPort; ++e)
+        __atomic_store_n(&dev.hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
+    // Advance the monotonic generation immediately (skipping 0 on wrap) so any
+    // stale HidRumbleTransport snapshot fails fast even if the slot is reused.
+    if (__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL) == 0u)
+        (void)__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL);
     {
         XhciSpinLockGuard guard(dev.bulk_in_lock);
         dev.bulk_in_ready = false;
@@ -62,7 +70,21 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
         dev.evt_in_ring = nullptr;
         dev.evt_in_ring_slots = 0;
     }
+    {
+        XhciSpinLockGuard guard(dev.int_out_lock);
+        dev.int_out_ready = false;
+        dev.int_out_ring = nullptr;
+        dev.int_out_ring_slots = 0;
+        dev.int_out_buf_virt = nullptr;
+        dev.int_out_buf_phys = 0;
+    }
     while (__atomic_exchange_n(&dev.ep0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("pause" : : : "memory");
+#endif
+    }
+    while (__atomic_exchange_n(&dev.int_out_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
     {
 #if !defined(DUETOS_HOST_TEST)
         asm volatile("pause" : : : "memory");
@@ -71,6 +93,7 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
     ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
     if (keep_gone)
         __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
 }
 
@@ -91,11 +114,155 @@ DeviceState* AllocDeviceSlot()
 }
 
 // ---------------------------------------------------------------
+// Bounded busy-wait + Slot Context topology + Port Reset helpers.
+// ---------------------------------------------------------------
+
+void XhciBusyWaitMs(u32 ms)
+{
+    if (ms == 0u)
+        return;
+    const u64 start_ns = ::duetos::time::MonotonicNs();
+    const u64 target_ns = static_cast<u64>(ms) * 1'000'000ULL;
+    const u64 max_iters = static_cast<u64>(ms) * 200'000ULL;
+    for (u64 i = 0u; i < max_iters; ++i)
+    {
+        if (start_ns != 0u)
+        {
+            const u64 now = ::duetos::time::MonotonicNs();
+            if (now >= start_ns && (now - start_ns) >= target_ns)
+                return;
+        }
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("pause" : : : "memory");
+#endif
+    }
+}
+
+void PatchInputSlotContextTopology(void* input_ctx_virt, u32 ctx_bytes, const XhciSlotTopology& topo, u8 speed,
+                                   u8 ctx_entries)
+{
+    if (input_ctx_virt == nullptr || (ctx_bytes != 32u && ctx_bytes != 64u))
+        return;
+    auto* base = static_cast<volatile u8*>(input_ctx_virt);
+    volatile u32* slot = reinterpret_cast<volatile u32*>(base + static_cast<u64>(ctx_bytes));
+    slot[0] = XhciSlotContextDw0(topo.route_string, speed, topo.mtt, topo.is_hub, ctx_entries);
+    slot[1] = XhciSlotContextDw1(topo.root_port_num, topo.is_hub, topo.hub_num_ports);
+    slot[2] = XhciSlotContextDw2(topo.parent_hub_slot_id, topo.parent_port_num, topo.is_hub, topo.hub_ttt);
+}
+
+bool ResetRootPortWithWarmFallback(Runtime& rt, u64 portsc_off, u32* out_portsc, bool* out_used_wpr)
+{
+    if (out_used_wpr != nullptr)
+        *out_used_wpr = false;
+    if (XhciIsControllerGone(rt) || rt.op == nullptr)
+        return false;
+
+    u32 portsc = ReadMmio32(rt.op, portsc_off);
+    if (portsc == kXhciMmioGone)
+    {
+        XhciMarkControllerGone(rt, portsc, "port-reset");
+        if (out_portsc != nullptr)
+            *out_portsc = portsc;
+        return false;
+    }
+
+    // Ensure Port Power (PP, bit 9) is asserted before resetting a cold port.
+    if (!XhciPortIsPowered(portsc))
+    {
+        WriteMmio32(rt.op, portsc_off, XhciPortScAssertPowerValue(portsc));
+        XhciBusyWaitMs(20u);
+        portsc = ReadMmio32(rt.op, portsc_off);
+        if (portsc == kXhciMmioGone)
+        {
+            XhciMarkControllerGone(rt, portsc, "port-power");
+            if (out_portsc != nullptr)
+                *out_portsc = portsc;
+            return false;
+        }
+    }
+
+    if ((portsc & kPortScPed) == 0u)
+    {
+        // If a SuperSpeed port is already wedged in Inactive or Compliance,
+        // skip normal PR and go directly to Warm Port Reset (WPR).
+        const bool immediate_wpr = XhciPortNeedsWarmReset(portsc, /*normal_reset_failed=*/false);
+        if (!immediate_wpr && (portsc & kPortScCcs) != 0u)
+        {
+            const u32 wr = (portsc & ~kPortScRw1cMask) | kPortScPr;
+            WriteMmio32(rt.op, portsc_off, wr);
+            for (u64 j = 0u; j < 1'000'000u; ++j)
+            {
+                const u32 cur = ReadMmio32(rt.op, portsc_off);
+                if (cur == kXhciMmioGone)
+                {
+                    XhciMarkControllerGone(rt, cur, "port-pr");
+                    if (out_portsc != nullptr)
+                        *out_portsc = cur;
+                    return false;
+                }
+                if ((cur & kPortScPr) == 0u && (cur & kPortScPed) != 0u)
+                {
+                    portsc = cur;
+                    break;
+                }
+#if !defined(DUETOS_HOST_TEST)
+                asm volatile("pause" : : : "memory");
+#endif
+            }
+            portsc = ReadMmio32(rt.op, portsc_off);
+            if (portsc != kXhciMmioGone && (portsc & kPortScPrc) != 0u)
+            {
+                WriteMmio32(rt.op, portsc_off, XhciPortScAckResetChangesValue(portsc));
+                portsc = ReadMmio32(rt.op, portsc_off);
+            }
+        }
+
+        // SuperSpeed Warm Port Reset (WPR, bit 31, wait WRC bit 19) fallback
+        // when normal PR fails and the link stays in RxDetect/Inactive/Compliance.
+        if (portsc != kXhciMmioGone && (portsc & kPortScPed) == 0u &&
+            XhciPortNeedsWarmReset(portsc, /*normal_reset_failed=*/true))
+        {
+            WriteMmio32(rt.op, portsc_off, XhciPortScWarmResetValue(portsc));
+            for (u64 j = 0u; j < 1'000'000u; ++j)
+            {
+                const u32 cur = ReadMmio32(rt.op, portsc_off);
+                if (cur == kXhciMmioGone)
+                {
+                    XhciMarkControllerGone(rt, cur, "port-wpr");
+                    if (out_portsc != nullptr)
+                        *out_portsc = cur;
+                    return false;
+                }
+                if (XhciWarmResetComplete(cur))
+                {
+                    portsc = cur;
+                    break;
+                }
+#if !defined(DUETOS_HOST_TEST)
+                asm volatile("pause" : : : "memory");
+#endif
+            }
+            portsc = ReadMmio32(rt.op, portsc_off);
+            if (portsc != kXhciMmioGone && (portsc & (kPortScWrc | kPortScPrc)) != 0u)
+            {
+                WriteMmio32(rt.op, portsc_off, XhciPortScAckResetChangesValue(portsc));
+                portsc = ReadMmio32(rt.op, portsc_off);
+            }
+            if (out_used_wpr != nullptr)
+                *out_used_wpr = true;
+        }
+    }
+
+    if (out_portsc != nullptr)
+        *out_portsc = portsc;
+    return portsc != kXhciMmioGone && (portsc & kPortScPed) != 0u;
+}
+
+// ---------------------------------------------------------------
 // Device enumeration: Address Device + GET_DESCRIPTOR(Device).
 // ---------------------------------------------------------------
 
-
-bool AddressDevice(Runtime& rt, PortRecord& port)
+bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopology& topo)
 {
     if (port.slot_id == 0 || port.slot_id > rt.max_slots || rt.dcbaa == nullptr)
     {
@@ -112,8 +279,9 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
         return false;
     }
     dev->slot_id = port.slot_id;
-    dev->port_num = port.port_num;
+    dev->port_num = topo.root_port_num;
     dev->speed = port.speed;
+    dev->topology = topo;
     if (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
         dev->ctrlr_idx = u8(rt.info - g_controllers);
     else
@@ -123,17 +291,27 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
     // be 64-byte aligned. One 4 KiB page covers both 32B and 64B
     // contexts with room to spare.
     void* devctx_virt = nullptr;
-    if (!AllocZeroPage(&dev->device_ctx_phys, &devctx_virt))
+    if (!AllocZeroPage(&dev->device_ctx_phys, &devctx_virt) || !XhciPhysAddressAllowed(dev->device_ctx_phys, rt.ac64))
+    {
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
+    }
 
     // Input Context — 1 control + 32 context slots.
-    if (!AllocZeroPage(&dev->input_ctx_phys, &dev->input_ctx_virt))
+    if (!AllocZeroPage(&dev->input_ctx_phys, &dev->input_ctx_virt) ||
+        !XhciPhysAddressAllowed(dev->input_ctx_phys, rt.ac64))
+    {
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
+    }
 
     // EP0 transfer ring — one page of Trb entries.
     void* ep0_virt = nullptr;
-    if (!AllocZeroPage(&dev->ep0_ring_phys, &ep0_virt))
+    if (!AllocZeroPage(&dev->ep0_ring_phys, &ep0_virt) || !XhciPhysAddressAllowed(dev->ep0_ring_phys, rt.ac64))
+    {
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
+    }
     dev->ep0_ring = static_cast<Trb*>(ep0_virt);
     dev->ep0_slots = mm::kPageSize / sizeof(Trb);
     dev->ep0_idx = 0;
@@ -149,17 +327,21 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
 
     // Scratch page for descriptor reads.
     void* scratch_virt = nullptr;
-    if (!AllocZeroPage(&dev->scratch_phys, &scratch_virt))
+    if (!AllocZeroPage(&dev->scratch_phys, &scratch_virt) || !XhciPhysAddressAllowed(dev->scratch_phys, rt.ac64))
+    {
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
+    }
     dev->scratch_virt = static_cast<u8*>(scratch_virt);
 
     // Hand the device context to the controller via DCBAA[slot_id].
     rt.dcbaa[dev->slot_id] = dev->device_ctx_phys;
 
-    // Build Input Context + submit Address Device.
+    // Build Input Context + apply hub/route topology + submit Address Device.
     const u32 mps0 = DefaultMaxPacketSize0(dev->speed);
-    BuildAddressDeviceInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, mps0,
+    BuildAddressDeviceInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->topology.root_port_num, dev->speed, mps0,
                                    dev->ep0_ring_phys);
+    PatchInputSlotContextTopology(dev->input_ctx_virt, rt.ctx_bytes, dev->topology, dev->speed, /*ctx_entries=*/1u);
 
     // Address Device TRB: param = input_ctx_phys, control extra =
     // (slot_id << 24). BSR (Block Set Address Request) bit 9 is 0 —
@@ -168,7 +350,11 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
     const u64 cmd_phys = SubmitCmd(rt, kTrbTypeAddressDevice, u32(dev->input_ctx_phys), u32(dev->input_ctx_phys >> 32),
                                    0, u32(dev->slot_id) << 24);
     if (cmd_phys == 0)
+    {
+        rt.dcbaa[dev->slot_id] = 0;
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
+    }
     u32 status = 0;
     u8 slot_out = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &status, &slot_out))
@@ -176,6 +362,8 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
         arch::SerialWrite("[xhci]   Address Device timed out for slot ");
         arch::SerialWriteHex(dev->slot_id);
         arch::SerialWrite("\n");
+        rt.dcbaa[dev->slot_id] = 0;
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
     }
     const u32 code = (status >> 24) & 0xFF;
@@ -194,6 +382,8 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
         arch::SerialWrite(") slot=");
         arch::SerialWriteHex(dev->slot_id);
         arch::SerialWrite("\n");
+        rt.dcbaa[dev->slot_id] = 0;
+        ResetDeviceState(*dev, /*keep_gone=*/false);
         return false;
     }
     port.addressed = true;
@@ -202,6 +392,11 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
     // republish at least this much or it would disable EP0.
     dev->ctx_entries_high_water = 1;
     return true;
+}
+
+bool AddressDevice(Runtime& rt, PortRecord& port)
+{
+    return AddressDeviceWithTopology(rt, port, XhciRootPortTopology(port.port_num));
 }
 
 
@@ -228,6 +423,7 @@ bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port)
     port.descriptor_ok = true;
     dev->dev_class = port.device_class;
     dev->dev_subclass = port.device_subclass;
+    dev->dev_protocol = port.device_protocol;
     return true;
 }
 
@@ -264,6 +460,29 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
         return false;
     port.config_desc_ok = true;
     port.config_desc_bytes = want;
+
+    // Best-effort USB Audio Class (UAC 1.0/2.0) registration if the
+    // configuration exposes an Audio Control + Audio Streaming function.
+    (void)UsbAudioAttachFromConfig(port.slot_id, dev->scratch_virt, want);
+
+    // Record Mass Storage Class (Bulk-Only Transport) readiness so
+    // interface-level USB flash drives are immediately discoverable by
+    // XhciFindDeviceByClass(0x08, 0x06) and MSC class drivers.
+    if (ParseConfigForMscBulk(dev->scratch_virt, want, port))
+    {
+        dev->msc_ready = true;
+        dev->msc_iface_num = port.msc_iface_num;
+        dev->msc_bulk_in_ep = port.msc_bulk_in_ep;
+        dev->msc_bulk_in_mps = port.msc_bulk_in_mps;
+        dev->msc_bulk_out_ep = port.msc_bulk_out_ep;
+        dev->msc_bulk_out_mps = port.msc_bulk_out_mps;
+        if (dev->dev_class == 0u)
+        {
+            dev->dev_class = kIfaceClassMsc;
+            dev->dev_subclass = kIfaceSubclassScsi;
+            dev->dev_protocol = kIfaceProtocolBbb;
+        }
+    }
 
     return ParseConfigForHidBoot(dev->scratch_virt, want, port);
 }
@@ -368,14 +587,18 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     if (dev == nullptr || ep == nullptr || iface.ep_addr == 0)
         return false;
 
+    const u16 xfer_mps = XhciSanitizeInterruptMaxPacket(iface.ep_max_packet);
+    if (xfer_mps == 0u)
+        return false;
+
     // Allocate the transfer ring + report buffer.
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
-    if (!AllocZeroPage(&ring_phys, &ring_virt))
+    if (!AllocZeroPage(&ring_phys, &ring_virt) || !XhciPhysAddressAllowed(ring_phys, rt.ac64))
         return false;
     mm::PhysAddr buf_phys = 0;
     void* buf_virt = nullptr;
-    if (!AllocZeroPage(&buf_phys, &buf_virt))
+    if (!AllocZeroPage(&buf_phys, &buf_virt) || !XhciPhysAddressAllowed(buf_phys, rt.ac64))
         return false;
 
     ep->ring_phys = ring_phys;
@@ -393,7 +616,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     ep->buf_virt = static_cast<u8*>(buf_virt);
     ep->ep_addr = iface.ep_addr;
     ep->ep_xhci_idx = EndpointDci(iface.ep_addr);
-    ep->ep_max_packet = iface.ep_max_packet;
+    ep->ep_max_packet = xfer_mps;
     ep->is_mouse = (iface.kind == HidIfaceKind::BootMouse);
 
     // Configure Endpoint command — uses the command ring, not EP0.
@@ -402,9 +625,11 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     if (ep->ep_xhci_idx > dev->ctx_entries_high_water)
         dev->ctx_entries_high_water = ep->ep_xhci_idx;
     const u32 interval = HidXhciInterval(dev->speed, iface.ep_interval);
-    BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, ep->ep_xhci_idx,
-                                       kEpTypeInterruptIn, iface.ep_max_packet, interval, ep->ring_phys,
+    BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->topology.root_port_num, dev->speed,
+                                       ep->ep_xhci_idx, kEpTypeInterruptIn, xfer_mps, interval, ep->ring_phys,
                                        dev->ctx_entries_high_water);
+    PatchInputSlotContextTopology(dev->input_ctx_virt, rt.ctx_bytes, dev->topology, dev->speed,
+                                  dev->ctx_entries_high_water);
     const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(dev->input_ctx_phys),
                                    u32(dev->input_ctx_phys >> 32), 0, u32(dev->slot_id) << 24);
     if (cmd_phys == 0)
@@ -436,7 +661,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
 
     // Seed the first Normal TRB + ring doorbell so the endpoint
     // has a TRB to fill when the device has something to report.
-    const u64 trb_phys = HidEnqueueNormalTrb(ep, ep->buf_phys, ep->ep_max_packet);
+    const u64 trb_phys = HidEnqueueNormalTrb(ep, ep->buf_phys, xfer_mps);
     if (trb_phys == 0)
         return false;
     ep->outstanding_phys = trb_phys;
@@ -471,12 +696,43 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
         return false;
     }
 
+    // HID SET_IDLE(0): report on change only (non-fatal if STALLed per
+    // USB HID 1.11 §7.2.4, common on gaming peripherals).
+    (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetIdle, /*wValue=*/0u, u16(iface.interface_num),
+                          "HID SET_IDLE(0)");
+
     // Boot-protocol mice still work without a Report descriptor,
-    // but high-DPI / extra-button devices need the layout-aware
-    // path. Failure is non-fatal: the polling loop falls back to
-    // HidMouseInjectN when mouse_layout_valid remains false.
+    // but high-DPI / extra-button / AC-Pan gaming mice need Report
+    // protocol + the layout-aware path. Failure is non-fatal: the
+    // polling loop falls back to HidMouseInjectN when
+    // mouse_layout_valid remains false.
     if (iface.kind == HidIfaceKind::BootMouse)
+    {
         (void)FetchHidMouseReportLayout(rt, dev, iface, ep);
+        const u16 proto = ep->mouse_layout_valid ? kUsbHidProtocolReport : kUsbHidProtocolBoot;
+        (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, proto, u16(iface.interface_num),
+                              ep->mouse_layout_valid ? "HID SET_PROTOCOL(Report,mouse)"
+                                                     : "HID SET_PROTOCOL(Boot,mouse)");
+    }
+    else if (iface.kind == HidIfaceKind::BootKeyboard)
+    {
+        // Large-packet gaming keyboards (NKRO) stay in Report protocol;
+        // standard 8-byte boot keyboards request Boot protocol and fall
+        // back to Report protocol if the device STALLs Boot mode.
+        if (iface.ep_max_packet > 8u)
+        {
+            (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
+                                  u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro-kbd)");
+            ep->is_nkro_kbd = true;
+        }
+        else if (!DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolBoot,
+                                  u16(iface.interface_num), "HID SET_PROTOCOL(Boot,kbd)"))
+        {
+            (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
+                                  u16(iface.interface_num), "HID SET_PROTOCOL(Report,kbd-fallback)");
+            ep->is_nkro_kbd = true;
+        }
+    }
 
     if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
     {
@@ -487,34 +743,32 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
     return true;
 }
 
-// Fetch the gamepad candidate's Report descriptor and extract the
-// per-field layout. Unlike the mouse path this is mandatory: the
-// interface descriptor alone cannot confirm a report-protocol
-// device is a gamepad, and there is no boot-protocol fallback to
-// decode its reports with.
-bool FetchHidGamepadLayout(Runtime& rt, DeviceState* dev, const HidInterfaceRecord& iface, input::HidGamepadLayout* out)
+// Fetch the raw HID Report descriptor into `dev->scratch_virt[0..*out_len)`.
+bool FetchHidReportDescriptorRaw(Runtime& rt, DeviceState* dev, const HidInterfaceRecord& iface, u16* out_len)
 {
-    if (dev == nullptr || iface.kind != HidIfaceKind::GamepadCandidate || iface.report_desc_length == 0)
+    if (dev == nullptr || out_len == nullptr || iface.report_desc_length == 0u)
         return false;
 
     u16 reportLen = iface.report_desc_length;
     if (reportLen > mm::kPageSize)
         reportLen = u16(mm::kPageSize);
-    for (u32 i = 0; i < reportLen; ++i)
-        dev->scratch_virt[i] = 0;
+    for (u32 i = 0u; i < reportLen; ++i)
+        dev->scratch_virt[i] = 0u;
 
-    if (!DoControlIn(rt, dev, /*bmRequestType=*/0x81, kUsbReqGetDescriptor, u16(u16(kDescTypeReport) << 8),
-                     u16(iface.interface_num), reportLen, "GET_DESCRIPTOR(HID Report, gamepad)"))
+    if (!DoControlIn(rt, dev, /*bmRequestType=*/0x81u, kUsbReqGetDescriptor, u16(u16(kDescTypeReport) << 8),
+                     u16(iface.interface_num), reportLen, "GET_DESCRIPTOR(HID Report, non-boot)"))
         return false;
 
-    return input::GamepadExtractLayout(dev->scratch_virt, reportLen, out);
+    *out_len = reportLen;
+    return true;
 }
 
-// Bring a report-protocol HID gamepad candidate up. Declining is
-// normal — any non-boot HID interface (consumer control, digitizer)
-// lands here as a candidate, and the Report-descriptor parse is the
-// step that decides. Only a confirmed gamepad allocates rings or a
-// drivers/input slot.
+// Bring a report-protocol HID candidate up. Many gaming keyboards and
+// high-DPI mice expose their NKRO keyboard or 16-bit mouse report on a
+// non-boot (subclass=0, protocol=0) HID interface alongside gamepads,
+// consumer-control, and RGB interfaces. We parse the Report descriptor
+// once and bind Gamepad, Report-Protocol Mouse, or NKRO Keyboard while
+// cleanly declining unrelated HID interfaces.
 bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
 {
     DeviceState* dev = DeviceForSlot(port.slot_id);
@@ -532,9 +786,77 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
     if (!EnsureConfigured(rt, dev, port.hid_config_value))
         return false;
 
-    input::HidGamepadLayout layout{};
-    if (!FetchHidGamepadLayout(rt, dev, iface, &layout))
+    // Best-effort SET_IDLE(0) so composite gaming interfaces don't stall
+    // or flood idle repeats.
+    (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetIdle, /*wValue=*/0u, u16(iface.interface_num),
+                          "HID SET_IDLE(0,non-boot)");
+
+    u16 reportLen = 0u;
+    if (!FetchHidReportDescriptorRaw(rt, dev, iface, &reportLen))
     {
+        arch::SerialWrite("[xhci]   HID non-boot candidate declined (report fetch) port=");
+        arch::SerialWriteHex(port.port_num);
+        arch::SerialWrite(" iface=");
+        arch::SerialWriteHex(iface.interface_num);
+        arch::SerialWrite("\n");
+        return false;
+    }
+
+    input::HidGamepadLayout layout{};
+    if (!input::GamepadExtractLayout(dev->scratch_virt, reportLen, &layout))
+    {
+        // Not a gamepad: check if this non-boot HID interface is a high-DPI
+        // report-protocol gaming mouse or NKRO keyboard!
+        hid::HidReportSummary summary{};
+        if (hid::HidParseDescriptor(dev->scratch_virt, reportLen, &summary) && summary.parse_ok)
+        {
+            if (summary.primary_kind == hid::DeviceKind::Mouse)
+            {
+                hid::HidMouseLayout mouse_layout{};
+                if (hid::HidExtractMouseLayout(dev->scratch_virt, reportLen, &mouse_layout) && mouse_layout.valid)
+                {
+                    HidEndpoint* ep = AllocHidEndpoint(dev);
+                    if (ep == nullptr)
+                        return false;
+                    ep->mouse_layout = mouse_layout;
+                    ep->mouse_layout_valid = true;
+                    (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol,
+                                          kUsbHidProtocolReport, u16(iface.interface_num),
+                                          "HID SET_PROTOCOL(Report,non-boot-mouse)");
+                    if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+                    {
+                        ReleaseHidEndpoint(dev, ep);
+                        return false;
+                    }
+                    ep->is_mouse = true;
+                    ep->is_gamepad = false;
+                    iface.bound = true;
+                    port.hid_mouse = true;
+                    return true;
+                }
+            }
+            else if (summary.primary_kind == hid::DeviceKind::Keyboard)
+            {
+                HidEndpoint* ep = AllocHidEndpoint(dev);
+                if (ep == nullptr)
+                    return false;
+                ep->is_nkro_kbd = true;
+                ep->kbd_has_report_id = (summary.report_id_count > 0u);
+                ep->kbd_report_id = 0u;
+                (void)DoControlNoData(rt, dev, /*bmRequestType=*/0x21u, kUsbHidReqSetProtocol, kUsbHidProtocolReport,
+                                      u16(iface.interface_num), "HID SET_PROTOCOL(Report,nkro)");
+                if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
+                {
+                    ReleaseHidEndpoint(dev, ep);
+                    return false;
+                }
+                ep->is_mouse = false;
+                ep->is_gamepad = false;
+                iface.bound = true;
+                port.hid_keyboard = true;
+                return true;
+            }
+        }
         arch::SerialWrite("[xhci]   HID gamepad candidate declined (report descriptor) port=");
         arch::SerialWriteHex(port.port_num);
         arch::SerialWrite(" iface=");
@@ -562,6 +884,28 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
         return false;
     }
 
+    // Configure the optional interrupt-OUT (rumble) endpoint BEFORE
+    // the interrupt-IN ring is primed: Configure Endpoint completion
+    // waiting consumes the shared event ring, and a pad that reports
+    // right after its IN TRB is queued would have that Transfer Event
+    // stashed away from the poll task, wedging the endpoint. A failed
+    // configure just means output reports use HID SET_REPORT on EP0.
+    u8 rumble_out_ep = 0;
+    if (iface.out_ep_addr != 0 && iface.out_ep_max_packet != 0)
+    {
+        const u8 out_interval = u8(HidXhciInterval(dev->speed, iface.out_ep_interval));
+        if (XhciConfigureInterruptOutEndpoint(dev->slot_id, iface.out_ep_addr, iface.out_ep_max_packet, out_interval))
+        {
+            rumble_out_ep = iface.out_ep_addr;
+        }
+        else
+        {
+            arch::SerialWrite("[xhci]   interrupt-OUT configure failed, rumble falls back to SET_REPORT ep=");
+            arch::SerialWriteHex(iface.out_ep_addr);
+            arch::SerialWrite("\n");
+        }
+    }
+
     if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
     {
         // Roll back the input-driver registration so the connected
@@ -576,6 +920,22 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
     ep->is_gamepad = true;
     ep->gamepad_slot = slot;
     iface.bound = true;
+
+    // Rumble transport: the interface's interrupt-OUT endpoint when
+    // one was configured above, HID SET_REPORT on EP0 otherwise. Either
+    // way the pad gets a sink, because every HID class device must
+    // accept SET_REPORT.
+    ep->rumble.slot_id = dev->slot_id;
+    ep->rumble.interface_num = iface.interface_num;
+    ep->rumble.int_out_ep = rumble_out_ep;
+    ep->rumble.report_id = layout.rumble_present ? layout.rumble_report_id : u8(0);
+    ep->rumble.device_gen = __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&ep->rumble.valid, true, __ATOMIC_RELEASE);
+    (void)input::GamepadBindRumbleSink(slot, HidGamepadRumbleSink, &ep->rumble);
+    arch::SerialWrite("[xhci]   gamepad rumble transport: ");
+    arch::SerialWrite(ep->rumble.int_out_ep != 0 ? "interrupt-OUT ep=" : "SET_REPORT iface=");
+    arch::SerialWriteHex(ep->rumble.int_out_ep != 0 ? ep->rumble.int_out_ep : iface.interface_num);
+    arch::SerialWrite("\n");
     arch::SerialWrite("[xhci]   HID gamepad layout: iface=");
     arch::SerialWriteHex(iface.interface_num);
     arch::SerialWrite(" report_bits=");
@@ -588,4 +948,625 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
     return true;
 }
 
+// ---------------------------------------------------------------
+// Bounded USB Hub Cascade (depth 1..2) & Downstream Enumeration.
+// ---------------------------------------------------------------
+
+namespace
+{
+
+bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, u16 int_mps, u8 int_interval)
+{
+    if (hub_dev == nullptr || hub_dev->input_ctx_virt == nullptr)
+        return false;
+
+    if (int_ep_addr != 0u && int_mps != 0u)
+    {
+        mm::PhysAddr ring_phys = 0;
+        void* ring_virt = nullptr;
+        if (!AllocZeroPage(&ring_phys, &ring_virt) || !XhciPhysAddressAllowed(ring_phys, rt.ac64))
+            return false;
+        auto* ring = static_cast<Trb*>(ring_virt);
+        const u32 ring_slots = mm::kPageSize / sizeof(Trb);
+        Trb& link = ring[ring_slots - 1u];
+        link.param_lo = u32(ring_phys);
+        link.param_hi = u32(ring_phys >> 32);
+        link.status = 0u;
+        link.control = (kTrbTypeLink << 10) | (1u << 1) | 1u;
+
+        const u8 dci = EndpointDci(int_ep_addr);
+        if (dci > hub_dev->ctx_entries_high_water)
+            hub_dev->ctx_entries_high_water = dci;
+        const u32 xhci_int = HidXhciInterval(hub_dev->speed, int_interval);
+        BuildConfigureEndpointInputContext(hub_dev->input_ctx_virt, rt.ctx_bytes, hub_dev->topology.root_port_num,
+                                           hub_dev->speed, dci, kEpTypeInterruptIn, int_mps, xhci_int, ring_phys,
+                                           hub_dev->ctx_entries_high_water);
+        PatchInputSlotContextTopology(hub_dev->input_ctx_virt, rt.ctx_bytes, hub_dev->topology, hub_dev->speed,
+                                      hub_dev->ctx_entries_high_water);
+    }
+    else
+    {
+        auto* base = static_cast<volatile u8*>(hub_dev->input_ctx_virt);
+        ZeroBytes(hub_dev->input_ctx_virt, static_cast<u64>(2u * rt.ctx_bytes));
+        volatile u32* icc = reinterpret_cast<volatile u32*>(base);
+        icc[1] = 1u << 0; // A0 only (update Slot Context Hub/NumPorts/MTT/TTT)
+        PatchInputSlotContextTopology(hub_dev->input_ctx_virt, rt.ctx_bytes, hub_dev->topology, hub_dev->speed,
+                                      hub_dev->ctx_entries_high_water);
+    }
+
+    const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(hub_dev->input_ctx_phys),
+                                   u32(hub_dev->input_ctx_phys >> 32), 0u, u32(hub_dev->slot_id) << 24);
+    if (cmd_phys == 0u)
+        return false;
+    u32 cc = 0u;
+    u8 slot_out = 0u;
+    if (!WaitCmdCompletion(rt, cmd_phys, &cc, &slot_out))
+        return false;
+    return ((cc >> 24) & 0xFFu) == kCompletionCodeSuccess;
+}
+
+void BringUpEnumeratedHidInterfaces(Runtime& rt, ControllerInfo& info, PortRecord& rec)
+{
+    for (u8 f = 0u; f < rec.hid_iface_count && f < u8(kMaxHidInterfacesPerPort); ++f)
+    {
+        HidInterfaceRecord& iface = rec.hid_ifaces[f];
+        if (iface.kind == HidIfaceKind::None)
+            continue;
+        const bool is_pad = (iface.kind == HidIfaceKind::GamepadCandidate);
+        switch (iface.kind)
+        {
+        case HidIfaceKind::BootKeyboard:
+            ++info.hid_keyboards_found;
+            break;
+        case HidIfaceKind::BootMouse:
+            ++info.hid_mice_found;
+            break;
+        case HidIfaceKind::GamepadCandidate:
+            ++info.hid_gamepads_found;
+            break;
+        case HidIfaceKind::None:
+            break;
+        }
+        const bool bound = is_pad ? BringUpHidGamepad(rt, rec, iface) : BringUpHidKeyboard(rt, rec, iface);
+        if (!bound)
+            continue;
+        if (iface.kind == HidIfaceKind::BootKeyboard)
+            ++info.hid_keyboards_bound;
+        else if (iface.kind == HidIfaceKind::BootMouse)
+            ++info.hid_mice_bound;
+        else if (iface.kind == HidIfaceKind::GamepadCandidate)
+            ++info.hid_gamepads_bound;
+    }
+}
+
+} // namespace
+
+void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_port, DeviceState* hub_dev, u8 depth)
+{
+    if (depth >= kXhciMaxHubDepth || hub_dev == nullptr || XhciIsControllerGone(rt))
+        return;
+
+    // Pull the hub's configuration descriptor to learn bConfigurationValue and
+    // its status-change interrupt-IN endpoint (needed by xHCI Configure Endpoint).
+    u8 hub_cfg_val = (hub_port.hid_config_value != 0u) ? hub_port.hid_config_value : 1u;
+    u8 hub_int_ep = 0u;
+    u16 hub_int_mps = 0u;
+    u8 hub_int_interval = 0u;
+    for (u32 i = 0u; i < kConfigDescriptorHeaderBytes; ++i)
+        hub_dev->scratch_virt[i] = 0u;
+    if (DoControlIn(rt, hub_dev, /*bmRequestType=*/0x80u, kUsbReqGetDescriptor, kUsbDescriptorConfig, /*wIndex=*/0u,
+                    u16(kConfigDescriptorHeaderBytes), "HUB GET_DESCRIPTOR(Config,hdr)"))
+    {
+        u16 want = static_cast<u16>(static_cast<u16>(hub_dev->scratch_virt[2]) |
+                                    static_cast<u16>(static_cast<u16>(hub_dev->scratch_virt[3]) << 8));
+        if (want >= kConfigDescriptorHeaderBytes)
+        {
+            if (want > mm::kPageSize)
+                want = u16(mm::kPageSize);
+            for (u32 i = 0u; i < want; ++i)
+                hub_dev->scratch_virt[i] = 0u;
+            if (DoControlIn(rt, hub_dev, /*bmRequestType=*/0x80u, kUsbReqGetDescriptor, kUsbDescriptorConfig,
+                            /*wIndex=*/0u, want, "HUB GET_DESCRIPTOR(Config,full)"))
+            {
+                (void)ParseConfigForHubInterruptIn(hub_dev->scratch_virt, want, &hub_cfg_val, &hub_int_ep, &hub_int_mps,
+                                                   &hub_int_interval);
+            }
+        }
+    }
+
+    if (!EnsureConfigured(rt, hub_dev, hub_cfg_val))
+        return;
+
+    // Enable Multi-TT alternate setting on High-Speed MTT hubs (bDeviceProtocol=2).
+    if (hub_dev->speed == 3u && hub_dev->dev_protocol == 2u)
+    {
+        if (DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x01u, /*SET_INTERFACE=*/0x0Bu, /*wValue=*/1u,
+                            /*wIndex=*/0u, "HUB SET_INTERFACE(MTT)"))
+        {
+            hub_dev->topology.mtt = true;
+        }
+    }
+
+    // Query Hub Descriptor (0x29 for USB 2.0, 0x2A for SuperSpeed).
+    const bool is_ss_hub = (hub_dev->speed >= 4u);
+    const u16 hub_desc_wval = static_cast<u16>(static_cast<u16>(is_ss_hub ? kUsbDescTypeSsHub : kUsbDescTypeHub) << 8);
+    const u16 hub_desc_len = is_ss_hub ? 12u : 9u;
+    for (u32 i = 0u; i < hub_desc_len; ++i)
+        hub_dev->scratch_virt[i] = 0u;
+    if (!DoControlIn(rt, hub_dev, /*bmRequestType=*/0xA0u, kUsbHubReqGetDescriptor, hub_desc_wval, /*wIndex=*/0u,
+                     hub_desc_len, "GET_DESCRIPTOR(Hub)"))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "hub descriptor read failed; slot",
+                     static_cast<u64>(hub_dev->slot_id));
+        return;
+    }
+
+    const XhciHubDescriptorInfo hub_info = XhciParseHubDescriptor(hub_dev->scratch_virt, hub_desc_len, is_ss_hub);
+    if (!hub_info.valid)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "hub descriptor invalid; slot",
+                     static_cast<u64>(hub_dev->slot_id));
+        return;
+    }
+
+    if (is_ss_hub)
+    {
+        (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x20u, kUsbHubReqSetHubDepth, static_cast<u16>(depth),
+                              /*wIndex=*/0u, "HUB SET_HUB_DEPTH");
+    }
+
+    hub_dev->topology.is_hub = true;
+    hub_dev->topology.hub_num_ports = hub_info.num_ports;
+    hub_dev->topology.hub_ttt = hub_info.tt_think_time;
+    hub_port.is_hub = true;
+    hub_port.hub_num_ports = hub_info.num_ports;
+
+    if (!ConfigureHubSlotContext(rt, hub_dev, hub_int_ep, hub_int_mps, hub_int_interval))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "Configure Endpoint for hub slot failed; slot",
+                     static_cast<u64>(hub_dev->slot_id));
+        return;
+    }
+
+    arch::SerialWrite("[xhci]   hub online slot=");
+    arch::SerialWriteHex(hub_dev->slot_id);
+    arch::SerialWrite(" depth=");
+    arch::SerialWriteHex(depth);
+    arch::SerialWrite(" ports=");
+    arch::SerialWriteHex(hub_info.num_ports);
+    arch::SerialWrite(hub_dev->topology.mtt ? " mtt=1\n" : " mtt=0\n");
+
+    // Power on all downstream hub ports, then wait bPwrOn2PwrGood once.
+    for (u8 p = 1u; p <= hub_info.num_ports; ++p)
+    {
+        (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqSetFeature, kUsbHubFeatPortPower,
+                              static_cast<u16>(p), "HUB SET_FEATURE(PORT_POWER)");
+    }
+    XhciBusyWaitMs(hub_info.power_on_good_ms);
+
+    // Probe each downstream port, reset connected devices, and bring them up.
+    for (u8 p = 1u; p <= hub_info.num_ports; ++p)
+    {
+        if (XhciIsControllerGone(rt))
+            break;
+
+        for (u32 b = 0u; b < 4u; ++b)
+            hub_dev->scratch_virt[b] = 0u;
+        if (!DoControlIn(rt, hub_dev, /*bmRequestType=*/0xA3u, kUsbHubReqGetStatus, /*wValue=*/0u, static_cast<u16>(p),
+                         /*wLength=*/4u, "HUB GET_PORT_STATUS"))
+            continue;
+
+        XhciHubPortStatus ps = XhciDecodeHubPortStatus(hub_dev->speed, hub_dev->scratch_virt);
+        if (!ps.connected)
+            continue;
+
+        if ((ps.change & kHubPortChangeConnection) != 0u)
+        {
+            (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqClearFeature,
+                                  kUsbHubFeatCPortConnection, static_cast<u16>(p),
+                                  "HUB CLEAR_FEATURE(C_PORT_CONNECTION)");
+        }
+
+        if (!DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqSetFeature, kUsbHubFeatPortReset,
+                             static_cast<u16>(p), "HUB SET_FEATURE(PORT_RESET)"))
+            continue;
+
+        // Wait up to ~100 ms for hub port reset to complete.
+        bool reset_done = false;
+        for (u32 poll = 0u; poll < 50u; ++poll)
+        {
+            XhciBusyWaitMs(2u);
+            if (!DoControlIn(rt, hub_dev, /*bmRequestType=*/0xA3u, kUsbHubReqGetStatus, /*wValue=*/0u,
+                             static_cast<u16>(p), /*wLength=*/4u, "HUB GET_PORT_STATUS(reset)"))
+                break;
+            ps = XhciDecodeHubPortStatus(hub_dev->speed, hub_dev->scratch_virt);
+            if (!ps.connected)
+                break;
+            if (!ps.resetting && (ps.enabled || (ps.change & kHubPortChangeReset) != 0u))
+            {
+                reset_done = true;
+                break;
+            }
+        }
+        if (!reset_done || !ps.connected)
+            continue;
+
+        if ((ps.change & kHubPortChangeReset) != 0u)
+        {
+            (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqClearFeature, kUsbHubFeatCPortReset,
+                                  static_cast<u16>(p), "HUB CLEAR_FEATURE(C_PORT_RESET)");
+        }
+        if ((ps.change & kHubPortChangeEnable) != 0u)
+        {
+            (void)DoControlNoData(rt, hub_dev, /*bmRequestType=*/0x23u, kUsbHubReqClearFeature, kUsbHubFeatCPortEnable,
+                                  static_cast<u16>(p), "HUB CLEAR_FEATURE(C_PORT_ENABLE)");
+        }
+
+        // Re-read final status to capture settled speed and enable state.
+        if (!DoControlIn(rt, hub_dev, /*bmRequestType=*/0xA3u, kUsbHubReqGetStatus, /*wValue=*/0u, static_cast<u16>(p),
+                         /*wLength=*/4u, "HUB GET_PORT_STATUS(post-reset)"))
+            continue;
+        ps = XhciDecodeHubPortStatus(hub_dev->speed, hub_dev->scratch_virt);
+        if (!ps.connected || !ps.enabled || ps.xhci_speed == 0u)
+            continue;
+
+        // Enable Slot for downstream device.
+        const u64 cmd_p = SubmitCmd(rt, kTrbTypeEnableSlot, 0u, 0u, 0u, 0u);
+        u32 cs = 0u;
+        u8 child_slot = 0u;
+        if (cmd_p == 0u || !WaitCmdCompletion(rt, cmd_p, &cs, &child_slot))
+            continue;
+        if (((cs >> 24) & 0xFFu) != kCompletionCodeSuccess || child_slot == 0u || child_slot > rt.max_slots)
+            continue;
+        ++info.slots_enabled;
+
+        PortRecord child_rec;
+        ZeroBytes(&child_rec, sizeof(child_rec));
+        child_rec.port_num = hub_dev->topology.root_port_num;
+        child_rec.connected = true;
+        child_rec.reset_ok = true;
+        child_rec.slot_ok = true;
+        child_rec.slot_id = child_slot;
+        child_rec.speed = ps.xhci_speed;
+
+        const XhciSlotTopology child_topo =
+            XhciDeriveChildTopology(hub_dev->topology, hub_dev->slot_id, hub_dev->speed, p, ps.xhci_speed);
+
+        if (!AddressDeviceWithTopology(rt, child_rec, child_topo))
+        {
+            const u64 dis_cmd = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(child_slot) << 24);
+            if (dis_cmd != 0u)
+            {
+                u32 dis_st = 0u;
+                u8 dis_slot = 0u;
+                (void)WaitCmdCompletion(rt, dis_cmd, &dis_st, &dis_slot);
+            }
+            if (info.slots_enabled > 0u)
+                --info.slots_enabled;
+            continue;
+        }
+        ++info.devices_addressed;
+
+        if (!FetchDeviceDescriptor(rt, child_rec))
+            continue;
+        ++info.descriptors_fetched;
+        ++info.hub_devices_enumerated;
+        ++hub_port.hub_downstream_enumerated;
+
+        arch::SerialWrite("[xhci]   hub-dev route=");
+        arch::SerialWriteHex(child_topo.route_string);
+        arch::SerialWrite(" slot=");
+        arch::SerialWriteHex(child_rec.slot_id);
+        arch::SerialWrite(" speed=");
+        arch::SerialWriteHex(child_rec.speed);
+        arch::SerialWrite(" vid=");
+        arch::SerialWriteHex(child_rec.vendor_id);
+        arch::SerialWrite(" pid=");
+        arch::SerialWriteHex(child_rec.product_id);
+        arch::SerialWrite(" class=");
+        arch::SerialWriteHex(child_rec.device_class);
+        arch::SerialWrite("\n");
+
+        if (FetchAndParseConfig(rt, child_rec))
+            ++info.configs_parsed;
+        if (child_rec.msc_present)
+            ++info.msc_devices_found;
+
+        BringUpEnumeratedHidInterfaces(rt, info, child_rec);
+
+        if (child_rec.device_class == kIfaceClassHub && static_cast<u8>(depth + 1u) < kXhciMaxHubDepth)
+        {
+            ++info.hubs_enumerated;
+            EnumerateHubDownstream(rt, info, child_rec, DeviceForSlot(child_rec.slot_id), static_cast<u8>(depth + 1u));
+        }
+    }
+}
+
 } // namespace duetos::drivers::usb::xhci::internal
+
+namespace duetos::drivers::usb::xhci
+{
+
+namespace
+{
+
+constinit bool g_hotplug_primed[internal::kMaxControllers] = {};
+
+void ClearPortRecord(PortRecord& rec, u8 port_num)
+{
+    internal::ZeroBytes(&rec, sizeof(rec));
+    rec.port_num = port_num;
+}
+
+} // namespace
+
+bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
+{
+    using namespace internal;
+    if (ctrlr_idx >= g_controller_count || ctrlr_idx >= kMaxControllers)
+        return false;
+    if (port_num == 0u || port_num > kMaxXhciPortsPerController)
+        return false;
+
+    ControllerInfo& info = g_controllers[ctrlr_idx];
+    Runtime& rt = g_poll_rt[ctrlr_idx];
+    PortRecord& rec = info.ports[port_num - 1u];
+
+    bool any_dev_found = false;
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        if (!__atomic_load_n(&g_devices[i].in_use, __ATOMIC_ACQUIRE) || g_devices[i].ctrlr_idx != ctrlr_idx ||
+            g_devices[i].port_num != port_num)
+            continue;
+        any_dev_found = true;
+        DeviceState* dev = &g_devices[i];
+        const u8 slot_id = dev->slot_id;
+        __atomic_store_n(&dev->gone, true, __ATOMIC_RELEASE);
+        for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
+        {
+            __atomic_store_n(&dev->hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
+            dev->hid_eps[e].ready = false;
+            dev->hid_eps[e].outstanding_phys = 0u;
+        }
+        for (u32 e = 0u; e < dev->hid_ep_count && e < kMaxHidInterfacesPerPort; ++e)
+        {
+            if (dev->hid_eps[e].is_gamepad)
+                drivers::input::GamepadDisconnect(dev->hid_eps[e].gamepad_slot);
+        }
+        if (slot_id != 0u)
+            (void)UsbAudioDetachSlot(slot_id);
+        if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots)
+        {
+            const u64 cmd_phys = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(slot_id) << 24u);
+            if (cmd_phys != 0u)
+            {
+                u32 status = 0u;
+                u8 slot_out = 0u;
+                (void)WaitCmdCompletion(rt, cmd_phys, &status, &slot_out);
+            }
+            if (rt.dcbaa != nullptr)
+                rt.dcbaa[slot_id] = 0u;
+        }
+        ResetDeviceState(*dev, /*keep_gone=*/false);
+    }
+
+    if (!any_dev_found && !rec.connected && !rec.slot_ok)
+        return false;
+
+    if (!any_dev_found && rec.slot_id != 0u)
+    {
+        (void)UsbAudioDetachSlot(rec.slot_id);
+        if (!XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && rec.slot_id <= rt.max_slots)
+        {
+            const u64 cmd_phys = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(rec.slot_id) << 24u);
+            if (cmd_phys != 0u)
+            {
+                u32 status = 0u;
+                u8 slot_out = 0u;
+                (void)WaitCmdCompletion(rt, cmd_phys, &status, &slot_out);
+            }
+            if (rt.dcbaa != nullptr)
+                rt.dcbaa[rec.slot_id] = 0u;
+        }
+    }
+
+    if (rec.slot_ok && info.slots_enabled > 0u)
+        --info.slots_enabled;
+    for (u8 f = 0u; f < rec.hid_iface_count && f < kMaxHidInterfacesPerPort; ++f)
+    {
+        const HidInterfaceRecord& iface = rec.hid_ifaces[f];
+        if (!iface.bound)
+            continue;
+        if (iface.kind == HidIfaceKind::BootKeyboard && info.hid_keyboards_bound > 0u)
+            --info.hid_keyboards_bound;
+        else if (iface.kind == HidIfaceKind::BootMouse && info.hid_mice_bound > 0u)
+            --info.hid_mice_bound;
+        else if (iface.kind == HidIfaceKind::GamepadCandidate && info.hid_gamepads_bound > 0u)
+            --info.hid_gamepads_bound;
+    }
+
+    ClearPortRecord(rec, port_num);
+
+    // Acknowledge PORTSC.CSC without disturbing PED/other RW1C bits.
+    if (!XhciIsControllerGone(rt) && rt.op != nullptr)
+    {
+        const u64 portsc_off = 0x400u + static_cast<u64>(port_num - 1u) * 0x10u;
+        const u32 portsc = ReadMmio32(rt.op, portsc_off);
+        if (portsc != kXhciMmioGone && (portsc & kPortScCsc) != 0u)
+            WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+    }
+
+    KLOG_INFO_2V("drivers/usb/xhci", "port detached cleanly", "ctrlr", static_cast<u64>(ctrlr_idx), "port",
+                 static_cast<u64>(port_num));
+    return true;
+}
+
+bool XhciPortReattach(u32 ctrlr_idx, u8 port_num)
+{
+    using namespace internal;
+    if (ctrlr_idx >= g_controller_count || ctrlr_idx >= kMaxControllers)
+        return false;
+    if (port_num == 0u || port_num > kMaxXhciPortsPerController)
+        return false;
+
+    ControllerInfo& info = g_controllers[ctrlr_idx];
+    Runtime& rt = g_poll_rt[ctrlr_idx];
+    if (!info.init_ok || XhciIsControllerGone(rt) || rt.op == nullptr)
+        return false;
+    if (XhciCheckControllerGone(rt, "hotplug-reattach"))
+        return false;
+
+    const u64 portsc_off = 0x400u + static_cast<u64>(port_num - 1u) * 0x10u;
+    u32 portsc = ReadMmio32(rt.op, portsc_off);
+    if (portsc == kXhciMmioGone)
+    {
+        XhciMarkControllerGone(rt, portsc, "hotplug-reattach");
+        return false;
+    }
+    if ((portsc & kPortScCcs) == 0u)
+        return false;
+
+    // Acknowledge CSC before initiating port reset.
+    if ((portsc & kPortScCsc) != 0u)
+    {
+        WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+        portsc = ReadMmio32(rt.op, portsc_off);
+    }
+
+    bool used_wpr = false;
+    if (!ResetRootPortWithWarmFallback(rt, portsc_off, &portsc, &used_wpr))
+        return false;
+    (void)used_wpr;
+
+    PortRecord& rec = info.ports[port_num - 1u];
+    ClearPortRecord(rec, port_num);
+
+    // Enable Slot command before marking the port connected so a failed
+    // EnableSlot leaves the port cleanly detached for subsequent hotplug retry.
+    const u64 cmd_p = SubmitCmd(rt, kTrbTypeEnableSlot, 0u, 0u, 0u, 0u);
+    u32 cs = 0u;
+    u8 slot_id = 0u;
+    if (cmd_p == 0u || !WaitCmdCompletion(rt, cmd_p, &cs, &slot_id))
+        return false;
+    const u32 code = (cs >> 24u) & 0xFFu;
+    if (code != kCompletionCodeSuccess || slot_id == 0u || slot_id > info.max_slots)
+        return false;
+
+    rec.connected = true;
+    rec.reset_ok = true;
+    rec.portsc_at_scan = portsc;
+    rec.speed = static_cast<u8>((portsc >> 10u) & 0xFu);
+    rec.slot_ok = true;
+    rec.slot_id = slot_id;
+    ++info.slots_enabled;
+
+    if (!AddressDevice(rt, rec))
+    {
+        (void)XhciPortDetach(ctrlr_idx, port_num);
+        return false;
+    }
+    ++info.devices_addressed;
+
+    if (!FetchDeviceDescriptor(rt, rec))
+    {
+        (void)XhciPortDetach(ctrlr_idx, port_num);
+        return false;
+    }
+    ++info.descriptors_fetched;
+
+    if (FetchAndParseConfig(rt, rec))
+        ++info.configs_parsed;
+    if (rec.msc_present)
+        ++info.msc_devices_found;
+
+    for (u8 f = 0u; f < rec.hid_iface_count && f < kMaxHidInterfacesPerPort; ++f)
+    {
+        HidInterfaceRecord& iface = rec.hid_ifaces[f];
+        if (iface.kind == HidIfaceKind::None)
+            continue;
+        const bool is_pad = (iface.kind == HidIfaceKind::GamepadCandidate);
+        const bool bound = is_pad ? BringUpHidGamepad(rt, rec, iface) : BringUpHidKeyboard(rt, rec, iface);
+        if (!bound)
+            continue;
+        if (iface.kind == HidIfaceKind::BootKeyboard)
+            ++info.hid_keyboards_bound;
+        else if (iface.kind == HidIfaceKind::BootMouse)
+            ++info.hid_mice_bound;
+        else if (iface.kind == HidIfaceKind::GamepadCandidate)
+            ++info.hid_gamepads_bound;
+    }
+
+    if (rec.device_class == kIfaceClassHub)
+    {
+        ++info.hubs_enumerated;
+        EnumerateHubDownstream(rt, info, rec, DeviceForSlot(rec.slot_id), /*depth=*/0u);
+    }
+
+    KLOG_INFO_2V("drivers/usb/xhci", "port re-attached online", "port", static_cast<u64>(port_num), "slot",
+                 static_cast<u64>(rec.slot_id));
+    return true;
+}
+
+void XhciHotplugPoll()
+{
+    using namespace internal;
+    for (u32 c = 0u; c < g_controller_count && c < kMaxControllers; ++c)
+    {
+        ControllerInfo& info = g_controllers[c];
+        Runtime& rt = g_poll_rt[c];
+        if (!info.init_ok || XhciIsControllerGone(rt) || rt.op == nullptr)
+            continue;
+        if (XhciCheckControllerGone(rt, "hotplug-poll"))
+            continue;
+
+        const bool first_poll = !g_hotplug_primed[c];
+        g_hotplug_primed[c] = true;
+
+        const u8 ports_to_scan = (info.max_ports < kMaxXhciPortsPerController)
+                                     ? info.max_ports
+                                     : static_cast<u8>(kMaxXhciPortsPerController);
+        for (u8 p = 0u; p < ports_to_scan; ++p)
+        {
+            const u64 portsc_off = 0x400u + static_cast<u64>(p) * 0x10u;
+            const u32 portsc = ReadMmio32(rt.op, portsc_off);
+            if (portsc == kXhciMmioGone)
+            {
+                XhciMarkControllerGone(rt, portsc, "hotplug-portsc");
+                break;
+            }
+            const PortRecord& rec = info.ports[p];
+            const bool had_device = rec.connected || rec.slot_ok;
+
+            // On the first hotplug poll after boot, clear any initial power-on
+            // CSC latch on already-enumerated devices without detaching them so
+            // boot-time QEMU USB HID stays completely undisturbed.
+            if (first_poll && had_device && (portsc & kPortScCcs) != 0u)
+            {
+                if ((portsc & kPortScCsc) != 0u)
+                    WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+                continue;
+            }
+
+            const XhciHotplugAction action = XhciEvaluatePortHotplug(had_device, portsc);
+            if (action == XhciHotplugAction::Detach)
+            {
+                (void)XhciPortDetach(c, static_cast<u8>(p + 1u));
+            }
+            else if (action == XhciHotplugAction::Reattach)
+            {
+                (void)XhciPortReattach(c, static_cast<u8>(p + 1u));
+            }
+            else if (action == XhciHotplugAction::DetachThenReattach)
+            {
+                (void)XhciPortDetach(c, static_cast<u8>(p + 1u));
+                (void)XhciPortReattach(c, static_cast<u8>(p + 1u));
+            }
+            else if ((portsc & kPortScCsc) != 0u)
+            {
+                WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
+            }
+        }
+    }
+}
+
+} // namespace duetos::drivers::usb::xhci

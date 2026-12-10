@@ -110,6 +110,115 @@ bool ClosesOpenParagraph(const char* tag)
     return false;
 }
 
+bool IsTableSectionTag(const char* tag)
+{
+    return TagEq(tag, "tbody") || TagEq(tag, "thead") || TagEq(tag, "tfoot");
+}
+
+bool IsTableCellTag(const char* tag)
+{
+    return TagEq(tag, "td") || TagEq(tag, "th");
+}
+
+// Containers whose direct children are governed by HTML5 table foster-parenting:
+// misplaced text or non-table elements inserted while one of these is current
+// are foster-parented immediately before the enclosing <table>.
+bool IsTableStructuralContainer(const char* tag)
+{
+    return TagEq(tag, "table") || IsTableSectionTag(tag) || TagEq(tag, "tr");
+}
+
+// Tags that are valid table markup (or metadata/template) and therefore are
+// NOT foster-parented when encountered inside a table structural container.
+bool IsAllowedInTableStructure(const char* tag)
+{
+    return TagEq(tag, "caption") || TagEq(tag, "colgroup") || TagEq(tag, "col") || IsTableSectionTag(tag) ||
+           TagEq(tag, "tr") || IsTableCellTag(tag) || TagEq(tag, "script") || TagEq(tag, "style") ||
+           TagEq(tag, "template");
+}
+
+bool IsAllWhitespace(const char* s, u32 len)
+{
+    for (u32 i = 0; i < len; ++i)
+    {
+        if (!IsSpace(s[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TagInList(const char* tag, const char* const* list, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (TagEq(tag, list[i]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// HTML Living Standard 13.2.4.3 "formatting" category: the elements the
+// list of active formatting elements tracks.
+bool IsFormattingTag(const char* tag)
+{
+    static const char* const kFmt[] = {"a",    "b", "big",   "code",   "em",     "font", "i",
+                                       "nobr", "s", "small", "strike", "strong", "tt",   "u"};
+    return TagInList(tag, kFmt, sizeof(kFmt) / sizeof(kFmt[0]));
+}
+
+// HTML Living Standard 13.2.4.2 "special" category (HTML namespace only).
+bool IsSpecialTag(const char* tag)
+{
+    static const char* const kSpecial[] = {
+        "address",  "applet",   "area",     "article", "aside",   "base",     "basefont",   "bgsound", "blockquote",
+        "body",     "br",       "button",   "caption", "center",  "col",      "colgroup",   "dd",      "details",
+        "dir",      "div",      "dl",       "dt",      "embed",   "fieldset", "figcaption", "figure",  "footer",
+        "form",     "frame",    "frameset", "h1",      "h2",      "h3",       "h4",         "h5",      "h6",
+        "head",     "header",   "hgroup",   "hr",      "html",    "iframe",   "img",        "input",   "keygen",
+        "li",       "link",     "listing",  "main",    "marquee", "menu",     "meta",       "nav",     "noembed",
+        "noframes", "noscript", "object",   "ol",      "p",       "param",    "plaintext",  "pre",     "script",
+        "search",   "section",  "select",   "source",  "style",   "summary",  "table",      "tbody",   "td",
+        "template", "textarea", "tfoot",    "th",      "thead",   "title",    "tr",         "track",   "ul",
+        "wbr",      "xmp"};
+    return TagInList(tag, kSpecial, sizeof(kSpecial) / sizeof(kSpecial[0]));
+}
+
+// Start tags whose "in body" rule does NOT reconstruct the active formatting
+// elements (everything else -- text, formatting tags, br/img/input/select/
+// option/... -- does).
+bool StartTagSkipsReconstruct(const char* tag)
+{
+    static const char* const kSkip[] = {
+        "address",   "article",  "aside",      "blockquote", "center",  "details", "dialog",   "dir",      "div",
+        "dl",        "fieldset", "figcaption", "figure",     "footer",  "header",  "hgroup",   "main",     "menu",
+        "nav",       "ol",       "p",          "section",    "summary", "ul",      "h1",       "h2",       "h3",
+        "h4",        "h5",       "h6",         "pre",        "listing", "form",    "li",       "dd",       "dt",
+        "plaintext", "table",    "hr",         "param",      "source",  "track",   "html",     "body",     "head",
+        "base",      "link",     "meta",       "script",     "style",   "title",   "template", "caption",  "col",
+        "colgroup",  "tbody",    "td",         "tfoot",      "th",      "thead",   "tr",       "textarea", "search",
+        "rb",        "rp",       "rt",         "rtc"};
+    return TagInList(tag, kSkip, sizeof(kSkip) / sizeof(kSkip[0]));
+}
+
+// Elements that insert a marker into the list of active formatting elements.
+bool IsMarkerTag(const char* tag)
+{
+    return TagEq(tag, "td") || TagEq(tag, "th") || TagEq(tag, "caption") || TagEq(tag, "template") ||
+           TagEq(tag, "applet") || TagEq(tag, "object") || TagEq(tag, "marquee");
+}
+
+// "has an element in scope" boundary set (HTML namespace subset).
+bool IsScopeBoundaryTag(const char* tag)
+{
+    return TagEq(tag, "applet") || TagEq(tag, "caption") || TagEq(tag, "html") || TagEq(tag, "table") ||
+           TagEq(tag, "td") || TagEq(tag, "th") || TagEq(tag, "marquee") || TagEq(tag, "object") ||
+           TagEq(tag, "template");
+}
+
 // ---- tree builder state ----
 
 struct Builder
@@ -120,10 +229,20 @@ struct Builder
     static constexpr u32 kMaxDepth = 256;
     Node* stack[kMaxDepth] = {};
     u32 depth;
+    u32 minPopDepth; // Floor index that end-tags / implicit closes cannot pop past.
 
-    explicit Builder(Arena& a) : arena(a), document(nullptr), depth(0) {}
+    explicit Builder(Arena& a) : arena(a), document(nullptr), depth(0), minPopDepth(1) {}
 
     Node* Current() { return stack[depth - 1]; }
+
+    static Node* InsertionParent(Node* n)
+    {
+        if (n != nullptr && n->kind == NodeKind::Element && TagEq(n->tag, "template") && n->templateContent != nullptr)
+        {
+            return n->templateContent;
+        }
+        return n;
+    }
 
     void Push(Node* n)
     {
@@ -133,11 +252,10 @@ struct Builder
         }
     }
 
-    // Append node as a child of the current open element.
-    void Append(Node* n)
+    static void AppendTo(Node* parent, Node* n)
     {
-        Node* parent = Current();
         n->parent = parent;
+        n->nextSibling = nullptr;
         if (parent->lastChild == nullptr)
         {
             parent->firstChild = n;
@@ -150,18 +268,118 @@ struct Builder
         }
     }
 
+    static void InsertBefore(Node* parent, Node* n, Node* ref)
+    {
+        if (ref == nullptr || parent->firstChild == nullptr)
+        {
+            AppendTo(parent, n);
+            return;
+        }
+        n->parent = parent;
+        if (parent->firstChild == ref)
+        {
+            n->nextSibling = ref;
+            parent->firstChild = n;
+            return;
+        }
+        Node* prev = parent->firstChild;
+        while (prev != nullptr && prev->nextSibling != ref)
+        {
+            prev = prev->nextSibling;
+        }
+        if (prev != nullptr)
+        {
+            n->nextSibling = ref;
+            prev->nextSibling = n;
+        }
+        else
+        {
+            AppendTo(parent, n);
+        }
+    }
+
+    // Return true if the current insertion target is a table structural
+    // container (<table>, <tbody>, <thead>, <tfoot>, <tr>) where HTML5
+    // foster-parenting applies to misplaced content.
+    bool InTableFosterContext() const
+    {
+        if (depth == 0)
+        {
+            return false;
+        }
+        const Node* cur = stack[depth - 1];
+        return cur != nullptr && cur->kind == NodeKind::Element && IsTableStructuralContainer(cur->tag);
+    }
+
+    // Locate the innermost open <table> on the stack within the current
+    // <template> scope, or nullptr if none is open.
+    Node* FindInnermostTable(u32* outIndex = nullptr) const
+    {
+        for (u32 i = depth; i > 0; --i)
+        {
+            Node* n = stack[i - 1];
+            if (n->kind == NodeKind::Element && TagEq(n->tag, "template"))
+            {
+                break; // Do not cross a <template> boundary.
+            }
+            if (n->kind == NodeKind::Element && TagEq(n->tag, "table"))
+            {
+                if (outIndex != nullptr)
+                {
+                    *outIndex = i - 1;
+                }
+                return n;
+            }
+        }
+        return nullptr;
+    }
+
+    // Append node as a child of the current open element (or its inert
+    // templateContent fragment when inside <template>).
+    void Append(Node* n) { AppendTo(InsertionParent(Current()), n); }
+
+    // HTML5 foster-parenting (§13.2.6.1): insert `n` immediately before the
+    // innermost open <table> in that table's parent. If the table has no
+    // parent, fall back to the element below it on the stack (or Current()).
+    void FosterParent(Node* n)
+    {
+        u32 tableIdx = 0;
+        Node* table = FindInnermostTable(&tableIdx);
+        if (table != nullptr)
+        {
+            if (table->parent != nullptr)
+            {
+                InsertBefore(table->parent, n, table);
+                return;
+            }
+            if (tableIdx > 0)
+            {
+                AppendTo(InsertionParent(stack[tableIdx - 1]), n);
+                return;
+            }
+        }
+        Append(n);
+    }
+
     // Pop the open-element stack until (and including) the element
     // whose tag matches `tag`. If no such element is open, do nothing
-    // (stray end-tag recovery). Never pops the Document.
+    // (stray end-tag recovery). Never pops below `minPopDepth` or across a
+    // `<template>` scoping boundary (unless closing `<template>` itself).
     void PopUntilTag(const char* tag)
     {
+        const bool closingTemplate = TagEq(tag, "template");
         u32 found = 0;
-        for (u32 i = depth; i > 1; --i)
+        for (u32 i = depth; i > minPopDepth; --i)
         {
-            if (TagEq(stack[i - 1]->tag, tag))
+            const Node* n = stack[i - 1];
+            if (n->kind == NodeKind::Element && TagEq(n->tag, tag))
             {
                 found = i;
                 break;
+            }
+            if (!closingTemplate && n->kind == NodeKind::Element && TagEq(n->tag, "template"))
+            {
+                break; // Never pop past an enclosing <template> boundary.
             }
         }
         if (found != 0)
@@ -173,7 +391,38 @@ struct Builder
     // Pop a single open element by tag if it is the current top.
     void PopIfCurrent(const char* tag)
     {
-        if (depth > 1 && TagEq(Current()->tag, tag))
+        if (depth > minPopDepth && Current()->kind == NodeKind::Element && TagEq(Current()->tag, tag))
+        {
+            --depth;
+        }
+    }
+
+    // Pop open table elements down to (but not including) the nearest enclosing
+    // `stopTag1`/`stopTag2`/`table`/`template` boundary.
+    void CloseOpenTableCells()
+    {
+        while (depth > minPopDepth)
+        {
+            const Node* cur = Current();
+            if (cur->kind == NodeKind::Element && IsTableCellTag(cur->tag))
+            {
+                --depth;
+                continue;
+            }
+            break;
+        }
+    }
+
+    void CloseOpenTableRow()
+    {
+        CloseOpenTableCells();
+        PopIfCurrent("tr");
+    }
+
+    void CloseOpenTableSection()
+    {
+        CloseOpenTableRow();
+        if (depth > minPopDepth && Current()->kind == NodeKind::Element && IsTableSectionTag(Current()->tag))
         {
             --depth;
         }
@@ -196,7 +445,660 @@ struct Builder
         Push(el);
         return el;
     }
+
+    // ---- list of active formatting elements (HTML 13.2.4.3) ----
+    //
+    // `node == nullptr` is a marker. A marker remembers the element that
+    // introduced it (td/th/caption/template/applet/object/marquee); because
+    // elements here are popped by many implicit-close paths, the marker is
+    // cleared lazily: once its owner has left the open-element stack,
+    // AfeSyncMarkers() drops the marker and everything after it (the spec's
+    // "clear the list up to the last marker" performed at pop time).
+    struct AfeEntry
+    {
+        Node* node;
+        Node* owner;
+    };
+    static constexpr u32 kMaxAfe = 64;
+    static constexpr u32 kNone = 0xFFFFFFFFu;
+    AfeEntry afe[kMaxAfe] = {};
+    u32 afeCount = 0;
+
+    u32 StackIndex(const Node* n) const
+    {
+        for (u32 i = depth; i > 0; --i)
+        {
+            if (stack[i - 1] == n)
+            {
+                return i - 1;
+            }
+        }
+        return kNone;
+    }
+
+    void RemoveStackAt(u32 idx)
+    {
+        for (u32 i = idx; i + 1 < depth; ++i)
+        {
+            stack[i] = stack[i + 1];
+        }
+        --depth;
+    }
+
+    void InsertStackAt(u32 idx, Node* n)
+    {
+        for (u32 i = depth; i > idx; --i)
+        {
+            stack[i] = stack[i - 1];
+        }
+        stack[idx] = n;
+        ++depth;
+    }
+
+    u32 AfeFind(const Node* n) const
+    {
+        for (u32 i = 0; i < afeCount; ++i)
+        {
+            if (afe[i].node == n)
+            {
+                return i;
+            }
+        }
+        return kNone;
+    }
+
+    void AfeRemoveAt(u32 idx)
+    {
+        for (u32 i = idx; i + 1 < afeCount; ++i)
+        {
+            afe[i] = afe[i + 1];
+        }
+        --afeCount;
+    }
+
+    void AfeInsertAt(u32 idx, Node* n)
+    {
+        if (afeCount == kMaxAfe)
+        {
+            // Full: drop the oldest entry so the newest always fits.
+            AfeRemoveAt(0);
+            idx = (idx > 0) ? idx - 1 : 0;
+        }
+        for (u32 i = afeCount; i > idx; --i)
+        {
+            afe[i] = afe[i - 1];
+        }
+        afe[idx].node = n;
+        afe[idx].owner = nullptr;
+        ++afeCount;
+    }
+
+    void AfeSyncMarkers()
+    {
+        for (u32 i = afeCount; i > 0; --i)
+        {
+            if (afe[i - 1].node == nullptr)
+            {
+                if (StackIndex(afe[i - 1].owner) == kNone)
+                {
+                    afeCount = i - 1; // owner closed: clear up to and including this marker
+                    continue;
+                }
+                return; // innermost live marker found; entries below it are shielded
+            }
+        }
+    }
+
+    void AfePushMarker(Node* owner)
+    {
+        AfeSyncMarkers();
+        if (afeCount == kMaxAfe)
+        {
+            AfeRemoveAt(0);
+        }
+        afe[afeCount].node = nullptr;
+        afe[afeCount].owner = owner;
+        ++afeCount;
+    }
+
+    static bool SameAttrs(const Node* a, const Node* b)
+    {
+        u32 na = 0;
+        for (const Attr* x = a->attrs; x != nullptr; x = x->next)
+        {
+            ++na;
+            const char* v = b->GetAttr(x->name);
+            if (v == nullptr || !duetos::core::StrEqual(v, x->value))
+            {
+                return false;
+            }
+        }
+        u32 nb = 0;
+        for (const Attr* y = b->attrs; y != nullptr; y = y->next)
+        {
+            ++nb;
+        }
+        return na == nb;
+    }
+
+    // Push formatting element `el` onto the list, applying the "Noah's Ark"
+    // clause: at most three entries after the last marker may share tag+attrs.
+    void AfePushFormatting(Node* el)
+    {
+        AfeSyncMarkers();
+        u32 same = 0;
+        u32 earliest = kNone;
+        for (u32 i = afeCount; i > 0; --i)
+        {
+            const Node* e = afe[i - 1].node;
+            if (e == nullptr)
+            {
+                break;
+            }
+            if (TagEq(e->tag, el->tag) && SameAttrs(e, el))
+            {
+                ++same;
+                earliest = i - 1;
+            }
+        }
+        if (same >= 3)
+        {
+            AfeRemoveAt(earliest);
+        }
+        if (afeCount == kMaxAfe)
+        {
+            AfeRemoveAt(0);
+        }
+        afe[afeCount].node = el;
+        afe[afeCount].owner = nullptr;
+        ++afeCount;
+    }
+
+    // New detached element carrying the same tag and attributes as `src`
+    // (attribute strings are arena-owned and shared). nullptr on exhaustion.
+    Node* CloneElement(const Node* src)
+    {
+        Node* el = arena.AllocNode();
+        if (el == nullptr)
+        {
+            return nullptr;
+        }
+        el->kind = NodeKind::Element;
+        el->tag = src->tag;
+        for (const Attr* a = src->attrs; a != nullptr; a = a->next)
+        {
+            Attr* c = arena.AllocAttr();
+            if (c == nullptr)
+            {
+                return nullptr;
+            }
+            c->name = a->name;
+            c->value = a->value;
+            c->next = nullptr;
+            if (el->attrsTail == nullptr)
+            {
+                el->attrs = c;
+            }
+            else
+            {
+                el->attrsTail->next = c;
+            }
+            el->attrsTail = c;
+        }
+        return el;
+    }
+
+    static void Detach(Node* n)
+    {
+        Node* p = n->parent;
+        if (p == nullptr)
+        {
+            return;
+        }
+        if (p->firstChild == n)
+        {
+            p->firstChild = n->nextSibling;
+            if (p->lastChild == n)
+            {
+                p->lastChild = nullptr;
+            }
+        }
+        else
+        {
+            Node* prev = p->firstChild;
+            while (prev != nullptr && prev->nextSibling != n)
+            {
+                prev = prev->nextSibling;
+            }
+            if (prev != nullptr)
+            {
+                prev->nextSibling = n->nextSibling;
+                if (p->lastChild == n)
+                {
+                    p->lastChild = prev;
+                }
+            }
+        }
+        n->parent = nullptr;
+        n->nextSibling = nullptr;
+    }
+
+    // Insert a freshly created element at the "appropriate place": foster-
+    // parented when the current node is table structure, else appended.
+    void InsertNew(Node* el)
+    {
+        if (InTableFosterContext())
+        {
+            FosterParent(el);
+        }
+        else
+        {
+            Append(el);
+        }
+    }
+
+    // 13.2.4.3 "reconstruct the active formatting elements".
+    void ReconstructFormatting()
+    {
+        AfeSyncMarkers();
+        if (afeCount == 0)
+        {
+            return;
+        }
+        const u32 last = afeCount - 1;
+        if (afe[last].node == nullptr || StackIndex(afe[last].node) != kNone)
+        {
+            return;
+        }
+        u32 i = last;
+        while (i > 0)
+        {
+            const u32 prev = i - 1;
+            if (afe[prev].node == nullptr || StackIndex(afe[prev].node) != kNone)
+            {
+                break;
+            }
+            i = prev;
+        }
+        for (; i < afeCount; ++i)
+        {
+            if (depth >= kMaxDepth)
+            {
+                return;
+            }
+            Node* c = CloneElement(afe[i].node);
+            if (c == nullptr)
+            {
+                return;
+            }
+            InsertNew(c);
+            Push(c);
+            afe[i].node = c;
+        }
+    }
+
+    // Is `formatting` (at stack index `si`) in scope from the current node?
+    bool InScopeFrom(u32 si) const
+    {
+        for (u32 k = depth; k > si + 1; --k)
+        {
+            const Node* n = stack[k - 1];
+            if (n->kind == NodeKind::Element && IsScopeBoundaryTag(n->tag))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Is an element with `tag` in (default) scope from the current node?
+    bool HasInScope(const char* tag, bool buttonScope) const
+    {
+        for (u32 k = depth; k > 0; --k)
+        {
+            const Node* n = stack[k - 1];
+            if (n->kind != NodeKind::Element)
+            {
+                return false;
+            }
+            if (TagEq(n->tag, tag))
+            {
+                return true;
+            }
+            if (IsScopeBoundaryTag(n->tag) || (buttonScope && TagEq(n->tag, "button")))
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // "Close a p element": pop through the nearest <p> in button scope.
+    void ClosePInButtonScope()
+    {
+        for (u32 k = depth; k > minPopDepth; --k)
+        {
+            const Node* n = stack[k - 1];
+            if (n->kind != NodeKind::Element)
+            {
+                return;
+            }
+            if (TagEq(n->tag, "p"))
+            {
+                depth = k - 1;
+                return;
+            }
+            if (IsScopeBoundaryTag(n->tag) || TagEq(n->tag, "button"))
+            {
+                return;
+            }
+        }
+    }
+
+    // HTML 13.2.6.4.7 adoption agency algorithm for `subject`. Returns true
+    // when it fully handled the end tag; false means "no such formatting
+    // element": the caller runs the "any other end tag" steps instead.
+    bool AdoptionAgency(const char* subject)
+    {
+        AfeSyncMarkers();
+        {
+            Node* cur = Current();
+            if (cur->kind == NodeKind::Element && TagEq(cur->tag, subject) && AfeFind(cur) == kNone)
+            {
+                if (depth > minPopDepth)
+                {
+                    --depth;
+                }
+                return true;
+            }
+        }
+        for (u32 outer = 0; outer < 8; ++outer)
+        {
+            u32 fi = kNone;
+            for (u32 k = afeCount; k > 0; --k)
+            {
+                if (afe[k - 1].node == nullptr)
+                {
+                    break;
+                }
+                if (TagEq(afe[k - 1].node->tag, subject))
+                {
+                    fi = k - 1;
+                    break;
+                }
+            }
+            if (fi == kNone)
+            {
+                return false;
+            }
+            Node* fmt = afe[fi].node;
+            const u32 si = StackIndex(fmt);
+            if (si == kNone)
+            {
+                AfeRemoveAt(fi);
+                return true;
+            }
+            if (!InScopeFrom(si))
+            {
+                return true;
+            }
+            u32 fbi = kNone;
+            for (u32 k = si + 1; k < depth; ++k)
+            {
+                if (stack[k]->kind == NodeKind::Element && IsSpecialTag(stack[k]->tag))
+                {
+                    fbi = k;
+                    break;
+                }
+            }
+            if (fbi == kNone)
+            {
+                if (si >= minPopDepth)
+                {
+                    depth = si;
+                }
+                AfeRemoveAt(fi);
+                return true;
+            }
+            if (depth >= kMaxDepth || si == 0)
+            {
+                return true; // cannot grow the stack: leave the tree as is
+            }
+            Node* fb = stack[fbi];
+            Node* common = stack[si - 1];
+            u32 bookmark = fi;
+            Node* last = fb;
+            u32 ni = fbi;
+            u32 inner = 0;
+            for (;;)
+            {
+                ++inner;
+                if (ni == 0)
+                {
+                    break;
+                }
+                --ni;
+                Node* node = stack[ni];
+                if (node == fmt)
+                {
+                    break;
+                }
+                u32 ai = AfeFind(node);
+                if (inner > 3 && ai != kNone)
+                {
+                    AfeRemoveAt(ai);
+                    if (ai < bookmark)
+                    {
+                        --bookmark;
+                    }
+                    ai = kNone;
+                }
+                if (ai == kNone)
+                {
+                    RemoveStackAt(ni);
+                    continue;
+                }
+                Node* c = CloneElement(node);
+                if (c == nullptr)
+                {
+                    return true;
+                }
+                afe[ai].node = c;
+                stack[ni] = c;
+                if (last == fb)
+                {
+                    bookmark = ai + 1;
+                }
+                Detach(last);
+                AppendTo(c, last);
+                last = c;
+            }
+            // Insert `last` at the appropriate place for `common`.
+            Detach(last);
+            if (common->kind == NodeKind::Element && IsTableStructuralContainer(common->tag))
+            {
+                FosterParent(last);
+            }
+            else
+            {
+                AppendTo(InsertionParent(common), last);
+            }
+            Node* repl = CloneElement(fmt);
+            if (repl == nullptr)
+            {
+                return true;
+            }
+            for (Node* ch = fb->firstChild; ch != nullptr; ch = ch->nextSibling)
+            {
+                ch->parent = repl;
+            }
+            repl->firstChild = fb->firstChild;
+            repl->lastChild = fb->lastChild;
+            fb->firstChild = nullptr;
+            fb->lastChild = nullptr;
+            AppendTo(fb, repl);
+            const u32 fi2 = AfeFind(fmt);
+            if (fi2 != kNone)
+            {
+                AfeRemoveAt(fi2);
+                if (fi2 < bookmark)
+                {
+                    --bookmark;
+                }
+            }
+            if (bookmark > afeCount)
+            {
+                bookmark = afeCount;
+            }
+            AfeInsertAt(bookmark, repl);
+            const u32 s1 = StackIndex(fmt);
+            if (s1 != kNone)
+            {
+                RemoveStackAt(s1);
+            }
+            const u32 fb2 = StackIndex(fb);
+            InsertStackAt(fb2 == kNone ? depth : fb2 + 1, repl);
+        }
+        return true;
+    }
+
+    // Start-tag pre-steps that need an adoption-agency run (13.2.6.4.7):
+    // a second <a> while one is active, or a nested <nobr> in scope.
+    void PreStartFormatting(const char* tag)
+    {
+        AfeSyncMarkers();
+        if (TagEq(tag, "a"))
+        {
+            Node* old = nullptr;
+            for (u32 k = afeCount; k > 0; --k)
+            {
+                if (afe[k - 1].node == nullptr)
+                {
+                    break;
+                }
+                if (TagEq(afe[k - 1].node->tag, "a"))
+                {
+                    old = afe[k - 1].node;
+                    break;
+                }
+            }
+            if (old != nullptr)
+            {
+                AdoptionAgency("a");
+                const u32 ai = AfeFind(old);
+                if (ai != kNone)
+                {
+                    AfeRemoveAt(ai);
+                }
+                const u32 si = StackIndex(old);
+                if (si != kNone && si >= minPopDepth)
+                {
+                    RemoveStackAt(si);
+                }
+            }
+        }
+        else if (TagEq(tag, "nobr"))
+        {
+            ReconstructFormatting();
+            if (HasInScope("nobr", false))
+            {
+                AdoptionAgency("nobr");
+                ReconstructFormatting();
+            }
+        }
+    }
 };
+
+// Decode the unit at s[i] (i < n) into `tmp` (>= 8 bytes): either one
+// character reference expanded to UTF-8, or one literal byte. Advances `i`
+// past what it consumed and returns the bytes written (1..8).
+//
+// `inAttr` applies the HTML5 attribute-value exception: a named reference
+// WITHOUT its ';' that is followed by '=' or an alphanumeric stays literal,
+// so legacy query strings such as href="?a=1&copy=2" keep their '&'.
+u32 DecodeUnit(const char* s, u32 n, u32& i, bool inAttr, char* tmp)
+{
+    if (s[i] == '&')
+    {
+        u32 consumed = 0;
+        const u32 wrote = DecodeEntity(s + i, n - i, tmp, 8, &consumed);
+        if (wrote != 0 && consumed != 0)
+        {
+            const u32 end = i + consumed;
+            bool literal = false;
+            if (inAttr && i + 1 < n && s[i + 1] != '#' && s[end - 1] != ';' && end < n)
+            {
+                const char c = s[end];
+                literal = (c == '=') || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            }
+            if (!literal)
+            {
+                i = end;
+                return wrote;
+            }
+        }
+    }
+    tmp[0] = s[i];
+    ++i;
+    return 1;
+}
+
+// Copy [s, s+n) into the arena as a NUL-terminated string with every
+// character reference decoded (see DecodeUnit for `inAttr`). Decoded text
+// can be longer than its source ("&nGt;" is 5 bytes in, 6 out), so the
+// result is measured first and then written -- never truncated. Returns
+// nullptr on arena exhaustion; *outLen (optional) gets the decoded length.
+const char* CopyDecoded(Arena& arena, const char* s, u32 n, bool inAttr, u32* outLen)
+{
+    bool hasRef = false;
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (s[i] == '&')
+        {
+            hasRef = true;
+            break;
+        }
+    }
+    if (!hasRef)
+    {
+        if (outLen != nullptr)
+        {
+            *outLen = n;
+        }
+        return arena.CopyString(s, n);
+    }
+
+    char tmp[8];
+    u64 total = 0;
+    for (u32 i = 0; i < n;)
+    {
+        total += DecodeUnit(s, n, i, inAttr, tmp);
+    }
+    if (total >= 0xFFFFFFFFull)
+    {
+        return nullptr;
+    }
+    char* buf = static_cast<char*>(arena.AllocZeroed(static_cast<u32>(total) + 1, 1));
+    if (buf == nullptr)
+    {
+        return nullptr;
+    }
+    u32 w = 0;
+    for (u32 i = 0; i < n;)
+    {
+        const u32 wrote = DecodeUnit(s, n, i, inAttr, tmp);
+        for (u32 k = 0; k < wrote; ++k)
+        {
+            buf[w++] = tmp[k];
+        }
+    }
+    buf[w] = '\0';
+    if (outLen != nullptr)
+    {
+        *outLen = w;
+    }
+    return buf;
+}
 
 // Emit accumulated text [start,end) as a Text child, decoding
 // entities. Empty / all-whitespace-only runs are still emitted when
@@ -208,48 +1110,19 @@ void EmitText(Builder& b, const char* start, const char* end)
     {
         return;
     }
-    u32 srcLen = static_cast<u32>(end - start);
-
-    // Every entity reference is at least as many source bytes as its
-    // UTF-8 expansion (the shortest reference, "&lt", is 3 bytes for
-    // 1 output byte; the longest expansion in our table is 3 bytes
-    // for a >= 6-byte "&hellip;" reference). So a buffer the size of
-    // the source always holds the decoded result. Copy the source in
-    // (also handles the no-entity fast path) then rewrite in place.
-    char* buf = const_cast<char*>(b.arena.CopyString(start, srcLen));
+    u32 w = 0;
+    const char* buf = CopyDecoded(b.arena, start, static_cast<u32>(end - start), false, &w);
     if (buf == nullptr)
     {
         return;
     }
 
-    u32 w = 0;
-    u32 i = 0;
-    while (i < srcLen)
+    const bool tableCtx = b.InTableFosterContext();
+    const bool foster = tableCtx && !IsAllWhitespace(buf, w);
+    if (!tableCtx || foster)
     {
-        char c = start[i];
-        if (c == '&')
-        {
-            char ent[4];
-            u32 consumed = 0;
-            u32 wrote = DecodeEntity(start + i, srcLen - i, ent, sizeof(ent), &consumed);
-            if (wrote != 0 && consumed != 0)
-            {
-                for (u32 k = 0; k < wrote && w < srcLen; ++k)
-                {
-                    buf[w++] = ent[k];
-                }
-                i += consumed;
-                continue;
-            }
-        }
-        if (w < srcLen)
-        {
-            buf[w++] = c;
-        }
-        ++i;
+        b.ReconstructFormatting();
     }
-    buf[w] = '\0';
-
     Node* t = b.arena.AllocNode();
     if (t == nullptr)
     {
@@ -257,7 +1130,14 @@ void EmitText(Builder& b, const char* start, const char* end)
     }
     t->kind = NodeKind::Text;
     t->text = buf;
-    b.Append(t);
+    if (foster && b.InTableFosterContext())
+    {
+        b.FosterParent(t);
+    }
+    else
+    {
+        b.Append(t);
+    }
 }
 
 // Parse attributes from inside a start tag. `p` points just past the
@@ -331,7 +1211,7 @@ u32 ParseAttributes(Builder& b, Node* el, const char* p, u32 len, bool* selfClos
                 {
                     ++j;
                 }
-                value = b.arena.CopyString(p + valStart, j - valStart);
+                value = CopyDecoded(b.arena, p + valStart, j - valStart, true, nullptr);
                 if (j < len)
                 {
                     ++j; // consume closing quote
@@ -344,7 +1224,7 @@ u32 ParseAttributes(Builder& b, Node* el, const char* p, u32 len, bool* selfClos
                 {
                     ++j;
                 }
-                value = b.arena.CopyString(p + valStart, j - valStart);
+                value = CopyDecoded(b.arena, p + valStart, j - valStart, true, nullptr);
             }
             i = j;
         }
@@ -479,7 +1359,10 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
             {
                 ++j;
             }
-            b.PopUntilTag(tag);
+            if (!IsFormattingTag(tag) || !b.AdoptionAgency(tag))
+            {
+                b.PopUntilTag(tag);
+            }
             i = (j < len) ? j + 1 : len;
             textStart = i;
             continue;
@@ -492,7 +1375,40 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
         }
         if (ClosesOpenParagraph(tag))
         {
-            b.PopIfCurrent("p");
+            b.ClosePInButtonScope();
+        }
+        if (IsTableSectionTag(tag))
+        {
+            b.CloseOpenTableSection();
+        }
+        else if (TagEq(tag, "tr"))
+        {
+            b.CloseOpenTableRow();
+        }
+        else if (IsTableCellTag(tag))
+        {
+            b.CloseOpenTableCells();
+            if (b.Current()->kind == NodeKind::Element &&
+                (TagEq(b.Current()->tag, "table") || IsTableSectionTag(b.Current()->tag)))
+            {
+                // Implicit <tr> for bare <td>/<th> directly inside <table>/<tbody>/<thead>/<tfoot>.
+                b.PushSynthetic("tr");
+            }
+        }
+        else if (TagEq(tag, "table") && b.InTableFosterContext())
+        {
+            // A nested <table> directly inside a table structural container closes the open table.
+            b.PopUntilTag("table");
+        }
+
+        const bool fmtTag = IsFormattingTag(tag);
+        if (fmtTag)
+        {
+            b.PreStartFormatting(tag);
+        }
+        if (fmtTag || !StartTagSkipsReconstruct(tag))
+        {
+            b.ReconstructFormatting();
         }
 
         Node* el = arena.AllocNode();
@@ -517,7 +1433,26 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
             ++afterTag; // consume '>'
         }
 
-        b.Append(el);
+        if (b.InTableFosterContext() && !IsAllowedInTableStructure(tag))
+        {
+            b.FosterParent(el);
+        }
+        else
+        {
+            b.Append(el);
+        }
+
+        if (TagEq(tag, "template"))
+        {
+            Node* frag = arena.AllocNode();
+            if (frag != nullptr)
+            {
+                frag->kind = NodeKind::DocumentFragment;
+                frag->tag = nullptr;
+                frag->parent = nullptr;
+                el->templateContent = frag;
+            }
+        }
 
         bool isVoid = IsVoidElement(tag);
         if (isVoid || selfClose)
@@ -557,6 +1492,14 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
         }
 
         b.Push(el);
+        if (fmtTag)
+        {
+            b.AfePushFormatting(el);
+        }
+        else if (IsMarkerTag(tag))
+        {
+            b.AfePushMarker(el);
+        }
         i = afterTag;
         textStart = i;
     }
@@ -682,6 +1625,7 @@ Node* ParseHtmlFragment(const char* html, u32 len, Arena& arena, const char* con
     // so the fragment's natural children nest under the right ancestor.
     // `harvest` is the element whose direct children ARE the fragment.
     Node* harvest = SeedFragmentContext(b, contextTag);
+    b.minPopDepth = b.depth;
 
     RunTreeBuilder(b, html, len);
 

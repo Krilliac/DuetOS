@@ -24,7 +24,7 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 17 | `SYS_GETTIME_FT` | dynamic | none | time | scalar | none |
 | 18 | `SYS_NOW_NS` | dynamic | none | time | scalar | none |
 | 19 | `SYS_SLEEP_MS` | dynamic | none | time | scalar | `rdi` scalar |
-| 20 | `SYS_FILE_OPEN` | dynamic | none | filesystem | pointer | `rdi` user_pointer; `rsi` size |
+| 20 | `SYS_FILE_OPEN` | dynamic | none | filesystem | pointer | `rdi` user_pointer; `rsi` size; `rdx` flags; `r10` flags |
 | 21 | `SYS_FILE_READ` | dynamic | dynamic | filesystem | mixed | `rdi` handle; `rsi` user_buffer; `rdx` size |
 | 22 | `SYS_FILE_CLOSE` | dynamic | dynamic | filesystem | handle | `rdi` handle |
 | 23 | `SYS_FILE_SEEK` | dynamic | dynamic | filesystem | handle | `rdi` handle; `rsi` scalar; `rdx` scalar |
@@ -234,3 +234,13 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 231 | `SYS_STDIN_PEEK` | static: kCapInput | none | system | buffer | `rdi` user_buffer; `rsi` scalar |
 | 232 | `SYS_FILE_TRUNCATE` | static: kCapFsWrite | none | filesystem | mixed | `rdi` handle; `rsi` scalar |
 | 233 | `SYS_DLL_LIFECYCLE` | dynamic | none | system | mixed | `rdi` scalar; `rsi` scalar; `rdx` user_pointer; `r10` size |
+| 234 | `SYS_GAMEPAD_RUMBLE` | static: kCapInput | none | graphics | scalar | `rdi` scalar; `rsi` scalar; `rdx` scalar |
+| 235 | `SYS_AUDIO_READ` | dynamic | none | audio | buffer | `rdi` user_pointer; `rsi` user_buffer |
+| 236 | `SYS_WIN_CONTROLS_DISPATCH` | dynamic | none | graphics | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 237 | `SYS_D2D_CALL` | dynamic | none | graphics | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 238 | `SYS_CHECKPOINT_OP` | dynamic | none | process | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 239 | `SYS_LIVEPATCH_OP` | static: kCapDiag, kCapServiceControl | none | system | pointer | `rdi` scalar; `rsi` user_pointer; `rdx` size |
+| 240 | `SYS_WIN32_EXT_OP` | dynamic | dynamic | system | mixed | `rdi` scalar; `rsi` scalar; `rdx` user_pointer; `r10` scalar; `r8` scalar |
+| 241 | `SYS_GDI_EXT` | dynamic | dynamic | graphics | mixed | `rdi` scalar; `rsi` handle; `rdx` user_pointer; `r10` size |
+| 242 | `SYS_FILE_READ_AT` | dynamic | dynamic | filesystem | mixed | `rdi` handle; `rsi` user_buffer; `rdx` size; `r10` scalar; `r8` scalar |
+| 243 | `SYS_FILE_WRITE_AT` | static: kCapFsWrite | dynamic | filesystem | mixed | `rdi` handle; `rsi` user_pointer; `rdx` size; `r10` scalar; `r8` scalar |

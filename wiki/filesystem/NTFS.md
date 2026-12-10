@@ -5,18 +5,20 @@
 > **Execution context:** Kernel — process context, polling-synchronous
 > block reads
 >
-> **Maturity:** Read-only — probe + USA fixup + $I30 B-tree VCN descent
-> ($INDEX_ROOT + $INDEX_ALLOCATION + resident/non-resident $BITMAP) +
-> multi-run/sparse streaming $DATA reads
-
-## Overview
-
-[`kernel/fs/ntfs.{h,cpp}`](../../kernel/fs/ntfs.h) reads NTFS
-partitions for interoperability with Windows-formatted media. NTFS
-is the "third tier" of read-only FS support after FAT32 and ext4,
-and complements the native [DuetFS](DuetFS.md) for Windows-host
-data exchange. It remains **read-only** — there are no write
-functions, and NTFS write is explicitly not on the roadmap.
+> **Maturity:** Read-only foreign interop + Ownership-gated scoped write
+> (T7-04, `kDuetOsVolumeSerial`) — probe + USA fixup + `$I30` B-tree VCN
+> descent + multi-run/sparse streaming `$DATA` reads + DuetOS-owned
+> create/write/truncate/delete/rename/`$Bitmap`/`$I30`/`$LogFile`
+>
+> ## Overview
+>
+> [`kernel/fs/ntfs.{h,cpp}`](../../kernel/fs/ntfs.h) reads foreign NTFS
+> partitions strictly read-only for interoperability with Windows-formatted
+> media, while [`kernel/fs/ntfs_write.cpp`](../../kernel/fs/ntfs_write.cpp)
+> provides ownership-gated scoped writes (**T7-04**) strictly for
+> DuetOS-owned writable NTFS volumes (`volume_serial == kDuetOsVolumeSerial`
+> paired with a writable block device; foreign NTFS volumes always reject
+> mutations with `ErrorCode::PermissionDenied`).
 
 The byte-parsing layer is Rust:
 [`kernel/fs/ntfs_rust/`](../../kernel/fs/ntfs_rust/src/lib.rs) is a
@@ -59,15 +61,29 @@ filter.
 - **Per-volume registry.** Up to `kMaxVolumes = 8` volumes; look
   up by index via `NtfsVolumeByIndex`.
 
+- **Scoped ownership-gated write path (T7-04, `ntfs_write.cpp`).**
+  `NtfsVolumeIsDuetOsOwned` / `NtfsVolumeIsWritable` gate every mutating API;
+  foreign partitions remain strictly read-only (`PermissionDenied`), while
+  DuetOS-owned volumes (`kDuetOsVolumeSerial`, formatted via
+  `NtfsFormatOwnedForTest` / `NtfsCreateOwnedVolumeInRam`) support
+  `NtfsCreateFile`, `NtfsWriteFile` (resident inline + automatic promotion to
+  multi-run non-resident `$DATA` + past-EOF gap zero-fill), `NtfsTruncateFile`
+  (grow, tail cluster release, and shrink-to-resident demotion), `NtfsDeleteFile`,
+  `NtfsRename`, `$I30` spill to `$INDEX_ALLOCATION` `INDX` blocks, and bounded
+  `$LogFile` `RCRD`/`DLOG` metadata commit entries. Wired into VFS (`g_ntfs_ops`),
+  Win32/kernel routing (`FsBackingKind::Ntfs` in `file_route.cpp`), and directory
+  snapshots (`dir_snapshot.cpp`), verified by `[ntfs-selftest] PASS`,
+  `[fs/route-ntfs-selftest] PASS`, and `tests/host/test_ntfs_write.cpp`.
+
 ## Known Limits / Out of Scope
 
-- **No write path.** NTFS write is a multi-year project; we are
-  not committing to it. Read-only NTFS for data import is the
-  bar.
+- **Foreign NTFS partitions are strictly read-only.** Writes are refused
+  fail-closed unless the volume carries `kDuetOsVolumeSerial` and a writable
+  block device.
 - **No reparse-point handling** (junction points, symlinks).
 - **No alternate data streams** (`file.txt:hidden`).
 - **No compressed / encrypted `$DATA` streams** (rejected fail-closed);
-  no `$LogFile` replay; no USN journal; no EFS.
+  no `$LogFile` crash replay or USN journal; no EFS.
 - **Run/index bounds:** `$DATA` decodes up to `kMaxDataRuns = 32` runs,
   `$INDEX_ALLOCATION` decodes up to `kMaxIndexRuns = 64` runs with index
   blocks up to `kMaxIndexBlockSize = 8192` bytes, and non-resident `$BITMAP`
@@ -75,9 +91,9 @@ filter.
 
 ## Capability / Privilege Surface
 
-NTFS is read-only; reads are gated by `kCapFsRead`, enforced in the
-syscall layer (see [FAT32](FAT32.md#capability--privilege-surface)
-for the gate locations). There is no write surface to gate.
+Foreign NTFS mounts permit reads only (`kCapFsRead`); writes on DuetOS-owned
+NTFS volumes additionally require `kCapFsWrite` and pass `file_route.cpp` canary
+/ persistence / rate guards plus block ownership checks (`NtfsVolumeIsWritable`).
 
 ## Related Pages
 

@@ -351,7 +351,8 @@ bool HandleSessionFrames(DrshTransport& t, DrshSession& sess, volatile bool* sto
             u8 ack = kDrshChannelDesktop;
             if (!SendFrame(t, sess, kDrshFrameChannelOpenAck, kDrshChannelControl, &ack, 1))
                 return false;
-            if (!DesktopChannelService(t, sess, kDrshChannelDesktop, request.width, request.height, stop_requested))
+            if (!DesktopChannelService(t, sess, kDrshChannelDesktop, request.width, request.height, stop_requested,
+                                       request.flags))
                 return false;
         }
         else

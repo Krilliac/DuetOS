@@ -1814,6 +1814,371 @@ Four Wave 2 slices landed together:
   and `tools/test/check-syscall-arg-contracts.py` retired its `BASELINE` to `{}`
   with 0 findings across all 540 inline-asm sites.
 
+### 2026-12-04 — Wave 3: FS-watch Rule-5 isolation, WoW64 PE32 parity, DuetFS 128 MiB CRC table, and C++ EH rethrow / fiber revert
+
+Four parallel slices landed together, retiring 7 `// STUB:` markers (43 → 36):
+- **Kernel FS-watch pub/sub bus & `SetFileInformationByHandle`:** Extracted
+  kernel-owned `kernel/fs/fs_watch.{h,cpp}` so `file_route.cpp`, Linux
+  `inotify`/`fanotify`, and Win32 `dir_syscall` publish and subscribe through
+  one lock-free-callback kernel bus with zero Linux↔Win32 coupling (guarded by
+  `tools/test/test-fs-watch-isolation.py` and `tests/host/test_fs_watch.cpp`).
+  Wired `SetFileInformationByHandle` (`FileAllocationInfo`/`FileEndOfFileInfo`)
+  onto `SYS_FILE_TRUNCATE (232)` (forwarded in `kernelbase.def`) and added
+  `FileAttributeTagInfo` to `GetFileInformationByHandleEx`.
+- **WoW64 PE32 parity:** Wired `advapi32_32` `RegCreateKey*`/`RegDeleteKey*`
+  onto `SYS_REGISTRY (130)`, added real spinlock-guarded PE32 environment APIs
+  (`kernel32_32_env.c` / `kernel32_32_envtable.h`), and implemented real
+  `__stdcall` 32-bit COM class registration & `InprocServer32` fallback in
+  `ole32_32` (`ole32_32_clsreg.h`), verified via `tests/host/test_wow64_parity.cpp`
+  and `pe32_smoke`.
+- **DuetFS 128 MiB multi-block CRC table:** Replaced the single-block 4 MiB CRC
+  table cap with checked `DiskLayout::for_total_blocks` (`1..=32` CRC blocks, up
+  to `32,768` blocks = `128 MiB`, bit-identical `<= 4 MiB` v9 compatibility),
+  heap-backed dirty-masked `CrcTable`, and hosted Rust tests (`34` DuetFS tests)
+  wired into `tools/dev/cargo-host-test.sh`.
+- **MSVC x64 C++ EH `throw;` & real Win32 fibers:** Added per-thread
+  active-catch tracking (`userland/libs/vcruntime140/cxx_rethrow.h`, FH3 + FH4)
+  for nested/cross-function `throw;` and throw-from-catch (8/8 `cxxeh_pe` live
+  subtests + `tests/host/test_cxxeh_rethrow.cpp`), plus real
+  `ConvertFiberToThread` / `IsThreadAFiber` via `sched::CurrentTaskFiberRevert`
+  and `SYS_FIBER_DELETE (~0ULL)` (fixing slot-0 clobbering in
+  `CurrentTaskFiberConvert` plus two pre-existing kernel bugs in `sched.cpp`:
+  initializing `Task::active_fiber = kFiberNone` across all task creation sites
+  and reserving 32-byte Win64 shadow space in `CurrentTaskFiberCreate`).
+
+### 2026-12-04 — Wave 4: DuetFS CoW writes, TCP AccECN (RFC 9768), GDI curves/WidenPath, and DestroyCursor / msvcrt CRT
+
+Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
+- **DuetFS journaled Copy-on-Write:** Replaced in-place file-data and
+  snapshot-pinned directory overwrites (`ops.rs`, `ops_dir.rs`, `fs.rs`) with
+  a 3-phase journaled CoW pipeline (`<= MAX_INLINE_EXTENTS`, `<= MAX_JOURNAL_OPS`,
+  clean rollback on error), fixed `snapshot::create` CRC-entry-0 sync, and grew
+  hosted `duetfs` coverage to 45 Rust tests (`cow_tests.rs`).
+- **TCP Accurate ECN (RFC 9768):** Added freestanding `kernel/net/tcp_accecn.h`,
+  threaded 2-bit IPv4 ECN codepoints from `stack.cpp`, wired the `AE` TCP flag,
+  Table 2 handshake with classic RFC 3168 ECN fallback, Kind 172/174 AccECN
+  options in `parsers_rust` (50 tests) + `tcp_segment.cpp`, `[net/tcp-selftest]`
+  AccECN checks, and `tests/host/test_tcp_accecn.cpp`.
+- **GDI curves, `FlattenPath`, and `WidenPath`:** Added pure-integer/fixed-point
+  `userland/libs/gdi32/gdi32_path_geom.h` (CORDIC arcs, adaptive de Casteljau
+  Bezier flattening, miter/bevel stroke-ribbon widening), wired
+  `PolyBezier`/`PolyBezierTo`/`Arc`/`ArcTo` + pen-width tracking in `gdi32.c`
+  (retiring `WidenPath` `// STUB:`), `tests/host/test_gdi32_path_geom.cpp`, and
+  live `gdi_smoke` probes.
+- **Real `DestroyCursor` & `msvcrt.dll` CRT:** Added owner-checked
+  `CursorUnregisterCustom` over `SYS_GDI_CREATE_CURSOR_RGBA (224)` destroy mode
+  in `user32` + `user32_32` (retiring `user32_32_dlg.c` `// STUB:`), plus real
+  recursive `_lock`/`_unlock` and 24-byte MSVC x64 `std::exception`
+  vtable/ctors/dtor/`what()` in `msvcrt.dll` (`msvcrt_exc.h`, retiring 3
+  `thunks_table.inc` `// STUB:` rows, pinned by `tests/host/test_crt_cursor.cpp`).
+
+### Wave 5 — DuetFS indirect extents, TLS 1.3, Linux `prctl` security controls, and USB HID rumble / FFB (2026-12-04)
+
+- **DuetFS indirect extents:** Carved `Node::indirect_extent_block` (offset 168,
+  bit-identical with v3..v9) for 4 KiB CRC-checked `DEXT` indirect extent blocks
+  (510 indirect + 8 inline = 518 extents/file) with full CoW/journal/snapshot/`fsck`
+  support and automatic reclamation on shrink `<= 8` (`indirect_tests.rs`, 59/59
+  `duetfs` Rust tests).
+- **TLS 1.3 (RFC 8446) client protocol:** Added `kernel/net/tls13.{h,cpp}`,
+  `no_std` Rust parsers in `kernel/net/tls_rust/` (`duetos_tls13_*`, 80/80 tests,
+  `fuzz_tls` selectors 5–9), X25519 + HKDF-SHA-256 key schedule, RSA-PSS +
+  ECDSA-P256 `CertificateVerify`, RFC 8446 §4.1.3 downgrade protection, and
+  automatic TLS 1.3 / TLS 1.2 negotiation in `TlsSocketHandshake`
+  (`[net/tls-selftest] PASS (rfc8446 tls13)`, `tests/host/test_tls13.cpp`).
+- **Kernel-authoritative Linux `prctl` security controls:** Retired all 5
+  `syscall_misc.cpp` `prctl` `// STUB:` markers (`PR_CAPBSET_READ`/`DROP`,
+  `PR_SET_SECUREBITS`, `PR_SET_NO_NEW_PRIVS`, `PR_CAP_AMBIENT`) via
+  `linux_caps.h`, monotonic `Process::no_new_privs` + `BrokerRequestElevation`
+  `CeilingDenied` enforcement, and `ProcessCapsDropMask` ceiling narrowing
+  (`tests/host/test_linux_prctl_caps.cpp`).
+- **USB HID Interrupt-OUT & Gamepad Rumble / FFB:** Added xHCI Interrupt-OUT +
+  EP0 `SET_REPORT` fallback, `hid_gamepad` descriptor-driven/Xbox 360 rumble
+  encoder & out-of-lock dispatch sinks, `kCapInput`-gated `SYS_GAMEPAD_RUMBLE`
+  (`234`), real `XInputSetState` in `xinput1_4`/`xinput1_3` (retiring 2 STUBs),
+  and `dinput8` `IDirectInputEffect` force-feedback (retiring 3 GAPs;
+  `tests/host/test_hid_rumble_ffb.cpp`, `xinput_smoke`).
+
+### Wave 6 — DuetFS separate dirents & multi-block dirs, TLS 1.2 ECDHE + compressed EC, MLFQ behavioral aging, and Win32 RegNotify/Caret/DIB 5-6-5 (2026-12-04)
+
+- **DuetFS separate dirent table & multi-block directories:** Added CRC-checked
+  `DDIR` named dirent blocks (56 × 72-byte slots per 4 KiB block across inline
+  + indirect extents = up to 29,008 entries/dir) decoupling hard-link names
+  from `Node::name`, POSIX `rename` / `duetfs_rename`, transparent CoW upgrade
+  of legacy `[u32]` dirs, and full `fsck`/snapshot/journal coverage
+  (`dirent_tests.rs`, 76/76 `duetfs` Rust tests), closing all remaining DuetFS
+  roadmap follow-ups.
+- **Compressed EC points & TLS 1.2 ECDHE (X25519):** Added SEC1 `0x02`/`0x03`
+  compressed P-256 / P-384 decompression in `kernel/net/ec.cpp` (retiring
+  `ec.cpp:415` GAP) and full TLS 1.2 `0xC02B` (ECDHE-ECDSA) + `0xC02F`
+  (ECDHE-RSA) over X25519 with Rust `duetos_tls_parse_server_key_exchange`
+  (87/87 `tls_rust` tests, `fuzz_tls` selectors 10–11, `test_tls12_ecdhe.cpp`),
+  retiring `tls.cpp:615` GAP and unblocking ECDSA-leaf TLS 1.2 servers.
+- **Scheduler `T8-01-followon` MLFQ behavioral aging & decay:** Added
+  `kernel/sched/mlfq_policy.h` + `sched.cpp` wiring for CPU-bound decay
+  (`kBandDemoteTicks = {2, 4, 6, 0}`), yield non-gaming, voluntary-wake
+  interactive boost, and bounded O(1) per-CPU starvation aging
+  (`[mlfq-aging-selftest] PASS`, `tests/host/test_mlfq_aging.cpp`).
+- **Win32 RegNotifyChangeKeyValue, CaretBlinkTime & GDI DIB 5-6-5:** Added
+  kernel-backed `SYS_REGISTRY` `kOpNotifyChangeKey = 12` (async `KEvent` + sync
+  wait, subtree/filter matcher `registry_watch.h`, process-exit & close-handle
+  teardown, retiring `advapi32.c:797` STUB), `SYS_WIN_CARET` ops 5–6 synced
+  across 64-bit `user32` & 32-bit `user32_32` (retiring `user32_32_misc.c:473`
+  STUB), and 16bpp `BI_BITFIELDS` R5-G6-B5 DIB unpack/pack across `gdi_dib`,
+  `gdi32`, and `gdi32_32` (retiring `gdi_dib.cpp:96` GAP; `test_win32_wave6.cpp`).
+
+### Wave 7 — TLS 1.3 HRR & PSK Resumption, PE32 i386 SEH3/SEH4, Scoped NTFS Write (T7-04), and Mutex Priority Inheritance (2026-12-04)
+
+- **TLS 1.3 HelloRetryRequest & PSK Resumption:** Implemented RFC 8446 §4.1.4/§4.4.1
+  HRR handling (synthetic `message_hash` transcript update, `cookie` extension echo,
+  duplicate-HRR rejection) and `NewSessionTicket` (§4.6.1) + 4-slot origin-keyed
+  session cache (`pre_shared_key` + `psk_dhe_ke` + PSK binder + full-handshake fallback),
+  Rust parser coverage (`tls_rust` 93/93 tests), `fuzz_tls` selectors 5/12/13, and
+  `tests/host/test_tls13.cpp` + `[tls-socket-selftest] PASS`.
+- **PE32 (i386/WoW64) SEH3 / SEH4 & Hardware Fault Dispatch:** Built 32-bit kernel
+  trap delivery (`ExceptionRecord32` / `Context32` on `CS=0x3B`) -> `ntdll_32`
+  (`KiUserExceptionDispatcher`, `RtlRaiseException`, `NtRaiseException`,
+  `NtContinue`/`ZwContinue`, `RtlUnwind`, `RtlCaptureContext`), real `vcruntime140_32`
+  & `msvcrt_32` SEH3 (`_except_handler3`) + XOR-cookie SEH4 (`_except_handler4_common`)
+  frame/scope/unwind walkers (retiring 2 CRT `// STUB:` markers), and `kernel32_32!RaiseException`
+  verified by `userland/apps/pe32_seh` in `smoke=ring3` and `tests/host/test_pe32_seh.cpp`.
+- **T7-04 Ownership-Gated Scoped NTFS Write:** Strictly enforced `kDuetOsVolumeSerial` +
+  writable block device (`ErrorCode::PermissionDenied` on foreign partitions) across
+  `NtfsCreateFile`, `NtfsWriteFile`, `NtfsTruncateFile`, `NtfsDeleteFile`, `NtfsRename`,
+  `$Bitmap` cluster allocation/rollback, `$I30` `INDX` spill, `$LogFile` `RCRD`/`DLOG`
+  commits, and `FsBackingKind::Ntfs` Win32/VFS routing + directory snapshots
+  (`[ntfs-selftest] PASS`, `[fs/route-ntfs-selftest] PASS`, `tests/host/test_ntfs_write.cpp`).
+- **Scheduler Bounded Priority Inheritance:** Implemented transitive PI boosting
+  (capped at `kPiMaxChainDepth = 8` with cycle detection) on `sched::Mutex`, per-mutex
+  multi-holder recomputation, MLFQ runqueue promotion and decay suppression while boosted
+  (`kernel/sched/pi_policy.h`, `sched.cpp`; retires `sched.cpp:644` `// GAP:`,
+  `[sched-pi-selftest] PASS`, `tests/host/test_sched_pi.cpp`).
+- **SMP Serial In-Progress Slot Fix:** Masked local interrupts (`Cli()` via
+  `EnterSerialCritical()` / `LeaveSerialCritical()`) before updating per-CPU
+  `g_serial_in_progress_per_cpu` and acquiring `g_serial_lock` in
+  `kernel/arch/x86_64/serial.cpp`, closing the SMP preemption/migration window that could
+  trigger `[spinlock] SELF-DEADLOCK`.
+
+### Wave 8 — exFAT multi-sector dirents & multi-cluster root, FIPS 180-4 SHA-512 + X.509 RSA-PSS/SHA-512, ACPI 64-bit FADT & >1 GiB AML MMIO, and JS RegExp `'u'`/`'y'` (2026-12-04)
+
+- **exFAT Multi-Sector Dirent Sets & Multi-Cluster Root Directory:** Retired
+  `exfat.cpp:892` and `exfat.cpp:946` `// GAP:` markers; added `RootDirCursor`
+  and `NextFileDirentSet` with Brent cycle detection across the full root FAT
+  chain (up to `kMaxRootDirClusters = 1024`), expanded `DirEntry::name` to 256
+  bytes (up to 255-char / 19-slot dirent sets), added slot-granular multi-sector /
+  cross-cluster RMW in `PatchStreamSize` & `PlantDirentSet` plus automatic root
+  `GrowChain` with rollback on failure (`exfat_selftest.cpp` Phases 8–9,
+  `tests/host/test_exfat_multisector.cpp`).
+- **FIPS 180-4 SHA-512 & X.509 SHA-512 / RSA-PSS SHA-384/512:** Added
+  `kernel/crypto/sha512.{h,cpp}` (`[sha512-selftest] PASS (fips180-4 kats + streaming)`),
+  `RsaVerifyPkcs1v15Sha512`, `RsaPssSha384Verify`, `RsaPssSha512Verify`, weak RSA
+  key checks, strict RFC 5280 inner TBS == outer `signatureAlgorithm` equality in
+  `x509::Parse`, and `CertSigAlgo::{RsaWithSha512,EcdsaWithSha512,RsaPssWithSha384,RsaPssWithSha512}`
+  with OpenSSL-verified fixtures (`X509VerifySelfTest`, `tests/host/test_sha512_x509.cpp`).
+- **ACPI 64-bit `X_FIRMWARE_CTRL` / `X_DSDT` & `aml_eval` >1 GiB `SystemMemory` MMIO:**
+  Retired `acpi.cpp:924` and `aml_eval.cpp:254` `// GAP:` markers; added
+  `kernel/acpi/acpi_fadt_resolve.h` (`ResolveFadtPointers` per ACPI 6.5 §5.2.9,
+  `AmlPlanSystemMemoryAccess`, and 16-slot LRU `AmlMmioPageCache`), 32-slot cached
+  `AcpiTryMapPhys` for >=1 GiB FACS/DSDT tables, and `MePspGuard`-enforced,
+  page-straddle-safe `SystemMemory` OpRegion reads/writes (`AcpiUnderflowSelfTest`,
+  `AmlEvalSelfTest`, `tests/host/test_acpi_wave7.cpp`).
+- **JS RegExp `'y'` (Sticky) & `'u'` (Unicode) Flags + Bounded UTF-8 Matching:**
+  Retired `regexp.cpp:887` `// GAP:`; added duplicate-flag rejection, strict `'y'`
+  anchoring (`anchor == startAt`), `ReOp::CodePoint`, bounded `ReUnicodeRange` (256
+  cap) + `kReMaxParseDepth = 64`, strict RFC 3629 UTF-8 decoding, `\u{H...}` +
+  surrogate-pair combining + strict `'u'` identity-escape checks, `.sticky` /
+  `.unicode` / `.dotAll` / canonical `.flags` (`"gimsuy"`), `lastIndex` sync across
+  `exec`/`test`/`String.{match,replace,split,search}`, boot checks 70b–70f in
+  `selftest.cpp`, and `tests/host/test_js_regexp_uy.cpp`.
+
+### Wave 9 — exFAT subdirectories + VFS, RFC 8032 Ed25519 + X.509, RFC 6265bis cookies/HTTP trailers/drsh, and Linux wait/mq/copy_file_range + x87/SSE decode (2026-12-05)
+
+- **exFAT Subdirectory Recursion & Multi-Component VFS (`exfat.{h,cpp}`, `mount.cpp`):**
+  Generalized `DirCursor`/`DirSpec` across arbitrary FAT-chained and contiguous
+  `NoFatChain=1` subdirectories (Brent cycle detection, `kMaxSubdirDepth = 32`);
+  added `ExfatFindByPath`, `ExfatListDir`, and ownership-gated `ExfatMkdir`,
+  `ExfatCreateAtPath`, `ExfatAppendAtPath`, `ExfatTruncateAtPath` (with parent
+  Stream-Extension size/checksum updates and `NoFatChain` FAT materialization on
+  growth); wired multi-component lookup into VFS `ExfatLookup` (`exfat_selftest.cpp`
+  Phase 10, `tests/host/test_exfat_subdirs.cpp`).
+- **RFC 8032 PureEd25519 & X.509 `id-Ed25519` (`ed25519.{h,cpp}`, `x509.{h,cpp}`,
+  `x509_verify.{h,cpp}`, `boot_bringup.cpp`):** Added zero-allocation freestanding
+  Ed25519 verification over Wave 8's SHA-512 with strict canonical/non-malleable
+  encoding checks (`S < L`, `y < p`, small-order pubkey rejection, `[ed25519-selftest]
+  PASS`), RFC 8410 `id-Ed25519` (`1.3.101.112`) absent-parameter enforcement, and
+  OpenSSL-verified Ed25519 / cross-family X.509 chain tests (`tests/host/test_ed25519_x509.cpp`).
+- **RFC 6265bis Cookie Security, HTTP/1.1 Trailers & `drsh_desktop` ResizeAck
+  (`cookies.{h,cpp}`, `http.{h,cpp}`, `drsh_desktop.cpp`):** Added built-in Public-Suffix
+  List (`eTLD+1`), IP-literal `Domain=` rejection, `__Secure-`/`__Host-` name prefixes,
+  `SameSite=Strict/Lax/None` enforcement, bounded RFC 9110 §6.5.1 chunked trailer parsing
+  (filtering forbidden framing/cookie/auth trailers), and client-side `kSubResizeAck`
+  viewport negotiation retiring `FIX_NOTE_GAP` (`tests/host/test_net_cookies_http_wave9.cpp`).
+- **Linux Fault-Safe `wait4`/`waitid` + `WNOWAIT`, Per-MQD `mq_notify`, Same-OFD
+  `copy_file_range` & x87 `#MF` / SSE `#XM` Decode (`process.{h,cpp}`, `syscall_stub.cpp`,
+  `msg_queues.cpp`, `extra_syscalls.cpp`, `fp_fault_decode.h`, `traps.cpp`):** Added
+  in-flight `Reaping` claim/commit/abort so `EFAULT` on `wait4`/`waitid` never drops child
+  exit status plus `WNOWAIT` support; added per-MQD `mq_notify` tracking & close/exit
+  cleanup; unlocked safe same-OFD overlapping `copy_file_range`; and added guarded
+  x87 FSW/FCW & SSE MXCSR decoding to exact Windows `STATUS_FLOAT_*` NTSTATUS codes
+  (`tests/host/test_linux_fp_wave9.cpp`).
+
+### Wave 10 — Direct UEFI + KASLR (T5-03), Win32 IOCP/FLS/APC, Ownership-Gated ext4 Write + HTree, & IPv6 Dual-Stack / RBAC Persistence (2026-12-05)
+
+- **Direct UEFI Loader Phase B.2–B.3 + 2 MiB KASLR (`boot/uefi/*`, `boot.S`, `kaslr.{h,cpp}`, `frame_allocator.{h,cpp}`, `boot_bringup.{h,cpp}`, `uefi-smoke.sh`):**
+  Closes `T5-03`, the final software-implementable imported-TODO row: scans UEFI `GetMemoryMap`, picks a 2 MiB-aligned 64 MiB-window KASLR slide (`RDRAND`/TSC), loads `PT_LOAD` segments, captures GOP + ACPI RSDP into versioned `DuetosBootInfo`, exits boot services, enters `entry_uefi` in `boot.S`, updates `KaslrGetKernelSlide()` and frame reservations, and verifies end-to-end boot under OVMF (`tests/host/test_uefi_kaslr.cpp`).
+- **Win32 IOCP Handle Ref-Counting, FLS Callbacks, & User-APC / `NtTestAlert` (`kobject.{h,cpp}`, `handle_table.cpp`, `iocp_syscall.{h,cpp}`, `file_syscall.cpp`, `fiber_syscall.{h,cpp}`, `apc_syscall.{h,cpp}`, `translate.cpp`, `sched.{h,cpp}`, `kernel32*`, `kernel32_32*`, `ntdll_facades.c`):**
+  Tracks `KObject::handle_count` separately from lookup pins so `IocpClose` fires only on last handle close; invokes `PFLS_CALLBACK_FUNCTION` cleanly in ring 3 on `FlsFree`, `DeleteFiber`, `ConvertFiberToThread`, and `ExitThread`; retires `FIX_NOTE_GAP` in `NtDoTestAlert` with per-task alert flags + `NtAlertThread`; and adds 32-bit `QueueUserAPC`, `SleepEx`, and alertable `WaitForSingleObjectEx` (`WAIT_IO_COMPLETION`) (`tests/host/test_win32_iocp_fls_apc.cpp`).
+- **ext4 HTree Completion + Ownership-Gated Scoped Write (`ext4.{h,cpp}`, `ext4_bounds.h`, `ext4_rust/*`, `mount.cpp`, `ext4_selftest.cpp`):**
+  Fixes collision-chain traversal in `FindInHtreeDir` via Rust `duetos_ext4_parse_dx_{root,node,entry}`, removes the stale `mount.cpp` HTree GAP, enforces strict DuetOS-ownership/journal-free gating (foreign ext4 stays read-only with `PermissionDenied`), and implements rollback-safe `Ext4CreateFile`, `Ext4WriteFile`, `Ext4Mkdir`, and `Ext4TruncateFile` (`tests/host/test_ext4_write_htree.cpp`).
+- **IPv6 Dual-Stack Sockets, RBAC Sealed Persistence & Wave 9 Polish (`stack.h`, `ipv6.cpp`, `socket.{h,cpp}`, `syscall.cpp`, `syscall_socket.cpp`, `rbac.{h,cpp}`, `exfat.{h,cpp}`, `http.cpp`, `msg_queues.cpp`, `linux/syscall.cpp`):**
+  Adds bounded IPv6 extension-header validation (`Ipv6ParseExtensionHeaders`), real `AF_INET6` sockets across Win32 (`23`) & Linux (`10`) with `::1` loopback, `::ffff:a.b.c.d` dual-stack, and wire IPv6 UDP; retires `FIX_NOTE_GAP` in `RbacInit` via `/system/secrets/rbac.duet` sealed persistence; and closes Wave 9 polish (`GrowChain` `out_first_added`, root snapshot refresh on error, `ExfatIsValidPathChar`, HTTP mid-trailer EOF `BadChunk`, and `mq_notify` fd-generation + `execve` clear) (`tests/host/test_ipv6_rbac_wave10.cpp`).
+
+### Wave 11 — `vmap` Free-List, Abandoned `KMutex`, Per-OFD Locks, exFAT Foreign-RO/Upcase, DuetFS Probe Fix, PE/PE32/GDI ROP2, & Disasm/FirewallV6/RBAC SMP (2026-12-05)
+
+- **Kernel `vmap` Free-List, Abandoned `KMutex`, Per-OFD Locks, Cross-CPU Slab Drain & kheap Coalescing (`process.{h,cpp}`, `vmap_syscall.{h,cpp}`, `fiber_syscall.cpp`, `kmutex.{h,cpp}`, `sched.{h,cpp}`, `slab.{h,cpp}`, `kheap.{h,cpp}`, `boot/uefi/main.cpp`, `boot_bringup.cpp`):**
+  Adds a coalescing VA free-range list on `Process` reclaiming `VirtualFree(MEM_RELEASE)`, `DeleteFiber`, and task-exit fiber stack frames; wires `KMutexAbandonOwnedByTask` for task-death `WAIT_ABANDONED` handoff; synchronizes all Linux OFD offsets through `ProcessLinuxFdOffsetGet`/`Set`/`Advance`; implements cross-CPU `SlabCacheDrainAllMagazines` and hardened `kheap` coalescing; and gates raw `kaslr_slide` hex prints on COM1 to debug builds (`tests/host/test_vmap_mutex_ofd_wave11.cpp`).
+- **exFAT Foreign-RO & Up-case Table, DuetFS Fast Probe, VFS 255-Char Components, Writable `/scratch` Ramfs, Atomic Installer & Non-Resident NTFS (`exfat*`, `duetfs*`, `mount.{h,cpp}`, `vfs.{h,cpp}`, `ramfs.{h,cpp}`, `files.cpp`, `installer.{h,cpp}`, `ntfs_selftest.cpp`):**
+  Adds `ExfatMountForeignReadOnly` / `VfsMountForeignExfatReadOnly` plus compressed on-disk Up-case Table (`0x82`) Unicode folding; fixes the DuetFS emulator probe wedge via zero-alloc block-0 superblock probing + 4 KiB page-aligned DMA bounce buffer (retiring `FIX_NOTE_GAP`); lifts VFS path components to 255 bytes; wires writable `/scratch` ramfs unlink in Files app (retiring `FIX_NOTE_GAP`); switches installer updates to stage-first atomic replacement; and adds multi-run non-resident `$DATA` verification to `ntfs_selftest.cpp` (`tests/host/test_fs_wave11.cpp`).
+- **PE/DLL Loader Residuals, PE32 (`*_32`) Depth, FLS Polish & Window-DC ROP2 (`pe_loader*`, `pe_delay_import.h`, `manifest.*`, `sxs_dll.*`, `dll_loader.h`, `syscall.cpp`, `gdi_objects.cpp`, `userland/libs/{kernel32,kernel32_32,msvcrt_32,user32_32,vcruntime140}/*`):**
+  Adds VC6 abs-VA delay-load normalization + `rvaHmod` caching, TEB32 `DeallocationStack`/live `StackLimit`, SxS manifest `version`/`publicKeyToken`/`arch` + refcounted LRU eviction + `~N` tilde disambiguation, `DLL_THREAD_ATTACH`/`DETACH` dispatch, CFG/XFG guard checks, thread-safe console input ring, looping/thread-wide FLS drains, real PE32 `VirtualQuery`/`FormatMessage` `%1`/float `%f/%e/%g`/`cbWndExtra > 4`, and full 16-op ROP2 on window-DC `PatBlt`/`Ellipse` (`tests/host/test_pe_loader_pe32_gdi_wave11.cpp`).
+- **Disassembler SSE/SSE3/AVX, `NtSetInformationThread`, IPv6 CIDR Firewall & RBAC SMP (`disasm.{h,cpp}`, `translate.cpp`, `firewall.{h,cpp}`, `rbac.{h,cpp}`):**
+  Decodes SSE integer-SIMD, SSE3 dup moves, and 2/3-byte VEX AVX (retiring `FIX_NOTE_GAP`); implements real validated `NtSetInformationThread` classes (retiring `FIX_NOTE_GAP` — leaving 0 software `FIX_NOTE_GAP` markers kernel-wide); adds explicit `FwAddRuleV6` 128-bit CIDR firewall rules; and serializes RBAC tables under `g_rbac_lock` with real-TU persistence tamper coverage (`tests/host/test_disasm_ntthread_fwv6_wave11.cpp`).
+
+### Wave 12 — Web JS Runtime, CSS/HTML Layout Depth, Browser Shell Phase 2–3 + ImageView JPEG, & P-521/X.509/OCSP/CRL/TLS 1.3 Depth (2026-12-05)
+
+- **Web Engine JS Runtime Fidelity (`kernel/web/js/*`):**
+  Adds catchable `TypeError`/`RangeError`, ES2023 string-to-number coercion across arithmetic/inc/dec, ASI before postfix `++`/`--`, `Symbol.toPrimitive`, an iterative arena-backed dynamic VM call-frame stack (up to 512 call depth / 8,192 frames), and lookahead/lookbehind/backreferences/`\p{...}` RegExp up to 16 MiB (`tests/host/test_web_js_wave12.cpp`).
+- **Web Engine CSS & HTML Layout Depth (`kernel/web/{css*,html*,dom*,layout*,display_list.h}`):**
+  Implements Flexbox `order`/`align-content`/`baseline`/`margin: auto`, `position: static|relative|absolute|fixed|sticky`, `z-index` stacking contexts, `overflow` clipping, `float`/`clear`, CSS Grid (`px`/`%`/`fr`/`repeat`/`gap`), HTML tables, block-in-inline decoration splitting, per-edge borders, `<template>` inertness, and table foster-parenting (`tests/host/test_web_layout_wave12.cpp`).
+- **Browser Shell Phase 2–3, ImageView JPEG Wiring & Files `/scratch` Snapshot (`kernel/apps/{browser*,imageview*,files.cpp}`, `kernel/web/{js_dom*,priv_binding*,jpeg*}`):**
+  Wires freestanding JPEG decoding into ImageView; adds per-tab independent `JsDomContext` + `TabRuntime` state, 16×16 live favicon decoding (ICO/PNG/BMP/JPEG), `DockSurface` drag/snap hysteresis + reflow, structured `PrivExecArgv` validation, fail-closed SPKI pin config + secret-store-backed `RemoteLlm` with `VolatileZero`, and SMP-safe `RamfsSnapshotWritableDir` routing for `/scratch` in Files app (`tests/host/test_apps_browser_wave12.cpp`).
+- **Crypto & TLS Depth (`kernel/crypto/*`, `kernel/net/{ec.*,tls13.*,tls_rust/*,x509_verify.*}`):**
+  Adds NIST P-521 (`secp521r1`) Mersenne-prime ECDSA-SHA512 verification, X.509 `directoryName` SAN, critical EKU & `NameConstraints` (DNS/IP/directoryName) enforcement, freestanding CRL & OCSP BasicResponse revocation + TLS 1.3 OCSP stapling, TLS 1.3 client cert auth (mTLS) + RFC 8446 §7.1 PSK/0-RTT early-data key schedule & anti-replay filter, and constant-time crypto hygiene (`tests/host/test_crypto_tls_wave12.cpp`).
+
+### Wave 13 — AddressSpace Lifetime Contracts, Vulkan/SPIR-V Depth, Audio HDA/Capture/Mixer, & VirtIO/ACPI/S3 + Browser Polish (2026-12-05)
+
+- **AddressSpace Remaining Lifetime Contracts (`address_space.{h,cpp}`, `section.{h,cpp}`, `process.cpp`, `sched.{h,cpp}`, `syscall_clone.cpp`, `dbg_core.cpp`, `service_bootstrap_activation.cpp`, `loader/*`):**
+  Audits and classifies every `AddressSpaceLookupUserFrame` caller (replacing O(N²) `dbg_core.cpp` scans with `AddressSpaceCopyUserRegionPageByIndex` and `service_bootstrap_activation.cpp` TOCTOU with atomic `AddressSpaceUnmapUserPageIfFrame`, leaving mutation-locked `image_patch.h` as the sole kernel caller); hardens Win32 Section `active_views` / sticky W^X propagation / process handle+view state transitions; and adds `ScopedProcessRuntimeAccess` + bounded `SchedQuiesceForkSiblings` sibling quiescence (`kEAGAIN` fail-closed on timeout) + `AddressSpaceForkMutationLocked` for coherent multi-threaded `fork()` (`tests/host/test_as_lifetime_wave13.cpp`).
+- **Vulkan Rasterizer & SPIR-V Depth (`kernel/subsystems/graphics/graphics_vk*`):**
+  Replaces the scanout-only depth surface with keyed per-render-target 16-bit Z-buffers (`VkDestroyImage` / `VkReapByOwner` / `DepthSurfaceFreeAll` cleanup); extends rasterization, clear, blit, copy, and readback across formats `0..7` (BGRA8, RGBA8, R8, RG8, R16, RGBA32F, RGB8, BGR8); upgrades SPIR-V compute `vkCmdDispatch` to lock-step multi-invocation workgroups with real `OpControlBarrier` / `OpMemoryBarrier` / `Workgroup` shared memory and real memory-backed `OpAtomic*` (including `CompareExchange`) plus heap-bounded `ExecContext` arenas; and adds 2×2-quad computed finite-difference derivatives (`OpDPdx`/`OpDPdy`/`OpFwidth` Fine/Coarse) (`tests/host/test_vulkan_spirv_wave13.cpp`).
+- **Audio HDA Position Buffer, Capture Ring & Multi-Producer / Userland Mixing (`kernel/drivers/audio/hda*`, `kernel/subsystems/audio/audio_backend*`, `kernel/syscall/audio_syscall*`, `syscall.{h,cpp}`, `abi/native_syscalls.json`, `userland/libs/{common/duet_audio_mix.h,xaudio2_8,mmdevapi,winmm,winmm_32,dsound}`):**
+  Adds HDA DMA Position Buffer (`DPLBASE`/`DPUBASE`) tracking with `SD_LPIB` fallback, wires `StreamDirection::Input` + `FindFirstInputPath` / `ConfigureInputPath` into a kernel capture DMA ring (`SYS_AUDIO_READ = 235` and `SYS_AUDIO_DEVICE_INFO` ops `4..9`), routes `SYS_AUDIO_WRITE` through per-PID LRU-evicting mixer cursors (`WritePcmForOwner` + `ReleaseProducersForOwner` on `ProcessDestroy`), and implements freestanding fixed-point DSP mixing/resampling/gain/matrix & capture across `xaudio2_8`, `mmdevapi`, `winmm`/`winmm_32`, and `dsound` (`tests/host/test_audio_wave13.cpp`).
+- **VirtIO Class Drivers & Surprise-Removal, S3 Storage/NIC Quiesce, ACPI ECDT/`_CRS`/GPE/OpRegion, & Browser Polish (`kernel/drivers/virtio/*`, `kernel/acpi/*`, `kernel/env/environment.cpp`, `kernel/power/suspend*`, `kernel/drivers/storage/{nvme,ahci}*`, `kernel/drivers/net/{net,pcnet}*`, `boot_bringup.cpp`, `browser.cpp`):**
+  Adds `virtio-console` multiport (`VIRTIO_CONSOLE_F_MULTIPORT` controlq + 8-port routing), `virtio-scsi` (`kScsi`) and `virtio-vsock` (`kSocket`) class drivers, and `0xFFFF`/`0xFFFFFFFF` PCI/MMIO surprise-removal detach safety across all VirtIO classes; replaces `block-storage`/`net` S3 vetoes with zero-alloc/zero-`MapMmio` `PowerSuspendRegister` prepare/resume hooks (`Nvme`/`Ahci`/`Net`); adds Rust-verified `ECDT` + `_CRS` EC port discovery, selective namespace-guided GPE enable arming (`_Qxx`/`_Lxx`/`_Exx`), and computed AML `OperationRegion` offset/length expression evaluation; and hardens `browser.cpp` `SchedCreate` failure handling + `BrowserRenderSelfTest` early-fail `DestroyTabRuntime` cleanup (`tests/host/test_virtio_acpi_wave13.cpp`).
+
+### Wave 14 — DuetFS `root=duetfs` Pivot, Stage-6 `VfsNode*` Roots, Per-Volume FAT32 Locks, Signed `DUPK` A/B Updater, & SMP Paging Lock (2026-12-05)
+
+- **DuetFS Off-Stack Self-Test & `root=duetfs` Boot Pivot (`kernel/fs/duetfs.{h,cpp}`, `kernel/fs/duetfs/src/*`, `kernel/core/boot_bringup.cpp`):**
+  Moves `DuetFsSelfTest` large scratch buffers to `KMalloc` across 6 `noinline` phases plus heap-backed Rust `BlockBuf`/`BitmapAllocator` (removing the emulator/debug skip guard); adds `DiskMountRegistry`, `DuetFsMountDiskVolumes`, `ResolveRootPivotTarget`, and `SeedBootRootLayout`; wires the `root=duetfs` cmdline root pivot into `boot_bringup.cpp` (verified under QEMU SMP=4/4; `tests/host/test_duetfs_root_wave14.cpp`).
+- **Stage-6 Per-Process Non-Ramfs `VfsNode*` Roots (`kernel/fs/{vfs,mount,file_route,dir_snapshot}*`, `kernel/proc/{process,spawn}*`, `kernel/subsystems/linux/*`, `kernel/syscall/syscall.cpp`):**
+  Implements `ProcessSetVfsRoot`, `VfsResolveFromNode`, `VfsResolveForProcess`, `VfsMapPathFromNode`, `VfsMapPathForProcess`, and `VfsPivotGlobalRoot` with strict jail and symlink containment while preserving fail-closed `backend_path` and private `RamVol` hiding (`tests/host/test_vfs_stage6_wave14.cpp`).
+- **Per-Volume FAT32 Lock Granularity (`kernel/fs/fat32*`, `kernel/sync/lockdep.{h,cpp}`):**
+  Replaces the global `g_fat32_mutex` and shared `g_scratch[4096]` with per-volume `VolumeLockState` (`kLockClassFat32Mount`, per-volume `io_scratch`, per-volume `fat_cache`, volume-scoped `PathCache`, per-volume `alloc_rover`, and `VolumeSlotGuard` unmount draining; `tests/host/test_fat32_concurrency_wave14.cpp`).
+- **Signed `DUPK` v1 A/B System Updater & Installer `--duetfs` Staging (`kernel/fs/{updater,boot_slot,installer}.{h,cpp}`, `kernel/shell/shell_{bootslot,storage,dispatch}.cpp`):**
+  Adds `DUPK` v1 packages authenticated with domain-separated SHA-256 commitments + RFC 8032 Ed25519 signatures, anti-rollback epoch persistence (`epoch=`/`pending_epoch=`), `GrubCfgGenerateWithRoot`, fail-closed stage-first inactive-slot replacement, `update` shell command, and `--duetfs` `/etc/installed` + `StageBootArtifacts` (`tests/host/test_updater_wave14.cpp`).
+- **SMP Paging Lock Fix (`kernel/mm/{paging,frame_allocator}.cpp`, `kernel/sync/lockdep.{h,cpp}`):**
+  Serializes kernel page-table walks/allocations and the MMIO cursor under `g_paging_lock` (`kLockClassPaging`) and guards `FrameAllocatorRegisterKernelPt` with `g_frame_lock`, resolving concurrent AP bring-up `#PF` races under `root=duetfs`.
+
+### Wave 15 — Async Winsock IOCP & Cross-Process Futex, Win32 Thunks/NLS, SMP S3 / SLIT NUMA / VT-d Fault-IRQ, & Apps/UX Polish (2026-12-05)
+
+- **Track 1 — Kernel-Direct Async Winsock, IOCP & Cross-Process `WaitOnAddress` (`kernel/net/{tcp,socket}.{h,cpp}`, `kernel/subsystems/win32/{sock_iocp,iocp_syscall,waitaddr_syscall}.*`, `kernel/mm/address_space.{h,cpp}`, `kernel/syscall/syscall.cpp`, `kernel/proc/process.cpp`, `userland/libs/{kernel32/kernel32_io.c,ws2_32/ws2_32.c}`, `tests/host/test_win32_iocp_futex_wave15.cpp`):**
+  Closes wire-TCP `SocketPollEvents` probes (`BacklogCount`, `RecvPendingBytes`, `SendFreeBytes`, hardened `PeerClosed`); adds kernel-direct socket `KEvent` and IOCP readiness signaling (`SockIocpTryDispatch`, `SockIocpDetachProcess`, `WSASend@93`) retiring 10 ms `WSAWaitForMultipleEvents` polling; and keys `WaitOnAddress`/`WakeByAddress` on physical frame + page offset via `AddressSpaceLookupUserFutexPage` so cross-process shared-section futex wakes work cleanly across address spaces.
+- **Track 2 — Win32 Thunk Comparators, PSAPI Image Path, DST Locale, Console Wakeup, & User32 Bitmaps/HKL (`kernel/subsystems/win32/{thunks*,custom.*}.*`, `userland/libs/{kernel32/kernel32_{psapi,locale,console}.c,user32/user32.c}`, `tests/host/test_win32_thunks_nls_wave15.cpp`):**
+  Implements real x86_64 ASCII case-folding and bounded comparators (`kOffStricmp`, `kOffStrnicmp`, `kOffWcsicmp`, `kOffWcsnicmp`) in the Win32 thunks page; adds `kOpQueryProcessImagePath` (`11`) for cross-process PSAPI queries; implements full Windows DST transition-date evaluation in `kernel32_locale.c`; adds `VkToScanCode` and `CONSOLE_READCONSOLE_CONTROL` (`dwCtrlWakeupMask`) support in `kernel32_console.c`; and expands `user32.c` `LoadImage`/`LoadBitmap` (`LR_DEFAULTSIZE`, `LR_SHARED`, `.bmp` `LR_LOADFROMFILE`) and per-thread `HKL` tracking.
+- **Track 3 — SMP ACPI S3 Park/Resume, ACPI `SLIT` NUMA Balancer, VT-d Fault-IRQ `0x58`, Scoped Guard Self-Test, & `F-040` Hardening (`kernel/acpi/{slit,acpi}.*`, `kernel/cpu/topology.*`, `kernel/sched/sched.cpp`, `kernel/arch/x86_64/{smp,acpi_wakeup,traps}.*`, `kernel/power/suspend.cpp`, `kernel/drivers/{iommu/vtd*,storage/nvme.cpp}`, `kernel/security/guard.cpp`, `kernel/diag/hung_task.cpp`, `kernel/core/{main,boot_bringup}.cpp`, `tools/test/s3-cycle-smoke.sh`, `tests/host/test_smp_s3_numa_iommu_wave15.cpp`):**
+  Adds ACPI `SLIT` distance-matrix parsing (`SlitSelfTest`) feeding `cpu::TopologyDistance` and distance-weighted scheduler load balancing; implements full SMP S3 AP park/quiesce and INIT-SIPI-SIPI resume (`SmpPrepareApsForSuspend`, `SmpApEnterS3ParkLoop`, `SmpResumeApsAfterS3`, `ReprimeIdleTaskForS3Resume`), fixes S3 wakeup `XCR0` restore (`arch::FpuInitAp`), post-lockdown `AcpiWakeResume64` stack/CR3 reload, AP `scheduler_ready`-before-`online` publication ordering, and NVMe BAR0 restore — verified live in QEMU SeaBIOS with `s3test=smp` (`3/3` APs resumed, `4/4` CPUs online, NVMe/AHCI/Net restored, zero lockdep warnings) and `s3test=1`; arms VT-d `FECTL`/`FEADDR`/`FEDATA` fault-IRQ on reserved vector `0x58` (`VtdFaultIrqSelfTest`, live `iommu-smoke.sh`); scopes `GuardSelfTest` without flipping global guard mode; and hardens `F-040` saturation tolerance in `hung_task.cpp`.
+- **Track 4 — Device Manager VirtIO + Gated `Eject`, Tactility Pass A Soak Alignment & Wiki Reconciliation (`kernel/apps/devicemgr.cpp`, `tools/test/tactility-soak.sh`, `wiki/drivers/Power-Management.md`, `wiki/reference/{Daily-Driver-Readiness,Roadmap}.md`, `wiki/getting-started/History.md`, `tests/host/test_apps_ux_wave15.cpp`):**
+  Expands `devicemgr.cpp` PCI classification (`0x1AF4` / `0x6900`) across all 10 VirtIO device IDs/subclasses (`virtio-net`, `virtio-blk`, `virtio-console`, `virtio-gpu`, `virtio-scsi`, `virtio-vsock`, `virtio-balloon`, `virtio-rng`, `virtio-input`, `virtio-snd`) and adds an admin-gated `Eject` toolbar button + `E` hotkey (`AuthIsAdmin` capability gate, system-critical/root-volume/mounted-volume/busy-device precheck, `VirtioPciDetachDevice` detach, UI status bar & klog output, and `DeviceMgrSelfTest` coverage); aligns `tools/test/tactility-soak.sh` to the `theme=duet` canonical default with `DUETOS_EXTRA_CMDLINE` theme overrides and per-sentinel Pass A assertions (`[blend-selftest]`/`[shadow-selftest]`/`[theme-selftest]`/`[tactility-selftest]`, verified live 4/4 with 0 probe fires); and reconciles `Daily-Driver-Readiness.md`, `Roadmap.md`, `Power-Management.md`, and `History.md` against Waves 9–15 (`tests/host/test_apps_ux_wave15.cpp`).
+
+### Wave 17 — Duet Aero Studio Shell & Compositor Redesign (`duetaero` / `duetaerolight`, 2026-12-06)
+
+- **Track 1 — `duetaero` / `duetaerolight` Themes, `ShellStyleConfig`, & O(1) Pre-blurred Aurora Backdrop (`kernel/drivers/video/{theme,blend_math,backdrop_blur,shadow,wallpaper_aurora}.*`, `tests/host/test_aero_glass_theme_wave17.cpp`):**
+  Appends `ThemeId::DuetAero` (`10`) and `ThemeId::DuetAeroLight` (`11`) cleanly (`ThemeId::kCount = 12`, keeping `ThemeId::Duet` = `3` boot default and themes `0..9` unchanged); introduces `ShellStyleConfig`, `AeroGlassTokens`, triple-ABI accent tokens (`DUET`/`PE64`/`ELF`), contiguous O(1) pre-blurred Aurora wallpaper surface caching (`AuroraWallpaperHasPreblurred`, `AuroraWallpaperBlitPreblurredGlass`), 1px top specular highlights, and expanded active/inactive Aero shadow profiles.
+- **Track 2 — Hover Snap 6-Grid, 2px Top ABI Bar, Cross-ABI Titlebar Tab-Stacking, & `Win+T` Dynamic BSP + 4 Virtual Workspaces (`kernel/drivers/video/{titlebar_buttons,snap_zone_core,window_tabs,bsp_tiling,alt_tab_hud*}.*`, `tests/host/test_chrome_snap_bsp_wave17.cpp`):**
+  Adds the Maximize-hover 6-layout Snap Grid selector (`50/50`, `66/33`, quadrants, Full), 2px top ABI accent bar, `[+]` / drag-merge Cross-ABI titlebar tab-stacking across DUET/PE64/ELF windows, header-only recursive Binary Space Partition auto-tiling (`Win+T`) and 4 virtual workspaces (`Win+1..4`), and Aero `Alt+Tab` card tokens.
+- **Track 3 — Concept D `36px` Circular Aero Start Orb, `44px` Grounded Taskbar, Two-Column Aero Start Menu, & `26px` Cobalt Top Strip (`kernel/drivers/video/{taskbar_start,taskbar,start_menu_apps,aero_start_menu,top_strip}.*`, `tests/host/test_taskbar_orb_topstrip_wave17.cpp`):**
+  Renders the Concept D `36px` circular radiant Start Orb (`#5EEAD4 -> #0EA5E9 -> #1D4ED8`) with halo and inset gloss inside the grounded `44px` glass taskbar (`Left` / `Centered` alignment toggle, glowing ABI underlines, live hover thumbnail preview cards, Show Desktop sliver), the two-column Aero-Fluent Start Menu with ABI filter chips, and the toggleable `26px` Cobalt Studio Top Utility & Global Menu Strip (`File`/`Edit`/`View`/`Window`/`Help`, workspace pills, `Float`/`BSP` toggle, CPU/RAM/VT-d/WG0 telemetry).
+- **Track 4 — Universal Command Palette (`Alt+Space`), Unified Control Center w/ Per-PID HDA Mixer + S3, `Win+\`` Quake Shell, `Space` Quick Look, & Aero Display Settings (`kernel/drivers/video/{quick_launcher*,tray_flyout*,volume_flyout*,quake_shell*}.*`, `kernel/subsystems/audio/audio_backend.*`, `kernel/apps/{files,terminal,settings_display}.*`, `tests/host/test_palette_cc_quake_ql_wave17.cpp`):**
+  Upgrades Quick Launcher into a `600px` Universal Command Palette with checked zero-UB inline 64-bit arithmetic evaluation, `/duetfs` paths, and `>` shell commands; unifies `tray_flyout` + `volume_flyout` into the Control Center card with Guard/WireGuard/VT-d/BSP/Aero toggles, backlight brightness slider, Per-PID HDA mixer streams, and S3 Sleep trigger; adds the `Win+\`` slide-down Quake Shell, `Space` Quick Look preview inspector in Files, and scrollable Duet Aero Studio settings below DPMS controls.
+
+### Wave 18 — B2-followup Steps 3b/4 SMP Scheduler Split, AMD-Vi + CET + Guard Matrix, QUIC/HTTP3/mDNS/DoH, & NVMe Multi-NS + Software RAID (2026-12-06)
+
+- **Track 1 — B2-followup Steps 3b & 4 SMP Scheduler Lock-Splitting, Per-CPU Event Trace, & SMP Sync Stress (`kernel/sched/{sched_b2_policy.h,sched.{h,cpp}}`, `kernel/diag/{event_trace,smp_sync_stress}.{h,cpp}`, `kernel/core/{boot_bringup,main}.cpp`, `tests/host/test_sched_b2_steps3b4_wave18.cpp`):**
+  Completes Steps 3b–4 of `B2-followup`: 2-deep LIFO context-switch lock handoff (`PerCpuPushCtxswLock`/`PerCpuPopCtxswLock`) with IF masked on inner releases and dynamic fresh/resumed task lockdep held-set reconciliation (`StripTrailingLockClasses`, `BuildFreshTaskLockdepHeld`/`BuildResumedTaskLockdepHeld`); converts cross-CPU `StealNormalFromPeer` and `BalancePullOnce` to non-blocking `SpinLockTryGuard` with `PeerTryBudget`; adds `SchedSetPercpuFastpath`/`SchedPercpuFastpathStats`/`SchedB2Steps3b4SelfTest`; upgrades `event_trace` to `kEventMaxCpus` (`32`) per-CPU lockless rings + K-way tick-sorted merge; and adds `SmpSyncStressSelfTest` exercising `RwLock`, `SeqLock`, `SpinLockTryGuard`, and `ipc::MessageRing` across online CPUs.
+- **Track 2 — AMD-Vi IOMMU, Intel CET Token Priming + `#CP` Decode, & Per-Image Exploit Guard Matrix (`kernel/drivers/iommu/{amdvi_regs.h,amdvi.{h,cpp},iommu.cpp}`, `kernel/arch/x86_64/{cet.{h,cpp},traps.cpp}`, `kernel/security/{guard_mitigations.h,guard.{h,cpp}}`, `tests/host/test_security_amdvi_cet_wave18.cpp`):**
+  Implements AMD-Vi MMIO/EFR register decode, 256-bit DTE builder, 3/4-level I/O identity paging + IVMD ranges, and 4 KiB Command/Event rings (`AmdViInit`/`AmdViPagingInit`/`AmdViProgramAndEnable`/`AmdViSelfTest`) wired into `iommu.cpp`; adds CET supervisor shadow-stack token priming (`CetSeedSupervisorTokenStack`), vector 21 `#CP` mnemonic decoding (`CetDecodeControlProtectionFault`), and `CetSelfTest`; and implements the per-image exploit mitigation policy matrix (`ImageMitigationTable`, `DYNAMIC_BASE`/`NX_COMPAT`/`GUARD_CF`/CET/W+X evaluation in `GuardCheckImageMitigations`).
+- **Track 3 — QUIC v1 / HTTP/3, mDNS `.local`, & DNS-over-HTTPS RFC 8484 (`kernel/net/{quic,mdns,doh,net_adv_selftest}.{h,cpp}`, `tests/host/test_net_quic_doh_mdns_wave18.cpp`):**
+  Adds freestanding zero-heap RFC 9000/9001 QUIC v1 varint, Long/Short header, Appendix A.3 PN decode, frames, Transport Parameters, Initial HKDF-SHA-256 + AES-128-GCM + AES-128-ECB HP, RFC 9114 HTTP/3 frames + RFC 9204 QPACK static table; RFC 6762 mDNS codec + 16-hop pointer-loop guard + `duetos.local` `MdnsResponder`; RFC 8484 DoH GET/POST client over `HttpTransport`; and `NetAdvSelfTest` verified against RFC 9001 Appendix A.1/A.2 KATs.
+- **Track 4 — NVMe Multi-Namespace (`CNS=0x02`) & Software RAID-0/1/Linear (`kernel/drivers/storage/{nvme_ns.h,nvme.{h,cpp},raid.{h,cpp}}`, `tests/host/test_storage_nvme_raid_wave18.cpp`):**
+  Adds active NVMe namespace enumeration via Identify `CNS=0x02` (`nvme0n1`..`nvme0n8`) with `[1]` fallback and per-NS Read/Write/Flush/Discard routing while preserving S3 zero-`KMalloc`/`MapMmio` invariants; and implements software RAID-0/1/Linear (`md0`..`md3`) with CRC32-verified `DuetRaidSuperblock`, mirror failover, online rebuild, and `RaidSelfTest`.
+
+### Wave 19 — SMB2/SMB3 Client, Bluetooth Upper Stack, Storage/USB Hotplug + UAC + Pad Battery, & ConsoleMux/OSK/PNG Unification (2026-12-06)
+
+- **Track 1 — SMB2/SMB3 VFS Client & NTLMv2 Auth (`kernel/net/{smb2_auth,smb2}.{h,cpp}`, `kernel/fs/{mount,vfs}.{h,cpp}`, `tests/host/test_smb2_client_wave19.cpp`):**
+  Implements freestanding RFC 1320 MD4, RFC 1321 MD5, RFC 2104/2202 HMAC-MD5, MS-NLMP NTLMv2 + SPNEGO with RAII `ScopeWipe`; implements NetBIOS session framing, 64-byte SMB2 header/bounds validation, `0x0202`–`0x0311` dialect negotiation + SHA-512 preauth integrity hash chaining, 12 SMB2 commands, `kSmb2MaxMounts=4` mount table, VFS `FsType::Smb2` / `VfsBackend::Smb2` CRUD/readdir integration, in-memory loopback server, and `Smb2SelfTest`.
+- **Track 2 — Bluetooth L2CAP / RFCOMM / GATT / A2DP Stack (`kernel/net/bluetooth/{l2cap,rfcomm,gatt,a2dp,bt_stack_selftest}.{h,cpp}`, `kernel/net/bluetooth/hid.{h,cpp}`, `kernel/drivers/usb/btusb.{h,cpp}`, `tests/host/test_bt_l2cap_gatt_a2dp_wave19.cpp`):**
+  Adds L2CAP B-frame/K-frame + signaling + `BtL2capGlobalMux()`, TS 07.10 RFCOMM with poly-`0xE0` FCS + PN/MSC, ATT/GATT server/client with Battery Service (`0x180F`/`0x2A19`) and HOGP (`0x1812` auto-binding `BtHidRegisterLeKeyboard`), AVDTP v1.3 + SBC header/CRC-8 frame encoder and bounded SEP PCM ring, inline `BtHidAttachToL2capMux` preserving standalone `hid.cpp` host links, `btusb` ACL/LE scan+connect helpers, and `BtUpperStackSelfTest`.
+- **Track 3 — AHCI/NVMe/xHCI Live Hotplug + USB Audio Class + HID Gamepad Battery (`kernel/drivers/usb/{usb_audio.{h,cpp},xhci*,usb*,usb_class_desc*}`, `kernel/drivers/storage/{block,ahci,nvme}.{h,cpp}`, `kernel/subsystems/audio/audio_backend.{h,cpp}`, `kernel/drivers/input/hid_gamepad.{h,cpp}`, `kernel/subsystems/win32/input_syscall.{h,cpp}`, `userland/libs/xinput1_{3,4}/*`, `tests/host/test_hotplug_usb_audio_wave19.cpp`):**
+  Adds `BlockDeviceUnregister`/`BlockDeviceReattach` (`kBlockMaxDevices=64`), `AhciHandlePortDetach`/`AhciReattachPort`/`AhciHotplugPoll`, `NvmeHandleDetach`/`NvmeReattach`/`NvmeHotplugPoll` (plus static scratch in `NvmeSelfTest`), `XhciPortDetach`/`XhciPortReattach`/`XhciHotplugPoll` with boot-CSC priming and `HotplugRecoverySelfTest`; implements UAC 1.0/2.0 descriptor parsing, Feature Unit + bounded S16 PCM ring (`UsbAudioSelfTest`) and `AudioOutputBackend::Hda`/`UsbAudio` fallback in `audio_backend`; and extracts HID `0x06`/`0x20` Battery Strength (`GamepadUpdateBattery`/`GamepadGetBattery`) across `GamepadStateWireV2` (`48` B alongside intact `44` B `GamepadStateWire`), `xinput1_4.dll`, and `xinput1_3.dll`.
+- **Track 4 — ConsoleMux / Multi-Session Terminal / On-Screen Keyboard / ImageView Full PNG (`kernel/drivers/video/{console_mux,console,osk}.{h,cpp}`, `kernel/shell/shell.{h,cpp}`, `kernel/apps/{terminal,imageview}.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `kernel/core/{boot_tasks,boot_bringup}.cpp`, `tests/host/test_terminal_osk_imageview_wave19.cpp`):**
+  Extracts `ConsoleMux` (`kMaxMuxSessions=8`) per-session output/edit/history buffers and wires `ShellActiveSession`/`ShellSwitchSession`/`ShellExecuteInSession` and 4-session `Terminal` tab/channel switching with `ConsoleSelfTest` + `ShellSelfTest`; adds docked 4-layer On-Screen Keyboard (`OskPaint`/`OskHandleMouse`/`OskSelfTest` leaving OSK hidden after selftest); and unifies `ImageView`'s PNG path onto `kernel/web/png.h` (`duetos::web::PngDecode` + RGBA8888 alpha compositing for Adam7 interlaced, palette+`tRNS`, and grayscale PNGs).
+
+### Wave 20 — 16-Track Max-Fanout Multi-Wave Subsystems (2026-12-06)
+
+- **Track 1 — ONC-RPC v2 / XDR + NFSv3 VFS Client (`kernel/net/nfs.{h,cpp}`, `kernel/fs/{mount,vfs}.{h,cpp}`, `tests/host/test_nfs_client_wave20.cpp`):** Freestanding RFC 4506 XDR, RFC 5531 ONC-RPC v2 Record Marking + `AUTH_NONE`/`AUTH_SYS`, MOUNT v3 (`MNT`/`UMNT`), NFSv3 (`NULL`/`GETATTR`/`LOOKUP`/`READ`/`WRITE`/`CREATE`/`REMOVE`/`READDIRPLUS`), bounded mount registry (`kNfsMaxMounts=4`), VFS `FsType::Nfs3`/`VfsBackend::Nfs3`/`VfsMountNfsExport` integration, synthetic loopback server, and `NfsSelfTest`.
+- **Track 2 — Per-Volume / Per-UID Disk Quotas (`kernel/fs/quota.{h,cpp}`, `tests/host/test_disk_quotas_wave20.cpp`):** Fixed-capacity soft/hard block & inode quota accounting (`kQuotaMaxVolumes=16`, `kQuotaMaxEntries=128`), grace deadline tracking, atomic fail-closed `QuotaCheckAlloc`/`QuotaCharge`/`QuotaRelease`/`QuotaTransferUid` (`ENOSPC`/`EDQUOT`), and `QuotaSelfTest`.
+- **Track 3 — TPM 2.0 CRB Transport & Sealed Envelopes (`kernel/drivers/tpm/tpm_crb.{h,cpp}`, `tests/host/test_tpm_crb_wave20.cpp`):** ACPI `TPM2` start-method table parser, CRB locality/Idle/Ready/Start/Cancel/error-reset state machine (fail-closed `NoDevice` on `0xFFFFFFFF`/`0x00000000`), 24-PCR SHA-256 bank + `TPM2_Quote` verifier, HMAC-SHA256 Encrypt-then-MAC sealed envelope codec, and `TpmCrbSelfTest`.
+- **Track 4 — KCFI, KASAN 8:1 Shadow, & Atomic Live-Patch Ledger (`kernel/security/kcfi.{h,cpp}`, `kernel/core/livepatch.{h,cpp}`, `tests/host/test_kcfi_livepatch_wave20.cpp`):** KCFI target-hash registry (`Enforce`/`Audit`/`Disabled`), 8:1 KASAN shadow window with partial 1..7 tail checks & redzone/UAF tags, atomic live-patch staging/quiescence/rel32/KCFI + multi-patch rollback ledger, and `KcfiLivePatchSelfTest`.
+- **Track 5 — RT Scheduler Policy & Hierarchical cgroup v2 (`kernel/sched/rt_policy.{h,cpp}`, `kernel/proc/cgroup.{h,cpp}`, `tests/host/test_rt_cgroup_wave20.cpp`):** O(1) `1..99` `SCHED_FIFO`/`SCHED_RR` priority bitmap + bandwidth throttling and hierarchical cgroup v2 `pids.max`/`memory.high`/`.max`/`cpu.weight`/`.max` + LCA PID migration (`RtCgroupSelfTest`).
+- **Track 6 — Process Checkpoint Codec & Callstack Sampling Profiler (`kernel/proc/checkpoint.{h,cpp}`, `kernel/diag/profiler.{h,cpp}`, `tests/host/test_checkpoint_profiler_wave20.cpp`):** CRC32-verified `"DKCP"` process checkpoint/restore codec (regs/VMAs/FDs/mem chunks) and multi-frame callstack sampling profiler with symbol lookup, hotspot folding, and report formatter (`CheckpointProfilerSelfTest`).
+- **Track 7 — Win32 Controls & Multi-Thread Message Queues (`kernel/subsystems/win32/win32_controls.{h,cpp}`, `tests/host/test_win32_controls_wave20.cpp`):** Menubar/accelerator tree, modal dialog Tab/radio/EndDialog state machine, overflow-safe scrollbar thumb/drag geometry, and priority-ordered `ThreadQueueRouter` with `AttachThreadInput` (`Win32ControlsSelfTest`).
+- **Track 8 — Fixed-Point Direct2D & DirectWrite Engine (`kernel/subsystems/graphics/d2d_dwrite.{h,cpp}`, `tests/host/test_d2d_dwrite_wave20.cpp`):** Zero-float 16.16 fixed-point Bezier path flattening, clip stack, solid/linear-gradient SrcOver scanline fill & Wu/SDF stroke rasterizer, plus DirectWrite word-wrap/alignment/kerning/hit-testing (`D2dDwriteSelfTest`).
+- **Track 9 — Precision Touchpad Multitouch & Palm Rejection (`kernel/drivers/input/touchpad.{h,cpp}`, `tests/host/test_touchpad_gestures_wave20.cpp`):** Pure-integer HID Usage Page `0x0D` PTP 5-contact decoder, confidence/area/edge palm rejection, 1F pointer+tap, 2F scroll/pinch disambiguation, and 3F/4F directional swipes (`TouchpadSelfTest`).
+- **Track 10 — UVC 1.1/1.5, USB Printer Class `0x07`, & IPP v1.1/2.0 (`kernel/drivers/usb/{uvc,usb_printer}.{h,cpp}`, `kernel/net/ipp.{h,cpp}`, `tests/host/test_uvc_printer_ipp_wave20.cpp`):** UVC VC/VS descriptor + probe/commit + payload header parser, IEEE 1284 Device ID + port status/job queue, and RFC 8010/8011 IPP binary codec (`UvcPrinterIppSelfTest`).
+- **Track 11 — SDHCI v3/v4 + USB4 Connection Manager (`kernel/drivers/storage/sdhci.{h,cpp}`, `kernel/drivers/usb/usb4.{h,cpp}`, `tests/host/test_sdhci_usb4_wave20.cpp`):** SD/SDHC/SDXC init/CSD/ADMA2 state machine and USB4 route-string/DROM/HopID PCIe+DP+USB3 tunnel & hot-unplug manager (`SdhciUsb4SelfTest`).
+- **Track 12 — Intel VT-x / AMD-V & 4-Level EPT/NPT Hypervisor Core (`kernel/virt/{vmx_svm,ept_npt}.{h,cpp}`, `tests/host/test_hypervisor_vmx_svm_wave20.cpp`):** Portable freestanding VMCS/VMCB validation, VM-exit/`#VMEXIT` decoders, and 4-level 4K/2M EPT/NPT mapper with W^X + A/D tracking (`HypervisorSelfTest`).
+- **Track 13 — AArch64 Core (`kernel/arch/aarch64/{gicv3,mmu_arm64,timer_arm64}.{h,cpp}`, `kernel/CMakeLists.txt`, `tests/host/test_aarch64_core_wave20.cpp`):** Portable GICv3 Distributor/Redistributor + `ICC_SGI1R_EL1`, VMSAv8-64 4-level 4 KiB MMU with W^X enforcement, and ARMv8 Generic Timer 128-bit tick/ns contracts (`Aarch64CoreSelfTest`).
+- **Track 14 — POSIX PTY Master/Slave Subsystem (`kernel/drivers/tty/pty.{h,cpp}`, `tests/host/test_pty_terminal_wave20.cpp`):** 16-pair `/dev/pts/<id>` pool, `PtyTermios` (`ICANON`/`ECHO`/`ISIG`/`ICRNL`/`ONLCR`), `TIOCSWINSZ`/`SIGWINCH`, and `ConsoleMux` bridge (`PtySelfTest`).
+- **Track 15 — I18N Locale Catalog, IME, & Screen Reader (`kernel/i18n/locale_table.{h,cpp}`, `kernel/drivers/input/ime.{h,cpp}`, `kernel/accessibility/screen_reader.{h,cpp}`, `tests/host/test_i18n_ime_a11y_wave20.cpp`):** 5-locale UTF-8 catalog with BCP-47 fallback, dead-key + Romaji-to-Kana IME with candidate list, and 64-node AT-SPI accessibility tree + narrator queue (`I18nImeA11ySelfTest`).
+- **Track 16 — Multi-User Session Switch, `duet-pkg`, & RDP Codec (`kernel/security/session_switch.{h,cpp}`, `kernel/fs/pkg_index.{h,cpp}`, `kernel/net/rdp_proto.{h,cpp}`, `tests/host/test_multiuser_pkg_rdp_wave20.cpp`):** Per-session capability/credential isolation, HMAC-verified package index + SemVer topological solver, and RDP X.224/MCS + RLE tile/input PDU codec (`MultiuserPkgRdpSelfTest`).
+
+### Wave 21 — Wiring & Depth Across 16 Max-Fanout Kernel Tracks (2026-12-06)
+
+- **Track 1 — Live UDP/TCP NFSv3 Socket Transport & Portmapper v2 (`kernel/net/nfs_transport.{h,cpp}`, `tests/fuzz/fuzz_nfs.cpp`, `tests/host/test_nfs_transport_wave21.cpp`):** Wires RFC 5531 TCP Record Marking (`NfsTcpFramer`), Portmapper v2 `PMAPPROC_GETPORT` (`RFC 1833`), bounded XID-correlated retransmit `NfsSocketSession` + `MakeKernelNfsNetOps()`, `fuzz_nfs` (21 seeds across 16 selectors), and `NfsTransportSelfTest` (`[nfs-transport-selftest] PASS`).
+- **Track 2 — VFS Quota Chokepoint Bridge & CLI Reporter (`kernel/fs/quota_bridge.{h,cpp}`, `kernel/fs/vfs.cpp`, `tests/host/test_quota_bridge_wave21.cpp`):** Wires two-phase `QuotaPreWrite`/`QuotaCommitWrite`/`QuotaAbortWrite` into `VfsWriteNode` (`vfs.cpp`), mount-to-volume bindings, and formatted quota CLI tables (`QuotaBridgeSelfTest`).
+- **Track 3 — ACPI `TPM2` CRB Auto-Probe & AES-256-GCM FDE Unseal Engine (`kernel/drivers/tpm/tpm_crb_fde.{h,cpp}`, `tests/host/test_tpm_crb_fde_wave21.cpp`):** Wires `TpmCrbProbeFromAcpiTable`, fail-closed `0xFF`/`0x00` responder detection, `DFDE` v1 header codec, NIST SP 800-38D AES-256-GCM + AAD/anti-rollback epoch & PCR policy `FdeProvisionRootKey`/`FdeEvaluateAndUnlock`, and `TpmCrbFdeSelfTest`.
+- **Track 4 — Signed ELF64 `.kpatch` Bundle Verifier, Relocator, & KCFI Commit (`kernel/core/livepatch_elf.{h,cpp}`, `tests/host/test_livepatch_elf_wave21.cpp`):** Wires domain-separated RFC 8032 Ed25519 + SHA-256 `.kpatch` verification, W^X `.text.patch` ELF64 `ET_REL` relocator (`R_X86_64_PC32`/`PLT32`/`64`), KCFI + quiescence transaction rollback, and `LivepatchElfSelfTest`.
+- **Track 5 — `/sys/fs/cgroup` v2 Pseudo-FS & Linux RT Sched Adapter (`kernel/proc/cgroup_fs.{h,cpp}`, `tests/host/test_cgroup_fs_wave21.cpp`):** Implements 12 cgroup v2 control files over `CgroupTable` + `SliceWriter`, strict path containment, and `SCHED_FIFO`/`SCHED_RR` Linux syscall adapter (`CgroupFsInit`/`CgroupFsSelfTest`).
+- **Track 6 — Folded Flamegraph / Top-K / Heartbeat Perf Reporter & A/B Checkpoint I/O (`kernel/diag/perf_report.{h,cpp}`, `kernel/diag/heartbeat.cpp`, `kernel/proc/checkpoint_io.{h,cpp}`, `tests/host/test_checkpoint_perf_wave21.cpp`):** Adds root-to-leaf folded flamegraph formatter, integer top-K hotspot table, sample-gated `[kheartbeat] perf ...` emission, A/B slot CRC32-verified VFS checkpoint staging/rollback, and `CheckpointPerfCliSelfTest`.
+- **Track 7 — Win32 `user32` Controls Kernel Dispatch & Process Cleanup (`kernel/subsystems/win32/controls_dispatch.{h,cpp}`, `kernel/proc/process.cpp`, `tests/host/test_controls_dispatch_wave21.cpp`):** Adds spinlock-guarded generation-tagged menu/dialog/scrollbar/thread-queue kernel dispatch with strict same-PID isolation, process-exit reaping (`ControlsCleanupProcess`), and `ControlsDispatchSelfTest`.
+- **Track 8 — Per-RT Vulkan Depth Pool, Multi-Format Image Conversion, & D2D Command-List Bridge (`kernel/subsystems/graphics/{vk_depth_rt,d2d_bridge}.{h,cpp}`, `tests/host/test_d2d_vk_depth_wave21.cpp`):** Adds inline D16/D24 + external depth pools for all 8 `VkCompareOp` modes, overflow-checked multi-format conversion, validated `D2dCommandList` + blit bridge, and `D2dVkDepthSelfTest`.
+- **Track 9 — HID Precision Touchpad Descriptor/Bit Decoder & Compositor Gestures (`kernel/drivers/input/touchpad_hid.{h,cpp}`, `tests/fuzz/fuzz_touchpad.cpp`, `tests/host/test_touchpad_hid_wave21.cpp`):** Parses HID Usage Page `0x0D` TouchPad descriptors dynamically, decodes non-byte-aligned PTP contacts, translates 1F–4F gestures to compositor actions, adds `fuzz_touchpad` (9 seeds) and `TouchpadHidSelfTest`.
+- **Track 10 — Multi-Job IPP/USB Print Spooler & UVC Frame-Buffer Ring (`kernel/net/print_spooler.{h,cpp}`, `tests/fuzz/fuzz_ipp.cpp`, `tests/host/test_print_spooler_wave21.cpp`):** Implements 16-job / 4-printer RFC 8010/8011 IPP spooling + `SOFT_RESET` recovery, 4-slot UVC frame staging ring, `fuzz_ipp` (17 seeds), and `PrintSpoolerSelfTest`.
+- **Track 11 — SDHCI Block Adapter & PCIe USB4 NHI Bridge (`kernel/drivers/storage/sdhci_blk.{h,cpp}`, `kernel/drivers/usb/usb4_pci.{h,cpp}`, `tests/host/test_sdhci_usb4_bus_wave21.cpp`):** Bridges `SdhciController` + ADMA2 + WP/eject handling to `BlockOps` and enumerates PCIe `0x0C/0x03/0x40` USB4 NHI rings (`usb4-nhi` telemetry, `SdhciUsb4BusSelfTest`).
+- **Track 12 — `/dev/kvm`-Style VMM Device & Flat Guest Boot Harness (`kernel/virt/vmm_device.{h,cpp}`, `tests/host/test_vmm_device_wave21.cpp`):** Adds ABA-safe VM/vCPU lifecycle, W^X 4 KiB EPT/NPT memory slot manager, VMCS/VMCB validation, flat x86-64 guest execution + MMIO/EPT fault exits, and `VmmDeviceSelfTest`.
+- **Track 13 — AArch64 Platform PL011, PSCI v1.0 / SMCCC, & Exception Dispatch (`kernel/arch/aarch64/{pl011_uart,psci_virt,exc_dispatch}.{h,cpp}`, `tests/host/test_aarch64_platform_wave21.cpp`):** Implements freestanding PL011 FIFO/IRQ/MMIO UART, SMCCCv1.2/PSCI v1.0 secondary CPU bring-up, synchronous/IRQ/FIQ exception vector routing, and `Aarch64PlatformSelfTest`.
+- **Track 14 — `/dev/ptmx` + `/dev/pts/<N>` Bridge & ConsoleMux Terminal Connector (`kernel/drivers/tty/devpts.{h,cpp}`, `tests/host/test_devpts_wave21.cpp`):** Adds generation-tagged FD/ioctl bridge (`TIOCGPTN`/`TIOCSPTLCK`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`TCSETS`/`FIONREAD`), strict path parser, `ConsoleMux` terminal lifecycle, and `DevPtsSelfTest`.
+- **Track 15 — A11y Compositor Bridge, Per-Session IME Router, & Locale Switcher (`kernel/accessibility/a11y_compositor.{h,cpp}`, `kernel/i18n/ime_input_bridge.{h,cpp}`, `tests/host/test_i18n_a11y_bridge_wave21.cpp`):** Connects AT-SPI tree + narration draining to compositor window lifecycle and localized labels, per-session IME overlay routing, Settings locale synchronization, and `I18nA11yBridgeSelfTest`.
+- **Track 16 — Authenticated RDP Tile-Delta Server & Transactional `duet-pkg` Manager (`kernel/net/rdp_server.{h,cpp}`, `kernel/fs/pkg_manager.{h,cpp}`, `tests/fuzz/fuzz_rdp.cpp`, `tests/host/test_multiuser_pkg_rdp_srv_wave21.cpp`):** Adds fail-closed session/cap-gated RDP X.224/MCS server with dirty-tile encoder, SHA-256-verified rollback-safe `PkgDatabase`, `fuzz_rdp` (17 seeds), and `MultiuserPkgRdpSrvSelfTest`.
+
+### Wave 22 — Ring-3 Syscall Wiring, Daily-Driver Hardening, & SMP/xAPIC Fixes (2026-12-07)
+
+- **Track 1 — `sched/reaper` Atomic Dying-Slot Drain + xAPIC ICR Hardening (`kernel/sched/{sched_b2_policy.h,sched.{h,cpp}}`, `kernel/arch/x86_64/lapic.cpp`, `kernel/cpu/ipi_call.cpp`, `kernel/core/main.cpp`, `tests/host/test_sched_reaper_race_wave22.cpp`):** Closes the intermittent `ReaperMain` `0xDEDEDEDE` race by draining `PerCpu::ctxsw_dying_task_to_zombie`, setting `Task::zombie_queued`, pushing onto `g_zombies`, and waking `g_reaper_wq` atomically inside `SchedFinishTaskSwitch` while `g_sched_lock` and `IF=0` remain continuously held; adds `DyingSlotPublish`/`Drain`/`ReaperTeardown` policy helpers and post-SMP `SchedReaperRaceSelfTest` (`[sched-reaper-race-selftest] PASS`); and masks local IRQs across xAPIC MMIO `ICR_HIGH`/`ICR_LOW` writes in `LapicSendIcr` (plus `SpinForCompletion` re-nudge in `ipi_call.cpp`), eliminating an IRQ-induced `ICR_HIGH` clobber that could misroute `0xFA` TLB-reclaim IPIs during `FreeKernelStack`.
+- **Track 2 — Sealed Account Persistence Across Boots (`kernel/security/auth.{h,cpp}`, `tests/host/test_auth_persist_wave22.cpp`):** Wires ChaCha20-Poly1305 + Argon2id `/system/secrets/auth.duet` persistence into `AuthInit`, `AuthAddUser`, `AuthDeleteUser`, `AuthSetRole`, `AuthChangePassword`, and lazy migration, with custom persistence backends, fail-closed tamper/wrong-key rejection, and `AuthPersistSelfTest` (`[auth-persist-selftest] PASS`).
+- **Track 3 — Live IME & Accessibility Compositor Hooks (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/input/hid_keyboard.cpp`, `kernel/drivers/video/widget.cpp`, `kernel/core/boot_tasks.cpp`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`):** Connects live PS/2 + xHCI keyboard input to per-session IME preedit/candidate routing, wires widget focus/window lifecycle into `A11yCompositorBridge` narration draining (gating PC-speaker audio cues until post-selftest), and adds `ImeA11yLiveHooksSelfTest` (`[ime-a11y-hooks-selftest] PASS`).
+- **Track 4 — Linux `/dev/ptmx` + `/dev/pts/<N>` Syscall Bridge (`kernel/subsystems/linux/{devpts_linux.{h,cpp},syscall_file.cpp,syscall_io.cpp,syscall_misc.cpp}`, `tests/host/test_linux_devpts_wave22.cpp`):** Binds Linux `openat`/`read`/`write`/`ioctl` (`TIOCGPTN`/`TIOCSPTLCK`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`TCSETS`/`FIONREAD`)/`stat`/`getdents64`/`dup`/`close` onto `kernel/drivers/tty/devpts` with `DevPtsLinuxSelfTest` (`[devpts-linux-selftest] PASS`).
+- **Track 5 — Linux `/sys/fs/cgroup` v2 & RT Scheduler Syscalls (`kernel/subsystems/linux/{cgroup_linux.{h,cpp},syscall_sched.cpp,syscall_file.cpp,syscall_io.cpp,syscall_fs_mut.cpp}`, `tests/host/test_linux_cgroup_rt_wave22.cpp`):** Routes Linux `/sys/fs/cgroup` pseudo-FS ops (`open`/`read`/`write`/`mkdir`/`rmdir`/`stat`/`getdents64`) into `cgroup_fs` and wires `sched_setscheduler`/`sched_getscheduler`/`sched_setparam`/`sched_getparam`/`sched_get_priority_{min,max}`/`sched_rr_get_interval` to `SCHED_FIFO`/`SCHED_RR` (`[cgroup-linux-selftest] PASS`).
+- **Track 6 — Win32 Controls Syscall (`SYS_WIN_CONTROLS_DISPATCH = 236`) & `user32`/`comctl32` Thunks (`kernel/subsystems/win32/controls_syscall.{h,cpp}`, `userland/libs/{user32/user32.c,comctl32/comctl32.c}`, `tests/host/test_win32_controls_syscall_wave22.cpp`):** Exposes `ControlsDispatchRegistry` across ring 3 (`SYS_WIN_CONTROLS_DISPATCH = 236`, ops 1..22) for menubars, accelerators, modal dialogs, scrollbars, and `AttachThreadInput` (`[controls-syscall-selftest] PASS`).
+- **Track 7 — Direct2D / DirectWrite Syscall (`SYS_D2D_CALL = 237`) & `d2d1`/`dwrite` COM Vtables (`kernel/subsystems/graphics/d2d_syscall.{h,cpp}`, `userland/libs/{d2d1/d2d1.c,dwrite/dwrite.c}`, `tests/host/test_d2d_dwrite_syscall_wave22.cpp`):** Exposes bounded Direct2D/DirectWrite drawing, clip/brush/path ops, text layout, and hit-testing via `SYS_D2D_CALL = 237` backed by `d2d1.dll` and `dwrite.dll` COM vtables (`[d2d-syscall-selftest] PASS`).
+- **Track 8 — Checkpoint/Restore (`SYS_CHECKPOINT_OP = 238`) & Live-Patch (`SYS_LIVEPATCH_OP = 239`) Syscalls (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `kernel/shell/shell_live_update.cpp`, `tests/host/test_checkpoint_livepatch_syscall_wave22.cpp`):** Exposes cap-gated checkpoint snapshot save/restore/list/verify/remove and signed `.kpatch` verify/stage/commit/revert over syscalls `238`/`239` and the `live-update` shell surface (`[chkpt-livepatch-sys-selftest] PASS`).
+- **Track 9 — Transactional `PkgVfsStore`, CRC-32 `installed.db`, & `pkg`/`rdp` Shell Ops (`kernel/fs/pkg_vfs_store.{h,cpp}`, `kernel/shell/shell_pkg_rdp.{h,cpp}`, `kernel/core/boot_bringup.cpp`, `tests/host/test_pkg_rdp_ops_wave22.cpp`):** Wires `PkgDatabase` and `RdpServerSession` onto a RamVol-backed `/var/pkg/{stage,db,installed.db}` transactional store with CRC-32 persistence, rollback on digest mismatch, interactive `pkg`/`rdp` shell commands, and post-`RamVolInit` `PkgRdpOpsSelfTest` (`[pkg-rdp-ops-selftest] PASS`).
+- **Track 10 — IPv6 Wire NDP/TCP/UDP Demux & HTTP/1.1 Trailer Hardening (`kernel/net/{ipv6_wire.{h,cpp},ipv6.cpp,http.{h,cpp}}`, `kernel/shell/shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`):** Adds IPv6 link-local EUI-64 + RFC 4861 Neighbor Discovery (NS/NA cache with §7.2.5 unknown-NA discard, wired into `Ipv6HandleIncoming`), RFC 8200 extension header & TCP/UDP pseudo-header wire demux, HTTP/1.1 chunked trailer validation & redirect/NUL hardening, `ipv6`/`ndp`/`nfs`/`print` shell commands, and `NetIpv6WireSelfTest` (`[net-ipv6-wire-selftest] PASS`).
+- **Track 11 — Desktop Apps Localization, PTY Terminal & Userland Shell (`kernel/apps/{terminal.{h,cpp},notes.cpp,settings_display.cpp,devicemgr.cpp}`, `userland/shell/shell.c`, `tests/host/test_apps_i18n_terminal_wave22.cpp`):** Integrates `i18n::LookupString` localization across desktop apps, wires `Terminal` tabs onto DevPts PTY master handles with duplicate-ownership protection, refines display/device-manager UIs, and adds CRLF/CSI-escape/UTF-8 line editing plus shell builtins in `userland/shell/shell.c`.
+- **Track 12 — VFS Path Limits, `Files` Safe Ramfs Delete, & NTFS Self-Test Depth (`kernel/fs/{path_limits.h,vfs.h,ntfs_selftest.cpp}`, `kernel/apps/files.cpp`, `tests/host/test_vfs_files_ntfs_wave22.cpp`):** Centralizes VFS path/component bounds in `path_limits.h`, hardens `Files` ramfs delete with protected-root refusal + canary/suspicious-extension blocking (and pre-clock sound-cue muting in `FilesSelfTest`), and expands NTFS self-test coverage.
+- **Track 13 — Win32 IOCP / APC / Fiber Depth (`kernel/subsystems/win32/{iocp_syscall.{h,cpp},apc_syscall.cpp,fiber_syscall.cpp}`, `kernel/proc/process.{h,cpp}`, `userland/libs/kernel32/{kernel32.c,kernel32_fiber.c,kernel32_sync.c}`, `tests/host/test_win32_iocp_apc_wave22.cpp`):** Adds IOCP handle-duplication & bounded drain helpers, alertable `WaitForMultipleObjectsEx`/`SleepEx` APC delivery hardening, and multi-round FLS/fiber teardown synchronization across ring 0 and `kernel32.dll`.
+- **Track 14 — PE32 32-Bit Residuals & Wide CRT Formatting (`userland/libs/{kernel32_32/kernel32_32*.c,user32_32/user32_32.c,msvcrt_32/msvcrt_32_wide.c}`, `tests/host/test_pe32_residuals_wave22.cpp`):** Closes remaining 32-bit WoW64 `kernel32_32`, `user32_32`, and `msvcrt_32` wide-char/float formatting gaps.
+- **Track 15 — Web Engine JS & Layout Fidelity (`kernel/web/{js/{convert,interp,parser}.cpp,layout.cpp}`, `tests/host/test_web_js_layout_wave22.cpp`):** Deepens JS conversion/expression/interpreter semantics and CSS block/flex/grid/table layout edge cases.
+- **Track 16 — Four New libFuzzer Harnesses (`tests/fuzz/{fuzz_kpatch,fuzz_sdhci,fuzz_usb4,fuzz_vmm}.cpp`, `tests/fuzz/seeds/gen_*_seeds.py`, `tests/fuzz/Makefile`, `tools/test/fuzz-all.sh`, `tests/host/test_driver_fuzz_contracts_wave22.cpp`):** Expands the libFuzzer suite from 42 to **46** targets covering signed `.kpatch` ELF64 bundles, SDHCI, USB4 NHI/DROM, and `/dev/kvm`-style VMM inputs.
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,
@@ -1828,3 +2193,33 @@ Four Wave 2 slices landed together:
 - `userland/libs/*/` — the userland DLL sources.
 - [`reference/Roadmap`](../reference/Roadmap.md) — pending and
   deferred work items grouped by subsystem.
+
+
+### Wave 23 — Bare-Metal Hardware Readiness, 2016–2026 x86_64 Support, & Software Depth (2026-12-07)
+
+- **Track 1 — AMD `amd::Bringup` P0 Safety Gate, GFX11/GFX12 IP Discovery & >4 GiB GPU Hardening (`kernel/drivers/gpu/{amd_gpu,amd_ip_discovery,gpu,nvidia_gpu}.{h,cpp}`, `kernel/drivers/video/framebuffer.{h,cpp}`, `tests/host/test_gpu_safety_wave23.cpp`):** Fail-closes `amd::Bringup` (`ErrorCode::Unsupported`, zero `mmCP_RB0_*` register writes, zero DMA allocations) on `Gfx11` (RDNA 3), `Gfx12` (RDNA 4 incl. RX 9060 XT / RX 9070), `PreGfx9`, `Unknown`, and `SafeMode`, preserving the UEFI GOP framebuffer fallback; adds read-only 4 KiB window map/unmap IP Discovery parsing (`ProbeIpDiscovery`), >4 GiB BAR0 size hardening, and `nvidia::Probe` MMIO bounds hardening.
+- **Track 2 — Bootable UEFI USB Profiles, `BootSafetyPolicy` & Bare-Metal Recon (`kernel/core/{boot_safety_policy.h,boot_cmdline.*,boot_bringup.cpp}`, `boot/{grub/grub.cfg,uefi/{boot_info.h,main.cpp}}`, `tools/image/{build-removable-media.sh,make-usb-profiles.sh}`, `tools/hw-recon/duetos-baremetal-recon.sh`, `tests/host/test_gop_cmdline_wave23.cpp`, `tools/test/removable-media-image-contract.sh`):** Adds `hw-safe=1`, `nomodeset`/`nomodeset=1`, `no-disk-write`/`no-disk-write=1`, `duetos-hw-probe=1`, and `iommu=off|passthrough|strict` parsing with GRUB safe/probe entries, turnkey regular-file image profile builder (`duetos-{node,main,generic,probe}.img`), `[hw-probe]` structured serial summary, and `no-disk-write` fail-closed guards across `block`, `nvme`, `ahci`, `virtio_blk`, `sdhci_blk`, `fat32`, `fat32_selftest`, `duetfs` root-seed, `klog_persist`, `minidump`, and `screenshot`.
+- **Track 3 — 2016–2026 CPUID, ACPI/Timer/Topology & PCIe/SMBus/I2C (`kernel/arch/x86_64/{cpu_info,timer,acpi_wakeup}.{h,cpp}`, `kernel/acpi/{acpi,acpi_power}.{h,cpp}`, `kernel/cpu/topology.{h,cpp}`, `kernel/drivers/pci/{pci,smbus_i2c}.{h,cpp}`, `tests/host/test_cpu_pci_hw_wave23.cpp`):** Extends CPUID microarchitecture/feature decoding (Hybrid P/E, AVX-512/AMX/AVX10, Zen 1–5), PCIe ECAM/capability/Resizable-BAR handling, and read-only Intel i801 / AMD PIIX4 SMBus & DesignWare I2C controller probing (`SmbusI2cProbe`, `SmbusI2cSelfTest`).
+- **Track 4 — 2016–2026 Wired NICs (`kernel/drivers/net/{intel_wired.{h,cpp},nic_ids.h,rtl8125.{h,cpp},rtl8125_contract.h,net.{h,cpp}}`, `tests/host/test_nic_hw_wave23.cpp`):** Adds `intel_wired` (`I219`, `igb` I210/I211/I350, `igc` I225/I226 2.5GbE contracts and MMIO bring-up/quiesce/health-poll) alongside expanded `nic_ids` and `rtl8125` hardware coverage (unverified on physical silicon pending bare-metal boot).
+- **Track 5 — Storage: NVMe 1.2–2.0 Quirks & AHCI/SDHCI (`kernel/drivers/storage/{nvme_quirks.h,nvme.{h,cpp},nvme_ns.h,ahci.{h,cpp},sdhci.{h,cpp},sdhci_blk.{h,cpp}}`, `kernel/drivers/virtio/virtio_blk.cpp`, `tests/host/test_storage_hw_wave23.cpp`):** Adds `NvmeQuirkTable` (`DisableApst`, `NoSanitize`, `CapQueueDepth`, `DisableHmb`, `ForcePmActive`), `NvmeSetNoDiskWrite`/`AhciSetNoDiskWrite`, SMART/health/deadline handling, and controller robustness.
+- **Track 6 — USB xHCI 1.0–1.2 Quirks & PTP Touchpad (`kernel/drivers/usb/{xhci_quirks.h,xhci*.{h,cpp}}`, `kernel/drivers/input/touchpad_ptp.{h,cpp}`, `tests/host/test_xhci_hw_wave23.cpp`):** Adds `XhciControllerFamily` quirk table (Intel port routing, AMD port power stabilize, Renesas reset delay), composite HID descriptor hardening, and I2C-HID/USB PTP contact & gesture transport (`TouchpadPtpSelfTest`).
+- **Track 7 — IOMMU Policy Modes (`off|passthrough|strict`), GOP Unity Region & S3 Depth (`kernel/drivers/iommu/{iommu,dmar,ivrs,vtd,vtd_paging,amdvi}.{h,cpp}`, `kernel/power/suspend.{h,cpp}`, `tests/host/test_iommu_hw_wave23.cpp`):** Adds `IommuPolicyMode` (`Off`/`Passthrough`/`Strict`), critical UEFI GOP framebuffer unity registration (`IommuRegisterCriticalUnityRegion`), DMAR/IVRS/VT-d/AMD-Vi depth, and ACPI S3 suspend/resume hardening.
+- **Track 8 — HDA Codec Quirks & CPU Thermal/RAPL (`kernel/drivers/audio/{hda_codec_quirks.h,hda.{h,cpp},hda_jack*.{h,cpp}}`, `kernel/arch/x86_64/thermal.{h,cpp}`, `kernel/drivers/power/backlight.{h,cpp}`, `tests/host/test_hda_thermal_wave23.cpp`):** Adds `hda_codec_quirks` (Realtek/Conexant/GPU HDMI EAPD, HP-amp, VREF, D0, pin-unmute, and jack-sense auto-switch flags) plus thermal/RAPL/backlight hardening.
+- **Track 9 — GPU Telemetry & Signed Firmware Staging (`kernel/drivers/gpu/{gpu_telemetry,amd_cp_ucode,amd_gfx_fw,nvidia_gsp_fw,intel_gsc_fw}.{h,cpp}`, `tests/host/test_gpu_fw_telemetry_wave23.cpp`):** Extends read-only Zen 4/5 & GPU thermal/clock/power telemetry contracts and signed GPU firmware staging validation.
+- **Track 10 — SMBus/I2C, TPM 2.0 Vendor Quirks & Intel/AMD NPU Probes (`kernel/drivers/pci/smbus_i2c.{h,cpp}`, `kernel/drivers/tpm/tpm.{h,cpp}`, `kernel/drivers/npu/npu.{h,cpp}`, `tests/host/test_chipset_tpm_npu_wave23.cpp`):** Adds `TpmVendorFamily` (`AMD`, `INTC`, `IFX`, `NTC`, `STM`, `SWTP`) classification and fail-closed read-only PCI discovery for Intel Meteor/Arrow/Lunar/Panther Lake & AMD XDNA NPUs (`NpuCheckWorkloadGate`).
+- **Track 11 — IPv6 SLAAC/TCP Wire & HTTP/1.1 Connection Pool/Cache (`kernel/net/{ipv6.{h,cpp},ipv6_wire.{h,cpp},http.{h,cpp},http_pool.{h,cpp},tcp*.{h,cpp}}`, `tests/host/test_net_ipv6_http_wave23.cpp`):** Wires IPv6 SLAAC/wire TCP self-tests (`Ipv6TcpSelfTest`) and HTTP/1.1 persistent connection pooling + RFC 7234 response caching (`HttpConnectionPool`, `HttpPoolSelfTest`).
+- **Track 12 — FL-03/04/05 W^X Stateless Shell PTY & Terminal (`userland/shell/shell.c`, `kernel/apps/terminal.{h,cpp}`, `kernel/subsystems/linux/{cgroup_linux.{h,cpp},syscall_io.cpp}`, `tests/host/test_shell_pty_fl03_fl05_wave23.cpp`):** Refactors `userland/shell/shell.c` to eliminate static mutable globals (`g_active_shell_session` removed, single `R+X` `PT_LOAD` verified) and support `--pts <N>` / `DUET_PTS` PTY slave attachment alongside terminal/cgroup fixes.
+- **Track 13 — Win32 `GetQueuedCompletionStatusEx` & PE32 Overlapped Parity (`kernel/ipc/iocp.{h,cpp}`, `kernel/subsystems/win32/iocp_syscall.{h,cpp}`, `userland/libs/{ntdll/ntdll_facades.c,kernel32/kernel32_io.c,kernel32_32/{kernel32_32.def,kernel32_32_misc.c},kernelbase/kernelbase.def,common/duet32_gdi_abi.h}`, `tools/build/build-{kernel32,ntdll}-dll.sh`, `tests/host/test_win32_gqcsex_wave23.cpp`):** Wires `NtRemoveIoCompletionEx`, exports `GetQueuedCompletionStatusEx` in `kernel32.dll` and forwards `GetQueuedCompletionStatus*` in `kernelbase.def`, and implements PE32 `GetQueuedCompletionStatusEx`, `GetOverlappedResult`, and `GetOverlappedResultEx` in `kernel32_32`.
+- **Track 14 — USB UAS, Bluetooth UART H4/H5 & Class Drivers (`kernel/drivers/usb/{uas.h,btusb.{h,cpp},msc_scsi.{h,cpp},usb_audio.{h,cpp},usb_printer.{h,cpp},uvc.{h,cpp}}`, `kernel/net/bluetooth/btuart.{h,cpp}`, `tests/host/test_usb_storage_bt_wave23.cpp`):** Adds USB Attached SCSI (`uas.h` IU & Pipe Usage 0x24 codec) and Bluetooth UART HCI H4 / Three-Wire H5 framing (`BtUartSelfTest`) alongside USB audio/printer/UVC/SCSI depth.
+- **Track 15 — Intel iGPU Gen9–Xe2 Display / Forcewake / GGTT / Power (`kernel/drivers/gpu/{intel_display,intel_forcewake,intel_ggtt,intel_gpu,intel_gpu_cmds}.{h,cpp}`, `tests/host/test_intel_igpu_power_wave23.cpp`):** Extends Gen9–Xe2 / Meteor/Arrow/Lunar Lake forcewake, GGTT, display, and power-well contracts.
+- **Track 16 — Coordinator Integration, Portability & Hosted/Static Verification:** Integrated `BootSafetyPolicy`, `SmbusI2c`, `TouchpadPtp`, `BtUart`, `HttpPool`, and `[hw-probe]` in `kernel/core/boot_bringup.cpp`; fixed MSVC `/W4 /WX` portability in `duet32_gdi_abi.h`, `klog_pending_ring.h`, `kernel/util/string.{h,cpp}`, and `tests/fuzz/host_shim/*`; updated stale IDL/bijection (`236` rows), virtio-net-restart, and PE32 overlapped contracts. Real bare-metal validation on Node1 (`Ryzen 7 255` + `RX 9060 XT` + `RTL8125`), Main (`Ryzen 9 9900X3D` + `RTX 5070 Ti`), and commodity x86_64 hardware remains pending physical hardware boot.
+
+### Wave 24 — FL-06 Contract Reconciliation, MSVC `/W4 /WX` Parity, Turnkey USB Profile Verification, & Hardware/Software Depth (2026-12-07)
+
+- **Tracks 1–2 — FL-06 Contract Reconciliation (`tools/test/test-*-contract.py`, `tests/host/test_linux_cgroup_rt_wave22.cpp`):** Reconciled all 14 stale pre-existing contract scripts without weakening invariants (pinning wrapper delegation + extracted helper enforcement across AddressSpace write-lease/reclaim, AP bootstrap stack, `dbg_core` scan, FAT32 empty-write/watchdog, TLB shootdown LIFO, handle reservation/replace, Linux child claim/commit/abort & FD async/transaction pools, service bootstrap activation/live, and renaming a test-only `.sandbox_denials` struct field); `run-contract-tests.py` rose from `128/142` to **`143/143 PASS`** (including new `test-usb-profiles-contract.py`).
+- **Tracks 3–4 — Windows MSVC `/W4 /WX` Host Parity & Web/JS Depth (`xhci_{internal.h,xfer,ring,event}`, `pipe_pool`, `kmessage_port`, `rcu.h`, `canary`, `auth`, `persistence`, `random`, `gui_send_service`, `pe_loader`, `duet_math_ieee754.h`, `kernel/web/{stack_guard.h,js/*,layout*}`, `tests/host/test_web_depth_wave24.cpp`):** Ported GCC/Clang atomics, builtins, inline asm, and narrowing warnings across all 23 previously unbuilt Wave <=22 host targets + un-gated `fat32_lfn_mkdir` and `vulkan_spirv_wave13`, lifting MSVC CTest from `319/319` (`289` exes) to **`356/356`** (`326` exes, 0 warnings); also fixed a real pre-existing MSVC no-op spinlock bug in `xhci_internal.h` (`XhciSpinLockGuard`) and added ES2022/2023 JS builtins (`at`/`flat`/`flatMap`/`findLast`/`fromEntries`/`hasOwn`/`is`), iterative DOM/inline walks, `position: sticky` clamping, table `rowspan`, `nowrap`/`justify`, and flex clip sync.
+- **Track 5 — Turnkey Regular-File USB Profiles & Bare-Metal Recon (`tools/image/make-usb-profiles.sh`, `tools/hw-recon/duetos-baremetal-recon.sh`, `tools/test/{usb-profiles-smoke.sh,test-usb-profiles-contract.py}`):** Hardened strict regular-file-only device/symlink/FIFO guards, fixed 6 log-classification bugs in `duetos-baremetal-recon.sh`, and verified all four regular-file profiles (`build/usb-profiles/duetos-{probe,node,main,generic}.img`) statically and via temp-copy OVMF QEMU boot + `--log-image` DUETLOGS recon (`fatal=0, errors=0`).
+- **Tracks 6–8 — GPU & Display Hardware Prep (`amd_ip_discovery.h`, `amd_gpu*`, `nvidia_gsp_rpc.{h,cpp}`, `nvidia_gpu*`, `intel_guc.{h,cpp}`, `display_connector.{h,cpp}`, `intel_gpu*`, `intel_display*`, `modeset*`, `test_{amd_ip_pm4_sdma,nvidia_gsp_rpc,intel_guc_modeset}_wave24.cpp`):** Added overflow-checked AMD IP Discovery GC/SDMA/DCN/PSP offset resolution + PM4/SDMA v5/v6 ring encoders (keeping `amd::Bringup` strictly fail-closed on GFX11/GFX12), OpenRM-aligned NVIDIA multi-page wrapping `cmdq`/`msgq` + WPR2/Radix-3/LibOS + 8 typed RPC codecs (observation-only on real hardware), and Intel Gen12+/Xe2 `XY_FAST_COPY_BLT`/GuC CTB/ADS/LRC + DPCD CR+EQ link training, Pipe/HDMI timing/AVI InfoFrame, and 4-connector HPD failover.
+- **Tracks 9–10 — IOMMU `intremap`/Domains & UEFI S3/S0ix Power (`kernel/drivers/iommu/{iommu,vtd,vtd_paging,amdvi}.{h,cpp}`, `boot/uefi/main.cpp`, `kernel/arch/x86_64/acpi_wakeup.{h,cpp}`, `kernel/power/{suspend,s0ix_state}.{h,cpp}`, `kernel/acpi/{acpi_power,ec}.{h,cpp}`, `test_{iommu_intremap_domains,power_s0ix_uefi_s3}_wave24.cpp`):** Added unified per-device DMA isolation domains with RMRR/IVMD unity-pinning/unmap refusal + VT-d and AMD-Vi interrupt-remapping table managers and remappable MSI/IOAPIC encoders; added read-only UEFI FACS/low-page S3 probe, 32-vs-64-bit waking-vector planner, `S0ixStateMachine` (`_DSM` LPS0 + MWAIT + wake mask + veto rollback), and storm-protected ACPI EC `_Qxx` routing.
+- **Tracks 11–12 — Wi-Fi DMA + WPA3-SAE & Bluetooth 4.2–5.4 Depth (`iwlwifi_{rings,upload}.{h,cpp}`, `kernel/net/wireless/{eapol,wpa3_sae}.{h,cpp}`, `kernel/net/bluetooth/{l2cap,hid,a2dp}.{h,cpp}`, `test_{wifi_dma_wpa3_sae,bt_l2cap_hid_a2dp}_wave24.cpp`):** Added multi-TB scatter-gather TFD builder, Legacy32 + Modern64 RBD completion drain, DMA FW chunk staging, freestanding WPA3-SAE Dragonfly (NIST P-256 H&P + RFC 9380 H2E + Anti-Clogging + RFC 4493 AES-128-CMAC EAPOL AKM `00-0F-AC:8`), L2CAP LE Credit-Based segmentation/reassembly & ERTM CRC-16 sliding window, Classic HID dual-channel Control/Interrupt + NKRO/mouse/gamepad decoders, and AVDTP v1.3 (`GET_ALL_CAPABILITIES`/`RECONFIGURE`/`DELAYREPORT`/AAC) + RTP/SBC jitter pacer.
+- **Tracks 13–16 — Vulkan/D3D11/OpenGL32, HDMI/UAC2 Audio, & Win32/Linux/x86_64/Sched Depth (`graphics_vk*`, `userland/libs/{dx_raster.h,d3d11,opengl32,advapi32,kernel32_32,msvcrt_32,user32_32}`, `hda_hdmi.{h,cpp}`, `usb_audio.{h,cpp}`, `sched_b2_policy.h`, `spi_flash.{h,cpp}`, `cpu_sensor_math.h`, `cgroup_linux.{h,cpp}`, `pidfd_splice.cpp`, `test_{vulkan_varying_tex,d3d11_opengl32,hda_hdmi_uac2,win32_linux_sched_hw}_wave24.cpp`):** Added Vulkan perspective-correct varying interpolation, multi-set UBO reads, nearest/bilinear 2D texture sampling & `RGBA8_SRGB`/`RGB565` formats; D3D11 real DSV + COM refcounting + top-left quad fill rule + OpenGL32 perspective UV/textures/separate blend; HDA HDMI/DP ELD v2 + DIP InfoFrame + PCM resampler/downmixer + UAC 2.0 `CS_SAM_FREQ_CONTROL`/Q8.8 volume/isoch pacer; Win32 ETW/RRF_NOEXPAND/SIDs/Latin-1 NLS/multi-monitor table; Linux cgroup v2 `memory.events`/`pids.events`/`io.max` & splice validation; read-only ICH9 RCBA SPIBAR + AMD Zen `Tctl->Tdie` offset table; and hybrid Intel P/E + AMD X3D V-Cache scheduler placement policy. All Wave 24 hardware-prep paths are verified in hosted CTests and QEMU/OVMF (`TCG`) only — physical bare-metal silicon boots remain `[HW-GATED]`.

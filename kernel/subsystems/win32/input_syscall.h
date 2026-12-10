@@ -67,6 +67,19 @@ struct GamepadStateWire
 };
 static_assert(sizeof(GamepadStateWire) == 44, "SYS_GAMEPAD_STATE wire ABI is 44 bytes");
 
+// Extended v2 wire struct (48 bytes) accepted by SYS_GAMEPAD_STATE (230)
+// when rdx == sizeof(GamepadStateWireV2). Keeps GamepadStateWire (44 bytes,
+// reserved == 0) 100% ABI-compatible for legacy v1 callers while carrying
+// real GamepadBatteryType / GamepadBatteryLevel for XInputGetBatteryInformation.
+struct GamepadStateWireV2
+{
+    GamepadStateWire v1;
+    u8 battery_type;  // drivers::input::GamepadBatteryType (XINPUT BATTERY_TYPE_*)
+    u8 battery_level; // drivers::input::GamepadBatteryLevel (XINPUT BATTERY_LEVEL_*)
+    u16 reserved2;    // keep sizeof a multiple of 4; always 0
+};
+static_assert(sizeof(GamepadStateWireV2) == 48, "SYS_GAMEPAD_STATE v2 wire ABI is 48 bytes");
+
 void DoGamepadState(arch::TrapFrame* frame);
 
 } // namespace duetos::subsystems::win32

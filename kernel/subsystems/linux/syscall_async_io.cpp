@@ -35,6 +35,8 @@
  * in the shared open-file description and snapshotted before a read can park.
  */
 
+#include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -797,38 +799,56 @@ i64 SignalfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
         // Walk the pending bitmap; emit one signalfd_siginfo per
         // matching signum, clear the bit. Caller-supplied buffer
         // determines how many we can emit (each record = 128 bytes).
-        u8 stage[256];
-        u64 emitted = 0;
-        u64 claimed_mask = 0;
-        for (u32 sig = 1;
-             sig < core::Process::kLinuxSignalCount && emitted + 128 <= len && emitted + 128 <= sizeof(stage); ++sig)
+        // Each claimed instance carries its queued siginfo (sender pid/uid,
+        // si_code, si_value, timer id/overrun). The calling thread's private
+        // set is drained first, then the process-wide bitmap (Linux
+        // dequeue_signal order). Records are built after g_async_lock drops
+        // because the timer overrun hook takes g_linux_timer_lock.
+        constexpr u32 kMaxRecords = 2;
+        struct Claimed
+        {
+            u32 sig;
+            u64 thread_tid;
+            bool has_info;
+            core::LinuxSigInfo info;
+        };
+        Claimed claimed[kMaxRecords] = {};
+        u32 claimed_count = 0;
+        u64 rearm_mask = 0;
+        const u64 self_tid = sched::CurrentTaskId();
+        const u64 thread_pending = core::ProcessLinuxThreadSignalPendingSnapshot(p, self_tid);
+        for (u32 sig = 1; sig < core::Process::kLinuxSignalCount && claimed_count < kMaxRecords &&
+                          (static_cast<u64>(claimed_count) + 1) * 128 <= len;
+             ++sig)
         {
             const u64 bit = core::ProcessLinuxSignalBit(sig);
             if ((s.mask & bit) == 0)
                 continue;
+            Claimed& c = claimed[claimed_count];
+            c.sig = sig;
+            if ((thread_pending & bit) != 0 &&
+                core::ProcessLinuxThreadSignalClaim(p, self_tid, sig, &c.info, &c.has_info))
+            {
+                c.thread_tid = self_tid;
+                ++claimed_count;
+                continue;
+            }
             // Claim the exact coalesced signal bit. A producer on another CPU may
             // publish concurrently; compare/exchange prevents this consumer from
             // erasing that publication through a stale load/store pair.
             if (!core::ProcessLinuxSignalClaimPending(p, sig))
                 continue;
-            // struct signalfd_siginfo — Linux-stable, 128 bytes.
-            // First 32 bytes carry the fields callers actually read:
-            //   u32 ssi_signo; i32 ssi_errno; i32 ssi_code; u32 ssi_pid;
-            //   u32 ssi_uid; i32 ssi_fd; u32 ssi_tid; u32 ssi_band;
-            //   u32 ssi_overrun; u32 ssi_trapno; i32 ssi_status; ...
-            // Padding to 128 with zeros.
-            u8* rec = stage + emitted;
-            for (u32 i = 0; i < 128; ++i)
-                rec[i] = 0;
-            const u32 sig_u32 = sig;
-            for (u32 i = 0; i < 4; ++i)
-                rec[i] = static_cast<u8>((sig_u32 >> (i * 8)) & 0xFF);
-            // ssi_pid + ssi_uid not tracked per-signal in v0 — leave 0.
-            claimed_mask |= bit;
-            emitted += 128;
+            bool rearm = false;
+            c.thread_tid = 0;
+            c.has_info = core::ProcessLinuxSignalTakeInfo(p, sig, &c.info, &rearm);
+            if (rearm)
+                rearm_mask |= bit;
+            ++claimed_count;
         }
         sync::SpinLockRelease(g_async_lock, lock_flags);
-        if (emitted == 0)
+        if (rearm_mask != 0)
+            core::ProcessLinuxSignalRestorePending(p, rearm_mask);
+        if (claimed_count == 0)
         {
             if (nonblocking)
                 return kEAGAIN;
@@ -839,12 +859,30 @@ i64 SignalfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
             }
             continue;
         }
+        // struct signalfd_siginfo -- Linux-stable, 128 bytes per record.
+        u8 stage[kMaxRecords * 128];
+        for (u32 i = 0; i < claimed_count; ++i)
+        {
+            Claimed& c = claimed[i];
+            if (c.has_info && c.info.code == core::kLinuxSiTimerCode && c.info.status != kLinuxTimerOverrunResolved)
+            {
+                c.info.uid = LinuxTimerSignalDequeued(p, c.info.pid);
+                c.info.status = kLinuxTimerOverrunResolved;
+            }
+            LinuxFillSignalfdSiginfo(stage + static_cast<u64>(i) * 128, c.sig, c.has_info, c.info.errno_value,
+                                     c.info.code, c.info.pid, c.info.uid, c.info.status, c.info.value, c.info.uid);
+        }
+        const u64 emitted = static_cast<u64>(claimed_count) * 128;
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, emitted))
         {
             // read(2) may consume only after its output is committed. Re-publish
-            // every claimed bit on EFAULT; standard signals remain coalesced if a
-            // producer raised the same signum during the copy attempt.
-            core::ProcessLinuxSignalRestorePending(p, claimed_mask);
+            // every claimed instance (with its info) on EFAULT; standard signals
+            // remain coalesced if a producer raised the same signum meanwhile.
+            for (u32 i = claimed_count; i > 0; --i)
+            {
+                const Claimed& c = claimed[i - 1];
+                core::ProcessLinuxSignalUnclaim(p, c.thread_tid, c.sig, c.has_info ? &c.info : nullptr);
+            }
             return kEFAULT;
         }
         return static_cast<i64>(emitted);
@@ -1000,8 +1038,16 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
     case 1: // tty
         ready = (interest_mask & kEPOLLOUT);
         break;
-    case 2: // regular file — always readable + writable
-        ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
+    case 2: // regular file or virtual state==2 device (DevPts / cgroup / ramvol / vfs)
+        if (LinuxDevPtsIsFd(slot))
+        {
+            const u32 mask = LinuxDevPtsPollMask(slot);
+            ready = (mask & (interest_mask | kEPOLLHUP | kEPOLLERR));
+        }
+        else
+        {
+            ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
+        }
         break;
     case 3: // pipe-read
         if ((interest_mask & kEPOLLIN) && ::duetos::ipc::PipeReadReady(slot.first_cluster))

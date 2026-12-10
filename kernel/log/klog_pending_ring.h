@@ -2,6 +2,10 @@
 
 #include "util/types.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <atomic>
+#endif
+
 /*
  * Fixed-size MPMC handoff for persistent klog records.
  *
@@ -22,10 +26,13 @@
 namespace duetos::core::klog_pending
 {
 
-// Hosted KVM profiles can emit bursts just under 190 records before the 1 Hz
-// consumer gets its first turn. 256 keeps that measured peak below 75% while
-// retaining a small, fixed (~100 KiB) BSS footprint.
-inline constexpr u32 kCapacity = 256;
+// Sized for a whole boot with no drain at all: across the 11 x86 CI smoke rows
+// the persistence sink receives at most ~813 Info+ records between install and
+// the end of the boot self-tests (peak ~241 per second). 256 slots overflowed
+// whenever the 1 Hz UI-ticker drain slipped behind the reaper-race self-test
+// burst. 1024 slots (~400 KiB BSS) absorb that full boot volume; the drain
+// worker is additionally woken at kDrainHighWater (klog_persist_policy.h).
+inline constexpr u32 kCapacity = 1024;
 inline constexpr u32 kLineBytes = 384;
 inline constexpr u32 kClaimAttempts = 8;
 static_assert((kCapacity & (kCapacity - 1U)) == 0U, "klog pending capacity must be a power of two");
@@ -43,12 +50,59 @@ struct Slot
     Record record;
 };
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct Ring
 {
     alignas(64) Slot slots[kCapacity];
     alignas(64) u64 enqueue_position;
     alignas(64) u64 dequeue_position;
 };
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
+
+namespace detail
+{
+inline u64 AtomicLoadRelaxed(u64* ptr)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return std::atomic_ref<u64>(*ptr).load(std::memory_order_relaxed);
+#else
+    return __atomic_load_n(ptr, __ATOMIC_RELAXED);
+#endif
+}
+
+inline u64 AtomicLoadAcquire(u64* ptr)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return std::atomic_ref<u64>(*ptr).load(std::memory_order_acquire);
+#else
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+inline void AtomicStoreRelease(u64* ptr, u64 val)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    std::atomic_ref<u64>(*ptr).store(val, std::memory_order_release);
+#else
+    __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+#endif
+}
+
+inline bool AtomicCasRelaxed(u64* ptr, u64* expected, u64 desired)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return std::atomic_ref<u64>(*ptr).compare_exchange_strong(*expected, desired, std::memory_order_relaxed,
+                                                              std::memory_order_relaxed);
+#else
+    return __atomic_compare_exchange_n(ptr, expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+#endif
+}
+} // namespace detail
 
 // Queue positions and slot sequences stay within kCapacity of each other. The
 // queue is initialized once per boot and cannot approach a 2^63 separation,
@@ -90,29 +144,39 @@ inline void Initialize(Ring* ring)
     ring->dequeue_position = 0;
 }
 
-/// Try to publish one record. Returns false immediately when the queue is full
-/// or the input is invalid. Oversized lines are deterministically truncated to
-/// the same 384-byte ceiling used by klog's line sink.
-inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length)
+/// Outcome of TryEnqueue.
+enum class EnqueueStatus : u8
+{
+    Ok,        // record published
+    Full,      // every slot holds an unconsumed record
+    Contended, // kClaimAttempts claim attempts lost to other producers / a
+               // stale position; the ring may have had free slots
+    Invalid,   // null ring / line or empty line; nothing attempted
+};
+
+/// Try to publish one record. Never waits: returns Full when the queue is
+/// full and Contended when the bounded claim loop gave up. Oversized lines are
+/// deterministically truncated to the same 384-byte ceiling used by klog's
+/// line sink.
+inline EnqueueStatus TryEnqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length)
 {
     if (ring == nullptr || line == nullptr || line_length == 0)
     {
-        return false;
+        return EnqueueStatus::Invalid;
     }
 
-    u64 position = __atomic_load_n(&ring->enqueue_position, __ATOMIC_RELAXED);
+    u64 position = detail::AtomicLoadRelaxed(&ring->enqueue_position);
     Slot* slot = nullptr;
     bool claimed = false;
     for (u32 attempt = 0; attempt < kClaimAttempts; ++attempt)
     {
         slot = &ring->slots[position & (kCapacity - 1U)];
-        const u64 sequence = __atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE);
+        const u64 sequence = detail::AtomicLoadAcquire(&slot->sequence);
         const i64 difference = SequenceDifference(sequence, position);
         if (difference == 0)
         {
             u64 expected = position;
-            if (__atomic_compare_exchange_n(&ring->enqueue_position, &expected, position + 1U, false, __ATOMIC_RELAXED,
-                                            __ATOMIC_RELAXED))
+            if (detail::AtomicCasRelaxed(&ring->enqueue_position, &expected, position + 1U))
             {
                 claimed = true;
                 break;
@@ -122,14 +186,14 @@ inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length
         }
         if (difference < 0)
         {
-            return false;
+            return EnqueueStatus::Full;
         }
-        position = __atomic_load_n(&ring->enqueue_position, __ATOMIC_RELAXED);
+        position = detail::AtomicLoadRelaxed(&ring->enqueue_position);
     }
 
     if (!claimed)
     {
-        return false;
+        return EnqueueStatus::Contended;
     }
 
     const u32 copy_length = line_length < kLineBytes ? line_length : kLineBytes;
@@ -139,8 +203,15 @@ inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length
     {
         slot->record.bytes[i] = line[i];
     }
-    __atomic_store_n(&slot->sequence, position + 1U, __ATOMIC_RELEASE);
-    return true;
+    detail::AtomicStoreRelease(&slot->sequence, position + 1U);
+    return EnqueueStatus::Ok;
+}
+
+/// TryEnqueue, true iff the record was published (full, contended or invalid:
+/// false).
+inline bool Enqueue(Ring* ring, u32 area_bits, const char* line, u32 line_length)
+{
+    return TryEnqueue(ring, area_bits, line, line_length) == EnqueueStatus::Ok;
 }
 
 /// Try to consume one record. The payload is copied out before the slot is
@@ -152,19 +223,18 @@ inline bool Dequeue(Ring* ring, Record* record_out)
         return false;
     }
 
-    u64 position = __atomic_load_n(&ring->dequeue_position, __ATOMIC_RELAXED);
+    u64 position = detail::AtomicLoadRelaxed(&ring->dequeue_position);
     Slot* slot = nullptr;
     bool claimed = false;
     for (u32 attempt = 0; attempt < kClaimAttempts; ++attempt)
     {
         slot = &ring->slots[position & (kCapacity - 1U)];
-        const u64 sequence = __atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE);
+        const u64 sequence = detail::AtomicLoadAcquire(&slot->sequence);
         const i64 difference = SequenceDifference(sequence, position + 1U);
         if (difference == 0)
         {
             u64 expected = position;
-            if (__atomic_compare_exchange_n(&ring->dequeue_position, &expected, position + 1U, false, __ATOMIC_RELAXED,
-                                            __ATOMIC_RELAXED))
+            if (detail::AtomicCasRelaxed(&ring->dequeue_position, &expected, position + 1U))
             {
                 claimed = true;
                 break;
@@ -176,7 +246,7 @@ inline bool Dequeue(Ring* ring, Record* record_out)
         {
             return false;
         }
-        position = __atomic_load_n(&ring->dequeue_position, __ATOMIC_RELAXED);
+        position = detail::AtomicLoadRelaxed(&ring->dequeue_position);
     }
 
     if (!claimed)
@@ -190,7 +260,7 @@ inline bool Dequeue(Ring* ring, Record* record_out)
     {
         record_out->bytes[i] = slot->record.bytes[i];
     }
-    __atomic_store_n(&slot->sequence, position + kCapacity, __ATOMIC_RELEASE);
+    detail::AtomicStoreRelease(&slot->sequence, position + kCapacity);
     return true;
 }
 

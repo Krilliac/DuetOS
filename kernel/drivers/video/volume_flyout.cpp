@@ -6,6 +6,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/tray_flyout.h"
 #include "subsystems/audio/audio_backend.h"
 
 namespace duetos::drivers::video
@@ -81,6 +82,17 @@ void VolumeFlyoutOpen(u32 ax, u32 ay)
     g_dragging = false;
 }
 
+void VolumeFlyoutOpenOrControlCenter(u32 ax, u32 ay)
+{
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        VolumeFlyoutClose();
+        ControlCenterOpen(ax, ay + kH, false);
+        return;
+    }
+    VolumeFlyoutOpen(ax, ay);
+}
+
 void VolumeFlyoutClose()
 {
     const bool was_open = g_open;
@@ -129,19 +141,23 @@ void VolumeFlyoutRedraw()
 
     if (pal.aurora_glass)
     {
-        const u32 radius = (pal.corner_radius > 10u) ? 10u : pal.corner_radius;
+        const bool aero = IsDuetAeroTheme(ThemeCurrentId());
+        const u32 radius = aero ? 10u : ((pal.corner_radius > 10u) ? 10u : pal.corner_radius);
         const u8 atlas_opacity = ThemeIntensityEffective(t.shadow_intensity_active);
         if (atlas_opacity > 0u)
         {
             RenderSoftShadow(static_cast<i32>(lay.panel_x), static_cast<i32>(lay.panel_y), lay.panel_w, lay.panel_h,
-                             12U, atlas_opacity, 0x00000000U);
+                             aero ? 18U : 12U, atlas_opacity, 0x00000000U);
         }
-        FramebufferApplyBackdropBlur(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, 5u, 2u, pal.glass_argb,
-                                     radius);
-        FramebufferDrawRoundRect(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, radius, pal.border_rgb);
+        const u32 glass_argb =
+            aero ? (((pal.is_light ? 228u : 236u) << 24) | (pal.is_light ? 0x00DCEAF8u : 0x000F1624u)) : pal.glass_argb;
+        FramebufferApplyBackdropBlur(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, 5u, 2u, glass_argb, radius);
+        FramebufferDrawRoundRect(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, radius,
+                                 aero ? (pal.is_light ? 0x00FFFFFFu : pal.border_rgb) : pal.border_rgb);
         if (lay.panel_w > 2u * radius)
         {
-            FramebufferBlendFill(lay.panel_x + radius, lay.panel_y + 1u, lay.panel_w - 2u * radius, 1u, pal.sheen_argb);
+            const u32 sheen_argb = aero ? (((pal.is_light ? 0xF2u : 0x47u) << 24) | 0x00FFFFFFu) : pal.sheen_argb;
+            FramebufferBlendFill(lay.panel_x + radius, lay.panel_y + 1u, lay.panel_w - 2u * radius, 1u, sheen_argb);
         }
 
         // Title + live percent in contrast-guaranteed Aurora ink.

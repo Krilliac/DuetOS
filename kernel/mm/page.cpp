@@ -9,12 +9,68 @@ namespace duetos::mm
 namespace
 {
 
+constexpr PhysAddr kKernelMinLinkedPhys = 0x100000ULL; // 1 MiB
+
+// Active UEFI physical KASLR slide over [g_kernel_linked_start, g_kernel_linked_end).
+// Zero on legacy Multiboot2/GRUB boots. Set once during early single-CPU boot
+// in `BootBringupEarly` before any DMA or dynamic frame allocation runs.
+constinit PhysAddr g_kernel_linked_start = 0;
+constinit PhysAddr g_kernel_linked_end = 0;
+constinit u64 g_kernel_phys_slide = 0;
+
 [[noreturn]] void PanicPage(const char* message, u64 value)
 {
     core::PanicWithValue("mm/page", message, value);
 }
 
 } // namespace
+
+void SetKernelPhysSlide(PhysAddr linked_start_phys, PhysAddr linked_end_phys, u64 phys_slide)
+{
+    if (phys_slide == 0)
+    {
+        g_kernel_linked_start = 0;
+        g_kernel_linked_end = 0;
+        g_kernel_phys_slide = 0;
+        return;
+    }
+    if (linked_start_phys < kKernelMinLinkedPhys || linked_end_phys <= linked_start_phys ||
+        linked_end_phys > kDirectMapBytes)
+    {
+        return;
+    }
+    if (phys_slide >= kDirectMapBytes || linked_end_phys > kDirectMapBytes - phys_slide)
+    {
+        return;
+    }
+    g_kernel_linked_start = linked_start_phys;
+    g_kernel_linked_end = linked_end_phys;
+    g_kernel_phys_slide = phys_slide;
+}
+
+bool TryVirtToPhys(uptr virt, PhysAddr* out_phys)
+{
+    if (out_phys == nullptr)
+    {
+        return false;
+    }
+    if (virt < kKernelVirtualBase || virt >= kKernelVirtualBase + kDirectMapBytes)
+    {
+        return false;
+    }
+    const PhysAddr off = static_cast<PhysAddr>(virt - kKernelVirtualBase);
+    if (g_kernel_phys_slide != 0 && off >= g_kernel_linked_start && off < g_kernel_linked_end)
+    {
+        if (g_kernel_phys_slide >= kDirectMapBytes || off >= kDirectMapBytes - g_kernel_phys_slide)
+        {
+            return false;
+        }
+        *out_phys = off + g_kernel_phys_slide;
+        return true;
+    }
+    *out_phys = off;
+    return true;
+}
 
 void* PhysToVirt(PhysAddr phys)
 {
@@ -34,7 +90,13 @@ PhysAddr VirtToPhys(const void* virt)
         KLOG_ERROR_V("mm/page", "VirtToPhys: address outside direct map", v);
         PanicPage("VirtToPhys called outside direct map", v);
     }
-    return static_cast<PhysAddr>(v - kKernelVirtualBase);
+    PhysAddr phys = 0;
+    if (!TryVirtToPhys(v, &phys))
+    {
+        KLOG_ERROR_V("mm/page", "VirtToPhys: slid physical address outside direct map", v);
+        return 0;
+    }
+    return phys;
 }
 
 } // namespace duetos::mm

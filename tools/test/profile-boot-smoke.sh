@@ -183,6 +183,7 @@ forbidden=(
     "FAIL retired kernel32 export unavailable"
     "CurrentCpu LAPIC-resolved a non-kernel GSBASE"
     "[klog-persist] pending queue full"
+    "[klog-persist] pending queue contention"
     # Any kernel selftest failure, from any subsystem. The kernel has
     # ~370 "[<tag>] FAIL" sites across 105 selftests and none of them
     # could fail a boot before this entry: expected[] names only a
@@ -209,6 +210,18 @@ case "${PROFILE}" in
             'queued task name="ring3-smoke-A"'
             'queued task name="ring3-smoke-B"'
             'queued task name="ring3-smoke-sandbox"'
+            "[pe32] Registry create/set/query/delete PASS"
+            "[pe32] Environment set/get/strings/delete PASS"
+            "[pe32] COM class registry PASS"
+            "[pe32] WoW64 parity PASS"
+            "[pe32_seh] imports-capture PASS"
+            "[pe32_seh] raw-raise-continue PASS"
+            "[pe32_seh] rtl-unwind PASS"
+            "[pe32_seh] seh3-scope-unwind PASS"
+            "[pe32_seh] seh4-cookies PASS"
+            "[pe32_seh] hw-pf-de PASS"
+            "[pe32_seh] RESULT PASS"
+            "[ring3-pe32-seh] PASS"
         )
         ;;
     pe-hello)
@@ -230,6 +243,14 @@ case "${PROFILE}" in
             "[cxxeh] class-ref-catch: PASS"
             "[cxxeh] destructor-unwind: PASS"
             "[cxxeh] catch-all: PASS"
+            "[cxxeh] nested-rethrow: PASS"
+            "[cxxeh] cross-function-rethrow: PASS"
+            "[cxxeh] throw-from-catch: PASS"
+            "[cxxeh] rethrow-caught-in-catch: PASS"
+            "[cxxeh] exception-object-dtor: PASS"
+            "[cxxeh] rethrow-object-dtor-once: PASS"
+            "[cxxeh] throw-from-catch-object-order: PASS"
+            "[cxxeh] pointer-base-adjust: PASS"
             "[cxxeh] RESULT PASS"
             # PE loader directories 9 (TLS) and 13 (delay-load). Same
             # reasoning as the EH block above, and verified the hard
@@ -424,6 +445,11 @@ selftest_sigs=(
     "[hexdump-selftest] PASS"
     "[fs/vfs] self-test OK"
     "[fs/fat32] format-self-test OK (probe + owned + oversized append + stage-first replacement recovery)"
+    "[fs/route-ntfs-selftest] PASS"
+    "[ntfs-selftest] PASS"
+    "[sched-pi-selftest] PASS"
+    "[net/tls-selftest] PASS"
+    "[tls-socket-selftest] PASS"
 )
 
 # ----------------------------------------------------------------------

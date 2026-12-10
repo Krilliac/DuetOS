@@ -1,9 +1,13 @@
 #include "drivers/usb/msc_scsi.h"
 
+#include "core/boot_safety_policy.h"
+
+#if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/serial.h"
-#include "log/klog.h"
 #include "core/panic.h"
+#include "log/klog.h"
 #include "msc_scsi_rust.h"
+#endif
 
 namespace duetos::drivers::usb::msc
 {
@@ -42,6 +46,22 @@ void WriteBeU32(u8* dst, u32 v)
     dst[3] = u8(v);
 }
 
+void WriteBeU64(u8* dst, u64 v)
+{
+    dst[0] = static_cast<u8>((v >> 56u) & 0xFFu);
+    dst[1] = static_cast<u8>((v >> 48u) & 0xFFu);
+    dst[2] = static_cast<u8>((v >> 40u) & 0xFFu);
+    dst[3] = static_cast<u8>((v >> 32u) & 0xFFu);
+    dst[4] = static_cast<u8>((v >> 24u) & 0xFFu);
+    dst[5] = static_cast<u8>((v >> 16u) & 0xFFu);
+    dst[6] = static_cast<u8>((v >> 8u) & 0xFFu);
+    dst[7] = static_cast<u8>(v & 0xFFu);
+}
+
+u16 ReadLeU16(const u8* p)
+{
+    return static_cast<u16>(static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8u));
+}
 u32 ReadLeU32(const u8* p)
 {
     return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
@@ -52,8 +72,33 @@ u32 ReadBeU32(const u8* p)
 }
 u16 ReadBeU16(const u8* p)
 {
-    return u16(u16(p[0]) << 8 | p[1]);
+    return static_cast<u16>((static_cast<u16>(p[0]) << 8u) | static_cast<u16>(p[1]));
 }
+u64 ReadBeU64(const u8* p)
+{
+    return (static_cast<u64>(ReadBeU32(p)) << 32u) | static_cast<u64>(ReadBeU32(p + 4u));
+}
+
+#if defined(DUETOS_HOST_TEST)
+void TrimCopyAscii(const u8* src, usize src_len, char* dst, usize dst_cap)
+{
+    if (dst_cap == 0u)
+    {
+        return;
+    }
+    usize end = src_len;
+    while (end > 0u && (src[end - 1u] == ' ' || src[end - 1u] == 0u))
+    {
+        --end;
+    }
+    const usize copy_len = (end < (dst_cap - 1u)) ? end : (dst_cap - 1u);
+    for (usize i = 0u; i < copy_len; ++i)
+    {
+        dst[i] = static_cast<char>(src[i]);
+    }
+    dst[copy_len] = '\0';
+}
+#endif
 
 // Fill the CBW header bytes 0..14; caller fills bytes 15..30 with
 // the CDB.
@@ -164,6 +209,93 @@ bool MscBuildCbwRead12(u8* out, u32 out_size, u32 tag, u8 lun, u32 lba, u32 num_
     WriteBeU32(out + 21, num_blocks);
     out[25] = 0;
     out[26] = 0;
+    return true;
+}
+
+bool MscBuildCbwRead16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num_blocks, u32 block_size)
+{
+    if (out == nullptr || out_size < kCbwSize)
+        return false;
+    if (num_blocks == 0u || block_size == 0u)
+        return false;
+    const u64 data_len_u64 = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len_u64 > 0xFFFFFFFFULL)
+        return false;
+    CbwHeader(out, tag, static_cast<u32>(data_len_u64), kCbwFlagIn, lun, /*cb_length=*/16u);
+    // READ(16) 16-byte CDB (SBC-3 §5.18):
+    //   0:     opcode 0x88
+    //   1:     RDPROTECT/DPO/FUA/RARC (0)
+    //   2..9:  BE u64 LBA
+    //   10..13: BE u32 transfer length (num_blocks)
+    //   14:    group number (0)
+    //   15:    control (0)
+    out[15] = kScsiRead16;
+    out[16] = 0u;
+    WriteBeU64(out + 17u, lba);
+    WriteBeU32(out + 25u, num_blocks);
+    out[29] = 0u;
+    out[30] = 0u;
+    return true;
+}
+
+bool MscBuildCbwWrite16(u8* out, u32 out_size, u32 tag, u8 lun, u64 lba, u32 num_blocks, u32 block_size)
+{
+    if (out == nullptr || out_size < kCbwSize)
+        return false;
+    if (num_blocks == 0u || block_size == 0u)
+        return false;
+    const u64 data_len_u64 = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len_u64 > 0xFFFFFFFFULL)
+        return false;
+    CbwHeader(out, tag, static_cast<u32>(data_len_u64), kCbwFlagOut, lun, /*cb_length=*/16u);
+    // WRITE(16) 16-byte CDB (SBC-3 §5.34):
+    //   0:     opcode 0x8A
+    //   1:     WRPROTECT/DPO/FUA (0)
+    //   2..9:  BE u64 LBA
+    //   10..13: BE u32 transfer length (num_blocks)
+    //   14:    group number (0)
+    //   15:    control (0)
+    out[15] = kScsiWrite16;
+    out[16] = 0u;
+    WriteBeU64(out + 17u, lba);
+    WriteBeU32(out + 25u, num_blocks);
+    out[29] = 0u;
+    out[30] = 0u;
+    return true;
+}
+
+bool MscBuildCbwReadCapacity16(u8* out, u32 out_size, u32 tag, u8 lun, u32 alloc_len)
+{
+    if (out == nullptr || out_size < kCbwSize || alloc_len < 12u)
+        return false;
+    CbwHeader(out, tag, alloc_len, kCbwFlagIn, lun, /*cb_length=*/16u);
+    // READ CAPACITY(16) 16-byte CDB (SBC-3 §5.16):
+    //   0:     opcode 0x9E (SERVICE ACTION IN(16))
+    //   1:     service action 0x10 (bits 4:0)
+    //   2..9:  LBA (0 when PMI=0)
+    //   10..13: BE u32 allocation length
+    //   14:    PMI (0)
+    //   15:    control (0)
+    out[15] = kScsiServiceActionIn16;
+    out[16] = kSaiReadCapacity16;
+    WriteBeU32(out + 25u, alloc_len);
+    return true;
+}
+
+bool MscBuildCbwRequestSense(u8* out, u32 out_size, u32 tag, u8 lun, u8 alloc_len, bool descriptor_format)
+{
+    if (out == nullptr || out_size < kCbwSize || alloc_len < 8u)
+        return false;
+    CbwHeader(out, tag, static_cast<u32>(alloc_len), kCbwFlagIn, lun, /*cb_length=*/6u);
+    // REQUEST SENSE 6-byte CDB (SPC-4 §6.39):
+    //   0: opcode 0x03
+    //   1: bit 0 = DESC (0 = fixed format, 1 = descriptor format)
+    //   2..3: reserved
+    //   4: allocation length
+    //   5: control
+    out[15] = kScsiRequestSense;
+    out[16] = descriptor_format ? 0x01u : 0x00u;
+    out[19] = alloc_len;
     return true;
 }
 
@@ -292,6 +424,7 @@ bool MscParseInquiryData(const u8* buf, u32 len, InquiryData* out)
 {
     if (out == nullptr)
         return false;
+#if !defined(DUETOS_HOST_TEST)
     rust::DuetosMscInquiryData r{};
     if (!rust::duetos_msc_parse_inquiry(buf, static_cast<usize>(len), &r))
     {
@@ -309,24 +442,290 @@ bool MscParseInquiryData(const u8* buf, u32 len, InquiryData* out)
     for (u32 i = 0; i < 5; ++i)
         out->product_rev[i] = static_cast<char>(r.product_rev[i]);
     return true;
+#else
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 36u)
+        return false;
+    out->peripheral_type = static_cast<u8>(buf[0] & 0x1Fu);
+    out->removable = static_cast<u8>((buf[1] >> 7u) & 0x01u);
+    out->version = static_cast<u8>(buf[2] & 0x07u);
+    TrimCopyAscii(buf + 8u, 8u, out->vendor_id, sizeof(out->vendor_id));
+    TrimCopyAscii(buf + 16u, 16u, out->product_id, sizeof(out->product_id));
+    TrimCopyAscii(buf + 32u, 4u, out->product_rev, sizeof(out->product_rev));
+    return true;
+#endif
 }
 
 bool MscParseReadCapacity10(const u8* buf, u32 len, ReadCapacity10* out)
 {
     if (out == nullptr)
         return false;
+#if !defined(DUETOS_HOST_TEST)
     rust::DuetosMscReadCapacity10 r{};
     if (!rust::duetos_msc_parse_read_capacity_10(buf, static_cast<usize>(len), &r))
         return false;
     out->last_lba = r.last_lba;
     out->block_size = r.block_size;
     return true;
+#else
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 8u)
+        return false;
+    out->last_lba = ReadBeU32(buf + 0u);
+    out->block_size = ReadBeU32(buf + 4u);
+    return true;
+#endif
+}
+
+bool MscParseReadCapacity16(const u8* buf, u32 len, ReadCapacity16* out)
+{
+    if (out == nullptr)
+        return false;
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 12u)
+        return false;
+    out->last_lba = ReadBeU64(buf + 0u);
+    out->block_size = ReadBeU32(buf + 8u);
+    if (len >= 16u)
+    {
+        out->prot_en = static_cast<u8>(buf[12] & 0x01u);
+        out->p_type = static_cast<u8>((buf[12] >> 1u) & 0x07u);
+        out->lbppbe = static_cast<u8>(buf[13] & 0x0Fu);
+        out->lbpme = (buf[14] & 0x80u) != 0u;
+        out->lbprz = (buf[14] & 0x40u) != 0u;
+        out->lowest_aligned_lba =
+            static_cast<u16>((static_cast<u16>(buf[14] & 0x3Fu) << 8u) | static_cast<u16>(buf[15]));
+    }
+    return true;
+}
+
+bool MscParseRequestSense(const u8* buf, u32 len, SenseData* out)
+{
+    if (out == nullptr)
+        return false;
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 8u)
+        return false;
+
+    const u8 code = static_cast<u8>(buf[0] & 0x7Fu);
+    if (code == kSenseRespFixedCurrent || code == kSenseRespFixedDeferred)
+    {
+        if (len < 14u)
+            return false;
+        out->format = SenseFormat::Fixed;
+        out->response_code = code;
+        out->deferred = (code == kSenseRespFixedDeferred);
+        out->valid = (buf[0] & 0x80u) != 0u;
+        out->filemark = (buf[2] & 0x80u) != 0u;
+        out->eom = (buf[2] & 0x40u) != 0u;
+        out->ili = (buf[2] & 0x20u) != 0u;
+        out->sense_key = static_cast<u8>(buf[2] & 0x0Fu);
+        out->information = ReadBeU32(buf + 3u);
+        out->additional_len = buf[7];
+        out->asc = buf[12];
+        out->ascq = buf[13];
+        return true;
+    }
+
+    if (code == kSenseRespDescCurrent || code == kSenseRespDescDeferred)
+    {
+        out->format = SenseFormat::Descriptor;
+        out->response_code = code;
+        out->deferred = (code == kSenseRespDescDeferred);
+        out->valid = false;
+        out->sense_key = static_cast<u8>(buf[1] & 0x0Fu);
+        out->asc = buf[2];
+        out->ascq = buf[3];
+        out->additional_len = buf[7];
+        return true;
+    }
+
+    return false;
+}
+
+const char* MscSenseKeyName(u8 sense_key)
+{
+    switch (sense_key & 0x0Fu)
+    {
+    case kSenseKeyNoSense:
+        return "no-sense";
+    case kSenseKeyRecoveredError:
+        return "recovered-error";
+    case kSenseKeyNotReady:
+        return "not-ready";
+    case kSenseKeyMediumError:
+        return "medium-error";
+    case kSenseKeyHardwareError:
+        return "hardware-error";
+    case kSenseKeyIllegalRequest:
+        return "illegal-request";
+    case kSenseKeyUnitAttention:
+        return "unit-attention";
+    case kSenseKeyDataProtect:
+        return "data-protect";
+    case kSenseKeyBlankCheck:
+        return "blank-check";
+    case kSenseKeyAbortedCommand:
+        return "aborted-command";
+    default:
+        return "unknown";
+    }
+}
+
+void MscBbbRecoveryInit(BbbStallRecovery* state, u8 bulk_in_ep, u8 bulk_out_ep, u32 expected_tag, u8 max_retries)
+{
+    if (state == nullptr)
+        return;
+    ByteZero(state, sizeof(*state));
+    state->step = BbbRecoveryStep::Idle;
+    state->expected_tag = expected_tag;
+    state->bulk_in_ep = bulk_in_ep;
+    state->bulk_out_ep = bulk_out_ep;
+    state->max_retries = (max_retries == 0u) ? 1u : max_retries;
+}
+
+BbbRecoveryStep MscBbbRecoveryOnEvent(BbbStallRecovery* state, BbbRecoveryEvent ev)
+{
+    if (state == nullptr)
+        return BbbRecoveryStep::Failed;
+
+    switch (ev)
+    {
+    case BbbRecoveryEvent::CswOk:
+        state->step = BbbRecoveryStep::Recovered;
+        state->needs_reset = false;
+        state->needs_sense = false;
+        return state->step;
+
+    case BbbRecoveryEvent::CswCheckCondition:
+        state->needs_sense = true;
+        state->step = BbbRecoveryStep::RequestSense;
+        return state->step;
+
+    case BbbRecoveryEvent::CswPhaseError:
+    case BbbRecoveryEvent::CswInvalidSignatureOrTag:
+        state->needs_reset = true;
+        state->step = BbbRecoveryStep::BulkOnlyMassStorageReset;
+        return state->step;
+
+    case BbbRecoveryEvent::BulkInStall:
+        if (state->step == BbbRecoveryStep::RetryCsw || state->retry_count >= state->max_retries)
+        {
+            // USB MSC BBB §5.3.3.1: second CSW stall requires Reset Recovery.
+            state->needs_reset = true;
+            state->step = BbbRecoveryStep::BulkOnlyMassStorageReset;
+        }
+        else
+        {
+            ++state->retry_count;
+            state->step = BbbRecoveryStep::ClearFeatureBulkIn;
+        }
+        return state->step;
+
+    case BbbRecoveryEvent::BulkOutStall:
+        state->needs_reset = true;
+        state->step = BbbRecoveryStep::BulkOnlyMassStorageReset;
+        return state->step;
+
+    case BbbRecoveryEvent::ClearFeatureOk:
+        ++state->stall_clears;
+        if (state->step == BbbRecoveryStep::ClearFeatureBulkIn)
+        {
+            state->step = BbbRecoveryStep::RetryCsw;
+        }
+        else if (state->step == BbbRecoveryStep::ClearFeatureBulkInAfterReset)
+        {
+            state->step = BbbRecoveryStep::ClearFeatureBulkOutAfterReset;
+        }
+        else if (state->step == BbbRecoveryStep::ClearFeatureBulkOutAfterReset)
+        {
+            state->needs_reset = false;
+            state->step = BbbRecoveryStep::Recovered;
+        }
+        else
+        {
+            state->step = BbbRecoveryStep::Failed;
+        }
+        return state->step;
+
+    case BbbRecoveryEvent::ClearFeatureFail:
+        if (state->step == BbbRecoveryStep::ClearFeatureBulkIn)
+        {
+            state->needs_reset = true;
+            state->step = BbbRecoveryStep::BulkOnlyMassStorageReset;
+        }
+        else
+        {
+            state->step = BbbRecoveryStep::Failed;
+        }
+        return state->step;
+
+    case BbbRecoveryEvent::ResetOk:
+        if (state->step == BbbRecoveryStep::BulkOnlyMassStorageReset)
+        {
+            ++state->reset_count;
+            state->step = BbbRecoveryStep::ClearFeatureBulkInAfterReset;
+        }
+        else
+        {
+            state->step = BbbRecoveryStep::Failed;
+        }
+        return state->step;
+
+    case BbbRecoveryEvent::ResetFail:
+        state->step = BbbRecoveryStep::Failed;
+        return state->step;
+
+    case BbbRecoveryEvent::SenseOk:
+        if (state->step == BbbRecoveryStep::RequestSense)
+        {
+            state->needs_sense = false;
+            state->step = BbbRecoveryStep::Recovered;
+        }
+        else
+        {
+            state->step = BbbRecoveryStep::Failed;
+        }
+        return state->step;
+
+    case BbbRecoveryEvent::SenseFail:
+        state->needs_reset = true;
+        state->step = BbbRecoveryStep::BulkOnlyMassStorageReset;
+        return state->step;
+    }
+
+    state->step = BbbRecoveryStep::Failed;
+    return state->step;
+}
+
+BbbRecoveryStep MscBbbRecoveryEvaluateCsw(BbbStallRecovery* state, const Csw& csw)
+{
+    if (state == nullptr)
+        return BbbRecoveryStep::Failed;
+    if (!csw.signature_valid || csw.tag != state->expected_tag)
+    {
+        return MscBbbRecoveryOnEvent(state, BbbRecoveryEvent::CswInvalidSignatureOrTag);
+    }
+    if (csw.status == kCswStatusPass)
+    {
+        return MscBbbRecoveryOnEvent(state, BbbRecoveryEvent::CswOk);
+    }
+    if (csw.status == kCswStatusFail)
+    {
+        return MscBbbRecoveryOnEvent(state, BbbRecoveryEvent::CswCheckCondition);
+    }
+    if (csw.status == kCswStatusPhaseError)
+    {
+        return MscBbbRecoveryOnEvent(state, BbbRecoveryEvent::CswPhaseError);
+    }
+    return MscBbbRecoveryOnEvent(state, BbbRecoveryEvent::CswInvalidSignatureOrTag);
 }
 
 bool MscParseGetConfigHeader(const u8* buf, u32 len, GetConfigHeader* out)
 {
     if (out == nullptr)
         return false;
+#if !defined(DUETOS_HOST_TEST)
     rust::DuetosMscGetConfigHeader r{};
     if (!rust::duetos_msc_parse_get_config_header(buf, static_cast<usize>(len), &r))
     {
@@ -336,12 +735,21 @@ bool MscParseGetConfigHeader(const u8* buf, u32 len, GetConfigHeader* out)
     out->data_length = r.data_length;
     out->current_profile = r.current_profile;
     return true;
+#else
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 8u)
+        return false;
+    out->data_length = ReadBeU32(buf + 0u);
+    out->current_profile = ReadBeU16(buf + 6u);
+    return true;
+#endif
 }
 
 bool MscParseReadTocHeader(const u8* buf, u32 len, ReadTocHeader* out)
 {
     if (out == nullptr)
         return false;
+#if !defined(DUETOS_HOST_TEST)
     rust::DuetosMscReadTocHeader r{};
     if (!rust::duetos_msc_parse_read_toc_header(buf, static_cast<usize>(len), &r))
     {
@@ -352,12 +760,22 @@ bool MscParseReadTocHeader(const u8* buf, u32 len, ReadTocHeader* out)
     out->first_track = r.first_track;
     out->last_track = r.last_track;
     return true;
+#else
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 4u)
+        return false;
+    out->toc_data_length = ReadBeU16(buf + 0u);
+    out->first_track = buf[2];
+    out->last_track = buf[3];
+    return true;
+#endif
 }
 
 bool MscParseDiscInformation(const u8* buf, u32 len, DiscInformation* out)
 {
     if (out == nullptr)
         return false;
+#if !defined(DUETOS_HOST_TEST)
     rust::DuetosMscDiscInformation r{};
     if (!rust::duetos_msc_parse_disc_information(buf, static_cast<usize>(len), &r))
     {
@@ -374,6 +792,21 @@ bool MscParseDiscInformation(const u8* buf, u32 len, DiscInformation* out)
     out->last_track_in_last_session_lsb = r.last_track_in_last_session_lsb;
     out->disc_type = r.disc_type;
     return true;
+#else
+    ByteZero(out, sizeof(*out));
+    if (buf == nullptr || len < 12u)
+        return false;
+    out->length = ReadBeU16(buf + 0u);
+    out->disc_status = static_cast<u8>(buf[2] & 0x03u);
+    out->state_of_last_sess = static_cast<u8>((buf[2] >> 2u) & 0x03u);
+    out->erasable = static_cast<u8>((buf[2] >> 4u) & 0x01u);
+    out->first_track_on_disc = buf[3];
+    out->num_sessions_lsb = buf[4];
+    out->first_track_in_last_session_lsb = buf[5];
+    out->last_track_in_last_session_lsb = buf[6];
+    out->disc_type = buf[8];
+    return true;
+#endif
 }
 
 const char* MscProfileTag(u16 profile)
@@ -405,9 +838,271 @@ const char* MscProfileTag(u16 profile)
     }
 }
 
+bool MscParseBbbConfig(const u8* cfg_buf, usize cfg_len, BbbPipeMap* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    ByteZero(out, sizeof(*out));
+    if (cfg_buf == nullptr || cfg_len < 9u)
+    {
+        return false;
+    }
+
+    const u8 desc_len = cfg_buf[0];
+    if (desc_len < 9u || cfg_buf[1] != uas::kDescTypeConfig)
+    {
+        return false;
+    }
+    const u16 w_total = ReadLeU16(cfg_buf + 2u);
+    if (static_cast<usize>(w_total) < static_cast<usize>(desc_len) || static_cast<usize>(w_total) > cfg_len)
+    {
+        return false;
+    }
+
+    const usize total = static_cast<usize>(w_total);
+    usize off = static_cast<usize>(desc_len);
+    bool in_bbb_iface = false;
+    BbbPipeMap cur{};
+
+    auto commit_if_complete = [&]() -> bool
+    {
+        if (in_bbb_iface && cur.bulk_in_ep != 0u && cur.bulk_in_mps != 0u && cur.bulk_out_ep != 0u &&
+            cur.bulk_out_mps != 0u)
+        {
+            *out = cur;
+            out->valid = true;
+            return true;
+        }
+        return false;
+    };
+
+    while (off < total)
+    {
+        if (off + 2u > total)
+        {
+            ByteZero(out, sizeof(*out));
+            return false;
+        }
+        const u8 b_len = cfg_buf[off];
+        const u8 b_type = cfg_buf[off + 1u];
+        if (b_len < 2u || off + static_cast<usize>(b_len) > total)
+        {
+            ByteZero(out, sizeof(*out));
+            return false;
+        }
+        const u8* d = cfg_buf + off;
+
+        if (b_type == uas::kDescTypeInterface)
+        {
+            if (b_len < 9u)
+            {
+                ByteZero(out, sizeof(*out));
+                return false;
+            }
+            if (commit_if_complete())
+            {
+                return true;
+            }
+            if (d[5] == uas::kUsbClassMsc && d[6] == uas::kUsbSubClassScsi && d[7] == uas::kUsbProtoBbb)
+            {
+                ByteZero(&cur, sizeof(cur));
+                cur.config_value = cfg_buf[5];
+                cur.interface_num = d[2];
+                cur.alt_setting = d[3];
+                in_bbb_iface = true;
+            }
+            else
+            {
+                in_bbb_iface = false;
+            }
+        }
+        else if (b_type == uas::kDescTypeEndpoint)
+        {
+            if (b_len < 7u)
+            {
+                ByteZero(out, sizeof(*out));
+                return false;
+            }
+            if (in_bbb_iface && (d[3] & 0x03u) == 0x02u)
+            {
+                const u8 ep_addr = d[2];
+                const u16 mps = ReadLeU16(d + 4u);
+                if ((ep_addr & 0x80u) != 0u)
+                {
+                    if (cur.bulk_in_ep == 0u)
+                    {
+                        cur.bulk_in_ep = ep_addr;
+                        cur.bulk_in_mps = mps;
+                    }
+                }
+                else
+                {
+                    if (cur.bulk_out_ep == 0u)
+                    {
+                        cur.bulk_out_ep = ep_addr;
+                        cur.bulk_out_mps = mps;
+                    }
+                }
+            }
+        }
+
+        off += static_cast<usize>(b_len);
+    }
+
+    if (commit_if_complete())
+    {
+        return true;
+    }
+
+    ByteZero(out, sizeof(*out));
+    return false;
+}
+
+bool MscSelectTransportProtocol(const u8* cfg_buf, usize cfg_len, MscUsbSpeed speed, MscProtocolSelection* out,
+                                bool allow_uas, u16 host_max_streams)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    ByteZero(out, sizeof(*out));
+    if (cfg_buf == nullptr || cfg_len < 9u)
+    {
+        return false;
+    }
+
+    const bool has_uas = uas::ParsePipeUsageConfig(cfg_buf, cfg_len, &out->uas_pipes);
+    const bool has_bbb = MscParseBbbConfig(cfg_buf, cfg_len, &out->bbb_pipes);
+
+    const bool speed_supports_uas =
+        (speed == MscUsbSpeed::HighSpeed || speed == MscUsbSpeed::SuperSpeed || speed == MscUsbSpeed::SuperSpeedPlus);
+    const bool uas_mps_ok = has_uas && out->uas_pipes.HasAllPipes() && out->uas_pipes.cmd_mps > 0u &&
+                            out->uas_pipes.status_mps > 0u && out->uas_pipes.data_in_mps > 0u &&
+                            out->uas_pipes.data_out_mps > 0u;
+
+    if (allow_uas && speed_supports_uas && uas_mps_ok)
+    {
+        out->protocol = MscTransportProtocol::Uas;
+        out->negotiated_streams = (speed == MscUsbSpeed::HighSpeed)
+                                      ? static_cast<u16>(1u)
+                                      : uas::UasNegotiateStreamCount(out->uas_pipes, host_max_streams);
+        out->fell_back_to_bbb = false;
+        return true;
+    }
+
+    if (has_bbb)
+    {
+        out->protocol = MscTransportProtocol::Bbb;
+        out->negotiated_streams = 0u;
+        out->fell_back_to_bbb = true;
+        return true;
+    }
+
+    out->protocol = MscTransportProtocol::None;
+    return false;
+}
+
+bool MscUasSessionInit(uas::UasTransportQueue* queue, const MscProtocolSelection& sel)
+{
+    if (queue == nullptr || sel.protocol != MscTransportProtocol::Uas || !sel.uas_pipes.valid ||
+        sel.negotiated_streams == 0u)
+    {
+        return false;
+    }
+    queue->Init(sel.negotiated_streams);
+    return true;
+}
+
+bool MscUasBuildInquiry(uas::UasTransportQueue* queue, u8 lun, u8 alloc_len, u8* out_wire, usize out_cap,
+                        usize* out_wire_len, u16* out_tag)
+{
+    if (queue == nullptr || alloc_len == 0u)
+    {
+        return false;
+    }
+    u8 cdb[6] = {};
+    cdb[0] = kScsiInquiry;
+    cdb[4] = alloc_len;
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 6u, uas::UasDataDir::DataIn,
+                                 static_cast<u32>(alloc_len), out_wire, out_cap, out_wire_len,
+                                 out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
+bool MscUasBuildReadCapacity16(uas::UasTransportQueue* queue, u8 lun, u32 alloc_len, u8* out_wire, usize out_cap,
+                               usize* out_wire_len, u16* out_tag)
+{
+    if (queue == nullptr || alloc_len < 12u)
+    {
+        return false;
+    }
+    u8 cdb[16] = {};
+    cdb[0] = kScsiServiceActionIn16;
+    cdb[1] = kSaiReadCapacity16;
+    WriteBeU32(cdb + 10u, alloc_len);
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 16u, uas::UasDataDir::DataIn, alloc_len, out_wire,
+                                 out_cap, out_wire_len, out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
+bool MscUasBuildRead16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size, u8* out_wire,
+                       usize out_cap, usize* out_wire_len, u16* out_tag)
+{
+    if (queue == nullptr || num_blocks == 0u || block_size == 0u)
+    {
+        return false;
+    }
+    const u64 data_len = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len == 0u || data_len > 0xFFFFFFFFULL)
+    {
+        return false;
+    }
+    u8 cdb[16] = {};
+    cdb[0] = kScsiRead16;
+    WriteBeU64(cdb + 2u, lba);
+    WriteBeU32(cdb + 10u, num_blocks);
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 16u, uas::UasDataDir::DataIn,
+                                 static_cast<u32>(data_len), out_wire, out_cap, out_wire_len,
+                                 out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
+bool MscUasBuildWrite16(uas::UasTransportQueue* queue, u8 lun, u64 lba, u32 num_blocks, u32 block_size,
+                        bool no_disk_write, u8* out_wire, usize out_cap, usize* out_wire_len, u16* out_tag)
+{
+    if (out_wire_len != nullptr)
+    {
+        *out_wire_len = 0u;
+    }
+    if (out_tag != nullptr)
+    {
+        *out_tag = 0u;
+    }
+    // The boot-wide no-disk-write policy is consulted here, not delegated to the
+    // caller: a caller passing `no_disk_write = false` can only add a refusal,
+    // never lift the boot policy (fail closed).
+    if (no_disk_write || ::duetos::core::BootNoDiskWrite() || queue == nullptr || num_blocks == 0u || block_size == 0u)
+    {
+        return false;
+    }
+    const u64 data_len = static_cast<u64>(num_blocks) * static_cast<u64>(block_size);
+    if (data_len == 0u || data_len > 0xFFFFFFFFULL)
+    {
+        return false;
+    }
+    u8 cdb[16] = {};
+    cdb[0] = kScsiWrite16;
+    WriteBeU64(cdb + 2u, lba);
+    WriteBeU32(cdb + 10u, num_blocks);
+    return queue->EnqueueCommand(uas::UasEncodeSimpleLun(lun), cdb, 16u, uas::UasDataDir::DataOut,
+                                 static_cast<u32>(data_len), out_wire, out_cap, out_wire_len,
+                                 out_tag) == uas::UasEnqueueStatus::Ok;
+}
+
 // ---------------------------------------------------------------
 // Self-test.
 // ---------------------------------------------------------------
+
+#if !defined(DUETOS_HOST_TEST)
 
 namespace
 {
@@ -634,7 +1329,8 @@ void MscSelfTest()
 
     // READ DISC INFORMATION parse — finalised pressed CD-ROM.
     //   length=32, byte2=0x0E (status=2 finalised, last_sess=3 complete, erasable=0)
-    //   first_track_on_disc=1, num_sessions_lsb=1, first/last track in last session=1/N, disc_type=0x00 (CD-DA / CD-ROM).
+    //   first_track_on_disc=1, num_sessions_lsb=1, first/last track in last session=1/N,
+    //   disc_type=0x00 (CD-DA / CD-ROM).
     {
         u8 di[12] = {};
         di[0] = 0;
@@ -674,7 +1370,55 @@ void MscSelfTest()
     ExpectStr(MscProfileTag(kProfileBdRom), "bd-rom", "tag BD-ROM");
     ExpectStr(MscProfileTag(0xFFFFu), "?", "tag unknown");
 
-    arch::SerialWrite("[msc-selftest] PASS (CBW build + CSW parse + INQUIRY + READ CAPACITY + MMC/optical)\n");
+    // Wave 23: READ(16) / WRITE(16) / READ CAPACITY(16) / REQUEST SENSE / BBB recovery.
+    {
+        u8 cbw[kCbwSize] = {};
+        const u64 big_lba = 0x0000000180001234ULL;
+        ExpectEq(u64(MscBuildCbwRead16(cbw, sizeof(cbw), 0x11u, 0u, big_lba, 8u, 512u)), 1u, "R16 build");
+        ExpectEq(cbw[15], kScsiRead16, "R16 opcode");
+        ExpectEq(ReadBeU64(cbw + 17u), big_lba, "R16 LBA");
+        ExpectEq(ReadBeU32(cbw + 25u), 8u, "R16 blocks");
+
+        ExpectEq(u64(MscBuildCbwWrite16(cbw, sizeof(cbw), 0x12u, 0u, big_lba, 4u, 512u)), 1u, "W16 build");
+        ExpectEq(cbw[12], kCbwFlagOut, "W16 dir OUT");
+        ExpectEq(cbw[15], kScsiWrite16, "W16 opcode");
+
+        ExpectEq(u64(MscBuildCbwReadCapacity16(cbw, sizeof(cbw), 0x13u, 0u, 32u)), 1u, "RC16 build");
+        ExpectEq(cbw[15], kScsiServiceActionIn16, "RC16 opcode");
+        ExpectEq(cbw[16], kSaiReadCapacity16, "RC16 SA");
+
+        u8 rc16_raw[32] = {};
+        WriteBeU64(rc16_raw, 0x00000003FFFFFFFFULL);
+        WriteBeU32(rc16_raw + 8u, 4096u);
+        ReadCapacity16 rc16{};
+        ExpectEq(u64(MscParseReadCapacity16(rc16_raw, sizeof(rc16_raw), &rc16)), 1u, "RC16 parse");
+        ExpectEq(rc16.last_lba, 0x00000003FFFFFFFFULL, "RC16 last_lba");
+        ExpectEq(rc16.block_size, 4096u, "RC16 block_size");
+
+        u8 sense_raw[18] = {};
+        sense_raw[0] = 0xF0u; // valid + fixed current (0x70)
+        sense_raw[2] = kSenseKeyUnitAttention;
+        sense_raw[7] = 10u;
+        sense_raw[12] = 0x28u; // Not ready to ready change
+        sense_raw[13] = 0x00u;
+        SenseData sd{};
+        ExpectEq(u64(MscParseRequestSense(sense_raw, sizeof(sense_raw), &sd)), 1u, "REQUEST SENSE parse");
+        ExpectEq(sd.sense_key, kSenseKeyUnitAttention, "sense key UA");
+        ExpectEq(sd.asc, 0x28u, "sense ASC");
+
+        BbbStallRecovery rec{};
+        MscBbbRecoveryInit(&rec, 0x81u, 0x02u, 0x55u, 2u);
+        ExpectEq(static_cast<u64>(MscBbbRecoveryOnEvent(&rec, BbbRecoveryEvent::BulkInStall)),
+                 static_cast<u64>(BbbRecoveryStep::ClearFeatureBulkIn), "BBB stall -> ClearFeature");
+    }
+
+    arch::SerialWrite("[msc-selftest] PASS (CBW build + CSW parse + INQUIRY + RC10/16 + R/W16 + SENSE + MMC)\n");
 }
+
+#else
+
+void MscSelfTest() {}
+
+#endif
 
 } // namespace duetos::drivers::usb::msc

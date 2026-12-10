@@ -52,19 +52,47 @@ struct IoApic
 constinit IoApic g_ioapics[acpi::kMaxIoapics]{};
 constinit u64 g_ioapic_count = 0;
 
+// Interrupt-remapping translator (IoApicSetRteRemapHook). nullptr = program
+// compatibility-format entries as-is.
+constinit IoApicRteRemapHook g_rte_remap_hook = nullptr;
+// Original entries of pins converted by IoApicSetRteRemapHook, kept only for
+// the duration of one conversion so a refusal can restore them (8 KiB .bss
+// instead of a kernel-stack array; boot-time, serialised by the caller).
+constexpr u32 kMaxRedirPerIoapic = 256; // MaxRedirEntry is an 8-bit field
+constinit u64 g_remap_saved_rte[acpi::kMaxIoapics][kMaxRedirPerIoapic]{};
+constexpr u32 kMinRoutableVector = 0x10; // vectors 0..15 are never routed
+
 [[noreturn]] void PanicIoApic(const char* message)
 {
     core::Panic("arch/ioapic", message);
 }
 
+#if defined(DUETOS_HOST_TEST)
+// Host tests model the IOREGSEL / IOWIN indirection (a plain array cannot).
+// nullptr = touch `mmio` directly, as on hardware.
+constinit u32 (*g_host_reg_read)(u8 ioapic_id, u32 reg) = nullptr;
+constinit void (*g_host_reg_write)(u8 ioapic_id, u32 reg, u32 value) = nullptr;
+#endif
+
 u32 IoApicRead(const IoApic& io, u32 reg)
 {
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_reg_read != nullptr)
+        return g_host_reg_read(io.id, reg);
+#endif
     io.mmio[kIoApicRegSelOffset / sizeof(u32)] = reg;
     return io.mmio[kIoApicRegWinOffset / sizeof(u32)];
 }
 
 void IoApicWrite(IoApic& io, u32 reg, u32 value)
 {
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_reg_write != nullptr)
+    {
+        g_host_reg_write(io.id, reg, value);
+        return;
+    }
+#endif
     io.mmio[kIoApicRegSelOffset / sizeof(u32)] = reg;
     io.mmio[kIoApicRegWinOffset / sizeof(u32)] = value;
 }
@@ -201,6 +229,15 @@ void IoApicResetForHostTest()
         g_ioapics[i] = {};
     }
     g_ioapic_count = 0;
+    g_rte_remap_hook = nullptr;
+    g_host_reg_read = nullptr;
+    g_host_reg_write = nullptr;
+}
+
+void IoApicSetHostRegModelForTest(u32 (*rd)(u8, u32), void (*wr)(u8, u32, u32))
+{
+    g_host_reg_read = rd;
+    g_host_reg_write = wr;
 }
 #endif
 
@@ -233,10 +270,26 @@ void IoApicRoute(u32 gsi, u8 vector, u8 lapic_id, u8 isa_irq)
     const u64 value = (static_cast<u64>(high) << 32) | low;
 
     // Mask briefly while rewriting to ensure no IRQ is delivered with
-    // a half-updated destination.
+    // a half-updated destination. With interrupt remapping, the hook
+    // programs + invalidates the remap-table entry while the pin is masked
+    // (mask -> program -> unmask); a refusal leaves the pin masked.
     const u32 entry = gsi - io->gsi_base;
     WriteRedir(*io, entry, static_cast<u64>(kRedirLowMask));
-    WriteRedir(*io, entry, value);
+    u64 to_write = value;
+    if (g_rte_remap_hook != nullptr)
+    {
+        u64 remapped = 0;
+        if (!g_rte_remap_hook(io->id, entry, value, &remapped))
+        {
+            core::LogWithValue(core::LogLevel::Warn, "arch/ioapic", "remap hook refused route; pin left masked, gsi",
+                               gsi);
+            return;
+        }
+        // Mask / trigger / polarity stay the layer's: `value` is unmasked
+        // here on purpose (this is the route), everything else is the hook's.
+        to_write = IoApicMergeRemappedRte(value, remapped);
+    }
+    WriteRedir(*io, entry, to_write);
 
     // Diagnostic (Debug-gated, kept per the keep-it/gate-it discipline):
     // read the entry back so a debug-build serial capture proves whether
@@ -247,8 +300,75 @@ void IoApicRoute(u32 gsi, u8 vector, u8 lapic_id, u8 isa_irq)
     const u64 readback = ReadRedir(*io, entry);
     core::LogWithValue(core::LogLevel::Debug, "arch/ioapic", "route gsi", gsi);
     core::LogWithValue(core::LogLevel::Debug, "arch/ioapic", "  vector", vector);
-    core::LogWithValue(core::LogLevel::Debug, "arch/ioapic", "  wrote", value);
+    core::LogWithValue(core::LogLevel::Debug, "arch/ioapic", "  wrote", to_write);
     core::LogWithValue(core::LogLevel::Debug, "arch/ioapic", "  readback", readback);
+}
+
+bool IoApicSetRteRemapHook(IoApicRteRemapHook hook)
+{
+    if (hook == nullptr)
+    {
+        g_rte_remap_hook = nullptr;
+        return true;
+    }
+
+    // Convert already-routed pins. `done` counts converted pins in
+    // (ioapic, pin) order so a refusal can restore exactly those.
+    bool ok = true;
+    u64 fail_io = 0;
+    u32 fail_pin = 0;
+    for (u64 i = 0; i < g_ioapic_count && ok; ++i)
+    {
+        IoApic& io = g_ioapics[i];
+        if (io.mmio == nullptr)
+            continue;
+        const u32 pins = io.redir_count < kMaxRedirPerIoapic ? io.redir_count : kMaxRedirPerIoapic;
+        for (u32 e = 0; e < pins; ++e)
+        {
+            const u64 old = ReadRedir(io, e);
+            g_remap_saved_rte[i][e] = old;
+            if ((old & 0xFFu) < kMinRoutableVector)
+                continue;
+            WriteRedir(io, e, old | static_cast<u64>(kRedirLowMask));
+            u64 converted = 0;
+            if (!hook(io.id, e, old, &converted))
+            {
+                ok = false;
+                fail_io = i;
+                fail_pin = e;
+                break;
+            }
+            // Never let the translation change the pin's mask state (a
+            // deliberately masked pin stays masked) or its trigger / polarity.
+            WriteRedir(io, e, IoApicMergeRemappedRte(old, converted));
+        }
+    }
+
+    if (!ok)
+    {
+        // Restore every entry visited so far, including the refused pin.
+        for (u64 i = 0; i <= fail_io; ++i)
+        {
+            IoApic& io = g_ioapics[i];
+            if (io.mmio == nullptr)
+                continue;
+            const u32 pins = io.redir_count < kMaxRedirPerIoapic ? io.redir_count : kMaxRedirPerIoapic;
+            const u32 last = (i == fail_io) ? fail_pin + 1 : pins;
+            for (u32 e = 0; e < last; ++e)
+            {
+                if ((g_remap_saved_rte[i][e] & 0xFFu) < kMinRoutableVector)
+                    continue;
+                WriteRedir(io, e, g_remap_saved_rte[i][e] | static_cast<u64>(kRedirLowMask));
+                WriteRedir(io, e, g_remap_saved_rte[i][e]);
+            }
+        }
+        core::LogWithValue(core::LogLevel::Warn, "arch/ioapic", "remap hook refused an existing route; restored, pin",
+                           fail_pin);
+        return false;
+    }
+
+    g_rte_remap_hook = hook;
+    return true;
 }
 
 void IoApicMask(u32 gsi)

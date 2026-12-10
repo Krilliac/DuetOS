@@ -33,14 +33,34 @@ enum class TabAccent : duetos::u8
     Doc = 1,
 };
 
-// GAP: live favicon fetch — until then the accent tints a placeholder chip.
+// Compact 16x16 BGRA (0xAARRGGBB; alpha in high byte) favicon bitmap per tab.
+// When `valid == false` (offline, unavailable, or decode failed), the tab strip
+// gracefully falls back to the dual-accent chip.
+constexpr duetos::u32 kTabFaviconDim = 16;
+constexpr duetos::u32 kTabFaviconPixels = kTabFaviconDim * kTabFaviconDim;
+
+struct TabFavicon
+{
+    duetos::u32 pixels[kTabFaviconPixels] = {};
+    bool valid = false;
+
+    void Clear()
+    {
+        valid = false;
+        for (duetos::u32 i = 0; i < kTabFaviconPixels; ++i)
+            pixels[i] = 0u;
+    }
+};
+
 struct Tab
 {
+    duetos::u32 id = 0; // monotonic tab ID assigned by TabStrip::AddTab
     char url[kTabUrlCap] = {};
     char title[kTabTitleCap] = {};
     TabAccent accent = TabAccent::Native;
     duetos::i32 scrollY = 0;
     bool live = false; // is this tab's page currently rendered?
+    TabFavicon favicon{};
 };
 
 enum class TabHitKind : duetos::u8
@@ -65,6 +85,7 @@ struct TabStrip
     duetos::u32 count = 0;
     duetos::u32 active = 0;
     duetos::u32 scrollOffset = 0; // first visible tab index when overflowing
+    duetos::u32 nextTabId = 1;    // monotonic per-tab handle generator
 
     // Append a tab; becomes active. Returns the new index, or `count` (no-op)
     // when full. A null/empty url is allowed (a new-tab/start-page tab).
@@ -78,6 +99,11 @@ struct TabStrip
     duetos::u32 CycleActive(bool reverse = false);
     // Update tab i's url/title/accent in place (no-op if out of range).
     void SetTabMeta(duetos::u32 i, const char* url, const char* title, TabAccent accent);
+    // Stable ID of the active tab (0 if empty).
+    duetos::u32 ActiveTabId() const { return (count > 0 && active < count) ? tabs[active].id : 0u; }
+    // Install or clear tab i's 16x16 favicon bitmap (no-op if out of range).
+    void SetTabFavicon(duetos::u32 i, const TabFavicon& icon);
+    void ClearTabFavicon(duetos::u32 i);
 
     // Overflow & horizontal scroll math (safe for arbitrary narrow strip widths).
     bool HasOverflow(const Rect& strip) const;

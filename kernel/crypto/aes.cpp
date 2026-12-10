@@ -65,7 +65,7 @@ const u8 kRcon[11] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B
 // x^8 + x^4 + x^3 + x + 1 (0x11B).
 u8 XTime(u8 b)
 {
-    return static_cast<u8>((b << 1) ^ (((b >> 7) & 1u) * 0x1Bu));
+    return static_cast<u8>((static_cast<u32>(b) << 1) ^ (((static_cast<u32>(b) >> 7) & 1u) * 0x1Bu));
 }
 
 // b * 09 = b * 8 + b

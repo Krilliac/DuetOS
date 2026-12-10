@@ -67,6 +67,9 @@ void ResetHidInterfaceRecord(HidInterfaceRecord& iface)
     iface.ep_max_packet = 0;
     iface.ep_interval = 0;
     iface.report_desc_length = 0;
+    iface.out_ep_addr = 0;
+    iface.out_ep_max_packet = 0;
+    iface.out_ep_interval = 0;
     iface.bound = false;
 }
 
@@ -300,6 +303,58 @@ constexpr u8 kCompositeGamepadThenKeyboardConfigDescriptor[] = {
     0x0A,                   // bInterval
 };
 
+// Report-protocol gamepad with BOTH an interrupt-IN endpoint (input
+// reports, EP1 IN) and an interrupt-OUT endpoint (rumble / output
+// reports, EP2 OUT) -- the Xbox-360-style wired pad shape. The parser
+// must capture the OUT endpoint alongside the IN one.
+//
+// wTotalLength = 9 (config) + 9 (iface) + 9 (HID) + 7 + 7 = 41 = 0x29.
+constexpr u8 kGamepadWithInterruptOutConfigDescriptor[] = {
+    0x09,
+    kDescTypeConfig,
+    0x29,
+    0x00,
+    0x01,
+    0x01,
+    0x00,
+    0xA0,
+    0x32,
+    0x09,
+    kDescTypeInterface,
+    0x00,
+    0x00,
+    0x02,
+    kIfaceClassHid,
+    0x00,
+    0x00,
+    0x00,
+    0x09,
+    kDescTypeHid,
+    0x11,
+    0x01,
+    0x00,
+    0x01,
+    kDescTypeReport,
+    0x60,
+    0x00,
+    // Endpoint 1 IN (interrupt).
+    0x07,
+    kDescTypeEndpoint,
+    0x81,
+    kEpAttrTypeInterrupt,
+    0x20,
+    0x00,
+    0x08,
+    // Endpoint 2 OUT (interrupt).
+    0x07,
+    kDescTypeEndpoint,
+    0x02,
+    kEpAttrTypeInterrupt,
+    0x40,
+    0x00,
+    0x04,
+};
+
 } // namespace
 
 // Walk a USB Configuration descriptor collecting EVERY HID interface
@@ -400,9 +455,8 @@ bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port)
                 }
                 else
                 {
-                    // GAP: HID interfaces past kMaxHidInterfacesPerPort are
-                    // counted and logged, not bound — revisit if hardware
-                    // shows up with more than four HID interfaces per device.
+                    // HID interfaces past kMaxHidInterfacesPerPort are
+                    // counted and logged, never silently dropped or overrun.
                     ++port.hid_ifaces_dropped;
                 }
             }
@@ -411,31 +465,47 @@ bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port)
         {
             CaptureHidReportDescriptorLength(buf + off, dlen, port.hid_ifaces[cur]);
         }
-        else if (cur != kNoIface && dtype == kDescTypeEndpoint && dlen >= 7 && port.hid_ifaces[cur].ep_addr == 0)
+        else if (cur != kNoIface && dtype == kDescTypeEndpoint && dlen >= 7)
         {
             const u8 bEndpointAddress = buf[off + 2];
             const u8 bmAttributes = buf[off + 3];
             const u16 wMaxPacketSize = u16(u16(buf[off + 4]) | u16(u16(buf[off + 5]) << 8));
+            const u16 sanitizedMps = XhciSanitizeInterruptMaxPacket(wMaxPacketSize);
             const u8 bInterval = buf[off + 6];
-            if ((bmAttributes & kEpAttrTypeMask) == kEpAttrTypeInterrupt && (bEndpointAddress & kEpAddrDirIn))
+            HidInterfaceRecord& rec = port.hid_ifaces[cur];
+            if ((bmAttributes & kEpAttrTypeMask) == kEpAttrTypeInterrupt && sanitizedMps != 0u)
             {
-                HidInterfaceRecord& rec = port.hid_ifaces[cur];
-                rec.ep_addr = bEndpointAddress;
-                rec.ep_max_packet = wMaxPacketSize & 0x7FF;
-                rec.ep_interval = bInterval;
+                if ((bEndpointAddress & kEpAddrDirIn) != 0)
+                {
+                    // First interrupt-IN endpoint feeds input reports.
+                    if (rec.ep_addr == 0)
+                    {
+                        rec.ep_addr = bEndpointAddress;
+                        rec.ep_max_packet = sanitizedMps;
+                        rec.ep_interval = bInterval;
+                    }
+                }
+                else if ((bEndpointAddress & 0x0Fu) != 0 && rec.out_ep_addr == 0)
+                {
+                    // First interrupt-OUT endpoint carries output
+                    // (rumble) reports; absent => SET_REPORT on EP0.
+                    rec.out_ep_addr = bEndpointAddress;
+                    rec.out_ep_max_packet = sanitizedMps;
+                    rec.out_ep_interval = bInterval;
+                }
             }
         }
         off += dlen;
     }
 
-    // Drop interfaces that never produced an interrupt-IN endpoint.
+    // Drop interfaces that never produced a valid interrupt-IN endpoint.
     // They cannot be polled, and keeping them would let the aggregate
     // flags below advertise a keyboard the bring-up path would then
-    // try to configure against DCI 0.
+    // try to configure against DCI 0 or zero MPS.
     u8 keep = 0;
     for (u8 i = 0; i < port.hid_iface_count; ++i)
     {
-        if (port.hid_ifaces[i].ep_addr == 0)
+        if (port.hid_ifaces[i].ep_addr == 0 || port.hid_ifaces[i].ep_max_packet == 0)
             continue;
         if (keep != i)
             port.hid_ifaces[keep] = port.hid_ifaces[i];
@@ -463,6 +533,157 @@ bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port)
         }
     }
     return port.hid_iface_count > 0;
+}
+
+bool ParseConfigForMscBulk(const u8* buf, u32 len, PortRecord& port)
+{
+    port.msc_present = false;
+    port.msc_iface_num = 0;
+    port.msc_bulk_in_ep = 0;
+    port.msc_bulk_in_mps = 0;
+    port.msc_bulk_out_ep = 0;
+    port.msc_bulk_out_mps = 0;
+
+    if (buf == nullptr || len < kConfigDescriptorHeaderBytes)
+        return false;
+
+    u32 off = buf[0];
+    if (off < kConfigDescriptorHeaderBytes || off > len)
+        return false;
+
+    bool in_msc_iface = false;
+    u8 iface_num = 0;
+    u8 bulk_in_ep = 0;
+    u16 bulk_in_mps = 0;
+    u8 bulk_out_ep = 0;
+    u16 bulk_out_mps = 0;
+
+    while (off + 2u <= len)
+    {
+        const u8 dlen = buf[off];
+        if (dlen < 2u || off + dlen > len)
+            break;
+        const u8 dtype = buf[off + 1u];
+        if (dtype == kDescTypeInterface && dlen >= 9u)
+        {
+            if (in_msc_iface && bulk_in_ep != 0u && bulk_out_ep != 0u)
+                break;
+            const u8 bInterfaceNumber = buf[off + 2u];
+            const u8 bAlternateSetting = buf[off + 3u];
+            const u8 bInterfaceClass = buf[off + 5u];
+            const u8 bInterfaceSubClass = buf[off + 6u];
+            const u8 bInterfaceProtocol = buf[off + 7u];
+            in_msc_iface = (bAlternateSetting == 0u && bInterfaceClass == kIfaceClassMsc &&
+                            bInterfaceSubClass == kIfaceSubclassScsi && bInterfaceProtocol == kIfaceProtocolBbb);
+            if (in_msc_iface)
+            {
+                iface_num = bInterfaceNumber;
+                bulk_in_ep = 0;
+                bulk_in_mps = 0;
+                bulk_out_ep = 0;
+                bulk_out_mps = 0;
+            }
+        }
+        else if (in_msc_iface && dtype == kDescTypeEndpoint && dlen >= 7u)
+        {
+            const u8 ep_addr = buf[off + 2u];
+            const u8 ep_attr = buf[off + 3u];
+            const u16 raw_mps = static_cast<u16>(static_cast<u16>(buf[off + 4u]) |
+                                                 static_cast<u16>(static_cast<u16>(buf[off + 5u]) << 8));
+            const u16 mps = static_cast<u16>(raw_mps & 0x07FFu);
+            if ((ep_attr & kEpAttrTypeMask) == kEpAttrTypeBulk && mps != 0u)
+            {
+                if ((ep_addr & kEpAddrDirIn) != 0u)
+                {
+                    if (bulk_in_ep == 0u)
+                    {
+                        bulk_in_ep = ep_addr;
+                        bulk_in_mps = mps;
+                    }
+                }
+                else if ((ep_addr & 0x0Fu) != 0u)
+                {
+                    if (bulk_out_ep == 0u)
+                    {
+                        bulk_out_ep = ep_addr;
+                        bulk_out_mps = mps;
+                    }
+                }
+            }
+        }
+        off += dlen;
+    }
+
+    if (bulk_in_ep != 0u && bulk_out_ep != 0u)
+    {
+        port.msc_present = true;
+        port.msc_iface_num = iface_num;
+        port.msc_bulk_in_ep = bulk_in_ep;
+        port.msc_bulk_in_mps = bulk_in_mps;
+        port.msc_bulk_out_ep = bulk_out_ep;
+        port.msc_bulk_out_mps = bulk_out_mps;
+        return true;
+    }
+    return false;
+}
+
+bool ParseConfigForHubInterruptIn(const u8* buf, u32 len, u8* out_config_val, u8* out_ep_addr, u16* out_mps,
+                                  u8* out_interval)
+{
+    if (out_config_val != nullptr)
+        *out_config_val = 1u;
+    if (out_ep_addr != nullptr)
+        *out_ep_addr = 0u;
+    if (out_mps != nullptr)
+        *out_mps = 0u;
+    if (out_interval != nullptr)
+        *out_interval = 0u;
+
+    if (buf == nullptr || len < kConfigDescriptorHeaderBytes)
+        return false;
+
+    u32 off = buf[0];
+    if (off < kConfigDescriptorHeaderBytes || off > len)
+        return false;
+
+    if (out_config_val != nullptr)
+        *out_config_val = buf[5];
+
+    bool in_hub_iface = false;
+    while (off + 2u <= len)
+    {
+        const u8 dlen = buf[off];
+        if (dlen < 2u || off + dlen > len)
+            break;
+        const u8 dtype = buf[off + 1u];
+        if (dtype == kDescTypeInterface && dlen >= 9u)
+        {
+            const u8 bAlternateSetting = buf[off + 3u];
+            const u8 bInterfaceClass = buf[off + 5u];
+            in_hub_iface = (bAlternateSetting == 0u && bInterfaceClass == kIfaceClassHub);
+        }
+        else if (in_hub_iface && dtype == kDescTypeEndpoint && dlen >= 7u)
+        {
+            const u8 ep_addr = buf[off + 2u];
+            const u8 ep_attr = buf[off + 3u];
+            const u16 raw_mps = static_cast<u16>(static_cast<u16>(buf[off + 4u]) |
+                                                 static_cast<u16>(static_cast<u16>(buf[off + 5u]) << 8));
+            const u16 mps = XhciSanitizeInterruptMaxPacket(raw_mps);
+            const u8 interval = buf[off + 6u];
+            if ((ep_attr & kEpAttrTypeMask) == kEpAttrTypeInterrupt && (ep_addr & kEpAddrDirIn) != 0u && mps != 0u)
+            {
+                if (out_ep_addr != nullptr)
+                    *out_ep_addr = ep_addr;
+                if (out_mps != nullptr)
+                    *out_mps = mps;
+                if (out_interval != nullptr)
+                    *out_interval = interval;
+                return true;
+            }
+        }
+        off += dlen;
+    }
+    return true;
 }
 
 void XhciDescriptorSelfTest()
@@ -547,6 +768,21 @@ void XhciDescriptorSelfTest()
         ExpectEq(u32(port.hid_ifaces[0].ep_max_packet), 0x20, "gamepad max_packet");
         ExpectEq(u32(port.hid_ifaces[0].ep_interval), 8, "gamepad interval");
         ExpectEq(u32(port.hid_ifaces[0].report_desc_length), 0x60, "gamepad report len");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_addr), 0, "gamepad without OUT endpoint has none");
+    }
+
+    {
+        PortRecord port{};
+        const bool ok = ParseConfigForHidBoot(kGamepadWithInterruptOutConfigDescriptor,
+                                              sizeof(kGamepadWithInterruptOutConfigDescriptor), port);
+        ExpectEq(u32(ok), 1, "gamepad+OUT parse_ok");
+        ExpectEq(u32(port.hid_iface_count), 1, "gamepad+OUT iface count");
+        ExpectEq(u32(port.hid_gamepad), 1, "gamepad+OUT candidate flag");
+        ExpectEq(u32(port.hid_ifaces[0].ep_addr), 0x81, "gamepad+OUT IN endpoint kept");
+        ExpectEq(u32(port.hid_ifaces[0].ep_max_packet), 0x20, "gamepad+OUT IN max_packet");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_addr), 0x02, "gamepad+OUT interrupt-OUT endpoint captured");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_max_packet), 0x40, "gamepad+OUT OUT max_packet");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_interval), 0x04, "gamepad+OUT OUT interval");
     }
 
     arch::SerialWrite(

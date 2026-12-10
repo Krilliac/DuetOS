@@ -95,7 +95,12 @@ list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^rust/(target|cargo-targ
 # does not yet build into a runnable kernel. Exclude from the
 # x86_64 kernel image; the assemble-verify rule below proves the
 # files are valid AArch64 without trying to link a kernel.
-list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/")
+list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/.*\\.S$")
+# AArch64 hardware layer (kernel/arch/aarch64/hw/): inline-asm / MMIO TUs
+# that only the aarch64 kernel target (kernel/arch/aarch64/CMakeLists.txt)
+# builds. The portable-contract TUs one level up (gicv3.cpp, mmu_arm64.cpp,
+# ...) stay in this glob as before.
+list(FILTER DUETOS_KERNEL_SHARED_SOURCES EXCLUDE REGEX "^arch/aarch64/hw/")
 
 # security/stack_canary.cpp provides __stack_chk_fail and the
 # RandomizeStackCanary helper. The latter updates the cookie at
@@ -795,6 +800,46 @@ else()
 endif()
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_PE32_WINDOW_HEADER}")
 
+# pe32_seh.exe — freestanding i386 (PE32) end-to-end SEH3 + SEH4 + HW-fault test.
+# Imports from ntdll.dll (KiUserExceptionDispatcher, RtlRaiseException,
+# NtRaiseException, NtContinue, ZwContinue, RtlUnwind, RtlCaptureContext) and
+# kernel32.dll (RaiseException, RtlUnwind, GetProcAddress), and validates both
+# vcruntime140_32.dll and msvcrt_32.dll _except_handler3 / _except_handler4_common
+# plus real kernel #PF / #DE delivery via Win32DeliverException.
+set(DUETOS_PE32_SEH_SRC "${CMAKE_SOURCE_DIR}/userland/apps/pe32_seh/pe32_seh.c")
+set(DUETOS_PE32_SEH_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe32_seh.exe")
+set(DUETOS_PE32_SEH_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_seh_pe.h")
+if(MINGW_W64_I686_GCC)
+    add_custom_command(
+        OUTPUT "${DUETOS_PE32_SEH_EXE}"
+        COMMAND "${MINGW_W64_I686_GCC}"
+                -nostdlib -ffreestanding -fno-stack-protector -mno-stack-arg-probe
+                -e _mainCRTStartup -Wl,--subsystem,console -Wl,--entry,_mainCRTStartup
+                -o "${DUETOS_PE32_SEH_EXE}" "${DUETOS_PE32_SEH_SRC}"
+                -lntdll -lkernel32
+        DEPENDS "${DUETOS_PE32_SEH_SRC}"
+        COMMENT "Cross-compiling pe32_seh.exe (i386 PE32 SEH3/SEH4/fault dispatch test)"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${DUETOS_PE32_SEH_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
+                "${DUETOS_PE32_SEH_EXE}" "${DUETOS_PE32_SEH_HEADER}"
+                kBinPe32SehBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_PE32_SEH_EXE}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding pe32_seh PE"
+        VERBATIM)
+else()
+    add_custom_command(
+        OUTPUT "${DUETOS_PE32_SEH_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                "${DUETOS_PE32_SEH_HEADER}"
+                kBinPe32SehBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Emitting pe32_seh PE stub (i686 mingw absent)"
+        VERBATIM)
+endif()
+list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_PE32_SEH_HEADER}")
+
 # rsrc_pe.exe — PE32 test for the `.rsrc` rung: loads strings and binary
 # resources out of its OWN embedded resource section. windres compiles
 # rsrc_pe.rc into a genuine Windows-toolchain resource tree, which is the
@@ -1321,6 +1366,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
         ${_kernel32_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
     COMMENT "Compiling + embedding kernel32_32.dll (i386 PE32 companion)")
 
@@ -1335,6 +1381,7 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/chkstk.S"
     COMMENT "Compiling + embedding msvcrt_32.dll (i386 PE32 companion)")
 
@@ -1367,13 +1414,32 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated_${name}_32_dll.h")
     set(_extra_32_deps "")
     if("${name}" STREQUAL "user32")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/user32/user32_wsprintf_core.h")
+        # user32_32 compiles in the 64-bit user32 pure cores (wsprintf, case
+        # map, SPI store), the kernel32_32 path helpers and the PE resource
+        # walker.
+        file(GLOB _user32_core_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/libs/user32/*.h")
+        list(APPEND _extra_32_deps ${_user32_core_hdrs}
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32_paths.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_resources.h")
     elseif("${name}" STREQUAL "gdi32")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h")
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
+    elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+    elseif("${name}" STREQUAL "advapi32")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h")
+    elseif("${name}" STREQUAL "ole32")
+        # ole32_32's DCOM client compiles the rpcrt4_32 NDR / connection /
+        # socket headers into its own TU.
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/rpcrt4_32/rpcrt4_32_ndr.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/rpcrt4_32/rpcrt4_32_conn.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/rpcrt4_32/rpcrt4_32_sock.h")
     endif()
     add_custom_command(
         OUTPUT "${_hdr}"
@@ -1409,11 +1475,13 @@ duetos_embed_32bit_stub_dll(ucrtbase     0x10260000 kBinUcrtbase_32DllBytes)
 duetos_embed_32bit_stub_dll(steam_api    0x102A0000 kBinSteamApi_32DllBytes)
 duetos_embed_32bit_stub_dll(imm32        0x102C0000 kBinImm32_32DllBytes)
 duetos_embed_32bit_stub_dll(wininet      0x102E0000 kBinWininet_32DllBytes)
+duetos_embed_32bit_stub_dll(rpcrt4       0x10300000 kBinRpcrt4_32DllBytes)
 
 duetos_embed_blob(generated_vcruntime140_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-vcruntime140-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/vcruntime140.c"
     EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/cxx_rethrow.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/chkstk.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/guard_icall.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/cxx_throw.S"
@@ -1424,7 +1492,9 @@ duetos_embed_blob(generated_vcruntime140_dll.h
 duetos_embed_blob(generated_msvcrt_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msvcrt-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt.c"
-    COMMENT "Compiling + embedding msvcrt.dll (string intrinsics retirement)")
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_exc.h"
+    COMMENT "Compiling + embedding msvcrt.dll (string intrinsics, CRT locks, std::exception)")
 
 duetos_embed_blob(generated_ntdll_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-ntdll-dll.sh"
@@ -1492,7 +1562,9 @@ duetos_embed_blob(generated_kernelbase_dll.h
 duetos_embed_blob(generated_advapi32_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-advapi32-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/advapi32/advapi32.c"
-    COMMENT "Compiling + embedding advapi32.dll (Reg* / token / GetUserName / RtlGenRandom)")
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
+    COMMENT "Compiling + embedding advapi32.dll (Reg* / token / ACL-SDDL / ETW / GetUserName / RtlGenRandom)")
 
 duetos_embed_blob(generated_ucrtbase_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-ucrtbase-dll.sh"
@@ -1528,13 +1600,28 @@ macro(duetos_stub_dll name base_va exports)
     elseif("${name}" STREQUAL "d3dcompiler_47")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/d3dcompiler/d3dcompiler.c"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
     elseif("${name}" MATCHES "^(d3d9|d3d11|d3d12|d2d1)$")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h")
-    elseif("${name}" MATCHES "^(dxgi|d3dcompiler|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
+    elseif("${name}" STREQUAL "d3dcompiler")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
+    elseif("${name}" MATCHES "^(dxgi|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+    elseif("${name}" STREQUAL "user32")
+        # user32.c includes its pure cores (dialog focus/font, case map, SPI,
+        # keyboard layout, scroll, wsprintf) from the same directory.
+        file(GLOB _user32_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/libs/user32/*.h")
+        list(APPEND _extra_stub_deps ${_user32_hdrs})
+    elseif("${name}" STREQUAL "gdi32")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
     endif()
     add_custom_command(
         OUTPUT "${_header}"
@@ -1549,7 +1636,7 @@ endmacro()
 
 duetos_stub_dll(shlwapi 0x100B0000 "PathAddBackslashA,PathAddBackslashW,PathAppendW,PathCombineW,PathFileExistsA,PathFileExistsW,PathFindExtensionA,PathFindExtensionW,PathFindFileNameA,PathFindFileNameW,PathIsDirectoryW,PathRemoveFileSpecW,PathStripPathW,PathRemoveBackslashA,PathRemoveBackslashW,PathRemoveExtensionA,PathRemoveExtensionW,StrCmpA,StrCmpNA,StrCmpW,StrCmpNW,StrCmpIA,StrCmpIW,StrCmpNIA,StrCmpNIW,StrChrA,StrChrW,StrRChrA,StrRChrW,StrStrA,StrStrW,StrStrIA,StrStrIW,PathCanonicalizeW,PathRenameExtensionW,PathIsRelativeA,PathIsRelativeW,PathQuoteSpacesW,PathUnquoteSpacesW,PathMatchSpecW,SHDeleteKeyW,StrCmpLogicalW,AssocQueryStringW,SHAutoComplete")
 duetos_stub_dll(shell32 0x100C0000 "CommandLineToArgvW,ExtractIconW,ExtractIconExW,SHCreateDirectoryW,SHCreateDirectoryExW,SHFileOperationW,SHGetFolderPathA,SHGetFolderPathW,SHGetKnownFolderPath,SHGetPathFromIDListW,SHGetSpecialFolderPathW,SHBrowseForFolderW,ShellExecuteW,ShellExecuteExW,ShellAboutW,ShellAboutA,SHGetMalloc,SHGetSpecialFolderLocation,SHChangeNotify,DragAcceptFiles,DragFinish,DragQueryFileA,DragQueryFileW,DragQueryPoint,SetCurrentProcessExplicitAppUserModelID")
-duetos_stub_dll(ole32 0x100D0000 "CoInitialize,CoInitializeEx,CoUninitialize,CoInitializeSecurity,CoSetProxyBlanket,OleInitialize,OleUninitialize,CoCreateInstance,CoCreateInstanceEx,CoGetClassObject,CoGetMalloc,CLSIDFromString,CLSIDFromProgID,IIDFromString,StringFromCLSID,StringFromGUID2,CoTaskMemAlloc,CoTaskMemFree,CoTaskMemRealloc,CoRegisterClassObject,CoRevokeClassObject,CoResumeClassObjects,CoSuspendClassObjects,CoAddRefServerProcess,CoReleaseServerProcess,CreateStreamOnHGlobal,GetHGlobalFromStream,GetRunningObjectTable,RegisterDragDrop,RevokeDragDrop,ReleaseStgMedium,DoDragDrop,CoCreateGuid,CoCreateFreeThreadedMarshaler,PropVariantClear,PropVariantCopy,OleSetClipboard")
+duetos_stub_dll(ole32 0x100D0000 "CoInitialize,CoInitializeEx,CoUninitialize,CoInitializeSecurity,CoSetProxyBlanket,OleInitialize,OleUninitialize,CoCreateInstance,CoCreateInstanceEx,CoGetClassObject,CoGetMalloc,CLSIDFromString,CLSIDFromProgID,IIDFromString,StringFromCLSID,StringFromGUID2,CoTaskMemAlloc,CoTaskMemFree,CoTaskMemRealloc,CoRegisterClassObject,CoRevokeClassObject,CoResumeClassObjects,CoSuspendClassObjects,CoAddRefServerProcess,CoReleaseServerProcess,CreateStreamOnHGlobal,GetHGlobalFromStream,GetRunningObjectTable,RegisterDragDrop,RevokeDragDrop,ReleaseStgMedium,DoDragDrop,CoCreateGuid,CoCreateFreeThreadedMarshaler,PropVariantClear,PropVariantCopy,OleSetClipboard,CreateBindCtx,CreateFileMoniker,CreateGenericComposite,CreateILockBytesOnHGlobal,CreateItemMoniker,GetHGlobalFromILockBytes,StgCreateDocfile,StgCreateDocfileOnILockBytes,StgCreateStorageEx,StgIsStorageILockBytes,StgOpenStorage,StgOpenStorageOnILockBytes")
 duetos_stub_dll(oleaut32 0x100E0000 "SysAllocString@2,SysReAllocString@3,SysAllocStringLen@4,SysFreeString@6,SysStringLen@7,VariantInit@8,VariantClear@9,VariantCopy@10,VariantChangeType@12,SysStringByteLen@149,SysAllocStringByteLen@150")
 duetos_stub_dll(winmm 0x100F0000 "timeGetTime,timeBeginPeriod,timeEndPeriod,timeGetDevCaps,timeSetEvent,timeKillEvent,PlaySoundW,mciSendStringW,waveOutGetDevCapsA,waveOutGetDevCapsW,waveOutGetPosition,waveInGetNumDevs,waveInGetDevCapsA,waveInGetDevCapsW,waveInOpen,waveInClose,waveInPrepareHeader,waveInUnprepareHeader,waveInAddBuffer,waveInStart,waveInReset")
 duetos_stub_dll(bcrypt 0x10100000 "BCryptOpenAlgorithmProvider,BCryptCloseAlgorithmProvider,BCryptCreateHash,BCryptHashData,BCryptFinishHash,BCryptDestroyHash,BCryptGetProperty,BCryptSetProperty,BCryptGenRandom,BCryptGenerateSymmetricKey,BCryptDestroyKey,BCryptEncrypt,BCryptDecrypt")
@@ -1562,7 +1649,7 @@ duetos_stub_dll(d3d9 0x10120000 "Direct3DCreate9,Direct3DCreate9Ex,DuetOS_D3D9_P
 duetos_stub_dll(d3d11 0x10130000 "D3D11CreateDevice,D3D11CreateDeviceAndSwapChain,D3D11On12CreateDevice,DuetOS_D3D11_PeekBufferMapType,DuetOS_D3D11_PeekBackendKind")
 duetos_stub_dll(d3d12 0x10140000 "D3D12CreateDevice,D3D12GetDebugInterface,D3D12SerializeRootSignature,DuetOS_D3D12_PeekResourceState,DuetOS_D3D12_PeekBarrierMismatchCount")
 duetos_stub_dll(dxgi 0x10150000 "CreateDXGIFactory,CreateDXGIFactory1,CreateDXGIFactory2,DXGIGetDebugInterface,DXGIGetDebugInterface1,DXGIDeclareAdapterRemovalSupport")
-duetos_stub_dll(user32 0x10160000 "BeginPaint,Beep,CallWindowProcA,CallWindowProcW,CharLowerA,CharLowerW,CharUpperA,CharUpperW,IsCharAlphaA,IsCharAlphaNumericA,IsCharAlphaW,IsCharAlphaNumericW,ClientToScreen,ClipCursor,CloseClipboard,CreateCaret,CreateWindowExA,CreateWindowExW,DefWindowProcA,DefWindowProcW,DestroyCaret,DestroyIcon,DestroyWindow,DispatchMessageA,DispatchMessageW,EmptyClipboard,EndPaint,EnumWindows,FindWindowA,FindWindowExA,FindWindowExW,FindWindowW,GetActiveWindow,GetAsyncKeyState,GetCapture,GetCaretBlinkTime,GetClientRect,GetClipboardData,GetCursorPos,GetDesktopWindow,GetFocus,GetForegroundWindow,GetKeyState,GetMessageA,GetMessageW,GetParent,GetProcessWindowStation,GetSysColor,GetSystemMetrics,GetWindow,GetWindowLongA,GetWindowLongPtrA,GetWindowLongPtrW,GetWindowLongW,GetWindowRect,GetWindowTextA,GetWindowTextW,GetWindowTextLengthA,GetWindowTextLengthW,HideCaret,InvalidateRect,IsWindow,KillTimer,LoadAcceleratorsA,LoadAcceleratorsW,LoadBitmapA,LoadBitmapW,LoadCursorA,LoadCursorW,LoadIconA,LoadIconW,LoadImageA,LoadImageW,LoadMenuA,LoadMenuW,LoadStringA,LoadStringW,MapDialogRect,MessageBeep,MessageBoxA,MessageBoxExA,MessageBoxExW,MessageBoxW,MoveWindow,OpenClipboard,PeekMessageA,PeekMessageW,PostMessageA,PostMessageW,PostQuitMessage,PostThreadMessageA,PostThreadMessageW,RegisterClassA,RegisterClassExA,RegisterClassExW,RegisterClassW,ReleaseCapture,ScreenToClient,SendMessageA,SendMessageW,SendNotifyMessageA,SendNotifyMessageW,SetActiveWindow,SetCapture,SetCaretBlinkTime,SetCaretPos,SetClipboardData,SetCursor,SetCursorPos,SetFocus,SetForegroundWindow,SetParent,SetTimer,SetWindowLongA,SetWindowLongPtrA,SetWindowLongPtrW,SetWindowLongW,SetWindowPos,SetWindowTextA,SetWindowTextW,ShowCaret,ShowCursor,ShowWindow,SystemParametersInfoA,SystemParametersInfoW,TranslateAcceleratorA,TranslateAcceleratorW,TranslateMessage,UnregisterClassA,UnregisterClassW,UpdateWindow,ValidateRect,EnumDisplayMonitors,MonitorFromPoint,MonitorFromWindow,GetMonitorInfoA,GetMonitorInfoW,EnumDisplayDevicesW,EnumDisplaySettingsW,DdeInitializeA,DdeInitializeW,DdeUninitialize,DdeCreateStringHandleA,DdeCreateStringHandleW,DdeFreeStringHandle,GetClassInfoW,GetClassInfoExW,CreateAcceleratorTableW,CopyAcceleratorTableW,DestroyAcceleratorTable,GetDpiForSystem,GetDpiForWindow,DialogBoxParamA,DialogBoxParamW,DialogBoxA,DialogBoxW,DialogBoxIndirectParamA,DialogBoxIndirectParamW,CreateDialogParamA,CreateDialogParamW,CreateDialogA,CreateDialogW,CreateDialogIndirectParamA,CreateDialogIndirectParamW,EndDialog,IsDialogMessageA,IsDialogMessageW,GetDlgItem,GetDlgCtrlID,SetDlgItemTextA,SetDlgItemTextW,GetDlgItemTextA,GetDlgItemTextW,SetDlgItemInt,GetDlgItemInt,CheckDlgButton,IsDlgButtonChecked,CheckRadioButton,SendDlgItemMessageA,SendDlgItemMessageW,DefDlgProcA,DefDlgProcW,RedrawWindow,WaitMessage,InsertMenuItemW,GetMenuItemInfoW,SetMenuItemInfoW,CheckMenuRadioItem,WindowFromPoint,ChildWindowFromPoint,ChildWindowFromPointEx,GetWindowPlacement,SetWindowPlacement,GetDialogBaseUnits,RegisterClipboardFormatW,RegisterWindowMessageW,DrawEdge,DrawFrameControl,DrawFocusRect,InflateRect,IntersectRect,OffsetRect,UnionRect,PtInRect,GetScrollInfo,SetScrollInfo,GetClassLongW,GetClassLongPtrW,ScrollWindowEx,GetUpdateRgn,InvalidateRgn,GetAncestor,GetClassNameW,EnumChildWindows,MapWindowPoints,BeginDeferWindowPos,DeferWindowPos,EndDeferWindowPos,GetPropW,SetPropW,OemToCharA,OemToCharBuffA,OemToCharBuffW,CharToOemA,CharToOemBuffA,CharToOemBuffW,ExitWindowsEx,CharPrevExA,AllowSetForegroundWindow,BringWindowToTop,CopyRect,DestroyCursor,GetDoubleClickTime,GetMessageExtraInfo,DragDetect,TrackMouseEvent,GetThreadDesktop,GetUserObjectInformationA,GetUserObjectInformationW,MonitorFromRect,MsgWaitForMultipleObjects,RegisterWindowMessageA,SendMessageTimeoutA,RegisterDeviceNotificationW,UnregisterDeviceNotification,GetKeyNameTextW,GetKeyboardLayoutNameW,ToUnicode,EnumDisplayDevicesA,EnumDisplaySettingsA,GetDisplayConfigBufferSizes,QueryDisplayConfig,DisplayConfigGetDeviceInfo,GetRawInputDeviceList,GetRawInputDeviceInfoW,RegisterRawInputDevices,GetRawInputData,SetWindowsHookExW,UnhookWindowsHookEx,CallNextHookEx,GetClipCursor,GetCursorInfo,GetTopWindow,RegisterHotKey,UnregisterHotKey,SendInput,DrawStateW,WaitForInputIdle,RemovePropW,SetScrollPos,SetScrollRange,GetScrollBarInfo,SetProcessDpiAwarenessContext,SetProcessDPIAware,IsProcessDPIAware,ChangeWindowMessageFilterEx,EnableNonClientDpiScaling,GetSystemMetricsForDpi,EnumDisplaySettingsExW,ChangeDisplaySettingsExW,CreateIconIndirect,FlashWindow,FlashWindowEx,GetLayeredWindowAttributes,SetLayeredWindowAttributes,GetMessageTime,GetRawInputDeviceInfoA,GetRawInputBuffer,IsWindowVisible,IsWindowUnicode,SetRect,IsClipboardFormatAvailable,GetPropA,SetPropA,RemovePropA,CharLowerBuffW,FillRect,EnableMouseInPointer,IsMouseInPointerEnabled,GetPointerDevices,GetPointerType,GetPointerInfo,GetPointerTouchInfo,GetPointerTouchInfoHistory,GetPointerPenInfo,GetPointerPenInfoHistory,WindowFromDC,SetWindowsHookExA")
+duetos_stub_dll(user32 0x10160000 "BeginPaint,Beep,CallWindowProcA,CallWindowProcW,CharLowerA,CharLowerW,CharUpperA,CharUpperW,IsCharAlphaA,IsCharAlphaNumericA,IsCharAlphaW,IsCharAlphaNumericW,ClientToScreen,ClipCursor,CloseClipboard,CreateCaret,CreateWindowExA,CreateWindowExW,DefWindowProcA,DefWindowProcW,DestroyCaret,DestroyIcon,DestroyWindow,DispatchMessageA,DispatchMessageW,EmptyClipboard,EndPaint,EnumWindows,FindWindowA,FindWindowExA,FindWindowExW,FindWindowW,GetActiveWindow,GetAsyncKeyState,GetCapture,GetCaretBlinkTime,GetClientRect,GetClipboardData,GetCursorPos,GetDesktopWindow,GetFocus,GetForegroundWindow,GetKeyState,GetMessageA,GetMessageW,GetParent,GetProcessWindowStation,GetSysColor,GetSystemMetrics,GetWindow,GetWindowLongA,GetWindowLongPtrA,GetWindowLongPtrW,GetWindowLongW,GetWindowRect,GetWindowTextA,GetWindowTextW,GetWindowTextLengthA,GetWindowTextLengthW,HideCaret,InvalidateRect,IsWindow,KillTimer,LoadAcceleratorsA,LoadAcceleratorsW,LoadBitmapA,LoadBitmapW,LoadCursorA,LoadCursorW,LoadIconA,LoadIconW,LoadImageA,LoadImageW,LoadMenuA,LoadMenuW,LoadStringA,LoadStringW,MapDialogRect,MessageBeep,MessageBoxA,MessageBoxExA,MessageBoxExW,MessageBoxW,MoveWindow,OpenClipboard,PeekMessageA,PeekMessageW,PostMessageA,PostMessageW,PostQuitMessage,PostThreadMessageA,PostThreadMessageW,RegisterClassA,RegisterClassExA,RegisterClassExW,RegisterClassW,ReleaseCapture,ScreenToClient,SendMessageA,SendMessageW,SendNotifyMessageA,SendNotifyMessageW,SetActiveWindow,SetCapture,SetCaretBlinkTime,SetCaretPos,SetClipboardData,SetCursor,SetCursorPos,SetFocus,SetForegroundWindow,SetParent,SetTimer,SetWindowLongA,SetWindowLongPtrA,SetWindowLongPtrW,SetWindowLongW,SetWindowPos,SetWindowTextA,SetWindowTextW,ShowCaret,ShowCursor,ShowWindow,SystemParametersInfoA,SystemParametersInfoW,TranslateAcceleratorA,TranslateAcceleratorW,TranslateMessage,UnregisterClassA,UnregisterClassW,UpdateWindow,ValidateRect,EnumDisplayMonitors,MonitorFromPoint,MonitorFromWindow,GetMonitorInfoA,GetMonitorInfoW,EnumDisplayDevicesW,EnumDisplaySettingsW,DdeInitializeA,DdeInitializeW,DdeUninitialize,DdeCreateStringHandleA,DdeCreateStringHandleW,DdeFreeStringHandle,GetClassInfoW,GetClassInfoExW,CreateAcceleratorTableW,CopyAcceleratorTableW,DestroyAcceleratorTable,GetDpiForSystem,GetDpiForWindow,DialogBoxParamA,DialogBoxParamW,DialogBoxA,DialogBoxW,DialogBoxIndirectParamA,DialogBoxIndirectParamW,CreateDialogParamA,CreateDialogParamW,CreateDialogA,CreateDialogW,CreateDialogIndirectParamA,CreateDialogIndirectParamW,EndDialog,IsDialogMessageA,IsDialogMessageW,GetDlgItem,GetDlgCtrlID,SetDlgItemTextA,SetDlgItemTextW,GetDlgItemTextA,GetDlgItemTextW,SetDlgItemInt,GetDlgItemInt,CheckDlgButton,IsDlgButtonChecked,CheckRadioButton,SendDlgItemMessageA,SendDlgItemMessageW,DefDlgProcA,DefDlgProcW,RedrawWindow,WaitMessage,InsertMenuItemW,GetMenuItemInfoW,SetMenuItemInfoW,CheckMenuRadioItem,WindowFromPoint,ChildWindowFromPoint,ChildWindowFromPointEx,GetWindowPlacement,SetWindowPlacement,GetDialogBaseUnits,RegisterClipboardFormatW,RegisterWindowMessageW,DrawEdge,DrawFrameControl,DrawFocusRect,InflateRect,IntersectRect,OffsetRect,UnionRect,PtInRect,GetScrollInfo,SetScrollInfo,GetClassLongW,GetClassLongPtrW,ScrollWindowEx,GetUpdateRgn,InvalidateRgn,GetAncestor,GetClassNameW,EnumChildWindows,MapWindowPoints,BeginDeferWindowPos,DeferWindowPos,EndDeferWindowPos,GetPropW,SetPropW,OemToCharA,OemToCharBuffA,OemToCharBuffW,CharToOemA,CharToOemBuffA,CharToOemBuffW,ExitWindowsEx,CharPrevExA,AllowSetForegroundWindow,BringWindowToTop,CopyRect,DestroyCursor,GetDoubleClickTime,GetMessageExtraInfo,DragDetect,TrackMouseEvent,GetThreadDesktop,GetUserObjectInformationA,GetUserObjectInformationW,MonitorFromRect,MsgWaitForMultipleObjects,RegisterWindowMessageA,SendMessageTimeoutA,RegisterDeviceNotificationW,UnregisterDeviceNotification,GetKeyNameTextW,GetKeyboardLayoutNameW,ToUnicode,EnumDisplayDevicesA,EnumDisplaySettingsA,GetDisplayConfigBufferSizes,QueryDisplayConfig,DisplayConfigGetDeviceInfo,GetRawInputDeviceList,GetRawInputDeviceInfoW,RegisterRawInputDevices,GetRawInputData,SetWindowsHookExW,UnhookWindowsHookEx,CallNextHookEx,GetClipCursor,GetCursorInfo,GetTopWindow,RegisterHotKey,UnregisterHotKey,SendInput,DrawStateW,WaitForInputIdle,RemovePropW,SetScrollPos,SetScrollRange,GetScrollBarInfo,SetProcessDpiAwarenessContext,SetProcessDPIAware,IsProcessDPIAware,ChangeWindowMessageFilterEx,EnableNonClientDpiScaling,GetSystemMetricsForDpi,EnumDisplaySettingsExW,ChangeDisplaySettingsExW,CreateIconIndirect,FlashWindow,FlashWindowEx,GetLayeredWindowAttributes,SetLayeredWindowAttributes,GetMessageTime,GetRawInputDeviceInfoA,GetRawInputBuffer,IsWindowVisible,IsWindowUnicode,SetRect,IsClipboardFormatAvailable,GetPropA,SetPropA,RemovePropA,CharLowerBuffW,FillRect,EnableMouseInPointer,IsMouseInPointerEnabled,GetPointerDevices,GetPointerType,GetPointerInfo,GetPointerTouchInfo,GetPointerTouchInfoHistory,GetPointerPenInfo,GetPointerPenInfoHistory,WindowFromDC,SetWindowsHookExA,ActivateKeyboardLayout,GetKeyboardLayoutNameA,GetNextDlgTabItem,GetNextDlgGroupItem,EnableWindow,IsWindowEnabled,SetDoubleClickTime,CharUpperBuffW,CharUpperBuffA,CharLowerBuffA,IsCharUpperA,IsCharUpperW,IsCharLowerA,IsCharLowerW")
 duetos_stub_dll(gdi32 0x10180000 "BitBlt,ChoosePixelFormat,CombineRgn,CreateBitmap,CreateBrushIndirect,CreateCompatibleBitmap,CreateCompatibleDC,CreateDCA,CreateDCW,CreateDIBSection,CreateDIBitmap,CreateFontA,CreateFontIndirectA,CreateFontIndirectW,CreateFontW,CreatePen,CreatePolygonRgn,CreateRectRgn,CreateSolidBrush,DPtoLP,DeleteDC,DeleteObject,DescribePixelFormat,DrawTextA,DrawTextW,Ellipse,ExcludeClipRect,ExtTextOutA,ExtTextOutW,FillRect,FrameRect,GetDC,GetDIBits,GetDeviceCaps,GetDeviceGammaRamp,GetMapMode,GetObjectA,GetObjectW,GetPixel,GetPixelFormat,GetStockObject,GetTextExtentPoint32W,GetTextFaceA,GetTextFaceW,GetTextMetricsW,GetWindowDC,LPtoDP,LineTo,MoveToEx,Polygon,Polyline,Rectangle,ReleaseDC,RestoreDC,SaveDC,SelectObject,SetBkColor,SetBkMode,SetDIBitsToDevice,SetDeviceGammaRamp,SetMapMode,SetPixel,SetPixelFormat,SetPixelV,SetTextAlign,SetTextColor,StretchBlt,StretchDIBits,SwapBuffers,TextOutA,TextOutW,StartDocW,EndDoc,StartPage,EndPage")
 
 # Stage-2 slice 31 — networking / crypto / common UI / version / setup.
@@ -1581,17 +1668,17 @@ duetos_stub_dll(gdi32 0x10180000 "BitBlt,ChoosePixelFormat,CombineRgn,CreateBitm
 # + WSARecv) are added below and resolve by name, so their ordinals
 # are left to lld's sequential assignment (no collision with the
 # pinned set).
-duetos_stub_dll(ws2_32 0x10190000 "accept@1,bind@2,closesocket@3,connect@4,getpeername@5,getsockname@6,getsockopt@7,htonl@8,htons@9,inet_addr@10,inet_ntoa@11,ioctlsocket@12,listen@13,ntohl@14,ntohs@15,recv@16,recvfrom@17,select@18,send@19,sendto@20,setsockopt@21,shutdown@22,socket@23,gethostbyaddr@51,gethostbyname@52,getprotobyname@53,getprotobynumber@54,getservbyname@55,getservbyport@56,gethostname@57,WSARecv@90,WSAAsyncSelect@101,WSAAsyncGetHostByName@103,WSACancelAsyncRequest@108,WSAGetLastError@111,WSASetLastError@112,WSAStartup@115,WSACleanup@116,__WSAFDIsSet@151,GetAddrInfoW,GetNameInfoW,FreeAddrInfoW,GetHostNameW,getnameinfo,inet_pton,inet_ntop,getaddrinfo,freeaddrinfo,htonll,ntohll,WSAEnumProtocolsA,WSAEnumProtocolsW,WSAIoctl,WSACreateEvent,WSACloseEvent,WSASetEvent,WSAResetEvent,WSAEventSelect,WSAEnumNetworkEvents,WSAWaitForMultipleEvents,WSAPoll,WSASocketA,WSASocketW,WSARecvFrom,WSASendDisconnect,WSAConnect,GetAddrInfoExW,FreeAddrInfoExW,GetAddrInfoExCancel")
+duetos_stub_dll(ws2_32 0x10190000 "accept@1,bind@2,closesocket@3,connect@4,getpeername@5,getsockname@6,getsockopt@7,htonl@8,htons@9,inet_addr@10,inet_ntoa@11,ioctlsocket@12,listen@13,ntohl@14,ntohs@15,recv@16,recvfrom@17,select@18,send@19,sendto@20,setsockopt@21,shutdown@22,socket@23,gethostbyaddr@51,gethostbyname@52,getprotobyname@53,getprotobynumber@54,getservbyname@55,getservbyport@56,gethostname@57,WSARecv@90,WSASend@93,WSAAsyncSelect@101,WSAAsyncGetHostByName@103,WSACancelAsyncRequest@108,WSAGetLastError@111,WSASetLastError@112,WSAStartup@115,WSACleanup@116,__WSAFDIsSet@151,GetAddrInfoW,GetNameInfoW,FreeAddrInfoW,GetHostNameW,getnameinfo,inet_pton,inet_ntop,getaddrinfo,freeaddrinfo,htonll,ntohll,WSAEnumProtocolsA,WSAEnumProtocolsW,WSAIoctl,WSACreateEvent,WSACloseEvent,WSASetEvent,WSAResetEvent,WSAEventSelect,WSAEnumNetworkEvents,WSAWaitForMultipleEvents,WSAPoll,WSASocketA,WSASocketW,WSARecvFrom,WSASendDisconnect,WSAConnect,GetAddrInfoExW,FreeAddrInfoExW,GetAddrInfoExCancel")
 duetos_stub_dll(wininet 0x101A0000 "InternetOpenA,InternetOpenW,InternetConnectA,InternetConnectW,HttpOpenRequestA,HttpOpenRequestW,HttpSendRequestA,HttpSendRequestW,InternetReadFile,InternetCloseHandle,InternetOpenUrlA,InternetOpenUrlW,InternetWriteFile,InternetQueryDataAvailable,InternetSetOptionA,InternetSetOptionW,InternetQueryOptionA,InternetQueryOptionW,HttpQueryInfoA,HttpQueryInfoW,InternetGetConnectedState,InternetCheckConnectionA,InternetCheckConnectionW,HttpAddRequestHeadersA,HttpAddRequestHeadersW,HttpEndRequestA,HttpEndRequestW,HttpSendRequestExA,HttpSendRequestExW,InternetReadFileExA,InternetReadFileExW,InternetGetCookieA,InternetGetCookieW,InternetSetCookieA,InternetSetCookieW,InternetGetCookieExA,InternetGetCookieExW,InternetCrackUrlA,InternetCrackUrlW,InternetCanonicalizeUrlA,InternetCanonicalizeUrlW,FtpFindFirstFileA,FtpFindFirstFileW,FtpGetFileA,FtpGetFileW,FtpPutFileA,FtpPutFileW,DeleteUrlCacheEntryA,DeleteUrlCacheEntryW,InternetTimeFromSystemTimeA,InternetTimeFromSystemTimeW,InternetTimeToSystemTimeA,InternetTimeToSystemTimeW,InternetGetLastResponseInfoA,InternetGetLastResponseInfoW")
 duetos_stub_dll(winhttp 0x101B0000 "WinHttpOpen,WinHttpConnect,WinHttpOpenRequest,WinHttpSendRequest,WinHttpReceiveResponse,WinHttpReadData,WinHttpCloseHandle,WinHttpQueryDataAvailable,WinHttpQueryHeaders,WinHttpAddRequestHeaders,WinHttpSetOption,WinHttpQueryOption,WinHttpSetTimeouts,WinHttpSetStatusCallback,WinHttpCheckPlatform,WinHttpCrackUrl,WinHttpQueryAuthSchemes,WinHttpSetCredentials,WinHttpDetectAutoProxyConfigUrl,WinHttpGetIEProxyConfigForCurrentUser,WinHttpGetProxyForUrl,WinHttpGetDefaultProxyConfiguration,WinHttpSetDefaultProxyConfiguration,WinHttpResetAutoProxy,WinHttpCreateUrl,WinHttpTimeFromSystemTime,WinHttpTimeToSystemTime,WinHttpReadDataEx,WinHttpWriteData,WinHttpQueryDataAvailable2,WinHttpWebSocketCompleteUpgrade,WinHttpWebSocketSend,WinHttpWebSocketReceive,WinHttpWebSocketClose,WinHttpWebSocketShutdown")
 duetos_stub_dll(crypt32 0x101C0000 "CertOpenStore,CertCloseStore,CertFindCertificateInStore,CertFreeCertificateContext,CryptAcquireContextA,CryptAcquireContextW,CryptReleaseContext,CryptGenRandom,CryptProtectData,CryptUnprotectData,CryptStringToBinaryA,CryptBinaryToStringA,CryptCreateHash,CryptHashData,CryptDestroyHash,CryptGetHashParam,CertEnumCertificatesInStore,CertGetNameStringW,CertGetNameStringA,CertVerifyCertificateChainPolicy,CertGetCertificateContextProperty,CertSetCertificateContextProperty,CertControlStore,CertNameToStrA,CertNameToStrW,PFXImportCertStore,PFXExportCertStore,PFXIsPFXBlob,CryptStringToBinaryW,CryptBinaryToStringW,CryptDecodeObject,CryptDecodeObjectEx,CryptEncodeObject,CryptEncodeObjectEx,CertAddCertificateContextToStore,CertDeleteCertificateFromStore,CertCreateCertificateContext,CertDuplicateCertificateContext,CryptVerifyCertificateSignature,CryptVerifyCertificateSignatureEx,CertGetIssuerCertificateFromStore,CertGetCertificateChain,CertFreeCertificateChain,CryptMsgOpenToDecode,CryptMsgUpdate,CryptMsgGetParam,CryptMsgClose,CryptSignAndEncryptMessage,CertAddEncodedCertificateToStore")
-duetos_stub_dll(comctl32 0x101D0000 "InitCommonControls@17,InitCommonControlsEx,CreateStatusWindowA,CreateStatusWindowW,PropertySheetA,PropertySheetW,ImageList_Create,ImageList_Destroy,ImageList_AddIcon,ImageList_ReplaceIcon,ImageList_Draw,ImageList_GetImageCount,ImageList_GetIconSize,ImageList_SetImageCount,ImageList_LoadImageA,ImageList_LoadImageW,ImageList_BeginDrag,ImageList_EndDrag,ImageList_DragEnter,ImageList_DragLeave,ImageList_DragMove,LoadIconMetric@380,LoadIconWithScaleDown@381,SetWindowSubclass@410,RemoveWindowSubclass@412,DefSubclassProc@413,GetWindowSubclass,TaskDialog,TaskDialogIndirect,_TrackMouseEvent,DrawStatusTextA,DrawStatusTextW,CreateToolbarEx,CreateUpDownControl,CreateMappedBitmap,DPA_Create,DPA_Destroy,DPA_GetPtrCount,DPA_GetPtr,DSA_Create,DSA_Destroy,DSA_GetItemCount,GetMUILanguage,SetMUILanguage,InitMUILanguage,FlatSB_GetScrollInfo,FlatSB_SetScrollInfo,InitializeFlatSB,UninitializeFlatSB,MakeDragList,DrawInsert,LBItemFromPt,ImageList_Add,ImageList_AddMasked,ImageList_DrawEx,ImageList_SetBkColor")
+duetos_stub_dll(comctl32 0x101D0000 "InitCommonControls@17,InitCommonControlsEx,CreateStatusWindowA,CreateStatusWindowW,PropertySheetA,PropertySheetW,ImageList_Create,ImageList_Destroy,ImageList_AddIcon,ImageList_ReplaceIcon,ImageList_Draw,ImageList_GetImageCount,ImageList_GetIconSize,ImageList_SetImageCount,ImageList_LoadImageA,ImageList_LoadImageW,ImageList_BeginDrag,ImageList_EndDrag,ImageList_DragEnter,ImageList_DragLeave,ImageList_DragMove,LoadIconMetric@380,LoadIconWithScaleDown@381,SetWindowSubclass@410,RemoveWindowSubclass@412,DefSubclassProc@413,GetWindowSubclass,TaskDialog,TaskDialogIndirect,_TrackMouseEvent,DrawStatusTextA,DrawStatusTextW,CreateToolbarEx,CreateUpDownControl,CreateMappedBitmap,DPA_Create,DPA_Destroy,DPA_GetPtrCount,DPA_GetPtr,DSA_Create,DSA_Destroy,DSA_GetItemCount,GetMUILanguage,SetMUILanguage,InitMUILanguage,FlatSB_GetScrollInfo,FlatSB_SetScrollInfo,FlatSB_SetScrollPos,FlatSB_SetScrollRange,InitializeFlatSB,UninitializeFlatSB,MakeDragList,DrawInsert,LBItemFromPt,ImageList_Add,ImageList_AddMasked,ImageList_DrawEx,ImageList_SetBkColor")
 duetos_stub_dll(comdlg32 0x101E0000 "GetOpenFileNameA,GetOpenFileNameW,GetSaveFileNameA,GetSaveFileNameW,ChooseColorA,ChooseColorW,ChooseFontA,ChooseFontW,PrintDlgA,PrintDlgW,CommDlgExtendedError,PageSetupDlgA,PageSetupDlgW,FindTextA,FindTextW,ReplaceTextA,ReplaceTextW,GetFileTitleA,GetFileTitleW")
 duetos_stub_dll(version 0x101F0000 "GetFileVersionInfoSizeA,GetFileVersionInfoSizeW,GetFileVersionInfoA,GetFileVersionInfoW,VerQueryValueA,VerQueryValueW,GetFileVersionInfoExA,GetFileVersionInfoExW,VerLanguageNameA,VerLanguageNameW,GetFileVersionInfoSizeExA,GetFileVersionInfoSizeExW,VerFindFileA,VerFindFileW,VerInstallFileA,VerInstallFileW")
 duetos_stub_dll(setupapi 0x10200000 "SetupDiGetClassDevsA,SetupDiGetClassDevsW,SetupDiDestroyDeviceInfoList,SetupDiEnumDeviceInfo,SetupOpenInfFileA,SetupOpenInfFileW,SetupCloseInfFile,SetupDiGetDeviceRegistryPropertyA,SetupDiGetDeviceRegistryPropertyW,SetupDiGetDeviceInterfaceDetailA,SetupDiGetDeviceInterfaceDetailW,SetupDiEnumDeviceInterfaces,SetupGetLineByIndexA,SetupFindFirstLineA,SetupFindNextLine,SetupDiCreateDeviceInfoList,SetupDiCreateDeviceInfoListExW,SetupDiOpenDeviceInfoA,SetupDiOpenDeviceInfoW,SetupDiBuildClassInfoList,SetupDiClassGuidsFromNameA,SetupDiClassGuidsFromNameW,SetupDiClassNameFromGuidA,SetupDiClassNameFromGuidW,SetupDiOpenDevRegKey,SetupDiOpenClassRegKey,SetupDiOpenClassRegKeyExA,SetupDiOpenClassRegKeyExW,SetupDiCreateDeviceInfoA,SetupDiCreateDeviceInfoW,SetupDiSetDeviceRegistryPropertyA,SetupDiSetDeviceRegistryPropertyW,SetupDiCallClassInstaller,SetupDiInstallDevice,SetupDiInstallClassA,SetupDiInstallClassW,SetupCopyOEMInfA,SetupCopyOEMInfW,SetupUninstallOEMInfA,SetupUninstallOEMInfW,CM_Get_Device_ID_Size,CM_Get_Device_IDA,CM_Get_Device_IDW,CM_Locate_DevNodeA,CM_Locate_DevNodeW")
 
 # Stage-2 slice 33 — six more support DLLs.
-duetos_stub_dll(iphlpapi 0x10210000 "GetAdaptersInfo,GetAdaptersAddresses,GetIfTable,GetNumberOfInterfaces,IcmpSendEcho,IcmpCreateFile,IcmpCloseHandle,GetIpForwardTable,GetIpAddrTable,GetTcpTable,GetUdpTable,GetExtendedTcpTable,GetExtendedUdpTable,GetNetworkParams,GetBestRoute,IcmpSendEcho2,Icmp6CreateFile,GetIfEntry,GetIfEntry2,GetIfTable2,GetIfStackTable,FreeMibTable,GetInterfaceInfo,GetBestInterface,GetBestInterfaceEx,NotifyAddrChange,NotifyRouteChange,CancelIPChangeNotify,GetUnicastIpAddressTable,GetUnicastIpAddressEntry,GetIpInterfaceTable,GetIpInterfaceEntry,SetIpInterfaceEntry,SetUnicastIpAddressEntry,CreateUnicastIpAddressEntry,DeleteUnicastIpAddressEntry,GetTcpTable2,GetTcp6Table,GetTcp6Table2,GetUdp6Table,SetTcpEntry,SetIpForwardEntry,CreateIpForwardEntry,DeleteIpForwardEntry,AddIPAddress,DeleteIPAddress,SendARP,GetIpStatistics,GetIpStatisticsEx,GetTcpStatistics,GetUdpStatistics,GetIcmpStatistics,ConvertInterfaceIndexToLuid,ConvertInterfaceLuidToIndex,ConvertInterfaceLuidToNameW,ConvertInterfaceNameToLuidW")
+duetos_stub_dll(iphlpapi 0x10210000 "GetAdaptersInfo,GetAdaptersAddresses,GetIfTable,GetNumberOfInterfaces,IcmpSendEcho,IcmpCreateFile,IcmpCloseHandle,GetIpForwardTable,GetIpForwardTable2,GetIpAddrTable,GetTcpTable,GetUdpTable,GetExtendedTcpTable,GetExtendedUdpTable,GetNetworkParams,GetBestRoute,IcmpSendEcho2,Icmp6CreateFile,GetIfEntry,GetIfEntry2,GetIfTable2,GetIfStackTable,FreeMibTable,GetInterfaceInfo,GetBestInterface,GetBestInterfaceEx,NotifyAddrChange,NotifyRouteChange,CancelIPChangeNotify,GetUnicastIpAddressTable,GetUnicastIpAddressEntry,GetIpInterfaceTable,GetIpInterfaceEntry,SetIpInterfaceEntry,SetUnicastIpAddressEntry,CreateUnicastIpAddressEntry,DeleteUnicastIpAddressEntry,GetTcpTable2,GetTcp6Table,GetTcp6Table2,GetUdp6Table,SetTcpEntry,SetIpForwardEntry,CreateIpForwardEntry,DeleteIpForwardEntry,AddIPAddress,DeleteIPAddress,SendARP,GetIpStatistics,GetIpStatisticsEx,GetTcpStatistics,GetUdpStatistics,GetIcmpStatistics,ConvertInterfaceIndexToLuid,ConvertInterfaceLuidToIndex,ConvertInterfaceLuidToNameW,ConvertInterfaceNameToLuidW")
 duetos_stub_dll(userenv 0x10220000 "GetUserProfileDirectoryA,GetUserProfileDirectoryW,GetAllUsersProfileDirectoryA,GetAllUsersProfileDirectoryW,GetDefaultUserProfileDirectoryW,GetDefaultUserProfileDirectoryA,GetProfilesDirectoryW,GetProfilesDirectoryA,CreateEnvironmentBlock,DestroyEnvironmentBlock,LoadUserProfileW,UnloadUserProfile,ExpandEnvironmentStringsForUserA,ExpandEnvironmentStringsForUserW,RefreshPolicy,RefreshPolicyEx,EnterCriticalPolicySection,LeaveCriticalPolicySection,GetGPOListW,FreeGPOListW,GetAppliedGPOListW,RegisterGPNotification,UnregisterGPNotification,CreateProfile,DeleteProfileW,GetProfileType")
 duetos_stub_dll(wtsapi32 0x10230000 "WTSQuerySessionInformationA,WTSQuerySessionInformationW,WTSFreeMemory,WTSEnumerateSessionsA,WTSEnumerateSessionsW,WTSRegisterSessionNotification,WTSUnRegisterSessionNotification,WTSGetActiveConsoleSessionId,WTSQueryUserToken,WTSEnumerateProcessesA,WTSEnumerateProcessesW,WTSWaitSystemEvent,WTSOpenServerA,WTSOpenServerW,WTSCloseServer,WTSDisconnectSession,WTSLogoffSession,WTSSendMessageA,WTSSendMessageW,ProcessIdToSessionId")
 duetos_stub_dll(dwmapi 0x10240000 "DwmIsCompositionEnabled,DwmEnableComposition,DwmExtendFrameIntoClientArea,DwmGetWindowAttribute,DwmSetWindowAttribute,DwmFlush,DwmGetColorizationColor,DwmEnableBlurBehindWindow,DwmRegisterThumbnail,DwmUnregisterThumbnail,DwmInvalidateIconicBitmaps,DwmSetIconicThumbnail,DwmSetIconicLivePreviewBitmap,DwmEnableMMCSS,DwmDefWindowProc,DwmGetTransportAttributes,DwmUpdateThumbnailProperties,DwmShowContact,DwmAttachMilContent,DwmDetachMilContent,DwmGetCompositionTimingInfo,DwmModifyPreviousFrame,DwmTransitionOwnedWindow,DwmGetUnmetTabRequirements,DwmpActivateLivePreview")
@@ -1612,7 +1699,7 @@ duetos_stub_dll(gdiplus 0x103B0000 "GdiplusStartup,GdiplusShutdown,GdipAlloc,Gdi
 duetos_stub_dll(wldap32 0x103C0000 "ldap_err2string@22,ldap_first_entry@26,ldap_next_entry@27,ldap_get_dn@30,ldap_first_attribute@32,ldap_next_attribute@33,ldap_get_values_len@35,ldap_msgfree@41,ldap_unbind_s@46,ldap_search_s@50,ldap_simple_bind_s@60,ldap_value_free_len@79,ldap_init@143,ldap_memfree@200,ldap_set_option@211,ber_free@301")
 duetos_stub_dll(faultrep 0x103D0000 "ReportFault,AddERExcludedApplicationA,AddERExcludedApplicationW")
 duetos_stub_dll(vcruntime140_1 0x104C0000 "__CxxFrameHandler4=vcruntime140.__CxxFrameHandler4,__NLG_Dispatch2,__NLG_Return2")
-duetos_stub_dll(rpcrt4 0x104D0000 "UuidCreate,UuidCreateSequential,UuidCreateNil,UuidToStringA,UuidToStringW,UuidFromStringA,UuidFromStringW,RpcStringFreeA,RpcStringFreeW,UuidIsNil,UuidEqual,UuidCompare,UuidHash,RpcRaiseException,RpcBindingFromStringBindingA,RpcBindingFromStringBindingW,RpcBindingFree,RpcStringBindingComposeA,RpcStringBindingComposeW,NdrClientCall2,NdrClientCall3,I_RpcExceptionFilter")
+duetos_stub_dll(rpcrt4 0x104D0000 "UuidCreate,UuidCreateSequential,UuidCreateNil,UuidToStringA,UuidToStringW,UuidFromStringA,UuidFromStringW,RpcStringFreeA,RpcStringFreeW,UuidIsNil,UuidEqual,UuidCompare,UuidHash,RpcRaiseException,RpcBindingFromStringBindingA,RpcBindingFromStringBindingW,RpcBindingFree,RpcStringBindingComposeA,RpcStringBindingComposeW,NdrClientCall2,NdrClientCall3,I_RpcExceptionFilter,MesBufferHandleReset,MesDecodeBufferHandleCreate,MesDecodeIncrementalHandleCreate,MesEncodeFixedBufferHandleCreate,MesEncodeIncrementalHandleCreate,MesHandleFree,NdrMesTypeAlignSize2,NdrMesTypeDecode2,NdrMesTypeEncode2,RpcBindingToStringBindingA,RpcBindingToStringBindingW,RpcStringBindingParseA,RpcStringBindingParseW")
 duetos_stub_dll(d3dcompiler_47 0x104E0000 "D3DCompile,D3DCompile2,D3DCompileFromFile,D3DCreateBlob,D3DReflect,D3DDisassemble,D3DPreprocess,D3DStripShader,D3DGetBlobPart,DuetOS_D3DCompiler_PeekBlobMagic")
 duetos_stub_dll(mmdevapi 0x104F0000 "DllGetClassObject,DllCanUnloadNow,ActivateAudioInterfaceAsync")
 duetos_stub_dll(dnsapi 0x10500000 "DnsQuery_A,DnsQuery_W,DnsQuery_UTF8,DnsRecordListFree,DnsFree,DnsQueryConfig,DnsQueryConfigAllocEx,DnsValidateName_A,DnsValidateName_W,DnsNameCompare_A,DnsNameCompare_W")

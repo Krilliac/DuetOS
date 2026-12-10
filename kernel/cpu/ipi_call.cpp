@@ -7,6 +7,7 @@
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "cpu/critical.h"
 #include "cpu/percpu.h"
 #include "log/klog.h"
 #include "util/types.h"
@@ -298,7 +299,7 @@ void IpiCallVectorHandler()
 // While waiting, service our own mailbox (ServiceOwnMailboxIfSafe) so
 // two CPUs cross-calling with IF=0 cannot deadlock waiting on each
 // other's vector handler.
-void SpinForCompletion(volatile u32* done, const char* tag)
+void SpinForCompletion(u32 target_cpu_id, volatile u32* done, const char* tag)
 {
     u64 spins = 0;
     while (__atomic_load_n(done, __ATOMIC_ACQUIRE) == 0u)
@@ -311,6 +312,11 @@ void SpinForCompletion(volatile u32* done, const char* tag)
             __atomic_fetch_add(&g_wait_timeout_count, 1, __ATOMIC_RELAXED);
             KLOG_WARN("cpu/ipi-call", "wait-completion spin exceeded soft cap");
             (void)tag;
+            SendIpiToCpu(target_cpu_id);
+        }
+        else if (spins > kWaitSpinSoftCap && (spins % kWaitSpinSoftCap) == 0u)
+        {
+            SendIpiToCpu(target_cpu_id);
         }
     }
     // Track the deepest observed wait, monotonic.
@@ -325,6 +331,36 @@ void SpinForCompletion(volatile u32* done, const char* tag)
     }
 }
 
+// Pin execution to the current CPU across a non-atomic local-vs-peer
+// decision when running preemptibly in task context (IF=1 and not inside
+// a hardware IRQ handler). With IF=0 or HardIrqNestDepth() != 0, timer
+// preemption cannot migrate this CPU anyway and CriticalExit() must not
+// reschedule.
+class ScopedPreemptPin
+{
+  public:
+    ScopedPreemptPin()
+        : entered_(BspInstalled() && (arch::ReadRflags() & (1ULL << 9)) != 0u && arch::HardIrqNestDepth() == 0u)
+    {
+        if (entered_)
+        {
+            CriticalEnter();
+        }
+    }
+    ~ScopedPreemptPin()
+    {
+        if (entered_)
+        {
+            CriticalExit();
+        }
+    }
+    ScopedPreemptPin(const ScopedPreemptPin&) = delete;
+    ScopedPreemptPin& operator=(const ScopedPreemptPin&) = delete;
+
+  private:
+    bool entered_;
+};
+
 } // namespace
 
 bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait)
@@ -335,6 +371,7 @@ bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait)
     }
     __atomic_fetch_add(&g_calls_one_total, 1, __ATOMIC_RELAXED);
 
+    ScopedPreemptPin pin;
     PerCpu* self = CurrentCpu();
     const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
 
@@ -371,7 +408,7 @@ bool IpiCallOne(u32 cpu_id, IpiCallFn fn, void* arg, bool wait)
             return false;
         }
         SendIpiToCpu(cpu_id);
-        SpinForCompletion(&done, "one");
+        SpinForCompletion(cpu_id, &done, "one");
         return true;
     }
 
@@ -393,6 +430,7 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
     }
     __atomic_fetch_add(&g_calls_each_total, 1, __ATOMIC_RELAXED);
 
+    ScopedPreemptPin pin;
     PerCpu* self = CurrentCpu();
     const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
     const u32 limit = arch::SmpCpuIdLimit();
@@ -441,7 +479,7 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
             {
                 continue;
             }
-            SpinForCompletion(&completions[id], "each");
+            SpinForCompletion(id, &completions[id], "each");
         }
     }
 
@@ -518,58 +556,75 @@ void IpiCallSelfTest()
 {
     SelfTestCtx ctx{};
 
-    PerCpu* self = CurrentCpu();
-    const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
     const u32 limit = arch::SmpCpuIdLimit();
-
     const IpiCallStats before = IpiCallStatsRead();
 
-    // (1) Self IpiCallOne, wait=true. fn must have run; hits[self] == 1.
-    if (!IpiCallOne(self_id, &SelfTestBump, &ctx, /*wait=*/true))
+    u32 self_id = 0;
     {
-        ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=true returned false");
-    }
-    if (__atomic_load_n(&ctx.hits[self_id], __ATOMIC_RELAXED) != 1u)
-    {
-        ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=true did not run fn");
+        // Hold a preemption guard across reading `self_id`, both self legs,
+        // and the peer leg so a timer tick cannot migrate kboot#0 onto
+        // another CPU (or onto `peer_id`) mid-test.
+        ScopedPreemptPin self_pin;
+        PerCpu* self = CurrentCpu();
+        self_id = (self != nullptr) ? self->cpu_id : 0u;
+
+        // (1) Self IpiCallOne, wait=true. fn must have run; hits[self] == 1.
+        if (!IpiCallOne(self_id, &SelfTestBump, &ctx, /*wait=*/true))
+        {
+            ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=true returned false");
+        }
+        if (__atomic_load_n(&ctx.hits[self_id], __ATOMIC_RELAXED) != 1u)
+        {
+            ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=true did not run fn");
+        }
+
+        // (2) Self IpiCallOne, wait=false. Still synchronous because self.
+        if (!IpiCallOne(self_id, &SelfTestBump, &ctx, /*wait=*/false))
+        {
+            ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=false returned false");
+        }
+        if (__atomic_load_n(&ctx.hits[self_id], __ATOMIC_RELAXED) != 2u)
+        {
+            ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=false did not run fn");
+        }
+
+        // (3) Peer IpiCallOne, wait=true. Pick the first peer CPU we find.
+        u32 peer_id = 0;
+        bool have_peer = false;
+        for (u32 id = 0; id < limit; ++id)
+        {
+            if (id == self_id)
+            {
+                continue;
+            }
+            if (arch::SmpGetPercpu(id) != nullptr)
+            {
+                peer_id = id;
+                have_peer = true;
+                break;
+            }
+        }
+        if (have_peer)
+        {
+            if (!IpiCallOne(peer_id, &SelfTestBump, &ctx, /*wait=*/true))
+            {
+                ::duetos::core::Panic("cpu/ipi-call", "peer IpiCallOne wait=true returned false");
+            }
+            // After wait=true returns, the peer has incremented hits[peer_id].
+            if (__atomic_load_n(&ctx.hits[peer_id], __ATOMIC_RELAXED) != 1u)
+            {
+                ::duetos::core::Panic("cpu/ipi-call", "peer IpiCallOne wait=true did not run fn on peer");
+            }
+        }
     }
 
-    // (2) Self IpiCallOne, wait=false. Still synchronous because self.
-    if (!IpiCallOne(self_id, &SelfTestBump, &ctx, /*wait=*/false))
-    {
-        ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=false returned false");
-    }
-    if (__atomic_load_n(&ctx.hits[self_id], __ATOMIC_RELAXED) != 2u)
-    {
-        ::duetos::core::Panic("cpu/ipi-call", "self IpiCallOne wait=false did not run fn");
-    }
-
-    // (3) Peer IpiCallOne, wait=true. Pick the first AP we find.
-    u32 peer_id = 0;
     bool have_peer = false;
     for (u32 id = 0; id < limit; ++id)
     {
-        if (id == self_id)
+        if (id != self_id && arch::SmpGetPercpu(id) != nullptr)
         {
-            continue;
-        }
-        if (arch::SmpGetPercpu(id) != nullptr)
-        {
-            peer_id = id;
             have_peer = true;
             break;
-        }
-    }
-    if (have_peer)
-    {
-        if (!IpiCallOne(peer_id, &SelfTestBump, &ctx, /*wait=*/true))
-        {
-            ::duetos::core::Panic("cpu/ipi-call", "peer IpiCallOne wait=true returned false");
-        }
-        // After wait=true returns, the peer has incremented hits[peer_id].
-        if (__atomic_load_n(&ctx.hits[peer_id], __ATOMIC_RELAXED) != 1u)
-        {
-            ::duetos::core::Panic("cpu/ipi-call", "peer IpiCallOne wait=true did not run fn on peer");
         }
     }
 

@@ -841,6 +841,31 @@ __declspec(dllexport) BOOL FreeLibrary(void* hModule)
     return 1;
 }
 
+/* Dispatch DLL_THREAD_ATTACH (reason == 2, load order) or DLL_THREAD_DETACH
+ * (reason == 3, reverse load order) to every attached module that completed
+ * DLL_PROCESS_ATTACH and has not opted out via DisableThreadLibraryCalls. */
+void kernel32_notify_dll_thread_event(DWORD reason)
+{
+    if (reason != 2u && reason != 3u)
+        return;
+    K32DllLifecycleEntry entries[64];
+    const unsigned long long reverse_order = (reason == 3u) ? 1ULL : 0ULL;
+    const long long n = kernel32_dll_lifecycle(9ULL /* QueryThreadNotifyList */, reverse_order,
+                                               (unsigned long long)(UINT_PTR)entries, 64ULL);
+    if (n <= 0)
+        return;
+    const int count = (int)(n > 64 ? 64 : n);
+    for (int i = 0; i < count; ++i)
+    {
+        if (entries[i].entry_va != 0ULL)
+        {
+            typedef BOOL (*DllMainFn)(void*, DWORD, void*);
+            DllMainFn fn = (DllMainFn)(UINT_PTR)entries[i].entry_va;
+            (void)fn((void*)(UINT_PTR)entries[i].base_va, reason, (void*)0);
+        }
+    }
+}
+
 /* ------------------------------------------------------------------
  * SList family — slim-list intrusive stack. v0 returns NULL /
  * 0, matching the flat kOffReturnZero registration for these.

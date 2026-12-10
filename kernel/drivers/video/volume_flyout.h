@@ -127,6 +127,11 @@ constexpr u32 VolumeFlyoutStepWheel(u32 current_pct, i32 dz)
 
 /// Open the flyout with (ax, ay) as the upper-left corner. Idempotent.
 void VolumeFlyoutOpen(u32 ax, u32 ay);
+
+/// On Duet Aero Studio themes, opens the unified Control Center popover
+/// (including Per-PID HDA mixer); on legacy themes, opens the compact
+/// VolumeFlyout at `(ax, ay)`.
+void VolumeFlyoutOpenOrControlCenter(u32 ax, u32 ay);
 void VolumeFlyoutClose();
 bool VolumeFlyoutIsOpen();
 

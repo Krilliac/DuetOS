@@ -16,9 +16,11 @@
 #include "drivers/audio/audio.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_cmdline.h"
 #include "core/init.h"
 #include "core/panic.h"
 #include "drivers/audio/hda.h"
+#include "drivers/audio/hda_pcm.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -109,6 +111,91 @@ void LogAc(const AudioControllerInfo& a)
     arch::SerialWrite("\n");
 }
 
+u32 ParseDecimal(const char* s, u32 max_value)
+{
+    u32 v = 0;
+    if (s == nullptr || *s == '\0')
+        return 0;
+    for (; *s != '\0'; ++s)
+    {
+        if (*s < '0' || *s > '9')
+            return 0;
+        v = v * 10u + static_cast<u32>(*s - '0');
+        if (v > max_value)
+            return 0;
+    }
+    return v;
+}
+
+// Boot-time audible-output proof: `hda.tone=<hz>` (optional
+// `hda.tone_ms=<ms>`, default 1000) plays a sine through the HDA PCM layer
+// right after controller bring-up. Used by tools/test/qemu-hda-audible-smoke.sh.
+// Off unless the token is on the cmdline; blocks boot for the tone length.
+constinit bool g_boot_tone_done = false;
+
+void MaybePlayBootTone()
+{
+    // Once per boot: a driver-domain restart re-runs AudioInit.
+    if (g_boot_tone_done)
+        return;
+    g_boot_tone_done = true;
+    const char* cmdline = core::FindBootCmdline(0);
+    char val[16] = {};
+    if (!core::CmdlineValue(cmdline, "hda.tone", val, sizeof(val)))
+        return;
+    const u32 freq = ParseDecimal(val, 20000);
+    u32 ms = 1000;
+    char ms_val[16] = {};
+    if (core::CmdlineValue(cmdline, "hda.tone_ms", ms_val, sizeof(ms_val)))
+    {
+        const u32 parsed = ParseDecimal(ms_val, 10000);
+        if (parsed != 0)
+            ms = parsed;
+    }
+    if (freq == 0)
+    {
+        arch::SerialWrite("[hda-tone] FAIL bad hda.tone value\n");
+        return;
+    }
+    if (!hda::IsBroughtUp())
+    {
+        arch::SerialWrite("[hda-tone] FAIL no HDA controller brought up\n");
+        return;
+    }
+    arch::SerialWrite("[hda-tone] start freq=");
+    arch::SerialWriteHex(freq);
+    arch::SerialWrite(" ms=");
+    arch::SerialWriteHex(ms);
+    arch::SerialWrite("\n");
+    auto r = hda::HdaPlayTestTone(freq, ms, /*amplitude_pct=*/50);
+    if (!r.has_value())
+    {
+        arch::SerialWrite("[hda-tone] FAIL err=");
+        arch::SerialWriteHex(static_cast<u64>(r.error()));
+        arch::SerialWrite("\n");
+        return;
+    }
+    const hda::HdaToneReport& rep = r.value();
+    arch::SerialWrite(rep.routed ? "[hda-tone] PASS" : "[hda-tone] FAIL unrouted");
+    arch::SerialWrite(" frames=");
+    arch::SerialWriteHex(rep.frames_written);
+    arch::SerialWrite(" hw_bytes=");
+    arch::SerialWriteHex(rep.hw_bytes);
+    arch::SerialWrite(" ioc_irqs=");
+    arch::SerialWriteHex(rep.ioc_irqs);
+    arch::SerialWrite(" underruns=");
+    arch::SerialWriteHex(rep.underruns);
+    arch::SerialWrite(" sd=");
+    arch::SerialWriteHex(rep.sd_idx);
+    arch::SerialWrite(" codec=");
+    arch::SerialWriteHex(rep.codec);
+    arch::SerialWrite(" dac=");
+    arch::SerialWriteHex(rep.dac_nid);
+    arch::SerialWrite(" pin=");
+    arch::SerialWriteHex(rep.pin_nid);
+    arch::SerialWrite("\n");
+}
+
 } // namespace
 
 const char* AudioKindName(AudioKind k)
@@ -186,6 +273,7 @@ void AudioInit()
     {
         core::Log(core::LogLevel::Warn, "drivers/audio", "no PCI audio controllers found (QEMU default q35 is silent)");
     }
+    MaybePlayBootTone();
 }
 
 ::duetos::core::Result<void> AudioShutdown()

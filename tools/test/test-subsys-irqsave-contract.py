@@ -350,17 +350,37 @@ class SubsystemIrqsaveContractTests(unittest.TestCase):
         memfd_release = function_body(self.extra_cpp, r"void\s+MemfdRelease")
         ordered(memfd_release, "SpinLockGuard", "g_memfd_lock", "FreeFrame", "KFree")
 
+        # Since the waves 3-25 Linux deferred lane (per-signal siginfo queue),
+        # a claimed instance is re-published by UnclaimSignal on a failed
+        # delivery and a still-queued sibling's bit by RestorePending. Both
+        # wake signalfd readers, so both must run with g_signal_deliver_lock
+        # dropped: RestorePending right after the select section, and every
+        # rollback's UnclaimSignal after its rollback section is released.
         deliver = function_body(self.signal_cpp, r"bool\s+LinuxSignalCheckAndDeliver")
         ordered(
             deliver,
             "SpinLockAcquire(g_signal_deliver_lock)",
             "PickEligible",
             "SpinLockRelease(g_signal_deliver_lock",
+            "ProcessLinuxSignalRestorePending",
             "CopyToUser",
             "SpinLockAcquire(g_signal_deliver_lock)",
             "SpinLockRelease(g_signal_deliver_lock",
-            "ProcessLinuxSignalRestorePending",
+            "UnclaimSignal(p, claimed)",
         )
+        self.assertEqual(1, deliver.count("ProcessLinuxSignalRestorePending"))
+        unclaims = [m.start() for m in re.finditer(r"UnclaimSignal\(p, claimed\)", deliver)]
+        self.assertTrue(unclaims)
+        for pos in unclaims:
+            before = deliver[:pos]
+            self.assertGreater(
+                before.rfind("SpinLockRelease(g_signal_deliver_lock"),
+                before.rfind("SpinLockAcquire(g_signal_deliver_lock)"),
+                "UnclaimSignal must run with g_signal_deliver_lock released",
+            )
+        unclaim = function_body(self.signal_cpp, r"void\s+UnclaimSignal")
+        self.assertIn("ProcessLinuxSignalUnclaim", unclaim)
+        self.assertNotIn("g_signal_deliver_lock", unclaim)
 
         restore = function_body(self.signal_cpp, r"bool\s+LinuxSignalRestoreFrame")
         ordered(

@@ -64,17 +64,51 @@ struct ManifestInfo
     bool long_path_aware = false;
     u8 _pad[3] = {};
 
-    // SxS dependency identities — stored as fixed-size name strings.
-    // A real system would carry version quadruples, publicKeyToken,
-    // processorArchitecture, etc. v0 stores just the assembly name
-    // so the SxS DLL loader can search for matching directories.
-    // GAP: version/publicKeyToken/arch fields — when SxS versioning
-    //       matters for a real app.
+    // SxS dependency version quadruple (major.minor.build.revision).
+    struct SxsVersion
+    {
+        u16 major = 0;
+        u16 minor = 0;
+        u16 build = 0;
+        u16 revision = 0;
+        bool valid = false;
+    };
+
+    // Parsed SxS assembly identity metadata paired 1:1 with `sxs_deps[i]`.
+    struct SxsDepMeta
+    {
+        SxsVersion version = {};
+        char public_key_token[20] = {}; // 16 hex chars + NUL
+        char processor_arch[16] = {};   // "amd64", "x86", "wow64", "msil", "*", etc.
+    };
+
+    // SxS dependency identities — fixed-size name strings plus paired
+    // version quadruple, publicKeyToken, and processorArchitecture fields.
     static constexpr u32 kMaxSxsDeps = 8;
     static constexpr u32 kSxsNameMax = 64;
     u32 sxs_dep_count = 0;
     char sxs_deps[kMaxSxsDeps][kSxsNameMax] = {};
+    SxsDepMeta sxs_dep_meta[kMaxSxsDeps] = {};
 };
+
+/// Parse a dotted SxS version quadruple `"A.B.C.D"` (each component in
+/// `[0, 65535]`). Returns true and populates `*out` (with `valid = true`)
+/// on a valid 4-part version; returns false and zeroes `*out` otherwise.
+bool ParseSxsVersion(const u8* buf, u64 len, ManifestInfo::SxsVersion* out);
+
+/// Compare two valid SxS versions: returns -1 if `a < b`, 0 if equal, +1 if `a > b`.
+int CompareSxsVersion(const ManifestInfo::SxsVersion& a, const ManifestInfo::SxsVersion& b);
+
+/// True iff `dep_arch` (case-insensitive) is compatible with the target PE
+/// bitness (`target_is_pe32 == true` for x86/PE32, `false` for amd64/PE32+).
+/// Wildcard `"*"`, empty `""`, and `"msil"` match both.
+bool SxsArchMatches(const char* dep_arch, bool target_is_pe32);
+
+/// True iff dependency slot `dep_idx` in `info` matches `name` (case-insensitive),
+/// optional `min_version` (when non-null and valid), optional `public_key_token`
+/// (case-insensitive hex when non-null and non-empty), and `target_is_pe32`.
+bool SxsDepMatches(const ManifestInfo& info, u32 dep_idx, const char* name, const ManifestInfo::SxsVersion* min_version,
+                   const char* public_key_token, bool target_is_pe32);
 
 /// Parse a Win32 assembly manifest XML blob. On success returns a
 /// ManifestInfo with has_manifest = true and the extracted fields

@@ -1,6 +1,7 @@
 #include "apps/screenshot.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_safety_policy.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
@@ -608,7 +609,7 @@ void ScreenshotSelfTest()
     //     mismatch fails the umbrella.
     bool fs_skip = false;
     const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
+    if (v == nullptr || duetos::core::BootNoDiskWrite())
     {
         fs_skip = true;
     }
@@ -673,11 +674,12 @@ void ScreenshotSelfTest()
     g_screenshot_self_test_passed = ok;
     if (fs_skip && ok)
     {
-        // FAT32 not mounted — chrome leg passed but the round-trip
-        // leg was skipped. Keep the historical SKIP signal for the
-        // log-analyzer + emit the canonical sentinel so the Pass D
-        // umbrella aggregator still sees a PASS line.
-        SerialWrite("[shot] self-test SKIP: no FAT32 volume\n");
+        // FAT32 not mounted or no-disk-write=1 active — chrome leg passed
+        // while the FAT32 round-trip leg was skipped. Keep the historical SKIP
+        // signal for the log-analyzer + emit the canonical sentinel so the
+        // Pass D umbrella aggregator still sees a PASS line.
+        SerialWrite(duetos::core::BootNoDiskWrite() ? "[shot] self-test SKIP: no-disk-write=1 active\n"
+                                                    : "[shot] self-test SKIP: no FAT32 volume\n");
         SerialWrite("[screenshot-selftest] PASS (chrome only; fs SKIP)\n");
     }
     else

@@ -9,17 +9,23 @@
 #include "drivers/gpu/intel_gpu.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_cmdline.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_display.h"
 #include "drivers/gpu/intel_forcewake.h"
 #include "drivers/gpu/intel_ggtt.h"
 #include "drivers/gpu/intel_gpu_cmds.h"
 #include "drivers/gpu/intel_gsc_fw.h"
+#include "drivers/gpu/intel_guc.h"
 #include "loader/firmware_loader.h"
 #include "log/klog.h"
 #include "mm/dma.h"
 #include "mm/zone.h"
 #include "time/timekeeper.h"
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 namespace duetos::drivers::gpu::intel
 {
@@ -70,16 +76,45 @@ constinit BltSurfaceMapping g_blt_surface_mapping{};
 // concurrent compositor caller falls straight back to its CPU implementation.
 volatile u32 g_blt_submission_busy = 0;
 
+// Live read-only GuC runtime status populated by `intel::Probe` and monotonic
+// H2G plan fence sequence used by `IntelPrepareGucBatchPlan`.
+IntelGucRuntimeState g_guc_runtime_state{};
+u16 g_guc_plan_fence_seq = 1u;
+
+u16 NextGucPlanFence()
+{
+    const u16 fence = (g_guc_plan_fence_seq == 0u) ? static_cast<u16>(1u) : g_guc_plan_fence_seq;
+    g_guc_plan_fence_seq = (fence == 0xFFFFu) ? static_cast<u16>(1u) : static_cast<u16>(fence + 1u);
+    return fence;
+}
+
+inline void CpuPause()
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    _mm_pause();
+#else
+    asm volatile("pause" ::: "memory");
+#endif
+}
+
 bool TryClaimBltSubmission()
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return _InterlockedCompareExchange(reinterpret_cast<volatile long*>(&g_blt_submission_busy), 1L, 0L) == 0L;
+#else
     u32 expected = 0;
     return __atomic_compare_exchange_n(&g_blt_submission_busy, &expected, 1u, false, __ATOMIC_ACQUIRE,
                                        __ATOMIC_RELAXED);
+#endif
 }
 
 void ReleaseBltSubmission()
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    _InterlockedExchange(reinterpret_cast<volatile long*>(&g_blt_submission_busy), 0L);
+#else
     __atomic_store_n(&g_blt_submission_busy, 0u, __ATOMIC_RELEASE);
+#endif
 }
 
 struct BltSubmissionLease
@@ -174,13 +209,45 @@ u64 MapBltSurface(const BltSurfaceDescriptor& surface)
     return first_va;
 }
 
+bool CmdlineHasBareToken(const char* cmdline, const char* token)
+{
+    if (cmdline == nullptr || token == nullptr || token[0] == '\0')
+        return false;
+    u64 tok_len = 0;
+    while (token[tok_len] != '\0')
+        ++tok_len;
+    const char* p = cmdline;
+    while (*p != '\0')
+    {
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (*p == '\0')
+            break;
+        const char* start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            ++p;
+        const u64 span = static_cast<u64>(p - start);
+        if (span == tok_len)
+        {
+            bool eq = true;
+            for (u64 i = 0; i < tok_len; ++i)
+            {
+                if (start[i] != token[i])
+                {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq)
+                return true;
+        }
+    }
+    return false;
+}
+
 bool QueueColorBlt(const GpuInfo& g, u64 dst_va, const BltSurfaceDescriptor& surface, u32 x, u32 y, u32 width,
                    u32 height, u32 argb, u32* new_tail_out)
 {
-    constexpr u32 kBltDwords = 7;
-    constexpr u32 kFlushDwords = 3;
-    constexpr u32 kSubmitDwords = kBltDwords + kFlushDwords;
-
     if (new_tail_out == nullptr)
         return false;
 
@@ -189,23 +256,46 @@ bool QueueColorBlt(const GpuInfo& g, u64 dst_va, const BltSurfaceDescriptor& sur
     if (cur_head != cur_tail || cur_tail >= kIntelRingBytes || (cur_tail & 3u) != 0)
         return false;
 
-    const ColorBltPacket blt = EncodeColorBlt(dst_va, surface.geometry.pitch_bytes, x, y, x + width, y + height, argb);
+    const IntelBltKind blt_kind = IntelSelectBltKind(g.device_id);
+    const bool use_fast_blt = (blt_kind == IntelBltKind::FastColorBlt);
+    // Legacy XY_COLOR_BLT: 7 + 3 (MI_FLUSH_DW) = 10 dwords (qword-even).
+    // Gen12+ XY_FAST_COLOR_BLT: 16 + 3 (MI_FLUSH_DW) + 1 (MI_NOOP) = 20 dwords (qword-even).
+    const u32 submit_dwords = use_fast_blt ? (kXyFastColorBltDwords + 4u) : (7u + 3u);
+
     u32* ring = static_cast<u32*>(g_rcs_ring.virt);
     const u64 ring_dwords = kIntelRingBytes / sizeof(u32);
     u64 ofs = cur_tail / sizeof(u32);
-    if (ofs + kSubmitDwords > ring_dwords)
+    if (ofs + submit_dwords > ring_dwords)
     {
         while (ofs < ring_dwords)
             ring[ofs++] = kIntelMiNoop;
         ofs = 0;
     }
-    for (u32 i = 0; i < kBltDwords; ++i)
-        ring[ofs + i] = blt.dw[i];
-    ring[ofs + kBltDwords] = kMiFlushDw;
-    ring[ofs + kBltDwords + 1u] = 0;
-    ring[ofs + kBltDwords + 2u] = 0;
 
-    const u32 new_tail = static_cast<u32>(((ofs + kSubmitDwords) * sizeof(u32)) % kIntelRingBytes);
+    if (use_fast_blt)
+    {
+        const bool target_sysmem = IntelForcewakeProfile(g.device_id).is_discrete;
+        const FastColorBltPacket fblt =
+            EncodeFastColorBlt(dst_va, surface.geometry.pitch_bytes, x, y, x + width, y + height, argb, target_sysmem);
+        for (u32 i = 0; i < kXyFastColorBltDwords; ++i)
+            ring[ofs + i] = fblt.dw[i];
+        ring[ofs + kXyFastColorBltDwords] = kMiFlushDw;
+        ring[ofs + kXyFastColorBltDwords + 1u] = 0;
+        ring[ofs + kXyFastColorBltDwords + 2u] = 0;
+        ring[ofs + kXyFastColorBltDwords + 3u] = kIntelMiNoop;
+    }
+    else
+    {
+        const ColorBltPacket blt =
+            EncodeColorBlt(dst_va, surface.geometry.pitch_bytes, x, y, x + width, y + height, argb);
+        for (u32 i = 0; i < 7u; ++i)
+            ring[ofs + i] = blt.dw[i];
+        ring[ofs + 7u] = kMiFlushDw;
+        ring[ofs + 8u] = 0;
+        ring[ofs + 9u] = 0;
+    }
+
+    const u32 new_tail = static_cast<u32>(((ofs + submit_dwords) * sizeof(u32)) % kIntelRingBytes);
     mm::DmaSyncForDevice(g_rcs_ring, 0, kIntelRingBytes);
     Mmio32Write(g, kIntelRcsTail, new_tail);
     *new_tail_out = new_tail;
@@ -222,7 +312,7 @@ bool PollColorBlt(const GpuInfo& g, u32 new_tail)
     {
         if (Mmio32(g, kIntelRcsHead) == new_tail)
             return true;
-        asm volatile("pause" ::: "memory");
+        CpuPause();
         if (start_ns != 0)
         {
             const u64 now_ns = ::duetos::time::MonotonicNs();
@@ -235,8 +325,134 @@ bool PollColorBlt(const GpuInfo& g, u32 new_tail)
 
 } // namespace
 
+bool IntelSafeModeEnabled()
+{
+    const char* cmdline = ::duetos::core::FindBootCmdline(0);
+    if (cmdline == nullptr)
+        return false;
+    return ::duetos::core::CmdlineMatches(cmdline, "intel_safe", "1") || CmdlineHasBareToken(cmdline, "intel_safe") ||
+           ::duetos::core::CmdlineMatches(cmdline, "hw-safe", "1") || CmdlineHasBareToken(cmdline, "nomodeset") ||
+           ::duetos::core::CmdlineMatches(cmdline, "nomodeset", "1");
+}
+
+bool IntelQueryGucCaps(const GpuInfo& g, GucArchProfile* out_profile, GucAdsLayout* out_ads)
+{
+    if (g.vendor_id != kVendorIntel)
+        return false;
+    const GucArchProfile prof = GucProfileForDevice(g.device_id);
+    if (!prof.guc_submission_supported)
+        return false;
+    GucAdsLayout ads{};
+    if (!GucAdsBuildLayout(g.device_id, &ads))
+        return false;
+    if (out_profile != nullptr)
+        *out_profile = prof;
+    if (out_ads != nullptr)
+        *out_ads = ads;
+    return true;
+}
+
+const IntelGucRuntimeState& IntelGetGucRuntimeState()
+{
+    return g_guc_runtime_state;
+}
+
+::duetos::core::Result<void> IntelPrepareGucBatchPlan(const GpuInfo& g, u64 bb_ggtt_addr, u32 lrc_id,
+                                                      GucSubmissionPlan* out)
+{
+    if (out == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    *out = GucSubmissionPlan{};
+
+    // Fail-closed gate: safe mode, non-Intel, unverified silicon, or pre-Gen12
+    // GPUs return Unsupported with zero MMIO reads or writes.
+    if (IntelSafeModeEnabled())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if (g.vendor_id != kVendorIntel)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if (!IntelForcewakeProfile(g.device_id).verified_gen)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    GucArchProfile prof{};
+    GucAdsLayout ads{};
+    if (!IntelQueryGucCaps(g, &prof, &ads))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    // Validate GGTT batch buffer address (non-zero, qword-aligned, < 4 GiB) and context ID.
+    if (bb_ggtt_addr == 0ull || (bb_ggtt_addr & 7ull) != 0ull || (bb_ggtt_addr >> 32u) != 0ull)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (lrc_id >= kGucMaxContextId)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    GucLrcDescriptor lrc{};
+    u64 lrc_desc64 = 0ull;
+    if (!GucBuildLrcTemplate(g.device_id, lrc_id, GucEngineClass::Render, 0u, /*privileged=*/true, &lrc, &lrc_desc64))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    // 3-dword MI_BATCH_BUFFER_START (GGTT) + 1-dword MI_NOOP = 16 bytes (qword-aligned).
+    constexpr u32 kBatchRingTailBytes = 16u;
+    const u16 sched_fence = NextGucPlanFence();
+    const u16 submit_fence = NextGucPlanFence();
+
+    GucCtbHeader sched_hdr{};
+    u32 sched_payload[kGucSchedContextModePayloadDwords]{};
+    const GucSchedContextModeArgs sched_args{lrc_id, /*enable=*/true, /*immediate=*/true};
+    if (GucBuildSchedContextModeSet(sched_args, sched_fence, &sched_hdr, sched_payload) != GucCtbStatus::Ok)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    GucCtbHeader submit_hdr{};
+    u32 submit_payload[kGucContextSubmitPayloadDwords]{};
+    const GucContextSubmitArgs submit_args{lrc_id, kBatchRingTailBytes, static_cast<u32>(submit_fence)};
+    if (GucBuildContextSubmit(submit_args, submit_fence, &submit_hdr, submit_payload) != GucCtbStatus::Ok)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    out->valid = true;
+    out->doorbell_mmio_written = false; // strictly fail-closed: zero MMIO writes
+    out->device_id = g.device_id;
+    out->profile = prof;
+    out->ads = ads;
+    out->lrc = lrc;
+    out->lrc_desc64 = lrc_desc64;
+    out->batch_buffer_ggtt = bb_ggtt_addr;
+    out->batch_start = EncodeBatchBufferStart(bb_ggtt_addr, /*ggtt=*/true);
+    out->ring_tail_bytes = kBatchRingTailBytes;
+
+    out->sched_mode_hdr = sched_hdr;
+    out->sched_mode_transport_dw = GucEncodeTransportWord(sched_hdr);
+    out->sched_mode_hxg_dw = GucEncodeHxgWord(sched_hdr);
+    for (u32 i = 0u; i < kGucSchedContextModePayloadDwords; ++i)
+        out->sched_mode_payload[i] = sched_payload[i];
+
+    out->submit_hdr = submit_hdr;
+    out->submit_transport_dw = GucEncodeTransportWord(submit_hdr);
+    out->submit_hxg_dw = GucEncodeHxgWord(submit_hdr);
+    for (u32 i = 0u; i < kGucContextSubmitPayloadDwords; ++i)
+        out->submit_payload[i] = submit_payload[i];
+
+    ++g_guc_runtime_state.prepared_plans;
+    return {};
+}
+
+::duetos::core::Result<void> IntelRingGucDoorbell(const GpuInfo& g, const GucSubmissionPlan& plan)
+{
+    if (!plan.valid || plan.device_id != g.device_id)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (IntelSafeModeEnabled() || g.vendor_id != kVendorIntel || !IntelForcewakeProfile(g.device_id).verified_gen)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    // Real-silicon GuC firmware upload & doorbell MMIO writes remain strictly
+    // fail-closed until validated on real hardware.
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
+
 void Probe(GpuInfo& g)
 {
+    const bool safe_mode = IntelSafeModeEnabled();
+    g_guc_runtime_state = IntelGucRuntimeState{};
+    g_guc_runtime_state.probed = true;
+    g_guc_runtime_state.safe_mode = safe_mode;
+    g_guc_runtime_state.device_id = g.device_id;
+    g_guc_runtime_state.doorbell_armed = false;
+
     if (g.mmio_virt == nullptr)
     {
         arch::SerialWrite("[gpu/intel] BAR0 not mapped — probe skipped\n");
@@ -246,6 +462,7 @@ void Probe(GpuInfo& g)
     const u32 dword0 = Mmio32(g, kIntelRegGenInfo);
     g.probe_reg = dword0;
     g.mmio_live = (dword0 != 0xFFFFFFFFu);
+    g_guc_runtime_state.mmio_live = g.mmio_live;
     if (!g.mmio_live)
     {
         // Same dead-chip shape as iwlwifi/mt76: a register reads
@@ -316,10 +533,35 @@ void Probe(GpuInfo& g)
     ProbeFirmwareBlob("intel-gpu", "[gpu/intel]", "guc.bin");
     ProbeFirmwareBlob("intel-gpu", "[gpu/intel]", "huc.bin");
 
-    // Slice 5: detect connected panels by reading their EDID over GMBUS.
-    // Real-HW only — QEMU has no Intel device, so this is never reached
-    // there (Probe runs only for vendor=Intel 0x8086).
-    IntelDisplayProbe(g);
+    // Read-only GuC capability, ADS layout, CTB sizing & LRC template summary (zero MMIO writes).
+    {
+        GucArchProfile guc_prof{};
+        GucAdsLayout guc_ads{};
+        if (IntelQueryGucCaps(g, &guc_prof, &guc_ads))
+        {
+            g_guc_runtime_state.supported = true;
+            g_guc_runtime_state.profile = guc_prof;
+            g_guc_runtime_state.ads = guc_ads;
+            g_guc_runtime_state.ctb_desc_bytes = static_cast<u32>(sizeof(GucCtbDesc));
+            g_guc_runtime_state.h2g_ring_dwords = kGucDefaultH2gRingDwords;
+            g_guc_runtime_state.g2h_ring_dwords = kGucDefaultG2hRingDwords;
+            (void)GucBuildLrcTemplate(g.device_id, 0u, GucEngineClass::Render, 0u, /*privileged=*/true,
+                                      &g_guc_runtime_state.lrc_template, &g_guc_runtime_state.lrc_desc64_template);
+            arch::SerialWrite("[gpu/intel/guc] caps abi=");
+            arch::SerialWriteHex(guc_prof.abi_major);
+            arch::SerialWrite(" ads_bytes=");
+            arch::SerialWriteHex(guc_ads.total_bytes);
+            arch::SerialWrite(" ccs=");
+            arch::SerialWrite(guc_prof.supports_compute_class ? "yes\n" : "no\n");
+        }
+    }
+
+    // Slice 5: detect connected panels by reading their EDID over GMBUS + DP-AUX.
+    // Real-HW only — gated on !intel_safe and verified Intel generation.
+    if (!safe_mode && IntelForcewakeProfile(g.device_id).verified_gen)
+    {
+        IntelDisplayProbe(g);
+    }
 }
 
 ::duetos::core::Result<void> Bringup(GpuInfo& g)
@@ -327,8 +569,19 @@ void Probe(GpuInfo& g)
     KLOG_TRACE_SCOPE("drivers/gpu/intel", "Bringup");
     if (g_brought_up)
         return ::duetos::core::Err{::duetos::core::ErrorCode::AlreadyExists};
-    if (g.mmio_virt == nullptr || !g.mmio_live)
+    if (g.vendor_id != kVendorIntel || g.mmio_virt == nullptr || !g.mmio_live)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    if (IntelSafeModeEnabled())
+    {
+        arch::SerialWrite("[gpu/intel] intel_safe mode active — ring bring-up skipped\n");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+    const ForcewakeProfile fw_prof = IntelForcewakeProfile(g.device_id);
+    if (!fw_prof.verified_gen)
+    {
+        arch::SerialWrite("[gpu/intel] unverified Intel device_id — ring bring-up skipped\n");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
 
     // Allocate the RCS ring backing. Zone::Dma32 so the engine sees
     // the address inside the 32-bit aperture without GTT
@@ -417,7 +670,7 @@ void Probe(GpuInfo& g)
             ring_live = true;
             break;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
         if (start_ns != 0)
         {
             const u64 now_ns = ::duetos::time::MonotonicNs();
@@ -537,7 +790,7 @@ u32 IntelRcsStoreImmProbe(u32 value)
             engine_advanced = true;
             break;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
         if (start_ns != 0)
         {
             const u64 now = ::duetos::time::MonotonicNs();
@@ -633,7 +886,7 @@ u32 IntelBatchExecProbe(u32 cookie)
             advanced = true;
             break;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
         if (start_ns != 0)
         {
             const u64 now = ::duetos::time::MonotonicNs();
@@ -682,25 +935,42 @@ u32 IntelBltColorFillProbe(u32 argb)
         px[i] = 0xDEADBEEFu;
     mm::DmaSyncForDevice(surf, 0, 0x1000u);
 
-    // Fill an 8x1 rect at (0,0) of a one-page (4096-byte-pitch) surface.
-    const ColorBltPacket blt = EncodeColorBlt(surf_va, /*pitch=*/0x1000u, 0, 0, 8, 1, argb);
+    // Fill an 8x1 rect at (0,0) of a one-page (4096-byte-pitch) surface,
+    // selecting XY_FAST_COLOR_BLT on Gen12+/Xe/Arc/Xe2 or legacy XY_COLOR_BLT
+    // on Gen9–Gen11.
+    const bool use_fast_blt = (IntelSelectBltKind(g.device_id) == IntelBltKind::FastColorBlt);
+    const u64 need = use_fast_blt ? (kXyFastColorBltDwords + 4u) : (7u + 3u);
     u32* ring = static_cast<u32*>(g_rcs_ring.virt);
     const u64 ring_dwords = kIntelRingBytes / 4u;
     const u32 cur_tail = Mmio32(g, kIntelRcsTail);
     u64 ofs = (cur_tail / 4u) % ring_dwords;
-    constexpr u64 kNeed = 7u + 3u; // 7-dword BLT + 3-dword MI_FLUSH_DW (even)
-    if (ofs + kNeed > ring_dwords)
+    if (ofs + need > ring_dwords)
     {
         while (ofs < ring_dwords)
             ring[ofs++] = kIntelMiNoop;
         ofs = 0;
     }
-    for (u32 i = 0; i < 7; ++i)
-        ring[ofs + i] = blt.dw[i];
-    ring[ofs + 7] = kMiFlushDw; // MI_FLUSH_DW (len 1 -> 3 dwords)
-    ring[ofs + 8] = 0;          // post-sync address = none
-    ring[ofs + 9] = 0;          // post-sync data = none
-    const u32 new_tail = static_cast<u32>(((ofs + kNeed) * 4u) % kIntelRingBytes);
+    if (use_fast_blt)
+    {
+        const bool target_sysmem = IntelForcewakeProfile(g.device_id).is_discrete;
+        const FastColorBltPacket fblt = EncodeFastColorBlt(surf_va, /*pitch=*/0x1000u, 0, 0, 8, 1, argb, target_sysmem);
+        for (u32 i = 0; i < kXyFastColorBltDwords; ++i)
+            ring[ofs + i] = fblt.dw[i];
+        ring[ofs + kXyFastColorBltDwords] = kMiFlushDw; // MI_FLUSH_DW (len 1 -> 3 dwords)
+        ring[ofs + kXyFastColorBltDwords + 1u] = 0;     // post-sync address = none
+        ring[ofs + kXyFastColorBltDwords + 2u] = 0;     // post-sync data = none
+        ring[ofs + kXyFastColorBltDwords + 3u] = kIntelMiNoop;
+    }
+    else
+    {
+        const ColorBltPacket blt = EncodeColorBlt(surf_va, /*pitch=*/0x1000u, 0, 0, 8, 1, argb);
+        for (u32 i = 0; i < 7u; ++i)
+            ring[ofs + i] = blt.dw[i];
+        ring[ofs + 7u] = kMiFlushDw; // MI_FLUSH_DW (len 1 -> 3 dwords)
+        ring[ofs + 8u] = 0;          // post-sync address = none
+        ring[ofs + 9u] = 0;          // post-sync data = none
+    }
+    const u32 new_tail = static_cast<u32>(((ofs + need) * 4u) % kIntelRingBytes);
     mm::DmaSyncForDevice(g_rcs_ring, 0, kIntelRingBytes);
     Mmio32Write(g, kIntelRcsTail, new_tail);
 
@@ -715,7 +985,7 @@ u32 IntelBltColorFillProbe(u32 argb)
             advanced = true;
             break;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
         if (start_ns != 0)
         {
             const u64 now = ::duetos::time::MonotonicNs();

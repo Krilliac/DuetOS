@@ -37,9 +37,11 @@ struct Process;
  *   - Imports (directory 1) — every IAT slot bound against the
  *     preloaded DLL export tables, the api-set contract table, and
  *     the kernel thunk page.
- *   - Delay-load imports (directory 13) — bound EAGERLY through the
- *     same ladder, so the image's own __delayLoadHelper2 never
- *     runs. See wiki/reference/Design-Decisions.md.
+ *   - Delay-load imports (directory 13) — both modern RVA-form and
+ *     legacy VC6 absolute-VA descriptors are bound EAGERLY through the
+ *     same ladder (and `rvaHmod` is populated with the cached module
+ *     handle), so the image's own __delayLoadHelper2 never needs to
+ *     run. See wiki/reference/Design-Decisions.md.
  *   - TLS (directory 9) — .tls template copied per-thread,
  *     TEB.ThreadLocalStoragePointer + _tls_index wired, and the
  *     AddressOfCallBacks array invoked in ring 3 via a generated
@@ -52,8 +54,6 @@ struct Process;
  *   - Bound imports (directory 11) and the delay-load bound IAT:
  *     both are prebind caches, ignored in favour of a real bind.
  *   - COM descriptor (directory 14) — no managed images.
- *   - The VC6 absolute-VA delay-load descriptor form (dlattrRva
- *     clear); those descriptors are skipped, not bound.
  *
  * Stack handling honours the Optional Header: the image's
  * SizeOfStackReserve / SizeOfStackCommit (both clamped) lay out a

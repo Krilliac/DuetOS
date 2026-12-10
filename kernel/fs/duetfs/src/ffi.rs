@@ -23,11 +23,11 @@ use crate::block_dev::{BlockDevice, ExternBlockDevice, ExternBlockDeviceOps};
 use crate::compress;
 use crate::crypto;
 use crate::format::{
-    BLOCK_SIZE, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, JOURNAL_LBA, MAX_TOTAL_BLOCKS, NAME_MAX, NODE_KIND_DIR,
-    NODE_KIND_FILE, NODE_KIND_UNUSED, ROOT_NODE_ID, SALT_BYTES, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, XATTR_NAME_MAX,
-    XATTR_VALUE_MAX,
+    BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, MAX_TOTAL_BLOCKS, MIN_TOTAL_BLOCKS,
+    NAME_MAX, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_UNUSED, ROOT_NODE_ID, SALT_BYTES, SUPERBLOCK_LBA,
+    SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
 };
-use crate::fs::{Fs, FsError};
+use crate::fs::{read_validated_superblock, Fs, FsError};
 use crate::journal;
 use crate::mkfs;
 use crate::path::split_parent_and_name;
@@ -55,10 +55,16 @@ const STATUS_XDEV_LINK: u32 = 15;
 const STATUS_SYMLINK_LOOP: u32 = 16;
 
 // Keep native lengths from expanding into unbounded slice validity or
-// work requirements. Path resolution has a matching 4-KiB scratch cap,
-// and a v8 image cannot address more than MAX_TOTAL_BLOCKS blocks.
+// work requirements. Path resolution has a matching 4-KiB scratch cap.
+// FFI_MAX_IO_BYTES bounds a single read/write transfer (and the file
+// offset a write may reach) at 4 MiB — deliberately NOT the 128 MiB
+// MAX_TOTAL_BLOCKS image span, so one hostile call cannot pin a huge
+// slice or drive work proportional to the whole volume. Mirrored by
+// kMaxIoBytes = 1024 * kBlockSize in include/duetfs.h.
 const FFI_PATH_CSTRING_MAX: usize = 4096 + 1;
-const FFI_MAX_IO_BYTES: usize = (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE;
+const FFI_MAX_IO_BYTES: usize = (CRC_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE;
+const _: () = assert!(FFI_MAX_IO_BYTES == 4 * 1024 * 1024);
+const _: () = assert!(FFI_MAX_IO_BYTES <= (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE);
 
 #[repr(C)]
 pub struct DuetFsDevice {
@@ -239,10 +245,17 @@ unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
-    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+    let Some(dev) = (unsafe { make_dev(desc) }) else {
         return 0;
     };
-    Fs::open(&mut dev).is_ok() as c_uint
+    if dev.block_count() < MIN_TOTAL_BLOCKS {
+        return 0;
+    }
+    // Probe inspects ONLY block 0 (superblock magic, version, owner GUID,
+    // DiskLayout consistency, and sb_crc32). Never call Fs::open here:
+    // probing must stay read-only (no journal replay), zero-alloc (no
+    // CrcTable Vec), and small-stack (no inline BitmapAllocator).
+    read_validated_superblock(&dev).is_ok() as c_uint
 }
 
 /// # Safety
@@ -465,53 +478,23 @@ pub unsafe extern "C" fn duetfs_readdir(
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
-    let dir = match fs.read_node(dir_node_id) {
-        Ok(n) => n,
-        Err(e) => return err_to_status(e),
-    };
-    if dir.kind != NODE_KIND_DIR {
-        return STATUS_NOT_A_DIR;
-    }
-    if start_index >= dir.child_count {
-        return STATUS_OK; // past the end — count stays 0
-    }
-    let lba = match fs.dir_block(&dir) {
-        Ok(l) => l,
-        Err(e) => return err_to_status(e),
-    };
-    let mut block = [0u8; BLOCK_SIZE];
-    if let Err(e) = fs.read_data_block(lba, &mut block) {
-        return err_to_status(e);
-    }
-    let available = (dir.child_count - start_index) as usize;
-    let produce = core::cmp::min(available, bounded_out_max);
-    if ffi_range(out, produce).is_none() {
-        return STATUS_INVALID;
-    }
     let mut written = 0usize;
-    for relative in 0..produce {
-        let i = start_index + relative as u32;
-        let off = (i as usize) * 4;
-        let id = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        let child = match fs.read_node(id) {
-            Ok(n) => n,
-            Err(e) => return err_to_status(e),
-        };
-        let nb = child.name_bytes();
-        let mut name = [0u8; NAME_MAX];
-        name[..nb.len()].copy_from_slice(nb);
+    let res = fs.readdir(dir_node_id, start_index, bounded_out_max, |info| {
         let entry = DuetFsDirEntry {
-            node_id: id,
-            kind: child.kind,
-            size_bytes: child.size_bytes,
-            name_len: nb.len() as u32,
-            name,
+            node_id: info.node_id,
+            kind: info.kind,
+            size_bytes: info.size_bytes,
+            name_len: info.name_len,
+            name: info.name,
         };
-        // SAFETY: the complete output range was validated above and
-        // `written < produce`; raw construction permits C callers to
+        // SAFETY: `ffi_range(out, bounded_out_max)` was validated above and
+        // `written < bounded_out_max`; raw construction permits C callers to
         // provide uninitialized DirEntry storage.
         unsafe { core::ptr::write(out.add(written), entry) };
         written += 1;
+    });
+    if let Err(e) = res {
+        return err_to_status(e);
     }
     if !unsafe { ffi_write_optional(out_count, written) } {
         return STATUS_INVALID;
@@ -650,6 +633,48 @@ pub unsafe extern "C" fn duetfs_unlink_path(
     };
     match fs.unlink(parent.node_id, name) {
         Ok(()) => STATUS_OK,
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// Hard-link count of `node_id` (0 for an unused node). Lets the kernel
+/// tell the unlink of a node's last name (the id becomes reusable) from the
+/// unlink of one of several hard links.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_node_link_count(
+    desc: *const DuetFsDevice,
+    node_id: u32,
+    out_link_count: *mut u32,
+) -> c_uint {
+    if out_link_count.is_null()
+        || !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_link_count, 1)])
+        || !unsafe { ffi_write_optional(out_link_count, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.read_node(node_id) {
+        Ok(node) => {
+            let count = if node.kind == NODE_KIND_UNUSED {
+                0
+            } else {
+                node.link_count
+            };
+            if !unsafe { ffi_write_optional(out_link_count, count) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
         Err(e) => err_to_status(e),
     }
 }
@@ -840,10 +865,8 @@ pub unsafe extern "C" fn duetfs_readlink(
 }
 
 /// Create a hard link at `new_path` pointing at the same inode as
-/// `existing_path`. v3 caveat: the new dirent shares the target's
-/// existing name; passing a `new_path` whose last component
-/// differs from the target's name returns STATUS_INVALID until a
-/// future slice introduces a separate dirent table.
+/// `existing_path`. Stores an independent dirent name in the target
+/// directory without mutating the inode's `name` field.
 /// # Safety
 /// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
 /// for the duration of the call; DuetFS never retains them after returning.
@@ -882,6 +905,54 @@ pub unsafe extern "C" fn duetfs_link(
         Err(e) => return err_to_status(e),
     };
     match fs.link(target.node_id, parent.node_id, name) {
+        Ok(()) => STATUS_OK,
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// Rename / move `old_path` to `new_path` (same-dir or cross-dir).
+/// Updates only the moved dirent without mutating sibling hard links' names.
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_rename(
+    desc: *const DuetFsDevice,
+    old_path: *const c_uchar,
+    old_max: usize,
+    new_path: *const c_uchar,
+    new_max: usize,
+) -> c_uint {
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let old_path_scope = ();
+    let Some(old_bytes) = (unsafe { cstr_to_slice(old_path, old_max, &old_path_scope) }) else {
+        return STATUS_INVALID;
+    };
+    let new_path_scope = ();
+    let Some(new_bytes) = (unsafe { cstr_to_slice(new_path, new_max, &new_path_scope) }) else {
+        return STATUS_INVALID;
+    };
+    let Some((old_parent_path, old_name)) = split_parent_and_name(old_bytes) else {
+        return STATUS_INVALID;
+    };
+    let Some((new_parent_path, new_name)) = split_parent_and_name(new_bytes) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    let old_parent = match fs.lookup_path(old_parent_path) {
+        Ok(r) => r,
+        Err(e) => return err_to_status(e),
+    };
+    let new_parent = match fs.lookup_path(new_parent_path) {
+        Ok(r) => r,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -948,10 +1019,16 @@ pub unsafe extern "C" fn duetfs_journal_apply(
     let Some(buf) = (unsafe { ffi_slice(payload, BLOCK_SIZE, &payload_scope) }) else {
         return STATUS_INVALID;
     };
+    // The journal + snapshot exclusion ranges move with the CRC
+    // table, so take them from the fully validated superblock layout.
+    let layout = match read_validated_superblock(&dev) {
+        Ok((_, layout)) => layout,
+        Err(e) => return err_to_status(e),
+    };
     // txn_id of 1 is fine for the standalone helper — Fs::open's
     // replay path doesn't depend on monotonicity (it only reads the
     // descriptor's `state`).
-    match journal::apply(&mut dev, JOURNAL_LBA, 1, &[(target_lba, buf)]) {
+    match journal::apply(&mut dev, &layout, 1, &[(target_lba, buf)]) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -980,7 +1057,11 @@ pub unsafe extern "C" fn duetfs_journal_inject_for_test(
     let Some(buf) = (unsafe { ffi_slice(payload, BLOCK_SIZE, &payload_scope) }) else {
         return STATUS_INVALID;
     };
-    match journal::inject_committed_for_test(&mut dev, JOURNAL_LBA, 1, &[(target_lba, buf)]) {
+    let layout = match read_validated_superblock(&dev) {
+        Ok((_, layout)) => layout,
+        Err(e) => return err_to_status(e),
+    };
+    match journal::inject_committed_for_test(&mut dev, &layout, 1, &[(target_lba, buf)]) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -999,7 +1080,11 @@ pub unsafe extern "C" fn duetfs_journal_state(desc: *const DuetFsDevice) -> c_ui
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return c_uint::MAX;
     };
-    match journal::peek_descriptor(&mut dev, JOURNAL_LBA) {
+    let layout = match read_validated_superblock(&dev) {
+        Ok((_, layout)) => layout,
+        Err(_) => return c_uint::MAX,
+    };
+    match journal::peek_descriptor(&mut dev, layout.journal_lba) {
         Ok(d) => d.state,
         Err(_) => c_uint::MAX,
     }

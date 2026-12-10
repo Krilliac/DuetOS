@@ -17,10 +17,13 @@
  * must hold for Verify() to return true:
  *
  *   1. Signature(s): every certificate in the path is signed by the
- *      public key of the next cert up — RSA-PKCS#1 v1.5 (SHA-256 or
- *      SHA-384), RSASSA-PSS (SHA-256, MGF1-SHA-256, saltLen=32), OR
- *      ECDSA + SHA-256 (P-256) / SHA-384 (P-384) — terminating at a key
- *      we trust a priori.
+ *      public key of the next cert up — RSA-PKCS#1 v1.5 (SHA-256,
+ *      SHA-384, or SHA-512), RSASSA-PSS (SHA-256 / SHA-384 / SHA-512
+ *      with matching MGF1 and saltLen == hLen), ECDSA + SHA-256 /
+ *      SHA-384 / SHA-512 over NIST P-256 / P-384, OR Ed25519 (RFC 8410
+ *      id-Ed25519 with absent AlgorithmIdentifier parameters) —
+ *      terminating at a key we trust a priori, with strict inner TBS ==
+ *      outer signatureAlgorithm byte-for-byte equality.
  *   2. Chain-to-anchor: the path terminates at a certificate whose
  *      public key is in our embedded trust store (a small set of
  *      self-signed roots). Depth is bounded at 4 (leaf + up to 3
@@ -83,50 +86,58 @@
  * unsupported shape fails CLOSED (returns false / "not trusted"), and
  * no path returns true without all four checks passing.
  *
- * Supported signature primitives: RSA-PKCS#1 v1.5 + SHA-256, and ECDSA
- * over NIST P-256 (ecdsa-with-SHA256) and P-384 (ecdsa-with-SHA384). The
- * EC math lives in net/ec.{h,cpp}; SHA-384 in crypto/sha384.{h,cpp}.
+ * Supported signature primitives: RSA-PKCS#1 v1.5 + SHA-256/384/512,
+ * RSASSA-PSS + SHA-256/384/512 (MGF1 matching hash, saltLen == hLen),
+ * ECDSA over NIST P-256, P-384, and P-521 with SHA-256/384/512, and Ed25519
+ * (RFC 8032 / RFC 8410 id-Ed25519). The EC math lives in net/ec.{h,cpp};
+ * Ed25519 in crypto/ed25519.{h,cpp}; SHA-384/512 in crypto/sha384.{h,cpp}
+ * and crypto/sha512.{h,cpp}.
+ *
+ * Supported X.509 v3 extensions (enforced whether critical or non-critical):
+ *   - basicConstraints (2.5.29.19), keyUsage (2.5.29.15),
+ *   - subjectAltName (2.5.29.17): dNSName [2], rfc822Name [1], URI [6],
+ *     iPAddress [7], registeredID [8], and directoryName [4],
+ *   - extendedKeyUsage (2.5.29.37): serverAuth / clientAuth / OCSPSigning /
+ *     anyExtendedKeyUsage enforced fail-closed across leaf and CA chain,
+ *   - nameConstraints (2.5.29.30): permittedSubtrees & excludedSubtrees
+ *     enforced across CA -> leaf chains for dNSName, iPAddress (CIDR), and
+ *     directoryName (RDN prefix).
+ *   - Revocation validation: RFC 5280 DER CRL (`VerifyCrlForCert[Ex]`) and
+ *     RFC 6960 DER OCSP BasicResponse (`VerifyOcspResponse[Ex]` /
+ *     `VerifyStapledOcspChain[Ex]`), plus the policy inputs the TLS layer
+ *     needs: AIA id-ad-ocsp + CRLDistributionPoints URLs and the RFC 7633
+ *     TLS Feature (must-staple) via `GetCertRevocationInfo`, OCSP request
+ *     encoding (`BuildOcspRequest`) and a CertID cache key
+ *     (`OcspCertIdKey`). The TLS Feature extension is recognised even when
+ *     marked critical. Fetching / caching / the soft-fail policy live in
+ *     kernel/net/tls_revocation.{h,cpp}.
+ *   - Trust store: the Mozilla NSS / CCADB server-auth root set
+ *     (CKA_TRUST_SERVER_AUTH = CKT_NSS_TRUSTED_DELEGATOR), generated from
+ *     certdata.txt by tools/build/gen-root-store.py into
+ *     x509_root_store_generated.h with per-root SHA-256 pins and NSS
+ *     server distrust-after dates (applied to the leaf's notBefore), plus
+ *     the synthetic test roots used by the self-test fixtures.
  *
  * GAP (deliberately unimplemented — fail closed on each):
- *   - Other signature schemes: RSA-PSS, Ed25519/Ed448, ECDSA over P-521 /
- *     brainpool, ecdsa-with-SHA1 / SHA-512, compressed EC points (only the
- *     0x04 uncompressed SEC1 form is accepted). A cert signed any other
- *     way fails verification.
- *   - Name constraints and the rest of the keyUsage / extendedKeyUsage
- *     policy surface are not IMPLEMENTED (only keyCertSign is enforced,
- *     on issuers) — but they are not ignored either: because check 6
- *     rejects any unrecognised CRITICAL extension, a certificate that
- *     carries a critical nameConstraints / policyConstraints /
- *     inhibitAnyPolicy fails closed rather than having its constraint
- *     silently dropped. The cost is real and worth naming: a server
- *     whose chain marks extendedKeyUsage (or any other extension we do
- *     not decode) CRITICAL will not connect until that extension is
- *     implemented. That is the first thing to check when a site fails
- *     to verify for no obvious reason — dump its chain with
- *     `tools/test/x509-embedded-extensions.py`. Widen the recognised
- *     set only by IMPLEMENTING an extension, never by ignoring it.
- *   - Only the first 16 subjectAltName dNSName entries are retained; a
- *     hostname appearing past that point will not match (fails closed).
- *   - The structured subjectAltName GeneralNames — otherName [0],
- *     x400Address [3], directoryName [4], ediPartyName [5] — carry
- *     nested schemas this layer does not implement, so a certificate
- *     whose SAN contains one is REFUSED rather than having that entry
- *     skipped unvalidated. directoryName is the one seen in the wild.
+ *   - Other signature schemes: Ed448, brainpool, legacy sha1WithRSA /
+ *     ecdsa-with-SHA1, RSA-PSS with mismatched hash/MGF1 or non-hLen
+ *     saltLength. A cert signed any other way fails verification.
+ *   - policyConstraints / inhibitAnyPolicy / policyMappings: rejected fail-
+ *     closed whenever marked critical (RFC 5280 §6.1.4(k)).
+ *   - Structured subjectAltName GeneralNames otherName [0], x400Address [3],
+ *     and ediPartyName [5] fail closed rather than being skipped unvalidated.
  *   - At most 32 extensions per certificate (the bound on the
  *     duplicate-detection table); a 33rd is refused rather than parsed
  *     with an incomplete duplicate check.
- *   - CRL / OCSP revocation. A revoked-but-unexpired cert still
- *     verifies. Revisit when the network stack can fetch OCSP.
- *   - The full Mozilla / CCADB root program. The embedded store carries
- *     synthetic test roots PLUS a small hand-picked set of real,
- *     widely-trusted roots: RSA sha256WithRSA roots (the RSA-2048 DigiCert
- *     Global Root G2, Amazon Root CA 1, GlobalSign Root CA - R3, Go Daddy
- *     Root CA - G2, AffirmTrust Commercial, plus the RSA-4096 ISRG Root X1 /
- *     Let's Encrypt) and P-384 ecdsa-with-SHA384 roots (DigiCert Global Root
- *     G3, ISRG Root X2). Sites whose chains terminate at any OTHER root fail
- *     closed until that root lands. RSA-4096 moduli are supported: ModExp
- *     reduces the 8192-bit squared-modulus product in a file-local
- *     double-width accumulator (crypto/bigint.cpp).
+ *   - No network I/O in this module (callers supply DER CRLs / OCSP
+ *     responses). Partial-scope CRLs (distributionPoint reasons /
+ *     cRLIssuer, indirect CRLs) and delta CRLs are not used; such CRLDP
+ *     entries are ignored rather than trusted.
+ *   - NSS trust beyond server-auth delegators (email / code-signing bits are
+ *     recorded but not consulted) and NSS name-constraint overlays.
+ *     RSA-4096 moduli are supported: ModExp reduces the 8192-bit
+ *     squared-modulus product in a file-local double-width accumulator
+ *     (crypto/bigint.cpp).
  *   - Cross-signed / multi-path chains beyond depth 4 (leaf + up to 3
  *     intermediates + root).
  */
@@ -169,6 +180,179 @@ inline constexpr u32 kMaxChainDepth = 4;
 /// violation. Never throws; safe on fully attacker-controlled input.
 bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
             const char* hostname, u64 now_unix);
+
+/// Requested ExtendedKeyUsage purpose for certificate chain validation
+/// (RFC 5280 §4.2.1.12).
+enum class KeyPurpose : u8
+{
+    Any = 0,         // do not restrict EKU purpose (still validates DER syntax)
+    ServerAuth = 1,  // id-kp-serverAuth (1.3.6.1.5.5.7.3.1) or anyExtendedKeyUsage
+    ClientAuth = 2,  // id-kp-clientAuth (1.3.6.1.5.5.7.3.2) or anyExtendedKeyUsage
+    OcspSigning = 3, // id-kp-OCSPSigning (1.3.6.1.5.5.7.3.9) or anyExtendedKeyUsage
+};
+
+/// Result of an RFC 5280 CRL or RFC 6960 OCSP revocation check.
+enum class RevocationStatus : u8
+{
+    Good = 0,    // verified signed response / CRL proves cert is not revoked
+    Revoked = 1, // verified signed response / CRL proves cert is revoked
+    Unknown = 2, // verified signed OCSP response reports status unknown
+    Invalid = 3, // parse error, bad signature, wrong issuer, or stale window
+};
+
+/// Verify a presented certificate chain against the embedded trust store with
+/// an explicit ExtendedKeyUsage purpose. For KeyPurpose::ClientAuth, `hostname`
+/// may be nullptr to skip DNS hostname matching while still enforcing chain
+/// signatures, validity, basicConstraints, keyUsage, EKU, and NameConstraints.
+bool VerifyWithPurpose(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                       u32 chain_count, const char* hostname, u64 now_unix, KeyPurpose purpose);
+
+/// Verify a presented certificate chain against a single caller-supplied
+/// trust anchor DER instead of the embedded root store. Fails closed if
+/// `anchor_der` is null, empty, unparseable, expired, or fails RFC 5280
+/// CA issuer constraints. Defaults to KeyPurpose::ServerAuth.
+bool VerifyWithAnchor(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                      u32 chain_count, const char* hostname, u64 now_unix, const u8* anchor_der, u32 anchor_len);
+
+/// Same as VerifyWithAnchor, with an explicit ExtendedKeyUsage purpose.
+bool VerifyWithAnchorAndPurpose(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                                u32 chain_count, const char* hostname, u64 now_unix, const u8* anchor_der,
+                                u32 anchor_len, KeyPurpose purpose);
+
+/// Verify an RFC 5280 DER X.509 CertificateList (CRL) issued by `issuer_der`
+/// at `now_unix` and check whether `cert_der` appears in revokedCertificates.
+/// Verifies issuer DN match, CRL signature (RSA / RSA-PSS / ECDSA P-256/384/521
+/// / Ed25519), inner/outer signatureAlgorithm equality, and freshness window.
+RevocationStatus VerifyCrlForCert(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
+                                  const u8* crl_der, u32 crl_len, u64 now_unix);
+
+/// Verify an RFC 6960 DER OCSPResponse (id-pkix-ocsp-basic) for `cert_der`
+/// issued by `issuer_der` at `now_unix`. Checks CertID (SHA-1 or SHA-256
+/// issuerNameHash + issuerKeyHash + serialNumber), verifies the responder
+/// signature against `issuer_der` directly OR an authorized delegated responder
+/// certificate embedded in BasicOCSPResponse.certs (signed by `issuer_der`,
+/// valid at `now_unix`, carrying id-kp-OCSPSigning), and checks freshness.
+RevocationStatus VerifyOcspResponse(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
+                                    const u8* ocsp_der, u32 ocsp_len, u64 now_unix);
+
+/// Verify a TLS 1.3 stapled OCSP response against the leaf certificate's issuer
+/// (resolved from `chain_ders`, `explicit_anchor_der`, or the embedded trust
+/// store). Returns true ONLY when the issuer is found and VerifyOcspResponse
+/// returns RevocationStatus::Good; fails closed on Revoked, Unknown, or Invalid.
+bool VerifyStapledOcspChain(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                            u32 chain_count, const u8* ocsp_der, u32 ocsp_len, u64 now_unix,
+                            const u8* explicit_anchor_der = nullptr, u32 explicit_anchor_len = 0);
+
+// ---------------------------------------------------------------------------
+// Revocation policy surface (RFC 6960 OCSP / RFC 5280 CRL / RFC 7633).
+//
+// Everything below is a pure function of its byte inputs and `now_unix`: no
+// global state, no allocation, no I/O. Thread-safe and re-entrant. All DER
+// is treated as hostile and every parse step fails closed.
+// ---------------------------------------------------------------------------
+
+/// Longest revocation URL surfaced from a certificate (NUL excluded).
+inline constexpr u32 kMaxRevocationUrl = 255;
+
+/// Revocation-relevant facts read from one certificate.
+struct CertRevocationInfo
+{
+    bool must_staple;                     // RFC 7633 TLS Feature carries status_request(5)
+    bool has_ocsp_url;                    // AIA id-ad-ocsp "http://" URI present
+    char ocsp_url[kMaxRevocationUrl + 1]; // NUL-terminated when has_ocsp_url
+    bool has_crl_url;                     // CRLDP fullName "http://" URI present (no reasons/cRLIssuer)
+    char crl_url[kMaxRevocationUrl + 1];  // NUL-terminated when has_crl_url
+};
+
+/// Parse `cert_der` (same strict rules as Verify) and report its revocation
+/// pointers. Only plain "http://" URLs are surfaced (an https:// OCSP URL
+/// would need TLS to fetch: recursion). Returns false - with `*out` zeroed -
+/// when the certificate does not parse.
+bool GetCertRevocationInfo(const u8* cert_der, u32 cert_len, CertRevocationInfo* out);
+
+/// Locate the certificate that issued `leaf_der`: the first candidate (the
+/// supplied chain in order, then `explicit_anchor_der` if given, else the
+/// embedded trust store) whose subject equals the leaf's issuer, is a usable
+/// CA valid at `now_unix`, and whose key verifies the leaf's signature.
+/// Returns false when no such issuer exists. `*out_der` aliases the chain /
+/// anchor / trust-store bytes (caller keeps those alive).
+bool FindLeafIssuer(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                    u32 chain_count, u64 now_unix, const u8** out_der, u32* out_len,
+                    const u8* explicit_anchor_der = nullptr, u32 explicit_anchor_len = 0);
+
+/// Tunables for VerifyOcspResponseEx.
+struct OcspVerifyOptions
+{
+    /// Tolerated clock disagreement, applied to producedAt / thisUpdate (may
+    /// be up to this far in the future) and nextUpdate (may be up to this
+    /// far in the past). 0 = exact.
+    u32 clock_skew_sec;
+    /// When the SingleResponse has NO nextUpdate, the response is only fresh
+    /// while now <= thisUpdate + this many seconds. 0 = no bound (legacy
+    /// VerifyOcspResponse behaviour).
+    u32 max_age_without_next_update_sec;
+    /// Request nonce we sent (RFC 8954), or nullptr / 0 when none was sent.
+    /// When set and the response carries id-pkix-ocsp-nonce, the values must
+    /// match (raw or OCTET-STRING-wrapped); a mismatch is Invalid.
+    const u8* nonce;
+    u32 nonce_len;
+    /// When true and a nonce was sent, a response WITHOUT a nonce is Invalid.
+    /// Large CAs serve pre-signed responses without nonces, so the TLS policy
+    /// leaves this false and relies on the freshness window instead.
+    bool require_nonce;
+};
+
+/// Detail of one VerifyOcspResponseEx call. Times are Unix seconds.
+struct OcspVerifyResult
+{
+    RevocationStatus status;
+    u64 produced_at;
+    u64 this_update;
+    u64 next_update; // 0 when absent
+    bool has_next_update;
+    u64 revocation_time; // only for Revoked
+    bool nonce_present;  // response carried id-pkix-ocsp-nonce
+    const char* reason;  // static string describing an Invalid verdict (nullptr otherwise)
+};
+
+/// As VerifyOcspResponse, with explicit freshness / nonce policy and a
+/// detailed result. `out` may be nullptr. VerifyOcspResponse(...) is exactly
+/// VerifyOcspResponseEx(..., {0, 0, nullptr, 0, false}, nullptr).
+RevocationStatus VerifyOcspResponseEx(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
+                                      const u8* ocsp_der, u32 ocsp_len, u64 now_unix, const OcspVerifyOptions& opts,
+                                      OcspVerifyResult* out);
+
+/// As VerifyCrlForCert, with a clock skew on thisUpdate / nextUpdate and the
+/// CRL's nextUpdate (0 when absent) reported through `out_next_update`
+/// (may be nullptr). Only Good / Revoked / Invalid are returned.
+RevocationStatus VerifyCrlForCertEx(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
+                                    const u8* crl_der, u32 crl_len, u64 now_unix, u32 clock_skew_sec,
+                                    u64* out_next_update);
+
+/// Bytes in an OCSP cache key.
+inline constexpr u32 kOcspCertIdKeyBytes = 32;
+
+/// Cache key for (cert, issuer): SHA-256 over SHA-256(issuer Name) ||
+/// SHA-256(issuer subjectPublicKey) || serialNumber (leading 0x00 stripped)
+/// - i.e. a digest of the RFC 6960 CertID fields, independent of which hash
+/// a responder chose. Does NOT verify that `issuer` signed `cert`.
+bool OcspCertIdKey(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len, u8 out[kOcspCertIdKeyBytes]);
+
+/// Build a DER RFC 6960 OCSPRequest for `cert` under `issuer`: one Request
+/// with a SHA-1 CertID (the RFC 5019 profile every responder supports),
+/// unsigned, and - when nonce_len is 1..32 - a requestExtensions nonce
+/// (RFC 8954 encoding: OCTET STRING wrapped in the extnValue). Returns the
+/// encoded length, or 0 on a parse failure / bad nonce / `cap` too small.
+u32 BuildOcspRequest(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len, const u8* nonce,
+                     u32 nonce_len, u8* out, u32 cap);
+
+/// Status-returning variant of VerifyStapledOcspChain: resolves the issuer the
+/// same way (FindLeafIssuer) and returns VerifyOcspResponseEx's verdict, or
+/// Invalid when no issuer is found. `out` may be nullptr.
+RevocationStatus VerifyStapledOcspChainEx(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders,
+                                          const u32* chain_lens, u32 chain_count, const u8* ocsp_der, u32 ocsp_len,
+                                          u64 now_unix, const OcspVerifyOptions& opts, OcspVerifyResult* out,
+                                          const u8* explicit_anchor_der = nullptr, u32 explicit_anchor_len = 0);
 
 /// Function-pointer shape a TLS socket layer can install as its
 /// certificate-verification callback. `Verify` already matches this

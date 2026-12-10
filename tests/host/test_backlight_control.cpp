@@ -11,6 +11,13 @@
 
 #include <climits>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#ifndef DUETOS_SOURCE_DIR
+#define DUETOS_SOURCE_DIR "."
+#endif
 
 using namespace duetos_host_test;
 using namespace duetos::drivers::power;
@@ -20,6 +27,46 @@ using duetos::u8;
 
 namespace
 {
+
+std::string ReadRepoSource(const char* rel)
+{
+    std::ifstream in(std::string(DUETOS_SOURCE_DIR) + "/" + rel, std::ios::binary);
+    EXPECT_TRUE(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// Lane B leftover (cycle 2): `brightness acpi` evaluated _BCL / _BQC as bare
+// AML from the shell task, racing a provider's _BCM/_BQC on another task.
+// Every ACPI video method call outside drivers/power/backlight.cpp must go
+// through an API that holds BacklightIoGuard; the shell may not call the
+// acpi::AcpiBacklight* AML wrappers directly.
+void TestShellAcpiBacklightUnderIoGuard()
+{
+    const std::string shell = ReadRepoSource("kernel/shell/shell_power.cpp");
+    EXPECT_TRUE(!shell.empty());
+    for (const char* bare : {"AcpiBacklightLevels(", "AcpiBacklightGet(", "AcpiBacklightSet("})
+    {
+        if (shell.find(bare) != std::string::npos)
+            std::fprintf(stderr, "shell_power.cpp calls %s outside the backlight I/O mutex\n", bare);
+        EXPECT_TRUE(shell.find(bare) == std::string::npos);
+    }
+    EXPECT_TRUE(shell.find("BacklightAcpiRawRead(") != std::string::npos);
+    // The raw read itself takes the guard before any AML.
+    const std::string bl = ReadRepoSource("kernel/drivers/power/backlight.cpp");
+    const size_t fn = bl.find("void BacklightAcpiRawRead(BacklightAcpiRawView* out)");
+    EXPECT_TRUE(fn != std::string::npos);
+    if (fn != std::string::npos)
+    {
+        const size_t guard = bl.find("BacklightIoGuard io_guard;", fn);
+        const size_t aml = bl.find("acpi::AcpiBacklightLevels(", fn);
+        const size_t bqc = bl.find("acpi::AcpiBacklightGet(", fn);
+        const size_t end = bl.find("\n}\n", fn);
+        EXPECT_TRUE(guard != std::string::npos && aml != std::string::npos && bqc != std::string::npos);
+        EXPECT_TRUE(guard < aml && guard < bqc && aml < end && bqc < end);
+    }
+}
 
 struct MockAcpiBacklight
 {
@@ -80,6 +127,8 @@ BacklightOps MakeMockOps(MockAcpiBacklight* m)
 
 int main()
 {
+    TestShellAcpiBacklightUnderIoGuard();
+
     // 1. Clamping boundaries (signed & unsigned).
     {
         EXPECT_EQ(BacklightClampPercent(INT_MIN), u8(0));
@@ -420,6 +469,36 @@ int main()
         EXPECT_EQ(static_cast<int>(ctrl.SetPercent(100, &applied)), static_cast<int>(BacklightOpResult::Unavailable));
         EXPECT_EQ(static_cast<int>(ctrl.StepUp(&applied)), static_cast<int>(BacklightOpResult::Unavailable));
         EXPECT_EQ(static_cast<int>(ctrl.StepDown(&applied)), static_cast<int>(BacklightOpResult::Unavailable));
+    }
+
+    // Review W4: raw ACPI _BCM writes honour _BCL and the never-blank floor.
+    {
+        // Linux layout: [AC default, battery default, selectable...].
+        const u32 bcl[] = {80u, 50u, 0u, 3u, 10u, 50u, 80u, 100u};
+        const u32 n = static_cast<u32>(sizeof(bcl) / sizeof(bcl[0]));
+        EXPECT_TRUE(BacklightAcpiRawBelowFloor(0u, 100u));
+        EXPECT_TRUE(BacklightAcpiRawBelowFloor(4u, 100u)); // 4% < 5%
+        EXPECT_FALSE(BacklightAcpiRawBelowFloor(5u, 100u));
+        EXPECT_TRUE(BacklightAcpiRawBelowFloor(12u, 255u)); // 1200 < 1275
+        EXPECT_FALSE(BacklightAcpiRawBelowFloor(13u, 255u));
+        EXPECT_TRUE(BacklightAcpiRawBelowFloor(1u, 0u));
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(bcl, n, 50u, false)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::Ok));
+        // Blanking / near-blank levels are refused without --force...
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(bcl, n, 0u, false)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::BelowFloor));
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(bcl, n, 3u, false)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::BelowFloor));
+        // ...and allowed with it.
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(bcl, n, 0u, true)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::Ok));
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(bcl, n, 10u, false)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::Ok));
+        // --force never admits a value the firmware does not advertise.
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(bcl, n, 7u, true)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::NotAdvertised));
+        EXPECT_EQ(static_cast<u8>(BacklightAcpiRawSetCheck(nullptr, 0u, 50u, true)),
+                  static_cast<u8>(BacklightAcpiRawSetResult::NoFirmwareLevels));
     }
 
     return finish_main("backlight_control");

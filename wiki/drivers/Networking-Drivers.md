@@ -165,6 +165,10 @@ through a hover-preview popup.
   serialization gap — control is single-threaded but RX can race
   with class-side teardown if a host hot-plugs mid-poll.
 
+## Wave 23 Commodity Wired NIC Expansion (`intel_wired`, `rtl8125`)
+
+- **Intel Wired Controllers (`kernel/drivers/net/intel_wired.{h,cpp}`):** Adds controller classification and MMIO bring-up/quiesce/health-poll paths for `I219` (Modern PCH I219-LM/V), `igb` (82575/82576/82580/I350/I210/I211), and `igc` (I220/I221/I225/I226 2.5GbE) distinct from the two QEMU-emulated `e1000` profiles in `net.cpp`, plus expanded PCI ID classification in `nic_ids.h` and `rtl8125.{h,cpp}` depth (`test_nic_hw_wave23`). Real silicon bring-up on physical Intel/Realtek NICs remains unverified pending hardware boot.
+
 ## Related Pages
 
 - [Driver Overview](Driver-Overview.md)

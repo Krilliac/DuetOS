@@ -156,6 +156,33 @@
             "cacheVariables": {
                 "DUETOS_KARL": "ON"
             }
+        },
+        {
+            "name": "aarch64-base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-kernel.cmake",
+            "cacheVariables": {
+                "DUETOS_ARCH": "aarch64",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+            }
+        },
+        {
+            "name": "aarch64-debug",
+            "displayName": "aarch64 kernel (QEMU virt bring-up tier), debug",
+            "inherits": "aarch64-base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        },
+        {
+            "name": "aarch64-release",
+            "displayName": "aarch64 kernel (QEMU virt bring-up tier), release",
+            "inherits": "aarch64-base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
         }
     ],
     "buildPresets": [
@@ -218,6 +245,14 @@
         {
             "name": "x86_64-release-karl",
             "configurePreset": "x86_64-release-karl"
+        },
+        {
+            "name": "aarch64-debug",
+            "configurePreset": "aarch64-debug"
+        },
+        {
+            "name": "aarch64-release",
+            "configurePreset": "aarch64-release"
         }
     ]
 }

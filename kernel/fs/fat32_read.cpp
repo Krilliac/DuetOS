@@ -1,17 +1,16 @@
 /*
  * DuetOS — FAT32 filesystem driver: file-content read APIs.
  *
- * Sibling to fat32.cpp (probe / dir / lookup) and fat32_write.cpp
- * (mutators). Houses the three read-side public entry points that
- * pull file bytes off disk via the cluster chain:
+ * Sibling to fat32.cpp / fat32_dir.cpp / fat32_lookup.cpp / fat32_write.cpp.
+ * Houses the three read-side public entry points:
  *
  *   Fat32ReadFile        — bulk read from byte 0, capped at file size
  *   Fat32ReadAt          — offset-aware read for syscall cursors
  *   Fat32ReadFileStream  — cluster-by-cluster callback streaming
  *
- * All three consume the cross-TU primitives (g_scratch, Fat32Guard,
- * ReadFatEntry) declared in fat32_internal.h. Public fat32.h API
- * is unchanged — split is source-only.
+ * Each volume owns its own `Fat32VolumeGuard`, its own 4 KiB `VolumeScratch(v)`
+ * staging buffer, and its own 8-slot sequential cluster-cursor cache so reads
+ * across distinct mounted volumes execute completely in parallel.
  */
 
 #include "fs/fat32.h"
@@ -29,13 +28,12 @@ using namespace internal;
 
 i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
 {
-    Fat32Guard guard;
     if (v == nullptr || e == nullptr || out == nullptr)
     {
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: null arg");
         return -1;
     }
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
     {
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: invalid volume geometry");
         return -1;
@@ -43,41 +41,50 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
     if (max == 0 || e->size_bytes == 0 || e->first_cluster < 2)
         return 0;
 
-    // Cap the copy at the file's declared size — overruns would
-    // bleed cluster slack (zero-padding or the next file's data)
-    // into the caller's buffer, which callers never want.
-    const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    u8* dst = static_cast<u8*>(out);
+    u64 failed_lba = 0;
+    bool io_failed = false;
     u64 written = 0;
-    u32 cluster = e->first_cluster;
 
-    for (u32 step = 0; step < 65536; ++step)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            break;
-        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-        const u64 need = want - written;
-        if (need == 0)
-            break;
+        Fat32VolumeGuard guard(v);
+        u8* const scratch = VolumeScratch(v);
 
-        // Always stage DMA through direct-mapped `g_scratch` rather than
-        // passing the caller's `dst` directly to BlockDeviceRead: callers
-        // frequently pass buffers on task stacks (`k.stack-arena`), which
-        // live outside the 1 GiB direct map and would panic `mm::VirtToPhys`
-        // inside AHCI/NVMe DMA setup.
-        const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
-        if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+        const u64 want = (e->size_bytes < max) ? u64(e->size_bytes) : max;
+        const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+        u8* dst = static_cast<u8*>(out);
+        u32 cluster = e->first_cluster;
+
+        for (u32 step = 0; step < 65536; ++step)
         {
-            KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: BlockDeviceRead failed at lba", lba);
-            return -1;
+            if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                break;
+            const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+            const u64 need = want - written;
+            if (need == 0)
+                break;
+
+            // Always stage DMA through direct-mapped per-volume `scratch`
+            // rather than passing caller `dst` directly to BlockDeviceRead.
+            const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
+            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            {
+                failed_lba = lba;
+                io_failed = true;
+                break;
+            }
+            for (u64 i = 0; i < take; ++i)
+                dst[written + i] = scratch[i];
+            written += take;
+            if (take < cluster_bytes)
+                break;
+            cluster = ReadFatEntry(*v, cluster);
         }
-        for (u64 i = 0; i < take; ++i)
-            dst[written + i] = g_scratch[i];
-        written += take;
-        if (take < cluster_bytes)
-            break;
-        cluster = ReadFatEntry(*v, cluster);
+    }
+
+    if (io_failed)
+    {
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: BlockDeviceRead failed at lba", failed_lba);
+        return -1;
     }
     return static_cast<i64>(written);
 }
@@ -85,34 +92,36 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
 namespace
 {
 
-// Sequential cluster-cursor cache for Fat32ReadAt.
-//
-// Keyed by (block_handle, first_cluster). Keeping 8 LRU slots lets
-// multiple open files — or multiple cursors reading different offsets
-// of one large archive (e.g. a 150 MiB Godot .pck) — advance in O(1)
-// instead of re-walking tens of thousands of FAT clusters from cluster 0
-// on every read.
-//
-// Reads/writes to `g_cluster_cursors` run strictly under `Fat32Guard`
-// (`g_fat32_mutex`). Invalidation bumps `g_cluster_cursor_gen` atomically
-// so even lockless paths (`Fat32Format`) void every cached cursor in O(1).
+// Per-volume sequential cluster-cursor cache for Fat32ReadAt.
+// Each volume slot owns 8 LRU slots + monotonic clock + atomic generation
+// counter, protected for mutation strictly by that volume's mutex.
 struct ClusterCursorEntry
 {
-    u64 gen; // matches g_cluster_cursor_gen when valid; 0 = empty
+    u64 gen;
     u32 block_handle;
     u32 first_cluster;
-    u64 cluster_idx; // 0-based index along the file's cluster chain
-    u32 cluster;     // physical FAT32 cluster number at cluster_idx
-    u64 last_use;    // monotonic LRU sequence under Fat32Guard
+    u64 cluster_idx;
+    u32 cluster;
+    u64 last_use;
 };
 
 constexpr u32 kClusterCursorSlots = 8;
-constinit ClusterCursorEntry g_cluster_cursors[kClusterCursorSlots] = {};
-constinit u64 g_cluster_cursor_clock = 0;
-constinit u64 g_cluster_cursor_gen = 1; // 0 reserved for empty slots
 
-bool ClusterCursorLookup(u32 block_handle, u32 first_cluster, u64 target_idx, u64 gen, u64* start_idx_out,
-                         u32* start_cluster_out, i32* matched_slot_out)
+struct VolumeClusterCursorCache
+{
+    u64 gen = 1; // 0 reserved for empty slots
+    u64 clock = 0;
+    ClusterCursorEntry slots[kClusterCursorSlots] = {};
+};
+
+#ifdef DUETOS_HOST_TEST
+VolumeClusterCursorCache g_cluster_caches[kMaxVolumes] = {};
+#else
+constinit VolumeClusterCursorCache g_cluster_caches[kMaxVolumes] = {};
+#endif
+
+bool ClusterCursorLookup(const VolumeClusterCursorCache& cache, u32 block_handle, u32 first_cluster, u64 target_idx,
+                         u64 gen, u64* start_idx_out, u32* start_cluster_out, i32* matched_slot_out)
 {
     i32 best_slot = -1;
     u64 best_idx = 0;
@@ -120,7 +129,7 @@ bool ClusterCursorLookup(u32 block_handle, u32 first_cluster, u64 target_idx, u6
 
     for (u32 i = 0; i < kClusterCursorSlots; ++i)
     {
-        const auto& e = g_cluster_cursors[i];
+        const auto& e = cache.slots[i];
         if (e.gen != gen || e.block_handle != block_handle || e.first_cluster != first_cluster)
             continue;
         if (e.cluster < 2 || e.cluster >= 0x0FFFFFF8u)
@@ -139,8 +148,8 @@ bool ClusterCursorLookup(u32 block_handle, u32 first_cluster, u64 target_idx, u6
     return best_slot >= 0;
 }
 
-void ClusterCursorStore(i32 matched_slot, u32 block_handle, u32 first_cluster, u64 final_idx, u32 final_cluster,
-                        u64 gen)
+void ClusterCursorStore(VolumeClusterCursorCache& cache, i32 matched_slot, u32 block_handle, u32 first_cluster,
+                        u64 final_idx, u32 final_cluster, u64 gen)
 {
     if (final_idx == 0 || final_cluster < 2 || final_cluster >= 0x0FFFFFF8u)
         return;
@@ -148,7 +157,7 @@ void ClusterCursorStore(i32 matched_slot, u32 block_handle, u32 first_cluster, u
     u32 slot = kClusterCursorSlots;
     if (matched_slot >= 0 && static_cast<u32>(matched_slot) < kClusterCursorSlots)
     {
-        const auto& existing = g_cluster_cursors[matched_slot];
+        const auto& existing = cache.slots[matched_slot];
         if (existing.gen == gen && existing.block_handle == block_handle && existing.first_cluster == first_cluster)
             slot = static_cast<u32>(matched_slot);
     }
@@ -159,14 +168,14 @@ void ClusterCursorStore(i32 matched_slot, u32 block_handle, u32 first_cluster, u
         u64 lru_use = ~u64{0};
         for (u32 i = 0; i < kClusterCursorSlots; ++i)
         {
-            if (g_cluster_cursors[i].gen != gen)
+            if (cache.slots[i].gen != gen)
             {
                 slot = i;
                 break;
             }
-            if (g_cluster_cursors[i].last_use < lru_use)
+            if (cache.slots[i].last_use < lru_use)
             {
-                lru_use = g_cluster_cursors[i].last_use;
+                lru_use = cache.slots[i].last_use;
                 lru_slot = i;
             }
         }
@@ -174,13 +183,13 @@ void ClusterCursorStore(i32 matched_slot, u32 block_handle, u32 first_cluster, u
             slot = lru_slot;
     }
 
-    g_cluster_cursors[slot] = ClusterCursorEntry{
+    cache.slots[slot] = ClusterCursorEntry{
         .gen = gen,
         .block_handle = block_handle,
         .first_cluster = first_cluster,
         .cluster_idx = final_idx,
         .cluster = final_cluster,
-        .last_use = ++g_cluster_cursor_clock,
+        .last_use = ++cache.clock,
     };
 }
 
@@ -189,25 +198,21 @@ void ClusterCursorStore(i32 matched_slot, u32 block_handle, u32 first_cluster, u
 namespace internal
 {
 
-void Fat32InvalidateClusterCursorCache()
+void Fat32InvalidateClusterCursorCache(const Volume* v)
 {
-    u64 cur = __atomic_load_n(&g_cluster_cursor_gen, __ATOMIC_RELAXED);
-    for (;;)
+    if (v != nullptr)
     {
-        u64 next = cur + 1;
-        if (next == 0)
-            next = 1; // skip empty-slot sentinel on wrap
-        if (__atomic_compare_exchange_n(&g_cluster_cursor_gen, &cur, next, /*weak=*/false, __ATOMIC_ACQ_REL,
-                                        __ATOMIC_RELAXED))
-            return;
+        (void)AtomicBumpNonZeroGen(&g_cluster_caches[VolumeSlotIndex(v)].gen);
+        return;
     }
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+        (void)AtomicBumpNonZeroGen(&g_cluster_caches[i].gen);
 }
 
 } // namespace internal
 
 i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 len)
 {
-    Fat32Guard guard;
     if (v == nullptr || e == nullptr || out == nullptr)
     {
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: null arg");
@@ -218,19 +223,17 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
     if (offset >= e->size_bytes || e->first_cluster < 2)
         return 0;
 
-    const u64 max_readable = u64(e->size_bytes) - offset;
-    const u64 want = (max_readable < len) ? max_readable : len;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
     {
         KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: invalid volume geometry, sectors_per_cluster=",
                       static_cast<u64>(v->sectors_per_cluster));
         return -1;
     }
+
+    const u64 max_readable = u64(e->size_bytes) - offset;
+    const u64 want = (max_readable < len) ? max_readable : len;
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
 
-    // Bound cluster walks to the volume's actual data-cluster count (capped at
-    // 1M clusters = 4 GiB at 4 KiB clusters) so corrupt self-loops cannot spin
-    // forever while 150+ MiB files work across every valid cluster size.
     constexpr u64 kHardMaxChainClusters = 1048576ULL;
     const u32 vol_clusters = VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
     const u64 max_clusters =
@@ -243,78 +246,103 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
         return -1;
     }
 
-    const u64 gen_before = __atomic_load_n(&g_cluster_cursor_gen, __ATOMIC_ACQUIRE);
-    u64 cur_idx = 0;
-    u32 cluster = e->first_cluster;
-    i32 matched_slot = -1;
-    (void)ClusterCursorLookup(v->block_handle, e->first_cluster, skip_clusters, gen_before, &cur_idx, &cluster,
-                              &matched_slot);
-
-    while (cur_idx < skip_clusters)
+    enum class ReadAtFail : u8
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::FS, "fs/fat32",
-                         "ReadAt: chain ended before reaching offset; bad cluster=", static_cast<u64>(cluster));
-            return -1;
-        }
-        cluster = ReadFatEntry(*v, cluster);
-        ++cur_idx;
-    }
-
-    auto* dst = static_cast<u8*>(out);
+        None,
+        ChainEndedEarly,
+        IoError,
+    };
+    ReadAtFail fail = ReadAtFail::None;
+    u64 fail_val = 0;
     u64 written = 0;
-    u64 in_cluster_off = offset % cluster_bytes;
-    u64 last_valid_idx = cur_idx;
-    u32 last_valid_cluster = cluster;
-    bool have_valid_cursor = (cluster >= 2 && cluster < 0x0FFFFFF8u);
 
-    for (u64 step = 0; step < max_clusters && written < want; ++step)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            break;
-        last_valid_idx = cur_idx;
-        last_valid_cluster = cluster;
-        have_valid_cursor = true;
+        Fat32VolumeGuard guard(v);
+        u8* const scratch = VolumeScratch(v);
+        VolumeClusterCursorCache& cache = g_cluster_caches[VolumeSlotIndex(v)];
 
-        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-        const u64 avail_in_cluster = cluster_bytes - in_cluster_off;
-        const u64 need = want - written;
-        const u64 take = (avail_in_cluster < need) ? avail_in_cluster : need;
+        const u64 gen_before = AtomicLoadAcquire(&cache.gen);
+        u64 cur_idx = 0;
+        u32 cluster = e->first_cluster;
+        i32 matched_slot = -1;
+        (void)ClusterCursorLookup(cache, v->block_handle, e->first_cluster, skip_clusters, gen_before, &cur_idx,
+                                  &cluster, &matched_slot);
 
-        // Always stage DMA through direct-mapped `g_scratch` (never pass
-        // caller `dst` to BlockDeviceRead): syscall paths such as
-        // `ReadToUserForProcess` pass a kernel-stack staging buffer on
-        // `k.stack-arena`, which sits outside the 1 GiB direct map and
-        // panics `mm::VirtToPhys` in AHCI/NVMe DMA setup.
-        if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+        while (cur_idx < skip_clusters)
         {
-            KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: BlockDeviceRead failed at lba", lba);
-            return -1;
-        }
-        for (u64 i = 0; i < take; ++i)
-            dst[written + i] = g_scratch[in_cluster_off + i];
-        written += take;
-        in_cluster_off = 0;
-        if (written < want)
-        {
+            if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+            {
+                fail = ReadAtFail::ChainEndedEarly;
+                fail_val = static_cast<u64>(cluster);
+                break;
+            }
             cluster = ReadFatEntry(*v, cluster);
             ++cur_idx;
         }
+
+        if (fail == ReadAtFail::None)
+        {
+            auto* dst = static_cast<u8*>(out);
+            u64 in_cluster_off = offset % cluster_bytes;
+            u64 last_valid_idx = cur_idx;
+            u32 last_valid_cluster = cluster;
+            bool have_valid_cursor = (cluster >= 2 && cluster < 0x0FFFFFF8u);
+
+            for (u64 step = 0; step < max_clusters && written < want; ++step)
+            {
+                if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                    break;
+                last_valid_idx = cur_idx;
+                last_valid_cluster = cluster;
+                have_valid_cursor = true;
+
+                const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+                const u64 avail_in_cluster = cluster_bytes - in_cluster_off;
+                const u64 need = want - written;
+                const u64 take = (avail_in_cluster < need) ? avail_in_cluster : need;
+
+                if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+                {
+                    fail = ReadAtFail::IoError;
+                    fail_val = lba;
+                    break;
+                }
+                for (u64 i = 0; i < take; ++i)
+                    dst[written + i] = scratch[in_cluster_off + i];
+                written += take;
+                in_cluster_off = 0;
+                if (written < want)
+                {
+                    cluster = ReadFatEntry(*v, cluster);
+                    ++cur_idx;
+                }
+            }
+
+            if (fail == ReadAtFail::None && have_valid_cursor && last_valid_idx > 0 &&
+                AtomicLoadAcquire(&cache.gen) == gen_before)
+            {
+                ClusterCursorStore(cache, matched_slot, v->block_handle, e->first_cluster, last_valid_idx,
+                                   last_valid_cluster, gen_before);
+            }
+        }
     }
 
-    if (have_valid_cursor && last_valid_idx > 0 &&
-        __atomic_load_n(&g_cluster_cursor_gen, __ATOMIC_ACQUIRE) == gen_before)
+    if (fail == ReadAtFail::ChainEndedEarly)
     {
-        ClusterCursorStore(matched_slot, v->block_handle, e->first_cluster, last_valid_idx, last_valid_cluster,
-                           gen_before);
+        KLOG_WARN_AV(::duetos::core::LogArea::FS, "fs/fat32",
+                     "ReadAt: chain ended before reaching offset; bad cluster=", fail_val);
+        return -1;
+    }
+    if (fail == ReadAtFail::IoError)
+    {
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: BlockDeviceRead failed at lba", fail_val);
+        return -1;
     }
     return static_cast<i64>(written);
 }
 
 bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, void* ctx)
 {
-    Fat32Guard guard;
     if (v == nullptr || e == nullptr || cb == nullptr)
     {
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFileStream: null arg");
@@ -322,40 +350,53 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
     }
     if (e->size_bytes == 0 || e->first_cluster < 2)
         return true;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
     {
         KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
                       "ReadFileStream: invalid volume geometry; sectors=", static_cast<u64>(v->sectors_per_cluster));
         return false;
     }
 
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    u64 remaining = e->size_bytes;
-    u32 cluster = e->first_cluster;
+    u64 failed_lba = 0;
+    bool io_failed = false;
 
-    for (u32 step = 0; step < 65536; ++step)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            break;
-        if (remaining == 0)
-            break;
+        Fat32VolumeGuard guard(v);
+        u8* const scratch = VolumeScratch(v);
 
-        const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
-        if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+        const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+        u64 remaining = e->size_bytes;
+        u32 cluster = e->first_cluster;
+
+        for (u32 step = 0; step < 65536; ++step)
         {
-            KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFileStream: BlockDeviceRead failed at lba",
-                          lba);
-            return false;
+            if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+                break;
+            if (remaining == 0)
+                break;
+
+            const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
+            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
+            {
+                failed_lba = lba;
+                io_failed = true;
+                break;
+            }
+            const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
+            if (!cb(scratch, chunk, ctx))
+                return true; // caller asked us to stop — not an error
+            remaining -= chunk;
+            if (remaining == 0)
+                break;
+            cluster = ReadFatEntry(*v, cluster);
         }
-        const u64 chunk = (remaining < cluster_bytes) ? remaining : cluster_bytes;
-        if (!cb(g_scratch, chunk, ctx))
-            return true; // caller asked us to stop — not an error
-        remaining -= chunk;
-        if (remaining == 0)
-            break;
-        // ReadFatEntry clobbers g_scratch; cb returned already so
-        // the just-streamed bytes are safe to overwrite.
-        cluster = ReadFatEntry(*v, cluster);
+    }
+
+    if (io_failed)
+    {
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFileStream: BlockDeviceRead failed at lba",
+                      failed_lba);
+        return false;
     }
     return true;
 }

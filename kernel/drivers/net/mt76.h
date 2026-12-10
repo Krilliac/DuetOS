@@ -164,6 +164,49 @@ bool Mt76BringUp(NicInfo& n);
 /// Compatibility no-op; no wireless worker is launched.
 void Mt76StartWatch(NicInfo& n);
 
+/// WFDMA hardware generation for an mt76 family (2 for MT7921/MT7922 Connac2,
+/// 3 for MT7925 Connac3, 0 for families without a WFDMA v2/v3 profile).
+constexpr u8 Mt76WfdmaVersionForFamily(Mt76Family family)
+{
+    switch (family)
+    {
+    case Mt76Family::Mt7921:
+    case Mt76Family::Mt7922:
+        return 2u;
+    case Mt76Family::Mt7925:
+        return 3u;
+    default:
+        return 0u;
+    }
+}
+
+/// True when the family has a read-only preflight + firmware-staging profile.
+constexpr bool Mt76FamilyHasPreflightProfile(Mt76Family family)
+{
+    return family == Mt76Family::Mt7921 || family == Mt76Family::Mt7922 || family == Mt76Family::Mt7925;
+}
+
+/// Read-only preflight evaluation result for an MT7921/MT7922/MT7925 candidate.
+/// Live-silicon MMIO remains strictly fail-closed (`hw_gated == true`).
+struct Mt76PreflightReport
+{
+    Mt76Family family;
+    u8 wfdma_version;
+    u8 dma_address_bits;
+    bool identity_valid;
+    bool bar_valid;
+    bool hw_gated;
+    const char* rom_patch_basename;
+    const char* wifi_ram_basename;
+    const char* gate_reason;
+};
+
+/// Evaluate PCI identity and BAR0 preflight invariants for MT7921/MT7922/MT7925
+/// purely from `NicInfo` metadata. Never reads or writes `nic.mmio_virt`.
+/// Returns true iff the read-only preflight profile accepted identity and BAR0
+/// (live hardware MMIO remains `[HW-GATED]`).
+bool Mt76PreflightEvaluate(const NicInfo& nic, Mt76PreflightReport* out_report);
+
 struct Mt76Stats
 {
     u32 adapters_bound;

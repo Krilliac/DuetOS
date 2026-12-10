@@ -52,8 +52,10 @@
  * Scope limits (spelled out so the next slice knows what to fix):
  *   - 16 accounts max (fits the "demo + family + admin" scale).
  *   - 31-char username cap, 63-char password cap.
- *   - No persistence. Accounts added at runtime disappear on
- *     reboot; defaults are re-seeded on every AuthInit.
+ *   - Sealed persistence at `/system/secrets/auth.duet` (Argon2id KEK +
+ *     ChaCha20-Poly1305 AEAD envelope over RamVol/ramfs + fallback mirror).
+ *     Accounts added/mutated at runtime auto-persist; `AuthInit` seeds
+ *     built-in defaults first and adopts any valid persisted snapshot.
  *   - No per-user home dirs, no UID/GID mapping into the VFS.
  *     Capability-gated commands use `AuthIsAdmin()` only.
  *   - Lockout policy is global; no per-account override.
@@ -109,9 +111,11 @@ struct AccountView
 /// Seed the account table with the two built-in accounts:
 ///   admin  / admin   (role=Admin)
 ///   guest  /         (role=Guest, empty password)
-/// Idempotent — re-seeding wipes any runtime-added accounts and
-/// restores the defaults. Call exactly once during boot before
-/// any login gate runs.
+/// Then attempt to load and authenticate any persisted sealed snapshot from
+/// `/system/secrets/auth.duet` (or an installed `AuthPersistenceBackend`).
+/// If a valid non-empty snapshot is present, adopt it cleanly; otherwise
+/// keep and seal the seeded defaults. Call during boot after `RandomInit`
+/// and before any login gate runs.
 void AuthInit();
 
 /// True iff a session is currently active (someone is logged in).
@@ -162,8 +166,16 @@ bool AuthDeleteUser(const char* username);
 /// Change an account's password. If `old_password` is non-null,
 /// it must match (self-service flow). Admins may pass nullptr
 /// for `old_password` to force-reset another user's password.
-/// A successful change clears any existing lockout on the account.
+/// A successful change clears any existing lockout on the account
+/// and auto-persists the updated table.
 bool AuthChangePassword(const char* username, const char* old_password, const char* new_password);
+
+/// Change an account's role (`Guest`, `User`, or `Admin`).
+/// Returns false if the user doesn't exist, `role` is out of range,
+/// or demoting the account would leave zero Admins. Updates the live
+/// session role if the target user is currently logged in, and
+/// auto-persists the updated table.
+bool AuthSetRole(const char* username, AuthRole role);
 
 /// Clear lockout state on an account: zeroes the failed-attempts
 /// counter and lifts any active timed lockout. Returns false if
@@ -257,5 +269,51 @@ void AuthSnapshotSelfTest();
 /// stored record's algorithm tag has flipped to Argon2id. Panics
 /// on regression.
 void AuthLazyMigrationSelfTest();
+
+// ---------------------------------------------------------------------
+// Sealed boot-persistence store (/system/secrets/auth.duet).
+//
+// Mirrors `rbac.h`'s sealed persistence backend: mutations (`AuthAddUser`,
+// `AuthDeleteUser`, `AuthChangePassword`, `AuthSetRole`) seal the live
+// account table with Argon2id + ChaCha20-Poly1305 (`persistence.h`) and
+// write the envelope to `/system/secrets/auth.duet` (RamVol + in-memory
+// fallback mirror, or a caller-installed `AuthPersistenceBackend`).
+// ---------------------------------------------------------------------
+
+inline constexpr const char* kAuthPersistedPath = "/system/secrets/auth.duet";
+
+struct AuthPersistenceBackend
+{
+    bool (*read)(const char* path, u8* out, u32 cap, u32* out_len, void* ctx);
+    bool (*write)(const char* path, const u8* data, u32 len, void* ctx);
+    const char* (*seal_key)(void* ctx);
+    void* ctx;
+};
+
+/// Install (or reset with nullptr) a custom persistence backend for the
+/// sealed account-table snapshot store.
+void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend);
+
+/// Seal and write the live account table to the active persistence backend.
+/// Returns true on success.
+bool AuthSavePersisted();
+
+/// Explicit sync alias for `AuthSavePersisted()`.
+bool AuthSyncPersisted();
+
+/// Read, authenticate, and atomically import the persisted sealed account
+/// table snapshot. Returns false (leaving the live table untouched) if
+/// absent, tampered, wrong-key, or malformed.
+bool AuthLoadPersisted();
+
+/// Clear the built-in persisted sealed store (test helper for simulating a
+/// clean first boot).
+void AuthClearPersistedForTest();
+
+/// Boot self-test for sealed account-table persistence: exercises default
+/// store round-trip across simulated reboot (`AuthInit`), role/password
+/// persistence, and wrong-key / tampered-ciphertext fail-closed rejection.
+/// Emits `[auth-persist-selftest] PASS (...)` or `FAIL (...)` + probe 0x2209.
+void AuthPersistSelfTest();
 
 } // namespace duetos::core

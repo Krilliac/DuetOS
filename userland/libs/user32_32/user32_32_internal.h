@@ -82,6 +82,12 @@ typedef LRESULT(__stdcall* WNDPROC)(HWND hwnd, UINT msg, WPARAM w, LPARAM l);
 #define SYS_WIN_SET_FOCUS 97
 #define SYS_WIN_GET_FOCUS 98
 #define SYS_WIN_CARET 99
+#define SYS_WIN32_EXT_OP 240
+/* SYS_WIN32_EXT_OP sub-ops (kernel/subsystems/win32/compat_ext_syscall.h). */
+#define USER32_EXT_WIN_OWNER 4u
+#define USER32_EXT_WIN_GET_TEXT 5u
+#define USER32_EXT_THREAD_TIMER_SET 6u
+#define USER32_EXT_THREAD_TIMER_KILL 7u
 #define SYS_GDI_GET_SYS_COLOR 127
 
 /* The scheduler id syscall. kernel32_32 reports it as both the
@@ -198,22 +204,24 @@ void user32_strcpy_ascii(char* dst, unsigned cap, const char* src);
 /* ------------------------------------------------------------------
  * Per-window record table (user32_32_util.c)
  *
- * The compositor stores a window's title but exposes no read-back op
- * (SYS_WIN_SET_TEXT has no GET counterpart), and it has no notion of
- * a window class at all — the class table is entirely in-process. So
- * GetWindowText and GetClassName need a local record, written on
- * CreateWindowEx* and updated on SetWindowText*.
- *
- * GAP: the records are per-process. A title set by another process,
- * or by the kernel's own default-label path when CreateWindowEx was
- * passed a NULL name, reads back empty here. Every same-process
- * set-then-get sequence — which is what these two APIs are for —
- * is exact.
+ * The compositor stores a window's title (read back through
+ * SYS_WIN32_EXT_OP op 5, WinGetText) but has no notion of a window
+ * class -- the class table is entirely in-process. GetClassName and
+ * the dialog / extra-long plumbing therefore keep a local record,
+ * written on CreateWindowEx* and updated on SetWindowText*.
+ * GetWindowText reads the kernel's title first (so a title set by
+ * another process, or by the kernel's default-label path, is visible)
+ * and falls back to the record only when the kernel will not answer
+ * for the HWND. Class names stay per-process: Win32 classes are
+ * per-process registrations too, so a foreign window's class reads
+ * back empty here.
  * ------------------------------------------------------------------ */
-void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id);
+void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id, int cb_wnd_extra);
 void user32_record_destroy(HWND hwnd);
 void user32_dialog_on_destroy(HWND hwnd);
 void user32_record_set_title(HWND hwnd, const char* title);
+int user32_record_get_extra_long(HWND hwnd, int index, unsigned* out_val);
+int user32_record_set_extra_long(HWND hwnd, int index, unsigned value, unsigned* out_prev);
 
 /* Dialog-item plumbing. A control is a child window whose creator
  * passed its id in CreateWindowEx's `hMenu` slot (the Win32
@@ -222,17 +230,39 @@ void user32_record_set_title(HWND hwnd, const char* title);
 HWND user32_record_child_by_id(HWND parent, int ctrl_id);
 int user32_record_ctrl_id(HWND hwnd);
 
-/* Per-window enabled flag. The compositor has no enabled/disabled
- * state, so EnableWindow records here and IsWindowEnabled reads back.
- */
+/* Per-window enabled flag: the WS_DISABLED bit of the window's style
+ * slot. EnableWindow writes it, IsWindowEnabled reads it, and the pump
+ * consults it through user32_input_route. */
 int user32_record_enabled(HWND hwnd);
 void user32_record_set_enabled(HWND hwnd, int enabled);
+
+/* Pump hooks, called by GetMessage / PeekMessage / DispatchMessage in
+ * user32_32.c on the thread running the message loop.
+ *
+ * user32_input_route (user32_32_util.c): apply the disabled-window
+ * input rule to a dequeued message. Returns 1 to deliver it (it may
+ * have been re-addressed to an enabled ancestor) or 0 to discard it.
+ *
+ * user32_timer_stamp / user32_timer_dispatch / user32_timer_on_destroy
+ * (user32_32_misc.c): the TIMERPROC half of SetTimer. Stamp fills a
+ * kernel-posted WM_TIMER's lParam with its callback; dispatch runs
+ * that callback and returns 1, or returns 0 for "call the WNDPROC";
+ * on_destroy forgets a destroyed window's callbacks. */
+int user32_input_route(struct user32_msg32* msg);
+void user32_timer_stamp(struct user32_msg32* msg);
+int user32_timer_dispatch(const struct user32_msg32* msg);
+void user32_timer_on_destroy(HWND hwnd);
 
 /* Copy the recorded title / class name into `out` (always
  * NUL-terminated). Returns the character count written, 0 when the
  * window has no record. */
 unsigned user32_record_title(HWND hwnd, char* out, unsigned cap);
 unsigned user32_record_class(HWND hwnd, char* out, unsigned cap);
+
+/* SYS_REGISTRY (130) with sub-op `op` and five arguments; returns the
+ * NTSTATUS (0 = success). Defined in user32_32_misc.c; used by the
+ * desktop-preference store behind SystemParametersInfo. */
+int user32_32_registry_call(unsigned op, unsigned a1, unsigned a2, unsigned a3, unsigned a4, unsigned a5);
 
 /* Module-base & MUI satellite helpers (user32_32_mui.c). */
 const void* user32_32_exe_base(void);

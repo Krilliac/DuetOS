@@ -60,6 +60,7 @@ struct alignas(64) PerCpuState
                         ///< per-TID time-based debounce below.
     u8 _pad[32];        ///< Padding to a 64-byte cache line (4×u64 = 32 B).
 };
+static_assert(sizeof(PerCpuState) == 64, "PerCpuState must occupy exactly one 64-byte cache line");
 
 // Suppress repeat warns for the SAME TID within this many ticks of the
 // previous warn. The existing `warned_for_tid` gate only suppresses
@@ -78,16 +79,12 @@ constexpr u64 kRewarmSuppressionTicks = 500;
 constexpr u32 kSoftLockupCpuMax = static_cast<u32>(::duetos::acpi::kMaxCpus);
 constinit PerCpuState g_per_cpu[kSoftLockupCpuMax] = {};
 
-// Current-CPU slot accessor. Falls back to slot 0 (BSP) when
-// CurrentCpuIdOrBsp returns out-of-range — matches the lockdep
-// pattern, and is the correct behaviour pre-BSP-install (the
-// LAPIC-timer-driven SoftLockupTick is unreachable that early
-// anyway, but the self-test runs at boot and explicitly drives
-// slot 0).
+// Current-CPU slot accessor. Reads CurrentCpu()->cpu_id via
+// CurrentCpuIdOrBsp() (falling back to slot 0 pre-BSP-install) and clamps
+// strictly `< acpi::kMaxCpus` so every online CPU indexes its own slot.
 inline u32 CurrentSoftLockupSlot()
 {
-    const u32 id = ::duetos::cpu::CurrentCpuIdOrBsp();
-    return (id < kSoftLockupCpuMax) ? id : 0u;
+    return SoftLockupClampCpuSlot(::duetos::cpu::CurrentCpuIdOrBsp(), kSoftLockupCpuMax);
 }
 
 constinit u64 g_warnings_total = 0; ///< Total warnings (across all CPUs).
@@ -109,7 +106,7 @@ void TickInternal(u32 slot, u64 now_ticks, u64 current_tid, const char* current_
 
 void SoftLockupTick(u64 now_ticks, u64 current_tid, const char* current_name)
 {
-    if (!g_enabled || g_self_test_in_progress)
+    if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED) || __atomic_load_n(&g_self_test_in_progress, __ATOMIC_ACQUIRE))
     {
         return;
     }
@@ -155,8 +152,9 @@ void TickInternal(u32 slot, u64 now_ticks, u64 current_tid, const char* current_
     //      kRewarmSuppressionTicks regardless of intermediate preempts.
     // The second layer is what stops the PE-import-resolution spam
     // documented in the 2026-05-24 VBox boot log.
-    const bool same_tid_recently_warned =
-        (state.warned_for_tid == current_tid) && (now_ticks - state.warned_at_tick < kRewarmSuppressionTicks);
+    const bool same_tid_recently_warned = (state.warned_for_tid == current_tid) &&
+                                          (now_ticks >= state.warned_at_tick) &&
+                                          (now_ticks - state.warned_at_tick < kRewarmSuppressionTicks);
     if (state.same_tid_count > kSoftLockupThresholdTicks && state.warned_for_tid != current_tid &&
         !same_tid_recently_warned)
     {
@@ -292,7 +290,7 @@ void TickInternal(u32 slot, u64 now_ticks, u64 current_tid, const char* current_
 
 void SoftLockupDisable()
 {
-    g_enabled = false;
+    __atomic_store_n(&g_enabled, false, __ATOMIC_RELEASE);
 }
 
 void SoftLockupEnable()
@@ -310,12 +308,24 @@ void SoftLockupEnable()
         g_per_cpu[i].warned_for_tid = 0;
         g_per_cpu[i].warned_at_tick = 0;
     }
-    g_enabled = true;
+    __atomic_store_n(&g_enabled, true, __ATOMIC_RELEASE);
 }
 
 u64 SoftLockupWarningsEmitted()
 {
     return __atomic_load_n(&g_warnings_total, __ATOMIC_RELAXED);
+}
+
+u64 SoftLockupCpuStreak(u32 cpu_id)
+{
+    const u32 slot = SoftLockupClampCpuSlot(cpu_id, kSoftLockupCpuMax);
+    return __atomic_load_n(&g_per_cpu[slot].same_tid_count, __ATOMIC_RELAXED);
+}
+
+u64 SoftLockupCpuLastTid(u32 cpu_id)
+{
+    const u32 slot = SoftLockupClampCpuSlot(cpu_id, kSoftLockupCpuMax);
+    return __atomic_load_n(&g_per_cpu[slot].last_tid, __ATOMIC_RELAXED);
 }
 
 void SoftLockupSelfTest()
@@ -328,20 +338,16 @@ void SoftLockupSelfTest()
     // our synthetic ticks and the rate-limit assertion fires
     // spuriously on a real-world preemption boundary. The test
     // calls TickInternal directly to bypass the same gate.
-    g_self_test_in_progress = true;
+    __atomic_store_n(&g_self_test_in_progress, true, __ATOMIC_RELEASE);
 
     // Save + reset state so the test starts from a clean slate
-    // even if a prior caller already advanced counters. (At boot
-    // this is fresh; the save/restore makes the test re-runnable
-    // from a shell command later.) The self-test drives slot 0
-    // explicitly — this runs during BSP-only boot init before
-    // APs come online, so slot 0 is the only slot in play. Once
-    // a shell-driven re-run path appears, this could be parameterised
-    // on the current CPU id; for now the boot-time invariant is
-    // strong enough that hard-coding slot 0 is correct.
-    constexpr u32 kSelfTestSlot = 0;
+    // even if a prior caller already advanced counters. Uses the
+    // executing CPU's actual slot (via CurrentSoftLockupSlot())
+    // rather than hardcoding slot 0 so shell-driven re-runs on
+    // any AP stay isolated to their own slot.
+    const u32 self_slot = CurrentSoftLockupSlot();
     const u64 saved_warnings = __atomic_load_n(&g_warnings_total, __ATOMIC_RELAXED);
-    PerCpuState& state = g_per_cpu[kSelfTestSlot];
+    PerCpuState& state = g_per_cpu[self_slot];
     state.last_tid = 0;
     state.same_tid_count = 0;
     state.warned_for_tid = 0;
@@ -353,7 +359,7 @@ void SoftLockupSelfTest()
     // and assert no warning.
     for (u64 i = 0; i < 200; ++i)
     {
-        TickInternal(kSelfTestSlot, i, 0, "selftest-idle");
+        TickInternal(self_slot, i, 0, "selftest-idle");
     }
     if (warnings_now() != saved_warnings)
     {
@@ -364,7 +370,7 @@ void SoftLockupSelfTest()
     // one warning.
     for (u64 i = 0; i <= kSoftLockupThresholdTicks; ++i)
     {
-        TickInternal(kSelfTestSlot, 1000 + i, 42, "selftest-42");
+        TickInternal(self_slot, 1000 + i, 42, "selftest-42");
     }
     if (warnings_now() != saved_warnings + 1)
     {
@@ -374,7 +380,7 @@ void SoftLockupSelfTest()
     // (3) Continuing on the same TID does NOT re-warn (rate limit).
     for (u64 i = 0; i < kSoftLockupThresholdTicks * 2; ++i)
     {
-        TickInternal(kSelfTestSlot, 2000 + i, 42, "selftest-42");
+        TickInternal(self_slot, 2000 + i, 42, "selftest-42");
     }
     if (warnings_now() != saved_warnings + 1)
     {
@@ -388,7 +394,7 @@ void SoftLockupSelfTest()
     // crossing for TID 99 would be suppressed as "recently
     // warned" even though 99 has never been warned about.
     const u64 post_suppression_base = 2000 + kSoftLockupThresholdTicks * 2 + kRewarmSuppressionTicks + 1;
-    TickInternal(kSelfTestSlot, post_suppression_base, 99, "selftest-99"); // single tick on TID 99; counter = 1
+    TickInternal(self_slot, post_suppression_base, 99, "selftest-99"); // single tick on TID 99; counter = 1
     if (warnings_now() != saved_warnings + 1)
     {
         core::Panic("diag/soft-lockup", "self-test: TID change spuriously warned");
@@ -397,26 +403,38 @@ void SoftLockupSelfTest()
     // (5) Holding TID 99 long enough now warns (separate gate).
     for (u64 i = 0; i < kSoftLockupThresholdTicks; ++i)
     {
-        TickInternal(kSelfTestSlot, post_suppression_base + 1 + i, 99, "selftest-99");
+        TickInternal(self_slot, post_suppression_base + 1 + i, 99, "selftest-99");
     }
     if (warnings_now() != saved_warnings + 2)
     {
         core::Panic("diag/soft-lockup", "self-test: post-reset threshold did not warn");
     }
 
-    // (6) Per-CPU isolation: a different slot's state machine
-    // must NOT have advanced. The single-slot bug masked real
-    // lockups because every CPU's tick wrote slot 0; if a
-    // future refactor regresses to that shape this check
-    // catches it. Slot 1 only exists when acpi::kMaxCpus >= 2,
-    // which is a constexpr — gate at compile time.
+    // (6) Per-CPU isolation (B2-followup Step 3a): every peer slot
+    // must NOT have been contaminated by writes to `self_slot`, and
+    // advancing a peer slot independently must not disturb `self_slot`.
     if constexpr (kSoftLockupCpuMax >= 2)
     {
-        const PerCpuState& other = g_per_cpu[1];
-        if (other.last_tid != 0 || other.same_tid_count != 0 || other.warned_for_tid != 0)
+        for (u32 cpu = 0; cpu < kSoftLockupCpuMax; ++cpu)
         {
-            core::Panic("diag/soft-lockup", "self-test: slot 1 contaminated by slot 0 writes");
+            if (cpu == self_slot)
+            {
+                continue;
+            }
+            const PerCpuState& other = g_per_cpu[cpu];
+            if (other.last_tid != 0 || other.same_tid_count != 0 || other.warned_for_tid != 0)
+            {
+                core::Panic("diag/soft-lockup", "self-test: peer CPU slot contaminated by self_slot writes");
+            }
         }
+        const u32 peer_slot = (self_slot == 0) ? 1u : 0u;
+        TickInternal(peer_slot, post_suppression_base + 500, 777, "selftest-peer");
+        if (SoftLockupCpuLastTid(peer_slot) != 777 || SoftLockupCpuStreak(peer_slot) != 1 ||
+            SoftLockupCpuLastTid(self_slot) != 99)
+        {
+            core::Panic("diag/soft-lockup", "self-test: peer CPU tick aliased self_slot");
+        }
+        g_per_cpu[peer_slot] = {};
     }
 
     // Reset state for steady-state operation.
@@ -427,9 +445,9 @@ void SoftLockupSelfTest()
 
     // Re-open the timer-driven path now that the synthetic
     // sequence is done.
-    g_self_test_in_progress = false;
+    __atomic_store_n(&g_self_test_in_progress, false, __ATOMIC_RELEASE);
 
-    arch::SerialWrite("[soft-lockup] self-test OK (idle skip + threshold + rate limit + per-TID reset).\n");
+    arch::SerialWrite("[soft-lockup] self-test OK (idle skip + threshold + rate limit + per-CPU isolation).\n");
 }
 
 } // namespace duetos::diag

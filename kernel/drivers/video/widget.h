@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/video/gui_message_queue.h"
+#include "drivers/video/win_gdi_raster.h"
 #include "util/types.h"
 
 /*
@@ -597,35 +598,56 @@ void WindowDispatchWheel(WindowHandle h, i32 client_x, i32 client_y, i32 dz, u32
 /// Maximum recorded GDI primitives per window, per paint cycle.
 /// Oldest-dropped on overflow. Sized to cover a full client area of
 /// 8 px text rows (a ~500 px-tall client is ~60 TextOut lines) plus
-/// the fills/rectangles a typical WM_PAINT layers underneath, so a
-/// single-pass repaint of a text-heavy window doesn't silently lose
-/// its earliest primitives. BeginPaint resets the count each frame.
-constexpr u32 kWinDisplayListDepth = 64;
+/// the fills, shapes and strokes a WM_PAINT layers underneath, so a
+/// single-pass repaint of a busy window doesn't silently lose its
+/// earliest primitives. BeginPaint resets the count each frame.
+constexpr u32 kWinDisplayListDepth = 256;
 
-/// Maximum ASCII text length stored per TextOut primitive.
+/// Maximum ASCII text length stored inline per TextOut primitive.
+/// Longer runs (up to kWinTextLongMax) are stored in the window's
+/// payload pool as a TextEx primitive.
 constexpr u32 kWinTextOutMax = 47; // + NUL = 48
+constexpr u32 kWinTextLongMax = 1024;
+
+/// Per-window clip region capacity (YX-banded rects) and the vertex
+/// cap of one polygon / polyline primitive.
+constexpr u32 kWinClipMaxRects = 1024;
+constexpr u32 kWinGdiMaxPoints = 4096;
+constexpr u32 kWinGdiMaxContours = 256;
+/// Largest pattern-brush tile, in pixels per side.
+constexpr u32 kWinGdiMaxPatternSide = 64;
 
 enum class WinGdiPrimKind : u8
 {
     None = 0,
-    FillRect,      // x,y,w,h,colour → solid fill relative to client origin
-    TextOut,       // x,y,colour,text → 8x8 ASCII glyphs
-    Rectangle,     // x,y,w,h,colour → 1-px outline
-    Line,          // x,y,w,h,colour — (x,y) → (x+w, y+h) Bresenham line
-    Ellipse,       // x,y,w,h,colour — 1-px outline, midpoint algorithm
-    FilledEllipse, // x,y,w,h,colour — solid fill, integer test, no sqrt
-    Pixel,         // x,y,colour — single client-local pixel
-    Blit,          // x,y,w,h,pool_off → BGRA8888 rect from the window's blit pool
+    FillRect,      // x,y,w,h,colour -> solid fill relative to client origin
+    TextOut,       // x,y,colour,text -> 8x8 ASCII glyphs
+    Rectangle,     // x,y,w,h,colour -> 1-px outline
+    Line,          // x,y,w,h,colour -- (x,y) -> (x+w, y+h) Bresenham line
+    Ellipse,       // x,y,w,h,colour -- 1-px outline, midpoint algorithm
+    FilledEllipse, // x,y,w,h,colour -- solid fill, integer test, no sqrt
+    Pixel,         // x,y,colour -- single client-local pixel
+    Blit,          // x,y,w,h,pool_off -> BGRA8888 rect from the window's payload pool
+    Shape,         // brush fill of a rect / ellipse / polygon; record at ext_off
+    Stroke,        // pen stroke of a polyline / ellipse; record at ext_off
+    BlitRop,       // Blit combined through a ternary raster op; record at ext_off
+    TextEx,        // long / scaled / rotated / opaque text; record at ext_off
 };
+
+inline constexpr u32 kWinGdiNoOffset = 0xFFFFFFFFu;
 
 struct WinGdiPrim
 {
     WinGdiPrimKind kind;
-    u8 _pad[3];
+    u8 rop2; // Win32 R2_* applied per pixel; 0 or 13 = copy
+    u8 _pad[2];
     i32 x, y;
     i32 w, h; // Rectangle / FillRect / Blit: width/height; Line: dx/dy
     u32 colour_rgb;
-    u32 pool_off;                  // Blit only: byte offset into RegisteredWindow::blit_pool
+    u32 pool_off;                  // Blit / BlitRop: byte offset of the pixels in the payload pool
+    u32 ext_off;                   // Shape / Stroke / BlitRop / TextEx: byte offset of the record
+    u32 clip_off;                  // byte offset of the clip rect list; valid when clip_count != 0
+    u32 clip_count;                // 0 = unclipped; kWinGdiNoOffset = everything clipped
     char text[kWinTextOutMax + 1]; // NUL-terminated ASCII (TextOut only)
 };
 
@@ -726,6 +748,85 @@ void WindowClientPixel(WindowHandle h, i32 x, i32 y, u32 rgb);
 /// Silently no-ops on invalid handle, zero dimensions, or a blit
 /// that would exceed the remaining pool capacity for this frame.
 void WindowClientBitBlt(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pixels, u32 src_w, u32 src_h);
+
+// ---------------------------------------------------------------
+// Extended GDI primitives (SYS_GDI_EXT). Every pointer in the
+// descriptors below is a kernel-side buffer borrowed for the call;
+// the payload is copied into the window's pool. Each returns false,
+// recording nothing, on an invalid handle, an out-of-range count or a
+// pool that cannot hold the payload this paint cycle. Callers hold
+// CompositorLock().
+// ---------------------------------------------------------------
+
+/// Install (`enabled`) or remove the window's clip region. `rects`
+/// are client-local, YX-banded (gdiraster::ClipListIsBanded) and at
+/// most kWinClipMaxRects; `enabled` with count 0 clips everything.
+/// The region persists across paint cycles and applies to every
+/// primitive recorded while it is installed.
+bool WindowClientSetClip(WindowHandle h, const gdiraster::GdiClipRect* rects, u32 count, bool enabled);
+
+inline constexpr u8 kWinGdiShapeRect = 0;
+inline constexpr u8 kWinGdiShapeEllipse = 1;
+inline constexpr u8 kWinGdiShapePolygon = 2;
+
+struct WinGdiFillDesc
+{
+    u8 shape;                       // kWinGdiShape*
+    u8 rop2;                        // R2_*; 13 = copy
+    bool winding;                   // polygon fill rule: WINDING, else ALTERNATE
+    i32 x, y, w, h;                 // rect / ellipse bounding box
+    gdiraster::GdiBrush brush;      // pat borrowed, at most kWinGdiMaxPatternSide per side
+    const gdiraster::GdiPoint* pts; // polygon: contours back to back
+    const u32* counts;              // polygon: vertices per contour
+    u32 ncontours;
+    u32 npts;
+};
+bool WindowClientFillShape(WindowHandle h, const WinGdiFillDesc& d);
+
+inline constexpr u8 kWinGdiStrokePolyline = 0;
+inline constexpr u8 kWinGdiStrokeClosed = 1;
+inline constexpr u8 kWinGdiStrokeEllipse = 2;
+
+struct WinGdiStrokeDesc
+{
+    u8 shape; // kWinGdiStroke*
+    u8 rop2;
+    bool inside;    // ellipse: keep a wide pen inside the box (PS_INSIDEFRAME)
+    i32 x, y, w, h; // ellipse bounding box
+    gdiraster::GdiPen pen;
+    const gdiraster::GdiPoint* pts;
+    u32 npts;
+};
+bool WindowClientStroke(WindowHandle h, const WinGdiStrokeDesc& d);
+
+/// BitBlt through a ternary raster op. `src_pixels` may be nullptr
+/// when the op has no source term; the brush supplies the pattern.
+bool WindowClientBitBltRop(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pixels, u32 w, u32 hgt, u32 rop3,
+                           const gdiraster::GdiBrush& brush);
+
+struct WinGdiTextDesc
+{
+    i32 x, y;
+    const char* text; // len bytes, not NUL-terminated
+    u32 len;          // <= kWinTextLongMax
+    gdiraster::GlyphLookupFn glyph;
+    u32 glyph_h;
+    u32 cell_w;
+    u32 cell_h;
+    i32 escapement;
+    u32 fg;
+    u32 bg;
+    u8 rop2;
+    bool opaque;
+    bool underline;
+    bool strikeout;
+};
+bool WindowClientTextEx(WindowHandle h, const WinGdiTextDesc& d);
+
+/// Colour of client pixel (x, y) as the display list composes it: the
+/// presented surface or the client fill, then every recorded
+/// primitive in order. False when (x, y) is outside the client area.
+bool WindowClientReadPixel(WindowHandle h, i32 x, i32 y, u32* out_rgb);
 
 /// Max single-blit rect the pool can hold (in pixels). Callers that
 /// accept unbounded-size BitBlt requests from user mode should clip
@@ -966,6 +1067,25 @@ bool WindowTimerKill(u64 pid, WindowHandle hwnd, u32 timer_id);
 /// process reaper so dead windows don't keep posting.
 void WindowTimerReap(u64 pid, WindowHandle hwnd);
 
+/// Install or re-arm a THREAD timer (Win32 SetTimer(NULL, ...)). The
+/// timer posts WM_TIMER with hwnd 0 and wParam = id to the {pid, tid}
+/// task queue. When `requested_id` names an existing thread timer of
+/// `pid` it is re-armed (and keeps its creating thread); any other id
+/// is ignored and a fresh positive id is chosen. Shares the
+/// kWindowTimersMax table and the per-process quota with window
+/// timers. Returns the timer id, or 0 on a full table / bad input.
+/// [compositor lock held]
+u32 WindowThreadTimerSet(u64 pid, u64 tid, u32 requested_id, u32 interval_ms);
+
+/// Remove one thread timer of `pid`. Returns false if unknown.
+/// [compositor lock held]
+bool WindowThreadTimerKill(u64 pid, u32 timer_id);
+
+/// Drop the thread timers owned by {pid, tid}; tid == 0 drops every
+/// thread timer of `pid`. Called from the task / process reapers.
+/// [compositor lock held]
+void WindowThreadTimerReap(u64 pid, u64 tid);
+
 /// Advance every registered timer by one scheduler tick. Posts
 /// WM_TIMER into the target window's queue when a timer's
 /// remaining counter reaches 0 and resets it to `interval`.
@@ -1084,6 +1204,43 @@ void WindowSetFocus(WindowHandle h);
 WindowHandle WindowGetFocus();
 
 // --- Caret ---
+inline constexpr u32 kCaretBlinkDefaultMs = 500u;
+inline constexpr u32 kCaretBlinkInfiniteMs = 0xFFFFFFFFu;
+inline constexpr u32 kCaretBlinkMinTimerMs = 50u;
+inline constexpr u32 kCaretBlinkMaxTimerMs = 5000u;
+
+/// Win32 SetCaretBlinkTime accepts any non-zero millisecond period (including
+/// INFINITE = 0xFFFFFFFF for a non-blinking solid caret) and rejects 0.
+constexpr bool CaretBlinkTimeValid(u32 msec)
+{
+    return msec != 0u;
+}
+
+/// Convert a validated blink period (ms) to a compositor blink half-period (ms)
+/// clamped safely against divide-by-zero / starvation. Returns 0 for INFINITE
+/// (solid caret, never blinks off).
+constexpr u32 CaretBlinkCompositorIntervalMs(u32 msec)
+{
+    if (msec == kCaretBlinkInfiniteMs)
+        return 0u;
+    if (msec < kCaretBlinkMinTimerMs)
+        return kCaretBlinkMinTimerMs;
+    if (msec > kCaretBlinkMaxTimerMs)
+        return kCaretBlinkMaxTimerMs;
+    return msec;
+}
+
+/// Compute whether the caret should be rendered on at `now_ms` relative to
+/// `phase_start_ms` for configured period `blink_ms`.
+constexpr bool CaretBlinkVisibleAt(u64 now_ms, u64 phase_start_ms, u32 blink_ms)
+{
+    const u32 interval = CaretBlinkCompositorIntervalMs(blink_ms);
+    if (interval == 0u)
+        return true;
+    const u64 elapsed = (now_ms >= phase_start_ms) ? (now_ms - phase_start_ms) : 0u;
+    return ((elapsed / interval) & 1u) == 0u;
+}
+
 struct Caret
 {
     u32 x, y;
@@ -1108,6 +1265,14 @@ void WindowCaretSetPos(u32 x, u32 y);
 /// Toggle visibility. Show/Hide in Win32 are refcounted but
 /// v1 collapses to a boolean.
 void WindowCaretShow(bool shown);
+
+/// Read the global caret blink period in milliseconds (default 500 ms).
+u32 WindowCaretGetBlinkTime();
+
+/// Update the global caret blink period in milliseconds. Rejects 0 (returns
+/// false); stores the exact requested 1..0xFFFFFFFF value so GetCaretBlinkTime
+/// round-trips it cleanly.
+bool WindowCaretSetBlinkTime(u32 msec);
 
 /// Read the caret state for the compositor's paint path.
 const Caret& WindowCaretGet();
@@ -1158,6 +1323,47 @@ DisplayMode GetDisplayMode();
 /// the console (ConsoleSetOrigin / ConsoleSetColours) to fit the
 /// new mode, then trigger a DesktopCompose so the new layout
 /// appears on screen. This function is pure state — no paint.
+/// Set display mode (Desktop vs full-screen TTY).
 void SetDisplayMode(DisplayMode mode);
+
+// ---------------------------------------------------------------
+// Wave 17: Duet Aero Studio Compositor / BSP / Workspaces / Tabs
+// ---------------------------------------------------------------
+
+/// Classify a window's ABI (`0 = DUET`, `1 = PE64`, `2 = ELF`).
+u8 WindowClassifyAbi(WindowHandle h);
+
+/// Effective title bar height for window `h` (honors per-window compact chrome).
+u32 WindowEffectiveTitleHeight(WindowHandle h);
+
+/// Desktop work area top reserve (`26px` when Top Utility Strip active, `0` otherwise).
+u32 WindowDesktopTopReserve();
+
+/// Switch active virtual workspace (`0..3`), updating TopStrip and applying BSP if active.
+void DesktopSetActiveWorkspace(u32 ws);
+u32 DesktopActiveWorkspace();
+
+/// Move a window to virtual workspace `0..3` or toggle its sticky/pinned visibility.
+bool DesktopMoveWindowToWorkspace(WindowHandle h, u32 ws);
+void DesktopSetWindowPinned(WindowHandle h, bool pinned);
+
+/// Toggle (`Win+T`) or apply Dynamic BSP Auto-Tiling on the active workspace.
+void DesktopToggleBspTiling();
+void DesktopApplyBspTiling();
+
+/// Cross-ABI Titlebar Tab-Stacking helpers under `CompositorLock()`.
+bool DesktopWindowPointInTabAddBox(WindowHandle h, u32 cx, u32 cy);
+bool DesktopWindowTabGroupAttachNext(WindowHandle host);
+bool DesktopWindowTabStripClick(WindowHandle h, u32 cx, u32 cy);
+bool DesktopWindowTabMergeDragged(WindowHandle dragged, u32 cx, u32 cy);
+
+/// Hover Snap 6-Grid popover helpers under `CompositorLock()`.
+void DesktopSnapGridShowForWindow(WindowHandle h, u32 max_btn_x, u32 max_btn_y, u32 max_btn_w, u32 max_btn_h);
+void DesktopSnapGridHide();
+bool DesktopSnapGridIsOpen();
+WindowHandle DesktopSnapGridWindow();
+void DesktopSnapGridUpdateHover(u32 cx, u32 cy);
+bool DesktopSnapGridHandleClick(u32 cx, u32 cy);
+void DesktopApplySnapGridCell(WindowHandle h, u8 cell_raw);
 
 } // namespace duetos::drivers::video

@@ -46,7 +46,7 @@ constexpr FeatureBitTag kFeatures[] = {
     {kCpuFeatBmi2, "bmi2"},      {kCpuFeatAvx2, "avx2"},       {kCpuFeatAvx512f, "avx512f"},
     {kCpuFeatRdseed, "rdseed"},  {kCpuFeatNx, "nx"},           {kCpuFeatPdpe1Gb, "1g"},
     {kCpuFeatLongMode, "lm"},    {kCpuFeatX2Apic, "x2apic"},   {kCpuFeatTscDeadline, "tscdl"},
-    {kCpuFeatHypervisor, "hyp"}, {kCpuFeatMonitor, "monitor"},
+    {kCpuFeatHypervisor, "hyp"}, {kCpuFeatMonitor, "monitor"}, {kCpuFeatInvariantTsc, "invtsc"},
 };
 
 // Pack 4 bytes of a u32 register into a char buffer (little-endian
@@ -69,6 +69,7 @@ void CpuInfoProbe()
 
     // Leaf 0: vendor string in ebx:edx:ecx (non-obvious order).
     Cpuid r0 = DoCpuid(0);
+    g_info.max_basic_leaf = r0.eax;
     PackReg(g_info.vendor + 0, r0.ebx);
     PackReg(g_info.vendor + 4, r0.edx);
     PackReg(g_info.vendor + 8, r0.ecx);
@@ -116,6 +117,8 @@ void CpuInfoProbe()
 
     // Leaf 7, sub-leaf 0. EBX bits: 3=BMI1, 7=SMEP, 8=BMI2,
     //   5=AVX2, 16=AVX-512F, 18=RDSEED, 20=SMAP.
+    //   EDX bit 15 = Hybrid processor (Intel 12th Gen+ P/E cores).
+    u32 leaf7_edx = 0;
     if (r0.eax >= 7)
     {
         Cpuid r7 = DoCpuid(7, 0);
@@ -126,6 +129,35 @@ void CpuInfoProbe()
         StoreBit(kCpuFeatAvx512f, (r7.ebx >> 16) & 1);
         StoreBit(kCpuFeatRdseed, (r7.ebx >> 18) & 1);
         StoreBit(kCpuFeatSmap, (r7.ebx >> 20) & 1);
+        leaf7_edx = r7.edx;
+        g_info.is_hybrid = ((r7.edx >> 15) & 1u) != 0u;
+    }
+
+    g_info.microarch = CpuDecodeMicroarch(g_info.vendor, g_info.family, g_info.model);
+
+    // Leaf 0x15: Time-Stamp Counter and Nominal Core Crystal Clock.
+    if (r0.eax >= 0x15u)
+    {
+        Cpuid r15 = DoCpuid(0x15u, 0);
+        g_info.cpuid15_denom = r15.eax;
+        g_info.cpuid15_numer = r15.ebx;
+        g_info.cpuid15_crystal_hz = r15.ecx;
+    }
+
+    // Leaf 0x16: Processor Frequency Information (MHz).
+    if (r0.eax >= 0x16u)
+    {
+        Cpuid r16 = DoCpuid(0x16u, 0);
+        g_info.base_mhz = static_cast<u16>(r16.eax & 0xFFFFu);
+        g_info.max_mhz = static_cast<u16>(r16.ebx & 0xFFFFu);
+        g_info.bus_mhz = static_cast<u16>(r16.ecx & 0xFFFFu);
+    }
+
+    // Leaf 0x1A: Hybrid Information (BSP core type; per-CPU decode lives in topology.cpp).
+    if (r0.eax >= 0x1Au && g_info.is_hybrid)
+    {
+        Cpuid r1a = DoCpuid(0x1Au, 0);
+        g_info.hybrid_core_type = CpuHybridCoreType(r0.eax, leaf7_edx, r1a.eax);
     }
 
     // Leaf 0x80000001 EDX bits: 20=NX/XD, 26=1G-pages, 29=Long-Mode.
@@ -134,12 +166,46 @@ void CpuInfoProbe()
     // feature bits clear (and the minimum-feature gate flags the
     // missing NX as a hard-stop).
     Cpuid r80 = DoCpuid(0x80000000);
+    g_info.max_ext_leaf = r80.eax;
     if (r80.eax >= 0x80000001)
     {
         Cpuid r81 = DoCpuid(0x80000001);
         StoreBit(kCpuFeatNx, (r81.edx >> 20) & 1);
         StoreBit(kCpuFeatPdpe1Gb, (r81.edx >> 26) & 1);
         StoreBit(kCpuFeatLongMode, (r81.edx >> 29) & 1);
+    }
+
+    // Leaf 0x80000007: Advanced Power Management (EDX bit 8 = Invariant TSC).
+    if (r80.eax >= 0x80000007u)
+    {
+        Cpuid r87 = DoCpuid(0x80000007u, 0);
+        g_info.invariant_tsc = CpuHasInvariantTsc(r80.eax, r87.edx);
+        StoreBit(kCpuFeatInvariantTsc, g_info.invariant_tsc);
+    }
+
+    // Leaf 0x80000008: Physical/Virtual address sizes + AMD Zen thread count.
+    u32 leaf88_eax = 0;
+    if (r80.eax >= 0x80000008u)
+    {
+        Cpuid r88 = DoCpuid(0x80000008u, 0);
+        leaf88_eax = r88.eax;
+        if (CpuVendorIsAmd())
+        {
+            g_info.amd_pkg_threads = static_cast<u16>(CpuAmdCoreThreadCount(r80.eax, r88.ecx));
+            g_info.amd_apic_id_bits = static_cast<u8>((r88.ecx >> 12u) & 0xFu);
+        }
+    }
+    g_info.max_phys_addr_bits = CpuMaxPhysAddrBits(r80.eax, leaf88_eax);
+    g_info.max_virt_addr_bits = CpuMaxVirtAddrBits(r80.eax, leaf88_eax);
+
+    // Derive CPUID-reported TSC rate: prefer leaf 0x15 (with Intel crystal table
+    // fallback if ECX == 0); fall back to leaf 0x16 base MHz when InvariantTsc.
+    const u32 crystal_fallback = CpuVendorIsIntel() ? CpuIntelDefaultCrystalHz(g_info.microarch, g_info.model) : 0u;
+    g_info.tsc_hz_cpuid = CpuComputeTscHzFromCpuid15(g_info.cpuid15_denom, g_info.cpuid15_numer,
+                                                     g_info.cpuid15_crystal_hz, crystal_fallback);
+    if (g_info.tsc_hz_cpuid == 0ULL && g_info.invariant_tsc && g_info.base_mhz >= 100u)
+    {
+        g_info.tsc_hz_cpuid = static_cast<u64>(g_info.base_mhz) * 1'000'000ULL;
     }
 
     // Leaves 0x80000002/3/4: brand string (48 chars + NUL). Not
@@ -185,6 +251,26 @@ void CpuInfoProbe()
     SerialWriteHex(g_info.stepping);
     SerialWrite(" logical_cpus=");
     SerialWriteHex(g_info.logical_cpus);
+    SerialWrite("\n");
+    SerialWrite("[cpu] arch=\"");
+    SerialWrite(CpuMicroarchName(g_info.microarch));
+    SerialWrite("\" phys_bits=");
+    SerialWriteHex(g_info.max_phys_addr_bits);
+    SerialWrite(" virt_bits=");
+    SerialWriteHex(g_info.max_virt_addr_bits);
+    SerialWrite(" invtsc=");
+    SerialWriteHex(g_info.invariant_tsc ? 1u : 0u);
+    SerialWrite(" tsc_cpuid_hz=");
+    SerialWriteHex(g_info.tsc_hz_cpuid);
+    SerialWrite(" base_mhz=");
+    SerialWriteHex(g_info.base_mhz);
+    SerialWrite(" hybrid=");
+    SerialWriteHex(g_info.is_hybrid ? 1u : 0u);
+    if (g_info.amd_pkg_threads != 0u)
+    {
+        SerialWrite(" amd_threads=");
+        SerialWriteHex(g_info.amd_pkg_threads);
+    }
     SerialWrite("\n");
     SerialWrite("[cpu] features:");
     for (const FeatureBitTag& f : kFeatures)
@@ -240,6 +326,26 @@ bool CpuVendorIsIntel()
 bool CpuVendorIsAmd()
 {
     return VendorIs("AuthenticAMD");
+}
+
+bool CpuHasInvariantTsc()
+{
+    return g_info.valid && g_info.invariant_tsc;
+}
+
+u8 CpuMaxPhysAddrBits()
+{
+    return g_info.valid ? g_info.max_phys_addr_bits : 36u;
+}
+
+u8 CpuMaxVirtAddrBits()
+{
+    return g_info.valid ? g_info.max_virt_addr_bits : 48u;
+}
+
+CpuMicroarch CpuMicroarchGet()
+{
+    return g_info.valid ? g_info.microarch : CpuMicroarch::Unknown;
 }
 
 [[noreturn]] void CpuMinimumFeatureGateFail(const char* missing)

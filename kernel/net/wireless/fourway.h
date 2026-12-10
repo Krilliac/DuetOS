@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net/wireless/eapol.h"
+#include "net/wireless/ieee80211.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -77,8 +78,29 @@ struct FourWayContext
     u8 last_replay[kEapolReplayBytes];
     bool replay_seen;
 
+    // Optional expected PMKID (populated for WPA3-SAE). The PMKID KDE is
+    // optional in M1; when M1 carries one it must match, otherwise that M1 is
+    // discarded.
+    u8 expected_pmkid[kEapolPmkidBytes];
+    bool expected_pmkid_valid;
+    bool pmkid_verified;
+
+    // The AP's RSN element and RSNXE (ID + length + body) from the Beacon /
+    // Probe Response the association was based on, bound by MLME through
+    // FourWaySetExpectedApIes. While `ap_ies_bound`, a MIC-verified M3 must
+    // carry byte-identical elements (an RSNXE exactly when the beacon had one)
+    // or the handshake fails (IEEE 802.11-2020 12.7.6.4): this is what exposes
+    // a forged beacon that hid the AP's real AKM list to force a downgrade.
+    u8 ap_rsn_ie[kRsnIeCaptureMaxBytes];
+    u32 ap_rsn_ie_len;
+    u8 ap_rsnxe[kRsnxeCaptureMaxBytes];
+    u32 ap_rsnxe_len;
+    bool ap_ies_bound;
+
     // Bookkeeping.
     u32 mic_failures;
+    u32 discarded_messages; // unauthenticated M1/M3 dropped without failing the exchange
+    u32 ie_mismatches;      // MIC-verified M3 whose RSN element / RSNXE differed from the beacon
     u32 unexpected_messages;
     u32 retries_seen;
     u32 messages_processed;
@@ -87,10 +109,37 @@ struct FourWayContext
 void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], const u8 ap_mac[6], bool sha256,
                  bool aes_cmac);
 
+/// Bind an expected 16-byte PMKID (e.g. derived by WPA3-SAE) to the 4-way
+/// handshake context. When set and an incoming M1 carries a PMKID KDE
+/// (`0xDD 0x14 00-0F-AC 0x04 PMKID[16]`), it must match or the M1 is
+/// discarded. The KDE is optional in M1, so its absence is accepted.
+void FourWaySetExpectedPmkid(FourWayContext& ctx, const u8 pmkid[kEapolPmkidBytes]);
+
+/// Bind the AP's RSN element (`rsn_ie`, may be empty) and RSNXE (`rsnxe`, may
+/// be empty) as advertised in its Beacon / Probe Response. From then on a
+/// MIC-verified M3 whose KeyData does not carry byte-identical elements fails
+/// the handshake (`state = Failed`, `ie_mismatches` bumped, Corrupt returned).
+/// Returns false (nothing bound) on a null pointer with a non-zero length or an
+/// element larger than the capture buffers. Call after FourWayInit.
+bool FourWaySetExpectedApIes(FourWayContext& ctx, const u8* rsn_ie, u32 rsn_ie_len, const u8* rsnxe, u32 rsnxe_len);
+
+/// Scrub all key material (PMK, PTK, GTK, nonces, PMKID) from `ctx`.
+void FourWayWipe(FourWayContext& ctx);
+
 /// Process an incoming EAPOL-Key frame. Drives the state machine.
 /// Returns Ok on accepted message; Corrupt on MIC fail / replay
-/// violation; FailedPrecondition if message arrives in wrong
-/// state (logged + counted in `unexpected_messages`).
+/// violation; BadState if message arrives in wrong state (logged +
+/// counted in `unexpected_messages`).
+///
+/// Only an M3 whose MIC verifies can fail the exchange (`state = Failed`).
+/// Everything unauthenticated is discarded with the state left unchanged:
+/// a bad M1 (KDV downgrade, PMKID KDE mismatch or malformed KeyData; M1 has
+/// no MIC), an M3 with a KDV mismatch or a MIC that does not verify,
+/// replays, and wrong-state messages. Discards bump `discarded_messages`
+/// (and `mic_failures` for an M3 MIC failure) and return an error.
+/// A MIC-verified M3 whose RSN element / RSNXE differs from the ones bound by
+/// FourWaySetExpectedApIes fails the exchange and bumps `ie_mismatches`; the
+/// caller deauthenticates with reason 17 (IE in 4-way differs).
 ::duetos::core::Result<void> FourWayProcessIncoming(FourWayContext& ctx, const u8* eapol_frame, u32 eapol_frame_len);
 
 /// Build the supplicant's outgoing EAPOL-Key frame for the

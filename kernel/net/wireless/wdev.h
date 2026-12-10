@@ -2,6 +2,7 @@
 
 #include "net/wireless/beacon.h"
 #include "net/wireless/fourway.h"
+#include "net/wireless/wpa3_sae.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -32,6 +33,9 @@ inline constexpr u32 kWdevMaxScanResults = 32;
 inline constexpr u32 kWdevMaxChannels = 38; // 11 (2.4 GHz) + 25 (5 GHz subset)
 inline constexpr u32 kWdevMaxCipherSuites = 8;
 inline constexpr u32 kWdevMaxAkmSuites = 8;
+// Outstanding SA Query transaction identifiers remembered per SA Query
+// procedure (one per SA Query Request sent; any of them may be answered).
+inline constexpr u32 kWdevSaQueryMaxTransIds = 8;
 
 enum class WirelessIfType : u8
 {
@@ -118,6 +122,15 @@ struct WirelessFrameRx
     u32 frame_len;
     i32 rssi_dbm;
     u8 channel;
+    // Set ONLY by the driver / crypto path that actually validated this
+    // frame's protection: CCMP/GCMP decrypt + MIC OK for an individually
+    // addressed robust management frame, or BIP MME (MIC + IPN replay) OK for
+    // a group-addressed one. The FC.Protected bit alone is attacker-controlled
+    // and proves nothing; the MLME drops any robust management frame
+    // (Deauth / Disassoc / Action, incl. SA Query) that carries FC.Protected
+    // without this flag. Default false: a driver that cannot report its
+    // hardware decrypt status gets fail-closed behaviour.
+    bool protection_verified;
 };
 
 struct WirelessDevice; // forward decl
@@ -170,6 +183,17 @@ struct WirelessDeviceOps
     /// negotiated TK, and queues it. Only valid in Connected
     /// state. May be null on a control-only (no data plane) driver.
     ::duetos::core::Result<void> (*SendDataFrame)(WirelessDevice* wdev, const u8* eth_frame, u32 frame_len);
+
+    /// IEEE 802.11w capability: true only for a driver whose management RX
+    /// path sets `WirelessFrameRx::protection_verified` from real evidence --
+    /// the hardware RX descriptor's decrypt-done + MIC/ICV-OK status, or a
+    /// software CCMP/GCMP/BIP check -- for every robust management frame it
+    /// delivers with FC.Protected. A driver that cannot report this never
+    /// negotiates MFP: its RSN IE does not advertise MFPC, `pmf_active`
+    /// stays false, and WPA3-SAE (which mandates PMF) is refused, so a
+    /// genuine protected SA Query Response can never be dropped on a PMF
+    /// link the device could not verify. Default false (fail closed).
+    bool verifies_mgmt_protection;
 };
 
 struct WirelessDevice
@@ -186,11 +210,23 @@ struct WirelessDevice
     u32 supported_akms[kWdevMaxAkmSuites];
     u32 supported_akm_count;
 
-    // Current connection state (only valid in Connected state).
+    // Current connection state (only valid in Connected state, or pending during auth/assoc).
     u8 connected_bssid[6];
     char connected_ssid[kSsidMaxBytes + 1];
     u8 connected_ssid_len;
     WirelessSecurity connected_security;
+    u8 connected_channel;
+    EapolAkmSuite active_akm;
+    u8 active_rsn_ie[64];
+    u32 active_rsn_ie_len;
+    // The target BSS's RSN element / RSNXE exactly as its Beacon / Probe
+    // Response advertised them when MlmeConnect chose it (empty when absent).
+    // Bound into `fw` after FourWayInit so a message 3 that does not repeat
+    // them aborts the handshake. Cleared by `WirelessWipeSecurityState`.
+    u8 bss_rsn_ie[kRsnIeCaptureMaxBytes];
+    u32 bss_rsn_ie_len;
+    u8 bss_rsnxe[kRsnxeCaptureMaxBytes];
+    u32 bss_rsnxe_len;
 
     // Most recent scan results (overwritten on each Scan).
     BeaconParsed scan_results[kWdevMaxScanResults];
@@ -198,9 +234,70 @@ struct WirelessDevice
     u64 scan_started_tick;
     u64 scan_completed_tick;
 
+    // WPA3-SAE handshake context (valid while sae_active is true; wiped on
+    // disconnect or auth failure via SaeWipe / WirelessWipeSecurityState).
+    SaeContext sae;
+    bool sae_active;
+    u8 sae_pmkid[kSaePmkidBytes];
+    bool sae_pmkid_valid;
+
     // 4-way handshake context (only meaningful during
     // Handshaking / Connected).
     FourWayContext fw;
+
+    // IEEE 802.11w Protected Management Frames. `peer_mfpc` records whether
+    // the target BSS advertised MFPC in its RSN IE at connect time;
+    // `pmf_active` is set once the pairwise key is installed on an
+    // association where both our RSN IE and the peer's advertise MFPC. While
+    // `pmf_active`, unprotected Deauthentication / Disassociation frames are
+    // dropped and counted in `unprotected_mgmt_drops`. Both flags are cleared
+    // by `WirelessWipeSecurityState`; the drop counter is diagnostic and
+    // survives key wipes.
+    bool peer_mfpc;
+    bool pmf_active;
+    u32 unprotected_mgmt_drops;
+    // Robust management frames that claimed FC.Protected but were not
+    // validated by the driver/crypto path (WirelessFrameRx::protection_verified
+    // false): forged or undecryptable. Dropped and counted here; diagnostic,
+    // survives key wipes.
+    u32 unverified_protected_mgmt_drops;
+
+    // MLME timers, serviced by `MlmeServiceTimers` (kernel: a 10 ms Low-level
+    // cyclic). Deadlines are `MlmeNowMs()` milliseconds and only meaningful
+    // while the matching `*_armed` / `*_active` / `*_pending` flag is set.
+    // Every flag and deadline is cleared by `WirelessWipeSecurityState`; the
+    // `*_started` / `*_timeouts` / `*_retransmits` counters are diagnostic and
+    // survive wipes.
+    //
+    // SA Query (IEEE 802.11-2020 11.13): started by an unprotected
+    // Deauth/Disassoc with reason 6/7 while PMF is active. Each SA Query
+    // Request carries a fresh random transaction identifier; a protected SA
+    // Query Response echoing any of them ends the procedure with the
+    // association kept. No response within dot11AssociationSAQueryMaximumTimeout
+    // tears the association down.
+    bool sa_query_active;
+    u64 sa_query_start_ms;
+    u64 sa_query_retry_ms;
+    u16 sa_query_trans_ids[kWdevSaQueryMaxTransIds];
+    u32 sa_query_trans_count;
+    u32 sa_query_started;
+    u32 sa_query_confirmed;
+    u32 sa_query_timeouts;
+
+    // SAE retransmission timer t0 (IEEE 802.11-2020 12.4.8.6): armed after
+    // each Commit/Confirm we send while Authenticating; on expiry the last
+    // message is retransmitted and `sae_sync` incremented until it exceeds
+    // dot11RSNASAESync, which fails the attempt.
+    bool sae_t0_armed;
+    u64 sae_t0_deadline_ms;
+    u32 sae_sync;
+    u32 sae_retransmits;
+
+    // Association comeback (status 30 + Timeout Interval type 3): the
+    // Association Request is re-sent once the comeback time elapses.
+    bool assoc_comeback_pending;
+    u64 assoc_comeback_deadline_ms;
+    u32 assoc_comeback_count;
 
     // Per-driver vtable.
     WirelessDeviceOps ops;
@@ -240,6 +337,35 @@ WirelessDevice* WirelessDeviceAt(u32 index);
 /// site. A null arg here would still surface in the boot log as
 /// a `[W] net/wireless/wdev : SetState: null wdev` line.
 void WirelessSetState(WirelessDevice* wdev, WirelessOpState s);
+
+/// Scrub all sensitive WPA3-SAE and 4-way handshake key material on `wdev`
+/// (SAE scalars/KCK/PMK/PMKID, 4-way PMK/PTK/GTK, active AKM/RSN IE) and clear
+/// the negotiated-PMF state (`peer_mfpc`, `pmf_active`).
+/// When `preserve_failure_diag` is true and `wdev->fw.state == FourWayState::Failed`,
+/// retains only the non-secret failure state and `mic_failures` counter.
+void WirelessWipeSecurityState(WirelessDevice* wdev, bool preserve_failure_diag = false);
+
+/// MLME serialisation for every `WirelessDevice`: frame delivery
+/// (`WirelessDeliverMgmt` / `WirelessDeliverEapol`), `MlmeConnect`,
+/// `MlmeDisconnect` and the MLME timer service all run under this lock.
+/// Recursive for the owning task, because a driver's `SendMgmtFrame` may
+/// deliver the peer's reply synchronously (the mock AP does). Process context
+/// only: it is a sleeping mutex, never take it from an IRQ or bottom half.
+/// No-op in host tests (single-threaded).
+void WirelessMlmeLock();
+void WirelessMlmeUnlock();
+/// Non-blocking acquire (recursive for the owner). True iff now held.
+bool WirelessMlmeTryLock();
+
+/// RAII wrapper around `WirelessMlmeLock` / `WirelessMlmeUnlock`.
+class WirelessMlmeLockGuard
+{
+  public:
+    WirelessMlmeLockGuard() { WirelessMlmeLock(); }
+    ~WirelessMlmeLockGuard() { WirelessMlmeUnlock(); }
+    WirelessMlmeLockGuard(const WirelessMlmeLockGuard&) = delete;
+    WirelessMlmeLockGuard& operator=(const WirelessMlmeLockGuard&) = delete;
+};
 
 void WdevSelfTest();
 

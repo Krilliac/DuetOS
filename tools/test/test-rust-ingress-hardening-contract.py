@@ -207,7 +207,8 @@ class RustIngressHardeningContract(unittest.TestCase):
         for marker in ("checked_add(src_max)", "src_max > FFI_MAX_IO_BYTES", "write_end > FFI_MAX_IO_BYTES"):
             self.assertIn(marker, write_at)
         readdir = function_body(self.ffi, "duetfs_readdir")
-        self.assertIn("ffi_range(out, produce)", readdir)
+        self.assertIn("core::cmp::min(out_max, BLOCK_SIZE / size_of::<u32>())", readdir)
+        self.assertIn("ffi_range(out, bounded_out_max)", readdir)
         self.assertIn("core::ptr::write(out.add(written), entry)", readdir)
         self.assertNotIn("start_index + out_max as u32", readdir)
 

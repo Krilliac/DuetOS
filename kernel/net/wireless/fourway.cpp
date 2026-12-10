@@ -4,6 +4,7 @@
 #include "crypto/aes.h"
 #include "crypto/aes_keywrap.h"
 #include "crypto/prf.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "net/wireless/wifi_diag.h"
 #include "util/random.h"
@@ -142,6 +143,50 @@ GtkKdeResult ExtractGtkKde(const u8* key_data, u32 key_data_len, u8* gtk, u32 gt
     return GtkKdeResult::None;
 }
 
+// Find the first element `id` in plaintext M3 KeyData (elements and KDEs
+// share the ID/length framing). 1 = found (`*out`/`*out_len` cover ID +
+// length + body), 0 = absent, -1 = an element overruns the KeyData. The
+// 802.11 KeyData pad (0xDD followed by zero bytes) walks as harmless
+// zero-length elements.
+int FindKeyDataElement(const u8* key_data, u32 key_data_len, u8 id, const u8** out, u32* out_len)
+{
+    u32 off = 0;
+    while (off + 2u <= key_data_len)
+    {
+        const u8 type = key_data[off];
+        const u32 len = key_data[off + 1u];
+        if (off + 2u + len > key_data_len)
+            return -1;
+        if (type == id)
+        {
+            *out = key_data + off;
+            *out_len = 2u + len;
+            return 1;
+        }
+        off += 2u + len;
+    }
+    return 0;
+}
+
+// True when the element `id` in KeyData is present exactly when `want_len`
+// is non-zero and then byte-identical to `want`.
+bool KeyDataElementMatches(const u8* key_data, u32 key_data_len, u8 id, const u8* want, u32 want_len)
+{
+    const u8* got = nullptr;
+    u32 got_len = 0;
+    const int fr = FindKeyDataElement(key_data, key_data_len, id, &got, &got_len);
+    if (fr < 0)
+        return false;
+    if (fr == 0)
+        return want_len == 0u;
+    if (got_len != want_len)
+        return false;
+    for (u32 i = 0; i < got_len; ++i)
+        if (got[i] != want[i])
+            return false;
+    return true;
+}
+
 } // namespace
 
 const char* FourWayStateName(FourWayState s)
@@ -178,6 +223,34 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
     KLOG_INFO_A2V(::duetos::core::LogArea::Wireless, "net/wireless/fourway", "4way init", "sha256",
                   static_cast<u64>(sha256 ? 1 : 0), "aes_cmac", static_cast<u64>(aes_cmac ? 1 : 0));
     diag::RecordOk(diag::Layer::Eapol, "4way-init", sha256 ? 1 : 0, aes_cmac ? 1 : 0);
+}
+
+void FourWaySetExpectedPmkid(FourWayContext& ctx, const u8 pmkid[kEapolPmkidBytes])
+{
+    if (pmkid == nullptr)
+        return;
+    CopyBytes(ctx.expected_pmkid, pmkid, kEapolPmkidBytes);
+    ctx.expected_pmkid_valid = true;
+    ctx.pmkid_verified = false;
+}
+
+bool FourWaySetExpectedApIes(FourWayContext& ctx, const u8* rsn_ie, u32 rsn_ie_len, const u8* rsnxe, u32 rsnxe_len)
+{
+    if ((rsn_ie == nullptr && rsn_ie_len != 0u) || (rsnxe == nullptr && rsnxe_len != 0u) ||
+        rsn_ie_len > kRsnIeCaptureMaxBytes || rsnxe_len > kRsnxeCaptureMaxBytes)
+        return false;
+    CopyBytes(ctx.ap_rsn_ie, rsn_ie, rsn_ie_len);
+    ctx.ap_rsn_ie_len = rsn_ie_len;
+    CopyBytes(ctx.ap_rsnxe, rsnxe, rsnxe_len);
+    ctx.ap_rsnxe_len = rsnxe_len;
+    ctx.ap_ies_bound = true;
+    diag::RecordOk(diag::Layer::Eapol, "4way-ap-ies", rsn_ie_len, rsnxe_len, 0);
+    return true;
+}
+
+void FourWayWipe(FourWayContext& ctx)
+{
+    duetos::crypto::VolatileZero(&ctx, sizeof(ctx));
 }
 
 ::duetos::core::Result<void> FourWayProcessIncoming(FourWayContext& ctx, const u8* frame, u32 len)
@@ -224,6 +297,48 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                             static_cast<u64>(ctx.state), 0, 0);
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
         }
+        // M1 carries no MIC, so nothing in it is authenticated: any check that
+        // fails here discards this M1 and keeps waiting (state unchanged).
+        const u16 m1_kdv = static_cast<u16>(f.key_info & kKiKeyDescriptorVersionMask);
+        if (ctx.aes_cmac && m1_kdv != kKdvAesCmac && m1_kdv != kKdvAkmDefined)
+        {
+            ++ctx.discarded_messages;
+            KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                         "M1 KDV downgrade in AES-CMAC mode - M1 discarded", static_cast<u64>(m1_kdv));
+            diag::RecordErr(diag::Layer::Eapol, "4way-m1-kdv", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
+                            m1_kdv, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
+        bool m1_pmkid_matched = false;
+        if (ctx.expected_pmkid_valid && f.key_data_len > 0u && f.key_data != nullptr)
+        {
+            // The PMKID KDE is optional in M1 (IEEE 802.11-2020 12.7.6.2); only
+            // a KDE that is present must match. Malformed KeyData is discarded.
+            u8 rx_pmkid[kEapolPmkidBytes] = {};
+            duetos::crypto::ScopeWipe wipe_pmkid{rx_pmkid, sizeof(rx_pmkid)};
+            auto pk = EapolExtractPmkidKde(f.key_data, f.key_data_len, rx_pmkid);
+            if (pk.has_value())
+            {
+                if (!duetos::crypto::ConstTimeEqual(rx_pmkid, ctx.expected_pmkid, kEapolPmkidBytes))
+                {
+                    ++ctx.discarded_messages;
+                    KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                                "M1 PMKID KDE mismatch - M1 discarded");
+                    diag::RecordErr(diag::Layer::Eapol, "4way-m1-pmkid",
+                                    static_cast<u32>(::duetos::core::ErrorCode::Corrupt), f.key_data_len, 0, 0);
+                    return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+                }
+                m1_pmkid_matched = true;
+            }
+            else if (pk.error() != ::duetos::core::ErrorCode::NotFound)
+            {
+                ++ctx.discarded_messages;
+                diag::RecordErr(diag::Layer::Eapol, "4way-m1-keydata", static_cast<u32>(pk.error()), f.key_data_len, 0,
+                                0);
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+            }
+        }
+        ctx.pmkid_verified = m1_pmkid_matched;
         CopyBytes(ctx.anonce, f.key_nonce, 32);
         CopyBytes(ctx.last_replay, f.replay_counter, kEapolReplayBytes);
         ctx.replay_seen = true;
@@ -238,6 +353,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
 
         // Derive PTK.
         u8 seed[76];
+        duetos::crypto::ScopeWipe wipe_seed{seed, sizeof(seed)};
         BuildPrfSeed(ctx.sta_mac, ctx.ap_mac, ctx.snonce, ctx.anonce, seed);
         if (ctx.sha256)
             duetos::crypto::KdfSha256(ctx.pmk, 32, "Pairwise key expansion", seed, 76, kPtkBytes * 8u, ctx.ptk);
@@ -262,18 +378,32 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                             static_cast<u64>(ctx.state), 0, 0);
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
         }
-        // Verify MIC against KCK first.
+        // Verify KDV and MIC against KCK first. Until the MIC verifies, this
+        // M3 is unauthenticated: discard it (IEEE 802.11-2020 12.7.6.4) and
+        // keep waiting in AwaitingM3 rather than failing the exchange.
+        const u16 m3_kdv = static_cast<u16>(f.key_info & kKiKeyDescriptorVersionMask);
+        if (ctx.aes_cmac && m3_kdv != kKdvAesCmac && m3_kdv != kKdvAkmDefined)
+        {
+            ++ctx.discarded_messages;
+            KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                         "M3 KDV downgrade in AES-CMAC mode - M3 discarded", static_cast<u64>(m3_kdv));
+            diag::RecordErr(diag::Layer::Eapol, "4way-m3-kdv", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
+                            m3_kdv, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
         const u16 kdv = ctx.aes_cmac ? kKdvAesCmac : kKdvHmacSha1;
         auto vr = EapolMicVerify(frame, len, FourWayKck(ctx), kKckBytes, kdv);
         if (!vr.has_value())
         {
             ++ctx.mic_failures;
-            ctx.state = FourWayState::Failed;
+            ++ctx.discarded_messages;
             KLOG_DEBUG_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
-                         "M3 MIC verify FAILED — handshake aborted");
+                         "M3 MIC verify FAILED - M3 discarded");
             diag::RecordErr(diag::Layer::Eapol, "4way-m3-mic", static_cast<u32>(vr.error()), 0, 0, 0);
             return vr;
         }
+        // Past this point the M3 is authenticated by the KCK: any further
+        // inconsistency is a genuine protocol failure and fails the exchange.
         // IEEE 802.11-2020 §12.7.6.4: M3 ANonce MUST match the ANonce from M1.
         u8 anonce_diff = 0;
         for (u32 i = 0; i < 32; ++i)
@@ -312,6 +442,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
         // kernel-stack hog on the M3 path.
         constexpr u32 kUnwrapScratchMax = 256;
         u8 unwrapped[kUnwrapScratchMax];
+        duetos::crypto::ScopeWipe wipe_unwrapped{unwrapped, sizeof(unwrapped)};
         if (encrypted)
         {
             if (f.key_data_len < 24u || (f.key_data_len % 8u) != 0u)
@@ -335,6 +466,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                 return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
             }
             duetos::crypto::AesCtx kek_ctx;
+            duetos::crypto::ScopeWipe wipe_kek{&kek_ctx, sizeof(kek_ctx)};
             duetos::crypto::AesKeyExpand128(kek_ctx, FourWayKek(ctx));
             if (!duetos::crypto::AesKeyUnwrap(kek_ctx, f.key_data, f.key_data_len, unwrapped))
             {
@@ -355,9 +487,27 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
             keydata_len = plain_len;
             diag::RecordOk(diag::Layer::Eapol, "4way-m3-kw-ok", plain_len, 0, 0);
         }
+        // IEEE 802.11-2020 12.7.6.4: the RSN element (and RSNXE) in M3 must
+        // match the Beacon / Probe Response. A mismatch means the beacon we
+        // chose the AKM from was not the AP's (forged-beacon downgrade) or the
+        // AP changed its policy: abort and let the caller deauthenticate.
+        if (ctx.ap_ies_bound &&
+            (!KeyDataElementMatches(keydata, keydata_len, kIeRsn, ctx.ap_rsn_ie, ctx.ap_rsn_ie_len) ||
+             !KeyDataElementMatches(keydata, keydata_len, kIeRsnx, ctx.ap_rsnxe, ctx.ap_rsnxe_len)))
+        {
+            ++ctx.ie_mismatches;
+            ctx.state = FourWayState::Failed;
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                        "M3 RSN element/RSNXE differs from the beacon (downgrade?) - handshake aborted");
+            diag::RecordErr(diag::Layer::Eapol, "4way-m3-ie-mismatch",
+                            static_cast<u32>(::duetos::core::ErrorCode::Corrupt), keydata_len, ctx.ap_rsn_ie_len,
+                            ctx.ap_rsnxe_len);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
         if (keydata_len > 0)
         {
             u8 gtk[kGtkMaxBytes];
+            duetos::crypto::ScopeWipe wipe_gtk{gtk, sizeof(gtk)};
             u32 gtk_len = 0;
             u8 gtk_idx = 0;
             const GtkKdeResult gr = ExtractGtkKde(keydata, keydata_len, gtk, sizeof(gtk), &gtk_len, &gtk_idx);
@@ -403,8 +553,10 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
 ::duetos::core::Result<void> FourWayBuildOutgoing(const FourWayContext& ctx, const u8* rsn_ie, u32 rsn_ie_len,
                                                   u8* out_buf, u32 cap, u32* out_len)
 {
+    if (out_buf == nullptr || out_len == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     EapolKeyFrame f{};
-    f.version = 2;
+    f.version = ctx.aes_cmac ? 3u : 2u;
     f.packet_type = kEapolPacketTypeKey;
     f.descriptor_type = kEapolKeyDescriptorRsn;
     f.key_length = 16;

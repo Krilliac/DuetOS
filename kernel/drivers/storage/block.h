@@ -45,6 +45,7 @@ namespace duetos::drivers::storage
 {
 
 inline constexpr u32 kBlockHandleInvalid = 0xFFFFFFFFu;
+inline constexpr u32 kBlockMaxDevices = 64u;
 
 struct BlockOps;
 
@@ -64,6 +65,10 @@ struct BlockDesc
     u32 sector_size;
     /// Total addressable sector count.
     u64 sector_count;
+    /// True iff backed solely by volatile RAM (ramdisk, RAM-backed partition,
+    /// or composite array whose members are all RAM-backed). Checked by
+    /// `BootNoDiskWrite()` alongside `ops == &kRamBlockOps`.
+    bool is_ram_backed = false;
 };
 
 /// Back-end implementation vtable. Each driver provides one
@@ -102,17 +107,167 @@ struct BlockOps
     i32 (*discard)(void* cookie, u64 lba, u32 count);
 };
 
-/// Register a backend. Returns a stable handle for the life of
-/// the kernel, or `kBlockHandleInvalid` if the registry is
-/// full. The registry is flat-array; kMaxDevices is small
-/// (enough for every SSD / SATA port on a typical desktop
-/// plus a handful of virtual devices).
+/// Register a backend. Returns a handle index in `0 .. kBlockMaxDevices-1`,
+/// or `kBlockHandleInvalid` if all `kBlockMaxDevices` slots are currently
+/// live. Unregistered slots are reclaimed once the high-water mark reaches
+/// capacity, with monotonic per-slot generation bumps so callers can detect
+/// ABA slot reuse.
 u32 BlockDeviceRegister(const BlockDesc& desc);
 
-/// Total registered device count. Handles `0 .. count-1` are
-/// valid. Stays constant for the kernel's lifetime (no
-/// deregistration in v0).
+/// Live hot-unplug detach: mark `handle` dead, bump its slot generation,
+/// invalidate any owned-region and write-guard entries bound to `handle`,
+/// and detach any child partition views referencing `handle`. Subsequent
+/// I/O calls on `handle` fail fast with `-1`. Idempotent: returns false if
+/// `handle` is already invalid or detached.
+bool BlockDeviceUnregister(u32 handle);
+
+/// Hot-reattach a backend. If `prev_handle` refers to a detached (`!alive`)
+/// slot, reclaims that exact slot index (bumping its generation); otherwise
+/// falls back to `BlockDeviceRegister(desc)`. Returns the live handle or
+/// `kBlockHandleInvalid` on invalid descriptor / full registry.
+u32 BlockDeviceReattach(u32 prev_handle, const BlockDesc& desc);
+
+/// High-water device slot count (`0 .. kBlockMaxDevices`). Handles in
+/// `0 .. count-1` are inspected by callers; check `BlockDeviceIsAlive(h)`
+/// to skip hot-unplugged slots.
 u32 BlockDeviceCount();
+
+/// Number of currently live (`alive == true`) block devices.
+u32 BlockDeviceAliveCount();
+
+/// True iff `handle` is within bounds and currently live (not hot-unplugged).
+bool BlockDeviceIsAlive(u32 handle);
+
+/// Monotonic per-slot generation counter. Bumps on every register, detach,
+/// and reattach (skipping 0 on wrap). Returns 0 for out-of-range handles.
+u32 BlockDeviceGeneration(u32 handle);
+
+// -------------------------------------------------------------------
+// Freestanding slot-registry state machine (host-testable).
+//
+// Owns the flat `kBlockMaxDevices` table, `alive` gating, slot reclaim,
+// and monotonic per-slot generation counters backing `BlockDeviceRegister`,
+// `BlockDeviceUnregister`, and `BlockDeviceReattach` in `block.cpp`.
+// -------------------------------------------------------------------
+
+struct BlockSlotEntry
+{
+    BlockDesc desc;
+    bool alive;
+    u32 generation;
+};
+
+struct BlockSlotTable
+{
+    BlockSlotEntry entries[kBlockMaxDevices] = {};
+    u32 high_water = 0;
+
+    static constexpr u32 NextGeneration(u32 cur)
+    {
+        const u32 next = cur + 1u;
+        return (next == 0u) ? 1u : next;
+    }
+
+    static constexpr bool ValidDesc(const BlockDesc& desc)
+    {
+        return desc.ops != nullptr && desc.ops->read != nullptr && desc.sector_size != 0u && desc.sector_count != 0u;
+    }
+
+    constexpr void Reset()
+    {
+        high_water = 0u;
+        for (u32 i = 0u; i < kBlockMaxDevices; ++i)
+        {
+            entries[i].desc = {};
+            entries[i].alive = false;
+            entries[i].generation = 0u;
+        }
+    }
+
+    [[nodiscard]] constexpr bool IsAlive(u32 handle) const { return handle < high_water && entries[handle].alive; }
+
+    [[nodiscard]] constexpr u32 Generation(u32 handle) const
+    {
+        return (handle < kBlockMaxDevices) ? entries[handle].generation : 0u;
+    }
+
+    [[nodiscard]] constexpr u32 AliveCount() const
+    {
+        u32 n = 0u;
+        for (u32 i = 0u; i < high_water; ++i)
+        {
+            if (entries[i].alive)
+                ++n;
+        }
+        return n;
+    }
+
+    constexpr u32 Register(const BlockDesc& desc)
+    {
+        if (!ValidDesc(desc))
+            return kBlockHandleInvalid;
+        u32 slot = kBlockHandleInvalid;
+        if (high_water < kBlockMaxDevices)
+        {
+            slot = high_water;
+            ++high_water;
+        }
+        else
+        {
+            for (u32 i = 0u; i < kBlockMaxDevices; ++i)
+            {
+                if (!entries[i].alive)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot == kBlockHandleInvalid)
+            return kBlockHandleInvalid;
+        entries[slot].desc = desc;
+        entries[slot].generation = NextGeneration(entries[slot].generation);
+        entries[slot].alive = true;
+        return slot;
+    }
+
+    constexpr bool Unregister(u32 handle)
+    {
+        if (!IsAlive(handle))
+            return false;
+        entries[handle].alive = false;
+        entries[handle].generation = NextGeneration(entries[handle].generation);
+        // Keep `entries[handle].desc` intact until slot reuse so a racing
+        // reader can never observe a torn `{ops != nullptr, cookie == nullptr}` pair.
+        return true;
+    }
+
+    /// Runtime capacity change of a live slot (virtio-blk config-change
+    /// interrupt, NVMe namespace resize, ...). Rejects dead/out-of-range
+    /// handles and a zero count. The generation is NOT bumped: the slot
+    /// still names the same device, only its addressable range moved.
+    constexpr bool UpdateCapacity(u32 handle, u64 new_sector_count)
+    {
+        if (!IsAlive(handle) || new_sector_count == 0u)
+            return false;
+        entries[handle].desc.sector_count = new_sector_count;
+        return true;
+    }
+
+    constexpr u32 Reattach(u32 prev_handle, const BlockDesc& desc)
+    {
+        if (!ValidDesc(desc))
+            return kBlockHandleInvalid;
+        if (prev_handle < high_water && !entries[prev_handle].alive)
+        {
+            entries[prev_handle].desc = desc;
+            entries[prev_handle].generation = NextGeneration(entries[prev_handle].generation);
+            entries[prev_handle].alive = true;
+            return prev_handle;
+        }
+        return Register(desc);
+    }
+};
 
 /// Device-info accessors. Safe to call with any handle; on an
 /// invalid handle the string accessors return "<invalid>" and
@@ -120,7 +275,19 @@ u32 BlockDeviceCount();
 const char* BlockDeviceName(u32 handle);
 u32 BlockDeviceSectorSize(u32 handle);
 u64 BlockDeviceSectorCount(u32 handle);
+/// Update a live device's addressable sector count after the backend
+/// observed a runtime resize. Every later Read/Write/Discard bounds-checks
+/// against the new value (a shrink makes I/O past the new end fail with -1;
+/// partition views keep their own range and fail through the parent's
+/// check). Returns false for a dead handle or `new_sector_count == 0`.
+/// IRQ-safe (takes only the IRQ-saving registry spinlock, never logs), so
+/// a driver may call it straight from its config-change ISR.
+bool BlockDeviceUpdateCapacity(u32 handle, u64 new_sector_count);
 bool BlockDeviceIsWritable(u32 handle);
+
+/// True when `handle` is volatile RAM-backed (ramdisk, RAM-backed partition,
+/// or a composite block device constructed strictly from RAM-backed members).
+bool BlockDeviceIsRamBacked(u32 handle);
 
 /// True when `handle` is a partition-view block device created by
 /// `PartitionBlockDeviceCreate` (LBA-translation wrapper over a

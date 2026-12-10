@@ -95,6 +95,25 @@ struct DomCtx
     static constexpr u32 kMaxListeners = 128;
     Listener listeners[kMaxListeners] = {};
     u32 listenerCount = 0;
+
+    // Timers (setTimeout / setInterval). Callbacks are JS closures living in
+    // this context's JS arena, so they persist exactly like listeners. The
+    // browser's event loop pumps them through JsDomContextRunTimers with its
+    // monotonic millisecond clock; `clockMs` is the last time it reported, and
+    // a timer created now becomes due at clockMs + max(delay, 1) (the 1 ms
+    // floor means a callback that re-arms itself can never starve the loop).
+    struct Timer
+    {
+        js::JsFunction* fn = nullptr;
+        u64 dueMs = 0;
+        u32 intervalMs = 0; // 0 = one-shot (setTimeout), else setInterval period
+        u32 id = 0;
+        bool live = false;
+    };
+    static constexpr u32 kMaxTimers = 64;
+    Timer timers[kMaxTimers] = {};
+    u32 nextTimerId = 1;
+    u64 clockMs = 0;
 };
 
 struct NodeBind
@@ -582,15 +601,61 @@ bool SetInnerHtml(DomCtx& ctx, Node* el, const char* html, u32 len)
 }
 
 // ---------------------------------------------------------------------------
-// HTML serialization for innerHTML (get). Writes into a caller buffer;
-// truncates at cap. GAP: attribute-value escaping is minimal (no &/<
-// re-encoding) — fine for round-tripping our own parser output.
+// HTML serialization for innerHTML (get), per the HTML "serializing HTML
+// fragments" algorithm's escaping rules: text escapes & < > and U+00A0,
+// attribute values escape & " and U+00A0, and the text of the parser's
+// raw-text elements (script/style/title/textarea -- html.cpp captures
+// their content verbatim) is emitted verbatim. So what a script reads
+// back re-parses to the same tree.
+//
+// The writers COUNT past `cap` instead of stopping: `o` always ends at
+// the full serialized length, so a caller can measure with cap == 0 and
+// then serialize into an exactly-sized buffer (see SerializeInnerHtml).
 // ---------------------------------------------------------------------------
 
 void SerOut(char* out, u32 cap, u32& o, const char* s, u32 n)
 {
-    for (u32 i = 0; i < n && o < cap; ++i)
-        out[o++] = s[i];
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (o < cap)
+            out[o] = s[i];
+        if (o != 0xFFFFFFFFu) // saturate: a wrapped length would under-allocate
+            ++o;
+    }
+}
+
+// Escaped write of text (`inAttr` false) or an attribute value (true).
+void SerOutEscaped(char* out, u32 cap, u32& o, const char* s, u32 n, bool inAttr)
+{
+    for (u32 i = 0; i < n; ++i)
+    {
+        const char c = s[i];
+        if (c == '&')
+            SerOut(out, cap, o, "&amp;", 5);
+        else if (inAttr && c == '"')
+            SerOut(out, cap, o, "&quot;", 6);
+        else if (!inAttr && c == '<')
+            SerOut(out, cap, o, "&lt;", 4);
+        else if (!inAttr && c == '>')
+            SerOut(out, cap, o, "&gt;", 4);
+        else if (static_cast<unsigned char>(c) == 0xC2 && i + 1 < n && static_cast<unsigned char>(s[i + 1]) == 0xA0)
+        {
+            SerOut(out, cap, o, "&nbsp;", 6); // U+00A0 (UTF-8 C2 A0)
+            ++i;
+        }
+        else
+            SerOut(out, cap, o, &c, 1);
+    }
+}
+
+// True when `el`'s text children were captured verbatim by the parser
+// (html.cpp IsRawTextElement) and so must be serialized verbatim.
+bool SerIsRawTextParent(const Node* el)
+{
+    if (!el || el->kind != NodeKind::Element || !el->tag)
+        return false;
+    return core::StrEqual(el->tag, "script") || core::StrEqual(el->tag, "style") || core::StrEqual(el->tag, "title") ||
+           core::StrEqual(el->tag, "textarea");
 }
 
 // Iterative HTML serializer over `root`'s descendants using intrusive
@@ -607,7 +672,10 @@ void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
         ++guard;
         if (cur->kind == NodeKind::Text)
         {
-            SerOut(out, cap, o, cur->text ? cur->text : "", Slen(cur->text));
+            if (SerIsRawTextParent(cur->parent))
+                SerOut(out, cap, o, cur->text ? cur->text : "", Slen(cur->text));
+            else
+                SerOutEscaped(out, cap, o, cur->text ? cur->text : "", Slen(cur->text), false);
         }
         else if (cur->kind == NodeKind::Comment)
         {
@@ -624,7 +692,7 @@ void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
                 SerOut(out, cap, o, " ", 1);
                 SerOut(out, cap, o, a->name, Slen(a->name));
                 SerOut(out, cap, o, "=\"", 2);
-                SerOut(out, cap, o, a->value ? a->value : "", Slen(a->value));
+                SerOutEscaped(out, cap, o, a->value ? a->value : "", Slen(a->value), true);
                 SerOut(out, cap, o, "\"", 1);
             }
             SerOut(out, cap, o, ">", 1);
@@ -653,6 +721,27 @@ void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
             }
         }
     }
+}
+
+// innerHTML getter body: measure, then serialize into an exactly-sized
+// buffer in the JS arena -- no fixed cap, so long markup is never
+// truncated. OutOfMemory when the JS arena cannot hold the result.
+Result<JsValue> SerializeInnerHtml(Interp& I, const Node* node)
+{
+    u32 need = 0;
+    SerializeChildren(node, nullptr, 0, need);
+    if (need == 0xFFFFFFFFu)
+        return Err{ErrorCode::OutOfMemory};
+    char* buf = static_cast<char*>(I.arena.Alloc(static_cast<u64>(need) + 1, 1));
+    js::JsString* str = I.arena.New<js::JsString>();
+    if (!buf || !str)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
+    SerializeChildren(node, buf, need, o);
+    buf[o < need ? o : need] = '\0';
+    str->data = buf;
+    str->len = o < need ? o : need;
+    return JsValue::Str(str);
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1664,84 @@ void ParseListenerOptions(const JsValue& opt, bool& outCapture, bool& outOnce, b
     outCapture = js::ToBoolean(opt);
 }
 
+// ---- timers ---------------------------------------------------------------
+
+// Delay argument -> non-negative milliseconds (missing / NaN / negative -> 0).
+u32 DelayMsOf(const JsValue& v)
+{
+    if (!v.IsNumber())
+        return 0;
+    i64 ms = 0;
+    if (v.as.num.isInt)
+        ms = v.as.num.ival;
+    else
+        ms = static_cast<i64>(duetos::core::Sf32ToI32(v.as.num.fval));
+    if (ms < 0)
+        return 0;
+    if (ms > 0x7FFFFFFF)
+        return 0x7FFFFFFFu;
+    return static_cast<u32>(ms);
+}
+
+// Shared body of setTimeout / setInterval. Returns the timer id (a positive
+// integer), or undefined when the callback is not callable or the table is
+// full. Extra arguments after the delay are not forwarded to the callback.
+Result<JsValue> AddTimer(void* nativeCtx, const JsValue* args, u32 argc, bool repeat)
+{
+    DomCtx& ctx = *CtxOf(nativeCtx);
+    JsValue fnArg = ArgOr(args, argc, 0);
+    if (!fnArg.IsCallable())
+        return JsValue::Undefined();
+    u32 slot = DomCtx::kMaxTimers;
+    for (u32 i = 0; i < DomCtx::kMaxTimers; ++i)
+    {
+        if (!ctx.timers[i].live)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == DomCtx::kMaxTimers)
+        return JsValue::Undefined(); // table full: drop (documented bound)
+    const u32 delay = DelayMsOf(ArgOr(args, argc, 1));
+    const u32 effective = delay == 0 ? 1u : delay;
+    DomCtx::Timer& t = ctx.timers[slot];
+    t.fn = fnArg.as.fn;
+    t.dueMs = ctx.clockMs + effective;
+    t.intervalMs = repeat ? effective : 0u;
+    t.id = ctx.nextTimerId++;
+    t.live = true;
+    return JsValue::Int(static_cast<i64>(t.id));
+}
+
+Result<JsValue> MSetTimeout(Interp&, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
+{
+    return AddTimer(nativeCtx, args, argc, false);
+}
+
+Result<JsValue> MSetInterval(Interp&, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
+{
+    return AddTimer(nativeCtx, args, argc, true);
+}
+
+// clearTimeout / clearInterval share one table, so either clears either kind.
+Result<JsValue> MClearTimer(Interp&, const JsValue&, const JsValue* args, u32 argc, void* nativeCtx)
+{
+    DomCtx& ctx = *CtxOf(nativeCtx);
+    const JsValue idArg = ArgOr(args, argc, 0);
+    if (!idArg.IsNumber() || !idArg.as.num.isInt)
+        return JsValue::Undefined();
+    for (u32 i = 0; i < DomCtx::kMaxTimers; ++i)
+    {
+        if (ctx.timers[i].live && static_cast<i64>(ctx.timers[i].id) == idArg.as.num.ival)
+        {
+            ctx.timers[i].live = false;
+            break;
+        }
+    }
+    return JsValue::Undefined();
+}
+
 Result<JsValue> MAddEventListener(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
 {
     NodeBind* nb = BindOf(recv);
@@ -1991,10 +2158,7 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         }
         if (KeyIs(key, keyLen, "innerHTML"))
         {
-            char buf[4096];
-            u32 o = 0;
-            SerializeChildren(node, buf, sizeof(buf), o);
-            return JsValue::Str(js::MakeString(I.arena, buf, o));
+            return SerializeInnerHtml(I, node);
         }
         if (KeyIs(key, keyLen, "getAttribute"))
             return Method(ctx, MGetAttribute, "getAttribute");
@@ -2059,29 +2223,36 @@ Result<bool> ElemHostSet(Interp&, JsObject* self, const char* key, u32 keyLen, c
     }
     if (KeyIs(key, keyLen, "innerHTML"))
     {
-        // Stage the assigned markup in a scratch buffer (sized to match
-        // the innerHTML getter's serialization buffer), then parse-and-
-        // replace. GAP: markup longer than the buffer is truncated — same
-        // bound the getter round-trips against.
-        char html[4096];
+        // Parse-and-replace. A string value is parsed straight from its own
+        // arena buffer at its full length (the parser copies everything it
+        // keeps into the DOM arena), so assigned markup is never truncated;
+        // the only bound is the DOM arena itself. Non-string values
+        // (numbers, booleans, null, ...) stringify to short text, staged
+        // in a small scratch buffer.
+        if (v.type == js::JsType::String && v.as.str)
+            return SetInnerHtml(ctx, node, v.as.str->data, v.as.str->len) ? Result<bool>{true}
+                                                                          : Err{ErrorCode::OutOfMemory};
+        char html[256];
         u32 n = ValToCStr(v, html, sizeof(html));
+        const u32 htmlMax = static_cast<u32>(sizeof(html) - 1);
+        if (n > htmlMax)
+            n = htmlMax;
         return SetInnerHtml(ctx, node, html, n) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
     }
     return false; // not handled → plain property map takes the write
 }
 
-// JS engine scratch arena. Single-threaded boot/self-test use only; a
-// concurrent caller would need a per-call buffer. Sized for the DOM
-// binding battery plus wrapper objects with headroom.
-alignas(16) u8 g_jsDomArena[768 * 1024];
+// Per-tab JS engine scratch arenas (bounded table of kJsDomMaxTabs independent
+// tabs) plus one dedicated scratch arena for one-shot `JsRunOnDocument` calls
+// so one-shot evaluations never disturb live tab contexts.
+constexpr u32 kJsDomTabArenaBytes = 256u * 1024u;
+alignas(16) u8 g_jsDomTabArenas[kJsDomMaxTabs][kJsDomTabArenaBytes];
+alignas(16) u8 g_jsDomOneShotArena[kJsDomTabArenaBytes];
 
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Retained DOM+JS context (singleton). See js_dom.h for the lifetime
-// contract. The whole point: the Interp, its global env, and the DomCtx
-// (listeners + wrapper cache) PERSIST across RunScript / DispatchClick so
-// a listener a page <script> registers survives to a later user click.
+// Retained per-tab DOM+JS contexts. See js_dom.h for the lifetime contract.
 //
 // CRITICAL lifetime invariant: Interp holds `Arena&` and `ConsoleBuf&` by
 // reference (interp.h), so those referents MUST outlive the Interp and
@@ -2091,26 +2262,23 @@ alignas(16) u8 g_jsDomArena[768 * 1024];
 // member-initializes `interp(jsArena, console)` against THIS object's own
 // members.
 //
-// The JS arena is reset (by assigning a fresh Arena over g_jsDomArena in
-// Create — see the note there on why this rewinds the bump pointer while
-// keeping interp's reference valid) ONLY on a new page. It is NEVER reset
-// between RunScript and DispatchClick, so listeners + their closures + the
-// wrapper cache stay live across the run→dispatch gap.
+// Each slot's JS arena is bound in place to its own `g_jsDomTabArenas[slot]`
+// slice on CreateForTab and reset cleanly on DestroyForTab — never shared
+// across tabs.
 // ---------------------------------------------------------------------------
 
-// JsDomContext is defined at namespace (not anonymous) scope because it is
-// forward-declared in js_dom.h. It still names anonymous-namespace types
-// (DomCtx / Interp) — legal within this TU, where the anonymous namespace
-// is part of duetos::web.
 struct JsDomContext
 {
     // --- declaration order matters: jsArena + console BEFORE interp ---
     char consoleBuf[1024] = {};                                     // context-owned console backing store
-    js::Arena jsArena{g_jsDomArena, sizeof(g_jsDomArena)};          // bump arena over g_jsDomArena
+    js::Arena jsArena{nullptr, 0};                                  // bound in place to per-slot arena slice
     js::ConsoleBuf console{consoleBuf, u32(sizeof(consoleBuf)), 0}; // writes into consoleBuf
     Interp interp{jsArena, console};                                // refs THIS object's jsArena + console
     DomCtx domCtx{};                                                // listeners + wrapper cache PERSIST here
     Document* doc = nullptr;
+    u32 tabId = kJsDomInvalidTabId;
+    u32 slotIndex = 0;
+    bool inUse = false;
     bool live = false;
 
     // Optional mirror of the captured console output for the browser app.
@@ -2121,9 +2289,47 @@ struct JsDomContext
 namespace
 {
 
-// Single active context. (GAP: one page at a time — no tabs / concurrent
-// pages; Create resets this singleton.)
-JsDomContext g_domContext;
+// Bounded table of independent per-tab JS+DOM contexts + dedicated one-shot
+// context for JsRunOnDocument.
+JsDomContext g_domContexts[kJsDomMaxTabs];
+JsDomContext g_oneShotContext;
+u32 g_activeTabId = kJsDomInvalidTabId;
+
+void ResetContextSlot(JsDomContext& c, u8* arenaBuf, u32 arenaBytes)
+{
+    c.jsArena = js::Arena(arenaBuf, arenaBytes);
+    c.console.len = 0;
+    c.consoleBuf[0] = '\0';
+    c.domCtx = DomCtx{};
+    c.interp.global = nullptr;
+    c.interp.objectProto = nullptr;
+    c.interp.errorProto = nullptr;
+    c.interp.symToPrimitive = nullptr;
+    c.interp.nextSymbolId = 16;
+    c.interp.frameChunks = nullptr;
+    c.interp.frameChunkCount = 0;
+    c.interp.frameTop = 0;
+    c.interp.frameArenaBase = nullptr;
+    c.interp.frameArenaStamp = 0;
+    c.interp.argChunks = nullptr;
+    c.interp.argChunkCount = 0;
+    c.interp.argTop = 0;
+    c.interp.argArenaBase = nullptr;
+    c.interp.argArenaStamp = 0;
+    c.interp.reScratch = js::ReScratch{};
+    c.interp.depth = 0;
+    c.interp.nativeDepth = 0;
+    c.interp.flow = js::Flow::Normal;
+    c.interp.returnValue = JsValue::Undefined();
+    c.interp.pendingThrow = JsValue::Undefined();
+    c.interp.hasPendingThrow = false;
+    c.doc = nullptr;
+    c.tabId = kJsDomInvalidTabId;
+    c.inUse = false;
+    c.live = false;
+    c.consoleOut = nullptr;
+    c.consoleOutCap = 0;
+}
 
 // Wire a freshly (re)constructed context's interpreter: install the
 // language builtins and the live `document` binding. Returns the status;
@@ -2141,15 +2347,19 @@ Result<void> ContextInstall(JsDomContext& c, Document* doc, Arena& domArena)
         return Err{ErrorCode::OutOfMemory};
     RESULT_TRY(js::InstallBuiltins(I));
 
-    // Point the retained DomCtx at this page. The DomCtx is a member, so
-    // its listener table + wrapper cache live for the context's lifetime
-    // (i.e. until the next Create), NOT just one eval.
+    // Point the retained DomCtx at this tab's page. The DomCtx is a member, so
+    // its listener table + wrapper cache live for this tab's context lifetime,
+    // isolated from all other tabs.
     c.domCtx.doc = doc;
     c.domCtx.js = &c.jsArena;
     c.domCtx.dom = &domArena;
 
     JsValue documentVal = WrapNode(c.domCtx, doc);
     js::EnvDefine(I.global, c.jsArena, "document", 8, documentVal);
+    js::EnvDefine(I.global, c.jsArena, "setTimeout", 10, Method(c.domCtx, MSetTimeout, "setTimeout"));
+    js::EnvDefine(I.global, c.jsArena, "setInterval", 11, Method(c.domCtx, MSetInterval, "setInterval"));
+    js::EnvDefine(I.global, c.jsArena, "clearTimeout", 12, Method(c.domCtx, MClearTimer, "clearTimeout"));
+    js::EnvDefine(I.global, c.jsArena, "clearInterval", 13, Method(c.domCtx, MClearTimer, "clearInterval"));
 
     c.doc = doc;
     return {};
@@ -2161,33 +2371,39 @@ Result<void> ContextInstall(JsDomContext& c, Document* doc, Arena& domArena)
 // Public entry points.
 // ---------------------------------------------------------------------------
 
-JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_out, u32 console_cap)
+JsDomContext* JsDomContextCreateForTab(u32 tab_id, Document* doc, Arena& domArena, char* console_out, u32 console_cap)
 {
-    if (!doc)
+    if (!doc || tab_id == kJsDomInvalidTabId)
         return nullptr;
 
-    // Reset the singleton WITHOUT reconstructing it — the freestanding
-    // kernel provides no placement-new, and reconstructing would also
-    // rebind interp's Arena&/ConsoleBuf& references. Instead reset each
-    // member in place:
-    //   - jsArena: assign a fresh Arena over g_jsDomArena. Arena is a
-    //     trivially-copyable value (base/cap/used/oom), so this rewinds
-    //     the bump pointer to 0 while interp.arena STILL references this
-    //     same `c.jsArena` member object (reference unchanged — we only
-    //     overwrote its bytes, not its address). This is the arena reset.
-    //   - console: rewind len to 0 (the backing buffer is reused).
-    //   - domCtx: assign a default DomCtx{} so the listener table and
-    //     wrapper cache counts go back to zero for the new page.
-    // interp itself is NOT reconstructed: its arena/console references
-    // remain bound to c.jsArena / c.console, which we just reset.
-    JsDomContext& c = g_domContext;
-    c.jsArena = js::Arena(g_jsDomArena, sizeof(g_jsDomArena));
-    c.console.len = 0;
-    c.consoleBuf[0] = '\0';
-    c.domCtx = DomCtx{};
-    c.doc = nullptr;
-    c.live = false;
+    // Locate an existing slot for `tab_id` (navigation/reload replacement) or
+    // claim the first free slot in the bounded table.
+    u32 slot = kJsDomMaxTabs;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].tabId == tab_id)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kJsDomMaxTabs)
+    {
+        for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+        {
+            if (!g_domContexts[i].inUse)
+            {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == kJsDomMaxTabs)
+        return nullptr;
 
+    JsDomContext& c = g_domContexts[slot];
+    ResetContextSlot(c, g_jsDomTabArenas[slot], kJsDomTabArenaBytes);
+    c.slotIndex = slot;
     c.consoleOut = console_out;
     c.consoleOutCap = console_cap;
     if (console_out && console_cap)
@@ -2195,11 +2411,101 @@ JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_o
 
     if (Result<void> r = ContextInstall(c, doc, domArena); !r)
     {
-        c.live = false;
+        ResetContextSlot(c, g_jsDomTabArenas[slot], kJsDomTabArenaBytes);
         return nullptr;
     }
+    c.tabId = tab_id;
+    c.inUse = true;
     c.live = true;
+    g_activeTabId = tab_id;
     return &c;
+}
+
+JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_out, u32 console_cap)
+{
+    return JsDomContextCreateForTab(kJsDomDefaultTabId, doc, domArena, console_out, console_cap);
+}
+
+JsDomContext* JsDomContextFindForTab(u32 tab_id)
+{
+    if (tab_id == kJsDomInvalidTabId)
+        return nullptr;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].live && g_domContexts[i].tabId == tab_id)
+            return &g_domContexts[i];
+    }
+    return nullptr;
+}
+
+JsDomContext* JsDomContextSwitchTab(u32 tab_id)
+{
+    JsDomContext* ctx = JsDomContextFindForTab(tab_id);
+    if (!ctx)
+        return nullptr;
+    g_activeTabId = tab_id;
+    return ctx;
+}
+
+JsDomContext* JsDomContextActive()
+{
+    return JsDomContextFindForTab(g_activeTabId);
+}
+
+u32 JsDomContextActiveTabId()
+{
+    return JsDomContextActive() ? g_activeTabId : kJsDomInvalidTabId;
+}
+
+void JsDomContextDestroyForTab(u32 tab_id)
+{
+    if (tab_id == kJsDomInvalidTabId)
+        return;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].tabId == tab_id)
+        {
+            ResetContextSlot(g_domContexts[i], g_jsDomTabArenas[i], kJsDomTabArenaBytes);
+            break;
+        }
+    }
+    if (g_activeTabId == tab_id)
+        g_activeTabId = kJsDomInvalidTabId;
+}
+
+void JsDomContextDestroy(JsDomContext* ctx)
+{
+    if (!ctx)
+        return;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (&g_domContexts[i] == ctx)
+        {
+            const u32 tid = ctx->tabId;
+            ResetContextSlot(g_domContexts[i], g_jsDomTabArenas[i], kJsDomTabArenaBytes);
+            if (g_activeTabId == tid)
+                g_activeTabId = kJsDomInvalidTabId;
+            return;
+        }
+    }
+}
+
+void JsDomContextDestroyAll()
+{
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+        ResetContextSlot(g_domContexts[i], g_jsDomTabArenas[i], kJsDomTabArenaBytes);
+    g_activeTabId = kJsDomInvalidTabId;
+}
+
+u32 JsDomContextLiveCount()
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].live)
+            ++n;
+    }
+    return n;
 }
 
 Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 len)
@@ -2225,8 +2531,11 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
     // flow state; the global env + DomCtx (listeners) carry over.
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
+    I.nativeDepth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
 
     Result<JsValue> r = js::EvalStmt(I, pr.program, I.global);
 
@@ -2252,8 +2561,11 @@ bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type
     Interp& I = ctx->interp;
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
+    I.nativeDepth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
 
     const char* typeCopy = JsCopyStr(ctx->jsArena, type, Slen(type));
     if (!typeCopy)
@@ -2273,8 +2585,11 @@ bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, 
     Interp& I = ctx->interp;
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
+    I.nativeDepth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
 
     const char* typeCopy = JsCopyStr(ctx->jsArena, type, Slen(type));
     const char* keyCopy = key ? JsCopyStr(ctx->jsArena, key, Slen(key)) : "";
@@ -2290,6 +2605,101 @@ bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, 
 bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target)
 {
     return JsDomContextDispatchEvent(ctx, target, "click");
+}
+
+void JsDomContextSetClock(JsDomContext* ctx, u64 nowMs)
+{
+    if (ctx && ctx->live && nowMs > ctx->domCtx.clockMs)
+        ctx->domCtx.clockMs = nowMs;
+}
+
+u32 JsDomContextRunTimers(JsDomContext* ctx, u64 nowMs)
+{
+    if (!ctx || !ctx->live)
+        return 0;
+    DomCtx& d = ctx->domCtx;
+    JsDomContextSetClock(ctx, nowMs);
+    const u64 now = d.clockMs;
+    // Bound the work of one pump so a flood of due timers cannot monopolise
+    // the event loop; leftovers fire on the next pump.
+    constexpr u32 kMaxFirePerPump = 32;
+    // One step budget for the whole pump, refilled on every pump. The pump
+    // runs under the compositor lock, so it gets the much smaller
+    // kJsDomTimerPumpStepBudget rather than a script's full budget. Refilling
+    // here (not inheriting whatever the last RunScript/Dispatch left behind)
+    // means a load script that exhausted its budget cannot silently kill every
+    // later timer, and a runaway interval is cut for THIS pump only: it is
+    // re-armed and gets a fresh slice on the next pump like everyone else.
+    Interp& I = ctx->interp;
+    I.stepBudget = kJsDomTimerPumpStepBudget;
+    u32 fired = 0;
+    while (fired < kMaxFirePerPump && I.stepBudget != 0)
+    {
+        // Earliest due timer (ties: lowest slot = oldest registration).
+        u32 pick = DomCtx::kMaxTimers;
+        for (u32 i = 0; i < DomCtx::kMaxTimers; ++i)
+        {
+            const DomCtx::Timer& t = d.timers[i];
+            if (t.live && t.dueMs <= now && (pick == DomCtx::kMaxTimers || t.dueMs < d.timers[pick].dueMs))
+                pick = i;
+        }
+        if (pick == DomCtx::kMaxTimers)
+            break;
+        DomCtx::Timer& t = d.timers[pick];
+        js::JsFunction* fn = t.fn;
+        if (t.intervalMs != 0)
+        {
+            // Re-arm from `now`, not from the old due time: a stalled loop must
+            // not replay every missed period back to back.
+            t.dueMs = now + t.intervalMs;
+        }
+        else
+        {
+            t.live = false;
+        }
+        ++fired;
+        if (fn != nullptr && fn->node != nullptr)
+        {
+            // Every callback starts from a clean call state (a previous one
+            // may have unwound on Timeout / Overflow mid-call); only the step
+            // budget is shared across the pump.
+            I.depth = 0;
+            I.nativeDepth = 0;
+            I.flow = js::Flow::Normal;
+            I.returnValue = JsValue::Undefined();
+            I.pendingThrow = JsValue::Undefined();
+            I.hasPendingThrow = false;
+            // A throwing / runaway callback is dropped like a browser's
+            // uncaught-error-in-timer: the loop keeps running (until the
+            // pump's budget is spent; the rest fire on the next pump).
+            if (!js::CallFunction(I, fn, nullptr, 0, JsValue::Undefined()))
+            {
+                I.hasPendingThrow = false;
+                I.pendingThrow = JsValue::Undefined();
+            }
+        }
+    }
+    return fired;
+}
+
+bool JsDomContextNextTimerDue(JsDomContext* ctx, u64* dueMs)
+{
+    if (!ctx || !ctx->live || !dueMs)
+        return false;
+    bool any = false;
+    u64 best = 0;
+    for (u32 i = 0; i < DomCtx::kMaxTimers; ++i)
+    {
+        const DomCtx::Timer& t = ctx->domCtx.timers[i];
+        if (t.live && (!any || t.dueMs < best))
+        {
+            best = t.dueMs;
+            any = true;
+        }
+    }
+    if (any)
+        *dueMs = best;
+    return any;
 }
 
 bool JsDomContextConsumeDirty(JsDomContext* ctx)
@@ -2311,32 +2721,39 @@ bool JsDomContextInstallPrivBinding(JsDomContext* ctx, priv::PrivBind* bind)
     return priv::PrivBindingInstall(ctx->interp, bind);
 }
 
-// JsRunOnDocument is now a thin one-shot adapter over the retained
-// context: Create a fresh context for `doc`, run the single script, map
-// the status into JsDomResult. This proves the retained path is
-// behaviorally identical to the old one-shot path (the self-test's 32
-// existing checks all flow through here).
+// JsRunOnDocument runs against a dedicated one-shot scratch context so
+// one-shot evaluations never evict or disturb live per-tab contexts.
 JsDomResult JsRunOnDocument(Document* doc, const char* script, u32 len, Arena& domArena, char* console_out,
                             u32 console_cap)
 {
     JsDomResult out{};
     if (console_out && console_cap)
         console_out[0] = '\0';
-
-    JsDomContext* ctx = JsDomContextCreate(doc, domArena, console_out, console_cap);
-    if (!ctx)
+    if (!doc)
     {
-        // doc null → InvalidArgument; install failure → OutOfMemory. Only
-        // a null doc reaches here with doc == nullptr.
-        out.status = doc ? Err{ErrorCode::OutOfMemory} : Err{ErrorCode::InvalidArgument};
+        out.status = Err{ErrorCode::InvalidArgument};
         return out;
     }
 
-    out.status = JsDomContextRunScript(ctx, script, len);
+    JsDomContext& c = g_oneShotContext;
+    ResetContextSlot(c, g_jsDomOneShotArena, kJsDomTabArenaBytes);
+    c.consoleOut = console_out;
+    c.consoleOutCap = console_cap;
+    if (Result<void> r = ContextInstall(c, doc, domArena); !r)
+    {
+        ResetContextSlot(c, g_jsDomOneShotArena, kJsDomTabArenaBytes);
+        out.status = Err{r.error()};
+        return out;
+    }
+    c.live = true;
+
+    out.status = JsDomContextRunScript(&c, script, len);
 
     // Report the console byte count (excluding NUL), bounded like before.
-    u32 cap = console_cap;
-    out.consoleLen = ctx->console.len < cap ? ctx->console.len : (cap ? cap - 1 : 0);
+    const u32 cap = console_cap;
+    out.consoleLen = c.console.len < cap ? c.console.len : (cap ? cap - 1 : 0);
+
+    ResetContextSlot(c, g_jsDomOneShotArena, kJsDomTabArenaBytes);
     return out;
 }
 

@@ -317,20 +317,21 @@ throughput display.
 
 ## Known Limits / GAPs
 
-- **IPv6 is partial.** `kernel/net/ipv6.cpp` parses/builds the 40-byte
-  fixed header, answers ICMPv6 echo, does the minimal Neighbor
-  Discovery (NS → NA) needed for link-local reachability, and computes
-  the IPv6 pseudo-header checksum for UDP/TCP. EtherType `0x86DD` is
-  demuxed in `stack.h` (`kEtherTypeIpv6`, the `Ipv6Header` struct).
-  Three GAPs cap the v0 surface:
-  - `ipv6.cpp:385` (UDP) and `ipv6.cpp:403` (TCP) — the transport demux
-    tables are keyed on `Ipv4Address`, so a v6 datagram is delivered
-    with a zero v4 placeholder peer. The shared transport runs but the
-    peer address is not threaded through; real v6 sockets need a tagged
-    address key.
-  - `stack.h:106` — extension headers (Hop-by-Hop, Routing, Fragment,
-    Dest Options), fragmentation/reassembly, full ND (RS/RA, DAD,
-    redirect), SLAAC, MLD, and routing are all deferred.
+- **IPv6 dual-stack, extension headers, wire NDP/TCP demux & HTTP/1.1 trailer hardening.**
+  `kernel/net/ipv6.cpp` + `kernel/net/socket.{h,cpp}` support real `AF_INET6`
+  sockets (Linux `AF_INET6=10`, Win32 `AF_INET6=23` `sockaddr_in6`), `::1`
+  loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` (`IPV6_V6ONLY`), wire IPv6 UDP
+  TX/RX, ICMPv6 echo, and bounded RFC 8200 extension header parsing
+  (`Ipv6ParseExtensionHeaders`: Hop-by-Hop, Dest Options, Routing with
+  RH0/non-zero `Segments Left` rejection, Fragment header drop/accounting).
+  Wave 22 adds `kernel/net/ipv6_wire.{h,cpp}` (link-local EUI-64, RFC 4861
+  NS/NA Neighbor Cache wired into `Ipv6HandleIncoming`, wire IPv6 TCP/UDP
+  pseudo-header demux, `[net-ipv6-wire-selftest] PASS`) and HTTP/1.1 chunked
+  trailer + redirect/NUL hardening (`kernel/net/http.{h,cpp}`,
+  `shell_network.cpp`, `tests/host/test_net_ipv6_http_wave22.cpp`). SLAAC
+  (RS/RA/PIO), full IPv6 wire TCP TCB state, HTTP/1.1 persistent keep-alive
+  pooling / RFC 7234 response caching, MLD multicast, and IPv6 fragment
+  reassembly remain deferred.
 - **`WSAEventSelect` / `WSAEnumNetworkEvents` /
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)

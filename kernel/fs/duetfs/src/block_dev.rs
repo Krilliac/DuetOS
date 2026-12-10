@@ -15,7 +15,9 @@
 // (when the underlying device's sector_size != BLOCK_SIZE) lives in
 // the C++ adapter — Rust always sees 4 KiB blocks.
 
+use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::ops::{Deref, DerefMut};
 
 use crate::format::BLOCK_SIZE;
 
@@ -24,9 +26,48 @@ pub enum BlockError {
     OutOfRange,
     Io,
     ReadOnly,
+    NoMemory,
 }
 
 pub type BlockResult<T> = Result<T, BlockError>;
+
+/// Heap-backed 4 KiB block buffer allocated fallibly via `try_reserve_exact`.
+/// Keeps deep debug/unoptimized kernel stack frames small while dereferencing
+/// directly to `[u8; BLOCK_SIZE]` for on-disk encoders and decoders.
+pub(crate) struct BlockBuf {
+    inner: Vec<u8>,
+}
+
+impl BlockBuf {
+    pub(crate) fn new_zeroed() -> BlockResult<Self> {
+        let mut inner = Vec::new();
+        inner.try_reserve_exact(BLOCK_SIZE).map_err(|_| BlockError::NoMemory)?;
+        inner.resize(BLOCK_SIZE, 0);
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn as_array(&self) -> &[u8; BLOCK_SIZE] {
+        self.inner.as_slice().try_into().expect("BlockBuf length invariant")
+    }
+
+    pub(crate) fn as_array_mut(&mut self) -> &mut [u8; BLOCK_SIZE] {
+        self.inner.as_mut_slice().try_into().expect("BlockBuf length invariant")
+    }
+}
+
+impl Deref for BlockBuf {
+    type Target = [u8; BLOCK_SIZE];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_array()
+    }
+}
+
+impl DerefMut for BlockBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_array_mut()
+    }
+}
 
 pub trait BlockDevice {
     fn block_count(&self) -> u32;

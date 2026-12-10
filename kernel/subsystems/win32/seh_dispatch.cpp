@@ -1,8 +1,10 @@
 #include "subsystems/win32/seh_dispatch.h"
 
+#include "arch/x86_64/gdt.h"
 #include "arch/x86_64/traps.h"
 #include "log/klog.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "subsystems/win32/seh_unwind.h"
@@ -44,6 +46,137 @@ void ZeroBytes(void* p, u64 n)
 u64 AlignDown16(u64 v)
 {
     return v & ~static_cast<u64>(0xF);
+}
+
+u64 AlignDown4(u64 v)
+{
+    return v & ~static_cast<u64>(0x3);
+}
+
+bool DeliverPe32Exception(arch::TrapFrame* frame, u32 ntstatus, bool is_pf, bool pf_write, u64 fault_va, u64 kidisp)
+{
+    // Confirm the exception landed strictly in 32-bit compat user mode
+    // with 32-bit-bounded instruction/stack addresses before writing.
+    if (frame->rsp > mm::kPe32UserMax + 1ULL)
+    {
+        KLOG_WARN_V("win32/seh32", "user rsp out of PE32 range — task-kill fallback rsp", frame->rsp);
+        return false;
+    }
+
+    const u32 esp32 = static_cast<u32>(frame->rsp & 0xFFFFFFFFULL);
+    constexpr u64 kSlack32 = 0x40ULL;
+    constexpr u64 kMinNeeded = kSlack32 + sizeof(Context32) + sizeof(ExceptionRecord32) + 8ULL;
+    if (u64{esp32} < 0x10000ULL + kMinNeeded)
+    {
+        KLOG_WARN_V("win32/seh32", "user esp too low for records — task-kill fallback esp", frame->rsp);
+        return false;
+    }
+
+    const u64 region_top = AlignDown4(u64{esp32} - kSlack32);
+    const u64 ctx32_addr = AlignDown4(region_top - sizeof(Context32));
+    const u64 rec32_addr = AlignDown4(ctx32_addr - sizeof(ExceptionRecord32));
+    const u64 new_esp = rec32_addr - 8ULL;
+
+    if (new_esp < 0x10000ULL || region_top > (mm::kPe32UserMax + 1ULL) || new_esp >= u64{esp32} ||
+        !mm::IsUserAddressRangeForMode(new_esp, region_top - new_esp, true))
+    {
+        KLOG_WARN_V("win32/seh32", "carved PE32 SEH range invalid — task-kill fallback esp", frame->rsp);
+        return false;
+    }
+
+    // Build CONTEXT32 capturing the faulting 32-bit register state and valid
+    // x87/SSE control words (FCW=0x037F, MXCSR=0x1F80, MXCSR_MASK=0xFFFF).
+    Context32 ctx32;
+    ZeroBytes(&ctx32, sizeof(ctx32));
+    ctx32.ContextFlags = kContextFlagsI386Default;
+    ctx32.FloatSave.ControlWord = 0x037Fu;
+    ctx32.FloatSave.TagWord = 0xFFFFu;
+    ctx32.ExtendedRegisters[0] = 0x7Fu;
+    ctx32.ExtendedRegisters[1] = 0x03u;
+    ctx32.ExtendedRegisters[24] = 0x80u;
+    ctx32.ExtendedRegisters[25] = 0x1Fu;
+    ctx32.ExtendedRegisters[28] = 0xFFu;
+    ctx32.ExtendedRegisters[29] = 0xFFu;
+    ctx32.SegGs = arch::kUserData32Selector;
+    ctx32.SegFs = arch::kUserData32Selector;
+    ctx32.SegEs = arch::kUserData32Selector;
+    ctx32.SegDs = arch::kUserData32Selector;
+    ctx32.Edi = static_cast<u32>(frame->rdi & 0xFFFFFFFFULL);
+    ctx32.Esi = static_cast<u32>(frame->rsi & 0xFFFFFFFFULL);
+    ctx32.Ebx = static_cast<u32>(frame->rbx & 0xFFFFFFFFULL);
+    ctx32.Edx = static_cast<u32>(frame->rdx & 0xFFFFFFFFULL);
+    ctx32.Ecx = static_cast<u32>(frame->rcx & 0xFFFFFFFFULL);
+    ctx32.Eax = static_cast<u32>(frame->rax & 0xFFFFFFFFULL);
+    ctx32.Ebp = static_cast<u32>(frame->rbp & 0xFFFFFFFFULL);
+    ctx32.Eip = static_cast<u32>(frame->rip & 0xFFFFFFFFULL);
+    ctx32.SegCs = arch::kUserCode32Selector;
+    ctx32.EFlags = static_cast<u32>(frame->rflags & 0xFFFFFFFFULL);
+    ctx32.Esp = esp32;
+    ctx32.SegSs = arch::kUserData32Selector;
+
+    ExceptionRecord32 rec32;
+    ZeroBytes(&rec32, sizeof(rec32));
+    rec32.ExceptionCode = ntstatus;
+    rec32.ExceptionFlags = 0;
+    rec32.ExceptionRecord = 0;
+    rec32.ExceptionAddress = static_cast<u32>(frame->rip & 0xFFFFFFFFULL);
+    if (is_pf)
+    {
+        rec32.NumberParameters = 2;
+        rec32.ExceptionInformation[0] = pf_write ? 1u : 0u;
+        rec32.ExceptionInformation[1] = static_cast<u32>(fault_va & 0xFFFFFFFFULL);
+    }
+    else if (ntstatus == kStatusStackBufferOverrun)
+    {
+        rec32.NumberParameters = 1;
+        rec32.ExceptionInformation[0] = static_cast<u32>(fault_va & 0xFFFFFFFFULL);
+    }
+    else
+    {
+        rec32.NumberParameters = 0;
+    }
+
+    // Windows i386 KiUserExceptionDispatcher entry stack layout:
+    //   [esp + 0] = (u32)ExceptionRecord*
+    //   [esp + 4] = (u32)ContextRecord*
+    // with NO return address.
+    const u32 args32[2] = {
+        static_cast<u32>(rec32_addr),
+        static_cast<u32>(ctx32_addr),
+    };
+
+    (void)core::UserStackCommitRange(new_esp, region_top);
+
+    if (!mm::CopyToUser(reinterpret_cast<void*>(ctx32_addr), &ctx32, sizeof(ctx32)))
+    {
+        KLOG_WARN_V("win32/seh32", "CopyToUser(CONTEXT32) failed — task-kill fallback addr", ctx32_addr);
+        return false;
+    }
+    if (!mm::CopyToUser(reinterpret_cast<void*>(rec32_addr), &rec32, sizeof(rec32)))
+    {
+        KLOG_WARN_V("win32/seh32", "CopyToUser(EXCEPTION_RECORD32) failed — task-kill fallback addr", rec32_addr);
+        return false;
+    }
+    if (!mm::CopyToUser(reinterpret_cast<void*>(new_esp), args32, sizeof(args32)))
+    {
+        KLOG_WARN_V("win32/seh32", "CopyToUser(KiUserExceptionDispatcher args) failed — task-kill fallback addr",
+                    new_esp);
+        return false;
+    }
+
+    KLOG_DEBUG_V("win32/seh32", "deliver pe32 exception code", ntstatus);
+    KLOG_DEBUG_V("win32/seh32", "  faulting eip", frame->rip);
+    if (is_pf)
+    {
+        KLOG_DEBUG_V("win32/seh32", "  faulting va", fault_va);
+        KLOG_DEBUG_V("win32/seh32", "  access (0=r 1=w 8=x)", pf_write ? 1u : 0u);
+    }
+    KLOG_DEBUG_V("win32/seh32", "  resume at KiUserExceptionDispatcher", kidisp);
+
+    frame->rip = static_cast<u64>(static_cast<u32>(kidisp & 0xFFFFFFFFULL));
+    frame->rsp = new_esp;
+    frame->rflags = (frame->rflags & ~static_cast<u64>(1ULL << 8)) | (1ULL << 9);
+    return true;
 }
 
 // `int 0x29` — the two bytes MSVC emits for the `__fastfail`
@@ -146,6 +279,15 @@ bool Win32DeliverException(arch::TrapFrame* frame, u32 ntstatus, bool is_pf, boo
         return false;
     }
 
+    if (proc->user_is_pe32)
+    {
+        if ((frame->cs & 0xFFFFu) != arch::kUserCode32Selector || !mm::IsUserAddressRangeForMode(frame->rip, 1, true))
+        {
+            KLOG_WARN_V("win32/seh32", "PE32 fault outside 32-bit compat selector/bounds cs", frame->cs);
+            return false;
+        }
+    }
+
     // The dispatcher entry point lives in this process's ntdll. If
     // it doesn't resolve, the process isn't a Win32 PE with our
     // ntdll mapped (native ELF, Linux ELF, or a kernel32-only PE
@@ -179,6 +321,12 @@ bool Win32DeliverException(arch::TrapFrame* frame, u32 ntstatus, bool is_pf, boo
         return false;
     }
 
+    if (proc->user_is_pe32 && !mm::IsUserAddressRangeForMode(kidisp, 1, true))
+    {
+        KLOG_WARN_V("win32/seh32", "KiUserExceptionDispatcher outside PE32 range", kidisp);
+        return false;
+    }
+
     // Recursion guard: if the SAME instruction keeps faulting into
     // the dispatcher, the unhandled-exception path is wedged. Bail
     // to task-kill so an unhandled fault terminates instead of
@@ -187,6 +335,11 @@ bool Win32DeliverException(arch::TrapFrame* frame, u32 ntstatus, bool is_pf, boo
     {
         KLOG_WARN_V("win32/seh", "delivery guard tripped (re-fault loop) rip", frame->rip);
         return false;
+    }
+
+    if (proc->user_is_pe32)
+    {
+        return DeliverPe32Exception(frame, ntstatus, is_pf, pf_write, fault_va, kidisp);
     }
 
     // Build the CONTEXT capturing the faulting register state.

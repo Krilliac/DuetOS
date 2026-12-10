@@ -77,17 +77,23 @@ enum class AmlRegionSpace : u8
     Other = 0xFF,
 };
 
-// One OperationRegion with a constant offset/length. Regions whose
-// offset or length is a computed TermArg (rare on the EC / battery /
-// brightness path) are not indexed in v0 — see aml.cpp.
+// One OperationRegion. Constant offset/length regions carry `computed == 0`
+// with `base`/`length` populated at walk time; computed (non-constant)
+// regions carry `computed == 1` with `[expr_offset, expr_limit)` bracketing
+// the RegionOffset + RegionLen TermArgs inside the source table's AML body
+// for lazy evaluation in `aml_eval.cpp`.
 struct AmlRegionInfo
 {
     char path[64];
     AmlRegionSpace space;
     u8 source_table_idx;
-    u8 _pad[2];
-    u64 base;   // RegionOffset (constant)
-    u64 length; // RegionLen (constant)
+    u8 computed;
+    u8 _pad;
+    u32 expr_offset;
+    u32 expr_limit;
+    u32 _pad2;
+    u64 base;   // RegionOffset (constant, or 0 when computed != 0)
+    u64 length; // RegionLen (constant, or 0 when computed != 0)
 };
 
 // One named FieldUnit inside a region: bit offset + bit width + the
@@ -184,5 +190,68 @@ bool AmlMethodBody(const AmlNamespaceEntry* entry, const u8** body, u32* body_le
 // DataRefObject bytes following the recorded NameString. Returns
 // false on a malformed / unmappable table.
 bool AmlNameValue(const AmlNamespaceEntry* entry, const u8** data, u32* data_len);
+
+// For a computed OperationRegion (`ri->computed != 0`), point
+// `*expr_bytes`/`*expr_len` at the recorded `[expr_offset, expr_limit)`
+// TermArg bytes inside its source table's AML body. Returns false if
+// `ri` is null, not computed, out of range, or the source table cannot
+// be mapped.
+bool AmlRegionExprBytes(const AmlRegionInfo* ri, const u8** expr_bytes, u32* expr_len);
+
+// Pure ACPI 6.5 §6.4.2 resource template parser for `_CRS` buffers
+// (notably PNP0C09 Embedded Controller IO-port discovery). Extracts
+// Small I/O Port (0x47, item 0x08 len 7) and Fixed Location I/O Port
+// (0x4B, item 0x09 len 3) base addresses in declaration order until
+// the End Tag (small item 0x0F). Rejects truncated or unterminated
+// buffers fail-closed.
+constexpr bool AmlParseCrsIoPorts(const u8* buf, u32 len, u16* out_ports, u32 cap, u32* out_count)
+{
+    if (buf == nullptr || out_ports == nullptr || out_count == nullptr)
+        return false;
+    *out_count = 0;
+    u32 pos = 0;
+    while (pos < len)
+    {
+        const u8 tag = buf[pos];
+        if ((tag & 0x80u) == 0u)
+        {
+            const u8 item_name = static_cast<u8>((tag >> 3) & 0x0Fu);
+            const u32 item_len = static_cast<u32>(tag & 0x07u);
+            if (item_len > (len - pos - 1u))
+                return false;
+            if (item_name == 0x0Fu)
+                return true; // End Tag
+            if (item_name == 0x08u && item_len == 7u)
+            {
+                // I/O Port Descriptor: [1]=flags, [2..3]=min_base, [4..5]=max_base, [6]=align, [7]=length
+                const u16 min_base =
+                    static_cast<u16>(static_cast<u32>(buf[pos + 2u]) | (static_cast<u32>(buf[pos + 3u]) << 8u));
+                const u8 range_len = buf[pos + 7u];
+                if (min_base != 0u && range_len > 0u && *out_count < cap)
+                    out_ports[(*out_count)++] = min_base;
+            }
+            else if (item_name == 0x09u && item_len == 3u)
+            {
+                // Fixed Location I/O Port Descriptor: [1..2]=10-bit base, [3]=length
+                const u16 base = static_cast<u16>(
+                    (static_cast<u32>(buf[pos + 1u]) | (static_cast<u32>(buf[pos + 2u]) << 8u)) & 0x03FFu);
+                const u8 range_len = buf[pos + 3u];
+                if (base != 0u && range_len > 0u && *out_count < cap)
+                    out_ports[(*out_count)++] = base;
+            }
+            pos += 1u + item_len;
+        }
+        else
+        {
+            if (len - pos < 3u)
+                return false;
+            const u32 item_len = static_cast<u32>(buf[pos + 1u]) | (static_cast<u32>(buf[pos + 2u]) << 8u);
+            if (item_len > (len - pos - 3u))
+                return false;
+            pos += 3u + item_len;
+        }
+    }
+    return false; // missing End Tag
+}
 
 } // namespace duetos::acpi

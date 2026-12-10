@@ -218,6 +218,7 @@ def extract_string_literals(section: str) -> str:
     return "\n".join(re.findall(r'"((?:\\.|[^"\\])*)"', section))
 
 
+_INT80_INSN = re.compile(r"\bint\s*\$0x80\b")
 _REG_VAR_DECL = re.compile(
     r'\bregister\b[^;{}]*?\b(\w+)\s*(?:__asm__|asm)\s*\(\s*"([^"]+)"\s*\)',
     re.DOTALL,
@@ -325,6 +326,9 @@ def scan_asm_and_wrappers(rel: str, clean: str, findings: list[Finding]) -> tupl
                 )
 
     # Pure trampoline helper check: static ... name(params) { ... int $0x80 ... }
+    # The body must contain an `int $0x80` instruction, not merely the
+    # substring "0x80": a constant such as 0x8000u (MEM_RELEASE) in an
+    # ordinary helper is not a syscall trampoline.
     fn_pat = re.compile(r"\bstatic\b[^;{()]*?\b([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{")
     for fm in fn_pat.finditer(clean):
         fn_name = fm.group(1)
@@ -334,7 +338,7 @@ def scan_asm_and_wrappers(rel: str, clean: str, findings: list[Finding]) -> tupl
         if close_b < 0:
             continue
         body = clean[open_b + 1 : close_b]
-        if "0x80" not in body or _CTRL_FLOW.search(body):
+        if not _INT80_INSN.search(body) or _CTRL_FLOW.search(body):
             continue
         wrapper_count += 1
         fn_line = clean.count("\n", 0, fm.start()) + 1

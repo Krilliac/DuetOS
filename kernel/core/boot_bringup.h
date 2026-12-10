@@ -20,6 +20,12 @@ namespace duetos::core
 
 void BootBringupEarly(duetos::u32 multiboot_magic, duetos::uptr multiboot_info);
 
+/// Return the resolved physical address of the Multiboot2 info buffer after
+/// `BootBringupEarly` has run: identical to the raw `multiboot_info` argument
+/// on legacy Multiboot2/GRUB boots, or `DuetosBootInfo::mb_info_phys` on
+/// direct UEFI handoff.
+duetos::uptr BootResolvedMultibootInfo();
+
 // Memory + paging + debug-subsystem bring-up: FrameAllocator /
 // Heap / Paging phase self-tests, KernelHeapInit, RunInitArray,
 // PagingInit, ProtectKernelImage, BpInit, ProbeInit,

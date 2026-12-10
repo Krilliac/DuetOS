@@ -30,6 +30,8 @@
 #
 # ENV
 #   DUETOS_PRESET   build preset to boot     (default x86_64-debug)
+#   S3_CMDLINE      kernel S3 trigger token  (default s3test=smp)
+#   S3_LEGACY       1 for SeaBIOS, 0 OVMF    (default 1 — OVMF skips waking vector)
 #   S3_BOOT_TIMEOUT seconds to reach suspend (default 120)
 #   S3_WAKE_TIMEOUT seconds to reach resume  (default 60)
 #   S3_LIVE_SECS    seconds to watch for post-resume liveness (default 15)
@@ -49,6 +51,8 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
+S3_CMDLINE="${S3_CMDLINE:-s3test=smp}"
+S3_LEGACY="${S3_LEGACY:-1}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 BOOT_TIMEOUT="${S3_BOOT_TIMEOUT:-120}"
 WAKE_TIMEOUT="${S3_WAKE_TIMEOUT:-60}"
@@ -68,9 +72,11 @@ readonly S3_ENABLE=(-global ICH9-LPC.disable_s3=0)
 
 : > "${LOG}"
 
-echo "[s3-smoke] booting ${PRESET} with s3test=1 (log: ${LOG})"
+echo "[s3-smoke] booting ${PRESET} with ${S3_CMDLINE} legacy=${S3_LEGACY} (log: ${LOG})"
 DUETOS_PRESET="${PRESET}" \
-DUETOS_EXTRA_CMDLINE="s3test=1" \
+DUETOS_LEGACY="${S3_LEGACY}" \
+DUETOS_ALLOW_REBOOT=1 \
+DUETOS_EXTRA_CMDLINE="${S3_CMDLINE}" \
 DUETOS_TIMEOUT="$((BOOT_TIMEOUT + WAKE_TIMEOUT + LIVE_SECS + 30))" \
     "${REPO_ROOT}/tools/qemu/run.sh" "${S3_ENABLE[@]}" > "${LOG}" 2>&1 &
 readonly RUN_PID=$!
@@ -151,6 +157,13 @@ if grep -qE "PANIC|TRIPLE|kernel oops|task-kill" <<<"${POST}"; then
     echo "[s3-smoke] FAIL: fault signature after the suspend point:" >&2
     grep -nE "PANIC|TRIPLE|kernel oops|task-kill" <<<"${POST}" | head -5 >&2
     exit 1
+fi
+
+if [[ "${S3_CMDLINE}" == "s3test=smp" ]]; then
+    if ! grep -qE '\[smp/s3\] resumed APs=(0x[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]*)/\1 online=0x[0-9a-fA-F]+' <<<"${POST}"; then
+        echo "[s3-smoke] FAIL: expected [smp/s3] resumed APs=N/N (N>0) after SMP S3 wakeup" >&2
+        exit 1
+    fi
 fi
 
 echo "[s3-smoke] PASS: S3 suspend/resume cycle completed and the guest kept running"

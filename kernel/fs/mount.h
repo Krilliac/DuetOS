@@ -41,6 +41,8 @@ enum class FsType : u32
     DuetFs = 4,
     RamVol = 5, ///< frame-backed writable RAM volume; synth (block_handle == 0) like Ramfs
     Exfat = 6,  ///< read-only VFS tier; fs::exfat::* (root directory only, see fs/exfat.h)
+    Smb2 = 7,   ///< SMB2/SMB3 network share; net::smb2::* (mounted under /smb/<name>)
+    Nfs3 = 8,   ///< ONC-RPC v2 / NFSv3 network export; net::nfs::* (mounted under /nfs/<name>)
 };
 
 const char* FsTypeName(FsType t);
@@ -76,6 +78,28 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle);
 /// `MountEntry::read_only = true`. Returns `kInvalidMountId` on any
 /// validation, BPB, or registry failure without leaking a volume slot.
 MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
+
+/// Explicit, opt-in, strictly READ-ONLY mount for a foreign exFAT
+/// block device (Windows/macOS SD cards, USB media). Probes the VBR
+/// and loads the on-disk Up-case Table through
+/// `exfat::ExfatMountForeignReadOnly` (placing the volume at slot >= 1
+/// — NEVER slot 0 — with `Volume::read_only = true` and no
+/// `BlockOwnedRegionAdd`), then binds it into the VFS mount registry
+/// at `mount_point` with `MountEntry::read_only = true`. Returns
+/// `kInvalidMountId` on any failure without leaking a volume slot.
+MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
+
+/// Mount a registered SMB2/SMB3 share handle (`1..net::smb2::kSmb2MaxMounts`)
+/// into the VFS mount registry at `mount_point` (e.g. `"/smb/public"`).
+/// Validates the mount point and verifies `smb2_handle` refers to an active
+/// SMB2 mount slot before binding. Returns `kInvalidMountId` on failure.
+MountId VfsMountSmb2Share(const char* mount_point, u32 smb2_handle, bool read_only = false);
+
+/// Mount a registered NFSv3 export handle (`1..net::nfs::kNfsMaxMounts`)
+/// into the VFS mount registry at `mount_point` (e.g. `"/nfs/export"`).
+/// Validates the mount point and verifies `nfs_handle` refers to an active
+/// NFS mount slot before binding. Returns `kInvalidMountId` on failure.
+MountId VfsMountNfsExport(const char* mount_point, u32 nfs_handle, bool read_only = false);
 
 /// Drop a mount. Returns true on success, false if the id is
 /// unknown or already free.
@@ -138,13 +162,22 @@ void VfsMountSelfTest();
 /// in follow-up slices when callers actually need them.
 using VfsBackendLookupFn = bool (*)(u32 block_handle, const char* subpath, void* out_node);
 
+/// Resolve `rel_path` (bounded by `rel_path_max`, strictly confined to the
+/// subtree rooted at `root_node`) inside the backend that owns `root_node`.
+/// `root_node` and `out_node` are opaque `const VfsNode*` / `VfsNode*`
+/// pointers so this header stays free of `vfs.h`. Implementations must reject
+/// `..` traversal and never escape `root_node`.
+using VfsBackendLookupFromNodeFn = bool (*)(const void* root_node, const char* rel_path, u64 rel_path_max,
+                                            void* out_node);
+
 struct VfsBackendOps
 {
     VfsBackendLookupFn lookup;
+    VfsBackendLookupFromNodeFn lookup_from_node;
 };
 
 /// Returns the ops table for `t`, or nullptr if no backend is
-/// registered. FAT32, DuetFS, RamVol, ext4, NTFS, and exFAT are wired;
+/// registered. FAT32, DuetFS, RamVol, ext4, NTFS, exFAT, SMB2, and NFSv3 are wired;
 /// each surfaces a backend-tagged VfsNode that VfsResolve hands back.
 const VfsBackendOps* VfsBackendForFsType(FsType t);
 

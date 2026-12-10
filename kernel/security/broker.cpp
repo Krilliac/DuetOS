@@ -379,6 +379,12 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
     const u64 bit = 1ULL << static_cast<u32>(req.cap);
     if ((ProcessCapCeilingSnapshot(req.proc).bits & bit) == 0)
         return BrokerOutcome::CeilingDenied;
+    if (duetos::core::ProcessGetNoNewPrivs(req.proc))
+    {
+        duetos::core::AuthorizationContextSnapshot auth_snap{};
+        if (!duetos::core::ProcessInspectAuthorization(req.proc, &auth_snap) || (auth_snap.durable_bits & bit) == 0)
+            return BrokerOutcome::CeilingDenied;
+    }
     if (!AuthIsAuthenticated())
         return BrokerOutcome::NoSession;
 
@@ -475,6 +481,8 @@ void BrokerSelfTest()
     // consuming the boot stack.
     static Process synth{};
     synth.pid = 0x4E1E4A7E;
+    synth.security_state_lock = {};
+    synth.no_new_privs = false;
     if (duetos::core::AuthorizationContextKeyIsValid(synth.authorization) &&
         !duetos::core::AuthorizationRelease(&synth.authorization))
         Panic("broker", "self-test: synthetic authorization reset failed");
@@ -551,6 +559,15 @@ void BrokerSelfTest()
     ProcessCapsDropMask(&synth, 1ULL << static_cast<u32>(duetos::core::kCapFsRead));
     if (BrokerRequestElevation(req) != BrokerOutcome::CeilingDenied || ProcessHasCap(&synth, duetos::core::kCapFsRead))
         Panic("broker", "self-test: broker restored a dropped ceiling bit");
+
+    // Verify monotonic no_new_privs denies future elevation to any non-durable cap.
+    duetos::core::ProcessSetNoNewPrivs(&synth);
+    if (!duetos::core::ProcessGetNoNewPrivs(&synth))
+        Panic("broker", "self-test: ProcessSetNoNewPrivs did not latch");
+    req.cap = duetos::core::kCapFsWrite;
+    req.reason = "FILE WRITE (no_new_privs selftest)";
+    if (BrokerRequestElevation(req) != BrokerOutcome::CeilingDenied || ProcessHasCap(&synth, duetos::core::kCapFsWrite))
+        Panic("broker", "self-test: broker elevated past no_new_privs");
 
     BrokerSetPromptHook(nullptr);
 

@@ -17,6 +17,7 @@ DOMAIN_HEADER = (ROOT / "kernel/proc/resource_domain.h").read_text(encoding="utf
 DOMAIN_SOURCE = (ROOT / "kernel/proc/resource_domain.cpp").read_text(encoding="utf-8")
 BROKER_SOURCE = (ROOT / "kernel/core/service_lifecycle_broker.cpp").read_text(encoding="utf-8")
 PROCESS_SOURCE = (ROOT / "kernel/proc/process.cpp").read_text(encoding="utf-8")
+ADDRESS_SPACE_SOURCE = (ROOT / "kernel/mm/address_space.cpp").read_text(encoding="utf-8")
 HOST_CMAKE = (ROOT / "tests/host/CMakeLists.txt").read_text(encoding="utf-8")
 WIKI = (ROOT / "wiki/kernel/Service-Bootstrap.md").read_text(encoding="utf-8")
 
@@ -157,8 +158,39 @@ class ServiceBootstrapActivationContract(unittest.TestCase):
         exact_unmap = SOURCE[
             SOURCE.index("bool ProductionUnmapImageExact") : SOURCE.index("const fs::RamfsNode* ProductionTrustedRoot")
         ]
-        self.assertIn("AddressSpaceLookupUserFrame", exact_unmap)
-        self.assertIn("AddressSpaceUnmapUserPage", exact_unmap)
+        self.assertIn("mm::AddressSpaceUnmapUserPageIfFrame(address_space, virtual_address, expected_frame)", exact_unmap)
+        if_frame = ADDRESS_SPACE_SOURCE[
+            ADDRESS_SPACE_SOURCE.index("bool AddressSpaceUnmapUserPageIfFrame") :
+            ADDRESS_SPACE_SOURCE.index("bool AddressSpaceReleaseUserReservation")
+        ]
+        self.assertIn("UnmapOwnedUserPageInternal(as, virt, expected_frame, true)", if_frame)
+        unmap_internal = ADDRESS_SPACE_SOURCE[
+            ADDRESS_SPACE_SOURCE.index("bool UnmapOwnedUserPageInternal") :
+            ADDRESS_SPACE_SOURCE.index("bool AddressSpaceUnmapUserPage(")
+        ]
+        cursor = 0
+        for token in (
+            "check_expected && (expected_frame == kNullFrame || (expected_frame & 0xFFF) != 0)",
+            "AddressSpaceMutationGuard mutation(*as)",
+            "sync::SpinLockGuard guard(as->regions_lock)",
+            "check_expected && as->regions[found].frame != expected_frame",
+            "DetachUserPageByIndexLocked(as, found)",
+            "TlbShootdownAddr(as, retired.virt)",
+            "RetireOwnedFrame(retired.frame, retired.pte)",
+        ):
+            found = unmap_internal.find(token, cursor)
+            self.assertGreaterEqual(found, 0, token)
+            cursor = found + len(token)
+        # Frames are reference-counted since the waves 3-25 COW-fork lane (a
+        # frame may be shared copy-on-write with a forked child or the page
+        # cache): the retired mapping drops its reference after the TLB
+        # shootdown, and the frame is freed when the last reference goes.
+        retire = ADDRESS_SPACE_SOURCE[
+            ADDRESS_SPACE_SOURCE.index("void RetireOwnedFrame(PhysAddr frame, u64 old_pte)") :
+            ADDRESS_SPACE_SOURCE.index("RetiredUserPage DetachUserPageByIndexLocked")
+        ]
+        self.assertIn("PageRefRelease(frame)", retire)
+        self.assertNotIn("FreeFrame(", unmap_internal)
 
     def test_transferred_frames_unwind_only_through_private_graph_teardown(self) -> None:
         self.assertNotIn("LoadImageRelease", SOURCE)

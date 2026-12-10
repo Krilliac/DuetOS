@@ -238,6 +238,16 @@ enum SyscallNumber : u64
     // failure (cap missing, path out of jail, not a file, no free
     // slot, bad user pointer).
     // Gated on kCapFsRead — same gate as SYS_READ / SYS_STAT.
+    // Granted access (fs/win32_file_access.h): when rsi bit 31 is set,
+    // rdx = Win32 dwDesiredAccess, normalized into the handle's mask;
+    // reads need FILE_READ_DATA, writes / truncation FILE_WRITE_DATA or
+    // FILE_APPEND_DATA, SetFileTime FILE_WRITE_ATTRIBUTES. Without the
+    // bit (legacy callers; rdx is not read) the handle gets read and
+    // write data, as before. Share mode: when rsi bit 30 is set, r10 =
+    // Win32 dwShareMode, stored with the handle; a FAT32 file held by a
+    // handle without FILE_SHARE_DELETE makes SYS_FILE_UNLINK /
+    // SYS_FILE_RENAME fail with STATUS_SHARING_VIOLATION. Without the bit
+    // the handle shares everything.
     //
     // The handle stays valid until SYS_FILE_CLOSE; reads via
     // SYS_FILE_READ advance a per-handle cursor that starts at 0.
@@ -960,13 +970,16 @@ enum SyscallNumber : u64
     SYS_WIN_GET_FOCUS = 98,
 
     // SYS_WIN_CARET — combined caret control.
-    //   rdi = op (0=Create, 1=Destroy, 2=SetPos, 3=Show, 4=Hide)
-    //   rsi = arg1 (Create: width; SetPos: x; Show/Hide: 0)
+    //   rdi = op (0=Create, 1=Destroy, 2=SetPos, 3=Show, 4=Hide,
+    //             5=GetBlinkTime, 6=SetBlinkTime)
+    //   rsi = arg1 (Create: width; SetPos: x; SetBlinkTime: msec [1..0xFFFFFFFF];
+    //               Destroy/Show/Hide/GetBlinkTime: 0)
     //   rdx = arg2 (Create: height; SetPos: y)
     //   r10 = arg3 (Create: HWND owner; else unused)
-    //   rax = 1 on success, 0 on bad op. Backs Win32
-    //         CreateCaret / DestroyCaret / SetCaretPos /
-    //         ShowCaret / HideCaret.
+    //   rax = op 5: blink period in ms (default 500, 0xFFFFFFFF = solid);
+    //         ops 0..4, 6: 1 on success, 0 on bad op / missing kCapInput (op 6) /
+    //         non-owner. Backs Win32 CreateCaret / DestroyCaret / SetCaretPos /
+    //         ShowCaret / HideCaret / GetCaretBlinkTime / SetCaretBlinkTime.
     SYS_WIN_CARET = 99,
 
     // SYS_WIN_BEEP — sound the PC speaker (blocking).
@@ -1202,21 +1215,22 @@ enum SyscallNumber : u64
 
     // SYS_REGISTRY — multiplexed entry point for the kernel-side
     // Win32 registry. Sub-op in rdi (see
-    // duetos::subsystems::win32::registry::kOp*); the rest of the
-    // arg layout is per-op (registry.h documents each op).
+    // duetos::subsystems::win32::registry::kOp*: 1=OpenKey, 2=Close,
+    // 3=QueryValue, 4=SetValue, 5=DeleteValue, 6=FlushKey,
+    // 7=EnumerateValue, 8=QueryKey, 9=EnumerateKey, 10=CreateKey,
+    // 11=DeleteKey, 12=NotifyChangeKey); the rest of the arg layout is
+    // per-op (registry.h documents each op).
     //
-    // Backs ntdll.dll's NtOpenKey / NtQueryValueKey direct
-    // syscalls — the Reg* family in advapi32.dll is unaffected
-    // (advapi32 still serves its own well-known tree without
-    // crossing the syscall boundary). The two trees are kept in
-    // sync by hand, see kernel/subsystems/win32/registry.cpp's
-    // header comment.
+    // Backs both ntdll.dll's Nt*Key syscalls and advapi32.dll's Reg*
+    // family as one kernel-authoritative store (static well-known keys +
+    // dynamic keys + mutable sidecar persisted to REGISTRY.HIV + change-
+    // notification watch table).
     //
     // Returns NTSTATUS in rax (kNtStatusSuccess = 0,
     // STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034, etc.) — the
     // registry surface is the only kernel syscall today that
     // reports NTSTATUS rather than -errno or 0/1, because every
-    // caller (NtOpenKey, NtQueryValueKey) is bound to that
+    // caller (NtOpenKey, NtQueryValueKey, Reg*) is bound to that
     // contract on the Win32 side.
     SYS_REGISTRY = 130,
 
@@ -1823,6 +1837,10 @@ enum SyscallNumber : u64
     //   r8  = open_only (1 = OpenMutex/Event/Semaphore semantics —
     //         fail with -ENOENT if no existing entry; 0 = create on
     //         miss)
+    //   rdi = 3 is the split-count semaphore form for PE32 callers
+    //         (whose r10 high half is always zero): r10 = initial
+    //         count, r9 = maximum count (non-zero, >= initial). It
+    //         names the same object kind as type 2.
     // Returns: handle (with kWin32{Mutex,Event,Semaphore}Base
     // bias added) on success, (u64)-1 on bad params / OOM /
     // open-only-miss.
@@ -1847,14 +1865,16 @@ enum SyscallNumber : u64
     // owned by the TARGET task's process: we resolve the target tid
     // to its Process via SchedFindTaskByTid, then push a slot onto
     // that process's `apc_slots[]` table. Cross-process delivery
-    // is GAP — same-process is the only contract today.
+    // additionally requires kCapDebug: rdi may then be a foreign
+    // thread handle from SYS_THREAD_OPEN or a raw foreign TID, and
+    // pfn is a VA in the TARGET process.
     //   rdi = u64 target_tid          // 0 / -2 / current tid = self
     //   rsi = u64 pfn                  // user-mode PAPCFUNC VA
     //   rdx = u64 data                 // NormalContext (1st pfn arg)
     //   r10 = u64 arg1                 // SystemArgument1 (2nd pfn arg)
     //   r8  = u64 arg2                 // SystemArgument2 (3rd pfn arg)
     // Returns 0 on success, (u64)-1 on table-full / cross-process
-    // / unknown tid. Cap-gated on kCapSpawnThread (the same gate
+    // without kCapDebug / unknown tid. Cap-gated on kCapSpawnThread (the same gate
     // that lets the caller create a thread it could otherwise
     // QueueUserAPC against). Single-arg callers (legacy
     // QueueUserAPC) leave r10/r8 zeroed; the kernel stores them
@@ -1953,17 +1973,19 @@ enum SyscallNumber : u64
     SYS_HEAPEX_REALLOC = 197,
 
     // SYS_AUDIO_DEVICE_INFO — query the audio backend for
-    // playback-device presence + capabilities. Backs Win32
-    // winmm `waveOutGetNumDevs` / `waveOutOpen`.
+    // playback-device presence + capabilities, capture capabilities,
+    // and live HDA stream DMA byte positions.
     //   rdi = u64 op
-    //         0 = number of HDA-class output devices (typically
-    //             0 on a non-audio host or 1 with HDA brought up)
-    //         1 = first device's preferred sample rate (Hz),
-    //             0 if no device. v0 returns 48000.
-    //         2 = first device's preferred channel count, 0 if
-    //             no device. v0 returns 2 (stereo).
-    //         3 = first device's preferred bit depth, 0 if no
-    //             device. v0 returns 16.
+    //         0 = number of HDA-class output devices
+    //         1 = playback sample rate (Hz), 48000 if active
+    //         2 = playback channels (2)
+    //         3 = playback bit depth (16)
+    //         4 = number of HDA-class capture devices (0 or 1)
+    //         5 = capture sample rate (Hz), 48000 if capture active
+    //         6 = capture channels (2 if capture active)
+    //         7 = capture bit depth (16 if capture active)
+    //         8 = current playback DMA StreamPos() in bytes
+    //         9 = current capture DMA CaptureStreamPos() in bytes
     // Returns the queried value, or 0 on bad op / no device.
     SYS_AUDIO_DEVICE_INFO = 198,
 
@@ -2226,7 +2248,10 @@ enum SyscallNumber : u64
     //   rsi = user pointer to the DIB pixel array
     //   rdx = width in pixels
     //   r10 = height; NEGATIVE means top-down, positive bottom-up
-    //   r8  = bits per pixel (16 / 24 / 32 only)
+    //   r8  = bits per pixel (16 / 24 / 32 only) in low 16 bits, optionally
+    //         OR'd with kDibFormatRgb565Flag (0x10000) when bpp == 16 to
+    //         select BI_BITFIELDS R5-G6-B5 instead of BI_RGB X1-R5-G5-B5;
+    //         unknown high bits or flag on non-16bpp fail closed
     //   r9  = size in bytes of the buffer at rsi, per the caller
     //   rax = rows transferred, 0 on refusal
     // Rows are DWORD-padded per the Win32 DIB convention. The r9
@@ -2278,10 +2303,16 @@ enum SyscallNumber : u64
     //   SwitchToFiber.
     SYS_FIBER_SWITCH = 218,
 
-    // SYS_FIBER_DELETE — delete a fiber and free its stack.
-    //   rdi = fiber address. Returns 0 on success, u64(-1) on bad
-    //         address. Deleting the CURRENT fiber terminates the
-    //         thread (same as ExitThread). Backs DeleteFiber.
+    // SYS_FIBER_DELETE — delete a fiber and free its stack, or revert
+    // the calling thread from fiber back to a plain thread.
+    //   rdi = fiber address (1..kFiberCap), OR kFiberRevertSentinel
+    //         (~0ULL) to revert the active fiber back to a plain thread
+    //         (backs ConvertFiberToThread without allocating a new
+    //         syscall number; rdi=0 still returns u64(-1) so
+    //         DeleteFiber(NULL) fails). Returns 0 on success, u64(-1) on
+    //         bad address or non-fiber thread. Deleting the CURRENT fiber
+    //         by address terminates the thread (same as ExitThread).
+    //         Backs DeleteFiber / ConvertFiberToThread.
     SYS_FIBER_DELETE = 219,
 
     // SYS_FLS_ALLOC — allocate a Fiber-Local Storage slot.
@@ -2308,14 +2339,20 @@ enum SyscallNumber : u64
     //         u64(-1) on bad index. Backs FlsSetValue.
     SYS_FLS_SET = 223,
 
-    // SYS_GDI_CREATE_CURSOR_RGBA — register a custom cursor from an
-    // RGBA pixel buffer of arbitrary dimensions. The kernel samples
-    // the image down to its internal sprite size (12x20) and converts
-    // to the 3-level mask format.
-    //   rdi = const u32* rgba_pixels (user pointer, w*h u32s, BGRA8888)
-    //   rsi = u64 packed (width | height << 16)
-    //   rdx = u64 packed (x_hot | y_hot << 8)
-    // Returns: custom cursor slot id (>= 256) on success, 0 on failure.
+    // SYS_GDI_CREATE_CURSOR_RGBA — register or unregister a custom cursor.
+    //   Create mode (rdi != 0):
+    //     Register a custom cursor from an RGBA pixel buffer of arbitrary
+    //     dimensions. The kernel samples the image down to its internal
+    //     sprite size (12x20) and converts to the 3-level mask format.
+    //     rdi = const u32* rgba_pixels (user pointer, w*h u32s, BGRA8888)
+    //     rsi = u64 packed (width | height << 16)
+    //     rdx = u64 packed (x_hot | y_hot << 8)
+    //     Returns: custom cursor slot id (>= 256) on success, 0 on failure.
+    //   Destroy mode (rdi == 0 && rsi == 0 && rdx != 0):
+    //     Unregister a previously registered custom cursor slot owned by the
+    //     calling process.
+    //     rdx = custom cursor slot id (>= 256)
+    //     Returns: 1 on success, 0 on failure.
     // ABI stable from this commit.
     SYS_GDI_CREATE_CURSOR_RGBA = 224,
 
@@ -2418,6 +2455,106 @@ enum SyscallNumber : u64
     //   rsi, rdx, r10 = operation-specific scalars / user pointers
     //   rax = non-zero / count on success, 0 on error or miss
     SYS_DLL_LIFECYCLE = 233,
+
+    // SYS_GAMEPAD_RUMBLE — drive the rumble motors of one HID gamepad.
+    //   rdi = slot index (0 to 3);
+    //   rsi = left strong motor speed (0 to 65535);
+    //   rdx = right weak motor speed (0 to 65535).
+    // The kernel records the commanded speeds, encodes the slot's
+    // output report (HID Output report from the descriptor, else the
+    // generic XInput-style 8-byte report) and writes it through the
+    // transport the USB layer bound to the slot — xHCI Interrupt-OUT
+    // when the interface has an OUT endpoint, HID SET_REPORT on EP0
+    // otherwise. The write runs in process context with no spinlock
+    // held. Redundant repeats of the last accepted speeds are not
+    // re-sent.
+    // Returns 0 on success, u64(-1) on bad/disconnected slot, bad speed, or error.
+    // Gated on kCapInput (cap_table.def) like SYS_GAMEPAD_STATE; the
+    // handler re-checks the capability as a belt-and-braces layer.
+    SYS_GAMEPAD_RUMBLE = 234,
+
+    // SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames
+    // from the in-kernel HDA capture ring.
+    //   rdi = i16* user destination buffer
+    //   rsi = u64 byte capacity of destination buffer
+    // Returns frames copied, or 0 if capture inactive / empty / fault.
+    SYS_AUDIO_READ = 235,
+
+    // SYS_WIN_CONTROLS_DISPATCH — dispatch a multiplexed Win32 controls,
+    // menu, dialog, or flat scrollbar call into ControlsDispatchRegistry.
+    //   rdi = u64 op (WinControlsOp opcode 1..22)
+    //   rsi = WinControlsRequest* user request pointer
+    //   rdx = u64 request byte size (must equal sizeof(WinControlsRequest))
+    // Returns 0 on success, or a negative errno on failure.
+    SYS_WIN_CONTROLS_DISPATCH = 236,
+
+    // SYS_D2D_CALL — execute a bounded Direct2D / DirectWrite graphics
+    // operation (target lifecycle, batched draw list, pixel readback, text
+    // measurement or hit-test).
+    //   rdi = u64 op (D2dSyscallOp 1..6)
+    //   rsi = void* user request pointer
+    //   rdx = u64 request byte size (must match op request struct size)
+    // Returns 0 on success, or a negative kD2dSyscallErr* code on failure.
+    SYS_D2D_CALL = 237,
+
+    // SYS_CHECKPOINT_OP — save, restore, list, verify, or remove process
+    // checkpoint snapshots backed by the kernel CheckpointSessionRegistry.
+    //   rdi = u64 op (CheckpointOp)
+    //   rsi = CheckpointOpRequest* user request pointer
+    //   rdx = u64 request byte size (must equal sizeof(CheckpointOpRequest))
+    // Returns 0 on success, or a negative errno on failure.
+    SYS_CHECKPOINT_OP = 238,
+
+    // SYS_LIVEPATCH_OP — verify, stage, commit, revert, or query signed
+    // kernel livepatch bundles (requires kCapDiag and kCapServiceControl).
+    //   rdi = u64 op (LivepatchOp)
+    //   rsi = LivepatchOpRequest* user request pointer
+    //   rdx = u64 request byte size (must equal sizeof(LivepatchOpRequest))
+    // Returns 0 on success, or a negative errno on failure.
+    SYS_LIVEPATCH_OP = 239,
+
+    // SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32
+    // compatibility ops (subsystems/win32/compat_ext_syscall.h).
+    //   rdi = u64 op (kWin32Ext*: 1 FileSeek64, 2 FileGetTimes,
+    //         3 FileSetTimes, 4 WinOwner, 5 WinGetText,
+    //         6 ThreadTimerSet, 7 ThreadTimerKill, 8 KbdLayout,
+    //         9 ThreadAlive, 10 SignalAndWait)
+    //   rsi / rdx / r10 = op-specific (see the header)
+    // Returns an op-specific value; u64(-1) (or 0 where the op says
+    // so) on a bad argument, faulting user pointer or denied cap.
+    // Usable from PE32: every 64-bit quantity travels through memory.
+    SYS_WIN32_EXT_OP = 240,
+
+    // SYS_GDI_EXT - register-multiplexed window GDI display-list ops
+    // (subsystems/win32/gdi_ext_abi.h).
+    //   rdi = u64 op (kGdiExtOp*: 1 SetClip, 2 FillShape, 3 Stroke,
+    //         4 BlitRop, 5 Text, 6 GetPixel)
+    //   rsi = HWND (memory-DC handles are rejected)
+    //   rdx = user pointer to the op's GdiExt* argument block
+    //   r10 = byte size of that block (must equal sizeof the struct)
+    // Returns 1 on success and 0 on failure; GetPixel returns the
+    // COLORREF or 0xFFFFFFFF. Usable from PE32: every pointer in an
+    // argument block is a u64 field.
+    SYS_GDI_EXT = 241,
+
+    // SYS_FILE_READ_AT - positional ReadFile (OVERLAPPED.Offset).
+    //   rdi = opaque Win32 file handle (as SYS_FILE_READ)
+    //   rsi = user destination buffer
+    //   rdx = byte count cap (at most 4096 per call)
+    //   r10 = file offset bits 0..31, r8 = file offset bits 32..63
+    //         (both registers' upper halves must be zero, so a PE32
+    //         caller can pass the full 64-bit offset)
+    // Returns the bytes copied (0 at or past EOF) or u64(-1). Reads at
+    // the offset without using or moving the handle cursor; pipes fail.
+    SYS_FILE_READ_AT = 242,
+
+    // SYS_FILE_WRITE_AT - positional WriteFile (OVERLAPPED.Offset).
+    //   rdi / rsi / rdx / r10 / r8 as SYS_FILE_READ_AT (rsi = source)
+    // Returns the bytes written or u64(-1). The offset may equal but not
+    // exceed the current file size (no holes); the write may grow the
+    // file. The handle cursor is neither used nor moved; pipes fail.
+    // Requires kCapFsWrite (cap_table.def), like SYS_FILE_WRITE.
+    SYS_FILE_WRITE_AT = 243,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

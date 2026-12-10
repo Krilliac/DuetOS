@@ -24,6 +24,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "fs/dir_snapshot.h"
+#include "fs/fs_watch.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -134,10 +135,10 @@ void SysDirClose(core::Process* proc, u64 handle)
 //
 // 8-slot global subscriber pool. Each subscription pins a path,
 // the FILE_NOTIFY_CHANGE_* filter, and a WaitQueue the caller
-// blocks on. Win32DirNotifyPublish is invoked from InotifyPublish
-// (in inotify.cpp) for every FS-mutation event; it walks the
-// subscription pool and wakes any matching subscriber, recording
-// the event's leaf name + ACTION code into the slot.
+// blocks on. Win32DirNotifyInit registers Win32DirNotifyPublish as
+// a sink with kernel/fs/fs_watch for every FS-mutation event; it
+// walks the subscription pool and wakes any matching subscriber,
+// recording the event's leaf name + ACTION code into the slot.
 
 namespace
 {
@@ -193,59 +194,49 @@ bool DirPathEqual(const char* a, const char* b)
     return *a == '\0' && *b == '\0';
 }
 
-// Linux IN_* → Win32 FILE_ACTION_*
+// Kernel FsWatchMask -> Win32 FILE_ACTION_*
 constexpr u32 kFileActionAdded = 0x1;
 constexpr u32 kFileActionRemoved = 0x2;
 constexpr u32 kFileActionModified = 0x3;
 constexpr u32 kFileActionRenamedOldName = 0x4;
 constexpr u32 kFileActionRenamedNewName = 0x5;
 
-// FILE_NOTIFY_CHANGE_* filter bits → which IN_* events match.
+// FILE_NOTIFY_CHANGE_* filter bits -> which FsWatchMask events match.
 constexpr u32 kFncFileName = 0x1;
 constexpr u32 kFncDirName = 0x2;
 constexpr u32 kFncAttributes = 0x4;
 constexpr u32 kFncSize = 0x8;
 constexpr u32 kFncLastWrite = 0x10;
 
-bool MaskMatchesFilter(u32 in_mask, u32 filter)
+bool MaskMatchesFilter(u32 watch_mask, u32 filter)
 {
-    constexpr u32 kInCreate = 0x100;
-    constexpr u32 kInDelete = 0x200;
-    constexpr u32 kInMovedFrom = 0x40;
-    constexpr u32 kInMovedTo = 0x80;
-    constexpr u32 kInModify = 0x2;
-    constexpr u32 kInAttrib = 0x4;
-    constexpr u32 kInIsDir = 0x40000000;
-    const u32 base = in_mask & ~kInIsDir;
-    if ((base & (kInCreate | kInDelete | kInMovedFrom | kInMovedTo)) != 0)
+    using namespace ::duetos::fs::FsWatchMask;
+    const u32 base = watch_mask & ~kIsDir;
+    if ((base & (kCreate | kDelete | kMovedFrom | kMovedTo)) != 0)
     {
-        if (in_mask & kInIsDir)
+        if ((watch_mask & kIsDir) != 0)
             return (filter & kFncDirName) != 0;
         return (filter & kFncFileName) != 0;
     }
-    if ((base & kInModify) != 0)
+    if ((base & kModify) != 0)
         return (filter & (kFncSize | kFncLastWrite)) != 0;
-    if ((base & kInAttrib) != 0)
+    if ((base & kAttrib) != 0)
         return (filter & kFncAttributes) != 0;
     return false;
 }
 
-u32 InMaskToFileAction(u32 in_mask)
+u32 WatchMaskToFileAction(u32 watch_mask)
 {
-    constexpr u32 kInCreate = 0x100;
-    constexpr u32 kInDelete = 0x200;
-    constexpr u32 kInMovedFrom = 0x40;
-    constexpr u32 kInMovedTo = 0x80;
-    constexpr u32 kInModify = 0x2;
-    if (in_mask & kInCreate)
+    using namespace ::duetos::fs::FsWatchMask;
+    if ((watch_mask & kCreate) != 0)
         return kFileActionAdded;
-    if (in_mask & kInDelete)
+    if ((watch_mask & kDelete) != 0)
         return kFileActionRemoved;
-    if (in_mask & kInMovedFrom)
+    if ((watch_mask & kMovedFrom) != 0)
         return kFileActionRenamedOldName;
-    if (in_mask & kInMovedTo)
+    if ((watch_mask & kMovedTo) != 0)
         return kFileActionRenamedNewName;
-    if (in_mask & kInModify)
+    if ((watch_mask & kModify) != 0)
         return kFileActionModified;
     return kFileActionModified;
 }
@@ -302,11 +293,9 @@ void CancelDirNotifyForHandleLocked(core::Process* proc, u32 dir_slot)
     sync::SpinLockRelease(g_dir_notify_lock, notify_flags);
 }
 
-} // namespace
-
-void Win32DirNotifyPublish(const char* path, u32 in_mask)
+void Win32DirNotifyPublish(const char* path, u32 watch_mask)
 {
-    if (path == nullptr || path[0] == '\0' || in_mask == 0)
+    if (path == nullptr || path[0] == '\0' || watch_mask == 0)
         return;
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dir_notify_lock);
     for (u32 i = 0; i < kDirNotifyPoolCap; ++i)
@@ -314,7 +303,7 @@ void Win32DirNotifyPublish(const char* path, u32 in_mask)
         DirNotifySub& s = g_dir_notify_pool[i];
         if (!s.in_use || s.closed)
             continue;
-        if (!MaskMatchesFilter(in_mask, s.filter))
+        if (!MaskMatchesFilter(watch_mask, s.filter))
             continue;
         bool match = DirPathEqual(s.path, path);
         if (!match && s.subtree)
@@ -327,11 +316,18 @@ void Win32DirNotifyPublish(const char* path, u32 in_mask)
         for (; li < sizeof(s.last_name) - 1 && leaf[li] != '\0'; ++li)
             s.last_name[li] = leaf[li];
         s.last_name[li] = '\0';
-        s.last_action = InMaskToFileAction(in_mask);
+        s.last_action = WatchMaskToFileAction(watch_mask);
         AdvanceDirNotifySequenceLocked(s);
         sched::WaitQueueWakeOne(&s.wq);
     }
     sync::SpinLockRelease(g_dir_notify_lock, flags);
+}
+
+} // namespace
+
+void Win32DirNotifyInit()
+{
+    (void)::duetos::fs::FsWatchRegisterSink(&Win32DirNotifyPublish);
 }
 
 i64 SysDirNotify(u64 handle, u64 filter, u64 watch_subtree, u64 user_buf, u64 buf_len)

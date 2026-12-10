@@ -4,9 +4,9 @@
  * Linux inotify(7) — v0 in-kernel filesystem-event engine.
  *
  * Public surface:
- *   - InotifyPublish(): called by FS-mutation paths (file_route /
- *     fat32 / tmpfs) to fan an event out to every active inotify
- *     instance whose watch list covers the path.
+ *   - InotifyFsWatchInit(): registers the Linux inotify/fanotify sink
+ *     with the kernel-owned `fs::FsWatch*` pub/sub registry during
+ *     boot bring-up (idempotent).
  *   - DoInotifyInit / DoInotifyInit1: create a new inotify instance
  *     fd (LinuxFd state 10).
  *   - DoInotifyAddWatch / DoInotifyRmWatch: attach / detach watch
@@ -17,11 +17,12 @@
  *
  * v0 cap: 8 instances, 16 watches per instance, 32-event ring per
  * instance. Events are fixed-shape (struct inotify_event header +
- * NUL-terminated name). Path matching is exact: the watched path
- * must equal the published path verbatim. Sub-GAP: real Linux's
- * subtree-watch + per-event name suffix isn't honoured here (every
- * event reports the watched path itself; callers don't get the
- * mutated leaf if they watched the parent dir).
+ * NUL-terminated name). Matching follows Linux inotify(7), which is
+ * not recursive: a watch fires for the watched path itself (event
+ * len 0, no name) and for direct children of a watched directory
+ * (name = the child's leaf component). When a queue fills, one
+ * IN_Q_OVERFLOW event (wd -1) is queued in the reserved last ring
+ * slot and further events are dropped until the reader drains it.
  */
 
 #include "util/types.h"
@@ -42,14 +43,12 @@ constexpr u32 kInCreate = 0x00000100;
 constexpr u32 kInDelete = 0x00000200;
 constexpr u32 kInDeleteSelf = 0x00000400;
 constexpr u32 kInMoveSelf = 0x00000800;
+constexpr u32 kInQOverflow = 0x00004000;
 constexpr u32 kInIsDir = 0x40000000;
 
-// Publish an FS-mutation event with `path` (volume-relative, no
-// "/disk/<idx>" prefix expected) and `mask`. Walks every active
-// inotify instance + watch under arch::Cli; matching watches get
-// an event pushed onto their ring + their wq woken. Callable from
-// any kernel context.
-void InotifyPublish(const char* path, u32 mask);
+// Register the Linux inotify/fanotify sink with `duetos::fs::FsWatchRegisterSink`.
+// Idempotent; safe to call during early boot bring-up.
+void InotifyFsWatchInit();
 
 // Per-LinuxFd surface (state 10).
 i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking);

@@ -100,8 +100,17 @@ enum NativeFn : u16
     kArrSome,
     kArrEvery,
     kArrReduce,
-    // Array.* statics
+    // Array.* statics + ctor
     kArrIsArray,
+    kArrCtor,
+    // Symbol ctor + prototype
+    kSymbolCtor,
+    kSymToString,
+    // Error / TypeError / RangeError ctors + prototype
+    kErrorCtor,
+    kTypeErrorCtor,
+    kRangeErrorCtor,
+    kErrToString,
     // JSON.*
     kJsonStringify,
     kJsonParse,
@@ -139,6 +148,12 @@ enum NativeFn : u16
     kDateSetSeconds,
     kDateSetMilliseconds,
     kDateToISOString,
+    // Function.prototype.call / apply / bind (receiver = the function).
+    // The interpreter unwraps call/apply/bound functions in its call frame
+    // so JS -> JS calls through them stay on the iterative frame stack.
+    kFnCall,
+    kFnApply,
+    kFnBind,
     // Sentinel: dispatch via JsFunction::nativeCall (host embedding).
     // Parked at the top of the u16 space so it never collides with a
     // real builtin id added above.

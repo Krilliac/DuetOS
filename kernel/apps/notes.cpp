@@ -1,3 +1,107 @@
+#include "accessibility/a11y_compositor.h"
+#include "i18n/locale_table.h"
+#include "util/types.h"
+
+namespace duetos::apps::notes::detail
+{
+
+inline constexpr u32 kNotesA11yWidgetOpen = 1u;
+inline constexpr u32 kNotesA11yWidgetSave = 2u;
+inline constexpr u32 kNotesA11yWidgetFind = 3u;
+inline constexpr u32 kNotesA11yWidgetClose = 4u;
+
+inline const char* NotesOpenButtonLabel(u32 locale_session_id = 0u)
+{
+    const char* s = i18n::LookupString(i18n::GetSessionLocale(locale_session_id), i18n::MsgId::FileOpen);
+    return (s != nullptr && s[0] != '\0') ? s : "Open File";
+}
+
+inline const char* NotesSaveButtonLabel(u32 locale_session_id = 0u)
+{
+    const char* s = i18n::LookupString(i18n::GetSessionLocale(locale_session_id), i18n::MsgId::FileSave);
+    return (s != nullptr && s[0] != '\0') ? s : "Save File";
+}
+
+inline const char* NotesFindPlaceholderLabel(u32 locale_session_id = 0u)
+{
+    const char* s = i18n::LookupString(i18n::GetSessionLocale(locale_session_id), i18n::MsgId::SearchPlaceholder);
+    return (s != nullptr && s[0] != '\0') ? s : "Search...";
+}
+
+inline const char* NotesCloseLabel(u32 locale_session_id = 0u)
+{
+    const char* s = i18n::LookupString(i18n::GetSessionLocale(locale_session_id), i18n::MsgId::Close);
+    return (s != nullptr && s[0] != '\0') ? s : "Close";
+}
+
+inline const char* NotesWindowTitle(u32 locale_session_id = 0u)
+{
+    switch (i18n::GetSessionLocale(locale_session_id))
+    {
+    case i18n::LocaleId::EsEs:
+        return "Notas";
+    case i18n::LocaleId::DeDe:
+        return "Notizen";
+    case i18n::LocaleId::JaJp:
+        return "\xE3\x83\xA1\xE3\x83\xA2";
+    case i18n::LocaleId::EnUs:
+    case i18n::LocaleId::FrFr:
+    default:
+        return "Notes";
+    }
+}
+
+inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
+{
+    if (a11y_win_id == accessibility::kInvalidWindowId || locale_session_id >= i18n::kMaxLocaleSessions)
+        return false;
+    auto& a11y = accessibility::GlobalA11yCompositor();
+    const char* win_title = NotesWindowTitle(locale_session_id);
+    bool win_ready = false;
+    if (a11y.ResolveNode(a11y_win_id) != accessibility::kInvalidNodeId)
+    {
+        win_ready = a11y.SetWidgetName(a11y_win_id, accessibility::kInvalidWidgetId, win_title);
+    }
+    else
+    {
+        win_ready = a11y.RegisterWindow(a11y_win_id, win_title, accessibility::A11yRect{}, locale_session_id) !=
+                    accessibility::kInvalidNodeId;
+    }
+    if (!win_ready)
+        return false;
+
+    if (a11y.ResolveNode(a11y_win_id, kNotesA11yWidgetOpen) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kNotesA11yWidgetOpen, accessibility::A11yRole::Button,
+                            NotesOpenButtonLabel(locale_session_id)) != accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kNotesA11yWidgetOpen, locale_session_id, i18n::MsgId::FileOpen);
+    }
+    if (a11y.ResolveNode(a11y_win_id, kNotesA11yWidgetSave) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kNotesA11yWidgetSave, accessibility::A11yRole::Button,
+                            NotesSaveButtonLabel(locale_session_id)) != accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kNotesA11yWidgetSave, locale_session_id, i18n::MsgId::FileSave);
+    }
+    if (a11y.ResolveNode(a11y_win_id, kNotesA11yWidgetFind) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kNotesA11yWidgetFind, accessibility::A11yRole::TextField,
+                            NotesFindPlaceholderLabel(locale_session_id)) != accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kNotesA11yWidgetFind, locale_session_id,
+                                      i18n::MsgId::SearchPlaceholder);
+    }
+    if (a11y.ResolveNode(a11y_win_id, kNotesA11yWidgetClose) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kNotesA11yWidgetClose, accessibility::A11yRole::Button,
+                            NotesCloseLabel(locale_session_id)) != accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kNotesA11yWidgetClose, locale_session_id, i18n::MsgId::Close);
+    }
+    return true;
+}
+
+} // namespace duetos::apps::notes::detail
+
+#ifndef DUETOS_NOTES_L10N_ONLY
+
 #include "apps/notes.h"
 
 #include "apps/files_filter.h"
@@ -279,6 +383,13 @@ constinit auto g_notes = MakeWidgetGroup(AppToolbar{}, AppButton{}, AppButton{},
 constinit bool g_notes_bound = false;
 constinit bool g_prev_left_down = false;
 constinit bool g_self_test_passed = false;
+constinit u32 g_notes_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+
+void RefreshToolbarLocalizedLabels()
+{
+    g_notes.chain.tail.tail.head.label = detail::NotesOpenButtonLabel(0u);
+    g_notes.chain.tail.tail.tail.head.label = detail::NotesSaveButtonLabel(0u);
+}
 
 void BindToolbarOnce()
 {
@@ -306,6 +417,7 @@ void BindToolbarOnce()
         buttons[i]->bg_rgb = 0; // theme role default
         buttons[i]->fg_rgb = 0x00101828U;
     }
+    RefreshToolbarLocalizedLabels();
 
     auto& label = g_notes.chain.tail.tail.tail.tail.tail.head;
     label.text = g_status_text;
@@ -789,7 +901,7 @@ void DrawFindBar(u32 cx, u32 cy, u32 cw)
         if (g_find_bar_focused)
             ux::AppendLiteral(shown, sizeof(shown), &so, "_");
         else if (g_find_query_len == 0)
-            ux::AppendLiteral(shown, sizeof(shown), &so, "Type to find...");
+            ux::AppendLiteral(shown, sizeof(shown), &so, detail::NotesFindPlaceholderLabel(0u));
         const u32 max_chars = (g.box_w > 10U) ? (g.box_w - 8U) / kGlyphW : 0U;
         if (max_chars < sizeof(shown))
             shown[max_chars] = '\0';
@@ -842,6 +954,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // the running L:/C:/CHARS:/WORDS: text against a band
     // backdrop; the editor uses the middle region.
     BindToolbarOnce();
+    RefreshToolbarLocalizedLabels();
     RebindToolbarBounds(cx, cy, cw, ch);
     RefreshStatusText();
     // Pre-paint the status-band backdrop so the AppLabel's
@@ -1203,6 +1316,20 @@ void NotesInit(duetos::drivers::video::WindowHandle handle)
 {
     g_handle = handle;
     BindToolbarOnce();
+    const u32 pub_hwnd = duetos::drivers::video::WindowPublicHandle(handle);
+    const u32 a11y_win_id = (pub_hwnd != 0u) ? pub_hwnd
+                                             : ((handle != duetos::drivers::video::kWindowInvalid)
+                                                    ? (handle + 1u)
+                                                    : duetos::accessibility::kInvalidWindowId);
+    if (g_notes_a11y_window_id != duetos::accessibility::kInvalidWindowId && g_notes_a11y_window_id != a11y_win_id)
+    {
+        (void)duetos::accessibility::GlobalA11yCompositor().CloseWindow(g_notes_a11y_window_id);
+        g_notes_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+    }
+    if (a11y_win_id != duetos::accessibility::kInvalidWindowId && detail::RegisterNotesA11y(a11y_win_id, 0u))
+    {
+        g_notes_a11y_window_id = a11y_win_id;
+    }
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, NotesOnWheel);
     duetos::drivers::video::DndRegisterDropTarget(handle, NotesOnDrop,
@@ -2103,3 +2230,5 @@ u32 NotesReplaceAll(const char* query, const char* replacement)
 }
 
 } // namespace duetos::apps::notes
+
+#endif // DUETOS_NOTES_L10N_ONLY

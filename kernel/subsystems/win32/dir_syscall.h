@@ -40,11 +40,10 @@ i64 SysDirRewind(u64 handle);
 // FILE_NOTIFY_INFORMATION record into the user buffer.
 i64 SysDirNotify(u64 handle, u64 filter, u64 watch_subtree, u64 user_buf, u64 buf_len);
 
-// Called from `kernel/subsystems/linux/inotify.cpp::InotifyPublish`
-// to fan an FS-mutation event out to every blocked
-// NtNotifyChangeDirectoryFile waiter whose subscription covers
-// `path`. Translates the inotify mask into the Win32 ACTION_*
-// bits the FILE_NOTIFY_INFORMATION record carries.
-void Win32DirNotifyPublish(const char* path, u32 in_mask);
+// Register the Win32 dir-notify sink with the kernel-owned
+// `duetos::fs::FsWatchRegisterSink` pub/sub registry so every
+// FS-mutation event fans out to matching NtNotifyChangeDirectoryFile
+// waiters. Idempotent; safe to call during early boot bring-up.
+void Win32DirNotifyInit();
 
 } // namespace duetos::subsystems::win32

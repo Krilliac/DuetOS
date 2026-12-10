@@ -40,6 +40,10 @@ SUB_INPUT_KEY = 3
 SUB_INPUT_MOUSE = 4
 SUB_RESIZE_ACK = 5
 MAX_FRAME_PIXELS = 3840 * 2160
+# ChannelOpen capability flag (optional 6th open-payload byte): the server may
+# send partial frames. FrameStart flags byte bit: "partial, keep previous frame".
+OPEN_FLAG_PARTIAL_FRAMES = 0x01
+FRAME_FLAG_PARTIAL = 0x01
 
 
 @dataclass(frozen=True)
@@ -50,13 +54,23 @@ class DesktopFrame:
 
 
 class DesktopFrameAssembler:
-    """Validate and assemble one complete server framebuffer update."""
+    """Validate and assemble server framebuffer updates.
+
+    A frame whose FrameStart flags byte is clear must cover every pixel. A
+    frame flagged FRAME_FLAG_PARTIAL updates the previously completed frame in
+    place (uncovered pixels keep their value) and is only valid when a frame of
+    the same size was already completed. Reuse one assembler for the whole
+    channel so the previous frame is retained.
+    """
 
     def __init__(self) -> None:
         self._width = 0
         self._height = 0
         self._pixels: bytearray | None = None
         self._coverage: bytearray | None = None
+        self._partial = False
+        self._previous: bytes | None = None
+        self._previous_size = (0, 0)
 
     def _require_active(self) -> tuple[bytearray, bytearray]:
         if self._pixels is None or self._coverage is None:
@@ -80,9 +94,16 @@ class DesktopFrameAssembler:
             pixels = width * height
             if pixels > MAX_FRAME_PIXELS:
                 raise DrshProtocolError("desktop framebuffer dimensions exceed client limit")
+            partial = bool(payload[6] & FRAME_FLAG_PARTIAL)
+            if partial:
+                if self._previous is None or self._previous_size != (width, height):
+                    raise DrshProtocolError("partial desktop frame without a matching previous frame")
+                self._pixels = bytearray(self._previous)
+            else:
+                self._pixels = bytearray(pixels * 4)
             self._width = width
             self._height = height
-            self._pixels = bytearray(pixels * 4)
+            self._partial = partial
             self._coverage = bytearray(pixels)
             return None
 
@@ -115,11 +136,14 @@ class DesktopFrameAssembler:
             if len(payload) != 1:
                 raise DrshProtocolError("invalid FrameEnd length")
             pixels, coverage = self._require_active()
-            if 0 in coverage:
+            if not self._partial and 0 in coverage:
                 raise DrshProtocolError("desktop frame is incomplete")
             frame = DesktopFrame(self._width, self._height, bytes(pixels))
+            self._previous = frame.bgra
+            self._previous_size = (frame.width, frame.height)
             self._pixels = None
             self._coverage = None
+            self._partial = False
             return frame
 
         raise DrshProtocolError(f"unexpected server desktop subtype {subtype}")
@@ -135,12 +159,19 @@ def encode_key_event(code: int, modifiers: int = 0, pressed: bool = True) -> byt
     return bytes([SUB_INPUT_KEY]) + struct.pack("<HBB", code, modifiers, int(pressed))
 
 
-def encode_desktop_open(width: int = 0, height: int = 0) -> bytes:
-    if width == 0 and height == 0:
-        return bytes([KIND_DESKTOP])
-    if not 1 <= width <= 0xFFFF or not 1 <= height <= 0xFFFF:
+def encode_desktop_open_parameters(width: int = 0, height: int = 0, partial_frames: bool = False) -> bytes:
+    """ChannelOpen parameters after the kind byte (legacy forms unless opting in)."""
+    if (width == 0) != (height == 0) or not 0 <= width <= 0xFFFF or not 0 <= height <= 0xFFFF:
         raise ValueError("desktop dimensions must both be zero or fit u16")
-    return bytes([KIND_DESKTOP]) + struct.pack(">HH", width, height)
+    if partial_frames:
+        return struct.pack(">HHB", width, height, OPEN_FLAG_PARTIAL_FRAMES)
+    if width == 0:
+        return b""
+    return struct.pack(">HH", width, height)
+
+
+def encode_desktop_open(width: int = 0, height: int = 0, partial_frames: bool = False) -> bytes:
+    return bytes([KIND_DESKTOP]) + encode_desktop_open_parameters(width, height, partial_frames)
 
 
 def encode_mouse_event(dx: int, dy: int, buttons: int = 0) -> bytes:
@@ -197,8 +228,11 @@ def write_screenshot(path: Path, frame: DesktopFrame) -> str:
     raise ValueError("screenshot path must end in .png or .ppm")
 
 
-def receive_frame(session: DrshSession, timeout: float) -> DesktopFrame:
-    assembler = DesktopFrameAssembler()
+def receive_frame(
+    session: DrshSession, timeout: float, assembler: DesktopFrameAssembler | None = None
+) -> DesktopFrame:
+    if assembler is None:
+        assembler = DesktopFrameAssembler()
     previous_timeout = session.sock.gettimeout()
     session.sock.settimeout(timeout)
     try:
@@ -296,6 +330,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frame-timeout", type=float, default=30.0)
     parser.add_argument("--width", type=int, default=256, help="requested stream width; 0 with --height 0 uses native")
     parser.add_argument("--height", type=int, default=192, help="requested stream height; 0 with --width 0 uses native")
+    parser.add_argument(
+        "--partial-frames",
+        action="store_true",
+        help="advertise partial-frame support so the server sends only changed tiles after the first frame",
+    )
     parser.add_argument("--jsonl", action="store_true")
     return parser.parse_args(argv)
 
@@ -326,16 +365,22 @@ def main() -> int:
         )
         # Keep the pure encoder and transport method on the same public wire
         # contract; encode here also validates before any channel mutation.
-        encode_desktop_open(args.width, args.height)
-        session.open_desktop(args.width, args.height)
+        encode_desktop_open(args.width, args.height, args.partial_frames)
+        if args.partial_frames:
+            session.open_channel(
+                KIND_DESKTOP, CH_DESKTOP, encode_desktop_open_parameters(args.width, args.height, True)
+            )
+        else:
+            session.open_desktop(args.width, args.height)
+        assembler = DesktopFrameAssembler()
         emit(args.jsonl, "login", host=args.host, port=args.port, channel="desktop")
-        frame = receive_frame(session, args.frame_timeout)
+        frame = receive_frame(session, args.frame_timeout, assembler)
         for index, action in enumerate(actions):
             payload, delay = action_payload(action, frame)
             if delay:
                 time.sleep(delay)
             session.send_authenticated(FRAME_CHANNEL_DATA, CH_DESKTOP, payload)
-            frame = receive_frame(session, args.frame_timeout)
+            frame = receive_frame(session, args.frame_timeout, assembler)
             emit(args.jsonl, "action", index=index, type=action["type"], ok=True)
         digest = write_screenshot(args.screenshot, frame)
         emit(

@@ -102,27 +102,81 @@ inline constexpr u8 kIpProtoTcp = 0x06;
 inline constexpr u8 kIpProtoUdp = 0x11;
 
 // -------------------------------------------------------------------
-// L3: IPv6 (partial — see net/ipv6.cpp).
+// L3: IPv6 (fixed header, bounded extension header chains, ICMPv6,
+// minimal ND, UDP/TCP pseudo-header checksum, and dual-stack socket
+// TX/RX wiring — see net/ipv6.cpp).
 //
-// v0 scope: 40-byte fixed-header parse + build, ICMPv6 echo
-// reply, the minimal Neighbor Discovery (NS -> NA) needed for
-// link-local reachability, and the IPv6 pseudo-header checksum
-// used to validate/generate UDP and TCP transport. Next-Header
-// is demuxed to ICMPv6 / UDP / TCP and the UDP/TCP halves feed
-// the EXISTING v4-keyed demux (one stack — see ipv6.cpp for the
-// honest GAP on the peer-address threading).
+// Scope: 40-byte fixed-header parse + build, bounded extension header
+// chain validation/skipping (Hop-by-Hop 0, Routing 43 with RH0/non-zero
+// Segments Left rejection, Fragment 44 tracked/dropped, Destination
+// Options 60, max depth kIpv6MaxExtHeaders), ICMPv6 echo reply, minimal
+// Neighbor Discovery (NS -> NA), RFC 8200 pseudo-header checksum, wire
+// IPv6 UDP TX/RX wired to dual-stack sockets (net/socket.{h,cpp}).
 //
-// GAP: extension headers (Hop-by-Hop, Routing, Fragment, Dest
-//      Options), fragmentation/reassembly, full ND (Router
-//      Solicit/Advert, DAD, redirect), SLAAC, MLD, and routing
-//      are all deferred — revisit when a real v6 socket layer
-//      and on-link prefix model land.
+// Deferred future slices: IPv6 fragment reassembly, full ND (RS/RA,
+// DAD, redirect), SLAAC, MLD, and IPv6 routing tables.
 // -------------------------------------------------------------------
 
 struct Ipv6Address
 {
     u8 octets[16];
 };
+
+inline constexpr bool Ipv6AddressIsZero(const Ipv6Address& a)
+{
+    for (u32 i = 0; i < 16; ++i)
+    {
+        if (a.octets[i] != 0)
+            return false;
+    }
+    return true;
+}
+
+inline constexpr bool Ipv6AddressIsLoopback(const Ipv6Address& a)
+{
+    for (u32 i = 0; i < 15; ++i)
+    {
+        if (a.octets[i] != 0)
+            return false;
+    }
+    return a.octets[15] == 1;
+}
+
+inline constexpr bool Ipv6AddressEqual(const Ipv6Address& a, const Ipv6Address& b)
+{
+    for (u32 i = 0; i < 16; ++i)
+    {
+        if (a.octets[i] != b.octets[i])
+            return false;
+    }
+    return true;
+}
+
+inline constexpr bool Ipv6AddressIsV4Mapped(const Ipv6Address& a)
+{
+    for (u32 i = 0; i < 10; ++i)
+    {
+        if (a.octets[i] != 0)
+            return false;
+    }
+    return a.octets[10] == 0xFF && a.octets[11] == 0xFF;
+}
+
+inline constexpr Ipv4Address Ipv6AddressExtractV4Mapped(const Ipv6Address& a)
+{
+    return Ipv4Address{{a.octets[12], a.octets[13], a.octets[14], a.octets[15]}};
+}
+
+inline constexpr Ipv6Address Ipv6AddressFromV4Mapped(Ipv4Address v4)
+{
+    return Ipv6Address{
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, v4.octets[0], v4.octets[1], v4.octets[2], v4.octets[3]}};
+}
+
+inline constexpr Ipv6Address Ipv6AddressLoopback()
+{
+    return Ipv6Address{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+}
 
 // IPv6 fixed header (RFC 8200 §3). The first 32 bits pack
 // version (4b) / traffic-class (8b) / flow-label (20b); we keep
@@ -131,7 +185,7 @@ struct Ipv6Header
 {
     u8 ver_tc_flow[4]; // big-endian: version | traffic class | flow label
     u16 payload_len;   // big-endian, length after this 40-byte header
-    u8 next_header;    // 58 ICMPv6, 6 TCP, 17 UDP
+    u8 next_header;    // 58 ICMPv6, 6 TCP, 17 UDP, or extension header
     u8 hop_limit;
     Ipv6Address src;
     Ipv6Address dst;
@@ -140,6 +194,32 @@ static_assert(sizeof(Ipv6Header) == 40, "IPv6 fixed header is 40 bytes");
 
 inline constexpr u64 kIpv6HeaderBytes = 40;
 inline constexpr u8 kIpProtoIcmpv6 = 58;
+
+// IPv6 extension header Next-Header numbers (RFC 8200 §4).
+inline constexpr u8 kIpv6NextHopByHop = 0;
+inline constexpr u8 kIpv6NextRouting = 43;
+inline constexpr u8 kIpv6NextFragment = 44;
+inline constexpr u8 kIpv6NextNoNext = 59;
+inline constexpr u8 kIpv6NextDestOpts = 60;
+inline constexpr u32 kIpv6MaxExtHeaders = 8;
+
+enum class Ipv6ExtStatus : u8
+{
+    Ok = 0,
+    Malformed = 1,
+    RoutingNonZeroSegments = 2, // RH0 (type 0) or non-zero Segments Left rejected
+    Fragmented = 3,             // Fragment header (44) encountered and dropped
+    DepthExceeded = 4,          // Chain exceeded kIpv6MaxExtHeaders
+};
+
+struct Ipv6ParsedChain
+{
+    Ipv6ExtStatus status;
+    u8 upper_proto;       // final next_header after skipping extension headers
+    u32 ext_header_count; // number of extension headers parsed
+    u64 l4_offset;        // byte offset from start of IPv6 payload
+    u64 l4_len;           // remaining bytes in IPv6 payload for L4
+};
 
 // ICMPv6 message types we act on (RFC 4443 / RFC 4861).
 inline constexpr u8 kIcmpv6EchoRequest = 128;
@@ -801,6 +881,173 @@ u64 Ipv6HeaderBuild(void* buf, const Ipv6Address& src, const Ipv6Address& dst, u
 /// to 0. Folds carries per RFC 1071.
 u16 Ipv6PseudoChecksum(const Ipv6Address& src, const Ipv6Address& dst, u8 next_header, const void* l4, u64 l4_len);
 
+/// Validate TLV option bounds inside an IPv6 Hop-by-Hop (0) or Destination
+/// Options (60) extension header body (`opt_bytes`, length `opt_len`).
+inline bool Ipv6ValidateOptionsHeaderTlvs(const u8* opt_bytes, u64 opt_len)
+{
+    u64 pos = 0;
+    while (pos < opt_len)
+    {
+        const u8 opt_type = opt_bytes[pos];
+        if (opt_type == 0x00u)
+        {
+            // RFC 8200 §4.2 Pad1: single byte, no length field.
+            ++pos;
+            continue;
+        }
+        if (pos + 2u > opt_len)
+            return false;
+        const u8 data_len = opt_bytes[pos + 1u];
+        const u64 tlv_len = 2ULL + static_cast<u64>(data_len);
+        if (pos + tlv_len > opt_len)
+            return false;
+        // PadN (0x01) is always skipped; unknown options with top 2 action bits
+        // != 00 require discarding the packet per RFC 8200 §4.2.
+        if (opt_type != 0x01u && (opt_type & 0xC0u) != 0u)
+            return false;
+        pos += tlv_len;
+    }
+    return true;
+}
+
+/// Parse, validate, and skip a bounded chain of IPv6 extension headers
+/// (Hop-by-Hop 0, Routing 43, Fragment 44, Destination Options 60) starting at
+/// `payload` (right after the 40-byte IPv6 fixed header). Enforces a strict
+/// depth bound (`kIpv6MaxExtHeaders`), Hop-by-Hop placement at index 0 only,
+/// option TLV bounds, RH0 (routing type 0) and non-zero Segments Left
+/// rejection, and fail-closed tracking/drop of Fragment headers.
+inline Ipv6ParsedChain Ipv6ParseExtensionHeaders(u8 initial_next_header, const void* payload, u64 payload_len)
+{
+    Ipv6ParsedChain res{};
+    res.status = Ipv6ExtStatus::Ok;
+    res.upper_proto = initial_next_header;
+    res.ext_header_count = 0;
+    res.l4_offset = 0;
+    res.l4_len = payload_len;
+
+    if (payload == nullptr && payload_len > 0)
+    {
+        res.status = Ipv6ExtStatus::Malformed;
+        return res;
+    }
+
+    const auto* p = static_cast<const u8*>(payload);
+    u8 cur_next = initial_next_header;
+    u64 off = 0;
+    u32 depth = 0;
+
+    while (cur_next == kIpv6NextHopByHop || cur_next == kIpv6NextRouting || cur_next == kIpv6NextFragment ||
+           cur_next == kIpv6NextDestOpts)
+    {
+        // RFC 8200 §4.1: Hop-by-Hop Options MUST immediately follow the fixed
+        // IPv6 header (depth == 0) and may not appear later in the chain.
+        if (cur_next == kIpv6NextHopByHop && depth > 0)
+        {
+            res.status = Ipv6ExtStatus::Malformed;
+            res.upper_proto = cur_next;
+            res.ext_header_count = depth;
+            res.l4_offset = off;
+            res.l4_len = payload_len - off;
+            return res;
+        }
+        if (depth >= kIpv6MaxExtHeaders)
+        {
+            res.status = Ipv6ExtStatus::DepthExceeded;
+            res.upper_proto = cur_next;
+            res.ext_header_count = depth;
+            res.l4_offset = off;
+            res.l4_len = payload_len - off;
+            return res;
+        }
+        if (off > payload_len || payload_len - off < 8u)
+        {
+            res.status = Ipv6ExtStatus::Malformed;
+            res.upper_proto = cur_next;
+            res.ext_header_count = depth;
+            res.l4_offset = off;
+            res.l4_len = (off <= payload_len) ? (payload_len - off) : 0;
+            return res;
+        }
+
+        if (cur_next == kIpv6NextFragment)
+        {
+            // Fragment header (RFC 8200 §4.5): fixed 8 bytes. Fail closed by
+            // tracking and dropping fragmented packets rather than reassembling.
+            res.status = Ipv6ExtStatus::Fragmented;
+            res.upper_proto = kIpv6NextFragment;
+            res.ext_header_count = depth + 1u;
+            res.l4_offset = off;
+            res.l4_len = payload_len - off;
+            return res;
+        }
+
+        const u8 next_hdr = p[off];
+        const u8 hdr_ext_len = p[off + 1u];
+        const u64 ext_bytes = (static_cast<u64>(hdr_ext_len) + 1ULL) * 8ULL;
+        if (ext_bytes > payload_len - off)
+        {
+            res.status = Ipv6ExtStatus::Malformed;
+            res.upper_proto = cur_next;
+            res.ext_header_count = depth;
+            res.l4_offset = off;
+            res.l4_len = payload_len - off;
+            return res;
+        }
+
+        if (cur_next == kIpv6NextRouting)
+        {
+            const u8 routing_type = p[off + 2u];
+            const u8 segments_left = p[off + 3u];
+            // RFC 5095 (RH0 deprecation) + RFC 8200 §4.4: reject Type 0 Routing
+            // Headers outright and any Routing Header with non-zero Segments Left.
+            if (routing_type == 0u || segments_left != 0u)
+            {
+                res.status = Ipv6ExtStatus::RoutingNonZeroSegments;
+                res.upper_proto = cur_next;
+                res.ext_header_count = depth;
+                res.l4_offset = off;
+                res.l4_len = payload_len - off;
+                return res;
+            }
+        }
+        else
+        {
+            // Hop-by-Hop (0) or Destination Options (60): validate TLV bounds.
+            if (!Ipv6ValidateOptionsHeaderTlvs(p + off + 2u, ext_bytes - 2u))
+            {
+                res.status = Ipv6ExtStatus::Malformed;
+                res.upper_proto = cur_next;
+                res.ext_header_count = depth;
+                res.l4_offset = off;
+                res.l4_len = payload_len - off;
+                return res;
+            }
+        }
+
+        off += ext_bytes;
+        cur_next = next_hdr;
+        ++depth;
+    }
+
+    res.status = Ipv6ExtStatus::Ok;
+    res.upper_proto = cur_next;
+    res.ext_header_count = depth;
+    res.l4_offset = off;
+    res.l4_len = payload_len - off;
+    return res;
+}
+
+/// Derive the Modified EUI-64 link-local address (`fe80::/64`) for a bound
+/// interface from its MAC address. Returns `::` if the interface is unbound.
+Ipv6Address Ipv6InterfaceLinkLocal(u32 iface_index);
+
+/// Build and transmit an Ethernet + IPv6 + UDP frame (ethertype 0x86DD) with
+/// mandatory RFC 8200 §8.1 pseudo-header UDP checksum (0x0000 -> 0xFFFF).
+/// Evaluated against the egress firewall and sent via the unified interface TX
+/// chokepoint.
+bool Ipv6SendUdp(u32 iface_index, const MacAddress& dst_mac, const Ipv6Address& dst_ip, u16 dst_port,
+                 const Ipv6Address& src_ip, u16 src_port, const void* payload, u64 payload_len);
+
 struct Ipv6Stats
 {
     u64 rx_packets;
@@ -810,10 +1057,14 @@ struct Ipv6Stats
     u64 rx_udp;
     u64 rx_tcp;
     u64 rx_other_proto;
+    u64 rx_ext_headers;
+    u64 rx_ext_dropped;
+    u64 rx_frag_dropped;
     u64 icmpv6_echo_rx;
     u64 icmpv6_echo_tx;
     u64 nd_solicit_rx;
     u64 nd_advert_tx;
+    u64 tx_udp;
     u64 tx_failures;
 };
 

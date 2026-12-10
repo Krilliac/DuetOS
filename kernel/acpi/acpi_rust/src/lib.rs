@@ -8,6 +8,7 @@
 //!   - MCFG entry decoder (segment, bus range, ECAM base).
 //!   - HPET descriptor table decoder.
 //!   - SRAT memory-affinity entry decoder.
+//!   - ECDT (Embedded Controller Boot Resources Table) decoder.
 //!
 //! The C++ wrapper at `kernel/acpi/acpi.cpp` delegates byte parsing
 //! to this crate. AML execution + table lookup walks (XSDT/RSDT)
@@ -128,6 +129,35 @@ pub struct DuetosAcpiSratMemoryAffinity {
     pub _pad2: [u8; 7],
 }
 
+/// ECDT (Embedded Controller Boot Resources Table, ACPI 6.5 §5.2.15).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DuetosAcpiEcdt {
+    pub control_address: u64,
+    pub data_address: u64,
+    pub uid: u32,
+    pub control_space_id: u8,
+    pub data_space_id: u8,
+    pub gpe_bit: u8,
+    pub ok: u8,
+    pub ec_id: [u8; 64],
+}
+
+impl Default for DuetosAcpiEcdt {
+    fn default() -> Self {
+        Self {
+            control_address: 0,
+            data_address: 0,
+            uid: 0,
+            control_space_id: 0,
+            data_space_id: 0,
+            gpe_bit: 0,
+            ok: 0,
+            ec_id: [0u8; 64],
+        }
+    }
+}
+
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 const RSDP_V1_SIZE: usize = 20;
 const RSDP_V2_SIZE: usize = 36;
@@ -143,8 +173,10 @@ const ACPI_FADT_FLAG_RESET_REG_SUP: u32 = 1 << 10;
 /// referenced from tests; kept public so consumers don't
 /// hard-code the magic number.
 pub const ACPI_GENERIC_ADDR_SPACE_MEMORY: u8 = 0;
+pub const ACPI_GENERIC_ADDR_SPACE_IO: u8 = 1;
 
 pub const ACPI_SRAT_TYPE_MEMORY_AFFINITY: u8 = 1;
+const ACPI_ECDT_MIN_LEN: usize = ACPI_TABLE_HEADER_SIZE + 30;
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
     if ptr.is_null() {
@@ -373,6 +405,44 @@ fn parse_srat_memory_affinity(buf: &[u8], off: usize, out: &mut DuetosAcpiSratMe
     true
 }
 
+fn parse_ecdt(buf: &[u8], out: &mut DuetosAcpiEcdt) -> bool {
+    // ACPI 6.5 §5.2.15 ECDT layout:
+    //   [0..36)   SDT header ("ECDT")
+    //   [36..48)  EC_CONTROL Generic Address Structure (12 bytes)
+    //   [48..60)  EC_DATA Generic Address Structure (12 bytes)
+    //   [60..64)  UID (u32)
+    //   [64]      GPE_BIT (u8)
+    //   [65..len) EC_ID (NUL-terminated ASCII device path, >= 1 byte)
+    if buf.len() < ACPI_ECDT_MIN_LEN {
+        return false;
+    }
+    if &buf[0..4] != b"ECDT" {
+        return false;
+    }
+    let table_len = load_u32_le(buf, 4) as usize;
+    if table_len < ACPI_ECDT_MIN_LEN || table_len > buf.len() {
+        return false;
+    }
+    if checksum(&buf[..table_len]) != 0 {
+        return false;
+    }
+    let ec_id_raw = &buf[65..table_len];
+    let Some(nul_pos) = ec_id_raw.iter().position(|&b| b == 0) else {
+        return false;
+    };
+    let copy_len = nul_pos.min(out.ec_id.len() - 1);
+    out.ec_id[..copy_len].copy_from_slice(&ec_id_raw[..copy_len]);
+    out.ec_id[copy_len] = 0;
+    out.control_space_id = buf[36];
+    out.control_address = load_u64_le(buf, 36 + 4);
+    out.data_space_id = buf[48];
+    out.data_address = load_u64_le(buf, 48 + 4);
+    out.uid = load_u32_le(buf, 60);
+    out.gpe_bit = buf[64];
+    out.ok = 1;
+    true
+}
+
 // ---------- FFI ----------
 
 /// # Safety
@@ -518,6 +588,24 @@ pub unsafe extern "C" fn duetos_acpi_parse_srat_memory_affinity(
         return false;
     };
     parse_srat_memory_affinity(slice, off, dst)
+}
+
+/// # Safety
+///
+/// Every non-null input pointer must remain readable for its paired length, and
+/// every non-null output pointer must remain writable for its declared C type.
+/// Input and output ranges must not alias for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_acpi_parse_ecdt(buf: *const u8, len: usize, out: *mut DuetosAcpiEcdt) -> bool {
+    let mut out_scope = ();
+    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
+        return false;
+    };
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return false;
+    };
+    parse_ecdt(slice, dst)
 }
 
 #[cfg(test)]
@@ -816,5 +904,56 @@ mod tests {
         buf[1] = 40;
         let mut out = DuetosAcpiSratMemoryAffinity::default();
         assert!(!parse_srat_memory_affinity(&buf, 0, &mut out));
+    }
+
+    // ---- ECDT ----
+
+    fn make_ecdt(cmd_port: u64, data_port: u64, uid: u32, gpe: u8, ec_id: &[u8]) -> alloc::vec::Vec<u8> {
+        let total = 65 + ec_id.len();
+        let mut buf = make_table_header(b"ECDT", total as u32);
+        buf[36] = ACPI_GENERIC_ADDR_SPACE_IO;
+        buf[37] = 8;
+        buf[40..48].copy_from_slice(&cmd_port.to_le_bytes());
+        buf[48] = ACPI_GENERIC_ADDR_SPACE_IO;
+        buf[49] = 8;
+        buf[52..60].copy_from_slice(&data_port.to_le_bytes());
+        buf[60..64].copy_from_slice(&uid.to_le_bytes());
+        buf[64] = gpe;
+        buf[65..total].copy_from_slice(ec_id);
+        buf[9] = 0;
+        let cs = checksum(&buf);
+        buf[9] = (256u16 - cs as u16) as u8;
+        buf
+    }
+
+    #[test]
+    fn ecdt_decodes() {
+        let buf = make_ecdt(0x66, 0x62, 1, 0x17, b"\\_SB.PCI0.EC0_\0");
+        let mut out = DuetosAcpiEcdt::default();
+        assert!(parse_ecdt(&buf, &mut out));
+        assert_eq!(out.control_space_id, ACPI_GENERIC_ADDR_SPACE_IO);
+        assert_eq!(out.control_address, 0x66);
+        assert_eq!(out.data_space_id, ACPI_GENERIC_ADDR_SPACE_IO);
+        assert_eq!(out.data_address, 0x62);
+        assert_eq!(out.uid, 1);
+        assert_eq!(out.gpe_bit, 0x17);
+        assert_eq!(out.ok, 1);
+        assert_eq!(&out.ec_id[..14], b"\\_SB.PCI0.EC0_");
+        assert_eq!(out.ec_id[14], 0);
+    }
+
+    #[test]
+    fn ecdt_unterminated_ec_id_rejects() {
+        let buf = make_ecdt(0x66, 0x62, 0, 0x17, b"\\_SB.EC0_");
+        let mut out = DuetosAcpiEcdt::default();
+        assert!(!parse_ecdt(&buf, &mut out));
+    }
+
+    #[test]
+    fn ecdt_bad_checksum_rejects() {
+        let mut buf = make_ecdt(0x66, 0x62, 0, 0x17, b"\\_SB.EC0_\0");
+        buf[64] ^= 0xFF;
+        let mut out = DuetosAcpiEcdt::default();
+        assert!(!parse_ecdt(&buf, &mut out));
     }
 }

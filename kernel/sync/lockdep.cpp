@@ -70,25 +70,24 @@ constinit u8 g_class_kinds[kLockClassMax] = {};
 // The shared edge graph + counters DO still need cross-CPU
 // safety; `SetEdge` and the saturating counters below now use
 // atomic RMW.
-struct PerCpuHeld
+struct alignas(64) PerCpuHeld
 {
     LockClass stack[kLockdepHeldMax];
     u32 depth;
     u32 in_lockdep; // re-entry guard, per CPU not global
-    u8 _pad[8];     // keep distinct cache lines for false-sharing-free updates
+    u8 _pad[56];    // pad 256 + 8 + 56 = 320 B (5×64 B cache lines)
 };
+static_assert(sizeof(PerCpuHeld) % 64 == 0, "PerCpuHeld must occupy whole cache lines to prevent false sharing");
 
 constexpr u32 kLockdepCpuMax = ::duetos::acpi::kMaxCpus;
 constinit PerCpuHeld g_per_cpu[kLockdepCpuMax] = {};
 
-// Current-CPU slot accessor. Falls back to slot 0 (BSP) until the
-// per-CPU machinery is installed — pre-BSP-install callers are
-// single-threaded by construction (frame allocator, early init),
-// so the fallback is correct, not a workaround.
+// Current-CPU slot accessor. Reads CurrentCpu()->cpu_id via
+// CurrentCpuIdOrBsp() (falling back to slot 0 pre-BSP-install) and clamps
+// strictly `< acpi::kMaxCpus` so every online CPU indexes its own slot.
 inline u32 CurrentLockdepSlot()
 {
-    const u32 id = ::duetos::cpu::CurrentCpuIdOrBsp();
-    return (id < kLockdepCpuMax) ? id : 0u;
+    return LockdepClampCpuSlot(::duetos::cpu::CurrentCpuIdOrBsp(), kLockdepCpuMax);
 }
 // Earlier slices had a CurrentHeld() inline helper. Every caller
 // now goes through CriticalSection::slot() + g_per_cpu[slot]
@@ -173,19 +172,37 @@ constexpr u32 kInversionSeenMax = 32;
 constinit u16 g_inv_seen_held[kInversionSeenMax] = {};
 constinit u16 g_inv_seen_id[kInversionSeenMax] = {};
 constinit u32 g_inv_seen_count = 0;
+constinit u32 g_inv_seen_lock = 0;
 
 void MaybeDumpInversionStack(LockClass held, LockClass id)
 {
-    for (u32 i = 0; i < g_inv_seen_count; ++i)
+    // Lightweight try-acquire on the seen-set so two CPUs hitting an
+    // inversion concurrently never corrupt `g_inv_seen_count` and never spin
+    // indefinitely inside an IRQs-off lockdep hook.
+    if (__atomic_exchange_n(&g_inv_seen_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    {
+        return;
+    }
+    bool already_seen = false;
+    const u32 count = g_inv_seen_count;
+    for (u32 i = 0; i < count; ++i)
     {
         if (g_inv_seen_held[i] == held && g_inv_seen_id[i] == id)
-            return; // already dumped this ordered pair
+        {
+            already_seen = true;
+            break;
+        }
     }
-    if (g_inv_seen_count < kInversionSeenMax)
+    if (!already_seen && count < kInversionSeenMax)
     {
-        g_inv_seen_held[g_inv_seen_count] = held;
-        g_inv_seen_id[g_inv_seen_count] = id;
-        ++g_inv_seen_count;
+        g_inv_seen_held[count] = held;
+        g_inv_seen_id[count] = id;
+        g_inv_seen_count = count + 1u;
+    }
+    __atomic_store_n(&g_inv_seen_lock, 0u, __ATOMIC_RELEASE);
+    if (already_seen)
+    {
+        return; // already dumped this ordered pair
     }
     arch::SerialWrite("[lockdep] inversion backtrace (held=");
     arch::SerialWrite(LockdepClassName(held));
@@ -271,17 +288,18 @@ void LockdepRegisterClass(LockClass id, const char* name, LockKind kind)
         return;
     }
     LockdepCriticalSection cs;
-    g_class_names[id] = name;
-    g_class_kinds[id] = static_cast<u8>(kind);
+    __atomic_store_n(&g_class_names[id], name, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_class_kinds[id], static_cast<u8>(kind), __ATOMIC_RELEASE);
 }
 
 const char* LockdepClassName(LockClass id)
 {
-    if (!ValidClass(id) || g_class_names[id] == nullptr)
+    if (!ValidClass(id))
     {
         return "?";
     }
-    return g_class_names[id];
+    const char* name = __atomic_load_n(&g_class_names[id], __ATOMIC_ACQUIRE);
+    return (name != nullptr) ? name : "?";
 }
 
 LockKind LockdepClassKind(LockClass id)
@@ -290,7 +308,7 @@ LockKind LockdepClassKind(LockClass id)
     {
         return LockKind::Sleep;
     }
-    return static_cast<LockKind>(g_class_kinds[id]);
+    return static_cast<LockKind>(__atomic_load_n(&g_class_kinds[id], __ATOMIC_ACQUIRE));
 }
 
 void LockdepBeforeAcquire(LockClass id)
@@ -313,7 +331,7 @@ void LockdepBeforeAcquire(LockClass id)
     // through klog → Fat32 → sched while a held spinlock is still
     // on the per-CPU stack on this CPU. One WARN per occurrence,
     // counter is saturating.
-    const LockKind new_kind = static_cast<LockKind>(g_class_kinds[id]);
+    const LockKind new_kind = static_cast<LockKind>(__atomic_load_n(&g_class_kinds[id], __ATOMIC_ACQUIRE));
     if (new_kind == LockKind::Sleep)
     {
         for (u32 i = 0; i < slot.depth; ++i)
@@ -323,7 +341,7 @@ void LockdepBeforeAcquire(LockClass id)
             {
                 continue;
             }
-            const LockKind held_kind = static_cast<LockKind>(g_class_kinds[held]);
+            const LockKind held_kind = static_cast<LockKind>(__atomic_load_n(&g_class_kinds[held], __ATOMIC_ACQUIRE));
             if (held_kind == LockKind::Spin || held_kind == LockKind::Irq)
             {
                 (void)util::SatAtomicAdd<u64>(&g_kind_violations, 1);
@@ -385,7 +403,7 @@ void LockdepBeforeAcquire(LockClass id)
             // so a hot inversion can't flood the console — the
             // first dump carries all the diagnostic value.
             MaybeDumpInversionStack(held, id);
-            if (g_promote_to_panic)
+            if (__atomic_load_n(&g_promote_to_panic, __ATOMIC_RELAXED))
             {
                 // Re-entry guard above keeps this Panic from
                 // recursing through the lockdep hooks; the panic
@@ -411,15 +429,14 @@ void LockdepAfterAcquire(LockClass id)
 
     if (slot.depth >= kLockdepHeldMax)
     {
-        // Raw serial + one-shot via a static flag — same rationale as
+        // Raw serial + one-shot via an atomic flag — same rationale as
         // the other lockdep warnings: KLOG_ONCE_WARN would cycle
         // through klog persistence + FAT32 + sched::MutexLock while
         // the just-attempted spinlock acquire is still claiming the
         // ticket on this CPU, deadlocking on g_sched_lock.
         static constinit bool s_warned = false;
-        if (!s_warned)
+        if (!__atomic_exchange_n(&s_warned, true, __ATOMIC_RELAXED))
         {
-            s_warned = true;
             arch::SerialWrite("[W] lockdep : held-stack overflow; dropping deepest lock\n");
         }
         return;
@@ -506,19 +523,54 @@ void LockdepHeldRestore(const LockClass* in, u32 depth)
     slot.depth = depth;
 }
 
+u32 LockdepHeldDepthForCpu(u32 cpu_id)
+{
+    const u32 slot = LockdepClampCpuSlot(cpu_id, kLockdepCpuMax);
+    return __atomic_load_n(&g_per_cpu[slot].depth, __ATOMIC_RELAXED);
+}
+
+u32 LockdepHeldSnapshotForCpu(u32 cpu_id, LockClass* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+    {
+        return 0;
+    }
+    const u32 slot_idx = LockdepClampCpuSlot(cpu_id, kLockdepCpuMax);
+    LockdepCriticalSection cs;
+    if (cs.already_inside())
+    {
+        return 0;
+    }
+    const PerCpuHeld& slot = g_per_cpu[slot_idx];
+    u32 d = __atomic_load_n(&slot.depth, __ATOMIC_RELAXED);
+    if (d > kLockdepHeldMax)
+    {
+        d = kLockdepHeldMax;
+    }
+    if (d > cap)
+    {
+        d = cap;
+    }
+    for (u32 i = 0; i < d; ++i)
+    {
+        out[i] = slot.stack[i];
+    }
+    return d;
+}
+
 u64 LockdepInversionsDetected()
 {
-    return g_inversions;
+    return __atomic_load_n(&g_inversions, __ATOMIC_RELAXED);
 }
 
 u64 LockdepKindViolations()
 {
-    return g_kind_violations;
+    return __atomic_load_n(&g_kind_violations, __ATOMIC_RELAXED);
 }
 
 u64 LockdepAssertHeldFailures()
 {
-    return g_assert_held_failures;
+    return __atomic_load_n(&g_assert_held_failures, __ATOMIC_RELAXED);
 }
 
 void LockdepAssertHeld(LockClass class_id, const char* file, int line)
@@ -618,17 +670,17 @@ void LockdepDumpHeldSets()
 
 void LockdepSetPromoteToPanic(bool enabled)
 {
-    g_promote_to_panic = enabled;
+    __atomic_store_n(&g_promote_to_panic, enabled, __ATOMIC_RELAXED);
 }
 
 bool LockdepPromoteToPanic()
 {
-    return g_promote_to_panic;
+    return __atomic_load_n(&g_promote_to_panic, __ATOMIC_RELAXED);
 }
 
 u64 LockdepEdgesRecorded()
 {
-    return g_edges_recorded;
+    return __atomic_load_n(&g_edges_recorded, __ATOMIC_RELAXED);
 }
 
 void LockdepRegisterCanonicalClasses()
@@ -655,10 +707,13 @@ void LockdepRegisterCanonicalClasses()
     LockdepRegisterClass(kLockClassNetTcb, "net-tcb", LockKind::Spin);
     LockdepRegisterClass(kLockClassNetInterface, "net-interface", LockKind::Spin);
     LockdepRegisterClass(kLockClassNetArp, "net-arp", LockKind::Spin);
+    LockdepRegisterClass(kLockClassPaging, "paging", LockKind::Spin);
+    LockdepRegisterClass(kLockClassIoUring, "io-uring", LockKind::Spin);
     // sched::Mutex-backed classes — may yield, may be held across
     // context switches; tagged as Sleep so the cross-kind rule
     // permits acquiring a Spin lock while one is held but not the
     // reverse.
+    LockdepRegisterClass(kLockClassFat32Mount, "fat32-mount", LockKind::Sleep);
     LockdepRegisterClass(kLockClassFat32, "fat32", LockKind::Sleep);
     LockdepRegisterClass(kLockClassExfat, "exfat", LockKind::Sleep);
     LockdepRegisterClass(kLockClassCompositor, "compositor", LockKind::Sleep);
@@ -810,7 +865,29 @@ void LockdepSelfTest()
         PanicLd("Held stack not empty after drain");
     }
 
-    arch::SerialWrite("[sync] lockdep self-test OK (inversion detected, overflow safe).\n");
+    // (5) Per-CPU isolation check (B2-followup Step 3a): pushing onto the
+    // current CPU's slot must leave every peer slot untouched.
+    const u32 self_slot = CurrentLockdepSlot();
+    LockdepBeforeAcquire(kStA);
+    LockdepAfterAcquire(kStA);
+    if (LockdepHeldDepthForCpu(self_slot) != 1)
+    {
+        PanicLd("Current CPU held depth != 1 after acquire");
+    }
+    for (u32 cpu = 0; cpu < kLockdepCpuMax; ++cpu)
+    {
+        if (cpu == self_slot)
+        {
+            continue;
+        }
+        if (LockdepHeldDepthForCpu(cpu) != 0)
+        {
+            PanicLd("Peer CPU lockdep slot contaminated by current CPU acquire");
+        }
+    }
+    LockdepBeforeRelease(kStA);
+
+    arch::SerialWrite("[sync] lockdep self-test OK (inversion detected, overflow safe, per-CPU isolated).\n");
 }
 
 namespace

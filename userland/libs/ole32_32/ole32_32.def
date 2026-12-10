@@ -24,4 +24,6 @@ EXPORTS
     CoRegisterClassObject
     CoRevokeClassObject
     CoFreeUnusedLibraries
+    CoFreeUnusedLibrariesEx
+    CoResumeClassObjects
     CoWaitForMultipleHandles

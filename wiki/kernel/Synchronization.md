@@ -169,9 +169,10 @@ not IRQ-safe and must not run with preemption disabled. The single-threaded
 BSP may use a complete `Lock`/`Unlock` pair before `SchedInit`; those calls are
 explicit no-ops, `TryLock` reports success, and `IsHeld` reports false because
 there is no schedulable task owner. A pair must never straddle `SchedInit`.
-The mutex is not recursive, has no priority inheritance, and exposes no timed
-acquire (use `sched::MutexLockTimed` directly when a deadline is required).
-Zero-initialization is complete initialization.
+The mutex is not recursive and exposes no timed acquire directly (`sched::Mutex`
+supports Bounded Priority Inheritance via `kernel/sched/pi_policy.h`, capped at
+chain depth 8 with decay suppression; use `sched::MutexLockTimed` directly when
+a deadline is required). Zero-initialization is complete initialization.
 
 `AdaptiveMutexSelfTest` runs in `Phase::Sched` on every boot. It covers
 uncontended acquire/release and diagnostic publication, `TryLock`, lockdep

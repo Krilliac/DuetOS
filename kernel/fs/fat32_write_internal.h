@@ -52,4 +52,34 @@ bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first
 bool SplitPath(const char* path, char* parent_out, u32 parent_cap, char* base_out, u32 base_cap);
 bool ResolveParentDir(const Volume& v, const char* path, u32* out_parent_cluster, char* base_out, u32 base_cap);
 
+// Where a file's first-cluster / size record lives: an on-disk SFN record
+// (sector LBA + byte offset) or, for a file unlinked while still referenced,
+// row `orphan` of the volume's orphan table (kNoOrphan = on-disk).
+inline constexpr u32 kNoOrphan = 0xFFFFFFFFu;
+struct RecordLoc
+{
+    u64 lba;
+    u32 off;
+    u32 orphan;
+};
+
+// Open-file tracking (fat32_write.cpp). All under the volume guard.
+// Fat32TrackDeleteKeepsChain: the record (slot_pos, slot_gen) is being
+// deleted; true = it is still referenced, now an orphan: the caller must NOT
+// free its chain. Fat32TrackMoved: a rename moved the record (old -> new
+// identity). Fat32TrackReapLocked: drop unreferenced forwards, free
+// unreferenced orphan chains. Fat32TrackResetVolume: mount / unmount (on a
+// writable unmount it first frees unreferenced orphan chains).
+// Fat32TrackResolve: identity -> live record (follows a forward; orphans).
+// Fat32RecordLoad / Fat32RecordStore: read / patch first cluster and size.
+bool Fat32TrackDeleteKeepsChain(const Volume& v, u64 slot_pos, u64 slot_gen, u32 first_cluster, u32 size,
+                                u8 attributes);
+void Fat32TrackMoved(const Volume& v, u64 old_pos, u64 old_gen, u64 new_pos, u64 new_gen);
+void Fat32TrackReapLocked(const Volume& v);
+void Fat32TrackResetVolume(const Volume& v, bool unmount);
+bool Fat32TrackResolve(const Volume& v, u64 slot_pos, u64 slot_gen, RecordLoc* loc);
+bool Fat32RecordLoad(const Volume& v, const RecordLoc& loc, DirEntry* out);
+bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32 first_cluster, bool set_size,
+                      u32 size);
+
 } // namespace duetos::fs::fat32::internal_write

@@ -11,6 +11,10 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 
+#if !defined(DUETOS_HOST_TEST)
+#include "i18n/live_ui_hooks.h"
+#endif
+
 namespace duetos::drivers::input
 {
 
@@ -226,7 +230,12 @@ void HidKeyboardDiffAndInject(const u8 prev[8], const u8 curr[8])
     KeyEvent evs[kHidKbMaxEventsPerDiff];
     const u32 n = HidKeyboardDiffEvents(prev, curr, evs, kHidKbMaxEventsPerDiff);
     for (u32 i = 0; i < n; ++i)
+    {
         KeyboardInjectEvent(evs[i]);
+#if !defined(DUETOS_HOST_TEST)
+        duetos::i18n::UiNotifyHidKeyInjected(0u, evs[i].code, evs[i].modifiers, evs[i].is_release);
+#endif
+    }
 }
 
 namespace

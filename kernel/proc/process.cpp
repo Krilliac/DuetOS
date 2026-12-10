@@ -1,7 +1,9 @@
 #include "proc/process.h"
+#include "proc/linux_ofd_pool.h"
 
 #include "core/service_exit_observer.h"
 #include "core/service_runtime.h"
+#include "core/sys_checkpoint_livepatch.h"
 #include "ipc/kfile.h"
 #include "ipc/kobject.h"
 #include "arch/x86_64/cpu.h"
@@ -16,19 +18,29 @@
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "fs/file_route.h"
+#include "fs/io_uring.h"
 #include "fs/ramfs.h"
+#include "fs/win32_fat32_holds.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "net/socket.h"
 #include "proc/job.h"
 #include "util/string.h"
+#include "subsystems/audio/audio_backend.h"
+#include "subsystems/graphics/d2d_syscall.h"
 #include "subsystems/graphics/graphics.h"
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
+#include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
+#include "subsystems/win32/file_iocp.h"
+#include "subsystems/win32/sock_iocp.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/window_syscall.h"
+#include "subsystems/win32/controls_dispatch.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "syscall/service_endpoint_ingress.h"
@@ -289,8 +301,10 @@ bool ProcessCapsGrant(Process* process, Cap cap)
 
 bool ProcessCapsGrantLease(Process* process, Cap cap, u64 deadline_ns, u64 generation)
 {
+    if (process == nullptr || ProcessGetNoNewPrivs(process))
+        return false;
     const u64 now = duetos::time::MonotonicNs();
-    return process != nullptr && AuthorizationGrantLease(process->authorization, cap, now, deadline_ns, generation);
+    return AuthorizationGrantLease(process->authorization, cap, now, deadline_ns, generation);
 }
 
 bool ProcessCapsRevokeLease(Process* process, Cap cap, u64 expected_generation)
@@ -322,6 +336,138 @@ CapSet ProcessCapsDropMask(Process* process, u64 drop_mask)
                                      process->authorization, duetos::time::MonotonicNs(), drop_mask, &before)
                ? CapSet{before}
                : CapSetEmpty();
+}
+
+void ProcessSetNoNewPrivs(Process* process)
+{
+    if (process == nullptr)
+        return;
+
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+        process->no_new_privs = true;
+        sync::SpinLockRelease(process->security_state_lock, flags);
+    }
+
+    // Permanently lower `cap_ceiling` to the process's current durable caps
+    // so no future broker lease or elevation can exceed durable authority.
+    AuthorizationContextSnapshot snap{};
+    if (ProcessInspectAuthorization(process, &snap))
+    {
+        const u64 drop_above_durable = snap.ceiling_bits & ~snap.durable_bits;
+        if (drop_above_durable != 0)
+        {
+            (void)ProcessCapsDropMask(process, drop_above_durable);
+        }
+    }
+}
+
+bool ProcessGetNoNewPrivs(const Process* process)
+{
+    if (process == nullptr)
+        return false;
+    Process* mutable_process = const_cast<Process*>(process);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_process->security_state_lock);
+    const bool latched = mutable_process->no_new_privs;
+    sync::SpinLockRelease(mutable_process->security_state_lock, flags);
+    return latched;
+}
+
+void ProcessInheritLinuxSecurityState(const Process* parent, Process* child)
+{
+    if (parent == nullptr || child == nullptr)
+        return;
+
+    const u64 child_ceiling = ProcessCapCeilingSnapshot(child).bits;
+
+    bool parent_nnp = false;
+    subsystems::linux::LinuxCapState parent_caps{};
+    {
+        Process* mutable_parent = const_cast<Process*>(parent);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_parent->security_state_lock);
+        parent_nnp = mutable_parent->no_new_privs;
+        parent_caps = mutable_parent->linux_caps;
+        sync::SpinLockRelease(mutable_parent->security_state_lock, flags);
+    }
+
+    const subsystems::linux::LinuxCapState child_caps =
+        subsystems::linux::LinuxCapStateInheritForFork(parent_caps, child_ceiling);
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(child->security_state_lock);
+        // Monotonic: if either parent or child already latched no_new_privs,
+        // it stays latched and can never be cleared.
+        child->no_new_privs = child->no_new_privs || parent_nnp;
+        child->linux_caps = child_caps;
+        sync::SpinLockRelease(child->security_state_lock, flags);
+    }
+}
+
+i64 ProcessLinuxPrctlCapBsetRead(const Process* process, u64 cap_num)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    const u64 duet_ceiling = ProcessCapCeilingSnapshot(process).bits;
+    Process* mutable_process = const_cast<Process*>(process);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_process->security_state_lock);
+    const i64 rv = subsystems::linux::PrctlCapBsetRead(mutable_process->linux_caps, cap_num, duet_ceiling);
+    sync::SpinLockRelease(mutable_process->security_state_lock, flags);
+    return rv;
+}
+
+i64 ProcessLinuxPrctlCapBsetDrop(Process* process, u64 cap_num)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    u64 duet_drop_mask = 0;
+    i64 rv = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+        rv = subsystems::linux::PrctlCapBsetDrop(process->linux_caps, cap_num, &duet_drop_mask);
+        sync::SpinLockRelease(process->security_state_lock, flags);
+    }
+    if (rv == 0 && duet_drop_mask != 0)
+    {
+        (void)ProcessCapsDropMask(process, duet_drop_mask);
+    }
+    return rv;
+}
+
+u32 ProcessLinuxPrctlGetSecurebits(const Process* process)
+{
+    if (process == nullptr)
+        return 0;
+    Process* mutable_process = const_cast<Process*>(process);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_process->security_state_lock);
+    const u32 bits = subsystems::linux::PrctlGetSecurebits(mutable_process->linux_caps);
+    sync::SpinLockRelease(mutable_process->security_state_lock, flags);
+    return bits;
+}
+
+i64 ProcessLinuxPrctlSetSecurebits(Process* process, u64 val)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+    const i64 rv = subsystems::linux::PrctlSetSecurebits(process->linux_caps, val);
+    sync::SpinLockRelease(process->security_state_lock, flags);
+    return rv;
+}
+
+i64 ProcessLinuxPrctlCapAmbient(Process* process, u64 op, u64 cap_num, u64 arg4, u64 arg5)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    // Sample DuetOS cap_ceiling outside security_state_lock to preserve strict
+    // leaf-lock ordering (never nest with AuthorizationContext's lock), then
+    // sync linux_caps so PR_CAP_AMBIENT_RAISE cannot raise a Linux cap whose
+    // mapped DuetOS cap was already dropped via SYS_DROPCAPS / no_new_privs /
+    // Win32 token remove.
+    const u64 duet_ceiling = ProcessCapCeilingSnapshot(process).bits;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+    subsystems::linux::LinuxCapStateRestrictToDuetCeiling(process->linux_caps, duet_ceiling);
+    const i64 rv = subsystems::linux::PrctlCapAmbient(process->linux_caps, op, cap_num, arg4, arg5);
+    sync::SpinLockRelease(process->security_state_lock, flags);
+    return rv;
 }
 
 bool ProcessCaptureSpawnAuthority(const Process* process, u64 required_mask, CapSet* child_caps_out,
@@ -500,6 +646,13 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->name = p->name_storage;
     p->as = as;
     p->root = root;
+    p->vfs_root_lock = {};
+    p->root_node = fs::VfsNode{};
+    p->has_custom_vfs_root = false;
+    if (spawn_parent != nullptr && root == spawn_parent->root && ProcessHasCustomVfsRoot(spawn_parent))
+    {
+        (void)ProcessInheritRoot(p, spawn_parent);
+    }
     p->user_code_va = user_code_va;
     p->user_stack_va = user_stack_va;
     p->user_rsp_init = 0; // loader overrides if it wants a custom rsp
@@ -595,10 +748,12 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->win32_handles[i].named_pipe_registry_slot = -1;
         p->win32_handles[i].named_pipe_registry_gen = 0;
     }
-    // Win32 VirtualAlloc arena — bump-only for v0. Starts at
-    // Process::kWin32VmapBase with 0 pages consumed.
+    // Win32 VirtualAlloc arena — coalescing free-list + bump fallback.
+    // Starts at Process::kWin32VmapBase with 0 pages consumed.
     p->vmap_base = Process::kWin32VmapBase;
     p->vmap_pages_used = 0;
+    p->vmap_high_pages_used = 0;
+    p->vmap_free_count = 0;
     // Win32 mutex / event / semaphore storage now lives in
     // `p->kobj_handles` — SYS_MUTEX_* / SYS_EVENT_* / SYS_SEM_*
     // allocate KMutex / KEvent / KSemaphore objects through that
@@ -699,6 +854,13 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     __atomic_store_n(&p->linux_signal_event_sequence, 0, __ATOMIC_RELAXED);
     p->linux_signal_wq.head = nullptr;
     p->linux_signal_wq.tail = nullptr;
+    // Siginfo queue + per-thread pending sets start empty (memset above);
+    // the leaf lock gets the same explicit unlocked state as the CWD lock.
+    p->linux_sigqueue_lock.next_ticket = 0;
+    p->linux_sigqueue_lock.now_serving = 0;
+    p->linux_sigqueue_lock.owner_cpu = 0xFFFFFFFFu;
+    p->linux_sigqueue_lock.class_id = sync::kLockClassUnclassified;
+    __atomic_store_n(&p->linux_rlimit_sigpending_cur, 0xFFFFFFFFFFFFFFFFull, __ATOMIC_RELEASE);
     // Rlimit soft caps default to "no cap below kernel hard
     // ceiling"; setrlimit/prlimit64 lower these and fd-alloc /
     // clone honour them.
@@ -720,6 +882,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->linux_child_relations[i] = Process::LinuxChildRelation{};
     }
     __atomic_store_n(&p->linux_child_event_sequence, 0, __ATOMIC_RELAXED);
+    p->linux_child_claim_next_token = 0;
     p->linux_wait_wq.head = nullptr;
     p->linux_wait_wq.tail = nullptr;
     // Win32 custom-diagnostics state lazy-allocates on first opt-in.
@@ -731,6 +894,19 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_cwd_lock.now_serving = 0;
     p->linux_cwd_lock.owner_cpu = 0xFFFFFFFFu;
     p->linux_cwd_lock.class_id = sync::kLockClassUnclassified;
+    p->security_state_lock.next_ticket = 0;
+    p->security_state_lock.now_serving = 0;
+    p->security_state_lock.owner_cpu = 0xFFFFFFFFu;
+    p->security_state_lock.class_id = sync::kLockClassUnclassified;
+    if (spawn_parent != nullptr)
+    {
+        ProcessInheritLinuxSecurityState(spawn_parent, p);
+    }
+    else
+    {
+        p->no_new_privs = false;
+        p->linux_caps = subsystems::linux::LinuxCapStateForDuetCeiling(cap_ceiling.bits);
+    }
     // Default cwd is "/" — matches the value DoGetcwd hard-coded before this
     // field existed. Publication happens only after initialization completes.
     for (u32 i = 0; i < Process::kLinuxCwdCap; ++i)
@@ -808,6 +984,144 @@ bool ProcessInstallPublicationGateBeforePublish(Process* process, ProcessPublica
 
     process->publication_gate = gate;
     process->publication_gate_context = context;
+    return true;
+}
+
+bool ProcessSetVfsRoot(Process* proc, const fs::VfsNode& node)
+{
+    if (proc == nullptr)
+    {
+        return false;
+    }
+    // Validate BEFORE taking proc->vfs_root_lock because VfsNodeIsDir on
+    // RamVol calls RamVolStat (which takes RamVol's own lock).
+    if (!fs::VfsNodeIsValid(node) || !fs::VfsNodeIsDir(node))
+    {
+        return false;
+    }
+    if (node.backend == fs::VfsBackend::Ramfs && node.ramfs == nullptr)
+    {
+        return false;
+    }
+    if (node.backend == fs::VfsBackend::RamVol && node.ramvol_path[0] != '/')
+    {
+        return false;
+    }
+
+    const fs::RamfsNode* fallback_ramfs = (node.backend == fs::VfsBackend::Ramfs) ? node.ramfs : fs::RamfsSandboxRoot();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->vfs_root_lock);
+    proc->root_node = node;
+    proc->has_custom_vfs_root = true;
+    proc->root = fallback_ramfs;
+    sync::SpinLockRelease(proc->vfs_root_lock, flags);
+    return true;
+}
+
+bool ProcessHasCustomVfsRoot(const Process* proc)
+{
+    if (proc == nullptr)
+    {
+        return false;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->vfs_root_lock);
+    const bool custom = proc->has_custom_vfs_root && fs::VfsNodeIsValid(proc->root_node);
+    sync::SpinLockRelease(proc->vfs_root_lock, flags);
+    return custom;
+}
+
+bool ProcessSnapshotVfsRoot(const Process* proc, fs::VfsNode* out_node, bool* out_has_custom,
+                            const fs::RamfsNode** out_ramfs)
+{
+    if (out_has_custom != nullptr)
+    {
+        *out_has_custom = false;
+    }
+    if (out_ramfs != nullptr)
+    {
+        *out_ramfs = nullptr;
+    }
+    if (out_node != nullptr)
+    {
+        *out_node = fs::VfsNode{};
+    }
+    if (proc == nullptr)
+    {
+        return false;
+    }
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->vfs_root_lock);
+    const bool has_custom = proc->has_custom_vfs_root && fs::VfsNodeIsValid(proc->root_node);
+    const fs::VfsNode node_snap = proc->root_node;
+    const fs::RamfsNode* ramfs_snap = proc->root;
+    sync::SpinLockRelease(proc->vfs_root_lock, flags);
+
+    if (has_custom)
+    {
+        if (out_has_custom != nullptr)
+        {
+            *out_has_custom = true;
+        }
+        if (out_node != nullptr)
+        {
+            *out_node = node_snap;
+        }
+        if (out_ramfs != nullptr)
+        {
+            *out_ramfs = (node_snap.backend == fs::VfsBackend::Ramfs) ? node_snap.ramfs : nullptr;
+        }
+        return true;
+    }
+    if (ramfs_snap == nullptr)
+    {
+        return false;
+    }
+    if (out_node != nullptr)
+    {
+        *out_node = fs::VfsNodeFromRamfs(ramfs_snap);
+    }
+    if (out_ramfs != nullptr)
+    {
+        *out_ramfs = ramfs_snap;
+    }
+    return true;
+}
+
+bool ProcessInheritRoot(Process* dst, const Process* src)
+{
+    if (dst == nullptr || src == nullptr)
+    {
+        return false;
+    }
+    if (dst == src)
+    {
+        return true;
+    }
+
+    // Snapshot src first, then publish into dst — never nest two Process locks.
+    const sync::IrqFlags src_flags = sync::SpinLockAcquire(src->vfs_root_lock);
+    const bool has_custom = src->has_custom_vfs_root && fs::VfsNodeIsValid(src->root_node);
+    const fs::VfsNode node_snap = src->root_node;
+    const fs::RamfsNode* ramfs_snap = src->root;
+    sync::SpinLockRelease(src->vfs_root_lock, src_flags);
+
+    if (!has_custom && ramfs_snap == nullptr)
+    {
+        return false;
+    }
+
+    const sync::IrqFlags dst_flags = sync::SpinLockAcquire(dst->vfs_root_lock);
+    dst->root = ramfs_snap != nullptr ? ramfs_snap : fs::RamfsSandboxRoot();
+    if (has_custom)
+    {
+        dst->root_node = node_snap;
+        dst->has_custom_vfs_root = true;
+    }
+    else
+    {
+        dst->root_node = fs::VfsNode{};
+        dst->has_custom_vfs_root = false;
+    }
+    sync::SpinLockRelease(dst->vfs_root_lock, dst_flags);
     return true;
 }
 
@@ -1059,6 +1373,18 @@ bool ProcessPublishWin32FileHandle(Process* owner, const Process::Win32FileReser
     if (encoded_handle == 0)
         return false;
 
+    // A FAT32 row is a holder of its file incarnation (fs/win32_fat32_holds.h):
+    // registered before the row becomes visible so a concurrent DeleteFile /
+    // MoveFile / unlink sees it, withdrawn again if publication fails. A full
+    // registry refuses the open (fail closed) rather than leave a handle the
+    // FAT32 forward/orphan tracking cannot see.
+    const bool fat32_row = candidate.kind == Process::FsBackingKind::Fat32;
+    if (fat32_row && !fs::Win32Fat32HoldAcquire(candidate.fat32_entry.slot_pos, candidate.fat32_entry.slot_gen,
+                                                candidate.share_mode))
+    {
+        return false;
+    }
+
     bool published = false;
     const u32 slot = static_cast<u32>(util::MaskedIndex(reservation.slot, Process::kWin32HandleCap));
     const sync::IrqFlags flags = sync::SpinLockAcquire(owner->win32_file_lock);
@@ -1073,6 +1399,8 @@ bool ProcessPublishWin32FileHandle(Process* owner, const Process::Win32FileReser
 
     if (published)
         *handle_out = encoded_handle;
+    else if (fat32_row)
+        fs::Win32Fat32HoldRelease(candidate.fat32_entry.slot_pos, candidate.fat32_entry.slot_gen, candidate.share_mode);
     return published;
 }
 
@@ -1117,6 +1445,11 @@ bool ProcessDetachWin32FileHandle(Process* owner, u64 handle, Process::Win32File
         detached = true;
     }
     sync::SpinLockRelease(owner->win32_file_lock, flags);
+    // The row is gone: it no longer holds its FAT32 file. Callers that free
+    // an orphaned chain afterwards (fs::routing::CloseForProcess) reap.
+    if (detached && detached_out->kind == Process::FsBackingKind::Fat32)
+        fs::Win32Fat32HoldRelease(detached_out->fat32_entry.slot_pos, detached_out->fat32_entry.slot_gen,
+                                  detached_out->share_mode);
     return detached;
 }
 
@@ -1191,6 +1524,9 @@ bool ProcessReserveWin32SectionHandle(Process* owner, Process::Win32SectionHandl
 {
     if (owner == nullptr || reservation_out == nullptr)
         return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool reserved = false;
     Process::Win32SectionHandleReservation reservation{};
@@ -1228,6 +1564,9 @@ bool ProcessPublishWin32SectionHandle(Process* owner, const Process::Win32Sectio
     {
         return false;
     }
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     const Process::Win32SectionHandleIdentity identity{reservation.slot, reservation.generation};
     const u64 handle = EncodeWin32SectionHandle(identity);
@@ -1274,6 +1613,9 @@ bool ProcessAcquireWin32SectionHandle(Process* owner, u64 handle, subsystems::wi
 {
     Process::Win32SectionHandleIdentity identity{};
     if (owner == nullptr || key_out == nullptr || !DecodeWin32SectionHandle(handle, &identity))
+        return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
         return false;
 
     subsystems::win32::section::SectionKey key = subsystems::win32::section::kInvalidSectionKey;
@@ -1322,6 +1664,9 @@ bool ProcessDetachWin32SectionHandle(Process* owner, u64 handle, subsystems::win
     Process::Win32SectionHandleIdentity identity{};
     if (owner == nullptr || key_out == nullptr || !DecodeWin32SectionHandle(handle, &identity))
         return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool detached = false;
     subsystems::win32::section::SectionKey key = subsystems::win32::section::kInvalidSectionKey;
@@ -1367,6 +1712,9 @@ bool ProcessReserveWin32SectionView(Process* owner, Process::Win32SectionViewRes
 {
     if (owner == nullptr || reservation_out == nullptr)
         return false;
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool reserved = false;
     Process::Win32SectionViewReservation reservation{};
@@ -1397,16 +1745,34 @@ bool ProcessPublishWin32SectionView(Process* owner, const Process::Win32SectionV
                                     subsystems::win32::section::SectionKey key, u64 base_va)
 {
     if (owner == nullptr || reservation.slot >= Process::kWin32SectionCap || reservation.generation == 0 ||
-        !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0)
+        !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0 || (base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
+    const ProcessLifecycleState lifecycle = ProcessLifecycleLoad(owner);
+    if (lifecycle != ProcessLifecycleState::Private && lifecycle != ProcessLifecycleState::Published)
+        return false;
 
     bool published = false;
     const u32 slot = static_cast<u32>(util::MaskedIndex(reservation.slot, Process::kWin32SectionCap));
     const sync::IrqFlags flags = sync::SpinLockAcquire(owner->win32_section_lock);
+    bool duplicate_base = false;
+    for (u32 i = 0; i < Process::kWin32SectionCap; ++i)
+    {
+        if (i == slot)
+            continue;
+        const Process::Win32SectionView& other = owner->win32_section_views[i];
+        if ((other.state == Process::Win32SectionViewState::Live ||
+             other.state == Process::Win32SectionViewState::Claimed) &&
+            other.base_va == base_va)
+        {
+            duplicate_base = true;
+            break;
+        }
+    }
     Process::Win32SectionView& row = owner->win32_section_views[slot];
-    if (row.state == Process::Win32SectionViewState::Reserved && row.generation == reservation.generation)
+    if (!duplicate_base && row.state == Process::Win32SectionViewState::Reserved &&
+        row.generation == reservation.generation)
     {
         row.key = key;
         row.base_va = base_va;
@@ -1436,7 +1802,7 @@ void ProcessAbortWin32SectionView(Process* owner, const Process::Win32SectionVie
 
 bool ProcessClaimWin32SectionView(Process* owner, u64 base_va, Process::Win32SectionViewClaim* claim_out)
 {
-    if (owner == nullptr || claim_out == nullptr || base_va == 0)
+    if (owner == nullptr || claim_out == nullptr || base_va == 0 || (base_va & (mm::kPageSize - 1)) != 0)
         return false;
 
     bool claimed = false;
@@ -1471,7 +1837,8 @@ bool ProcessClaimWin32SectionViewExact(Process* owner, const Process::Win32Secti
                                        Process::Win32SectionViewClaim* claim_out)
 {
     if (owner == nullptr || claim_out == nullptr || reservation.slot >= Process::kWin32SectionCap ||
-        reservation.generation == 0 || !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0)
+        reservation.generation == 0 || !subsystems::win32::section::SectionKeyIsValid(key) || base_va == 0 ||
+        (base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -1501,7 +1868,8 @@ bool ProcessClaimWin32SectionViewExact(Process* owner, const Process::Win32Secti
 bool ProcessRestoreWin32SectionView(Process* owner, const Process::Win32SectionViewClaim& claim)
 {
     if (owner == nullptr || claim.slot >= Process::kWin32SectionCap || claim.generation == 0 ||
-        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0)
+        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0 ||
+        (claim.base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -1523,7 +1891,8 @@ bool ProcessRestoreWin32SectionView(Process* owner, const Process::Win32SectionV
 bool ProcessFinishWin32SectionView(Process* owner, const Process::Win32SectionViewClaim& claim)
 {
     if (owner == nullptr || claim.slot >= Process::kWin32SectionCap || claim.generation == 0 ||
-        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0)
+        !subsystems::win32::section::SectionKeyIsValid(claim.key) || claim.base_va == 0 ||
+        (claim.base_va & (mm::kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -1611,12 +1980,18 @@ void DetachAllWin32SectionRows(Process* owner, Win32SectionDrainSnapshot* snapsh
     if (owner == nullptr || snapshot == nullptr)
         return;
 
+    u32 leaked_reserved_handles = 0;
+    u32 leaked_reserved_views = 0;
     const sync::IrqFlags flags = sync::SpinLockAcquire(owner->win32_section_lock);
     for (u32 slot = 0; slot < Process::kWin32SectionCap; ++slot)
     {
         Process::Win32SectionHandle& handle = owner->win32_section_handles[slot];
-        if (handle.state == Process::Win32SectionHandleState::Live &&
-            subsystems::win32::section::SectionKeyIsValid(handle.key))
+        if (handle.state == Process::Win32SectionHandleState::Reserved)
+        {
+            ++leaked_reserved_handles;
+        }
+        else if (handle.state == Process::Win32SectionHandleState::Live &&
+                 subsystems::win32::section::SectionKeyIsValid(handle.key))
         {
             snapshot->handle_keys[snapshot->handle_count++] = handle.key;
         }
@@ -1624,9 +1999,13 @@ void DetachAllWin32SectionRows(Process* owner, Win32SectionDrainSnapshot* snapsh
         handle.key = subsystems::win32::section::kInvalidSectionKey;
 
         Process::Win32SectionView& view = owner->win32_section_views[slot];
-        if ((view.state == Process::Win32SectionViewState::Live ||
-             view.state == Process::Win32SectionViewState::Claimed) &&
-            subsystems::win32::section::SectionKeyIsValid(view.key) && view.base_va != 0)
+        if (view.state == Process::Win32SectionViewState::Reserved)
+        {
+            ++leaked_reserved_views;
+        }
+        else if ((view.state == Process::Win32SectionViewState::Live ||
+                  view.state == Process::Win32SectionViewState::Claimed) &&
+                 subsystems::win32::section::SectionKeyIsValid(view.key) && view.base_va != 0)
         {
             Process::Win32SectionViewClaim& detached = snapshot->views[snapshot->view_count++];
             detached.slot = slot;
@@ -1639,6 +2018,11 @@ void DetachAllWin32SectionRows(Process* owner, Win32SectionDrainSnapshot* snapsh
         view.base_va = 0;
     }
     sync::SpinLockRelease(owner->win32_section_lock, flags);
+    if (leaked_reserved_handles != 0 || leaked_reserved_views != 0)
+    {
+        KLOG_WARN_2V("core/process", "DetachAllWin32SectionRows observed Reserved rows at teardown", "reserved_handles",
+                     leaked_reserved_handles, "reserved_views", leaked_reserved_views);
+    }
 }
 
 } // namespace
@@ -1925,6 +2309,12 @@ Process* QueueLinuxParentExit(Process* child)
             relation.exit.exit_code = child->linux_exit_code;
             relation.exit.was_signaled = child->linux_was_signaled;
             relation.exit.exit_signal = child->linux_exit_signal;
+            // Linux cutime/cstime: the child's own CPU time plus the totals
+            // of the children it reaped, credited to this parent at reap.
+            relation.exit.utime_ticks = __atomic_load_n(&child->linux_cpu_utime_ticks, __ATOMIC_RELAXED) +
+                                        __atomic_load_n(&child->linux_cpu_children_utime_ticks, __ATOMIC_RELAXED);
+            relation.exit.stime_ticks = __atomic_load_n(&child->linux_cpu_stime_ticks, __ATOMIC_RELAXED) +
+                                        __atomic_load_n(&child->linux_cpu_children_stime_ticks, __ATOMIC_RELAXED);
             relation.state = Process::LinuxChildRelationState::Exited;
             AdvanceLinuxChildEventLocked(parent);
             published = true;
@@ -2031,8 +2421,12 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         // separate pools. Reaping Vulkan before AddressSpaceRelease unmaps any
         // borrowed user memory cleanly while p->as is still live.
         duetos::subsystems::win32::TrackPopupCancelByOwner(p->pid);
+        (void)duetos::subsystems::win32::controls::ControlsCleanupProcess(p->pid);
         duetos::subsystems::win32::GdiReapByOwner(p->pid);
         (void)duetos::subsystems::graphics::VkReapByOwner(p->pid);
+        duetos::subsystems::graphics::d2d::D2dReapByOwner(p->pid);
+        duetos::core::CheckpointReapByOwner(p->pid);
+        ::duetos::subsystems::linux::LinuxCgroupOnProcessExit(static_cast<u32>(p->pid));
 
         arch::SerialLineGuard guard;
         arch::SerialWrite("[proc] destroy pid=");
@@ -2053,6 +2447,17 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // the 32-slot side-table does not exhaust across process lifetimes and
     // residual key material cannot outlive the owning process.
     ::duetos::subsystems::linux::internal::LinuxKeyringReleaseProcess(p->pid);
+
+    // Detach any io_uring instances and borrowed shared ring mmaps owned by
+    // this PID so backing frames reclaim cleanly once ops/mmaps drain.
+    ::duetos::fs::IoUringDetachProcess(p->pid);
+
+    // Cancel and release any pending Win32 registry change-notification
+    // watches owned by this PID so their KEvent refs do not leak.
+    ::duetos::subsystems::win32::registry::ReleaseWatchesForProcess(p->pid);
+
+    // Release any audio mixer producer cursors claimed by this PID.
+    ::duetos::subsystems::audio::ReleaseProducersForOwner(p->pid);
 
     // Atomically detach every Section handle and view row before touching the
     // global pool or this address space. The Published -> Exiting transition
@@ -2153,6 +2558,11 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     {
         LinuxFdClose(p, fd);
     }
+    ::duetos::subsystems::linux::internal::PosixMqClearNotifyForProcess(p->pid);
+#if !defined(DUETOS_HOST_TEST)
+    ::duetos::subsystems::linux::internal::LinuxSignalReleaseProcess(p->pid);
+    ::duetos::subsystems::linux::internal::LinuxMsealReleaseProcess(p->pid);
+#endif
 
     // Drain the unified KObject handle table (plan A3). Calls
     // KObjectRelease on every live slot so any object whose final
@@ -2177,7 +2587,11 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // with EADDRINUSE. Kernel-owned sockets (owner_pid 0, e.g. DRSH)
     // are not touched.
     if (observable_exit)
+    {
+        ::duetos::subsystems::win32::SockIocpDetachProcess(p->pid);
+        ::duetos::subsystems::win32::FileIocpDetachProcess(p->pid);
         ::duetos::net::SocketReleaseByOwner(p->pid);
+    }
 
     // Close every Win32 file handle the process left open. Ramfs /
     // Fat32 / DuetFs / RamVol slots own nothing (a borrowed node or
@@ -2299,10 +2713,18 @@ bool ProcessRegisterLinuxChildRelation(Process* parent, Process* child, u64 chil
                 relation.exit.exit_code = 0;
                 relation.exit.exit_signal = 0;
                 relation.exit.was_signaled = false;
+                relation.exit.utime_ticks = 0;
+                relation.exit.stime_ticks = 0;
+                relation.claim_token = 0;
                 relation.state = Process::LinuxChildRelationState::Live;
                 ++parent->linux_child_relation_count;
                 child->linux_parent = parent;
                 child->linux_parent_pid = parent->pid;
+                // fork(2): the child joins the parent's process group and
+                // session. The child is still Private, so plain stores are
+                // published by the scheduler publication that follows.
+                __atomic_store_n(&child->linux_pgid, ProcessLinuxPgid(parent), __ATOMIC_RELEASE);
+                __atomic_store_n(&child->linux_sid, ProcessLinuxSid(parent), __ATOMIC_RELEASE);
                 AdvanceLinuxChildEventLocked(parent);
                 registered = true;
                 break;
@@ -2369,6 +2791,115 @@ LinuxChildWaitResult ProcessPollLinuxChild(Process* parent, i64 target_pid, Proc
         return LinuxChildWaitResult::Exited;
     }
     return matching_relation ? LinuxChildWaitResult::Pending : LinuxChildWaitResult::NoMatchingChild;
+}
+
+LinuxChildWaitResult ProcessClaimLinuxChild(Process* parent, i64 target_pid, Process::LinuxChildExit* exit_out,
+                                            u64* claim_token_out, u64* observed_sequence_out)
+{
+    KASSERT(parent != nullptr, "core/process", "ProcessClaimLinuxChild null parent");
+    KASSERT(exit_out != nullptr, "core/process", "ProcessClaimLinuxChild null exit output");
+    KASSERT(claim_token_out != nullptr, "core/process", "ProcessClaimLinuxChild null token output");
+    KASSERT(observed_sequence_out != nullptr, "core/process", "ProcessClaimLinuxChild null sequence output");
+
+    *exit_out = Process::LinuxChildExit{};
+    *claim_token_out = 0;
+    *observed_sequence_out = 0;
+    bool claimed = false;
+    bool matching_relation = false;
+    {
+        sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
+        for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
+        {
+            Process::LinuxChildRelation& relation = parent->linux_child_relations[i];
+            if (relation.state == Process::LinuxChildRelationState::Free ||
+                (target_pid > 0 && static_cast<i64>(relation.exit.pid) != target_pid))
+            {
+                continue;
+            }
+
+            // Live and Reaping rows both keep matching_relation true so a
+            // sibling waiter blocks/retries rather than observing a spurious
+            // ECHILD if the in-flight Reaping caller later aborts on EFAULT or
+            // WNOWAIT.
+            matching_relation = true;
+            if (relation.state != Process::LinuxChildRelationState::Exited)
+            {
+                continue;
+            }
+
+            u64 token = ++parent->linux_child_claim_next_token;
+            if (token == 0)
+            {
+                token = ++parent->linux_child_claim_next_token;
+            }
+            relation.state = Process::LinuxChildRelationState::Reaping;
+            relation.claim_token = token;
+            *exit_out = relation.exit;
+            *claim_token_out = token;
+            claimed = true;
+            break;
+        }
+
+        *observed_sequence_out = __atomic_load_n(&parent->linux_child_event_sequence, __ATOMIC_ACQUIRE);
+    }
+
+    if (claimed)
+        return LinuxChildWaitResult::Exited;
+    return matching_relation ? LinuxChildWaitResult::Pending : LinuxChildWaitResult::NoMatchingChild;
+}
+
+bool ProcessCommitLinuxChildClaim(Process* parent, u64 claim_token)
+{
+    if (parent == nullptr || claim_token == 0)
+        return false;
+    bool committed = false;
+    {
+        sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
+        for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
+        {
+            Process::LinuxChildRelation& relation = parent->linux_child_relations[i];
+            if (relation.state != Process::LinuxChildRelationState::Reaping || relation.claim_token != claim_token)
+            {
+                continue;
+            }
+            // Reap commits the child's CPU time into the parent's
+            // children totals (Linux: wait_task_zombie -> cutime/cstime).
+            __atomic_fetch_add(&parent->linux_cpu_children_utime_ticks, relation.exit.utime_ticks, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&parent->linux_cpu_children_stime_ticks, relation.exit.stime_ticks, __ATOMIC_RELAXED);
+            ClearLinuxChildRelationLocked(parent, relation);
+            committed = true;
+            break;
+        }
+    }
+    if (committed)
+        sched::WaitQueueWakeAll(&parent->linux_wait_wq);
+    return committed;
+}
+
+bool ProcessAbortLinuxChildClaim(Process* parent, u64 claim_token)
+{
+    if (parent == nullptr || claim_token == 0)
+        return false;
+    bool aborted = false;
+    {
+        sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
+        for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
+        {
+            Process::LinuxChildRelation& relation = parent->linux_child_relations[i];
+            if (relation.state != Process::LinuxChildRelationState::Reaping || relation.claim_token != claim_token)
+            {
+                continue;
+            }
+            relation.state = Process::LinuxChildRelationState::Exited;
+            relation.claim_token = 0;
+            AdvanceLinuxChildEventLocked(parent);
+            aborted = true;
+            break;
+        }
+    }
+    if (aborted)
+        sched::WaitQueueWakeAll(&parent->linux_wait_wq);
+    return aborted;
 }
 
 sched::WaitQueueBlockResult ProcessWaitForLinuxChildEvent(Process* parent, u64 observed_sequence)
@@ -2515,6 +3046,10 @@ void WakeLinuxSignalReaders(Process* process)
     sched::WaitQueueWakeAll(&process->linux_signal_wq);
     if (interrupts_were_enabled)
         arch::Sti();
+    // A thread of this process running on another CPU in ring 3 would only
+    // notice the new signal on its next tick: kick it so its IRQ return path
+    // delivers now (linux_exit_work.h).
+    sched::SchedKickCpusRunningProcess(process);
 }
 
 } // namespace
@@ -2580,6 +3115,232 @@ sched::WaitQueueBlockResult ProcessWaitForLinuxSignalEvent(Process* process, u64
         return sched::WaitQueueBlockTimeoutCancellable(&process->linux_signal_wq, 1);
     return sched::WaitQueueBlockIfSequenceUnchangedCancellable(
         &process->linux_signal_wq, &process->linux_signal_event_sequence, observed_sequence);
+}
+
+// ---------------------------------------------------------------------------
+// Linux per-signal siginfo queue + per-thread pending sets.
+//
+// Lock order: callers may hold g_signal_deliver_lock or g_async_lock when
+// they take `linux_sigqueue_lock` (a leaf). Every wake (RaisePending /
+// RestorePending / NotifyWaiters) runs after the leaf is dropped.
+// ---------------------------------------------------------------------------
+
+u64 ProcessLinuxRlimitSigpendingEffective(const Process* process)
+{
+    if (process == nullptr)
+        return kLinuxSigQueueCap;
+    const u64 cap = __atomic_load_n(&process->linux_rlimit_sigpending_cur, __ATOMIC_ACQUIRE);
+    return cap > kLinuxSigQueueCap ? kLinuxSigQueueCap : cap;
+}
+
+i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
+                           bool* queued_out)
+{
+    constexpr i64 kEagain = -11;
+    constexpr i64 kEinval = -22;
+    if (queued_out != nullptr)
+        *queued_out = false;
+    const u64 bit = ProcessLinuxSignalBit(info.signo);
+    if (target == nullptr || bit == 0)
+        return kEinval;
+    const u64 rlimit = ProcessLinuxRlimitSigpendingEffective(target);
+    bool thread_directed = false;
+    {
+        // Admission and publication are one step under the leaf lock: a
+        // concurrent sender of the same standard signal must observe the
+        // bit (or the thread-set bit) this send sets, or it would queue a
+        // second siginfo instance and the signal would be delivered twice.
+        sync::SpinLockGuard guard(target->linux_sigqueue_lock);
+        bool already = false;
+        if (target_tid != 0)
+        {
+            already =
+                (LinuxThreadSigPendingGet(target->linux_thread_sigpending, kLinuxThreadSigPendingCap, target_tid) &
+                 bit) != 0;
+        }
+        else
+        {
+            already = (__atomic_load_n(&target->linux_pending_signals, __ATOMIC_ACQUIRE) & bit) != 0;
+        }
+        const LinuxSigAdmit admit =
+            LinuxSigQueueAdmit(target->linux_sigqueue, info.signo, already, rlimit, override_rlimit);
+        if (admit == LinuxSigAdmit::Again)
+            return kEagain;
+        if (target_tid != 0)
+        {
+            thread_directed =
+                LinuxThreadSigPendingSet(target->linux_thread_sigpending, kLinuxThreadSigPendingCap, target_tid, bit);
+        }
+        if (admit == LinuxSigAdmit::Queue)
+        {
+            LinuxSigQueueEntry entry{};
+            entry.info = info;
+            entry.target_tid = thread_directed ? target_tid : 0;
+            const bool pushed = LinuxSigQueuePush(&target->linux_sigqueue, entry);
+            if (queued_out != nullptr)
+                *queued_out = pushed;
+        }
+        // Per-thread table full (or process-directed): publish process-wide
+        // while still holding the leaf (an atomic OR; consumers clear it
+        // with their own CAS and take the siginfo under this lock).
+        if (!thread_directed)
+            __atomic_fetch_or(&target->linux_pending_signals, bit, __ATOMIC_RELEASE);
+    }
+    // Wakes (signalfd / epoll / sigwait readers) run with no spinlock held.
+    // The thread set is not part of the process bitmap; its waiters still
+    // need the publication sequence to advance, exactly like a bit raise.
+    ProcessLinuxSignalNotifyWaiters(target);
+    return 0;
+}
+
+bool ProcessLinuxSignalTakeInfo(Process* process, u32 signum, LinuxSigInfo* info_out, bool* rearm_out)
+{
+    if (rearm_out != nullptr)
+        *rearm_out = false;
+    if (process == nullptr || ProcessLinuxSignalBit(signum) == 0)
+        return false;
+    LinuxSigTakeResult r{};
+    {
+        sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+        r = LinuxSigQueueTake(&process->linux_sigqueue, signum, 0, info_out);
+    }
+    if (rearm_out != nullptr)
+        *rearm_out = r.more;
+    return r.found;
+}
+
+u64 ProcessLinuxThreadSignalPendingSnapshot(const Process* process, u64 tid)
+{
+    if (process == nullptr || tid == 0)
+        return 0;
+    sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+    return LinuxThreadSigPendingGet(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid);
+}
+
+bool ProcessLinuxThreadSignalClaim(Process* process, u64 tid, u32 signum, LinuxSigInfo* info_out, bool* has_info_out)
+{
+    if (has_info_out != nullptr)
+        *has_info_out = false;
+    const u64 bit = ProcessLinuxSignalBit(signum);
+    if (process == nullptr || tid == 0 || bit == 0)
+        return false;
+    sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+    if ((LinuxThreadSigPendingGet(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid) & bit) == 0)
+        return false;
+    const LinuxSigTakeResult r = LinuxSigQueueTake(&process->linux_sigqueue, signum, tid, info_out);
+    // Bit and info move together under the leaf lock: the bit stays set
+    // while another queued instance for this thread remains.
+    if (!r.more)
+        (void)LinuxThreadSigPendingClear(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid, bit);
+    if (has_info_out != nullptr)
+        *has_info_out = r.found;
+    return true;
+}
+
+void ProcessLinuxSignalUnclaim(Process* process, u64 tid, u32 signum, const LinuxSigInfo* info)
+{
+    const u64 bit = ProcessLinuxSignalBit(signum);
+    if (process == nullptr || bit == 0)
+        return;
+    bool thread_restored = false;
+    {
+        sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+        if (tid != 0)
+        {
+            thread_restored =
+                LinuxThreadSigPendingSet(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid, bit);
+        }
+        if (info != nullptr)
+        {
+            LinuxSigQueueEntry entry{};
+            entry.info = *info;
+            entry.target_tid = thread_restored ? tid : 0;
+            // A standard signal coalesces: if a sender queued a fresh
+            // instance after the claim, that one stays the single pending
+            // instance. Otherwise re-insert at the head; refused when
+            // concurrent senders filled the queue -- never evict their
+            // siginfo, the bit below still re-publishes this instance.
+            const bool coalesced = !LinuxSigIsRealtime(signum) &&
+                                   LinuxSigQueueCountFor(process->linux_sigqueue, signum, entry.target_tid) != 0;
+            if (!coalesced)
+                (void)LinuxSigQueuePushFront(&process->linux_sigqueue, entry);
+        }
+        // Publish under the leaf, like ProcessLinuxSignalSend, so a
+        // concurrent standard-signal sender coalesces with this instance.
+        if (!thread_restored)
+            __atomic_fetch_or(&process->linux_pending_signals, bit, __ATOMIC_RELEASE);
+    }
+    ProcessLinuxSignalNotifyWaiters(process);
+}
+
+void ProcessLinuxSignalReleaseThread(Process* process, u64 tid)
+{
+    if (process == nullptr || tid == 0)
+        return;
+    sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+    (void)LinuxSigQueueDropThread(&process->linux_sigqueue, tid);
+    LinuxThreadSigPendingRelease(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid);
+}
+
+void ProcessLinuxSignalDiscard(Process* process, u32 signum)
+{
+    const u64 bit = ProcessLinuxSignalBit(signum);
+    if (process == nullptr || bit == 0)
+        return;
+    {
+        sync::SpinLockGuard guard(process->linux_sigqueue_lock);
+        (void)LinuxSigQueueDropSigno(&process->linux_sigqueue, signum);
+        for (u32 i = 0; i < kLinuxThreadSigPendingCap; ++i)
+        {
+            const u64 tid = process->linux_thread_sigpending[i].tid;
+            if (tid != 0)
+                (void)LinuxThreadSigPendingClear(process->linux_thread_sigpending, kLinuxThreadSigPendingCap, tid, bit);
+        }
+    }
+    (void)ProcessLinuxSignalClaimPending(process, signum);
+}
+
+u64 ProcessLinuxPgid(const Process* process)
+{
+    if (process == nullptr)
+        return 0;
+    const u64 pgid = __atomic_load_n(&process->linux_pgid, __ATOMIC_ACQUIRE);
+    return pgid != 0 ? pgid : process->pid;
+}
+
+u64 ProcessLinuxSid(const Process* process)
+{
+    if (process == nullptr)
+        return 0;
+    const u64 sid = __atomic_load_n(&process->linux_sid, __ATOMIC_ACQUIRE);
+    return sid != 0 ? sid : process->pid;
+}
+
+void ProcessLinuxSetPgid(Process* process, u64 pgid)
+{
+    if (process != nullptr && pgid != 0)
+        __atomic_store_n(&process->linux_pgid, pgid, __ATOMIC_RELEASE);
+}
+
+void ProcessLinuxSetSession(Process* process, u64 sid)
+{
+    if (process == nullptr || sid == 0)
+        return;
+    __atomic_store_n(&process->linux_sid, sid, __ATOMIC_RELEASE);
+    __atomic_store_n(&process->linux_pgid, sid, __ATOMIC_RELEASE);
+}
+
+void ProcessLinuxCpuTimes(const Process* process, LinuxCpuTimes* out)
+{
+    if (out == nullptr)
+        return;
+    *out = LinuxCpuTimes{};
+    if (process == nullptr)
+        return;
+    out->utime_ticks = __atomic_load_n(&process->linux_cpu_utime_ticks, __ATOMIC_RELAXED);
+    out->stime_ticks = __atomic_load_n(&process->linux_cpu_stime_ticks, __ATOMIC_RELAXED);
+    out->cutime_ticks = __atomic_load_n(&process->linux_cpu_children_utime_ticks, __ATOMIC_RELAXED);
+    out->cstime_ticks = __atomic_load_n(&process->linux_cpu_children_stime_ticks, __ATOMIC_RELAXED);
 }
 
 bool ProcessReserveMmapRange(Process* process, u64 size_bytes, u64* base_out)
@@ -4674,83 +5435,27 @@ inline ::duetos::ipc::KFileKind KindOf(u8 state)
 // from `LinuxFdOpenDescription` which the caller maps to -ENFILE.
 constexpr u32 kOfdPoolCap = 64;
 
-struct OpenFileDescription
-{
-    u32 refcount;     // number of fds (across all processes) pointing here
-    u32 status_flags; // O_* status flags shared by all referencing fds
-    u64 offset;       // shared file offset (read/write cursor)
-    // Authoritative mutable backing metadata for regular files. Descriptor
-    // slots retain compatibility mirrors, but dup/fork siblings observe and
-    // commit these fields through the one shared OFD.
-    u8 regular_flags; // shared subset: kLinuxFdFlagPendingCreate only
-    u8 _regular_pad[3];
-    u32 first_cluster;
-    u32 size;
-    // Sleepable I/O/position serialization. Never acquire while holding
-    // g_ofd_lock or a Process fd spinlock. A retained receipt pins this OFD
-    // while a caller sleeps on or holds the mutex.
-    sched::Mutex position_lock;
-};
+// Record and pool primitives live in proc/linux_ofd_pool.h (shared with the
+// hosted tests); the pool storage and its lock live here.
+using linux_ofd::OpenFileDescription;
 
 constinit OpenFileDescription g_ofd_pool[kOfdPoolCap] = {};
 sync::SpinLock g_ofd_lock{};
 
 // Allocate a fresh description with refcount 1. Returns the
 // 1-based pool index, or 0 if the pool is exhausted. Caller holds
-// g_ofd_lock.
-u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size)
+// g_ofd_lock. `fat32_volume_tag`: linux_ofd::Fat32VolumeTag of the payload.
+u16 OfdAllocLocked(u64 offset, u32 status_flags, u8 regular_flags, u32 first_cluster, u32 size, u64 vfs_object,
+                   u64 vfs_generation, u32 fat32_volume_tag)
 {
-    for (u32 i = 0; i < kOfdPoolCap; ++i)
-    {
-        if (g_ofd_pool[i].refcount == 0)
-        {
-            g_ofd_pool[i].refcount = 1;
-            g_ofd_pool[i].offset = offset;
-            g_ofd_pool[i].status_flags = status_flags;
-            g_ofd_pool[i].regular_flags = static_cast<u8>(regular_flags & Process::kLinuxFdFlagPendingCreate);
-            g_ofd_pool[i].first_cluster = first_cluster;
-            g_ofd_pool[i].size = size;
-            return static_cast<u16>(i + 1);
-        }
-    }
-    return 0;
+    return linux_ofd::OfdAllocLocked(g_ofd_pool, kOfdPoolCap, offset, status_flags, regular_flags, first_cluster, size,
+                                     vfs_object, vfs_generation, fat32_volume_tag);
 }
 
 // Checked retain for an existing description. Caller holds g_ofd_lock.
 bool OfdRetainLocked(u16 ofd)
 {
-    if (ofd == 0 || ofd > kOfdPoolCap)
-        return false;
-    OpenFileDescription& d = g_ofd_pool[ofd - 1];
-    if (d.refcount == 0 || d.refcount == static_cast<u32>(-1))
-        return false;
-    ++d.refcount;
-    return true;
-}
-
-// Drop one reference; frees (refcount→0) the description on the
-// last close. `ofd` is 1-based; 0 is a no-op. Caller holds
-// g_ofd_lock.
-void OfdReleaseLocked(u16 ofd)
-{
-    if (ofd == 0 || ofd > kOfdPoolCap)
-        return;
-    OpenFileDescription& d = g_ofd_pool[ofd - 1];
-    if (d.refcount == 0)
-    {
-        // Double-release / stale index — refcount asymmetry bug.
-        // Surface once; do not underflow the counter.
-        KLOG_ONCE_WARN_V("proc/linux-fd", "OFD release on zero-refcount slot (1-based idx)", ofd);
-        return;
-    }
-    if (--d.refcount == 0)
-    {
-        d.offset = 0;
-        d.status_flags = 0;
-        d.regular_flags = 0;
-        d.first_cluster = 0;
-        d.size = 0;
-    }
+    return linux_ofd::OfdRetainLocked(g_ofd_pool, kOfdPoolCap, ofd);
 }
 
 constexpr u64 kLinuxFdKFileRights =
@@ -4836,12 +5541,25 @@ i32 LinuxFdFindLowestLocked(Process* p, u32 lo, i32 excluded = -1)
     return -1;
 }
 
+} // namespace
+
+bool LinuxOfdReferencesIdentity(u64 object, u64 generation)
+{
+    if (object == 0)
+        return false;
+    sync::SpinLockGuard guard(g_ofd_lock);
+    return linux_ofd::OfdReferencesFat32IdentityLocked(g_ofd_pool, kOfdPoolCap, object, generation);
+}
+
+namespace
+{
+
+// Every fd / receipt / transfer release ends here. No spinlock may be held:
+// the last release of a FAT32 description reaps its volume (see
+// linux_ofd::OfdReleaseAndReap).
 void LinuxFdReleaseOfd(u16 ofd)
 {
-    if (ofd == 0)
-        return;
-    sync::SpinLockGuard guard(g_ofd_lock);
-    OfdReleaseLocked(ofd);
+    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd);
 }
 
 void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Process::LinuxFd* snapshot)
@@ -4853,6 +5571,8 @@ void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Pro
         static_cast<u8>((snapshot->flags & ~Process::kLinuxFdFlagPendingCreate) | description.regular_flags);
     snapshot->first_cluster = description.first_cluster;
     snapshot->size = description.size;
+    snapshot->vfs_object = description.vfs_object;
+    snapshot->vfs_generation = description.vfs_generation;
 }
 
 OpenFileDescription* LinuxFdGuardDescriptionLocked(const LinuxFdIoGuard* guard)
@@ -4865,11 +5585,14 @@ OpenFileDescription* LinuxFdGuardDescriptionLocked(const LinuxFdIoGuard* guard)
     return &description;
 }
 
-bool LinuxFdReceiptValid(const Process::LinuxFd& snapshot, ::duetos::ipc::KObject* kfile_ref, bool owns_ofd_ref)
+bool LinuxFdReceiptValid(const Process::LinuxFd& snapshot, ::duetos::ipc::KObject* kfile_ref, bool owns_ofd_ref,
+                         bool owns_devpts_ref)
 {
     if (snapshot.state == 0 || snapshot.kf_handle != ::duetos::ipc::kHandleInvalid)
         return false;
     if ((snapshot.ofd != 0) != owns_ofd_ref)
+        return false;
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snapshot) != owns_devpts_ref)
         return false;
     return kfile_ref == nullptr || kfile_ref->type == ::duetos::ipc::KObjectType::File;
 }
@@ -4879,6 +5602,7 @@ bool LinuxFdAcquiredShapeValid(const LinuxFdAcquired* acquired)
     return acquired != nullptr && acquired->snapshot.state != 0 && acquired->snapshot.generation != 0 &&
            acquired->snapshot.kf_handle == ::duetos::ipc::kHandleInvalid &&
            (acquired->snapshot.ofd != 0) == acquired->owns_ofd_ref &&
+           ::duetos::subsystems::linux::LinuxDevPtsIsFd(acquired->snapshot) == acquired->owns_devpts_ref &&
            (acquired->kfile_ref == nullptr || acquired->kfile_ref->type == ::duetos::ipc::KObjectType::File);
 }
 
@@ -4903,7 +5627,8 @@ bool LinuxFdRetainPreparedIdentity(const LinuxFdPrepared* prepared, LinuxFdAcqui
 {
     *acquired = {};
     LinuxFdClearSnapshot(&acquired->snapshot);
-    if (prepared == nullptr || !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref))
+    if (prepared == nullptr || !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref,
+                                                    ::duetos::subsystems::linux::LinuxDevPtsIsFd(prepared->snapshot)))
         return false;
 
     LinuxFdAcquired candidate{};
@@ -4922,6 +5647,16 @@ bool LinuxFdRetainPreparedIdentity(const LinuxFdPrepared* prepared, LinuxFdAcqui
         return false;
     }
     candidate.kfile_ref = prepared->kfile_ref;
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(candidate.snapshot))
+    {
+        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        {
+            ::duetos::ipc::KObjectRelease(candidate.kfile_ref);
+            LinuxFdReleaseOfd(candidate.owns_ofd_ref ? candidate.snapshot.ofd : 0);
+            return false;
+        }
+        candidate.owns_devpts_ref = true;
+    }
     *acquired = candidate;
     return true;
 }
@@ -4961,7 +5696,8 @@ bool LinuxFdRetainSlotLocked(Process* p, u32 fd, u8 expected_state, LinuxFdAcqui
                 *acquired = candidate;
                 return false;
             }
-            const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.flags, slot.first_cluster, slot.size);
+            const u16 ofd = OfdAllocLocked(slot.offset, /*status_flags=*/0, slot.flags, slot.first_cluster, slot.size,
+                                           slot.vfs_object, slot.vfs_generation, linux_ofd::Fat32VolumeTag(slot));
             if (ofd != 0)
             {
                 slot.ofd = ofd;
@@ -4983,6 +5719,18 @@ bool LinuxFdRetainSlotLocked(Process* p, u32 fd, u8 expected_state, LinuxFdAcqui
         candidate.snapshot.ofd = 0;
     }
 
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(candidate.snapshot))
+    {
+        // Leaf spinlock (g_devpts_lock) pin inside linux_fd_lock closes the
+        // concurrent close-vs-acquire/export/SCM_RIGHTS race completely.
+        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        {
+            *acquired = candidate;
+            return false;
+        }
+        candidate.owns_devpts_ref = true;
+    }
+
     *acquired = candidate;
     return true;
 }
@@ -4996,6 +5744,7 @@ bool LinuxFdDetachSlotLocked(Process* p, u32 fd, LinuxFdDetached* detached)
 
     LinuxFdDetached candidate{};
     candidate.source_fd = fd;
+    candidate.owner_pid = p->pid;
     candidate.snapshot = slot;
     candidate.snapshot.kf_handle = ::duetos::ipc::kHandleInvalid;
     candidate.owns_ofd_ref = slot.ofd != 0;
@@ -5027,6 +5776,7 @@ void LinuxFdConsumeTransfer(LinuxFdTransfer* transfer)
     LinuxFdClearSnapshot(&transfer->snapshot);
     transfer->kfile_ref = nullptr;
     transfer->owns_ofd_ref = false;
+    transfer->owns_devpts_ref = false;
 }
 
 bool LinuxFdPublishLocked(Process::LinuxFd& destination, const Process::LinuxFd& source,
@@ -5063,7 +5813,8 @@ bool LinuxFdPrepare(LinuxFdPrepared* prepared, const Process::LinuxFd& payload, 
     if (payload.state != 1)
     {
         sync::SpinLockGuard guard(g_ofd_lock);
-        ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size);
+        ofd = OfdAllocLocked(payload.offset, status_flags, payload.flags, payload.first_cluster, payload.size,
+                             payload.vfs_object, payload.vfs_generation, linux_ofd::Fat32VolumeTag(payload));
         if (ofd == 0)
             return false;
     }
@@ -5096,7 +5847,8 @@ i32 LinuxFdBindLowest(Process* p, u32 lo, LinuxFdPrepared* prepared, bool cloexe
         LinuxFdClearSnapshot(&acquired_out->snapshot);
     }
     if (p == nullptr || prepared == nullptr ||
-        !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref))
+        !LinuxFdReceiptValid(prepared->snapshot, prepared->kfile_ref, prepared->owns_ofd_ref,
+                             ::duetos::subsystems::linux::LinuxDevPtsIsFd(prepared->snapshot)))
         return -1;
 
     LinuxFdAcquired retained{};
@@ -5181,8 +5933,10 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
     }
     if (p == nullptr || first == nullptr || second == nullptr || first == second || first_fd == nullptr ||
         second_fd == nullptr || (first_acquired_out != nullptr && first_acquired_out == second_acquired_out) ||
-        !LinuxFdReceiptValid(first->snapshot, first->kfile_ref, first->owns_ofd_ref) ||
-        !LinuxFdReceiptValid(second->snapshot, second->kfile_ref, second->owns_ofd_ref))
+        !LinuxFdReceiptValid(first->snapshot, first->kfile_ref, first->owns_ofd_ref,
+                             ::duetos::subsystems::linux::LinuxDevPtsIsFd(first->snapshot)) ||
+        !LinuxFdReceiptValid(second->snapshot, second->kfile_ref, second->owns_ofd_ref,
+                             ::duetos::subsystems::linux::LinuxDevPtsIsFd(second->snapshot)))
         return false;
 
     LinuxFdAcquired retained[2]{};
@@ -5329,6 +6083,16 @@ bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_
         LinuxFdReleaseOfd(source->owns_ofd_ref ? source->snapshot.ofd : 0);
         return false;
     }
+    if (source->owns_devpts_ref)
+    {
+        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        {
+            ::duetos::ipc::KObjectRelease(source->kfile_ref);
+            LinuxFdReleaseOfd(source->owns_ofd_ref ? source->snapshot.ofd : 0);
+            return false;
+        }
+        candidate.owns_devpts_ref = true;
+    }
     *clone_out = candidate;
     return true;
 }
@@ -5339,10 +6103,14 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
         return;
     ::duetos::ipc::KObject* object = acquired->kfile_ref;
     const u16 ofd = acquired->owns_ofd_ref ? acquired->snapshot.ofd : 0;
+    const bool release_devpts = acquired->owns_devpts_ref;
+    const Process::LinuxFd snap = acquired->snapshot;
     *acquired = {};
     LinuxFdClearSnapshot(&acquired->snapshot);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (release_devpts)
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
 
 bool LinuxFdIoGuardEnter(const LinuxFdAcquired* acquired, LinuxFdIoGuard* guard)
@@ -5498,6 +6266,8 @@ bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxF
             static_cast<u8>((candidate.flags & ~Process::kLinuxFdFlagPendingCreate) | description->regular_flags);
         candidate.first_cluster = description->first_cluster;
         candidate.size = description->size;
+        candidate.vfs_object = description->vfs_object;
+        candidate.vfs_generation = description->vfs_generation;
     }
     *snapshot_out = candidate;
     return true;
@@ -5555,6 +6325,8 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
     u8 regular_flags = 0;
     u32 first_cluster = 0;
     u32 size = 0;
+    u64 vfs_object = 0;
+    u64 vfs_generation = 0;
     {
         sync::SpinLockGuard ofd_guard(g_ofd_lock);
         OpenFileDescription* description = LinuxFdGuardDescriptionLocked(guard);
@@ -5566,9 +6338,16 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
             description->first_cluster = commit->first_cluster;
         if (commit->update_size)
             description->size = commit->size;
+        if (commit->update_identity)
+        {
+            description->vfs_object = commit->vfs_object;
+            description->vfs_generation = commit->vfs_generation;
+        }
         regular_flags = description->regular_flags;
         first_cluster = description->first_cluster;
         size = description->size;
+        vfs_object = description->vfs_object;
+        vfs_generation = description->vfs_generation;
     }
 
     // close(2) removes the descriptor, not an operation already holding the
@@ -5584,6 +6363,8 @@ bool LinuxFdCommitRegularMetadataAcquired(Process* p, u32 fd, const LinuxFdAcqui
             slot.flags = static_cast<u8>((slot.flags & ~Process::kLinuxFdFlagPendingCreate) | regular_flags);
             slot.first_cluster = first_cluster;
             slot.size = size;
+            slot.vfs_object = vfs_object;
+            slot.vfs_generation = vfs_generation;
         }
     }
     return true;
@@ -5641,12 +6422,21 @@ void LinuxFdDetachedRelease(LinuxFdDetached* detached)
 {
     if (detached == nullptr)
         return;
+    const u32 source_fd = detached->source_fd;
+    const u64 owner_pid = detached->owner_pid;
+    const Process::LinuxFd snap = detached->snapshot;
+    const u8 state = snap.state;
+    const u32 pool_idx = snap.first_cluster;
     ::duetos::ipc::KObject* object = detached->kfile_ref;
-    const u16 ofd = detached->owns_ofd_ref ? detached->snapshot.ofd : 0;
+    const u16 ofd = detached->owns_ofd_ref ? snap.ofd : 0;
     *detached = {};
     LinuxFdClearSnapshot(&detached->snapshot);
+    if (state == 13 && owner_pid != 0)
+        ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(owner_pid, source_fd, pool_idx);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snap))
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
 
 bool LinuxFdExport(Process* source, u32 source_fd, LinuxFdTransfer* transfer)
@@ -5662,8 +6452,10 @@ bool LinuxFdExport(Process* source, u32 source_fd, LinuxFdTransfer* transfer)
     transfer->snapshot = acquired.snapshot;
     transfer->kfile_ref = acquired.kfile_ref;
     transfer->owns_ofd_ref = acquired.owns_ofd_ref;
+    transfer->owns_devpts_ref = acquired.owns_devpts_ref;
     acquired.kfile_ref = nullptr;
     acquired.owns_ofd_ref = false;
+    acquired.owns_devpts_ref = false;
     return true;
 }
 
@@ -5673,44 +6465,64 @@ void LinuxFdTransferRelease(LinuxFdTransfer* transfer)
         return;
     ::duetos::ipc::KObject* object = transfer->kfile_ref;
     const u16 ofd = transfer->owns_ofd_ref ? transfer->snapshot.ofd : 0;
+    const bool release_devpts = transfer->owns_devpts_ref;
+    const Process::LinuxFd snap = transfer->snapshot;
     LinuxFdConsumeTransfer(transfer);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
+    if (release_devpts)
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
 }
 
 i32 LinuxFdImportLowest(Process* destination, u32 lo, LinuxFdTransfer* transfer, bool cloexec)
 {
     if (destination == nullptr || transfer == nullptr ||
-        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref) ||
+        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref,
+                             transfer->owns_devpts_ref) ||
         !LinuxFdKFileAllowedInProcess(transfer->kfile_ref, destination))
         return -1;
 
-    sync::SpinLockGuard guard(destination->linux_fd_lock);
-    const i32 fd = LinuxFdFindLowestLocked(destination, lo);
-    if (fd < 0)
-        return -1;
-
-    ::duetos::ipc::Handle handle = ::duetos::ipc::kHandleInvalid;
-    if (transfer->kfile_ref != nullptr)
+    i32 fd = -1;
     {
-        auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
-                                                         LinuxFdRightsForKFile(transfer->kfile_ref));
-        if (!inserted.has_value())
-            return -1;
-        handle = inserted.value();
-    }
-    if (!LinuxFdPublishLocked(destination->linux_fds[static_cast<u32>(fd)], transfer->snapshot, handle, cloexec))
-    {
-        if (handle != ::duetos::ipc::kHandleInvalid)
+        sync::SpinLockGuard guard(destination->linux_fd_lock);
+        fd = LinuxFdFindLowestLocked(destination, lo);
+        if (fd < 0)
         {
-            auto detached =
-                ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handle, ::duetos::ipc::KObjectType::File);
-            KASSERT(detached.has_value() && detached.value() == transfer->kfile_ref, "proc/linux-fd",
-                    "import generation rollback lost KFile ownership");
+            fd = -1;
         }
-        return -1;
+        else
+        {
+            ::duetos::ipc::Handle handle = ::duetos::ipc::kHandleInvalid;
+            bool ok = true;
+            if (transfer->kfile_ref != nullptr)
+            {
+                auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
+                                                                 LinuxFdRightsForKFile(transfer->kfile_ref));
+                if (!inserted.has_value())
+                    ok = false;
+                else
+                    handle = inserted.value();
+            }
+            if (!ok || !LinuxFdPublishLocked(destination->linux_fds[static_cast<u32>(fd)], transfer->snapshot, handle,
+                                             cloexec))
+            {
+                if (handle != ::duetos::ipc::kHandleInvalid)
+                {
+                    auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handle,
+                                                                     ::duetos::ipc::KObjectType::File);
+                    KASSERT(detached.has_value() && detached.value() == transfer->kfile_ref, "proc/linux-fd",
+                            "import generation rollback lost KFile ownership");
+                }
+                fd = -1;
+            }
+            else
+            {
+                // Ownership of kfile_ref, OFD ref, and DevPts ref moves into the published slot.
+                LinuxFdConsumeTransfer(transfer);
+            }
+        }
     }
-    LinuxFdConsumeTransfer(transfer);
+
     return fd;
 }
 
@@ -5718,60 +6530,84 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
 {
     if (destination == nullptr || transfer == nullptr || destination_fd >= kLinuxFdHardCap ||
         destination_fd >= LinuxFdEffectiveMaxLocal(destination) ||
-        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref) ||
+        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref,
+                             transfer->owns_devpts_ref) ||
         !LinuxFdKFileAllowedInProcess(transfer->kfile_ref, destination))
         return false;
 
     ::duetos::ipc::KObject* displaced_object = nullptr;
     u16 displaced_ofd = 0;
+    Process::LinuxFd displaced_snap{};
+    LinuxFdClearSnapshot(&displaced_snap);
     bool success = false;
     {
         sync::SpinLockGuard guard(destination->linux_fd_lock);
         Process::LinuxFd& slot = destination->linux_fds[destination_fd];
         u32 next_generation = 0;
         if (!LinuxFdNextGeneration(slot.generation, &next_generation))
-            return false;
-        ::duetos::ipc::Handle replacement_handle = ::duetos::ipc::kHandleInvalid;
+            success = false;
+        else
+        {
+            ::duetos::ipc::Handle replacement_handle = ::duetos::ipc::kHandleInvalid;
+            bool handle_ok = true;
 
-        if (slot.kf_handle != ::duetos::ipc::kHandleInvalid && transfer->kfile_ref != nullptr)
-        {
-            auto replaced = ::duetos::ipc::HandleTableAdoptReplace(
-                destination->kobj_handles, slot.kf_handle, transfer->kfile_ref,
-                LinuxFdRightsForKFile(transfer->kfile_ref), ::duetos::ipc::KObjectType::File);
-            if (!replaced.has_value())
-                return false;
-            replacement_handle = replaced.value().handle;
-            displaced_object = replaced.value().displaced;
-        }
-        else if (slot.kf_handle != ::duetos::ipc::kHandleInvalid)
-        {
-            auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, slot.kf_handle,
-                                                             ::duetos::ipc::KObjectType::File);
-            if (!detached.has_value())
-                return false;
-            displaced_object = detached.value();
-        }
-        else if (transfer->kfile_ref != nullptr)
-        {
-            auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
-                                                             LinuxFdRightsForKFile(transfer->kfile_ref));
-            if (!inserted.has_value())
-                return false;
-            replacement_handle = inserted.value();
-        }
+            if (slot.kf_handle != ::duetos::ipc::kHandleInvalid && transfer->kfile_ref != nullptr)
+            {
+                auto replaced = ::duetos::ipc::HandleTableAdoptReplace(
+                    destination->kobj_handles, slot.kf_handle, transfer->kfile_ref,
+                    LinuxFdRightsForKFile(transfer->kfile_ref), ::duetos::ipc::KObjectType::File);
+                if (!replaced.has_value())
+                    handle_ok = false;
+                else
+                {
+                    replacement_handle = replaced.value().handle;
+                    displaced_object = replaced.value().displaced;
+                }
+            }
+            else if (slot.kf_handle != ::duetos::ipc::kHandleInvalid)
+            {
+                auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, slot.kf_handle,
+                                                                 ::duetos::ipc::KObjectType::File);
+                if (!detached.has_value())
+                    handle_ok = false;
+                else
+                    displaced_object = detached.value();
+            }
+            else if (transfer->kfile_ref != nullptr)
+            {
+                auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
+                                                                 LinuxFdRightsForKFile(transfer->kfile_ref));
+                if (!inserted.has_value())
+                    handle_ok = false;
+                else
+                    replacement_handle = inserted.value();
+            }
 
-        displaced_ofd = slot.ofd;
-        KASSERT(LinuxFdPublishLocked(slot, transfer->snapshot, replacement_handle, cloexec), "proc/linux-fd",
-                "validated exact-import slot became exhausted under lock");
-        LinuxFdConsumeTransfer(transfer);
-        success = true;
+            if (handle_ok)
+            {
+                displaced_ofd = slot.ofd;
+                displaced_snap = slot;
+                KASSERT(LinuxFdPublishLocked(slot, transfer->snapshot, replacement_handle, cloexec), "proc/linux-fd",
+                        "validated exact-import slot became exhausted under lock");
+                LinuxFdConsumeTransfer(transfer);
+                success = true;
+            }
+        }
     }
+
+    if (!success)
+        return false;
 
     // These may run pool callbacks/destructors, so they are deliberately after
     // both linux_fd_lock and HandleTable's internal lock have been released.
+    if (displaced_snap.state == 13 && destination->pid != 0)
+        ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(destination->pid, destination_fd,
+                                                                       displaced_snap.first_cluster);
     ::duetos::ipc::KObjectRelease(displaced_object);
     LinuxFdReleaseOfd(displaced_ofd);
-    return success;
+    if (::duetos::subsystems::linux::LinuxDevPtsIsFd(displaced_snap))
+        ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(displaced_snap);
+    return true;
 }
 
 bool LinuxFdExportTable(Process* source, LinuxFdTransfer* transfers, u32 capacity, u32* count_out)
@@ -5810,6 +6646,7 @@ bool LinuxFdExportTable(Process* source, LinuxFdTransfer* transfers, u32 capacit
                 transfers[count].snapshot = acquired.snapshot;
                 transfers[count].kfile_ref = acquired.kfile_ref;
                 transfers[count].owns_ofd_ref = acquired.owns_ofd_ref;
+                transfers[count].owns_devpts_ref = acquired.owns_devpts_ref;
                 ++count;
                 failed = true;
                 break;
@@ -5819,6 +6656,7 @@ bool LinuxFdExportTable(Process* source, LinuxFdTransfer* transfers, u32 capacit
             transfers[count].snapshot = acquired.snapshot;
             transfers[count].kfile_ref = acquired.kfile_ref;
             transfers[count].owns_ofd_ref = acquired.owns_ofd_ref;
+            transfers[count].owns_devpts_ref = acquired.owns_devpts_ref;
             ++count;
         }
     }
@@ -5843,72 +6681,103 @@ bool LinuxFdImportTable(Process* destination, LinuxFdTransfer* transfers, u32 co
     for (u32 i = 0; i < kLinuxFdHardCap; ++i)
         handles[i] = ::duetos::ipc::kHandleInvalid;
 
-    sync::SpinLockGuard guard(destination->linux_fd_lock);
-    // Fork imports into a private ProcessCreate table. Validate every row, not
-    // only rows present in the source snapshot, so a closed parent descriptor
-    // clears the child's default TTY row instead of silently resurrecting it.
-    for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
+    bool imported = false;
     {
-        const Process::LinuxFd& slot = destination->linux_fds[fd];
-        if (slot.kf_handle != ::duetos::ipc::kHandleInvalid || slot.ofd != 0 || (slot.state != 0 && slot.state != 1))
-            return false;
-    }
-    for (u32 i = 0; i < count; ++i)
-    {
-        const u32 fd = transfers[i].source_fd;
-        if (fd >= kLinuxFdHardCap || fd >= LinuxFdEffectiveMaxLocal(destination) ||
-            !LinuxFdReceiptValid(transfers[i].snapshot, transfers[i].kfile_ref, transfers[i].owns_ofd_ref) ||
-            !LinuxFdKFileAllowedInProcess(transfers[i].kfile_ref, destination))
-            return false;
-        u32 next_generation = 0;
-        if (!LinuxFdNextGeneration(destination->linux_fds[fd].generation, &next_generation))
-            return false;
-        for (u32 prior = 0; prior < i; ++prior)
-            if (transfers[prior].source_fd == fd)
-                return false;
-        present[fd] = true;
-    }
-
-    u32 inserted_count = 0;
-    for (; inserted_count < count; ++inserted_count)
-    {
-        if (transfers[inserted_count].kfile_ref == nullptr)
-            continue;
-        auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfers[inserted_count].kfile_ref,
-                                                         LinuxFdRightsForKFile(transfers[inserted_count].kfile_ref));
-        if (!inserted.has_value())
-            break;
-        handles[inserted_count] = inserted.value();
-    }
-
-    if (inserted_count != count)
-    {
-        for (u32 i = 0; i < inserted_count; ++i)
+        sync::SpinLockGuard guard(destination->linux_fd_lock);
+        // Fork imports into a private ProcessCreate table. Validate every row, not
+        // only rows present in the source snapshot, so a closed parent descriptor
+        // clears the child's default TTY row instead of silently resurrecting it.
+        bool valid = true;
+        for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
         {
-            if (handles[i] == ::duetos::ipc::kHandleInvalid)
-                continue;
-            auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handles[i],
-                                                             ::duetos::ipc::KObjectType::File);
-            KASSERT(detached.has_value() && detached.value() == transfers[i].kfile_ref, "proc/linux-fd",
-                    "table-import rollback lost KFile ownership");
+            const Process::LinuxFd& slot = destination->linux_fds[fd];
+            if (slot.kf_handle != ::duetos::ipc::kHandleInvalid || slot.ofd != 0 ||
+                (slot.state != 0 && slot.state != 1))
+            {
+                valid = false;
+                break;
+            }
         }
-        return false;
+        for (u32 i = 0; valid && i < count; ++i)
+        {
+            const u32 fd = transfers[i].source_fd;
+            if (fd >= kLinuxFdHardCap || fd >= LinuxFdEffectiveMaxLocal(destination) ||
+                !LinuxFdReceiptValid(transfers[i].snapshot, transfers[i].kfile_ref, transfers[i].owns_ofd_ref,
+                                     transfers[i].owns_devpts_ref) ||
+                !LinuxFdKFileAllowedInProcess(transfers[i].kfile_ref, destination))
+            {
+                valid = false;
+                break;
+            }
+            u32 next_generation = 0;
+            if (!LinuxFdNextGeneration(destination->linux_fds[fd].generation, &next_generation))
+            {
+                valid = false;
+                break;
+            }
+            for (u32 prior = 0; prior < i; ++prior)
+            {
+                if (transfers[prior].source_fd == fd)
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid)
+                break;
+            present[fd] = true;
+        }
+
+        if (valid)
+        {
+            u32 inserted_count = 0;
+            for (; inserted_count < count; ++inserted_count)
+            {
+                if (transfers[inserted_count].kfile_ref == nullptr)
+                    continue;
+                auto inserted =
+                    ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfers[inserted_count].kfile_ref,
+                                                     LinuxFdRightsForKFile(transfers[inserted_count].kfile_ref));
+                if (!inserted.has_value())
+                    break;
+                handles[inserted_count] = inserted.value();
+            }
+
+            if (inserted_count != count)
+            {
+                for (u32 i = 0; i < inserted_count; ++i)
+                {
+                    if (handles[i] == ::duetos::ipc::kHandleInvalid)
+                        continue;
+                    auto detached = ::duetos::ipc::HandleTableDetach(destination->kobj_handles, handles[i],
+                                                                     ::duetos::ipc::KObjectType::File);
+                    KASSERT(detached.has_value() && detached.value() == transfers[i].kfile_ref, "proc/linux-fd",
+                            "table-import rollback lost KFile ownership");
+                }
+            }
+            else
+            {
+                // Handle publication can no longer fail. First remove default child rows
+                // absent from the source snapshot, then publish every imported identity
+                // (adopting each transfer's KFile, OFD, and DevPts refs).
+                for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
+                    if (!present[fd] && destination->linux_fds[fd].state != 0)
+                        LinuxFdClearSlotLocked(destination->linux_fds[fd]);
+                for (u32 i = 0; i < count; ++i)
+                {
+                    const u32 fd = transfers[i].source_fd;
+                    const bool cloexec = (transfers[i].snapshot.flags & Process::kLinuxFdFlagCloexec) != 0;
+                    KASSERT(
+                        LinuxFdPublishLocked(destination->linux_fds[fd], transfers[i].snapshot, handles[i], cloexec),
+                        "proc/linux-fd", "validated table-import slot became exhausted under lock");
+                    LinuxFdConsumeTransfer(&transfers[i]);
+                }
+                imported = true;
+            }
+        }
     }
 
-    // Handle publication can no longer fail. First remove default child rows
-    // absent from the source snapshot, then publish every imported identity.
-    for (u32 fd = 0; fd < kLinuxFdHardCap; ++fd)
-        if (!present[fd] && destination->linux_fds[fd].state != 0)
-            LinuxFdClearSlotLocked(destination->linux_fds[fd]);
-    for (u32 i = 0; i < count; ++i)
-    {
-        const u32 fd = transfers[i].source_fd;
-        const bool cloexec = (transfers[i].snapshot.flags & Process::kLinuxFdFlagCloexec) != 0;
-        KASSERT(LinuxFdPublishLocked(destination->linux_fds[fd], transfers[i].snapshot, handles[i], cloexec),
-                "proc/linux-fd", "validated table-import slot became exhausted under lock");
-        LinuxFdConsumeTransfer(&transfers[i]);
-    }
-    return true;
+    return imported;
 }
 
 i32 LinuxFdDuplicateLowest(Process* p, u32 oldfd, u32 lo, bool cloexec)
@@ -6107,7 +6976,8 @@ bool LinuxFdOpenDescription(Process* p, u32 fd, u64 initial_offset, u32 status_f
         u32 next_generation = 0;
         if (!LinuxFdNextGeneration(lf.generation, &next_generation))
             return false;
-        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size);
+        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size, lf.vfs_object,
+                                       lf.vfs_generation, linux_ofd::Fat32VolumeTag(lf));
         if (ofd == 0)
         {
             ofd_exhausted = true;
@@ -6156,14 +7026,70 @@ void LinuxFdSetOffset(Process* p, u32 fd, u64 offset)
             return;
         g_ofd_pool[lf.ofd - 1].offset = offset;
     }
-    // Keep the inline mirror in step for the TUs that still read
-    // `linux_fds[fd].offset` directly.
-    // GAP: syscall TUs that WRITE `linux_fds[fd].offset` inline (read,
-    // write, lseek, sendfile, splice) won't propagate to dup siblings
-    // until they migrate to LinuxFdSetOffset — revisit by porting
-    // those write sites to this accessor; the OFD is the source of
-    // truth, the inline field a per-fd cache.
+    // Keep the inline per-fd cache mirrored under `linux_fd_lock`. All Linux
+    // syscall TUs funnel offset reads/writes/advances through `LinuxFdIoGuard*`
+    // or `ProcessLinuxFdOffset*`, so the shared OFD is the single source of truth.
     lf.offset = offset;
+}
+
+bool LinuxFdAdvanceOffset(Process* p, u32 fd, u64 delta, u64* previous_out, u64* current_out)
+{
+    if (previous_out != nullptr)
+        *previous_out = 0;
+    if (current_out != nullptr)
+        *current_out = 0;
+    if (p == nullptr || fd >= 16)
+        return false;
+    sync::SpinLockGuard fd_guard(p->linux_fd_lock);
+    Process::LinuxFd& lf = p->linux_fds[fd];
+    if (lf.state == 0)
+        return false;
+    if (lf.ofd == 0)
+    {
+        if (delta > (~u64(0)) - lf.offset)
+            return false;
+        const u64 prev = lf.offset;
+        lf.offset += delta;
+        if (previous_out != nullptr)
+            *previous_out = prev;
+        if (current_out != nullptr)
+            *current_out = lf.offset;
+        return true;
+    }
+    u64 prev = 0;
+    u64 updated = 0;
+    {
+        sync::SpinLockGuard g(g_ofd_lock);
+        if (lf.ofd > kOfdPoolCap || g_ofd_pool[lf.ofd - 1].refcount == 0)
+            return false;
+        OpenFileDescription& desc = g_ofd_pool[lf.ofd - 1];
+        if (delta > (~u64(0)) - desc.offset)
+            return false;
+        prev = desc.offset;
+        desc.offset += delta;
+        updated = desc.offset;
+    }
+    lf.offset = updated;
+    if (previous_out != nullptr)
+        *previous_out = prev;
+    if (current_out != nullptr)
+        *current_out = updated;
+    return true;
+}
+
+u64 ProcessLinuxFdOffsetGet(const Process* p, u32 fd)
+{
+    return LinuxFdGetOffset(p, fd);
+}
+
+void ProcessLinuxFdOffsetSet(Process* p, u32 fd, u64 offset)
+{
+    LinuxFdSetOffset(p, fd, offset);
+}
+
+bool ProcessLinuxFdOffsetAdvance(Process* p, u32 fd, u64 delta, u64* previous_out, u64* current_out)
+{
+    return LinuxFdAdvanceOffset(p, fd, delta, previous_out, current_out);
 }
 
 u32 LinuxFdGetStatusFlags(const Process* p, u32 fd)
@@ -6332,11 +7258,18 @@ void LinuxFdSelfTest()
         core::Panic("proc/linux-fd", "self-test: Dup did not materialise an OFD on src");
     if (p->linux_fds[4].ofd != p->linux_fds[3].ofd)
         core::Panic("proc/linux-fd", "self-test: dup did not SHARE the open-file description");
-    LinuxFdSetOffset(p, 3, 0x1234);
-    if (LinuxFdGetOffset(p, 4) != 0x1234)
+    ProcessLinuxFdOffsetSet(p, 3, 0x1234);
+    if (ProcessLinuxFdOffsetGet(p, 4) != 0x1234)
         core::Panic("proc/linux-fd", "self-test: seek on fd 3 not visible through dup fd 4");
-    LinuxFdSetOffset(p, 4, 0x5678);
-    if (LinuxFdGetOffset(p, 3) != 0x5678)
+    u64 adv_prev = 0;
+    u64 adv_cur = 0;
+    if (!ProcessLinuxFdOffsetAdvance(p, 3, 0x100, &adv_prev, &adv_cur) || adv_prev != 0x1234 || adv_cur != 0x1334 ||
+        ProcessLinuxFdOffsetGet(p, 4) != 0x1334)
+        core::Panic("proc/linux-fd", "self-test: atomic advance on fd 3 not visible through dup fd 4");
+    if (ProcessLinuxFdOffsetAdvance(p, 3, ~u64(0), &adv_prev, &adv_cur) || ProcessLinuxFdOffsetGet(p, 4) != 0x1334)
+        core::Panic("proc/linux-fd", "self-test: offset advance overflow was not rejected");
+    ProcessLinuxFdOffsetSet(p, 4, 0x5678);
+    if (ProcessLinuxFdOffsetGet(p, 3) != 0x5678)
         core::Panic("proc/linux-fd", "self-test: seek on fd 4 not visible through fd 3");
     // Status flags share too.
     LinuxFdSetStatusFlags(p, 3, 0x0800 /*synthetic O_NONBLOCK-ish*/);
@@ -6389,7 +7322,7 @@ void LinuxFdSelfTest()
     // no-op on the empty slots it walks past.
     p->linux_fds[5].state = 5;
     p->linux_fds[5].first_cluster = 0xBBBB;
-    p->linux_fds[5].offset = 0x99;
+    ProcessLinuxFdOffsetSet(p, 5, 0x99);
     if (!LinuxFdDup(p, 5, 6))
         core::Panic("proc/linux-fd", "self-test: Dup(5, 6) failed");
     const u16 leaked_ofd = p->linux_fds[5].ofd;
@@ -6574,6 +7507,224 @@ void LinuxFdSelfTest()
     mm::KFree(q);
     mm::KFree(p);
     arch::SerialWrite("[proc] linux-fd-table self-test OK\n");
+}
+
+namespace
+{
+
+void VmapShrinkTailLocked(Process* proc, u64 arena_base, u64* bump_pages)
+{
+    sync::SpinLockAssertHeld(proc->vmap_lock);
+    for (;;)
+    {
+        if (*bump_pages == 0 || proc->vmap_free_count == 0)
+            return;
+        const u64 bump_end = arena_base + (*bump_pages) * mm::kPageSize;
+        bool shrunk = false;
+        for (u32 i = proc->vmap_free_count; i > 0; --i)
+        {
+            const u32 idx = i - 1;
+            const Process::VmapFreeRange& r = proc->vmap_free_ranges[idx];
+            if (r.base_va < arena_base || r.base_va >= bump_end)
+                continue;
+            const u64 r_end = r.base_va + r.pages * mm::kPageSize;
+            if (r_end == bump_end)
+            {
+                *bump_pages -= r.pages;
+                for (u32 j = idx; j + 1 < proc->vmap_free_count; ++j)
+                    proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j + 1];
+                --proc->vmap_free_count;
+                proc->vmap_free_ranges[proc->vmap_free_count] = Process::VmapFreeRange{};
+                shrunk = true;
+                break;
+            }
+            break;
+        }
+        if (!shrunk)
+            return;
+    }
+}
+
+void VmapFreePagesLocked(Process* proc, u64 base_va, u64 pages)
+{
+    sync::SpinLockAssertHeld(proc->vmap_lock);
+    if (pages == 0 || (base_va & (mm::kPageSize - 1)) != 0 || pages > (~u64(0)) / mm::kPageSize)
+        return;
+    const u64 bytes = pages * mm::kPageSize;
+    if (base_va > (~u64(0)) - bytes)
+        return;
+    const u64 end_va = base_va + bytes;
+
+    const u64 low_base = (proc->vmap_base != 0) ? proc->vmap_base : Process::kWin32VmapBase;
+    const u64 low_end = low_base + proc->vmap_pages_used * mm::kPageSize;
+    const u64 high_base = Process::kWin32VmapHighVa;
+    const u64 high_end = high_base + proc->vmap_high_pages_used * mm::kPageSize;
+
+    u64 arena_base = 0;
+    u64* bump_pages = nullptr;
+    if (base_va >= low_base && end_va <= low_end)
+    {
+        arena_base = low_base;
+        bump_pages = &proc->vmap_pages_used;
+    }
+    else if (base_va >= high_base && end_va <= high_end)
+    {
+        arena_base = high_base;
+        bump_pages = &proc->vmap_high_pages_used;
+    }
+    else
+    {
+        return;
+    }
+
+    u32 pos = 0;
+    while (pos < proc->vmap_free_count && proc->vmap_free_ranges[pos].base_va < base_va)
+        ++pos;
+
+    if (pos > 0)
+    {
+        const auto& prev = proc->vmap_free_ranges[pos - 1];
+        if (prev.base_va + prev.pages * mm::kPageSize > base_va)
+            return; // overlapping / double-free
+    }
+    if (pos < proc->vmap_free_count)
+    {
+        if (end_va > proc->vmap_free_ranges[pos].base_va)
+            return; // overlapping / double-free
+    }
+
+    const u64 bump_end = arena_base + (*bump_pages) * mm::kPageSize;
+    if (end_va == bump_end)
+    {
+        *bump_pages -= pages;
+        VmapShrinkTailLocked(proc, arena_base, bump_pages);
+        return;
+    }
+
+    const bool merge_prev =
+        (pos > 0) &&
+        (proc->vmap_free_ranges[pos - 1].base_va + proc->vmap_free_ranges[pos - 1].pages * mm::kPageSize == base_va);
+    const bool merge_next = (pos < proc->vmap_free_count) && (end_va == proc->vmap_free_ranges[pos].base_va);
+
+    if (merge_prev && merge_next)
+    {
+        proc->vmap_free_ranges[pos - 1].pages += pages + proc->vmap_free_ranges[pos].pages;
+        for (u32 j = pos; j + 1 < proc->vmap_free_count; ++j)
+            proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j + 1];
+        --proc->vmap_free_count;
+        proc->vmap_free_ranges[proc->vmap_free_count] = Process::VmapFreeRange{};
+    }
+    else if (merge_prev)
+    {
+        proc->vmap_free_ranges[pos - 1].pages += pages;
+    }
+    else if (merge_next)
+    {
+        proc->vmap_free_ranges[pos].base_va = base_va;
+        proc->vmap_free_ranges[pos].pages += pages;
+    }
+    else
+    {
+        if (proc->vmap_free_count >= Process::kWin32VmapFreeCap)
+            return;
+        for (u32 j = proc->vmap_free_count; j > pos; --j)
+            proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j - 1];
+        proc->vmap_free_ranges[pos] = Process::VmapFreeRange{base_va, pages};
+        ++proc->vmap_free_count;
+    }
+
+    VmapShrinkTailLocked(proc, arena_base, bump_pages);
+}
+
+} // namespace
+
+u64 VmapAllocPages(Process* proc, u64 pages, u64 alignment_pages, bool high_va)
+{
+    if (proc == nullptr || pages == 0)
+        return 0;
+    const u64 align_pages = (alignment_pages == 0) ? 1ULL : alignment_pages;
+    if ((align_pages & (align_pages - 1)) != 0 || align_pages > (~u64(0)) / mm::kPageSize)
+        return 0;
+    const u64 align_bytes = align_pages * mm::kPageSize;
+
+    sync::SpinLockGuard guard(proc->vmap_lock);
+    if (high_va && proc->user_is_pe32)
+        return 0;
+
+    const u64 arena_base =
+        high_va ? Process::kWin32VmapHighVa : ((proc->vmap_base != 0) ? proc->vmap_base : Process::kWin32VmapBase);
+    const u64 arena_cap = high_va ? Process::kWin32VmapHighCapPages : Process::kWin32VmapCapPages;
+    u64* const bump_pages = high_va ? &proc->vmap_high_pages_used : &proc->vmap_pages_used;
+    const u64 arena_end = arena_base + arena_cap * mm::kPageSize;
+    if (pages > arena_cap)
+        return 0;
+
+    // First-fit search through sorted coalesced free ranges in this arena.
+    for (u32 i = 0; i < proc->vmap_free_count; ++i)
+    {
+        Process::VmapFreeRange& r = proc->vmap_free_ranges[i];
+        if (r.base_va < arena_base || r.base_va >= arena_end)
+            continue;
+        if (r.base_va > (~u64(0)) - (align_bytes - 1))
+            continue;
+        const u64 aligned_va = (r.base_va + (align_bytes - 1)) & ~(align_bytes - 1);
+        const u64 prefix_pages = (aligned_va - r.base_va) / mm::kPageSize;
+        if (prefix_pages > r.pages || (r.pages - prefix_pages) < pages)
+            continue;
+        const u64 suffix_pages = r.pages - prefix_pages - pages;
+        if (prefix_pages > 0 && suffix_pages > 0 && proc->vmap_free_count >= Process::kWin32VmapFreeCap)
+            continue; // avoid dropping a split fragment when the table is full
+
+        if (prefix_pages == 0 && suffix_pages == 0)
+        {
+            for (u32 j = i; j + 1 < proc->vmap_free_count; ++j)
+                proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j + 1];
+            --proc->vmap_free_count;
+            proc->vmap_free_ranges[proc->vmap_free_count] = Process::VmapFreeRange{};
+        }
+        else if (prefix_pages == 0)
+        {
+            r.base_va = aligned_va + pages * mm::kPageSize;
+            r.pages = suffix_pages;
+        }
+        else if (suffix_pages == 0)
+        {
+            r.pages = prefix_pages;
+        }
+        else
+        {
+            for (u32 j = proc->vmap_free_count; j > i + 1; --j)
+                proc->vmap_free_ranges[j] = proc->vmap_free_ranges[j - 1];
+            ++proc->vmap_free_count;
+            proc->vmap_free_ranges[i].pages = prefix_pages;
+            proc->vmap_free_ranges[i + 1] = Process::VmapFreeRange{aligned_va + pages * mm::kPageSize, suffix_pages};
+        }
+        return aligned_va;
+    }
+
+    // Bump-cursor fallback.
+    const u64 used = *bump_pages;
+    if (used > arena_cap)
+        return 0;
+    const u64 align_rem = align_pages - 1;
+    if (used > (~u64(0)) - align_rem)
+        return 0;
+    const u64 aligned_used = (used + align_rem) & ~align_rem;
+    if (aligned_used > arena_cap || pages > arena_cap - aligned_used)
+        return 0;
+
+    *bump_pages = aligned_used + pages;
+    if (aligned_used > used)
+        VmapFreePagesLocked(proc, arena_base + used * mm::kPageSize, aligned_used - used);
+    return arena_base + aligned_used * mm::kPageSize;
+}
+
+void VmapFreePages(Process* proc, u64 base_va, u64 pages)
+{
+    if (proc == nullptr)
+        return;
+    sync::SpinLockGuard guard(proc->vmap_lock);
+    VmapFreePagesLocked(proc, base_va, pages);
 }
 
 } // namespace duetos::core

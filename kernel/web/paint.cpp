@@ -24,6 +24,58 @@ using duetos::drivers::video::Font8x8Lookup;
 using duetos::drivers::video::kGlyphHeight;
 using duetos::drivers::video::kGlyphWidth;
 
+// Half-open canvas-space clip rectangle `[x0, x1) x [y0, y1)`, always clamped
+// within `[0, cw] x [0, ch]`.
+struct ClipBox
+{
+    i32 x0 = 0;
+    i32 y0 = 0;
+    i32 x1 = 0;
+    i32 y1 = 0;
+
+    bool Empty() const { return x0 >= x1 || y0 >= y1; }
+};
+
+ClipBox ComputeItemClip(const DisplayItem& it, u32 cw, u32 ch, i32 scrollY)
+{
+    const i64 maxW = (cw > 0x7FFFFFFFu) ? 0x7FFFFFFFll : static_cast<i64>(cw);
+    const i64 maxH = (ch > 0x7FFFFFFFu) ? 0x7FFFFFFFll : static_cast<i64>(ch);
+    i64 x0 = 0;
+    i64 y0 = 0;
+    i64 x1 = maxW;
+    i64 y1 = maxH;
+    if (it.hasClip)
+    {
+        const i64 cx0 = static_cast<i64>(it.clipRect.x);
+        const i64 cy0 = static_cast<i64>(it.clipRect.y) - static_cast<i64>(scrollY);
+        const i64 cw64 = (it.clipRect.w > 0) ? static_cast<i64>(it.clipRect.w) : 0;
+        const i64 ch64 = (it.clipRect.h > 0) ? static_cast<i64>(it.clipRect.h) : 0;
+        const i64 cx1 = cx0 + cw64;
+        const i64 cy1 = cy0 + ch64;
+        if (cx0 > x0)
+        {
+            x0 = cx0;
+        }
+        if (cy0 > y0)
+        {
+            y0 = cy0;
+        }
+        if (cx1 < x1)
+        {
+            x1 = cx1;
+        }
+        if (cy1 < y1)
+        {
+            y1 = cy1;
+        }
+    }
+    if (x0 >= x1 || y0 >= y1)
+    {
+        return ClipBox{0, 0, 0, 0};
+    }
+    return ClipBox{static_cast<i32>(x0), static_cast<i32>(y0), static_cast<i32>(x1), static_cast<i32>(y1)};
+}
+
 // One canvas pixel = 4 bytes R,G,B,A. Write `c` over the pixel at
 // (x, y), alpha-blending source-over when c.a < 255. Out-of-bounds
 // coordinates are silently dropped (this is the clip).
@@ -56,58 +108,150 @@ void BlendPixel(u8* canvas, u32 cw, u32 ch, i32 x, i32 y, const Color& c)
     p[3] = static_cast<u8>(a + (p[3] * ia + 127u) / 255u);
 }
 
-// Fill the (already scroll-adjusted, clip happens per-pixel) rect.
-void FillRectCmd(u8* canvas, u32 cw, u32 ch, i32 x, i32 y, i32 w, i32 h, const Color& c)
+// Fill the rect strictly clamped to `clip` (using 64-bit bounds so huge
+// off-canvas rects never hang or overflow).
+void FillRectCmd(u8* canvas, u32 cw, u32 ch, i64 x, i64 y, i64 w, i64 h, const Color& c, const ClipBox& clip)
 {
-    if (w <= 0 || h <= 0 || c.a == 0)
+    if (w <= 0 || h <= 0 || c.a == 0 || clip.Empty())
     {
         return;
     }
-    for (i32 yy = 0; yy < h; ++yy)
+    const i64 rx0 = (x > static_cast<i64>(clip.x0)) ? x : static_cast<i64>(clip.x0);
+    const i64 ry0 = (y > static_cast<i64>(clip.y0)) ? y : static_cast<i64>(clip.y0);
+    const i64 rx1 = (x + w < static_cast<i64>(clip.x1)) ? (x + w) : static_cast<i64>(clip.x1);
+    const i64 ry1 = (y + h < static_cast<i64>(clip.y1)) ? (y + h) : static_cast<i64>(clip.y1);
+    if (rx0 >= rx1 || ry0 >= ry1)
     {
-        for (i32 xx = 0; xx < w; ++xx)
+        return;
+    }
+    for (i64 yy = ry0; yy < ry1; ++yy)
+    {
+        for (i64 xx = rx0; xx < rx1; ++xx)
         {
-            BlendPixel(canvas, cw, ch, x + xx, y + yy, c);
+            BlendPixel(canvas, cw, ch, static_cast<i32>(xx), static_cast<i32>(yy), c);
         }
     }
 }
 
-// Uniform stroke on all four edges of {x,y,w,h} at `bw` px (mirrors the
-// layout subset's single-width-all-edges border).
-void BorderCmd(u8* canvas, u32 cw, u32 ch, i32 x, i32 y, i32 w, i32 h, i32 bw, const Color& c)
+// Draw per-edge borders (`borderTopW..LeftW` + `borderTopColor..LeftColor`),
+// falling back to uniform `borderWidth` + `color` when all four per-edge widths
+// are 0 (backward compatibility for manually constructed DisplayItems).
+void BorderCmd(u8* canvas, u32 cw, u32 ch, i64 x, i64 y, const DisplayItem& it, const ClipBox& clip)
 {
-    if (bw <= 0 || w <= 0 || h <= 0 || c.a == 0)
+    const i64 w = static_cast<i64>(it.rect.w);
+    const i64 h = static_cast<i64>(it.rect.h);
+    if (w <= 0 || h <= 0 || clip.Empty())
     {
         return;
     }
-    if (bw > w)
+    const bool hasPerEdge = (it.borderTopW > 0 || it.borderRightW > 0 || it.borderBottomW > 0 || it.borderLeftW > 0);
+    i64 tw = 0;
+    i64 rw = 0;
+    i64 bw = 0;
+    i64 lw = 0;
+    Color tc = it.color;
+    Color rc = it.color;
+    Color bc = it.color;
+    Color lc = it.color;
+    if (hasPerEdge)
     {
-        bw = w;
+        tw = (it.borderTopW > 0) ? static_cast<i64>(it.borderTopW) : 0;
+        rw = (it.borderRightW > 0) ? static_cast<i64>(it.borderRightW) : 0;
+        bw = (it.borderBottomW > 0) ? static_cast<i64>(it.borderBottomW) : 0;
+        lw = (it.borderLeftW > 0) ? static_cast<i64>(it.borderLeftW) : 0;
+        tc = it.borderTopColor;
+        rc = it.borderRightColor;
+        bc = it.borderBottomColor;
+        lc = it.borderLeftColor;
+    }
+    else
+    {
+        if (it.borderWidth <= 0 || it.color.a == 0)
+        {
+            return;
+        }
+        tw = rw = bw = lw = static_cast<i64>(it.borderWidth);
+    }
+    if (tw > h)
+    {
+        tw = h;
     }
     if (bw > h)
     {
         bw = h;
     }
-    FillRectCmd(canvas, cw, ch, x, y, w, bw, c);          // top
-    FillRectCmd(canvas, cw, ch, x, y + h - bw, w, bw, c); // bottom
-    FillRectCmd(canvas, cw, ch, x, y, bw, h, c);          // left
-    FillRectCmd(canvas, cw, ch, x + w - bw, y, bw, h, c); // right
+    if (lw > w)
+    {
+        lw = w;
+    }
+    if (rw > w)
+    {
+        rw = w;
+    }
+
+    if (tw > 0)
+    {
+        FillRectCmd(canvas, cw, ch, x, y, w, tw, tc, clip);
+    }
+    if (bw > 0)
+    {
+        FillRectCmd(canvas, cw, ch, x, y + h - bw, w, bw, bc, clip);
+    }
+    // Paint left/right edges between top and bottom borders (avoiding corner
+    // overdraw/double-blending while covering full height when top/bottom are 0).
+    const i64 sideY = y + tw;
+    const i64 sideH = (h > tw + bw) ? (h - tw - bw) : 0;
+    if (sideH > 0)
+    {
+        if (lw > 0)
+        {
+            FillRectCmd(canvas, cw, ch, x, sideY, lw, sideH, lc, clip);
+        }
+        if (rw > 0)
+        {
+            FillRectCmd(canvas, cw, ch, x + w - rw, sideY, rw, sideH, rc, clip);
+        }
+    }
+    else
+    {
+        if (lw > 0)
+        {
+            FillRectCmd(canvas, cw, ch, x, y, lw, h, lc, clip);
+        }
+        if (rw > 0)
+        {
+            FillRectCmd(canvas, cw, ch, x + w - rw, y, rw, h, rc, clip);
+        }
+    }
 }
 
-// Render one 8x8 source glyph scaled into a cellW x cellH box at
-// (px, py). Each lit source bit becomes a (cellW/8 x cellH/8) block via
-// integer nearest-neighbour sampling, so non-multiple sizes still draw.
-// `bold` smears each lit pixel one column right.
-void DrawGlyph(u8* canvas, u32 cw, u32 ch, i32 px, i32 py, char gc, i32 cellW, i32 cellH, const Color& color, bool bold)
+// Render one 8x8 source glyph scaled into a cellW x cellH box at (px, py),
+// clamped to `clip`. `bold` smears each lit pixel one column right.
+void DrawGlyph(u8* canvas, u32 cw, u32 ch, i64 px, i64 py, char gc, i32 cellW, i32 cellH, const Color& color, bool bold,
+               const ClipBox& clip)
 {
-    const u8* glyph = Font8x8Lookup(gc);
-    for (i32 dy = 0; dy < cellH; ++dy)
+    if (cellW <= 0 || cellH <= 0 || color.a == 0 || clip.Empty())
     {
-        const u32 srcRow = (static_cast<u32>(dy) * kGlyphHeight) / static_cast<u32>(cellH);
+        return;
+    }
+    const i64 x0 = (px > static_cast<i64>(clip.x0)) ? px : static_cast<i64>(clip.x0);
+    const i64 y0 = (py > static_cast<i64>(clip.y0)) ? py : static_cast<i64>(clip.y0);
+    const i64 x1 = (px + cellW < static_cast<i64>(clip.x1)) ? (px + cellW) : static_cast<i64>(clip.x1);
+    const i64 y1 = (py + cellH < static_cast<i64>(clip.y1)) ? (py + cellH) : static_cast<i64>(clip.y1);
+    if (x0 >= x1 || y0 >= y1)
+    {
+        return;
+    }
+    const u8* glyph = Font8x8Lookup(gc);
+    for (i64 yy = y0; yy < y1; ++yy)
+    {
+        const u32 dy = static_cast<u32>(yy - py);
+        const u32 srcRow = (dy * kGlyphHeight) / static_cast<u32>(cellH);
         const u8 bits = glyph[srcRow];
-        for (i32 dx = 0; dx < cellW; ++dx)
+        for (i64 xx = x0; xx < x1; ++xx)
         {
-            const u32 srcCol = (static_cast<u32>(dx) * kGlyphWidth) / static_cast<u32>(cellW);
+            const u32 dx = static_cast<u32>(xx - px);
+            const u32 srcCol = (dx * kGlyphWidth) / static_cast<u32>(cellW);
             bool on = (bits & (0x80u >> srcCol)) != 0;
             if (!on && bold && srcCol > 0)
             {
@@ -116,84 +260,121 @@ void DrawGlyph(u8* canvas, u32 cw, u32 ch, i32 px, i32 py, char gc, i32 cellW, i
             }
             if (on)
             {
-                BlendPixel(canvas, cw, ch, px + dx, py + dy, color);
+                BlendPixel(canvas, cw, ch, static_cast<i32>(xx), static_cast<i32>(yy), color);
             }
         }
     }
 }
 
-// Draw a run of monospace glyphs starting at (x, y). The run's font
-// size scales the base cell; runs advance by the scaled cell width.
-void TextRunCmd(u8* canvas, u32 cw, u32 ch, i32 x, i32 y, const DisplayItem& it, const PaintMetrics& m)
+// Draw a run of monospace glyphs starting at (x, y), clipped to `clip`.
+void TextRunCmd(u8* canvas, u32 cw, u32 ch, i64 x, i64 y, const DisplayItem& it, const PaintMetrics& m,
+                const ClipBox& clip)
 {
-    if (it.text == nullptr || it.textLen == 0)
+    if (it.text == nullptr || it.textLen == 0 || clip.Empty())
     {
         return;
     }
-    const i32 base = (m.baseFontPx > 0) ? m.baseFontPx : 16;
-    i32 cellW = (m.glyphW * it.fontPx) / base;
-    i32 cellH = (m.glyphH * it.fontPx) / base;
-    if (cellW < 1)
+    const i64 base = (m.baseFontPx > 0) ? static_cast<i64>(m.baseFontPx) : 16;
+    const i64 fp = (it.fontPx > 0) ? static_cast<i64>(it.fontPx) : 16;
+    i64 cellW64 = (static_cast<i64>(m.glyphW) * fp) / base;
+    i64 cellH64 = (static_cast<i64>(m.glyphH) * fp) / base;
+    if (cellW64 < 1)
     {
-        cellW = 1;
+        cellW64 = 1;
     }
-    if (cellH < 1)
+    if (cellH64 < 1)
     {
-        cellH = 1;
+        cellH64 = 1;
     }
-    i32 cx = x;
+    if (cellW64 > 10000)
+    {
+        cellW64 = 10000;
+    }
+    if (cellH64 > 10000)
+    {
+        cellH64 = 10000;
+    }
+    const i32 cellW = static_cast<i32>(cellW64);
+    const i32 cellH = static_cast<i32>(cellH64);
+    if (y >= static_cast<i64>(clip.y1) || y + cellH <= static_cast<i64>(clip.y0))
+    {
+        return;
+    }
+    i64 cx = x;
     for (u32 i = 0; i < it.textLen; ++i)
     {
-        // Whole-cell clip: skip cells entirely off either horizontal edge.
-        if (cx + cellW > 0 && cx < static_cast<i32>(cw))
+        if (cx >= static_cast<i64>(clip.x1))
         {
-            DrawGlyph(canvas, cw, ch, cx, y, it.text[i], cellW, cellH, it.color, it.bold);
+            break; // rest of the run is past the right clip edge
+        }
+        if (cx + cellW > static_cast<i64>(clip.x0))
+        {
+            DrawGlyph(canvas, cw, ch, cx, y, it.text[i], cellW, cellH, it.color, it.bold, clip);
         }
         cx += cellW;
-        if (cx >= static_cast<i32>(cw))
-        {
-            break; // rest of the run is off the right edge
-        }
     }
 }
 
-// Blit a decoded image into {x,y,w,h} with nearest-neighbour scaling.
-// Source is RGBA8888 (R,G,B,A); alpha is honoured via BlendPixel.
-void ImageBlit(u8* canvas, u32 cw, u32 ch, i32 x, i32 y, i32 w, i32 h, const PaintImage& img)
+// Blit a decoded image into {x,y,w,h} with nearest-neighbour scaling, clamped
+// to `clip`. Source is RGBA8888 (R,G,B,A); alpha is honoured via BlendPixel.
+void ImageBlit(u8* canvas, u32 cw, u32 ch, i64 x, i64 y, i64 w, i64 h, const PaintImage& img, const ClipBox& clip)
 {
-    if (img.rgba == nullptr || img.w == 0 || img.h == 0 || w <= 0 || h <= 0)
+    if (img.rgba == nullptr || img.w == 0 || img.h == 0 || w <= 0 || h <= 0 || clip.Empty())
     {
         return;
     }
-    for (i32 dy = 0; dy < h; ++dy)
+    const i64 rx0 = (x > static_cast<i64>(clip.x0)) ? x : static_cast<i64>(clip.x0);
+    const i64 ry0 = (y > static_cast<i64>(clip.y0)) ? y : static_cast<i64>(clip.y0);
+    const i64 rx1 = (x + w < static_cast<i64>(clip.x1)) ? (x + w) : static_cast<i64>(clip.x1);
+    const i64 ry1 = (y + h < static_cast<i64>(clip.y1)) ? (y + h) : static_cast<i64>(clip.y1);
+    if (rx0 >= rx1 || ry0 >= ry1)
     {
-        const u32 sy = (static_cast<u32>(dy) * img.h) / static_cast<u32>(h);
-        for (i32 dx = 0; dx < w; ++dx)
+        return;
+    }
+    for (i64 yy = ry0; yy < ry1; ++yy)
+    {
+        const u64 dy = static_cast<u64>(yy - y);
+        const u32 sy = static_cast<u32>((dy * static_cast<u64>(img.h)) / static_cast<u64>(h));
+        for (i64 xx = rx0; xx < rx1; ++xx)
         {
-            const u32 sx = (static_cast<u32>(dx) * img.w) / static_cast<u32>(w);
+            const u64 dx = static_cast<u64>(xx - x);
+            const u32 sx = static_cast<u32>((dx * static_cast<u64>(img.w)) / static_cast<u64>(w));
             const u8* sp = img.rgba + (sy * img.w + sx) * 4u;
             const Color c{sp[0], sp[1], sp[2], sp[3]};
-            BlendPixel(canvas, cw, ch, x + dx, y + dy, c);
+            BlendPixel(canvas, cw, ch, static_cast<i32>(xx), static_cast<i32>(yy), c);
         }
     }
 }
 
 // Placeholder for an <img> with no usable image: a light-gray box with
-// a 1px border + a diagonal so it reads as "missing image".
-void ImagePlaceholder(u8* canvas, u32 cw, u32 ch, i32 x, i32 y, i32 w, i32 h)
+// a 1px border + a diagonal, clamped to `clip`.
+void ImagePlaceholder(u8* canvas, u32 cw, u32 ch, i64 x, i64 y, i64 w, i64 h, const ClipBox& clip)
 {
-    if (w <= 0 || h <= 0)
+    if (w <= 0 || h <= 0 || clip.Empty())
     {
         return;
     }
-    FillRectCmd(canvas, cw, ch, x, y, w, h, Color{0xE0, 0xE0, 0xE0, 255});
-    BorderCmd(canvas, cw, ch, x, y, w, h, 1, Color{0x80, 0x80, 0x80, 255});
-    const i32 steps = (w < h) ? w : h;
-    for (i32 i = 0; i < steps; ++i)
+    FillRectCmd(canvas, cw, ch, x, y, w, h, Color{0xE0, 0xE0, 0xE0, 255}, clip);
+    DisplayItem borderIt{};
+    borderIt.cmd = DisplayCmd::Border;
+    borderIt.rect = Rect{0, 0, (w > 0x7FFFFFFFll ? 0x7FFFFFFF : static_cast<i32>(w)),
+                         (h > 0x7FFFFFFFll ? 0x7FFFFFFF : static_cast<i32>(h))};
+    borderIt.borderWidth = 1;
+    borderIt.color = Color{0x80, 0x80, 0x80, 255};
+    BorderCmd(canvas, cw, ch, x, y, borderIt, clip);
+
+    // Clamp diagonal iteration strictly to visible horizontal span.
+    const i64 rx0 = (x > static_cast<i64>(clip.x0)) ? x : static_cast<i64>(clip.x0);
+    const i64 rx1 = (x + w < static_cast<i64>(clip.x1)) ? (x + w) : static_cast<i64>(clip.x1);
+    for (i64 xx = rx0; xx < rx1; ++xx)
     {
-        const i32 dx = (i * (w - 1)) / (steps > 1 ? steps - 1 : 1);
-        const i32 dy = (i * (h - 1)) / (steps > 1 ? steps - 1 : 1);
-        BlendPixel(canvas, cw, ch, x + dx, y + dy, Color{0x80, 0x80, 0x80, 255});
+        const i64 dx = xx - x;
+        const i64 dy = (w > 1) ? ((dx * (h - 1)) / (w - 1)) : 0;
+        const i64 yy = y + dy;
+        if (yy >= static_cast<i64>(clip.y0) && yy < static_cast<i64>(clip.y1))
+        {
+            BlendPixel(canvas, cw, ch, static_cast<i32>(xx), static_cast<i32>(yy), Color{0x80, 0x80, 0x80, 255});
+        }
     }
 }
 
@@ -209,18 +390,23 @@ void PaintToCanvas(const DisplayList& dl, u8* canvas, u32 cw, u32 ch, i32 scroll
     for (u32 i = 0; i < dl.count; ++i)
     {
         const DisplayItem& it = dl.items[i];
-        const i32 x = it.rect.x;
-        const i32 y = it.rect.y - scrollY;
+        const ClipBox clip = ComputeItemClip(it, cw, ch, scrollY);
+        if (clip.Empty())
+        {
+            continue;
+        }
+        const i64 x = static_cast<i64>(it.rect.x);
+        const i64 y = static_cast<i64>(it.rect.y) - static_cast<i64>(scrollY);
         switch (it.cmd)
         {
         case DisplayCmd::FillRect:
-            FillRectCmd(canvas, cw, ch, x, y, it.rect.w, it.rect.h, it.color);
+            FillRectCmd(canvas, cw, ch, x, y, static_cast<i64>(it.rect.w), static_cast<i64>(it.rect.h), it.color, clip);
             break;
         case DisplayCmd::Border:
-            BorderCmd(canvas, cw, ch, x, y, it.rect.w, it.rect.h, it.borderWidth, it.color);
+            BorderCmd(canvas, cw, ch, x, y, it, clip);
             break;
         case DisplayCmd::TextRun:
-            TextRunCmd(canvas, cw, ch, x, y, it, metrics);
+            TextRunCmd(canvas, cw, ch, x, y, it, metrics, clip);
             break;
         case DisplayCmd::ImageBox:
         {
@@ -231,11 +417,11 @@ void PaintToCanvas(const DisplayList& dl, u8* canvas, u32 cw, u32 ch, i32 scroll
             }
             if (img.rgba != nullptr)
             {
-                ImageBlit(canvas, cw, ch, x, y, it.rect.w, it.rect.h, img);
+                ImageBlit(canvas, cw, ch, x, y, static_cast<i64>(it.rect.w), static_cast<i64>(it.rect.h), img, clip);
             }
             else
             {
-                ImagePlaceholder(canvas, cw, ch, x, y, it.rect.w, it.rect.h);
+                ImagePlaceholder(canvas, cw, ch, x, y, static_cast<i64>(it.rect.w), static_cast<i64>(it.rect.h), clip);
             }
             break;
         }

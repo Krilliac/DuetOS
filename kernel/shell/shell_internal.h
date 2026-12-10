@@ -367,11 +367,12 @@ void CmdFattrunc(u32 argc, char** argv);
 void CmdFatmkdir(u32 argc, char** argv);
 void CmdFatrmdir(u32 argc, char** argv);
 
-// A/B boot-slot administration (shell_bootslot.cpp). slotinfo is
-// read-only; bootslot mutates the state file on the ESP and gates
-// behind RequireAdmin.
+// A/B boot-slot & signed system-updater administration (shell_bootslot.cpp).
+// slotinfo + `update status` are read-only; mutating bootslot/update verbs
+// persist to the ESP and gate behind RequireAdmin.
 void CmdSlotinfo();
 void CmdBootslot(u32 argc, char** argv);
+void CmdUpdate(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
 // Hardware introspection commands (shell_hardware.cpp). Direct
@@ -434,6 +435,14 @@ void CmdNic();
 void CmdIfconfig();
 void CmdArp();
 void CmdIpv4();
+void CmdNetIpv6(const char* args);
+void CmdIpv6(u32 argc, char** argv);
+void CmdNetNfs(const char* args);
+void CmdNetNfs(u32 argc, char** argv);
+void CmdNetPrint(const char* args);
+void CmdNetPrint(u32 argc, char** argv);
+void CmdCheckpoint(u32 argc, char** argv);
+void CmdLivepatch(u32 argc, char** argv);
 void CmdDhcp(u32 argc, char** argv);
 void CmdRoute(u32 argc, char** argv);
 void CmdNetscan();

@@ -69,6 +69,7 @@ bool HdaJackInventoryRecord(u8 codec_slot, u8 pin_node, u32 config_default_raw)
         g_inv.records[existing].config = HdaDecodePinConfigDefault(config_default_raw);
         g_inv.records[existing].jack_present_known = false;
         g_inv.records[existing].jack_present = false;
+        g_inv.records[existing].pin_caps = 0;
         duetos::sync::SpinLockRelease(g_inv_lock, flags);
         return true;
     }
@@ -83,6 +84,7 @@ bool HdaJackInventoryRecord(u8 codec_slot, u8 pin_node, u32 config_default_raw)
         g_inv.records[i].config = HdaDecodePinConfigDefault(config_default_raw);
         g_inv.records[i].jack_present_known = false;
         g_inv.records[i].jack_present = false;
+        g_inv.records[i].pin_caps = 0;
         ++g_inv.count;
         duetos::sync::SpinLockRelease(g_inv_lock, flags);
         return true;
@@ -97,6 +99,15 @@ bool HdaJackInventoryRecord(u8 codec_slot, u8 pin_node, u32 config_default_raw)
     // worth a one-time warn pointing at the offending codec.
     KLOG_ONCE_WARN_V("drivers/audio/hda", "jack inventory full — pin registration dropped (codec)", codec_slot);
     return false;
+}
+
+void HdaJackInventoryStampPinCaps(u8 codec_slot, u8 pin_node, u32 pin_caps)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_inv_lock);
+    const i32 idx = FindIndex(codec_slot, pin_node);
+    if (idx >= 0)
+        g_inv.records[static_cast<u32>(idx)].pin_caps = pin_caps;
+    duetos::sync::SpinLockRelease(g_inv_lock, flags);
 }
 
 void HdaJackInventoryStampPresence(u8 codec_slot, u8 pin_node, u32 pin_sense_response)
@@ -136,6 +147,22 @@ bool HdaJackInventoryRead(u32 index, HdaJackRecord* out)
             return true;
         }
         ++logical;
+    }
+    duetos::sync::SpinLockRelease(g_inv_lock, flags);
+    return false;
+}
+
+bool HdaJackInventoryFindByCodecPin(u8 codec_slot, u8 pin_node, HdaJackRecord* out)
+{
+    if (out == nullptr)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_inv_lock);
+    const i32 idx = FindIndex(codec_slot, pin_node);
+    if (idx >= 0)
+    {
+        *out = g_inv.records[static_cast<u32>(idx)];
+        duetos::sync::SpinLockRelease(g_inv_lock, flags);
+        return true;
     }
     duetos::sync::SpinLockRelease(g_inv_lock, flags);
     return false;
@@ -212,6 +239,13 @@ void HdaJackInventorySelfTest()
     EqU64(pin, 0x15, "find speaker pin");
 
     EqU64(u64(HdaJackInventoryFindByDevice(HdaDefaultDevice::HpOut, &codec, &pin) ? 1 : 0), 0, "no hp pin");
+
+    // Stamp pin caps and verify lookup by (codec, pin).
+    HdaJackInventoryStampPinCaps(0, 0x15, 0x00010014u);
+    HdaJackRecord by_pin{};
+    EqU64(u64(HdaJackInventoryFindByCodecPin(0, 0x15, &by_pin) ? 1 : 0), 1, "find by codec/pin");
+    EqU64(by_pin.pin_caps, 0x00010014u, "pin_caps roundtrip");
+    EqU64(u64(HdaJackInventoryFindByCodecPin(0, 0x7F, &by_pin) ? 1 : 0), 0, "missing codec/pin");
 
     // Stamp presence on the line-out and verify accessor.
     HdaJackInventoryStampPresence(0, 0x14, /*GET_PIN_SENSE=*/0x80000000u);

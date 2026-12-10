@@ -43,6 +43,10 @@ BOOL __stdcall PostMessageA(HWND h, UINT msg, WPARAM w, LPARAM l);
 int __stdcall GetWindowTextA(HWND h, char* buf, int len);
 int __stdcall GetWindowTextW(HWND h, wchar_t16* buf, int len);
 INT __stdcall GetSystemMetrics(int index);
+HWND __stdcall GetCapture(void);
+BOOL __stdcall ReleaseCapture(void);
+HWND __stdcall GetFocus(void);
+HWND __stdcall SetFocus(HWND h);
 
 /* Button control messages / states (winuser.h). */
 #define BM_GETCHECK 0x00F0
@@ -218,6 +222,7 @@ typedef INT(__stdcall* DLGPROC32)(HWND, UINT, WPARAM, LPARAM);
 #define DLG32_DS_CENTER 0x0800u
 #define DLG32_WM_INITDIALOG 0x0110u
 #define DLG32_WM_CLOSE 0x0010u
+#define DLG32_WM_TIMER 0x0113u
 typedef struct
 {
     const unsigned char* p;
@@ -565,7 +570,14 @@ static HWND dlg32_create(const void* raw, unsigned size, HWND parent, DLGPROC32 
             (void)DestroyWindow(hwnd);
             return 0;
         }
-        if (m.hwnd == hwnd && proc)
+        if (m.message == DLG32_WM_TIMER && m.lParam != 0)
+        {
+            /* A timer armed with a TIMERPROC: the pump put the callback
+             * in lParam, and DispatchMessage calls it in place of the
+             * dialog procedure, as it does in any other message loop. */
+            (void)DispatchMessageA(&m);
+        }
+        else if (m.hwnd == hwnd && proc)
         {
             if (!proc(hwnd, m.message, m.wParam, m.lParam))
                 (void)DefWindowProcA(hwnd, m.message, m.wParam, m.lParam);
@@ -656,21 +668,38 @@ __declspec(dllexport) BOOL __stdcall EndDialog(HWND h, INT r)
  * Enabled state
  * ------------------------------------------------------------------ */
 
-/* GAP: the flag round-trips exactly, and EnableWindow fires the
- * WM_ENABLE the Win32 contract promises, but the compositor does not
- * consult it — a disabled window still receives mouse and keyboard
- * messages. Dialog code that greys a control and later re-reads its
- * own state works; code that relies on the input block does not.
- * Closing this needs an enabled bit in the kernel's window record and
- * a check in the input router. */
+/* The enabled state is the window's WS_DISABLED style bit
+ * (user32_record_enabled / _set_enabled), and it is enforced: the pump
+ * never hands mouse or keyboard input to a disabled window (see
+ * user32_input_route in user32_32_util.c -- mouse input goes to the
+ * first enabled ancestor instead, keyboard input is dropped). That
+ * covers every message loop in the process, including the modal
+ * dialog loop above, because both sit on GetMessage / PeekMessage.
+ *
+ * Disabling follows the Win32 sequence: WM_CANCELMODE first so the
+ * window can abandon a drag or menu, then the state change, then
+ * WM_ENABLE. A window being disabled gives up the mouse capture and
+ * the keyboard focus, since it can no longer receive either. A call
+ * that does not change the state sends nothing. */
+#define DLG32_WM_ENABLE 0x000A
+#define DLG32_WM_CANCELMODE 0x001F
+
 __declspec(dllexport) BOOL __stdcall EnableWindow(HWND h, BOOL enable)
 {
     const int was = user32_record_enabled(h);
-    user32_record_set_enabled(h, enable ? 1 : 0);
-    if (was != (enable ? 1 : 0))
+    const int now = enable ? 1 : 0;
+    if (was != now)
     {
-        /* WM_ENABLE = 0x000A, wParam = new enabled state. */
-        (void)SendMessageA(h, 0x000A, (WPARAM)(enable ? 1u : 0u), 0);
+        if (!now)
+        {
+            (void)SendMessageA(h, DLG32_WM_CANCELMODE, 0, 0);
+            if (GetCapture() == h)
+                (void)ReleaseCapture();
+        }
+        user32_record_set_enabled(h, now);
+        if (!now && GetFocus() == h)
+            (void)SetFocus((HWND)0);
+        (void)SendMessageA(h, DLG32_WM_ENABLE, (WPARAM)(unsigned)now, 0);
     }
     /* Win32 returns non-zero iff the window was PREVIOUSLY disabled. */
     return was ? 0 : 1;
@@ -705,101 +734,383 @@ __declspec(dllexport) BOOL __stdcall PostThreadMessageW(DWORD tid, UINT msg, WPA
  * System parameters
  * ------------------------------------------------------------------ */
 
-#define SPI_GETWORKAREA 0x0030
 #define SM_CXSCREEN 0
 #define SM_CYSCREEN 1
 
-/* SPI_GETWORKAREA is answerable: the compositor has no reserved
- * taskbar strip, so the work area IS the screen, and both extents
- * come from the same SYS_WIN_GET_METRIC the caller could have asked
- * GetSystemMetrics for.
+/* The action set, the structure layouts (NONCLIENTMETRICS, ICONMETRICS,
+ * LOGFONT, ...) and the preference model are shared with the PE32+
+ * DLL: ../user32/user32_spi_core.h. The per-process store and its
+ * registry persistence (HKCU\Control Panel\Desktop) are in
+ * ../user32/user32_spi_store.h. Fonts are described, not realized: the
+ * LOGFONTs name the UI face and size the desktop is configured for.
  *
- * GAP: every other SPI_* action reports failure. The ones callers ask
- * for most (SPI_GETNONCLIENTMETRICS, SPI_GETICONTITLELOGFONT) want
- * LOGFONT data, which needs a font pipeline that does not exist; the
- * rest describe desktop preferences DuetOS does not model. Reporting
- * failure lets a caller fall back to its own defaults, which is
- * strictly better than handing it a zeroed LOGFONT it would then try
- * to render with. */
+ * The work area is the whole screen: the compositor does not report a
+ * reserved strip to user mode. */
+#include "../user32/user32_spi_store.h"
+
+/* The six-argument syscall itself lives in user32_32_misc.c
+ * (user32_32_registry_call): it needs EBP, which this file's hosted
+ * unit test -- built without frame-pointer omission -- cannot spare. */
+static int user32_spi_reg(unsigned op, user32_spi_word a1, user32_spi_word a2, user32_spi_word a3, user32_spi_word a4,
+                          user32_spi_word a5)
+{
+    return user32_32_registry_call(op, (unsigned)a1, (unsigned)a2, (unsigned)a3, (unsigned)a4, (unsigned)a5);
+}
+
+static void user32_spi_env(User32SpiEnv* env)
+{
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0)
+        w = 1024;
+    if (h <= 0)
+        h = 768;
+    env->screen_w = w;
+    env->screen_h = h;
+    env->work_left = 0;
+    env->work_top = 0;
+    env->work_right = w;
+    env->work_bottom = h;
+    env->ptr_size = (unsigned)sizeof(void*);
+}
+
 __declspec(dllexport) BOOL __stdcall SystemParametersInfoA(UINT action, UINT param, void* data, UINT winini)
 {
-    (void)param;
-    (void)winini;
-    if (action == SPI_GETWORKAREA)
-    {
-        if (!data)
-            return 0;
-        struct user32_rect* r = (struct user32_rect*)data;
-        r->left = 0;
-        r->top = 0;
-        r->right = GetSystemMetrics(SM_CXSCREEN);
-        r->bottom = GetSystemMetrics(SM_CYSCREEN);
-        return 1;
-    }
-    return 0;
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, action, param, data, 0, winini) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall SystemParametersInfoW(UINT action, UINT param, void* data, UINT winini)
 {
-    return SystemParametersInfoA(action, param, data, winini);
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, action, param, data, 1, winini) ? 1 : 0;
+}
+
+__declspec(dllexport) UINT __stdcall GetDoubleClickTime(void)
+{
+    return (UINT)user32_spi_store_double_click_time();
+}
+
+__declspec(dllexport) BOOL __stdcall SetDoubleClickTime(UINT ms)
+{
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, 0x0020u /* SPI_SETDOUBLECLICKTIME */, ms, (void*)0, 0, 0u) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------
- * Icon / cursor lifetime + monitors
+ * Monitors
+ *
+ * (DestroyIcon / DestroyCursor live in user32_32_misc.c, next to the
+ * loaders and the LR_SHARED cache they have to consult.)
  * ------------------------------------------------------------------ */
 
-/* DestroyIcon frees real kernel GDI bitmap handles allocated by LoadIcon
- * (kGdiTagBitmap = 0x02000000). Shared/system icon sentinels (<= 0xFFFF)
- * own no kernel object and succeed as a documented no-op. */
-__declspec(dllexport) BOOL __stdcall DestroyIcon(HICON icon)
+/* Virtual-screen / multi-monitor descriptor table.
+ * Primary monitor handle 0x9001 matches the PE32+ sibling; additional displays
+ * take 0x9002..0x9008 when virtual-screen metrics advertise > 1 monitor.
+ * When only 1 display is active (DuetOS single-framebuffer compositor), the
+ * table honestly populates a single primary descriptor from SM_CXSCREEN /
+ * SM_CYSCREEN while still enforcing MONITOR_DEFAULTTONULL / PRIMARY / NEAREST
+ * and exact point/rect hit-testing. */
+#define USER32_MAX_MONITORS 8u
+#define USER32_MONITOR_HANDLE_BASE 0x9001u
+#define USER32_MONITOR_DEFAULTTONULL 0u
+#define USER32_MONITOR_DEFAULTTOPRIMARY 1u
+#define USER32_MONITOR_DEFAULTTONEAREST 2u
+#define USER32_MONITORINFOF_PRIMARY 1u
+#define USER32_SM_XVIRTUALSCREEN 76
+#define USER32_SM_YVIRTUALSCREEN 77
+#define USER32_SM_CXVIRTUALSCREEN 78
+#define USER32_SM_CYVIRTUALSCREEN 79
+#define USER32_SM_CMONITORS 80
+
+struct user32_monitor_desc
 {
-    const unsigned v = (unsigned)(unsigned long)icon;
-    if (v == 0u)
-        return 0;
-    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
-        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
-    if (v <= 0xFFFFu)
-        return 1;
-    return 0;
+    unsigned handle_id;
+    struct user32_rect rc_monitor;
+    struct user32_rect rc_work;
+    unsigned flags;
+    int active;
+};
+
+static unsigned user32_monitors_build_from_metrics(INT cx_screen, INT cy_screen, INT x_virt, INT y_virt, INT cx_virt,
+                                                   INT cy_virt, INT c_monitors, struct user32_monitor_desc* out,
+                                                   unsigned cap)
+{
+    if (!out || cap == 0u)
+    {
+        return 0u;
+    }
+    const INT pri_w = (cx_screen > 0) ? cx_screen : 1024;
+    const INT pri_h = (cy_screen > 0) ? cy_screen : 768;
+
+    out[0].handle_id = USER32_MONITOR_HANDLE_BASE;
+    out[0].rc_monitor.left = 0;
+    out[0].rc_monitor.top = 0;
+    out[0].rc_monitor.right = pri_w;
+    out[0].rc_monitor.bottom = pri_h;
+    out[0].rc_work = out[0].rc_monitor;
+    out[0].flags = USER32_MONITORINFOF_PRIMARY;
+    out[0].active = 1;
+
+    if (c_monitors <= 1 || cap == 1u)
+    {
+        return 1u;
+    }
+
+    unsigned target = (unsigned)c_monitors;
+    if (target > cap)
+    {
+        target = cap;
+    }
+    if (target > USER32_MAX_MONITORS)
+    {
+        target = USER32_MAX_MONITORS;
+    }
+
+    const INT eff_xv = (cx_virt > 0) ? x_virt : 0;
+    const INT eff_yv = (cy_virt > 0) ? y_virt : 0;
+    const INT eff_cw = (cx_virt > pri_w) ? cx_virt : pri_w;
+    const INT eff_ch = (cy_virt > pri_h) ? cy_virt : pri_h;
+    unsigned count = 1u;
+
+    /* Secondary monitor to the left of primary when virtual origin is negative. */
+    if (eff_xv < 0 && count < target)
+    {
+        out[count].handle_id = USER32_MONITOR_HANDLE_BASE + count;
+        out[count].rc_monitor.left = eff_xv;
+        out[count].rc_monitor.top = eff_yv;
+        out[count].rc_monitor.right = 0;
+        out[count].rc_monitor.bottom = eff_yv + pri_h;
+        out[count].rc_work = out[count].rc_monitor;
+        out[count].flags = 0u;
+        out[count].active = 1;
+        ++count;
+    }
+
+    /* Remaining horizontal monitors extending to the right of primary. */
+    const INT right_span = (eff_xv + eff_cw) - pri_w;
+    if (right_span > 0 && count < target)
+    {
+        const unsigned rem = target - count;
+        const INT slice_w = right_span / (INT)rem;
+        if (slice_w > 0)
+        {
+            INT cur_x = pri_w;
+            for (unsigned i = 0u; i < rem; ++i)
+            {
+                const INT next_x = (i + 1u == rem) ? (eff_xv + eff_cw) : (cur_x + slice_w);
+                out[count].handle_id = USER32_MONITOR_HANDLE_BASE + count;
+                out[count].rc_monitor.left = cur_x;
+                out[count].rc_monitor.top = eff_yv;
+                out[count].rc_monitor.right = next_x;
+                out[count].rc_monitor.bottom = eff_yv + pri_h;
+                out[count].rc_work = out[count].rc_monitor;
+                out[count].flags = 0u;
+                out[count].active = 1;
+                cur_x = next_x;
+                ++count;
+            }
+        }
+    }
+
+    /* Vertical stacking when virtual desktop grows vertically instead of horizontally. */
+    const INT bottom_span = (eff_yv + eff_ch) - pri_h;
+    if (bottom_span > 0 && count < target)
+    {
+        const unsigned rem = target - count;
+        const INT slice_h = bottom_span / (INT)rem;
+        if (slice_h > 0)
+        {
+            INT cur_y = pri_h;
+            for (unsigned i = 0u; i < rem; ++i)
+            {
+                const INT next_y = (i + 1u == rem) ? (eff_yv + eff_ch) : (cur_y + slice_h);
+                out[count].handle_id = USER32_MONITOR_HANDLE_BASE + count;
+                out[count].rc_monitor.left = 0;
+                out[count].rc_monitor.top = cur_y;
+                out[count].rc_monitor.right = pri_w;
+                out[count].rc_monitor.bottom = next_y;
+                out[count].rc_work = out[count].rc_monitor;
+                out[count].flags = 0u;
+                out[count].active = 1;
+                cur_y = next_y;
+                ++count;
+            }
+        }
+    }
+
+    return count;
 }
 
-/* Shared/system cursor sentinels (IDC_* >= 32512) succeed as no-ops per Win32.
- * Custom cursor slots (>= 256, < 32512) allocated by SYS_GDI_CREATE_CURSOR_RGBA
- * have no kernel free-cursor syscall yet, so fail honestly rather than lying. */
-// STUB: custom cursor slot teardown lacks a kernel SYS_GDI_DESTROY_CURSOR op.
-__declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
+static long long user32_point_rect_dist_sq(INT x, INT y, const struct user32_rect* r)
 {
-    const unsigned v = (unsigned)(unsigned long)cursor;
-    if (v == 0u)
-        return 0;
-    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
-        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
-    if (v >= 32512u && v <= 0xFFFFu)
-        return 1;
-    return 0;
+    long long dx = 0;
+    long long dy = 0;
+    if (x < r->left)
+    {
+        dx = (long long)r->left - (long long)x;
+    }
+    else if (x >= r->right)
+    {
+        dx = (long long)x - (long long)(r->right - 1);
+    }
+    if (y < r->top)
+    {
+        dy = (long long)r->top - (long long)y;
+    }
+    else if (y >= r->bottom)
+    {
+        dy = (long long)y - (long long)(r->bottom - 1);
+    }
+    return dx * dx + dy * dy;
 }
 
-// STUB: single-monitor sentinel. The compositor drives one
-// framebuffer and has no monitor objects, so every query resolves to
-// the same pseudo-handle. 0x9001 matches the PE32+ sibling so the two
-// surfaces do not diverge on the value a caller might compare.
+static HANDLE user32_monitor_fallback(const struct user32_monitor_desc* table, unsigned count, DWORD flags)
+{
+    if (!table || count == 0u)
+    {
+        return (HANDLE)0;
+    }
+    if (flags == USER32_MONITOR_DEFAULTTOPRIMARY || flags == USER32_MONITOR_DEFAULTTONEAREST)
+    {
+        return (HANDLE)(unsigned long)table[0].handle_id;
+    }
+    return (HANDLE)0;
+}
+
+static HANDLE user32_monitor_from_point_table(const struct user32_monitor_desc* table, unsigned count,
+                                              struct user32_point pt, DWORD flags)
+{
+    if (!table || count == 0u)
+    {
+        return (HANDLE)0;
+    }
+    for (unsigned i = 0u; i < count; ++i)
+    {
+        if (!table[i].active)
+        {
+            continue;
+        }
+        const struct user32_rect* m = &table[i].rc_monitor;
+        if (pt.x >= m->left && pt.x < m->right && pt.y >= m->top && pt.y < m->bottom)
+        {
+            return (HANDLE)(unsigned long)table[i].handle_id;
+        }
+    }
+    if (flags == USER32_MONITOR_DEFAULTTONEAREST)
+    {
+        unsigned best = 0u;
+        long long best_d = -1;
+        for (unsigned i = 0u; i < count; ++i)
+        {
+            if (!table[i].active)
+            {
+                continue;
+            }
+            const long long d = user32_point_rect_dist_sq(pt.x, pt.y, &table[i].rc_monitor);
+            if (best_d < 0 || d < best_d)
+            {
+                best_d = d;
+                best = i;
+            }
+        }
+        return (HANDLE)(unsigned long)table[best].handle_id;
+    }
+    return user32_monitor_fallback(table, count, flags);
+}
+
+static HANDLE user32_monitor_from_rect_table(const struct user32_monitor_desc* table, unsigned count,
+                                             const struct user32_rect* r, DWORD flags)
+{
+    if (!table || count == 0u)
+    {
+        return (HANDLE)0;
+    }
+    if (!r)
+    {
+        return user32_monitor_fallback(table, count, flags);
+    }
+
+    unsigned best_hit = 0u;
+    long long best_area = 0;
+    for (unsigned i = 0u; i < count; ++i)
+    {
+        if (!table[i].active)
+        {
+            continue;
+        }
+        const struct user32_rect* m = &table[i].rc_monitor;
+        const INT il = (r->left > m->left) ? r->left : m->left;
+        const INT it = (r->top > m->top) ? r->top : m->top;
+        const INT ir = (r->right < m->right) ? r->right : m->right;
+        const INT ib = (r->bottom < m->bottom) ? r->bottom : m->bottom;
+        if (ir > il && ib > it)
+        {
+            const long long area = (long long)(ir - il) * (long long)(ib - it);
+            if (area > best_area)
+            {
+                best_area = area;
+                best_hit = i;
+            }
+        }
+    }
+    if (best_area > 0)
+    {
+        return (HANDLE)(unsigned long)table[best_hit].handle_id;
+    }
+    if (flags == USER32_MONITOR_DEFAULTTONEAREST)
+    {
+        const INT cx = (INT)(((long long)r->left + (long long)r->right) / 2);
+        const INT cy = (INT)(((long long)r->top + (long long)r->bottom) / 2);
+        struct user32_point mid;
+        mid.x = cx;
+        mid.y = cy;
+        return user32_monitor_from_point_table(table, count, mid, USER32_MONITOR_DEFAULTTONEAREST);
+    }
+    return user32_monitor_fallback(table, count, flags);
+}
+
+static unsigned user32_monitors_refresh(struct user32_monitor_desc* out, unsigned cap)
+{
+    const INT cx_screen = GetSystemMetrics(SM_CXSCREEN);
+    const INT cy_screen = GetSystemMetrics(SM_CYSCREEN);
+    const INT x_virt = GetSystemMetrics(USER32_SM_XVIRTUALSCREEN);
+    const INT y_virt = GetSystemMetrics(USER32_SM_YVIRTUALSCREEN);
+    const INT cx_virt = GetSystemMetrics(USER32_SM_CXVIRTUALSCREEN);
+    const INT cy_virt = GetSystemMetrics(USER32_SM_CYVIRTUALSCREEN);
+    const INT c_monitors = GetSystemMetrics(USER32_SM_CMONITORS);
+    return user32_monitors_build_from_metrics(cx_screen, cy_screen, x_virt, y_virt, cx_virt, cy_virt, c_monitors, out,
+                                              cap);
+}
+
 __declspec(dllexport) HANDLE __stdcall MonitorFromWindow(HWND h, DWORD flags)
 {
-    (void)h;
-    (void)flags;
-    return (HANDLE)(unsigned long)0x9001u;
+    struct user32_monitor_desc table[USER32_MAX_MONITORS];
+    const unsigned count = user32_monitors_refresh(table, USER32_MAX_MONITORS);
+    if (h != (HWND)0)
+    {
+        struct user32_rect wr = {0, 0, 0, 0};
+        if (duet_syscall3(SYS_WIN_GET_RECT, (unsigned)(unsigned long)h, 0u, (unsigned)(unsigned long)&wr))
+        {
+            return user32_monitor_from_rect_table(table, count, &wr, flags);
+        }
+    }
+    return user32_monitor_fallback(table, count, flags);
 }
 
 __declspec(dllexport) HANDLE __stdcall MonitorFromPoint(struct user32_point pt, DWORD flags)
 {
-    (void)pt;
-    (void)flags;
-    return (HANDLE)(unsigned long)0x9001u;
+    struct user32_monitor_desc table[USER32_MAX_MONITORS];
+    const unsigned count = user32_monitors_refresh(table, USER32_MAX_MONITORS);
+    return user32_monitor_from_point_table(table, count, pt, flags);
 }
 
 __declspec(dllexport) HANDLE __stdcall MonitorFromRect(const struct user32_rect* r, DWORD flags)
 {
-    (void)r;
-    (void)flags;
-    return (HANDLE)(unsigned long)0x9001u;
+    struct user32_monitor_desc table[USER32_MAX_MONITORS];
+    const unsigned count = user32_monitors_refresh(table, USER32_MAX_MONITORS);
+    return user32_monitor_from_rect_table(table, count, r, flags);
 }

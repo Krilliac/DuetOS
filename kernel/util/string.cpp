@@ -14,9 +14,9 @@
 //
 // Forward decls so the self-test below can call them; the asm
 // definitions are the link-time providers.
-extern "C" void* memset(void* dst, int c, duetos::usize n);
-extern "C" void* memcpy(void* dst, const void* src, duetos::usize n);
-extern "C" void* memmove(void* dst, const void* src, duetos::usize n);
+extern "C" void* memset(void* dst, int c, decltype(sizeof(0)) n);
+extern "C" void* memcpy(void* dst, const void* src, decltype(sizeof(0)) n);
+extern "C" void* memmove(void* dst, const void* src, decltype(sizeof(0)) n);
 
 namespace duetos::core
 {
@@ -173,6 +173,7 @@ void StringSelfTest()
     // beforehand so an operator can see both numbers in the
     // serial log even if the panic dump truncates.
     KLOG_ERROR_2V("core/string", "bounds-checked op overflow", "requested", requested, "bound", bound);
+    (void)bound;
     arch::SerialWrite("[bounds-check] FAIL: ");
     arch::SerialWrite(op);
     arch::SerialWrite(" requested>bound\n");

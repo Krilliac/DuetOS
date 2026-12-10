@@ -1,6 +1,10 @@
 #ifndef DUETOS_USERLAND_COMMON_DUET_MATH_IEEE754_H
 #define DUETOS_USERLAND_COMMON_DUET_MATH_IEEE754_H
 
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#include <emmintrin.h>
+#endif
+
 /*
  * Freestanding IEEE-754 double-precision (and float wrapper) math library
  * shared across ucrtbase.dll (PE64), ucrtbase_32.dll / msvcrt_32.dll (PE32),
@@ -265,7 +269,9 @@ static inline double duet_m_sqrt(double x)
         return duet_m_nan();
     if (x == 0.0 || duet_m_isinf(x))
         return x;
-#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+    return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__SSE2__))
     double r;
     __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x));
     return r;

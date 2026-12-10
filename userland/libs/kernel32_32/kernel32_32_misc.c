@@ -18,9 +18,206 @@
  * except where a divergence is called out inline.
  */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 #include "kernel32_32_internal.h"
+#include "kernel32_32_fmtmsg.h"
+#include "../common/duet_seh32.h"
+#else
+typedef unsigned int DWORD;
+typedef unsigned int UINT;
+typedef int BOOL;
+typedef void* HANDLE;
+#endif
+
+/* ------------------------------------------------------------------
+ * Per-heap policy tracking (HeapSetInformation / HeapQueryInformation)
+ * Shared with Wave 25 host unit tests.
+ * ------------------------------------------------------------------ */
+
+#define K32_32_HEAP_POLICY_CAP 16
+#define K32_32_HEAP_COMPAT_INFO 0
+#define K32_32_HEAP_ENABLE_TERM_ON_CORRUPT 1
+#define K32_32_HEAP_OPTIMIZE_RESOURCES 3
+
+typedef struct
+{
+    unsigned heap_handle; /* 0 == free slot */
+    unsigned compat_mode; /* 0=standard, 1=lookaside, 2=LFH */
+    int terminate_on_corruption;
+} K32_32_HeapPolicySlot;
+
+typedef struct
+{
+    K32_32_HeapPolicySlot slots[K32_32_HEAP_POLICY_CAP];
+    int process_terminate_on_corruption;
+} K32_32_HeapPolicyTable;
+
+static inline int k32_32_heap_policy_find(const K32_32_HeapPolicyTable* tbl, unsigned heap_handle)
+{
+    if (!tbl || heap_handle == 0u)
+        return -1;
+    for (int i = 0; i < K32_32_HEAP_POLICY_CAP; ++i)
+    {
+        if (tbl->slots[i].heap_handle == heap_handle)
+            return i;
+    }
+    return -1;
+}
+
+static inline int k32_32_heap_policy_alloc(K32_32_HeapPolicyTable* tbl, unsigned heap_handle)
+{
+    if (!tbl || heap_handle == 0u)
+        return -1;
+    const int existing = k32_32_heap_policy_find(tbl, heap_handle);
+    if (existing >= 0)
+        return existing;
+    for (int i = 0; i < K32_32_HEAP_POLICY_CAP; ++i)
+    {
+        if (tbl->slots[i].heap_handle == 0u)
+        {
+            tbl->slots[i].heap_handle = heap_handle;
+            tbl->slots[i].compat_mode = 0u;
+            tbl->slots[i].terminate_on_corruption = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static inline BOOL k32_32_heap_policy_set(K32_32_HeapPolicyTable* tbl, unsigned heap_handle, int info_class,
+                                          const void* info, unsigned info_len, DWORD* out_err)
+{
+    if (out_err)
+        *out_err = 0u;
+    if (!tbl)
+    {
+        if (out_err)
+            *out_err = 87u;
+        return 0;
+    }
+    if (info_class == K32_32_HEAP_COMPAT_INFO)
+    {
+        if (heap_handle == 0u || !info || info_len < 4u)
+        {
+            if (out_err)
+                *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+            return 0;
+        }
+        const unsigned char* p = (const unsigned char*)info;
+        const unsigned mode = (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+        if (mode > 2u)
+        {
+            if (out_err)
+                *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+            return 0;
+        }
+        const int idx = k32_32_heap_policy_alloc(tbl, heap_handle);
+        if (idx < 0)
+        {
+            if (out_err)
+                *out_err = 8u; /* ERROR_NOT_ENOUGH_MEMORY */
+            return 0;
+        }
+        tbl->slots[idx].compat_mode = mode;
+        return 1;
+    }
+    if (info_class == K32_32_HEAP_ENABLE_TERM_ON_CORRUPT)
+    {
+        /* Win32 contract: HeapInformation must be NULL and length 0. */
+        if (info != (const void*)0 || info_len != 0u)
+        {
+            if (out_err)
+                *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+            return 0;
+        }
+        if (heap_handle == 0u)
+        {
+            tbl->process_terminate_on_corruption = 1;
+            return 1;
+        }
+        const int idx = k32_32_heap_policy_alloc(tbl, heap_handle);
+        if (idx < 0)
+        {
+            tbl->process_terminate_on_corruption = 1;
+            return 1;
+        }
+        tbl->slots[idx].terminate_on_corruption = 1;
+        return 1;
+    }
+    if (info_class == K32_32_HEAP_OPTIMIZE_RESOURCES)
+    {
+        if (!info || info_len < 8u)
+        {
+            if (out_err)
+                *out_err = 87u;
+            return 0;
+        }
+        const unsigned char* p = (const unsigned char*)info;
+        const unsigned ver = (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+        if (ver != 1u)
+        {
+            if (out_err)
+                *out_err = 87u;
+            return 0;
+        }
+        return 1;
+    }
+    if (out_err)
+        *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+    return 0;
+}
+
+static inline BOOL k32_32_heap_policy_query(const K32_32_HeapPolicyTable* tbl, unsigned heap_handle, int info_class,
+                                            void* info, unsigned info_len, unsigned* ret_len, DWORD* out_err)
+{
+    if (out_err)
+        *out_err = 0u;
+    if (!tbl || heap_handle == 0u || info_class != K32_32_HEAP_COMPAT_INFO)
+    {
+        if (out_err)
+            *out_err = 87u; /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    if (ret_len)
+        *ret_len = 4u;
+    if (!info || info_len < 4u)
+    {
+        if (out_err)
+            *out_err = 122u; /* ERROR_INSUFFICIENT_BUFFER */
+        return 0;
+    }
+    const int idx = k32_32_heap_policy_find(tbl, heap_handle);
+    const unsigned mode = (idx >= 0) ? tbl->slots[idx].compat_mode : 0u;
+    unsigned char* dst = (unsigned char*)info;
+    dst[0] = (unsigned char)(mode & 0xFFu);
+    dst[1] = (unsigned char)((mode >> 8) & 0xFFu);
+    dst[2] = (unsigned char)((mode >> 16) & 0xFFu);
+    dst[3] = (unsigned char)((mode >> 24) & 0xFFu);
+    return 1;
+}
+
+#ifdef DUETOS_WAVE25_HOST_TEST
+static inline int k32_32_heap_terminate_enabled(const K32_32_HeapPolicyTable* tbl, unsigned heap_handle)
+{
+    if (!tbl)
+        return 0;
+    if (tbl->process_terminate_on_corruption)
+        return 1;
+    const int idx = k32_32_heap_policy_find(tbl, heap_handle);
+    return (idx >= 0 && tbl->slots[idx].terminate_on_corruption) ? 1 : 0;
+}
+#endif
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
+static K32_32_HeapPolicyTable s_heap_policies;
 
 void __stdcall SetLastError(DWORD err);
+BOOL __stdcall IsDebuggerPresent(void);
+DWORD __stdcall WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable);
+DWORD __stdcall SleepEx(DWORD dwMilliseconds, BOOL bAlertable);
+__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                    DWORD nNumberOfArguments, const void* lpArguments);
 
 /* ------------------------------------------------------------------
  * Local* heap aliases — SYS_HEAP_ALLOC 11 / SYS_HEAP_FREE 12
@@ -80,115 +277,140 @@ __declspec(dllexport) void __stdcall OutputDebugStringW(const wchar_t16* lpOutpu
     OutputDebugStringA(ascii);
 }
 
-/* DebugBreak deliberately does NOT execute int3. DuetOS has no
- * ring-3 debugger attached during a normal boot, so the trap would be
- * unhandled and terminate the guest — turning a diagnostic hint into
- * a kill. The x86_64 thunk table makes the identical choice
- * (kOffPinVoidNop, "void — no int3 (would kill us)"). */
-// GAP: no breakpoint is raised - a debugger, once one exists, will not
-// stop here. Revisit when a ring-3 debugger can catch #BP.
-__declspec(dllexport) void __stdcall DebugBreak(void) {}
+/* Shared proc-env page & top-level UnhandledExceptionFilter slot (matches
+ * kernel32_32.c::SetUnhandledExceptionFilter and msvcrt_32_crt.c::_XcptFilter). */
+#define DUET32_MISC_PROCENV_VA 0x65000000u
+#define DUET32_MISC_UEF_SLOT_OFF 0x600u
 
-typedef struct _DUET32_SEH_FRAME
+/* DebugBreak — raise STATUS_BREAKPOINT (0x80000003) through the i386
+ * SEH / UnhandledExceptionFilter chain whenever a debugger, an active
+ * fs:[0] SEH frame, or a top-level unhandled-exception filter is installed.
+ * Ring-3 bare `int3` without an attached GDB stub triggers IsolateTask in
+ * kernel/arch/x86_64/traps.cpp, so delivering via RaiseException ensures
+ * __try/__except(STATUS_BREAKPOINT) and SetUnhandledExceptionFilter catch
+ * cleanly; when none is installed, emit a debug line and return cleanly. */
+__declspec(dllexport) void __stdcall DebugBreak(void)
 {
-    struct _DUET32_SEH_FRAME* Next;
-    int(__cdecl* Handler)(void* rec, void* frame, void* ctx, void* disp);
-} DUET32_SEH_FRAME;
-
-typedef struct _DUET32_EXC_RECORD
-{
-    DWORD ExceptionCode;
-    DWORD ExceptionFlags;
-    void* ExceptionRecord;
-    void* ExceptionAddress;
-    DWORD NumberParameters;
-    DWORD ExceptionInformation[15];
-} DUET32_EXC_RECORD;
-
-typedef struct _DUET32_EXC_PTRS
-{
-    DUET32_EXC_RECORD* ExceptionRecord;
-    void* ContextRecord;
-} DUET32_EXC_PTRS;
+    const DUET32_SEH_REGISTRATION* seh_head = duet_seh32_get_chain_head();
+    const int has_seh = (seh_head != (const DUET32_SEH_REGISTRATION*)0 && !duet_seh32_is_end_frame(seh_head));
+    const unsigned* filter_slot = (const unsigned*)(DUET32_MISC_PROCENV_VA + DUET32_MISC_UEF_SLOT_OFF);
+    const int has_filter = (__atomic_load_n(filter_slot, __ATOMIC_ACQUIRE) != 0u);
+    if (IsDebuggerPresent() || has_seh || has_filter)
+    {
+        RaiseException(0x80000003u /* EXCEPTION_BREAKPOINT */, 0u, 0u, (const void*)0);
+        return;
+    }
+    OutputDebugStringA("[debugbreak]\n");
+}
 
 long __stdcall UnhandledExceptionFilter(void* info);
 
-/* RaiseException — walks the 32-bit fs:[0] SEH handler chain before
- * invoking the registered UnhandledExceptionFilter and exiting. */
-__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
-                                                    DWORD nNumberOfArguments, const void* lpArguments)
+void __cdecl k32_seed_context(DUET32_CONTEXT* ctx);
+void __cdecl k32_raise_exception_helper(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD nNumberOfArguments,
+                                        const void* lpArguments, DUET32_CONTEXT* ctx);
+void __cdecl k32_rtl_unwind_helper(void* targetFrame, void* targetIp, void* excRecord, void* returnValue,
+                                   DUET32_CONTEXT* ctx);
+
+__attribute__((used)) void __cdecl k32_seed_context(DUET32_CONTEXT* ctx)
 {
-    DUET32_EXC_RECORD rec;
+    if (!ctx)
+        return;
+    duet_seh32_zero(ctx, sizeof(*ctx));
+    ctx->ContextFlags = DUET32_CONTEXT_I386_DEFAULT;
+    duet_seh32_seed_fp_control(ctx);
+}
+
+__attribute__((used)) void __cdecl k32_raise_exception_helper(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                              DWORD nNumberOfArguments, const void* lpArguments,
+                                                              DUET32_CONTEXT* ctx)
+{
+    DUET32_EXCEPTION_RECORD rec;
+    duet_seh32_zero(&rec, sizeof(rec));
     rec.ExceptionCode = dwExceptionCode;
     rec.ExceptionFlags = dwExceptionFlags;
-    rec.ExceptionRecord = (void*)0;
-    rec.ExceptionAddress = (void*)0;
-    if (nNumberOfArguments > 15u)
-        nNumberOfArguments = 15u;
+    rec.ExceptionAddress = ctx ? ctx->Eip : 0u;
+    if (nNumberOfArguments > DUET32_EXCEPTION_MAXIMUM_PARAMETERS)
+        nNumberOfArguments = DUET32_EXCEPTION_MAXIMUM_PARAMETERS;
     rec.NumberParameters = nNumberOfArguments;
-    for (DWORD i = 0; i < 15u; ++i)
-        rec.ExceptionInformation[i] = 0u;
     if (lpArguments != (const void*)0)
     {
         const DWORD* args = (const DWORD*)lpArguments;
         for (DWORD i = 0; i < nNumberOfArguments; ++i)
             rec.ExceptionInformation[i] = args[i];
     }
-    unsigned char ctx[716];
-    for (unsigned i = 0; i < sizeof(ctx); ++i)
-        ctx[i] = 0;
 
-    DUET32_SEH_FRAME* cur = (DUET32_SEH_FRAME*)0;
-    __asm__ volatile("movl %%fs:0, %0" : "=r"(cur));
-    int steps = 0;
-    while (cur != (DUET32_SEH_FRAME*)0 && cur != (DUET32_SEH_FRAME*)0xFFFFFFFFu && steps < 64)
-    {
-        void* disp = (void*)0;
-        if (cur->Handler != 0)
-        {
-            int disposition = cur->Handler(&rec, cur, ctx, &disp);
-            if (disposition == 0 /* ExceptionContinueExecution */)
-                return;
-        }
-        cur = cur->Next;
-        ++steps;
-    }
+    if (ctx && duet_seh32_dispatch(&rec, ctx) == DUET32_DISPATCH_CONTINUE_EXECUTION)
+        duet_seh32_restore_context(ctx);
 
-    DUET32_EXC_PTRS ptrs;
+    DUET32_EXCEPTION_POINTERS ptrs;
     ptrs.ExceptionRecord = &rec;
     ptrs.ContextRecord = ctx;
-    if (UnhandledExceptionFilter(&ptrs) == -1L /* EXCEPTION_CONTINUE_EXECUTION */)
-        return;
+    if (UnhandledExceptionFilter(&ptrs) == -1L /* EXCEPTION_CONTINUE_EXECUTION */ && ctx)
+        duet_seh32_restore_context(ctx);
 
-    duet_syscall1(0 /* SYS_EXIT */, dwExceptionCode);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet_seh32_terminate(dwExceptionCode);
+}
+
+__attribute__((used)) void __cdecl k32_rtl_unwind_helper(void* targetFrame, void* targetIp, void* excRecord,
+                                                         void* returnValue, DUET32_CONTEXT* ctx)
+{
+    duet_seh32_unwind(targetFrame, targetIp, (DUET32_EXCEPTION_RECORD*)excRecord,
+                      (duet32_u32)(duet32_uintptr)returnValue, ctx);
+}
+
+/* RaiseException — captures caller CONTEXT32, sets ExceptionAddress, and
+ * walks the 32-bit fs:[0] SEH chain before falling back to
+ * UnhandledExceptionFilter and terminating. */
+__attribute__((naked))
+__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                    DWORD nNumberOfArguments, const void* lpArguments)
+{
+    __asm__ volatile(DUET32_NAKED_CAPTURE_TO_STACK_ASM("_k32_seed_context", 752) "pushl %eax\n\t"
+                                                                                 "pushl 748(%eax)\n\t"
+                                                                                 "pushl 744(%eax)\n\t"
+                                                                                 "pushl 740(%eax)\n\t"
+                                                                                 "pushl 736(%eax)\n\t"
+                                                                                 "call _k32_raise_exception_helper\n\t"
+                                                                                 "addl $20, %esp\n\t"
+                                                                                 "addl $0x2CC, %esp\n\t"
+                                                                                 "popl %edx\n\t"
+                                                                                 "popl %ecx\n\t"
+                                                                                 "popl %eax\n\t"
+                                                                                 "popfl\n\t"
+                                                                                 "ret $16");
 }
 
 /* ------------------------------------------------------------------
  * Heap policy
  * ------------------------------------------------------------------ */
 
-/* HeapSetInformation selects a heap policy — the low-fragmentation
- * heap, or terminate-on-corruption. Neither is a property a caller
- * can observe through this API; both are advisory. Reporting success
- * is what Windows does for every policy it already satisfies, and a
- * FALSE return would send a hardened CRT down an abort path over a
- * hint it does not actually need. */
-// GAP: the requested heap policy is not applied - the kernel heap has
-// one implementation and no LFH / terminate-on-corruption modes.
+/* HeapSetInformation / HeapQueryInformation — validates and persists
+ * per-heap compatibility mode (0=standard, 1=lookaside, 2=LFH) and
+ * per-heap/process-wide HeapEnableTerminationOnCorruption latches in
+ * `s_heap_policies`, failing closed with ERROR_INVALID_PARAMETER on
+ * unknown classes or malformed inputs. */
 __declspec(dllexport) BOOL __stdcall HeapSetInformation(HANDLE HeapHandle, int HeapInformationClass,
                                                         void* HeapInformation, unsigned HeapInformationLength)
 {
-    (void)HeapHandle;
-    (void)HeapInformation;
-    (void)HeapInformationLength;
-    /* HeapCompatibilityInformation (0) and HeapEnableTerminationOnCorruption (1)
-     * are accepted; any unknown class fails closed, matching 64-bit kernel32. */
-    if (HeapInformationClass == 0 || HeapInformationClass == 1)
-        return 1;
-    SetLastError(87u /* ERROR_INVALID_PARAMETER */);
-    return 0;
+    DWORD err = 0u;
+    const BOOL ok = k32_32_heap_policy_set(&s_heap_policies, (unsigned)(unsigned long)HeapHandle, HeapInformationClass,
+                                           HeapInformation, HeapInformationLength, &err);
+    if (!ok && err != 0u)
+        SetLastError(err);
+    return ok;
+}
+
+__declspec(dllexport) BOOL __stdcall HeapQueryInformation(HANDLE HeapHandle, int HeapInformationClass,
+                                                          void* HeapInformation, unsigned HeapInformationLength,
+                                                          unsigned* ReturnLength)
+{
+    DWORD err = 0u;
+    const BOOL ok =
+        k32_32_heap_policy_query(&s_heap_policies, (unsigned)(unsigned long)HeapHandle, HeapInformationClass,
+                                 HeapInformation, HeapInformationLength, ReturnLength, &err);
+    if (!ok && err != 0u)
+        SetLastError(err);
+    return ok;
 }
 
 /* ------------------------------------------------------------------
@@ -285,61 +507,219 @@ __declspec(dllexport) BOOL __stdcall FindClose(HANDLE hFindFile)
  * Error-message formatting
  * ------------------------------------------------------------------ */
 
-/* FormatMessageW — canned FORMAT_MESSAGE_FROM_SYSTEM text for the
- * codes a startup path is most likely to render. Same three messages
- * the x86_64 sibling carries (kernel32_io.c), so a guest sees the
- * same string whichever bitness it runs at. */
-// GAP: only three system messages and no insert (%1) expansion -
-// FORMAT_MESSAGE_FROM_STRING / _ARGUMENT_ARRAY are ignored. Revisit
-// when a real ntdll message table exists.
+/* FormatMessageW — supports FORMAT_MESSAGE_FROM_STRING,
+ * FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+ * FORMAT_MESSAGE_ARGUMENT_ARRAY, FORMAT_MESSAGE_ALLOCATE_BUFFER, and
+ * `%1..%9` positional insert expansion (with optional `!spec!`). */
+static const duet_fm_uptr* k32_32_fm_args(DWORD dwFlags, void* Arguments, unsigned int* out_count)
+{
+    if (Arguments == (void*)0 || (dwFlags & DUET_FM_IGNORE_INSERTS) != 0u)
+    {
+        *out_count = 0u;
+        return (const duet_fm_uptr*)0;
+    }
+    *out_count = 9u;
+    if ((dwFlags & DUET_FM_ARGUMENT_ARRAY) != 0u)
+        return (const duet_fm_uptr*)Arguments;
+    /* va_list* on i386: *(va_list*)Arguments is a char* to consecutive 4-byte slots. */
+    const duet_fm_uptr* va_slots = *(const duet_fm_uptr* const*)Arguments;
+    if (va_slots == (const duet_fm_uptr*)0)
+        *out_count = 0u;
+    return va_slots;
+}
+
+#define DUET32_FM_MAX_ALLOC_CHARS 65536u
+
 __declspec(dllexport) DWORD __stdcall FormatMessageW(DWORD dwFlags, const void* lpSource, DWORD dwMessageId,
                                                      DWORD dwLanguageId, wchar_t16* lpBuffer, DWORD nSize,
                                                      void* Arguments)
 {
-    (void)dwFlags;
-    (void)lpSource;
     (void)dwLanguageId;
-    (void)Arguments;
-    if (lpBuffer == (wchar_t16*)0 || nSize == 0)
-        return 0;
-    static const wchar_t16 kOk[] = {'T', 'h', 'e', ' ', 'o', 'p', 'e', 'r', 'a', 't', 'i', 'o', 'n',
-                                    ' ', 'c', 'o', 'm', 'p', 'l', 'e', 't', 'e', 'd', ' ', 's', 'u',
-                                    'c', 'c', 'e', 's', 's', 'f', 'u', 'l', 'l', 'y', '.', 0};
-    static const wchar_t16 kGen[] = {'G', 'e', 'n', 'e', 'r', 'i', 'c', ' ', 'f', 'a', 'i', 'l', 'u', 'r', 'e', '.', 0};
-    static const wchar_t16 kNotFound[] = {'T', 'h', 'e', ' ', 's', 'y', 's', 't', 'e', 'm', ' ',
-                                          'c', 'a', 'n', 'n', 'o', 't', ' ', 'f', 'i', 'n', 'd',
-                                          ' ', 't', 'h', 'e', ' ', 'p', 'a', 't', 'h', '.', 0};
-    const wchar_t16* msg;
-    if (dwMessageId == 0)
-        msg = kOk;
-    else if (dwMessageId == 3) /* ERROR_PATH_NOT_FOUND */
-        msg = kNotFound;
-    else
-        msg = kGen;
-    DWORD i = 0;
-    while (msg[i] != 0 && i + 1 < nSize)
+    if (lpBuffer == (wchar_t16*)0)
     {
-        lpBuffer[i] = msg[i];
-        ++i;
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
     }
-    lpBuffer[i] = 0;
-    return i;
+
+    wchar_t16 sys_wide[128];
+    const wchar_t16* tmpl = (const wchar_t16*)0;
+    if ((dwFlags & DUET_FM_FROM_STRING) != 0u)
+    {
+        tmpl = (const wchar_t16*)lpSource;
+        if (tmpl == (const wchar_t16*)0)
+        {
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+    }
+    else
+    {
+        const char* sys_a = duet_fm_system_message_a(dwMessageId);
+        unsigned i = 0;
+        for (; sys_a[i] != '\0' && i + 1u < 128u; ++i)
+            sys_wide[i] = (wchar_t16)(unsigned char)sys_a[i];
+        sys_wide[i] = 0u;
+        tmpl = sys_wide;
+    }
+
+    unsigned int arg_count = 0u;
+    const duet_fm_uptr* args = k32_32_fm_args(dwFlags, Arguments, &arg_count);
+
+    if ((dwFlags & DUET_FM_ALLOCATE_BUFFER) != 0u)
+    {
+        const unsigned int need = duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, (unsigned short*)0, 0u);
+        if (need >= DUET32_FM_MAX_ALLOC_CHARS)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        unsigned int alloc_chars = need + 1u;
+        if (nSize > alloc_chars)
+            alloc_chars = (nSize > DUET32_FM_MAX_ALLOC_CHARS) ? DUET32_FM_MAX_ALLOC_CHARS : nSize;
+        wchar_t16* heap_buf = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, alloc_chars * (unsigned int)sizeof(wchar_t16));
+        if (heap_buf == (wchar_t16*)0)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        (void)duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, heap_buf, alloc_chars);
+        *(wchar_t16**)lpBuffer = heap_buf;
+        return need;
+    }
+
+    if (nSize == 0u)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    const unsigned int need = duet_fm_format_w(tmpl, dwFlags, args, arg_count, 1, lpBuffer, nSize);
+    if (need + 1u > nSize)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return nSize - 1u;
+    }
+    return need;
 }
 
-/* FormatMessageA — the narrow spelling routes through the wide one so
- * the message table is not duplicated. */
+/* FormatMessageA — handles narrow lpSource / narrow %1..%9 string inserts
+ * directly via duet_fm_format_w(default_wide_str=0) so narrow pointers are
+ * never misread as UTF-16. Stack buffers stay below 4 KiB to avoid __chkstk;
+ * oversized ALLOCATE_BUFFER outputs spill cleanly to a temporary LocalAlloc. */
 __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* lpSource, DWORD dwMessageId,
                                                      DWORD dwLanguageId, char* lpBuffer, DWORD nSize, void* Arguments)
 {
-    if (lpBuffer == (char*)0 || nSize == 0)
+    (void)dwLanguageId;
+    if (lpBuffer == (char*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    wchar_t16 wide[128];
-    DWORD cap = nSize < 128u ? nSize : 128u;
-    const DWORD n = FormatMessageW(dwFlags, lpSource, dwMessageId, dwLanguageId, wide, cap, Arguments);
-    DWORD i = 0;
-    for (; i < n && i + 1 < nSize; ++i)
-        lpBuffer[i] = (char)(wide[i] & 0xFF);
-    lpBuffer[i] = 0;
+    }
+
+    wchar_t16 tmpl_w[512];
+    const char* src_a = (const char*)0;
+    if ((dwFlags & DUET_FM_FROM_STRING) != 0u)
+    {
+        src_a = (const char*)lpSource;
+        if (src_a == (const char*)0)
+        {
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+    }
+    else
+    {
+        src_a = duet_fm_system_message_a(dwMessageId);
+    }
+    unsigned ti = 0;
+    for (; src_a[ti] != '\0' && ti + 1u < 512u; ++ti)
+        tmpl_w[ti] = (wchar_t16)(unsigned char)src_a[ti];
+    tmpl_w[ti] = 0u;
+
+    unsigned int arg_count = 0u;
+    const duet_fm_uptr* args = k32_32_fm_args(dwFlags, Arguments, &arg_count);
+
+    const unsigned int need = duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, (unsigned short*)0, 0u);
+
+    wchar_t16 stack_out_w[768];
+    wchar_t16* out_w = stack_out_w;
+    unsigned int out_cap = 768u;
+    int heap_tmp = 0;
+
+    if ((dwFlags & DUET_FM_ALLOCATE_BUFFER) != 0u)
+    {
+        if (need >= DUET32_FM_MAX_ALLOC_CHARS)
+        {
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        if (need + 1u > out_cap)
+        {
+            out_w = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, (need + 1u) * (unsigned int)sizeof(wchar_t16));
+            if (out_w == (wchar_t16*)0)
+            {
+                SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+                return 0;
+            }
+            out_cap = need + 1u;
+            heap_tmp = 1;
+        }
+        (void)duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, out_w, out_cap);
+        const unsigned int produced = (need < out_cap - 1u) ? need : (out_cap - 1u);
+        unsigned int alloc_chars = produced + 1u;
+        if (nSize > alloc_chars)
+            alloc_chars = (nSize > DUET32_FM_MAX_ALLOC_CHARS) ? DUET32_FM_MAX_ALLOC_CHARS : nSize;
+        char* heap_buf = (char*)LocalAlloc(LMEM_ZEROINIT, alloc_chars);
+        if (heap_buf == (char*)0)
+        {
+            if (heap_tmp)
+                (void)LocalFree((HANDLE)out_w);
+            SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        for (unsigned int i = 0; i < produced; ++i)
+            heap_buf[i] = (char)(out_w[i] & 0xFFu);
+        heap_buf[produced] = '\0';
+        if (heap_tmp)
+            (void)LocalFree((HANDLE)out_w);
+        *(char**)lpBuffer = heap_buf;
+        return produced;
+    }
+
+    if (nSize == 0u)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    /* Compute the wide bounce capacity needed (up to min(need + 1, nSize),
+     * bounded by DUET32_FM_MAX_ALLOC_CHARS). When the caller provides a buffer
+     * larger than stack_out_w[768] and output exceeds 767 chars, spill to a
+     * temporary LocalAlloc freed before return so nSize > 768 never silently
+     * truncates at 767 characters. */
+    const unsigned int want_chars = (need + 1u < nSize) ? (need + 1u) : nSize;
+    const unsigned int bounce_cap = (want_chars > DUET32_FM_MAX_ALLOC_CHARS) ? DUET32_FM_MAX_ALLOC_CHARS : want_chars;
+    if (bounce_cap > out_cap)
+    {
+        wchar_t16* heap_w = (wchar_t16*)LocalAlloc(LMEM_ZEROINIT, bounce_cap * (unsigned int)sizeof(wchar_t16));
+        if (heap_w == (wchar_t16*)0)
+        {
+            SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+            lpBuffer[0] = '\0';
+            return 0;
+        }
+        out_w = heap_w;
+        out_cap = bounce_cap;
+        heap_tmp = 1;
+    }
+    (void)duet_fm_format_w(tmpl_w, dwFlags, args, arg_count, 0, out_w, out_cap);
+    const unsigned int produced = (need < out_cap - 1u) ? need : (out_cap - 1u);
+    unsigned int i = 0;
+    for (; i < produced && i + 1u < nSize; ++i)
+        lpBuffer[i] = (char)(out_w[i] & 0xFFu);
+    lpBuffer[i] = '\0';
+    if (heap_tmp)
+        (void)LocalFree((HANDLE)out_w);
+    if (need + 1u > nSize || i < need)
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
     return i;
 }
 
@@ -388,19 +768,28 @@ __declspec(dllexport) BOOL __stdcall VirtualProtect(void* lpAddress, DWORD dwSiz
     return 1;
 }
 
+/* Per-handle transfer locks, kernel32_32_fs.c / kernel32_32_fileio.h. */
+extern void Duet32FileIoLock(unsigned h);
+extern void Duet32FileIoUnlock(unsigned h);
+
 __declspec(dllexport) BOOL __stdcall SetEndOfFile(HANDLE hFile)
 {
     const unsigned h_raw = (unsigned)(unsigned long)hFile;
     /* Resolve current file position in 32-bit userland before calling
      * SYS_FILE_TRUNCATE (232) so 32-bit zero-extension never turns -1
-     * into 0x00000000FFFFFFFF. */
+     * into 0x00000000FFFFFFFF. Under the handle's lock, so the position
+     * is not one an overlapped transfer on another thread parked the
+     * cursor at. */
+    Duet32FileIoLock(h_raw);
     int cur = duet_syscall3(23 /* SYS_FILE_SEEK */, h_raw, 0u, 1u /* SEEK_CUR */);
     if (cur < 0)
     {
+        Duet32FileIoUnlock(h_raw);
         SetLastError(6 /* ERROR_INVALID_HANDLE */);
         return 0;
     }
     int rc = duet_syscall2(232 /* SYS_FILE_TRUNCATE */, h_raw, (unsigned)cur);
+    Duet32FileIoUnlock(h_raw);
     if (rc != 0)
     {
         SetLastError(5 /* ERROR_ACCESS_DENIED */);
@@ -829,7 +1218,17 @@ __declspec(dllexport) BOOL __stdcall DeleteFileA(const char* lpFileName)
     char norm[260];
     unsigned len = k32_32_norm_path(lpFileName, norm, (unsigned)sizeof(norm));
     int rc = duet_syscall2(143 /* SYS_FILE_UNLINK */, (unsigned)(unsigned long)norm, len);
-    return rc >= 0 ? 1 : 0;
+    if (rc >= 0)
+        return 1;
+    /* NTSTATUS -> Win32: a handle holds the file without FILE_SHARE_DELETE,
+     * access denied, otherwise not found. */
+    if ((unsigned)rc == 0xC0000043u)
+        SetLastError(32u /* ERROR_SHARING_VIOLATION */);
+    else if ((unsigned)rc == 0xC0000022u)
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    else
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
+    return 0;
 }
 
 typedef struct
@@ -1010,9 +1409,11 @@ __declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* se
     unsigned sz = sizeLow;
     if (sz == 0u && hFile != (HANDLE)-1 && Duet32IsFileHandle(hFile))
     {
-        unsigned fsz = 0;
+        /* SYS_FILE_FSTAT writes an 8-byte u64; passing a 4-byte slot would
+         * overwrite adjacent stack bytes on i386. */
+        unsigned long long fsz = 0ULL;
         if (duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsz) == 0)
-            sz = fsz;
+            sz = (fsz > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)(fsz & 0xFFFFFFFFu);
     }
     if (sz == 0u)
         sz = 4096u;
@@ -1049,16 +1450,19 @@ __declspec(dllexport) void* __stdcall MapViewOfFile(HANDLE hFileMappingObject, D
         return (void*)0;
     if (sl->hfile != (HANDLE)-1 && Duet32IsFileHandle(sl->hfile))
     {
-        (void)duet_syscall3(23 /* SYS_FILE_SEEK */, (unsigned)(unsigned long)sl->hfile, dwFileOffsetLow, 0u);
+        const unsigned hf = (unsigned)(unsigned long)sl->hfile;
+        Duet32FileIoLock(hf);
+        (void)duet_syscall3(23 /* SYS_FILE_SEEK */, hf, dwFileOffsetLow, 0u);
         unsigned total = 0;
         while (total < sz)
         {
-            int n = duet_syscall3(21 /* SYS_FILE_READ */, (unsigned)(unsigned long)sl->hfile,
-                                  (unsigned)(unsigned long)((unsigned char*)mem + total), sz - total);
+            int n = duet_syscall3(21 /* SYS_FILE_READ */, hf, (unsigned)(unsigned long)((unsigned char*)mem + total),
+                                  sz - total);
             if (n <= 0)
                 break;
             total += (unsigned)n;
         }
+        Duet32FileIoUnlock(hf);
     }
     return mem;
 }
@@ -1090,22 +1494,240 @@ __declspec(dllexport) BOOL __stdcall DuplicateHandle(HANDLE hSrcProc, HANDLE hSr
     return 1;
 }
 
+/* ------------------------------------------------------------------
+ * 32-bit (PE32) IOCP & Overlapped Result parity (Wave 23 Track 14)
+ *
+ * Backed by the kernel `ipc::IocpPort` via SYS_IOCP_CREATE (159) /
+ * SYS_IOCP_POST (213) / SYS_IOCP_REMOVE (161), with a small in-process
+ * fallback ring ONLY if SYS_IOCP_CREATE is denied in a cap-restricted
+ * sandbox. Kernel CopyToUser outputs for SYS_IOCP_REMOVE are 64-bit
+ * (`u64 key`, `u64 ov`, `u64 iosb[2]`), so every stack sink below is
+ * explicitly `unsigned long long` to avoid overflowing the i386 stack.
+ * ------------------------------------------------------------------ */
+
+#define DUET32_IOCP_FALLBACK_MAX 4
+#define DUET32_IOCP_FALLBACK_RING 32
+#define DUET32_IOCP_FALLBACK_BASE 0x10C00001u
+
+typedef struct
+{
+    DWORD bytes;
+    unsigned key;
+    void* ov;
+} DUET32_IOCP_FALLBACK_ENTRY;
+
+typedef struct
+{
+    DUET32_IOCP_FALLBACK_ENTRY ring[DUET32_IOCP_FALLBACK_RING];
+    int head;
+    int tail;
+    int in_use;
+} DUET32_IOCP_FALLBACK_PORT;
+
+static DUET32_IOCP_FALLBACK_PORT s_iocp32[DUET32_IOCP_FALLBACK_MAX];
+
+typedef struct
+{
+    unsigned lpCompletionKey;
+    void* lpOverlapped;
+    unsigned Internal;
+    DWORD dwNumberOfBytesTransferred;
+} DUET32_OVERLAPPED_ENTRY;
+
+typedef struct
+{
+    unsigned Internal;
+    unsigned InternalHigh;
+    DWORD Offset;
+    DWORD OffsetHigh;
+    HANDLE hEvent;
+} DUET32_OVERLAPPED;
+
+static int duet32_is_kernel_iocp_handle(unsigned raw)
+{
+    const unsigned tag = raw & 0xFFFu;
+    const unsigned gen = raw >> 12u;
+    return raw <= 0x7FFFFFFFu && gen != 0u && tag >= 0xB00u && tag < 0xB40u;
+}
+
+static int duet32_iocp_fallback_slot(HANDLE h)
+{
+    const unsigned raw = (unsigned)(unsigned long)h;
+    if (raw < DUET32_IOCP_FALLBACK_BASE || raw >= DUET32_IOCP_FALLBACK_BASE + DUET32_IOCP_FALLBACK_MAX)
+        return -1;
+    const int slot = (int)(raw - DUET32_IOCP_FALLBACK_BASE);
+    if (!s_iocp32[slot].in_use)
+        return -1;
+    return slot;
+}
+
+static DWORD duet32_ntstatus_to_dos_error(unsigned status)
+{
+    switch (status)
+    {
+    case 0x00000000u: /* STATUS_SUCCESS */
+        return 0u;
+    case 0x00000103u: /* STATUS_PENDING */
+        return 997u;  /* ERROR_IO_PENDING */
+    case 0xC0000011u: /* STATUS_END_OF_FILE */
+        return 38u;   /* ERROR_HANDLE_EOF */
+    case 0xC0000120u: /* STATUS_CANCELLED */
+        return 995u;  /* ERROR_OPERATION_ABORTED */
+    case 0xC0000022u: /* STATUS_ACCESS_DENIED */
+        return 5u;    /* ERROR_ACCESS_DENIED */
+    case 0xC0000008u: /* STATUS_INVALID_HANDLE */
+        return 6u;    /* ERROR_INVALID_HANDLE */
+    case 0xC000000Du: /* STATUS_INVALID_PARAMETER */
+        return 87u;   /* ERROR_INVALID_PARAMETER */
+    case 0xC0000017u: /* STATUS_NO_MEMORY */
+        return 8u;    /* ERROR_NOT_ENOUGH_MEMORY */
+    default:
+        return 31u; /* ERROR_GEN_FAILURE */
+    }
+}
+
+/* Check pending user APCs (via SleepEx(0, TRUE), which drains both kernel and
+ * local overflow queues without sleeping) plus kernel thread alert state.
+ * Returns 1 if an APC or thread alert fired, else 0. */
+static int duet32_check_alertable_interrupt(void)
+{
+    if (SleepEx(0u, 1) == 0x000000C0u /* WAIT_IO_COMPLETION */)
+        return 1;
+    const unsigned alert_rv = (unsigned)duet_syscall1(56 /* SYS_NT_INVOKE */, 0x01D3u /* NtTestAlert */);
+    if (alert_rv == 0x000000C0u /* STATUS_USER_APC */)
+    {
+        (void)SleepEx(0u, 1);
+        return 1;
+    }
+    if (alert_rv == 0x00000101u /* STATUS_ALERTED */)
+        return 1;
+    return 0;
+}
+
+static int duet32_iocp_remove_kernel(HANDLE iocp, unsigned long long* out_key, unsigned long long* out_ov,
+                                     unsigned long long out_iosb[2], DWORD timeout_ms)
+{
+    return duet_syscall5(161 /* SYS_IOCP_REMOVE */, (unsigned)(unsigned long)iocp, (unsigned)(unsigned long)out_key,
+                         (unsigned)(unsigned long)out_ov, (unsigned)(unsigned long)out_iosb, timeout_ms);
+}
+
+static void duet32_iocp_store_entry(DUET32_OVERLAPPED_ENTRY* dst, unsigned long long key, unsigned long long ov,
+                                    unsigned long long status, unsigned long long bytes)
+{
+    dst->lpCompletionKey = (unsigned)key;
+    dst->lpOverlapped = (void*)(unsigned long)(unsigned)ov;
+    dst->Internal = (unsigned)status;
+    dst->dwNumberOfBytesTransferred = (DWORD)bytes;
+}
+
 __declspec(dllexport) HANDLE __stdcall CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingCompletionPort,
                                                               unsigned CompletionKey, DWORD NumberOfConcurrentThreads)
 {
-    (void)FileHandle;
-    (void)CompletionKey;
     (void)NumberOfConcurrentThreads;
-    return ExistingCompletionPort ? ExistingCompletionPort : (HANDLE)0x10C00001u;
+    HANDLE iocp = ExistingCompletionPort;
+    int created_here = 0;
+    if (iocp == (HANDLE)0)
+    {
+        /* Windows completion queues are effectively unbounded; ask for a
+         * 256-packet ring (SYS_WIN32_EXT_OP op 11, IocpCreateEx) and fall
+         * back to the default 32-packet SYS_IOCP_CREATE on older kernels. */
+        int kh = duet_syscall2(240 /* SYS_WIN32_EXT_OP */, 11u /* kWin32ExtIocpCreateEx */, 256u);
+        if (kh <= 0)
+            kh = duet_syscall0(159 /* SYS_IOCP_CREATE */);
+        if (kh > 0)
+        {
+            iocp = (HANDLE)(unsigned long)(unsigned)kh;
+            created_here = 1;
+        }
+        else
+        {
+            for (int i = 0; i < DUET32_IOCP_FALLBACK_MAX; ++i)
+            {
+                if (!s_iocp32[i].in_use)
+                {
+                    s_iocp32[i].head = 0;
+                    s_iocp32[i].tail = 0;
+                    s_iocp32[i].in_use = 1;
+                    iocp = (HANDLE)(unsigned long)(DUET32_IOCP_FALLBACK_BASE + (unsigned)i);
+                    created_here = 1;
+                    break;
+                }
+            }
+            if (iocp == (HANDLE)0)
+            {
+                SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+                return (HANDLE)0;
+            }
+        }
+    }
+
+    const unsigned fh_raw = (unsigned)(unsigned long)FileHandle;
+    const unsigned iocp_raw = (unsigned)(unsigned long)iocp;
+    if (Duet32IsFileHandle(FileHandle) && duet32_is_kernel_iocp_handle(iocp_raw))
+    {
+        /* File handle: SYS_WIN32_EXT_OP op 13, FileIocpAssociate. Later
+         * overlapped ReadFile / WriteFile successes queue packets here. */
+        const int bind_rv = duet_syscall4(240 /* SYS_WIN32_EXT_OP */, 13u /* kWin32ExtFileIocpAssociate */, fh_raw,
+                                          iocp_raw, CompletionKey);
+        if (bind_rv != 0)
+        {
+            if (created_here)
+                (void)duet_syscall1(162 /* SYS_IOCP_CLOSE */, iocp_raw);
+            SetLastError(bind_rv == (int)0xC000009Au   ? 1450u /* ERROR_NO_SYSTEM_RESOURCES */
+                         : bind_rv == (int)0xC000000Du ? 87u   /* ERROR_INVALID_PARAMETER (already associated) */
+                                                       : 6u /* ERROR_INVALID_HANDLE */);
+            return (HANDLE)0;
+        }
+        return iocp;
+    }
+    if (fh_raw != 0xFFFFFFFFu && fh_raw < 256u && (ExistingCompletionPort != (HANDLE)0 || fh_raw != 0u) &&
+        duet32_is_kernel_iocp_handle(iocp_raw))
+    {
+        const int bind_rv =
+            duet_syscall4(153 /* SYS_SOCKET_OP */, 17u /* kSockOpBindIocp */, fh_raw, iocp_raw, CompletionKey);
+        if (bind_rv < 0)
+        {
+            if (created_here)
+                (void)duet_syscall1(162 /* SYS_IOCP_CLOSE */, iocp_raw);
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+            return (HANDLE)0;
+        }
+    }
+    return iocp;
 }
 
 __declspec(dllexport) BOOL __stdcall PostQueuedCompletionStatus(HANDLE CompletionPort, DWORD dwNumberOfBytesTransferred,
                                                                 unsigned dwCompletionKey, void* lpOverlapped)
 {
-    (void)CompletionPort;
-    (void)dwNumberOfBytesTransferred;
-    (void)dwCompletionKey;
-    (void)lpOverlapped;
+    const unsigned raw = (unsigned)(unsigned long)CompletionPort;
+    if (duet32_is_kernel_iocp_handle(raw))
+    {
+        /* SYS_WIN32_EXT_OP op 12, IocpPostEx: distinguishes a full ring
+         * (STATUS_INSUFFICIENT_RESOURCES) from a bad handle. */
+        const int rv =
+            duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 12u /* kWin32ExtIocpPostEx */, raw, dwNumberOfBytesTransferred,
+                          dwCompletionKey, (unsigned)(unsigned long)lpOverlapped);
+        if (rv == 0)
+            return 1;
+        SetLastError(rv == (int)0xC000009Au ? 1450u /* ERROR_NO_SYSTEM_RESOURCES */ : 6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    const int slot = duet32_iocp_fallback_slot(CompletionPort);
+    if (slot < 0)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    const int next = (s_iocp32[slot].tail + 1) % DUET32_IOCP_FALLBACK_RING;
+    if (next == s_iocp32[slot].head)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return 0;
+    }
+    s_iocp32[slot].ring[s_iocp32[slot].tail].bytes = dwNumberOfBytesTransferred;
+    s_iocp32[slot].ring[s_iocp32[slot].tail].key = dwCompletionKey;
+    s_iocp32[slot].ring[s_iocp32[slot].tail].ov = lpOverlapped;
+    s_iocp32[slot].tail = next;
     return 1;
 }
 
@@ -1113,16 +1735,293 @@ __declspec(dllexport) BOOL __stdcall GetQueuedCompletionStatus(HANDLE Completion
                                                                unsigned* lpCompletionKey, void** lpOverlapped,
                                                                DWORD dwMilliseconds)
 {
-    (void)CompletionPort;
-    (void)dwMilliseconds;
-    if (lpNumberOfBytesTransferred)
-        *lpNumberOfBytesTransferred = 0u;
-    if (lpCompletionKey)
-        *lpCompletionKey = 0u;
-    if (lpOverlapped)
-        *lpOverlapped = (void*)0;
+    const unsigned raw = (unsigned)(unsigned long)CompletionPort;
+    if (duet32_is_kernel_iocp_handle(raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        const int rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, dwMilliseconds);
+        if (rv == 1)
+        {
+            if (lpNumberOfBytesTransferred != (DWORD*)0)
+                *lpNumberOfBytesTransferred = (DWORD)iosb[1];
+            if (lpCompletionKey != (unsigned*)0)
+                *lpCompletionKey = (unsigned)out_key;
+            if (lpOverlapped != (void**)0)
+                *lpOverlapped = (void*)(unsigned long)(unsigned)out_ov;
+            if (iosb[0] != 0ULL)
+            {
+                SetLastError(duet32_ntstatus_to_dos_error((unsigned)iosb[0]));
+                return 0;
+            }
+            return 1;
+        }
+        if (lpOverlapped != (void**)0)
+            *lpOverlapped = (void*)0;
+        if (rv == 0)
+            SetLastError(258u /* WAIT_TIMEOUT */);
+        else if (rv == -2)
+            SetLastError(735u /* ERROR_ABANDONED_WAIT_0 */);
+        else
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    const int slot = duet32_iocp_fallback_slot(CompletionPort);
+    if (slot < 0)
+    {
+        if (lpOverlapped != (void**)0)
+            *lpOverlapped = (void*)0;
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    if (s_iocp32[slot].head == s_iocp32[slot].tail)
+    {
+        if (lpOverlapped != (void**)0)
+            *lpOverlapped = (void*)0;
+        SetLastError(258u /* WAIT_TIMEOUT */);
+        return 0;
+    }
+    if (lpNumberOfBytesTransferred != (DWORD*)0)
+        *lpNumberOfBytesTransferred = s_iocp32[slot].ring[s_iocp32[slot].head].bytes;
+    if (lpCompletionKey != (unsigned*)0)
+        *lpCompletionKey = s_iocp32[slot].ring[s_iocp32[slot].head].key;
+    if (lpOverlapped != (void**)0)
+        *lpOverlapped = s_iocp32[slot].ring[s_iocp32[slot].head].ov;
+    s_iocp32[slot].head = (s_iocp32[slot].head + 1) % DUET32_IOCP_FALLBACK_RING;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetQueuedCompletionStatusEx(HANDLE CompletionPort,
+                                                                 DUET32_OVERLAPPED_ENTRY* lpCompletionPortEntries,
+                                                                 unsigned long ulCount,
+                                                                 unsigned long* ulNumEntriesRemoved,
+                                                                 DWORD dwMilliseconds, BOOL fAlertable)
+{
+    if (ulNumEntriesRemoved != (unsigned long*)0)
+        *ulNumEntriesRemoved = 0UL;
+    if (lpCompletionPortEntries == (DUET32_OVERLAPPED_ENTRY*)0 || ulNumEntriesRemoved == (unsigned long*)0 ||
+        ulCount == 0UL)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    const unsigned raw = (unsigned)(unsigned long)CompletionPort;
+    if (raw == 0u || raw == 0xFFFFFFFFu)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    if (duet32_is_kernel_iocp_handle(raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        int rv = 0;
+
+        if (!fAlertable)
+        {
+            rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, dwMilliseconds);
+        }
+        else
+        {
+            /* Non-blocking probe first validates the handle before firing APCs
+             * and returns immediately if a completion is already queued. */
+            rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0u);
+            if (rv == 0)
+            {
+                if (duet32_check_alertable_interrupt())
+                {
+                    SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                    return 0;
+                }
+                if (dwMilliseconds != 0u)
+                {
+                    DWORD remaining = dwMilliseconds;
+                    const DWORD kSliceMs = 10u;
+                    for (;;)
+                    {
+                        DWORD chunk = kSliceMs;
+                        if (dwMilliseconds != 0xFFFFFFFFu)
+                        {
+                            if (remaining == 0u)
+                                break;
+                            if (remaining < kSliceMs)
+                                chunk = remaining;
+                        }
+                        rv = duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, chunk);
+                        if (rv != 0)
+                            break;
+                        if (duet32_check_alertable_interrupt())
+                        {
+                            SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                            return 0;
+                        }
+                        if (dwMilliseconds != 0xFFFFFFFFu)
+                            remaining = (remaining <= chunk) ? 0u : (remaining - chunk);
+                    }
+                }
+            }
+        }
+
+        if (rv == 1)
+        {
+            unsigned long filled = 1UL;
+            duet32_iocp_store_entry(&lpCompletionPortEntries[0], out_key, out_ov, iosb[0], iosb[1]);
+            while (filled < ulCount)
+            {
+                out_key = 0;
+                out_ov = 0;
+                iosb[0] = 0;
+                iosb[1] = 0;
+                if (duet32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0u) != 1)
+                    break;
+                duet32_iocp_store_entry(&lpCompletionPortEntries[filled], out_key, out_ov, iosb[0], iosb[1]);
+                ++filled;
+            }
+            *ulNumEntriesRemoved = filled;
+            return 1;
+        }
+        if (rv == 0)
+            SetLastError(258u /* WAIT_TIMEOUT */);
+        else if (rv == -2)
+            SetLastError(735u /* ERROR_ABANDONED_WAIT_0 */);
+        else
+            SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    const int slot = duet32_iocp_fallback_slot(CompletionPort);
+    if (slot < 0)
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    unsigned long filled = 0UL;
+    while (filled < ulCount && s_iocp32[slot].head != s_iocp32[slot].tail)
+    {
+        const DUET32_IOCP_FALLBACK_ENTRY* e = &s_iocp32[slot].ring[s_iocp32[slot].head];
+        duet32_iocp_store_entry(&lpCompletionPortEntries[filled], (unsigned long long)e->key,
+                                (unsigned long long)(unsigned)(unsigned long)e->ov, 0ULL, (unsigned long long)e->bytes);
+        s_iocp32[slot].head = (s_iocp32[slot].head + 1) % DUET32_IOCP_FALLBACK_RING;
+        ++filled;
+    }
+    if (filled > 0UL)
+    {
+        *ulNumEntriesRemoved = filled;
+        return 1;
+    }
+    if (fAlertable && duet32_check_alertable_interrupt())
+    {
+        SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+        return 0;
+    }
     SetLastError(258u /* WAIT_TIMEOUT */);
     return 0;
+}
+
+static unsigned duet32_overlapped_read_u32(const void* ov, unsigned off)
+{
+    const volatile unsigned char* p = (const volatile unsigned char*)ov + off;
+    unsigned val = 0;
+    unsigned char* dst = (unsigned char*)&val;
+    for (unsigned i = 0; i < sizeof(val); ++i)
+        dst[i] = p[i];
+    return val;
+}
+
+static int duet32_is_live_file_handle(HANDLE hFile)
+{
+    if (!Duet32IsFileHandle(hFile))
+        return 0;
+    unsigned long long fsize = 0;
+    return duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsize) == 0;
+}
+
+__declspec(dllexport) BOOL __stdcall GetOverlappedResultEx(HANDLE hFile, void* lpOverlapped,
+                                                           DWORD* lpNumberOfBytesTransferred, DWORD dwMilliseconds,
+                                                           BOOL bAlertable)
+{
+    if (lpOverlapped == (void*)0 || lpNumberOfBytesTransferred == (DWORD*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    if (!duet32_is_live_file_handle(hFile))
+    {
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+
+    unsigned status = duet32_overlapped_read_u32(lpOverlapped, 0u /* Internal */);
+    if (status == 0x00000103u /* STATUS_PENDING */)
+    {
+        const unsigned raw_ev = duet32_overlapped_read_u32(lpOverlapped, 16u /* hEvent */);
+        const HANDLE ev = (HANDLE)(unsigned long)(raw_ev & ~1u);
+
+        if (dwMilliseconds == 0u)
+        {
+            if (bAlertable && duet32_check_alertable_interrupt())
+            {
+                SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                return 0;
+            }
+            SetLastError(996u /* ERROR_IO_INCOMPLETE */);
+            return 0;
+        }
+
+        if (ev != (HANDLE)0)
+        {
+            const DWORD w = WaitForSingleObjectEx(ev, dwMilliseconds, bAlertable);
+            if (w == 0x000000C0u /* WAIT_IO_COMPLETION */)
+            {
+                SetLastError(0x000000C0u);
+                return 0;
+            }
+            if (w == 258u /* WAIT_TIMEOUT */)
+            {
+                SetLastError(258u);
+                return 0;
+            }
+            if (w != 0u /* WAIT_OBJECT_0 */)
+            {
+                SetLastError(6u /* ERROR_INVALID_HANDLE */);
+                return 0;
+            }
+            status = duet32_overlapped_read_u32(lpOverlapped, 0u /* Internal */);
+            if (status == 0x00000103u /* STATUS_PENDING */)
+            {
+                SetLastError(996u /* ERROR_IO_INCOMPLETE */);
+                return 0;
+            }
+        }
+        else
+        {
+            if (bAlertable && duet32_check_alertable_interrupt())
+            {
+                SetLastError(0x000000C0u /* WAIT_IO_COMPLETION */);
+                return 0;
+            }
+            SetLastError(996u /* ERROR_IO_INCOMPLETE */);
+            return 0;
+        }
+    }
+
+    const unsigned bytes = duet32_overlapped_read_u32(lpOverlapped, 4u /* InternalHigh */);
+    *lpNumberOfBytesTransferred = (DWORD)bytes;
+    if (status == 0x00000000u /* STATUS_SUCCESS */)
+        return 1;
+
+    SetLastError(duet32_ntstatus_to_dos_error(status));
+    return 0;
+}
+
+__declspec(dllexport) BOOL __stdcall GetOverlappedResult(HANDLE hFile, void* lpOverlapped,
+                                                         DWORD* lpNumberOfBytesTransferred, BOOL bWait)
+{
+    return GetOverlappedResultEx(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait ? 0xFFFFFFFFu : 0u, 0);
 }
 
 static char s_cwd32[260] = "C:\\";
@@ -1159,44 +2058,6 @@ __declspec(dllexport) UINT __stdcall GetDriveTypeA(const char* lpRootPathName)
     return 3u; /* DRIVE_FIXED */
 }
 
-__declspec(dllexport) char* __stdcall GetEnvironmentStrings(void)
-{
-    static char s_env[] = "OS=Windows_NT\0PATH=C:\\Windows\\System32\0";
-    return s_env;
-}
-
-__declspec(dllexport) char* __stdcall GetEnvironmentStringsA(void)
-{
-    return GetEnvironmentStrings();
-}
-
-__declspec(dllexport) wchar_t16* __stdcall GetEnvironmentStringsW(void)
-{
-    static wchar_t16 s_env_w[] = {'O', 'S',  '=', 'D', 'u', 'e',  't', 'O', 'S', 0,   'P', 'A',
-                                  'T', 'H',  '=', 'C', ':', '\\', 'W', 'i', 'n', 'd', 'o', 'w',
-                                  's', '\\', 'S', 'y', 's', 't',  'e', 'm', '3', '2', 0,   0};
-    return s_env_w;
-}
-
-__declspec(dllexport) BOOL __stdcall FreeEnvironmentStringsA(char* penv)
-{
-    (void)penv;
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall FreeEnvironmentStringsW(wchar_t16* penv)
-{
-    (void)penv;
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall SetEnvironmentVariableA(const char* lpName, const char* lpValue)
-{
-    (void)lpName;
-    (void)lpValue;
-    return 1;
-}
-
 __declspec(dllexport) BOOL __stdcall GetComputerNameA(char* lpBuffer, DWORD* nSize)
 {
     static const char kHost[] = "DUETOS";
@@ -1221,35 +2082,8 @@ __declspec(dllexport) BOOL __stdcall GetExitCodeProcess(HANDLE hProcess, DWORD* 
     return 1;
 }
 
-__declspec(dllexport) BOOL __stdcall GetFileTime(HANDLE hFile, DWORD* lpCreation, DWORD* lpAccess, DWORD* lpWrite)
-{
-    (void)hFile;
-    if (lpCreation)
-    {
-        lpCreation[0] = 0xDC9E0000u;
-        lpCreation[1] = 0x01DA43B5u;
-    }
-    if (lpAccess)
-    {
-        lpAccess[0] = 0xDC9E0000u;
-        lpAccess[1] = 0x01DA43B5u;
-    }
-    if (lpWrite)
-    {
-        lpWrite[0] = 0xDC9E0000u;
-        lpWrite[1] = 0x01DA43B5u;
-    }
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall SetFileTime(HANDLE hFile, const void* c, const void* a, const void* w)
-{
-    (void)hFile;
-    (void)c;
-    (void)a;
-    (void)w;
-    return 1;
-}
+/* GetFileTime / SetFileTime live in kernel32_32_fs.c (kernel timestamp
+ * overlay via SYS_WIN32_EXT_OP). */
 
 __declspec(dllexport) DWORD __stdcall GetFullPathNameA(const char* lpFileName, DWORD nBufferLength, char* lpBuffer,
                                                        char** lpFilePart)
@@ -1290,10 +2124,16 @@ __declspec(dllexport) DWORD __stdcall GetTimeZoneInformation(void* lpTimeZoneInf
 
 __declspec(dllexport) BOOL __stdcall SystemTimeToFileTime(const unsigned short* st, DWORD* ft)
 {
-    (void)st;
-    if (!ft)
+    if (!st || !ft)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    GetSystemTimeAsFileTime(ft);
+    }
+    if (duet_syscall2(41 /* SYS_ST_TO_FT */, (unsigned)(unsigned long)st, (unsigned)(unsigned long)ft) != 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
     return 1;
 }
 
@@ -1623,12 +2463,22 @@ __declspec(dllexport) BOOL __stdcall SetStdHandle(DWORD nStdHandle, HANDLE hHand
     return 1;
 }
 
+__attribute__((naked))
 __declspec(dllexport) void __stdcall RtlUnwind(void* targetFrame, void* targetIp, void* excRecord, void* returnValue)
 {
-    (void)targetFrame;
-    (void)targetIp;
-    (void)excRecord;
-    (void)returnValue;
+    __asm__ volatile(DUET32_NAKED_CAPTURE_TO_STACK_ASM("_k32_seed_context", 752) "pushl %eax\n\t"
+                                                                                 "pushl 748(%eax)\n\t"
+                                                                                 "pushl 744(%eax)\n\t"
+                                                                                 "pushl 740(%eax)\n\t"
+                                                                                 "pushl 736(%eax)\n\t"
+                                                                                 "call _k32_rtl_unwind_helper\n\t"
+                                                                                 "addl $20, %esp\n\t"
+                                                                                 "addl $0x2CC, %esp\n\t"
+                                                                                 "popl %edx\n\t"
+                                                                                 "popl %ecx\n\t"
+                                                                                 "popl %eax\n\t"
+                                                                                 "popfl\n\t"
+                                                                                 "ret $16");
 }
 
 __declspec(dllexport) BOOL __stdcall GetStringTypeW(DWORD dwInfoType, const wchar_t16* lpSrcStr, int cchSrc,
@@ -1714,3 +2564,4 @@ __declspec(dllexport) char* __stdcall lstrcpynA(char* dst, const char* src, int 
     dst[i] = '\0';
     return dst;
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

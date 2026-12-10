@@ -32,7 +32,7 @@ PRESET="${DUETOS_PRESET:-x86_64-release}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 EFI_IMAGE="${BUILD_DIR}/boot/uefi/BOOTX64.EFI"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
-TIMEOUT_SECS="${DUETOS_TIMEOUT:-15}"
+TIMEOUT_SECS="${DUETOS_TIMEOUT:-25}"
 
 # OVMF firmware path. The naming has shifted across Ubuntu/Debian
 # revisions; check the canonical locations in order. The combined
@@ -49,15 +49,21 @@ for cand in \
     fi
 done
 
-# Markers to grep for in the captured serial log. Keep both in
-# sync with boot/uefi/main.cpp.
-#   BANNER  — Phase A toolchain-proof banner.
-#   KERNEL  — Phase B.1 marker emitted after a successful
-#             open + read + validate of duetos-kernel.elf on the
-#             boot ESP. Absence indicates the loader couldn't
-#             find / open / read / validate the kernel image.
+# Markers to grep for in the captured serial log. Keep in sync with
+# boot/uefi/main.cpp and kernel/core/boot_bringup.cpp.
+#   BANNER       — Phase A toolchain-proof banner.
+#   B1 / KERNEL  — Phase B.1 kernel ELF header validation.
+#   B2           — Phase B.2 PT_LOAD + 2 MiB KASLR load + entry_uefi lookup.
+#   B3           — Phase B.3 4-level page tables + Multiboot2 shim + ExitBootServices.
+#   KERNEL_ENTRY — Kernel reached 64-bit long mode via entry_uefi.
+#   HANDOFF      — Kernel validated DuetosBootInfo and applied KASLR slide.
 readonly BANNER_NEEDLE="DuetOS UEFI loader v0"
+readonly B1_NEEDLE="[uefi-b1]"
 readonly KERNEL_NEEDLE="kernel ELF: valid x86_64 image"
+readonly B2_NEEDLE="[uefi-b2]"
+readonly B3_NEEDLE="[uefi-b3]"
+readonly KERNEL_ENTRY_NEEDLE="[boot] DuetOS kernel reached long mode."
+readonly UEFI_HANDOFF_NEEDLE="[boot] UEFI handoff verified"
 
 # --------------------------------------------------------------
 # Prerequisite checks. Fail with code 2 + a useful "what to do"
@@ -123,6 +129,7 @@ cp "${KERNEL_ELF}" "${ESP_DIR}/duetos-kernel.elf"
 echo "[uefi-smoke] booting ${EFI_IMAGE} under OVMF (timeout ${TIMEOUT_SECS}s)"
 set +e
 timeout "${TIMEOUT_SECS}" qemu-system-x86_64 \
+    -m 512M \
     -bios "${OVMF_CODE}" \
     -drive "format=raw,file=fat:rw:${ESP_DIR}" \
     -display none \
@@ -143,17 +150,24 @@ set -e
 # a fault during firmware load and a Phase A regression.
 # --------------------------------------------------------------
 
-if ! grep -q "${BANNER_NEEDLE}" "${LOG_FILE}"; then
-    echo "[uefi-smoke] FAIL (Phase A banner NOT found; qemu exit=${QEMU_EXIT})"
-    echo "--- last 40 lines of serial log ---"
-    tail -40 "${LOG_FILE}" || true
-    exit 1
-fi
-if ! grep -q "${KERNEL_NEEDLE}" "${LOG_FILE}"; then
-    echo "[uefi-smoke] FAIL (Phase B.1 kernel-validation marker NOT found; qemu exit=${QEMU_EXIT})"
-    echo "--- last 40 lines of serial log ---"
-    tail -40 "${LOG_FILE}" || true
-    exit 1
-fi
-echo "[uefi-smoke] PASS (Phase A banner + Phase B.1 kernel ELF validated; qemu exit=${QEMU_EXIT})"
+check_marker() {
+    local label="$1"
+    local needle="$2"
+    if ! grep -Fq "${needle}" "${LOG_FILE}"; then
+        echo "[uefi-smoke] FAIL (${label} NOT found: '${needle}'; qemu exit=${QEMU_EXIT})"
+        echo "--- last 40 lines of serial log ---"
+        tail -40 "${LOG_FILE}" || true
+        exit 1
+    fi
+}
+
+check_marker "Phase A banner" "${BANNER_NEEDLE}"
+check_marker "Phase B.1 prefix" "${B1_NEEDLE}"
+check_marker "Phase B.1 kernel-validation marker" "${KERNEL_NEEDLE}"
+check_marker "Phase B.2 PT_LOAD/KASLR marker" "${B2_NEEDLE}"
+check_marker "Phase B.3 page-table/ExitBootServices marker" "${B3_NEEDLE}"
+check_marker "Kernel long-mode entry" "${KERNEL_ENTRY_NEEDLE}"
+check_marker "Kernel UEFI handoff verified" "${UEFI_HANDOFF_NEEDLE}"
+
+echo "[uefi-smoke] PASS (Phase A + B.1 + B.2 + B.3 + kernel UEFI handoff verified; qemu exit=${QEMU_EXIT})"
 exit 0

@@ -11,7 +11,12 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "time/timekeeper.h"
+#include "util/soft_float.h"
 #include "util/string.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 /*
  * DuetOS — Vulkan ICD implementation, v0.
@@ -295,15 +300,38 @@ struct DebugLabelEntry
 DebugLabelEntry g_debug_label_table[kMaxDebugLabels] = {};
 u32 g_debug_label_head = 0;
 
+#if defined(_MSC_VER)
+using AtomicFlag = long;
+inline bool AtomicFlagExchangeTrue(AtomicFlag* flag)
+{
+    return _InterlockedExchange(flag, 1L) != 0L;
+}
+inline void AtomicFlagStoreFalse(AtomicFlag* flag)
+{
+    _ReadWriteBarrier();
+    _InterlockedExchange(flag, 0L);
+}
+#else
+using AtomicFlag = bool;
+inline bool AtomicFlagExchangeTrue(AtomicFlag* flag)
+{
+    return __atomic_exchange_n(flag, true, __ATOMIC_ACQ_REL);
+}
+inline void AtomicFlagStoreFalse(AtomicFlag* flag)
+{
+    __atomic_store_n(flag, false, __ATOMIC_RELEASE);
+}
+#endif
+
 // One-shot logging keyed by entry point.  Enum + LogOnce
 // signature live in `graphics_vk_internal.h` so other TUs can
 // participate.  Storage lives here.
-bool g_logged[EpCount] = {};
+AtomicFlag g_logged[EpCount] = {};
 void LogOnce(EpId id, const char* name)
 {
     if (id < 0 || id >= EpCount)
         return;
-    if (__atomic_exchange_n(&g_logged[id], true, __ATOMIC_ACQ_REL))
+    if (AtomicFlagExchangeTrue(&g_logged[id]))
         return;
     // Hold the line guard across the 3-call chain so a concurrent
     // writer (net-smoke, a klog WARN) can't splice between the prefix,
@@ -362,6 +390,311 @@ u32 ColorToRgb(const VkClearColorValue& c)
     const u32 g = c.uint32[1] & 0xFFu;
     const u32 b = c.uint32[2] & 0xFFu;
     return (r << 16) | (g << 8) | b;
+}
+
+// -------------------------------------------------------------------
+// Per-render-target 16-bit software depth surfaces.
+// -------------------------------------------------------------------
+//
+// Keyed by render-target identity (`kScanoutDepthKey` == 0 for the
+// live scanout framebuffer, or the off-screen `VkImage` handle for
+// image-backed targets) and extent `(w, h)`. All `KMalloc`/`KFree`
+// operations run strictly outside `g_vk_lock`.
+
+struct DepthSurfaceEntry
+{
+    bool active;
+    bool retiring;
+    u32 pins;
+    VkImage key;
+    DepthSurface surface;
+};
+
+DepthSurfaceEntry g_depth_surfaces[kMaxDepthSurfaces]{};
+AtomicFlag g_depth_oom_logged = {};
+
+void FillDepthU16(u16* data, u64 count, u16 value)
+{
+    for (u64 i = 0; i < count; ++i)
+        data[i] = value;
+}
+
+bool DepthTargetOwnedLocked(VkImage key, u64 owner_pid)
+{
+    if (key == kScanoutDepthKey)
+        return owner_pid == 0;
+    if (!HandleInRange(key, kImageBase))
+        return false;
+    return PoolIsLiveForCaller(g_image_pool, SlotOf(key, kImageBase), owner_pid);
+}
+
+void DepthSurfaceReleaseSlot(u32 slot)
+{
+    if (slot >= kMaxDepthSurfaces)
+        return;
+    u16* to_free = nullptr;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        auto& e = g_depth_surfaces[slot];
+        if (e.active && e.pins > 0u)
+        {
+            --e.pins;
+            if (e.retiring && e.pins == 0u)
+            {
+                to_free = e.surface.data;
+                e = DepthSurfaceEntry{};
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (to_free != nullptr)
+        mm::KFree(to_free);
+}
+
+u16* DepthSurfaceDetachLocked(VkImage key)
+{
+    for (u32 i = 0; i < kMaxDepthSurfaces; ++i)
+    {
+        auto& e = g_depth_surfaces[i];
+        if (e.active && !e.retiring && e.key == key)
+        {
+            e.key = 0;
+            if (e.pins == 0u)
+            {
+                u16* old_data = e.surface.data;
+                e = DepthSurfaceEntry{};
+                return old_data;
+            }
+            e.retiring = true;
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+DepthSurfaceLease DepthSurfaceAcquireForTarget(VkImage key, u64 owner_pid, u32 w, u32 h)
+{
+    constexpr u32 kMaxDepthDim = 16384u;
+    constexpr u64 kMaxDepthBytes = 64ull * 1024u * 1024u;
+    if (w == 0 || h == 0 || w > kMaxDepthDim || h > kMaxDepthDim)
+        return {};
+    const u64 pixel_count = static_cast<u64>(w) * h;
+    const u64 bytes = pixel_count * sizeof(u16);
+    if (bytes == 0 || bytes > kMaxDepthBytes)
+        return {};
+
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!DepthTargetOwnedLocked(key, owner_pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return {};
+        }
+        bool has_free_slot = false;
+        bool found_key = false;
+        for (u32 i = 0; i < kMaxDepthSurfaces; ++i)
+        {
+            auto& e = g_depth_surfaces[i];
+            if (e.active && !e.retiring && e.key == key)
+            {
+                found_key = true;
+                if (e.surface.data != nullptr && e.surface.w == w && e.surface.h == h)
+                {
+                    ++e.pins;
+                    DepthSurface* out = &e.surface;
+                    sync::SpinLockRelease(g_vk_lock, flags);
+                    return DepthSurfaceLease{out, i};
+                }
+                break;
+            }
+            if (!e.active)
+                has_free_slot = true;
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+        if (!found_key && !has_free_slot)
+            return {};
+    }
+
+    auto* new_data = static_cast<u16*>(mm::KMalloc(bytes));
+    if (new_data == nullptr)
+    {
+        if (!AtomicFlagExchangeTrue(&g_depth_oom_logged))
+            KLOG_WARN_V("subsystems/graphics", "depth surface alloc failed; depth test skipped", bytes);
+        return {};
+    }
+    FillDepthU16(new_data, pixel_count, 0xFFFFu);
+
+    u16* to_free = nullptr;
+    DepthSurface* out_surf = nullptr;
+    u32 out_slot = kMaxDepthSurfaces;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!DepthTargetOwnedLocked(key, owner_pid))
+        {
+            to_free = new_data;
+        }
+        else
+        {
+            i32 match_idx = -1;
+            i32 free_idx = -1;
+            for (u32 i = 0; i < kMaxDepthSurfaces; ++i)
+            {
+                auto& e = g_depth_surfaces[i];
+                if (e.active && !e.retiring && e.key == key)
+                {
+                    match_idx = static_cast<i32>(i);
+                    break;
+                }
+                if (!e.active && free_idx < 0)
+                    free_idx = static_cast<i32>(i);
+            }
+            if (match_idx >= 0)
+            {
+                auto& e = g_depth_surfaces[match_idx];
+                if (e.surface.data != nullptr && e.surface.w == w && e.surface.h == h)
+                {
+                    to_free = new_data;
+                    ++e.pins;
+                    out_surf = &e.surface;
+                    out_slot = static_cast<u32>(match_idx);
+                }
+                else if (e.pins == 0u)
+                {
+                    to_free = e.surface.data;
+                    e.surface.data = new_data;
+                    e.surface.w = w;
+                    e.surface.h = h;
+                    e.pins = 1u;
+                    out_surf = &e.surface;
+                    out_slot = static_cast<u32>(match_idx);
+                }
+                else if (free_idx >= 0)
+                {
+                    // Active leases exist on the previous extent: retire
+                    // the old entry so its last lease frees it, and
+                    // publish the resized buffer in a fresh slot.
+                    e.retiring = true;
+                    e.key = 0;
+                    auto& ne = g_depth_surfaces[free_idx];
+                    ne.active = true;
+                    ne.retiring = false;
+                    ne.pins = 1u;
+                    ne.key = key;
+                    ne.surface.data = new_data;
+                    ne.surface.w = w;
+                    ne.surface.h = h;
+                    out_surf = &ne.surface;
+                    out_slot = static_cast<u32>(free_idx);
+                }
+                else
+                {
+                    to_free = new_data;
+                }
+            }
+            else if (free_idx >= 0)
+            {
+                auto& e = g_depth_surfaces[free_idx];
+                e.active = true;
+                e.retiring = false;
+                e.pins = 1u;
+                e.key = key;
+                e.surface.data = new_data;
+                e.surface.w = w;
+                e.surface.h = h;
+                out_surf = &e.surface;
+                out_slot = static_cast<u32>(free_idx);
+            }
+            else
+            {
+                to_free = new_data;
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (to_free != nullptr)
+        mm::KFree(to_free);
+    return DepthSurfaceLease{out_surf, out_slot};
+}
+
+void DepthSurfaceClearForTarget(VkImage key, u64 owner_pid, u16 value)
+{
+    DepthSurface* surf = nullptr;
+    u32 slot = kMaxDepthSurfaces;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (DepthTargetOwnedLocked(key, owner_pid))
+        {
+            for (u32 i = 0; i < kMaxDepthSurfaces; ++i)
+            {
+                auto& e = g_depth_surfaces[i];
+                if (e.active && !e.retiring && e.key == key && e.surface.data != nullptr)
+                {
+                    ++e.pins;
+                    surf = &e.surface;
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    const DepthSurfaceLease lease{surf, slot};
+    if (lease)
+        FillDepthU16(lease.Get()->data, static_cast<u64>(lease.Get()->w) * lease.Get()->h, value);
+}
+
+void DepthSurfaceFreeForTarget(VkImage key)
+{
+    u16* old_data = nullptr;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        old_data = DepthSurfaceDetachLocked(key);
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (old_data != nullptr)
+        mm::KFree(old_data);
+}
+
+void DepthSurfaceFreeAll()
+{
+    for (u32 i = 0; i < kMaxDepthSurfaces; ++i)
+    {
+        u16* old_data = nullptr;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            auto& e = g_depth_surfaces[i];
+            if (e.active)
+            {
+                e.key = 0;
+                if (e.pins == 0u)
+                {
+                    old_data = e.surface.data;
+                    e = DepthSurfaceEntry{};
+                }
+                else
+                {
+                    e.retiring = true;
+                }
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        if (old_data != nullptr)
+            mm::KFree(old_data);
+    }
+    AtomicFlagStoreFalse(&g_depth_oom_logged);
+}
+
+u32 DepthSurfaceLiveCount()
+{
+    u32 count = 0;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    for (u32 i = 0; i < kMaxDepthSurfaces; ++i)
+    {
+        if (g_depth_surfaces[i].active && g_depth_surfaces[i].surface.data != nullptr)
+            ++count;
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return count;
 }
 
 } // namespace internal
@@ -1344,7 +1677,7 @@ VkResult VkCreateImageWithFormat(VkDevice dev, VkExtent3D extent, u32 format, u3
     {
         return VkResult::ErrorInitializationFailed;
     }
-    if (format > 5u)
+    if (!IsRecognisedImageFormat(format))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     if (caller != 0)
@@ -1383,14 +1716,26 @@ void VkDestroyImage(VkDevice dev, VkImage img)
     if (img == 0 || !HandleInRange(img, kImageBase))
         return;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(img, kImageBase);
-    if (PoolIsLiveForCaller(g_image_pool, slot, caller))
+    u16* depth_to_free = nullptr;
+    u8* stencil_to_free = nullptr;
     {
-        g_image_data[slot] = ImageRecord{};
-        (void)PoolFree(g_image_pool, slot);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 slot = SlotOf(img, kImageBase);
+        if (PoolIsLiveForCaller(g_image_pool, slot, caller))
+        {
+            // Detach keyed depth & stencil entries BEFORE freeing the image
+            // slot so a concurrently recycled slot can never alias them.
+            depth_to_free = DepthSurfaceDetachLocked(img);
+            stencil_to_free = StencilSurfaceDetachLocked(img);
+            g_image_data[slot] = ImageRecord{};
+            (void)PoolFree(g_image_pool, slot);
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
-    sync::SpinLockRelease(g_vk_lock, flags);
+    if (depth_to_free != nullptr)
+        mm::KFree(depth_to_free);
+    if (stencil_to_free != nullptr)
+        mm::KFree(stencil_to_free);
 }
 
 VkResult VkBindImageMemory(VkDevice dev, VkImage img, VkDeviceMemory mem, u64 offset)
@@ -2397,12 +2742,16 @@ VkResult VkGetPhysicalDeviceFormatProperties(VkPhysicalDevice phys, u32 format, 
     const u32 buffer_baseline = kFormatFeatureTransferSrc | kFormatFeatureTransferDst;
     switch (format)
     {
-    case 0: // B8G8R8A8_UNORM
-    case 1: // R8G8B8A8_UNORM
-    case 2: // R8_UNORM
-    case 3: // R8G8_UNORM
-    case 4: // R16_UNORM
-    case 5: // R32G32B32A32_SFLOAT
+    case kVkFormatB8G8R8A8Unorm:
+    case kVkFormatR8G8B8A8Unorm:
+    case kVkFormatR8Unorm:
+    case kVkFormatR8G8Unorm:
+    case kVkFormatR16Unorm:
+    case kVkFormatR32G32B32A32Sfloat:
+    case kVkFormatR8G8B8Unorm:
+    case kVkFormatB8G8R8Unorm:
+    case kVkFormatR8G8B8A8Srgb:
+    case kVkFormatR5G6B5UnormPack16:
         out->linearTilingFeatures = baseline;
         out->optimalTilingFeatures = baseline;
         out->bufferFeatures = buffer_baseline;
@@ -2431,8 +2780,8 @@ VkResult VkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice phys, u32 for
     if (!ok)
         return VkResult::ErrorInitializationFailed;
     // Accept the same internal format set as
-    // VkGetPhysicalDeviceFormatProperties — 0..5 inclusive.
-    if (format > 5u)
+    // VkGetPhysicalDeviceFormatProperties — 0..kVkFormatMaxRecognised.
+    if (!IsRecognisedImageFormat(format))
         return VkResult::ErrorFormatNotSupported;
     *out = VkImageFormatProperties{};
     out->maxExtent = VkExtent3D{16384, 16384, 1};
@@ -2457,19 +2806,33 @@ void PaintClearForOwner(VkImage image, VkClearColorValue color, u64 owner_pid)
         return;
     if ((img.flags & kImageScanoutBacked) == 0)
     {
-        if (img.backing == nullptr || img.format != 0u)
+        if (img.backing == nullptr || !IsRecognisedImageFormat(img.format))
             return;
-        if ((reinterpret_cast<uptr>(img.backing) & 3u) != 0u)
-            return; // misaligned bind offset — refuse unaligned u32 stores
         const u32 w = img.extent.width;
         const u32 h = img.extent.height;
         if (w == 0 || h == 0)
             return;
-        const u32 argb = ((color.uint32[3] & 0xFFu) << 24) | ColorToRgb(color);
-        auto* px = static_cast<u32*>(img.backing);
+        const u32 bpt = BytesPerTexelForFormat(img.format);
+        u8 clear_texel[16]{};
+        if (img.format == kVkFormatR32G32B32A32Sfloat &&
+            (color.uint32[0] > 255u || color.uint32[1] > 255u || color.uint32[2] > 255u || color.uint32[3] > 255u))
+        {
+            // Caller populated IEEE 754 float32[4] lanes directly.
+            PackPixelSf32ToFormat(img.format, color.uint32, clear_texel);
+        }
+        else
+        {
+            const u32 argb = ((color.uint32[3] & 0xFFu) << 24) | ColorToRgb(color);
+            PackPixelArgbToFormat(img.format, argb, clear_texel);
+        }
+        auto* dst = static_cast<u8*>(img.backing);
         const u64 count = static_cast<u64>(w) * h;
         for (u64 i = 0; i < count; ++i)
-            px[i] = argb;
+        {
+            u8* p = dst + i * bpt;
+            for (u32 b = 0; b < bpt; ++b)
+                p[b] = clear_texel[b];
+        }
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         g_image_clear_pixels += w * h;
         sync::SpinLockRelease(g_vk_lock, flags);
@@ -2500,6 +2863,61 @@ void PaintClear(VkImage image, VkClearColorValue color)
     PaintClearForOwner(image, color, CurrentOwnerPid());
 }
 
+void ClearTargetDepthForImage(VkImage image, u64 owner_pid, u16 value, bool allocate_if_missing)
+{
+    if (image == 0)
+    {
+        // Only the kernel (owner_pid == 0) may allocate or clear the
+        // global scanout depth surface.
+        if (owner_pid != 0)
+            return;
+        if (allocate_if_missing)
+        {
+            const auto di = drivers::video::Query();
+            if (di.available && di.width > 0 && di.height > 0)
+            {
+                const DepthSurfaceLease lease = DepthSurfaceAcquireForTarget(kScanoutDepthKey, 0u, di.width, di.height);
+                if (lease)
+                    FillDepthU16(lease.Get()->data, static_cast<u64>(lease.Get()->w) * lease.Get()->h, value);
+            }
+            return;
+        }
+        DepthSurfaceClearForTarget(kScanoutDepthKey, 0u, value);
+        return;
+    }
+    ImageRecord img{};
+    if (!SnapshotImageRecord(image, owner_pid, &img))
+        return;
+    const bool scanout = (img.flags & kImageScanoutBacked) != 0u;
+    if (scanout && owner_pid != 0)
+        return;
+    const VkImage key = scanout ? kScanoutDepthKey : image;
+    if (allocate_if_missing)
+    {
+        u32 w = img.extent.width;
+        u32 h = img.extent.height;
+        if (scanout)
+        {
+            const auto di = drivers::video::Query();
+            if (di.available && di.width > 0 && di.height > 0)
+            {
+                if (w == 0 || w > di.width)
+                    w = di.width;
+                if (h == 0 || h > di.height)
+                    h = di.height;
+            }
+        }
+        if (w > 0 && h > 0)
+        {
+            const DepthSurfaceLease lease = DepthSurfaceAcquireForTarget(key, owner_pid, w, h);
+            if (lease)
+                FillDepthU16(lease.Get()->data, static_cast<u64>(lease.Get()->w) * lease.Get()->h, value);
+        }
+        return;
+    }
+    DepthSurfaceClearForTarget(key, owner_pid, value);
+}
+
 void ReplayClear(const CmdRecord& op, u64 owner_pid)
 {
     PaintClearForOwner(op.image, op.color, owner_pid);
@@ -2528,7 +2946,205 @@ void ReplayBeginRenderPass(const CmdRecord& op, u64 owner_pid)
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     PaintClearForOwner(image, op.color, owner_pid);
-    internal::DepthSurfaceClear(0xFFFFu);
+    ClearTargetDepthForImage(image, owner_pid, 0xFFFFu, /*allocate_if_missing=*/false);
+}
+
+void ReplayCopyImage(const CmdRecord& op, u64 owner_pid)
+{
+    ImageRecord src{};
+    ImageRecord dst{};
+    if (!SnapshotImageRecord(op.src_image, owner_pid, &src) || !SnapshotImageRecord(op.image, owner_pid, &dst))
+        return;
+    if (src.backing == nullptr || dst.backing == nullptr || !IsRecognisedImageFormat(src.format) ||
+        !IsRecognisedImageFormat(dst.format))
+        return;
+    u32 w = op.region_width;
+    u32 h = op.region_height;
+    if (w > src.extent.width)
+        w = src.extent.width;
+    if (w > dst.extent.width)
+        w = dst.extent.width;
+    if (h > src.extent.height)
+        h = src.extent.height;
+    if (h > dst.extent.height)
+        h = dst.extent.height;
+    if (w == 0 || h == 0)
+        return;
+    const u32 sbpt = BytesPerTexelForFormat(src.format);
+    const u32 dbpt = BytesPerTexelForFormat(dst.format);
+    const auto* sp_base = static_cast<const u8*>(src.backing);
+    auto* dp_base = static_cast<u8*>(dst.backing);
+    for (u32 y = 0; y < h; ++y)
+    {
+        const u8* srow = sp_base + static_cast<u64>(y) * src.extent.width * sbpt;
+        u8* drow = dp_base + static_cast<u64>(y) * dst.extent.width * dbpt;
+        if (src.format == dst.format)
+        {
+            const u64 row_bytes = static_cast<u64>(w) * sbpt;
+            for (u64 i = 0; i < row_bytes; ++i)
+                drow[i] = srow[i];
+        }
+        else
+        {
+            for (u32 x = 0; x < w; ++x)
+            {
+                u32 rgba[4]{};
+                UnpackPixelFormatToSf32(src.format, srow + static_cast<u64>(x) * sbpt, rgba);
+                PackPixelSf32ToFormat(dst.format, rgba, drow + static_cast<u64>(x) * dbpt);
+            }
+        }
+    }
+}
+
+void ReplayCopyImageToBuffer(const CmdRecord& op, u64 owner_pid)
+{
+    ImageRecord src{};
+    BufferRecord dst{};
+    if (!SnapshotImageRecord(op.src_image, owner_pid, &src) || !SnapshotBufferRecord(op.dst_buffer, owner_pid, &dst))
+        return;
+    if (src.backing == nullptr || dst.backing == nullptr || !IsRecognisedImageFormat(src.format))
+        return;
+    u32 w = op.region_width;
+    u32 h = op.region_height;
+    if (w > src.extent.width)
+        w = src.extent.width;
+    if (h > src.extent.height)
+        h = src.extent.height;
+    if (w == 0 || h == 0)
+        return;
+    const u64 bpt = BytesPerTexelForFormat(src.format);
+    const u64 total_bytes = static_cast<u64>(w) * h * bpt;
+    if (op.dst_offset > dst.size || total_bytes > dst.size - op.dst_offset)
+        return;
+    const auto* sp_base = static_cast<const u8*>(src.backing);
+    auto* dp_base = static_cast<u8*>(dst.backing) + op.dst_offset;
+    for (u32 y = 0; y < h; ++y)
+    {
+        const u8* srow = sp_base + static_cast<u64>(y) * src.extent.width * bpt;
+        u8* drow = dp_base + static_cast<u64>(y) * w * bpt;
+        const u64 row_bytes = static_cast<u64>(w) * bpt;
+        for (u64 i = 0; i < row_bytes; ++i)
+            drow[i] = srow[i];
+    }
+}
+
+void ReplayBlitImage(const CmdRecord& op, u64 owner_pid)
+{
+    using ::duetos::core::Sf32;
+    using ::duetos::core::Sf32Div;
+    using ::duetos::core::Sf32FromBits;
+    using ::duetos::core::Sf32FromU32;
+    using ::duetos::core::Sf32Mix;
+    using ::duetos::core::Sf32Mul;
+    using ::duetos::core::Sf32Sub;
+    using ::duetos::core::Sf32ToBits;
+    using ::duetos::core::Sf32ToI32;
+
+    ImageRecord src{};
+    ImageRecord dst{};
+    if (!SnapshotImageRecord(op.src_image, owner_pid, &src) || !SnapshotImageRecord(op.image, owner_pid, &dst))
+        return;
+    if (src.backing == nullptr || !IsRecognisedImageFormat(src.format))
+        return;
+    const bool dst_scanout = (dst.flags & kImageScanoutBacked) != 0u;
+    if (!dst_scanout && (dst.backing == nullptr || !IsRecognisedImageFormat(dst.format)))
+        return;
+    if (dst_scanout && owner_pid != 0)
+        return;
+    if (op.src_rect.offset.x < 0 || op.src_rect.offset.y < 0 || op.dst_rect.offset.x < 0 || op.dst_rect.offset.y < 0)
+        return;
+    const u32 sw = op.src_rect.extent.width;
+    const u32 sh = op.src_rect.extent.height;
+    const u32 dw = op.dst_rect.extent.width;
+    const u32 dh = op.dst_rect.extent.height;
+    if (sw == 0 || sh == 0 || dw == 0 || dh == 0)
+        return;
+    const u32 sx0 = static_cast<u32>(op.src_rect.offset.x);
+    const u32 sy0 = static_cast<u32>(op.src_rect.offset.y);
+    const u32 dx0 = static_cast<u32>(op.dst_rect.offset.x);
+    const u32 dy0 = static_cast<u32>(op.dst_rect.offset.y);
+    if (sx0 > src.extent.width || sw > src.extent.width - sx0 || sy0 > src.extent.height ||
+        sh > src.extent.height - sy0)
+        return;
+    if (dx0 > dst.extent.width || dw > dst.extent.width - dx0 || dy0 > dst.extent.height ||
+        dh > dst.extent.height - dy0)
+        return;
+
+    const u32 sbpt = BytesPerTexelForFormat(src.format);
+    const u32 dbpt = BytesPerTexelForFormat(dst.format);
+    const auto* sp_base = static_cast<const u8*>(src.backing);
+    auto* dp_base = static_cast<u8*>(dst.backing);
+
+    for (u32 dy = 0; dy < dh; ++dy)
+    {
+        for (u32 dx = 0; dx < dw; ++dx)
+        {
+            u32 rgba[4]{};
+            if (op.blit_filter == VkFilter::Nearest || (sw == 1u && sh == 1u))
+            {
+                const u32 sx = sx0 + static_cast<u32>((static_cast<u64>(dx) * sw) / dw);
+                const u32 sy = sy0 + static_cast<u32>((static_cast<u64>(dy) * sh) / dh);
+                const u64 soff = (static_cast<u64>(sy) * src.extent.width + sx) * sbpt;
+                UnpackPixelFormatToSf32(src.format, sp_base + soff, rgba);
+            }
+            else
+            {
+                const Sf32 fx = (dw > 1u)
+                                    ? Sf32Div(Sf32Mul(Sf32FromU32(dx), Sf32FromU32(sw - 1u)), Sf32FromU32(dw - 1u))
+                                    : ::duetos::core::Sf32Zero();
+                const Sf32 fy = (dh > 1u)
+                                    ? Sf32Div(Sf32Mul(Sf32FromU32(dy), Sf32FromU32(sh - 1u)), Sf32FromU32(dh - 1u))
+                                    : ::duetos::core::Sf32Zero();
+                const i32 ix = Sf32ToI32(fx);
+                const i32 iy = Sf32ToI32(fy);
+                const u32 ux0 = sx0 + ((ix < 0) ? 0u : (static_cast<u32>(ix) >= sw ? sw - 1u : static_cast<u32>(ix)));
+                const u32 uy0 = sy0 + ((iy < 0) ? 0u : (static_cast<u32>(iy) >= sh ? sh - 1u : static_cast<u32>(iy)));
+                const u32 ux1 = (ux0 + 1u < sx0 + sw) ? (ux0 + 1u) : ux0;
+                const u32 uy1 = (uy0 + 1u < sy0 + sh) ? (uy0 + 1u) : uy0;
+                const Sf32 tx = Sf32Sub(fx, Sf32FromU32(ux0 - sx0));
+                const Sf32 ty = Sf32Sub(fy, Sf32FromU32(uy0 - sy0));
+                u32 c00[4]{}, c10[4]{}, c01[4]{}, c11[4]{};
+                UnpackPixelFormatToSf32(src.format, sp_base + (static_cast<u64>(uy0) * src.extent.width + ux0) * sbpt,
+                                        c00);
+                UnpackPixelFormatToSf32(src.format, sp_base + (static_cast<u64>(uy0) * src.extent.width + ux1) * sbpt,
+                                        c10);
+                UnpackPixelFormatToSf32(src.format, sp_base + (static_cast<u64>(uy1) * src.extent.width + ux0) * sbpt,
+                                        c01);
+                UnpackPixelFormatToSf32(src.format, sp_base + (static_cast<u64>(uy1) * src.extent.width + ux1) * sbpt,
+                                        c11);
+                for (u32 c = 0; c < 4u; ++c)
+                {
+                    const Sf32 top = Sf32Mix(Sf32FromBits(c00[c]), Sf32FromBits(c10[c]), tx);
+                    const Sf32 bot = Sf32Mix(Sf32FromBits(c01[c]), Sf32FromBits(c11[c]), tx);
+                    rgba[c] = Sf32ToBits(Sf32Mix(top, bot, ty));
+                }
+            }
+            if (dst_scanout)
+            {
+                u8 bgra[4]{};
+                PackPixelSf32ToFormat(kVkFormatB8G8R8A8Unorm, rgba, bgra);
+                const u32 rgb =
+                    (static_cast<u32>(bgra[2]) << 16) | (static_cast<u32>(bgra[1]) << 8) | static_cast<u32>(bgra[0]);
+                drivers::video::FramebufferPutPixel(dx0 + dx, dy0 + dy, rgb);
+            }
+            else
+            {
+                const u64 doff = (static_cast<u64>(dy0 + dy) * dst.extent.width + (dx0 + dx)) * dbpt;
+                PackPixelSf32ToFormat(dst.format, rgba, dp_base + doff);
+            }
+        }
+    }
+    if (dst_scanout)
+        drivers::video::FramebufferAddDamage(dx0, dy0, dw, dh);
+}
+
+void ReplayClearAttachments(const CmdRecord& op, const RasterState& st, u64 owner_pid)
+{
+    if (st.rt_image == 0)
+        return;
+    if (op.attachment_count > 0)
+        PaintClearForOwner(st.rt_image, op.color, owner_pid);
+    ClearTargetDepthForImage(st.rt_image, owner_pid, 0xFFFFu, /*allocate_if_missing=*/false);
 }
 
 void ReplayCopyBuffer(const CmdRecord& op, u64 owner_pid)
@@ -2782,7 +3398,8 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
     }
 
     RasterState st{};
-    st.topology = 3; // TriangleList
+    st.topology = 3;      // TriangleList
+    st.depth_compare = 1; // Less default unless overridden by SetDepthCompareOp
     {
         const auto di = drivers::video::Query();
         if (di.available)
@@ -2875,7 +3492,10 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
         case CmdOp::BeginRendering:
         {
             if (op.fill_pattern == 1u)
+            {
                 PaintClearForOwner(op.image, op.color, owner_pid);
+                ClearTargetDepthForImage(op.image, owner_pid, 0xFFFFu, /*allocate_if_missing=*/false);
+            }
             st.rt_image = op.image;
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             ++g_dynamic_renderings;
@@ -2883,10 +3503,18 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
             break;
         }
         case CmdOp::CopyImage:
-        case CmdOp::BlitImage:
-        case CmdOp::CopyImageToBuffer:
         case CmdOp::ResolveImage:
+            ReplayCopyImage(op, owner_pid);
+            break;
+        case CmdOp::BlitImage:
+            ReplayBlitImage(op, owner_pid);
+            break;
+        case CmdOp::CopyImageToBuffer:
+            ReplayCopyImageToBuffer(op, owner_pid);
+            break;
         case CmdOp::ClearAttachments:
+            ReplayClearAttachments(op, st, owner_pid);
+            break;
         case CmdOp::ExecuteCommands:
             ReplayExecuteCommands(op, owner_pid);
             break;
@@ -2953,19 +3581,21 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
             break;
         case CmdOp::ClearDepthStencilImage:
         {
-            bool image_ok = (op.image == 0);
-            if (!image_ok && HandleInRange(op.image, kImageBase))
+            const ::duetos::core::Sf32 d = ::duetos::core::Sf32FromBits(op.depth_bits);
+            u16 clear_val = 0xFFFFu;
+            if (::duetos::core::Sf32IsNaN(d))
             {
-                const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-                image_ok = PoolIsLiveForCaller(g_image_pool, SlotOf(op.image, kImageBase), owner_pid);
-                sync::SpinLockRelease(g_vk_lock, flags);
+                clear_val = 0xFFFFu;
             }
-            if (image_ok)
+            else
             {
-                const u16 clear_val = (op.depth_bits == 0u) ? 0u : 0xFFFFu;
-                if (DepthSurfaceGetOrAlloc() != nullptr)
-                    DepthSurfaceClear(clear_val);
+                const ::duetos::core::Sf32 clamped =
+                    ::duetos::core::Sf32Clamp(d, ::duetos::core::Sf32Zero(), ::duetos::core::Sf32One());
+                const i32 scaled =
+                    ::duetos::core::Sf32ToI32(::duetos::core::Sf32Mul(clamped, ::duetos::core::Sf32FromU32(0xFFFFu)));
+                clear_val = (scaled <= 0) ? 0u : (scaled >= 0xFFFF ? 0xFFFFu : static_cast<u16>(scaled));
             }
+            ClearTargetDepthForImage(op.image, owner_pid, clear_val, /*allocate_if_missing=*/true);
             break;
         }
         case CmdOp::Draw:
@@ -2980,7 +3610,10 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
             st.bound_pipeline = op.pipeline;
             break;
         case CmdOp::BindDescriptorSets:
-            st.bound_descriptor_set = op.descriptor_set;
+            if (op.descriptor_set_index < spirv::Program::kMaxDescriptorSets)
+                st.bound_descriptor_sets[op.descriptor_set_index] = op.descriptor_set;
+            if (op.descriptor_set_index == 0u)
+                st.bound_descriptor_set = op.descriptor_set;
             break;
         case CmdOp::WaitEvents:
         case CmdOp::BeginQuery:
@@ -3453,6 +4086,10 @@ u32 VkReapByOwner(u64 pid)
         }
     };
 
+    u16* detached_depths[kMaxDepthSurfaces]{};
+    u32 detached_depth_count = 0;
+    u8* detached_stencils[kMaxDepthSurfaces]{};
+    u32 detached_stencil_count = 0;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
 
@@ -3466,6 +4103,12 @@ u32 VkReapByOwner(u64 pid)
                     if (HandleInRange(sc.images[i], kImageBase))
                     {
                         const u32 islot = SlotOf(sc.images[i], kImageBase);
+                        u16* d = DepthSurfaceDetachLocked(sc.images[i]);
+                        if (d != nullptr && detached_depth_count < kMaxDepthSurfaces)
+                            detached_depths[detached_depth_count++] = d;
+                        u8* st = StencilSurfaceDetachLocked(sc.images[i]);
+                        if (st != nullptr && detached_stencil_count < kMaxDepthSurfaces)
+                            detached_stencils[detached_stencil_count++] = st;
                         g_image_data[islot] = ImageRecord{};
                         if (PoolFree(g_image_pool, islot))
                             ++reaped;
@@ -3480,6 +4123,19 @@ u32 VkReapByOwner(u64 pid)
         reap_simple_pool(g_cmdpool_pool);
         reap_zero_pool(g_framebuffer_pool, g_framebuffer_data);
         reap_zero_pool(g_imageview_pool, g_imageview_data);
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(g_image_pool, s) && g_image_pool.owner_pid[s] == pid)
+            {
+                const VkImage img_h = HandleFor(kImageBase, s);
+                u16* d = DepthSurfaceDetachLocked(img_h);
+                if (d != nullptr && detached_depth_count < kMaxDepthSurfaces)
+                    detached_depths[detached_depth_count++] = d;
+                u8* st = StencilSurfaceDetachLocked(img_h);
+                if (st != nullptr && detached_stencil_count < kMaxDepthSurfaces)
+                    detached_stencils[detached_stencil_count++] = st;
+            }
+        }
         reap_zero_pool(g_image_pool, g_image_data);
         reap_zero_pool(g_buffer_pool, g_buffer_data);
         for (u32 s = 0; s < kPoolCapacity; ++s)
@@ -3525,7 +4181,10 @@ u32 VkReapByOwner(u64 pid)
         sync::SpinLockRelease(g_vk_lock, flags);
     }
 
-    // Drain heap-backed command buffers, shader modules, and device memory
+    for (u32 i = 0; i < detached_depth_count; ++i)
+        mm::KFree(detached_depths[i]);
+    for (u32 i = 0; i < detached_stencil_count; ++i)
+        mm::KFree(detached_stencils[i]);
     // iteratively outside g_vk_lock to avoid kPoolCapacity-sized stack frames.
     for (u32 s = 0; s < kPoolCapacity;)
     {
@@ -3773,7 +4432,7 @@ bool LeakCheckHandlePools()
         "image-view",      "buffer",          "device-memory", "fence",       "semaphore",    "descriptor-set-layout",
         "descriptor-pool", "descriptor-set",  "surface",       "swapchain",   "sampler",      "event",
         "pipeline-cache",  "query-pool"};
-    constexpr u32 n = sizeof(pools) / sizeof(pools[0]);
+    constexpr u32 n = static_cast<u32>(sizeof(pools) / sizeof(pools[0]));
     u32 leaked_live = 0;
     const char* leaked_name = nullptr;
     {

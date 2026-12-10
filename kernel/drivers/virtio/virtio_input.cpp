@@ -131,6 +131,7 @@ struct virtio_input_event
 
 struct InputState
 {
+    bool attached;
     bool up;
     bool stsq_up;
     u8 irq_vector;
@@ -633,6 +634,15 @@ void VirtioInputPollEntry(void* arg)
     while (driver_lifetime::DriverWorkerLeaseShouldRun(&dev->poll_worker, generation) &&
            VirtioModuleGeneration() == my_gen)
     {
+        if (dev->up && VirtioPciDeviceGone(&dev->layout))
+        {
+            auto flags = sync::SpinLockAcquire(dev->vq_lock);
+            dev->up = false;
+            dev->stsq_up = false;
+            sync::SpinLockRelease(dev->vq_lock, flags);
+            KLOG_WARN("drivers/virtio/input", "device vanished; stopping poll worker");
+            break;
+        }
         const u32 drained = DrainEvents(*dev, kEvtPollBudget);
         if (drained == kEvtPollBudget)
             continue; // burst — keep draining before we sleep.
@@ -725,12 +735,12 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     u32 slot = virtio_irq_contract::kInvalidVirtioInputSlot;
     for (u32 s = 0; s < virtio_irq_contract::kMaxVirtioInputDevices; ++s)
     {
-        if (g_inputs[s].up && virtio_irq_contract::SameBdf(g_inputs[s].layout.addr, L.addr))
+        if (g_inputs[s].attached && virtio_irq_contract::SameBdf(g_inputs[s].layout.addr, L.addr))
         {
             KLOG_WARN("drivers/virtio/input", "duplicate BDF already attached");
             return false;
         }
-        if (!g_inputs[s].up && slot == virtio_irq_contract::kInvalidVirtioInputSlot)
+        if (!g_inputs[s].attached && slot == virtio_irq_contract::kInvalidVirtioInputSlot)
             slot = s;
     }
     if (slot == virtio_irq_contract::kInvalidVirtioInputSlot)
@@ -840,6 +850,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     dev.status_sent = 0;
     dev.irq_notifications = 0;
     dev.layout = layout;
+    dev.attached = true;
     dev.up = true;
 
     // Spec §3.1.1 step 8 — queues configured; finalise the
@@ -860,6 +871,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
         {
             auto flags = sync::SpinLockAcquire(dev.vq_lock);
             dev.up = false;
+            dev.attached = false;
             dev.stsq_up = false;
             sync::SpinLockRelease(dev.vq_lock, flags);
         }
@@ -889,79 +901,103 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     return true;
 }
 
+namespace
+{
+
+void VirtioInputQuiesceSlot(u32 s)
+{
+    if (s >= virtio_irq_contract::kMaxVirtioInputDevices)
+        return;
+    InputState& dev = g_inputs[s];
+    {
+        auto flags = sync::SpinLockAcquire(dev.vq_lock);
+        if (!dev.attached)
+        {
+            sync::SpinLockRelease(dev.vq_lock, flags);
+            return;
+        }
+        dev.up = false;
+        dev.attached = false;
+        dev.stsq_up = false;
+        sync::SpinLockRelease(dev.vq_lock, flags);
+    }
+
+    const u64 gen = driver_lifetime::DriverWorkerLeaseActiveGeneration(&dev.poll_worker);
+    if (gen != 0)
+    {
+        (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&dev.poll_worker, gen);
+        duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+        for (u32 waited = 0; waited < kInputJoinBudgetTicks; ++waited)
+        {
+            if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&dev.poll_worker, gen))
+                break;
+            duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
+            duetos::sched::SchedSleepTicks(1);
+        }
+    }
+
+    // Stop hardware (clear BME + reset device) BEFORE removing the IDT
+    // handler or freeing virtqueue / event-buffer pages.
+    VirtioPciParkUnclaimed(&dev.layout);
+    if (dev.irq_vector != 0)
+    {
+        duetos::arch::IrqInstall(dev.irq_vector, nullptr);
+        dev.irq_vector = 0;
+    }
+
+    const bool worker_joined = (gen == 0) || driver_lifetime::DriverWorkerLeaseRelease(&dev.poll_worker, gen);
+    if (!worker_joined)
+    {
+        KLOG_ERROR_V("drivers/virtio/input", "poll worker join timed out; DMA retained for slot", static_cast<u64>(s));
+        return;
+    }
+
+    auto flags = sync::SpinLockAcquire(dev.vq_lock);
+    VirtioQueueTeardown(&dev.evtq);
+    VirtioQueueTeardown(&dev.stsq);
+    if (dev.evt_buf_phys != mm::kNullFrame)
+    {
+        mm::FreeFrame(dev.evt_buf_phys);
+        dev.evt_buf_phys = mm::kNullFrame;
+        dev.evt_buf_virt = nullptr;
+    }
+    dev.led_mask = 0;
+    dev.shift = dev.ctrl = dev.alt = dev.meta = false;
+    dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
+    dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
+    dev.ptr_buttons = 0;
+    dev.ptr_dirty = false;
+    dev.last_abs_x = dev.last_abs_y = 0;
+    dev.abs_seen_x = dev.abs_seen_y = false;
+    dev.stsq_inflight = 0;
+    dev.events_seen = 0;
+    dev.status_sent = 0;
+    dev.irq_notifications = 0;
+    dev.layout = {};
+    sync::SpinLockRelease(dev.vq_lock, flags);
+}
+
+} // namespace
+
 void VirtioInputQuiesce()
 {
     for (u32 s = 0; s < virtio_irq_contract::kMaxVirtioInputDevices; ++s)
-    {
-        InputState& dev = g_inputs[s];
-        {
-            auto flags = sync::SpinLockAcquire(dev.vq_lock);
-            if (!dev.up)
-            {
-                sync::SpinLockRelease(dev.vq_lock, flags);
-                continue;
-            }
-            dev.up = false;
-            dev.stsq_up = false;
-            sync::SpinLockRelease(dev.vq_lock, flags);
-        }
-
-        const u64 gen = driver_lifetime::DriverWorkerLeaseActiveGeneration(&dev.poll_worker);
-        if (gen != 0)
-        {
-            (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&dev.poll_worker, gen);
-            duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
-            for (u32 waited = 0; waited < kInputJoinBudgetTicks; ++waited)
-            {
-                if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&dev.poll_worker, gen))
-                    break;
-                duetos::sched::WaitQueueWakeAll(&dev.poll_wait);
-                duetos::sched::SchedSleepTicks(1);
-            }
-        }
-
-        // Stop hardware (clear BME + reset device) BEFORE removing the IDT
-        // handler or freeing virtqueue / event-buffer pages.
-        VirtioPciParkUnclaimed(&dev.layout);
-        if (dev.irq_vector != 0)
-        {
-            duetos::arch::IrqInstall(dev.irq_vector, nullptr);
-            dev.irq_vector = 0;
-        }
-
-        const bool worker_joined = (gen == 0) || driver_lifetime::DriverWorkerLeaseRelease(&dev.poll_worker, gen);
-        if (!worker_joined)
-        {
-            KLOG_ERROR_V("drivers/virtio/input", "poll worker join timed out; DMA retained for slot",
-                         static_cast<u64>(s));
-            continue;
-        }
-
-        auto flags = sync::SpinLockAcquire(dev.vq_lock);
-        VirtioQueueTeardown(&dev.evtq);
-        VirtioQueueTeardown(&dev.stsq);
-        if (dev.evt_buf_phys != mm::kNullFrame)
-        {
-            mm::FreeFrame(dev.evt_buf_phys);
-            dev.evt_buf_phys = mm::kNullFrame;
-            dev.evt_buf_virt = nullptr;
-        }
-        dev.led_mask = 0;
-        dev.shift = dev.ctrl = dev.alt = dev.meta = false;
-        dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
-        dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
-        dev.ptr_buttons = 0;
-        dev.ptr_dirty = false;
-        dev.last_abs_x = dev.last_abs_y = 0;
-        dev.abs_seen_x = dev.abs_seen_y = false;
-        dev.stsq_inflight = 0;
-        dev.events_seen = 0;
-        dev.status_sent = 0;
-        dev.irq_notifications = 0;
-        dev.layout = {};
-        sync::SpinLockRelease(dev.vq_lock, flags);
-    }
+        VirtioInputQuiesceSlot(s);
     __atomic_store_n(&g_shared_led_mask, 0, __ATOMIC_RELEASE);
+}
+
+bool VirtioInputDetach(pci::DeviceAddress addr)
+{
+    bool detached = false;
+    for (u32 s = 0u; s < virtio_irq_contract::kMaxVirtioInputDevices; ++s)
+    {
+        if (g_inputs[s].attached && virtio_irq_contract::SameBdf(g_inputs[s].layout.addr, addr))
+        {
+            VirtioInputQuiesceSlot(s);
+            detached = true;
+        }
+    }
+    return detached;
 }
 
 namespace

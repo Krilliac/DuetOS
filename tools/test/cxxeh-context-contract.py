@@ -173,15 +173,53 @@ def main() -> int:
         "C export would collide with the assembly ABI entry",
     )
     require("#define HT_IS_REFERENCE 0x08u" in runtime, "MSVC HandlerType reference flag is missing")
+    # A reference catch binds the SUB-OBJECT the matching CatchableType
+    # names (MSVC __BuildCatchObjectHelper: *pCatchBuffer =
+    # __AdjustPointer(pExceptionObject, CT_THISDISP)), not the raw
+    # complete-object pointer: `catch (Base2&)` of a Derived with Base2 at
+    # a non-zero offset (or a virtual base) must see the Base2 address.
+    # catch(...) keeps the raw object (no CatchableType to adjust by).
+    # The catch-object builder lives in cxx_catch_object.h (MSVC
+    # __BuildCatchObjectHelper + __AdjustPointer); vcruntime140.c binds it.
+    catch_obj = read("userland/libs/vcruntime140/cxx_catch_object.h")
     require(
-        re.search(
-            r"if \(\(cb->adjectives & HT_IS_REFERENCE\) != 0\)\s*"
-            r"\{\s*\*slot = thrown_obj;\s*\}\s*"
-            r"else if \(cb->type_info != 0 && ct->size != 0 && ct->copy_ctor == 0\)",
+        '#include "cxx_catch_object.h"' in runtime
+        and re.search(
+            r"cxx_build_catch_object\(slot, \(cb->adjectives & HT_IS_REFERENCE\) != 0u \? 1 : 0,\s*"
+            r"\(cb->type_info != 0\) \? ct : \(const catchable_type\*\)0, thrown_obj, &src_obj\)",
             runtime,
         )
         is not None,
-        "catch references must bind the thrown object while trivial by-value catches copy bytes",
+        "catch binding must route through cxx_build_catch_object (catch(...) passes no CatchableType)",
+    )
+    require(
+        re.search(r"if \(by_ref\)\s*\{\s*\*slot = cxx_adjust_pointer\(thrown_obj, ct\);", catch_obj) is not None,
+        "catch references must bind the base-adjusted thrown sub-object",
+    )
+    require(
+        re.search(
+            r"if \(ct == \(const catchable_type\*\)0 \|\| thrown_obj == \(void\*\)0\)\s*\{[^}]*\*slot = thrown_obj;",
+            catch_obj,
+        )
+        is not None,
+        "catch(...) must keep the raw thrown object (no CatchableType to adjust by)",
+    )
+    require(
+        re.search(
+            r"if \(ct->size == \(int\)sizeof\(void\*\) && \*slot != \(void\*\)0\)\s*\*slot = cxx_adjust_pointer\(\*slot, ct\);",
+            catch_obj,
+        )
+        is not None,
+        "pointer-sized simple catches must be base-adjusted (__AdjustPointer on the copied pointer)",
+    )
+    require(
+        re.search(
+            r"void\* src = cxx_adjust_pointer\(thrown_obj, ct\);\s*if \(ct->copy_ctor != 0\)\s*\{[^}]*CT_HAS_VIRTUAL_BASE",
+            catch_obj,
+        )
+        is not None
+        and "((cxx_copy_ctor3_fn)copy_fn)((void*)slot, src_obj, 1);" in runtime,
+        "by-value catches with a copy constructor must copy-construct from the adjusted source (3-arg for virtual bases)",
     )
     require(
         "(ct->properties & 1) == 0" not in runtime,

@@ -13,6 +13,10 @@
 #include "util/compiler.h"
 #include "util/result.h"
 
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#endif
+
 // Image-base symbols from the linker script — used as a last-ditch
 // non-constant input to the DRBG seed when every clock reads zero.
 // UEFI / KASLR loaders place the kernel at a runtime-chosen address,
@@ -163,6 +167,18 @@ u64 DrbgU64Locked()
     ++g_stats.rdrand_calls;
     for (u32 i = 0; i < 10; ++i)
     {
+#if defined(_MSC_VER)
+#if defined(_M_X64)
+        unsigned long long val = 0;
+        if (_rdrand64_step(&val) != 0)
+        {
+            ++g_stats.rdrand_successes;
+            return static_cast<u64>(val);
+        }
+#else
+        break;
+#endif
+#else
         u64 val;
         u8 cf;
         asm volatile("rdrand %0; setc %1" : "=r"(val), "=r"(cf));
@@ -171,6 +187,7 @@ u64 DrbgU64Locked()
             ++g_stats.rdrand_successes;
             return val;
         }
+#endif
     }
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 }
@@ -183,6 +200,18 @@ u64 DrbgU64Locked()
     ++g_stats.rdseed_calls;
     for (u32 i = 0; i < 32; ++i)
     {
+#if defined(_MSC_VER)
+#if defined(_M_X64)
+        unsigned long long val = 0;
+        if (_rdseed64_step(&val) != 0)
+        {
+            ++g_stats.rdseed_successes;
+            return static_cast<u64>(val);
+        }
+#else
+        break;
+#endif
+#else
         u64 val;
         u8 cf;
         asm volatile("rdseed %0; setc %1" : "=r"(val), "=r"(cf));
@@ -191,6 +220,7 @@ u64 DrbgU64Locked()
             ++g_stats.rdseed_successes;
             return val;
         }
+#endif
     }
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 }
@@ -396,8 +426,8 @@ void RandomSelfTest()
     const Uuid u = UuidV4();
     char uuid_str[37];
     UuidFormat(u, uuid_str);
-    const u8 ver = (u.bytes[6] >> 4) & 0x0F;
-    const u8 var = (u.bytes[8] >> 6) & 0x03;
+    const u8 ver = static_cast<u8>((u.bytes[6] >> 4) & 0x0F);
+    const u8 var = static_cast<u8>((u.bytes[8] >> 6) & 0x03);
     if (ver != 4 || var != 0b10)
     {
         Log(LogLevel::Warn, "core/random", "UUID self-test failed — version/variant bits wrong");

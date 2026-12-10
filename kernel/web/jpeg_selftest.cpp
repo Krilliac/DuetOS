@@ -12,8 +12,8 @@
  *     subsampling (the dominant web encoding).
  *   - kJpegGray     — 8x8 single-component grayscale.
  *   - kJpegColor422 — 16x8 RGB gradient, 4:2:2 chroma subsampling.
- *   - kJpegProgressive — an 8x8 SOF2 progressive frame, which the
- *     baseline decoder must REJECT cleanly (not crash).
+ *   - kJpegProgressive — an 8x8 SOF2 progressive frame (decoded through the
+ *     progressive scan path; Pillow reads it as solid (121,60,200)).
  *   - a truncated copy of the colour fixture (cut mid-scan), which
  *     must be rejected with no buffer overrun.
  *
@@ -29,7 +29,7 @@
  *   img.save('color.jpg','JPEG',quality=80,subsampling='4:2:0')
  *   # gray: Image.new('L',(8,8)) px=x*32+y*4, quality=85
  *   # c422: 16x8 RGB, subsampling='4:2:2', quality=80
- *   # prog: 8x8 solid, progressive=True   (rejection fixture)
+ *   # prog: 8x8 solid, progressive=True
  *
  * Reference pixel values below were read back by decoding the same
  * files through Pillow/libjpeg (the host reference decoder), NOT
@@ -142,12 +142,19 @@ void JpegSelfTest()
         }
     }
 
-    // ----- Hostile: progressive (SOF2) JPEG must be rejected, not crash.
+    // ----- Fixture 4: 8x8 solid-colour progressive (SOF2) frame (Pillow decode
+    // of this exact file: every pixel (121,60,200)).
     {
         arena.Reset();
         JpegImage img;
-        const bool rejected = !JpegDecode(kJpegProgressive, u32(sizeof(kJpegProgressive)), arena, &img);
-        ok &= Expect(rejected, "progressive.rejected", 0x0030, fail_code);
+        const bool d = JpegDecode(kJpegProgressive, u32(sizeof(kJpegProgressive)), arena, &img);
+        ok &= Expect(d, "progressive.decode", 0x0030, fail_code);
+        if (d)
+        {
+            ok &= Expect(img.width == 8 && img.height == 8, "progressive.dims", 0x0033, fail_code);
+            ok &= Expect(PixelNear(img, 0, 0, 121, 60, 200), "progressive.px00", 0x0034, fail_code);
+            ok &= Expect(PixelNear(img, 7, 7, 121, 60, 200), "progressive.px77", 0x0035, fail_code);
+        }
     }
 
     // ----- Hostile: truncated scan (cut mid-entropy) must be rejected,
@@ -174,7 +181,7 @@ void JpegSelfTest()
         return;
     }
 
-    arch::SerialWrite("[jpeg-selftest] PASS (4:2:0,gray,4:2:2; progressive+truncated+garbage rejected)\n");
+    arch::SerialWrite("[jpeg-selftest] PASS (4:2:0,gray,4:2:2,progressive; truncated+garbage rejected)\n");
 }
 
 } // namespace duetos::web

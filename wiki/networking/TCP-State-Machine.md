@@ -280,6 +280,10 @@ a time.
 - [`tcp_timer.cpp`](../../kernel/net/tcp_timer.cpp) — periodic timer task.
 - [`tcp_selftest.cpp`](../../kernel/net/tcp_selftest.cpp) — boot-time self-test.
 
+## Wave 23 IPv6 SLAAC/TCP & HTTP/1.1 Connection Pool / Cache
+
+- `kernel/net/ipv6.h` (`Ipv6TcpSelfTest`), `ipv6.{h,cpp}`, `ipv6_wire.{h,cpp}`, and `tcp*.{h,cpp}` extend IPv6 SLAAC/wire TCP coverage alongside `kernel/net/http_pool.{h,cpp}` (`HttpConnectionPool` keep-alive pooling and RFC 7234 response cache validation, wired via `HttpPoolSelfTest` in `boot_bringup.cpp`, `test_net_ipv6_http_wave23`).
+
 ## Related pages
 
 - [Network Stack](Network-Stack.md) — overall stack overview.

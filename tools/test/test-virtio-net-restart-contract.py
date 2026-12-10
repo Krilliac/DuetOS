@@ -111,7 +111,7 @@ class VirtioNetRestartContract(unittest.TestCase):
             "pci::DeviceAddress expected_address",
             "VirtioNetActivation* out_activation",
             "bool VirtioNetQuiesce();",
-            "no detach callback yet",
+            "bool VirtioNetDetach(pci::DeviceAddress addr);",
         ):
             self.assertIn(token, HEADER)
 

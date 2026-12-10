@@ -1,0 +1,174 @@
+#pragma once
+
+#include "fs/fat32.h"
+#include "log/klog.h"
+#include "proc/process.h"
+#include "sched/sched.h"
+#include "sync/spinlock.h"
+#include "util/types.h"
+
+/*
+ * DuetOS -- Linux open-file-description (OFD) pool primitives.
+ *
+ * The pool itself (storage, capacity, lock) lives in kernel/proc/process.cpp;
+ * this header holds the description record and the alloc / retain / release
+ * / identity-probe operations on it, so hosted tests run the same code the
+ * kernel does (tests/host/test_fs_fat32_page_cache_identity_wave26.cpp).
+ *
+ * FAT32 holders: a description of a FAT32 regular file is a holder of that
+ * file incarnation (fs::fat32::Fat32RegisterIdentityProbe). Holders release
+ * without calling into FAT32, so the release funnel below reaps the volume
+ * (frees the chain of a file unlinked while open, drops rename forwards)
+ * once the LAST reference to such a description is gone. Every fd release
+ * path -- close, close-on-exec, process exit, dup2 displacement, a dropped
+ * SCM_RIGHTS transfer, an in-flight I/O receipt outliving its fd -- ends in
+ * that funnel.
+ *
+ * OWNERSHIP / THREADING: the pool is kernel-wide, serialized by one leaf
+ * spinlock (`*Locked` functions require it held). OfdReleaseAndReap takes
+ * the lock itself and runs the reap after dropping it; its caller must hold
+ * no spinlock (the reap takes the FAT32 volume mutex and may do I/O). No
+ * allocation anywhere.
+ */
+
+namespace duetos::core::linux_ofd
+{
+
+struct OpenFileDescription
+{
+    u32 refcount;     // number of fds (across all processes) pointing here
+    u32 status_flags; // O_* status flags shared by all referencing fds
+    u64 offset;       // shared file offset (read/write cursor)
+    // Authoritative mutable backing metadata for regular files. Descriptor
+    // slots retain compatibility mirrors, but dup/fork siblings observe and
+    // commit these fields through the one shared OFD.
+    u8 regular_flags; // shared subset: kLinuxFdFlagPendingCreate only
+    u8 _regular_pad[3];
+    u32 first_cluster;
+    u32 size;
+    // Backing file identity (LinuxFd::vfs_object / vfs_generation), shared so
+    // a dup/fork sibling observes an identity refresh (FAT32 truncate-to-0).
+    u64 vfs_object;
+    u64 vfs_generation;
+    // FAT32 volume index + 1 when this describes a FAT32 regular file (a
+    // FAT32 holder), 0 for every other backing. Fixed at allocation: a
+    // description never changes backing or volume.
+    u32 fat32_volume_tag;
+    u32 _fat32_pad;
+    // Sleepable I/O/position serialization. Never acquire while holding
+    // g_ofd_lock or a Process fd spinlock. A retained receipt pins this OFD
+    // while a caller sleeps on or holds the mutex.
+    sched::Mutex position_lock;
+};
+
+/// FAT32 holder tag for a description opened from descriptor payload `fd`.
+inline u32 Fat32VolumeTag(const Process::LinuxFd& fd)
+{
+    if (fd.state != 2 || fd.vfs_backing != Process::kLinuxFdBackingFat32)
+        return 0;
+    return fd.vfs_volume + 1U;
+}
+
+/// Allocate a fresh description with refcount 1. Returns the 1-based pool
+/// index, or 0 if the pool is exhausted. Caller holds the pool lock.
+inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 status_flags, u8 regular_flags,
+                          u32 first_cluster, u32 size, u64 vfs_object, u64 vfs_generation, u32 fat32_volume_tag)
+{
+    for (u32 i = 0; i < cap; ++i)
+    {
+        if (pool[i].refcount == 0)
+        {
+            pool[i].refcount = 1;
+            pool[i].offset = offset;
+            pool[i].status_flags = status_flags;
+            pool[i].regular_flags = static_cast<u8>(regular_flags & Process::kLinuxFdFlagPendingCreate);
+            pool[i].first_cluster = first_cluster;
+            pool[i].size = size;
+            pool[i].vfs_object = vfs_object;
+            pool[i].vfs_generation = vfs_generation;
+            pool[i].fat32_volume_tag = fat32_volume_tag;
+            return static_cast<u16>(i + 1);
+        }
+    }
+    return 0;
+}
+
+/// Checked retain for an existing description. Caller holds the pool lock.
+inline bool OfdRetainLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
+{
+    if (ofd == 0 || ofd > cap)
+        return false;
+    OpenFileDescription& d = pool[ofd - 1];
+    if (d.refcount == 0 || d.refcount == static_cast<u32>(-1))
+        return false;
+    ++d.refcount;
+    return true;
+}
+
+/// Drop one reference; frees (refcount -> 0) the description on the last
+/// close. `ofd` is 1-based; 0 is a no-op. Returns the freed description's
+/// FAT32 tag (0 when it was not the last reference or not a FAT32 file).
+/// Caller holds the pool lock.
+inline u32 OfdReleaseLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
+{
+    if (ofd == 0 || ofd > cap)
+        return 0;
+    OpenFileDescription& d = pool[ofd - 1];
+    if (d.refcount == 0)
+    {
+        // Double-release / stale index — refcount asymmetry bug.
+        // Surface once; do not underflow the counter.
+        KLOG_ONCE_WARN_V("proc/linux-fd", "OFD release on zero-refcount slot (1-based idx)", ofd);
+        return 0;
+    }
+    if (--d.refcount != 0)
+        return 0;
+    const u32 tag = d.fat32_volume_tag;
+    d.offset = 0;
+    d.status_flags = 0;
+    d.regular_flags = 0;
+    d.first_cluster = 0;
+    d.size = 0;
+    d.vfs_object = 0;
+    d.vfs_generation = 0;
+    d.fat32_volume_tag = 0;
+    return tag;
+}
+
+/// FAT32 holder probe body: does a live FAT32 description carry the file
+/// incarnation (`object`, `generation`)? Other backings (DuetFS node ids,
+/// NTFS MFT references, ext4 inodes) are never matched, so they cannot keep
+/// a FAT32 orphan alive. Caller holds the pool lock.
+inline bool OfdReferencesFat32IdentityLocked(const OpenFileDescription* pool, u32 cap, u64 object, u64 generation)
+{
+    if (object == 0)
+        return false;
+    for (u32 i = 0; i < cap; ++i)
+    {
+        const OpenFileDescription& d = pool[i];
+        if (d.refcount != 0 && d.fat32_volume_tag != 0 && d.vfs_object == object && d.vfs_generation == generation)
+            return true;
+    }
+    return false;
+}
+
+/// Release funnel: drop one reference under `lock`; if it was the last one of
+/// a FAT32 description, reap that volume after dropping the lock (the file
+/// may have been unlinked or renamed while open: its orphan chain is freed /
+/// its forward dropped now instead of at some later, unrelated reap point).
+/// Caller holds no spinlock. Cost when nothing is tracked on the volume: one
+/// relaxed load (Fat32ReapUnreferenced's fast path).
+inline void OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock& lock, u16 ofd)
+{
+    if (ofd == 0)
+        return;
+    u32 fat32_tag = 0;
+    {
+        sync::SpinLockGuard guard(lock);
+        fat32_tag = OfdReleaseLocked(pool, cap, ofd);
+    }
+    if (fat32_tag != 0)
+        fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(fat32_tag - 1U));
+}
+
+} // namespace duetos::core::linux_ofd

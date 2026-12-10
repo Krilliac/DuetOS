@@ -184,4 +184,283 @@ bool FilesBeginDragSelection();
 /// captured at MenuOpen time. See files.cpp for the per-id table.
 void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx);
 
+// ---------------------------------------------------------------------------
+// Space Quick Look Inspector (Wave 17 Aero Studio).
+//
+// Pure freestanding byte-signature classifier, preview formatter, and state
+// container shared by Files and host-side ASan+UBSan tests.
+// ---------------------------------------------------------------------------
+
+enum class QuickLookKind : duetos::u8
+{
+    Empty = 0,
+    Directory = 1,
+    Elf64 = 2,
+    Pe64 = 3,
+    Png = 4,
+    Bmp = 5,
+    Text = 6,
+    Binary = 7,
+};
+
+[[nodiscard]] constexpr const char* QuickLookKindName(QuickLookKind k) noexcept
+{
+    switch (k)
+    {
+    case QuickLookKind::Empty:
+        return "Empty";
+    case QuickLookKind::Directory:
+        return "Directory";
+    case QuickLookKind::Elf64:
+        return "ELF64";
+    case QuickLookKind::Pe64:
+        return "PE64";
+    case QuickLookKind::Png:
+        return "PNG";
+    case QuickLookKind::Bmp:
+        return "BMP";
+    case QuickLookKind::Text:
+        return "Text";
+    case QuickLookKind::Binary:
+        return "Binary";
+    }
+    return "Binary";
+}
+
+/// Classify a file header/sample slice without relying on filename extensions.
+[[nodiscard]] constexpr QuickLookKind ClassifyQuickLookBytes(const duetos::u8* data, duetos::u32 len,
+                                                             bool is_dir) noexcept
+{
+    if (is_dir)
+    {
+        return QuickLookKind::Directory;
+    }
+    if (data == nullptr || len == 0u)
+    {
+        return QuickLookKind::Empty;
+    }
+    if (len >= 4u && data[0] == 0x7Fu && data[1] == 'E' && data[2] == 'L' && data[3] == 'F')
+    {
+        return QuickLookKind::Elf64;
+    }
+    if (len >= 2u && data[0] == 'M' && data[1] == 'Z')
+    {
+        if (len >= 64u)
+        {
+            const duetos::u32 lfanew =
+                static_cast<duetos::u32>(data[0x3C]) | (static_cast<duetos::u32>(data[0x3D]) << 8) |
+                (static_cast<duetos::u32>(data[0x3E]) << 16) | (static_cast<duetos::u32>(data[0x3F]) << 24);
+            if (lfanew <= len - 4u && data[lfanew] == 'P' && data[lfanew + 1u] == 'E' && data[lfanew + 2u] == 0u &&
+                data[lfanew + 3u] == 0u)
+            {
+                return QuickLookKind::Pe64;
+            }
+        }
+        else if (len >= 4u && data[2] == 0x90u && data[3] == 0x00u)
+        {
+            return QuickLookKind::Pe64;
+        }
+    }
+    if (len >= 8u && data[0] == 0x89u && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[4] == 0x0Du &&
+        data[5] == 0x0Au && data[6] == 0x1Au && data[7] == 0x0Au)
+    {
+        return QuickLookKind::Png;
+    }
+    if (len >= 14u && data[0] == 'B' && data[1] == 'M')
+    {
+        return QuickLookKind::Bmp;
+    }
+
+    const duetos::u32 scan = (len > 128u) ? 128u : len;
+    duetos::u32 printable = 0u;
+    for (duetos::u32 i = 0u; i < scan; ++i)
+    {
+        const duetos::u8 b = data[i];
+        if (b == 0u)
+        {
+            return QuickLookKind::Binary;
+        }
+        if ((b >= 0x20u && b <= 0x7Eu) || b == '\t' || b == '\r' || b == '\n')
+        {
+            ++printable;
+        }
+    }
+    if (printable * 10u >= scan * 9u)
+    {
+        return QuickLookKind::Text;
+    }
+    return QuickLookKind::Binary;
+}
+
+/// Format a bounded ASCII (for Text) or compact 8-byte-per-row hex+ASCII (for
+/// binary/executable/image files) preview slice into `out`. Returns bytes
+/// written (excluding NUL).
+constexpr duetos::u32 FormatQuickLookPreview(const duetos::u8* data, duetos::u32 len, QuickLookKind kind, char* out,
+                                             duetos::u32 out_cap) noexcept
+{
+    if (out == nullptr || out_cap == 0u)
+    {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (out_cap == 1u)
+    {
+        return 0u;
+    }
+
+    auto append_lit = [&](duetos::u32& pos, const char* s) constexpr
+    {
+        for (duetos::u32 i = 0u; s[i] != '\0' && pos + 1u < out_cap; ++i)
+        {
+            out[pos++] = s[i];
+        }
+        out[pos] = '\0';
+    };
+
+    duetos::u32 pos = 0u;
+    if (kind == QuickLookKind::Directory)
+    {
+        append_lit(pos, "Directory container\nPress Enter to open");
+        return pos;
+    }
+    if (data == nullptr || len == 0u || kind == QuickLookKind::Empty)
+    {
+        append_lit(pos, "(empty file)");
+        return pos;
+    }
+
+    if (kind == QuickLookKind::Text)
+    {
+        const duetos::u32 max_in = (len > 220u) ? 220u : len;
+        for (duetos::u32 i = 0u; i < max_in && pos + 1u < out_cap; ++i)
+        {
+            const duetos::u8 b = data[i];
+            if (b == '\r')
+            {
+                continue;
+            }
+            if (b == '\n')
+            {
+                out[pos++] = '\n';
+            }
+            else if (b == '\t')
+            {
+                out[pos++] = ' ';
+                if (pos + 1u < out_cap)
+                {
+                    out[pos++] = ' ';
+                }
+            }
+            else if (b >= 0x20u && b <= 0x7Eu)
+            {
+                out[pos++] = static_cast<char>(b);
+            }
+            else
+            {
+                out[pos++] = '.';
+            }
+        }
+        out[pos] = '\0';
+        return pos;
+    }
+
+    // Compact 4-byte hex + ASCII rows so they fit comfortably in a 160-220px side pane.
+    constexpr char kHex[] = "0123456789ABCDEF";
+    const duetos::u32 max_bytes = (len > 32u) ? 32u : len;
+    for (duetos::u32 row = 0u; row < max_bytes && pos + 1u < out_cap; row += 4u)
+    {
+        if (row > 0u && pos + 1u < out_cap)
+        {
+            out[pos++] = '\n';
+        }
+        for (duetos::u32 j = 0u; j < 4u; ++j)
+        {
+            if (row + j < max_bytes)
+            {
+                const duetos::u8 b = data[row + j];
+                if (pos + 3u < out_cap)
+                {
+                    out[pos++] = kHex[(b >> 4) & 0xFu];
+                    out[pos++] = kHex[b & 0xFu];
+                    out[pos++] = ' ';
+                }
+            }
+            else if (pos + 3u < out_cap)
+            {
+                out[pos++] = ' ';
+                out[pos++] = ' ';
+                out[pos++] = ' ';
+            }
+        }
+        if (pos + 1u < out_cap)
+        {
+            out[pos++] = ' ';
+        }
+        for (duetos::u32 j = 0u; j < 4u && row + j < max_bytes && pos + 1u < out_cap; ++j)
+        {
+            const duetos::u8 b = data[row + j];
+            out[pos++] = (b >= 0x20u && b <= 0x7Eu) ? static_cast<char>(b) : '.';
+        }
+    }
+    out[pos] = '\0';
+    return pos;
+}
+
+struct QuickLookState
+{
+    bool open = false;
+    bool is_dir = false;
+    QuickLookKind kind = QuickLookKind::Empty;
+    duetos::u64 size_bytes = 0u;
+    char name[64] = {};
+    char path[96] = {};
+    char volume[16] = {};
+    char preview[256] = {};
+
+    constexpr void Toggle() noexcept { open = !open; }
+    constexpr void Open() noexcept { open = true; }
+    constexpr void Close() noexcept { open = false; }
+
+    constexpr void Populate(const char* file_name, const char* file_path, const char* vol_name, bool dir,
+                            duetos::u64 file_size, const duetos::u8* bytes, duetos::u32 bytes_len) noexcept
+    {
+        auto copy_str = [](char* dst, duetos::u32 cap, const char* src) constexpr
+        {
+            if (dst == nullptr || cap == 0u)
+            {
+                return;
+            }
+            if (src == nullptr)
+            {
+                dst[0] = '\0';
+                return;
+            }
+            duetos::u32 i = 0u;
+            while (src[i] != '\0' && i + 1u < cap)
+            {
+                dst[i] = src[i];
+                ++i;
+            }
+            dst[i] = '\0';
+        };
+
+        is_dir = dir;
+        size_bytes = file_size;
+        copy_str(name, sizeof(name), (file_name != nullptr && file_name[0] != '\0') ? file_name : "(none)");
+        copy_str(path, sizeof(path), (file_path != nullptr && file_path[0] != '\0') ? file_path : "/");
+        copy_str(volume, sizeof(volume), (vol_name != nullptr && vol_name[0] != '\0') ? vol_name : "Disk");
+        kind = ClassifyQuickLookBytes(bytes, bytes_len, dir);
+        (void)FormatQuickLookPreview(bytes, bytes_len, kind, preview, sizeof(preview));
+    }
+};
+
+/// True iff the inline Space Quick Look inspector is currently open in Files.
+bool FilesIsQuickLookOpen();
+
+/// Toggle the Space Quick Look inspector for the currently selected entry.
+void FilesToggleQuickLook();
+
+/// Close the Space Quick Look inspector if open.
+void FilesCloseQuickLook();
+
 } // namespace duetos::apps::files

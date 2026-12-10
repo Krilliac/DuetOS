@@ -71,15 +71,18 @@ inline const RamfsNode* RamfsLookupChild(const RamfsNode* dir, const char* name,
 {
     if (dir == nullptr || dir->children == nullptr || name == nullptr)
         return nullptr;
-    for (u32 i = 0; dir->children[i] != nullptr; ++i)
+    for (u32 i = 0;; ++i)
     {
         const RamfsNode* child = dir->children[i];
-        if (child->name == nullptr)
+        if (child == nullptr)
+            break;
+        const char* child_name = child->name;
+        if (child_name == nullptr)
             continue;
         u32 j = 0;
-        while (j < name_len && child->name[j] == name[j] && child->name[j] != '\0')
+        while (j < name_len && child_name[j] == name[j] && child_name[j] != '\0')
             ++j;
-        if (j == name_len && child->name[j] == '\0')
+        if (j == name_len && child_name[j] == '\0')
             return child;
     }
     return nullptr;
@@ -116,18 +119,21 @@ inline bool PopulateRamfsEntries(const RamfsNode* dir, fat32::DirEntry* buf, u32
     u32 n = 0;
     if (dir->children != nullptr)
     {
-        for (u32 i = 0; dir->children[i] != nullptr && n < cap; ++i)
+        for (u32 i = 0; n < cap; ++i)
         {
             const RamfsNode* child = dir->children[i];
+            if (child == nullptr)
+                break;
             fat32::DirEntry& slot = buf[n];
             for (u32 j = 0; j < sizeof(slot.name); ++j)
                 slot.name[j] = 0;
-            if (child->name != nullptr)
+            const char* child_name = child->name;
+            if (child_name != nullptr)
             {
                 u32 ci = 0;
-                while (child->name[ci] != '\0' && ci + 1 < sizeof(slot.name))
+                while (child_name[ci] != '\0' && ci + 1 < sizeof(slot.name))
                 {
-                    slot.name[ci] = child->name[ci];
+                    slot.name[ci] = child_name[ci];
                     ++ci;
                 }
             }

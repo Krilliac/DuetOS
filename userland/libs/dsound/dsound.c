@@ -14,6 +14,7 @@
  * Build: tools/build/build-stub-dll.sh (base 0x102A0000).
  */
 
+#include "../common/duet_audio_mix.h"
 #include "../dx_shared.h"
 
 /* IID_IDirectSound = {279afa83-4981-11ce-a521-0020af0be560} */
@@ -33,6 +34,16 @@ static const DxGuid kIID_IDirectSoundBuffer = {
 
 #define DSB_VTBL_SLOTS 21
 
+static long long ds_audio_info(unsigned long long op)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)198 /* SYS_AUDIO_DEVICE_INFO */), "D"((long long)op)
+                     : "memory");
+    return rv;
+}
+
 static long long ds_audio_write(const void* pcm, DWORD byte_len)
 {
     if (!pcm || byte_len == 0)
@@ -51,10 +62,79 @@ typedef struct DsBufferImpl
     ULONG refcount;
     UINT bytes;
     UINT freq; /* sample rate */
+    UINT channels;
+    UINT bits;
+    UINT format_code;
+    UINT block_align;
+    LONG volume_mb; /* DSBVOLUME_MIN (-10000) .. DSBVOLUME_MAX (0) */
+    LONG pan_mb;    /* DSBPAN_LEFT (-10000) .. DSBPAN_RIGHT (+10000) */
     DWORD play_cursor;
+    DWORD last_hw_pos;
     DWORD playing;
     BYTE* mem; /* primary mapping; Lock returns mem+offset */
 } DsBufferImpl;
+
+static void ds_submit_converted(DsBufferImpl* self, const void* data, DWORD bytes)
+{
+    if (!self || !data || bytes == 0u)
+        return;
+    UINT align = self->block_align ? self->block_align : 4u;
+    UINT src_frames = bytes / align;
+    if (src_frames == 0u)
+        return;
+
+    int base_gain = duet_audio_millibel_to_q15((int)self->volume_mb);
+    int left_pan = (self->pan_mb > 0) ? duet_audio_millibel_to_q15(-(int)self->pan_mb) : DUET_AUDIO_Q15_UNITY;
+    int right_pan = (self->pan_mb < 0) ? duet_audio_millibel_to_q15((int)self->pan_mb) : DUET_AUDIO_Q15_UNITY;
+    int gain_l = duet_audio_scale_q15_i32(base_gain, left_pan);
+    int gain_r = duet_audio_scale_q15_i32(base_gain, right_pan);
+
+    if (self->format_code == DUET_AUDIO_FMT_S16 && self->channels == 2u && self->freq == 48000u &&
+        gain_l == DUET_AUDIO_Q15_UNITY && gain_r == DUET_AUDIO_Q15_UNITY)
+    {
+        (void)ds_audio_write(data, src_frames * align);
+        return;
+    }
+
+    DuetAudioMixParams mp;
+    duet_audio_params_init_default(&mp);
+    mp.src_format = self->format_code;
+    mp.src_channels = self->channels ? self->channels : 2u;
+    mp.src_sample_rate = self->freq ? self->freq : 48000u;
+    mp.dst_sample_rate = 48000u;
+    mp.use_matrix = 1;
+    if (mp.src_channels == 1u)
+    {
+        mp.matrix_q15[0] = gain_l;
+        mp.matrix_q15[1] = gain_r;
+    }
+    else
+    {
+        mp.matrix_q15[0] = gain_l;
+        mp.matrix_q15[mp.src_channels + 1u] = gain_r;
+    }
+
+    UINT step = 128u;
+    if (mp.src_sample_rate < 48000u)
+    {
+        step = (128u * mp.src_sample_rate) / 48000u;
+        if (step == 0u)
+            step = 1u;
+    }
+    short out_buf[256u * 2u];
+    const BYTE* src = (const BYTE*)data;
+    UINT off = 0u;
+    while (off < src_frames)
+    {
+        UINT chunk = src_frames - off;
+        if (chunk > step)
+            chunk = step;
+        UINT got = duet_audio_mix_to_s16_stereo(src + off * align, chunk, &mp, out_buf, 256u, 0);
+        if (got > 0u)
+            (void)ds_audio_write(out_buf, got * 4u);
+        off += chunk;
+    }
+}
 
 static HRESULT dsb_QueryInterface(DsBufferImpl* self, REFIID riid, void** out)
 {
@@ -86,12 +166,24 @@ static ULONG dsb_Release(DsBufferImpl* self)
 }
 static HRESULT dsb_GetCurrentPosition(DsBufferImpl* self, DWORD* play, DWORD* write)
 {
+    if (self->playing && self->bytes > 0u)
+    {
+        long long hw = ds_audio_info(8ULL);
+        if (hw > 0 && (DWORD)hw != self->last_hw_pos)
+        {
+            DWORD cur = (DWORD)hw;
+            DWORD delta = (cur >= self->last_hw_pos) ? (cur - self->last_hw_pos) : (16384u - self->last_hw_pos + cur);
+            self->last_hw_pos = cur;
+            self->play_cursor = (self->play_cursor + delta) % self->bytes;
+        }
+    }
     if (play)
         *play = self->play_cursor;
     if (write)
         *write = self->play_cursor;
-    /* Advance cursor on every poll so apps that wait for it move on. */
-    self->play_cursor = (self->play_cursor + 32) % (self->bytes ? self->bytes : 1);
+    /* Advance cursor on every poll so apps that wait for it move on even when
+     * hardware DMA is static on unrouted codecs. */
+    self->play_cursor = (self->play_cursor + 32u) % (self->bytes ? self->bytes : 1u);
     return DX_S_OK;
 }
 static HRESULT dsb_Lock(DsBufferImpl* self, DWORD offset, DWORD bytes, void** ptr1, DWORD* bytes1, void** ptr2,
@@ -129,9 +221,9 @@ static HRESULT dsb_Unlock(DsBufferImpl* self, void* p1, DWORD n1, void* p2, DWOR
     if (self->playing)
     {
         if (p1 && n1 > 0)
-            (void)ds_audio_write(p1, n1);
+            ds_submit_converted(self, p1, n1);
         if (p2 && n2 > 0)
-            (void)ds_audio_write(p2, n2);
+            ds_submit_converted(self, p2, n2);
     }
     return DX_S_OK;
 }
@@ -141,10 +233,12 @@ static HRESULT dsb_Play(DsBufferImpl* self, DWORD reserved, DWORD priority, DWOR
     (void)priority;
     (void)flags;
     self->playing = 1;
+    long long hw = ds_audio_info(8ULL);
+    self->last_hw_pos = (hw > 0) ? (DWORD)hw : 0u;
     if (self->mem && self->bytes > self->play_cursor)
     {
         DWORD remain = self->bytes - self->play_cursor;
-        (void)ds_audio_write(self->mem + self->play_cursor, remain);
+        ds_submit_converted(self, self->mem + self->play_cursor, remain);
     }
     return DX_S_OK;
 }
@@ -155,15 +249,57 @@ static HRESULT dsb_Stop(DsBufferImpl* self)
 }
 static HRESULT dsb_SetVolume(DsBufferImpl* self, LONG vol)
 {
-    (void)self;
-    (void)vol;
+    if (!self)
+        return DX_E_POINTER;
+    if (vol < -10000)
+        vol = -10000;
+    if (vol > 0)
+        vol = 0;
+    self->volume_mb = vol;
     return DX_S_OK;
 }
 static HRESULT dsb_GetVolume(DsBufferImpl* self, LONG* vol)
 {
-    (void)self;
     if (vol)
-        *vol = 0; /* DSBVOLUME_MAX */
+        *vol = self ? self->volume_mb : 0;
+    return DX_S_OK;
+}
+static HRESULT dsb_SetPan(DsBufferImpl* self, LONG pan)
+{
+    if (!self)
+        return DX_E_POINTER;
+    if (pan < -10000)
+        pan = -10000;
+    if (pan > 10000)
+        pan = 10000;
+    self->pan_mb = pan;
+    return DX_S_OK;
+}
+static HRESULT dsb_GetPan(DsBufferImpl* self, LONG* pan)
+{
+    if (pan)
+        *pan = self ? self->pan_mb : 0;
+    return DX_S_OK;
+}
+static HRESULT dsb_SetFrequency(DsBufferImpl* self, DWORD freq)
+{
+    if (!self)
+        return DX_E_POINTER;
+    if (freq >= 4000u && freq <= 192000u)
+        self->freq = freq;
+    return DX_S_OK;
+}
+static HRESULT dsb_GetFrequency(DsBufferImpl* self, DWORD* freq)
+{
+    if (freq)
+        *freq = self ? self->freq : 48000u;
+    return DX_S_OK;
+}
+static HRESULT dsb_SetFormat(DsBufferImpl* self, const void* fmt)
+{
+    if (!self || !fmt)
+        return DX_E_POINTER;
+    duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->freq, &self->bits, &self->block_align);
     return DX_S_OK;
 }
 static HRESULT dsb_GetCaps(DsBufferImpl* self, void* caps)
@@ -175,18 +311,20 @@ static HRESULT dsb_GetCaps(DsBufferImpl* self, void* caps)
 }
 static HRESULT dsb_GetFormat(DsBufferImpl* self, void* fmt, DWORD size, DWORD* size_written)
 {
-    (void)self;
     if (fmt && size >= 18)
     {
-        /* WAVEFORMATEX: 16-bit PCM stereo 48 kHz */
+        UINT ch = (self && self->channels) ? self->channels : 2u;
+        UINT sr = (self && self->freq) ? self->freq : 48000u;
+        UINT bps = (self && self->bits) ? self->bits : 16u;
+        UINT align = (self && self->block_align) ? self->block_align : (ch * (bps / 8u));
         BYTE* w = (BYTE*)fmt;
         dx_memzero(w, 18);
-        *(WORD*)(w + 0) = 1; /* WAVE_FORMAT_PCM */
-        *(WORD*)(w + 2) = 2; /* channels */
-        *(DWORD*)(w + 4) = 48000;
-        *(DWORD*)(w + 8) = 48000 * 4;
-        *(WORD*)(w + 12) = 4;  /* block align */
-        *(WORD*)(w + 14) = 16; /* bits per sample */
+        *(WORD*)(w + 0) = (WORD)((self && self->format_code == DUET_AUDIO_FMT_F32) ? 3u : 1u);
+        *(WORD*)(w + 2) = (WORD)ch;
+        *(DWORD*)(w + 4) = (DWORD)sr;
+        *(DWORD*)(w + 8) = (DWORD)(sr * align);
+        *(WORD*)(w + 12) = (WORD)align;
+        *(WORD*)(w + 14) = (WORD)bps;
     }
     if (size_written)
         *size_written = 18;
@@ -209,16 +347,21 @@ static void dsb_init_vtbl_once(void)
     g_dsb_vtbl[4] = (void*)dsb_GetCurrentPosition;
     g_dsb_vtbl[5] = (void*)dsb_GetFormat;
     g_dsb_vtbl[6] = (void*)dsb_GetVolume;
+    g_dsb_vtbl[7] = (void*)dsb_GetPan;
+    g_dsb_vtbl[8] = (void*)dsb_GetFrequency;
     g_dsb_vtbl[9] = (void*)dsb_GetStatus;
     g_dsb_vtbl[11] = (void*)dsb_Lock;
     g_dsb_vtbl[12] = (void*)dsb_Play;
     g_dsb_vtbl[13] = (void*)dsb_SetCurrentPosition;
+    g_dsb_vtbl[14] = (void*)dsb_SetFormat;
     g_dsb_vtbl[15] = (void*)dsb_SetVolume;
+    g_dsb_vtbl[16] = (void*)dsb_SetPan;
+    g_dsb_vtbl[17] = (void*)dsb_SetFrequency;
     g_dsb_vtbl[18] = (void*)dsb_Stop;
     g_dsb_vtbl[19] = (void*)dsb_Unlock;
 }
 
-static DsBufferImpl* dsb_alloc(UINT bytes, UINT freq)
+static DsBufferImpl* dsb_alloc(UINT bytes, const void* fmt)
 {
     dsb_init_vtbl_once();
     DsBufferImpl* b = (DsBufferImpl*)dx_heap_alloc(sizeof(*b));
@@ -228,7 +371,9 @@ static DsBufferImpl* dsb_alloc(UINT bytes, UINT freq)
     b->lpVtbl = g_dsb_vtbl;
     b->refcount = 1;
     b->bytes = bytes ? bytes : 1024;
-    b->freq = freq ? freq : 48000;
+    duet_audio_parse_waveformat(fmt, &b->format_code, &b->channels, &b->freq, &b->bits, &b->block_align);
+    b->volume_mb = 0;
+    b->pan_mb = 0;
     b->mem = (BYTE*)dx_heap_alloc(b->bytes);
     if (!b->mem)
     {
@@ -295,11 +440,8 @@ static HRESULT ds_CreateSoundBuffer(DsImpl* self, const void* desc, void** buf, 
     /* DSBUFFERDESC: dwSize(0) dwFlags(4) dwBufferBytes(8) dwReserved(12)
      *               LPWAVEFORMATEX lpwfxFormat(16) ... */
     UINT bytes = *(const UINT*)((const BYTE*)desc + 8);
-    UINT freq = 48000;
     const void* fmt = *(const void* const*)((const BYTE*)desc + 16);
-    if (fmt)
-        freq = *(const DWORD*)((const BYTE*)fmt + 4);
-    DsBufferImpl* b = dsb_alloc(bytes, freq);
+    DsBufferImpl* b = dsb_alloc(bytes, fmt);
     if (!b)
     {
         *buf = NULL;

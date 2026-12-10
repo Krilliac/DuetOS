@@ -39,7 +39,47 @@ HOST_TEST_CRATES=(
     "kernel/drivers/net/iwlwifi_fw_rust"
     "kernel/drivers/iommu/dmar_rust"
     "kernel/drivers/iommu/ivrs_rust"
+    "kernel/fs/duetfs"
 )
+
+# Crates with crates.io [dependencies] cannot go through bare
+# `rustc --test` (no --extern resolution). For those, copy the crate
+# into the scratch dir with a standalone (non-workspace) manifest plus
+# the workspace Cargo.lock, and run `cargo test` there. The scratch
+# dir is outside the repo tree, so the workspace .cargo/config.toml
+# (x86_64-unknown-none + build-std) does not apply, and every build
+# artifact lands under ${SCRATCH}. `--offline` first (registry cache),
+# plain `cargo test` as the fallback for a host with a cold cache.
+crate_has_deps() {
+    awk '/^\[dependencies\]/{d=1;next} /^\[/{d=0} d && /^[A-Za-z0-9_-]+[[:space:]]*=/{f=1} END{exit !f}' "$1"
+}
+
+cargo_test_standalone() {
+    local crate="$1" name="$2"
+    local dir="${SCRATCH}/${name}-crate"
+    mkdir -p "${dir}" || return 1
+    cp -R "${REPO_ROOT}/${crate}/src" "${dir}/src" || return 1
+    {
+        printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n\n' "${name}"
+        printf '[lib]\npath = "src/lib.rs"\n\n[workspace]\n\n'
+        awk '/^\[dependencies\]/{d=1;print;next} /^\[/{d=0} d' "${REPO_ROOT}/${crate}/Cargo.toml"
+    } >"${dir}/Cargo.toml" || return 1
+    if [[ -f "${REPO_ROOT}/Cargo.lock" ]]; then
+        cp "${REPO_ROOT}/Cargo.lock" "${dir}/Cargo.lock" || return 1
+    fi
+    (
+        set -euo pipefail
+        cd "${dir}"
+        export CARGO_TARGET_DIR="${SCRATCH}/${name}-target"
+        # Fall back to a networked resolve ONLY when the offline fetch
+        # fails, so a genuine test failure is never re-run or masked.
+        if cargo fetch --offline >/dev/null 2>&1; then
+            cargo test --offline --lib
+        else
+            cargo test --lib
+        fi
+    )
+}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
@@ -71,6 +111,13 @@ for crate in "${select_crates[@]}"; do
         continue
     fi
     bin="${SCRATCH}/${name}-test"
+    if crate_has_deps "${REPO_ROOT}/${crate}/Cargo.toml"; then
+        printf '\n==> cargo test (standalone) %s\n' "${crate}"
+        if ! cargo_test_standalone "${crate}" "${name}"; then
+            rc=1
+        fi
+        continue
+    fi
     printf '\n==> rustc --test %s\n' "${crate}"
     # `--edition 2021` matches the workspace edition; `--test` builds
     # an integration test harness around the lib's #[test] functions.

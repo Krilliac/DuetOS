@@ -172,8 +172,7 @@ reject, OOB-discard reject, hint counter advancement, flush.
 
 ## Known Limits / GAPs
 
-- **ext4 and NTFS are still read-only.** Write paths for either
-  are separate multi-slice efforts (T7-04 in the Roadmap).
+- **ext4 is read-only; foreign NTFS is read-only** (ownership-gated scoped NTFS write on DuetOS-owned volumes landed as T7-04). ext4 write remains a separate future effort.
 - **DuetFS Rust-side flush is not yet exposed.** The C ABI
   `Device` struct has `read`/`write` only; a `flush` callback is
   a follow-on (DuetFS already has a journal — the missing piece
@@ -184,6 +183,11 @@ reject, OOB-discard reject, hint counter advancement, flush.
   `wiki/reference/Roadmap.md`).
 - **AHCI uses one command slot.** Read/write/flush/discard are
   all serial. NCQ slots 0..3 is the next throughput slice.
+
+## Wave 23 Real-Hardware Quirks & `no-disk-write` Safety
+
+- **NVMe 1.2–2.0 Quirks & Write Gate (`nvme_quirks.h`, `nvme.{h,cpp}`, `nvme_ns.h`):** Adds `NvmeQuirkTable` (`DisableApst`, `NoSanitize`, `CapQueueDepth`, `DisableHmb`, `ForcePmActive`), SMART/health/deadline policy helpers, and `NvmeSetNoDiskWrite(true)` enforcement for non-destructive hardware probe boots (`no-disk-write=1` / `hw-safe=1`).
+- **AHCI / SDHCI / USB Attached SCSI (`ahci.{h,cpp}`, `sdhci*.{h,cpp}`, `uas.h`):** Adds `AhciSetNoDiskWrite(true)` write blocking and USB Attached SCSI (`usb::uas`, Class `0x08`/`0x06`/`0x62`) IU + Pipe Usage descriptor contracts (`test_storage_hw_wave23`, `test_usb_storage_bt_wave23`; physical controller silicon remains unverified).
 
 ## Related Pages
 

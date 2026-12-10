@@ -114,9 +114,26 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Validate type.
+    // Validate type. Type 3 is the split-count semaphore encoding for
+    // callers whose r10 cannot carry a 64-bit value (PE32 `int $0x80`
+    // zero-extends every argument register): r10 = initial count, r9 =
+    // maximum count. It normalises to type 2's packed init word below.
     KObjectType type;
-    switch (frame->rdi)
+    u64 split_sem_init = 0;
+    bool split_sem = false;
+    if (frame->rdi == 3)
+    {
+        const u64 initial = frame->r10;
+        const u64 maximum = frame->r9;
+        if (initial > 0xFFFFFFFFu || maximum > 0xFFFFFFFFu || maximum == 0 || initial > maximum)
+        {
+            frame->rax = kBadHandle;
+            return;
+        }
+        split_sem_init = initial | (maximum << 32);
+        split_sem = true;
+    }
+    switch (split_sem ? 2 : frame->rdi)
     {
     case 0:
         type = KObjectType::Mutex;
@@ -152,7 +169,7 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         return;
     }
 
-    const u64 init_state_or_owner = frame->r10;
+    const u64 init_state_or_owner = split_sem ? split_sem_init : frame->r10;
     const bool open_only = (frame->r8 != 0);
 
     // Enforce capability and namespace-scope isolation before touching

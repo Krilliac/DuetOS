@@ -42,12 +42,11 @@ namespace duetos::core
  *   - Parse the Export Directory via `PeParseExports` and
  *     populate `DllImage.exports`.
  *
- * Not in scope yet (deferred):
- *   - DLL imports (walking the DLL's own IAT).
- *   - DllMain dispatch (DLL_PROCESS_ATTACH).
- *   - TLS callbacks in the DLL.
- *   - Refcounted DLL cache (one DLL shared across processes).
- *   - Freeing / unmapping a DLL from an AS.
+ * Runtime lifecycle (`SYS_DLL_LIFECYCLE`, `kernel32`):
+ *   - Recursive DLL import resolution, `DLL_PROCESS_ATTACH` /
+ *     `DLL_PROCESS_DETACH`, `DLL_THREAD_ATTACH` / `DLL_THREAD_DETACH`
+ *     (respecting `DisableThreadLibraryCalls`), static TLS callbacks,
+ *     refcounted unloading (`DllUnload`), and `SxsCacheRelease`.
  *
  * Context: kernel task. `DllLoad` may target either a private AS during
  * spawn or a published AS during LoadLibrary. It uses exact address-space
@@ -168,6 +167,7 @@ enum class DllLifecycleOp : u64
     DisableThreadLibraryCalls = 6,
     BeginUnload = 7,
     CompleteUnload = 8,
+    QueryThreadNotifyList = 9,
 };
 
 inline constexpr u64 kDllLifecycleMaxBatchEntries = 64;

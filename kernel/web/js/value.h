@@ -22,8 +22,12 @@
  *
  *   GAP: full IEEE-754 binary64 precision. Fractional values carry
  *   binary32 precision, not binary64. -0, subnormal edge cases, and
- *   the exact ToString of irrational results differ from V8. Revisit
- *   when a soft-f64 library lands.
+ *   the exact ToString of irrational results differ from V8. The
+ *   kernel is built with -mgeneral-regs-only / -mno-sse (no FP in
+ *   kernel context) and util/soft_float only provides binary32
+ *   (Sf32), so binary64 needs a soft-f64 library first (add/sub/
+ *   mul/div/sqrt, correctly-rounded parse + shortest round-trip
+ *   ToString). Not attempted here.
  *
  * Strings, objects, arrays, and functions are arena-allocated and
  * referred to by pointer. JsValue is a small trivially-copyable tag +
@@ -72,14 +76,38 @@ enum class JsType : u8
     String,
     Object, // plain object OR array (JsObject::isArray distinguishes)
     Function,
+    Symbol,
+};
+
+// Well-known symbol IDs (user-created Symbol() calls allocate IDs >= 16).
+inline constexpr u32 kSymToPrimitive = 1;
+inline constexpr u32 kSymIterator = 2;
+
+// A JS Symbol primitive: unique identity by `id`, optional arena-owned description.
+struct JsSymbol
+{
+    u32 id;
+    const char* desc; // nullable; NUL-terminated when non-null
+    u32 descLen;
 };
 
 // A heap string: length-prefixed, arena-allocated, NUL-terminated for
 // convenience. Not interned.
+//
+// STRING MODEL: storage is WTF-8 (UTF-8 that may also carry a lone
+// UTF-16 surrogate as a 3-byte ED A0..BF xx sequence), but every
+// JS-visible position and length is in UTF-16 CODE UNITS, exactly as
+// the language specifies: an astral code point (4 UTF-8 bytes) counts
+// as 2 units, a BMP code point (1..3 bytes) as 1. web/js/utf16.h maps
+// between unit indices and byte offsets; `unitLen`/`unitState` cache
+// the unit length (state 0 = not yet computed, 1 = pure ASCII so
+// units == bytes, 2 = non-ASCII and unitLen is valid).
 struct JsString
 {
     const char* data; // arena-owned, NUL-terminated
-    u32 len;
+    u32 len;          // BYTES (not code units)
+    mutable u32 unitLen = 0;
+    mutable u8 unitState = 0;
 };
 
 // A closure: an AST function/arrow node + the lexical environment it
@@ -100,7 +128,25 @@ struct JsFunction
     // growing the NativeFn enum. nativeCtx carries per-method state.
     JsNativeCall nativeCall = nullptr;
     void* nativeCtx = nullptr;
+
+    // Functions are objects: `props` holds own properties (`prototype`,
+    // class statics, ad-hoc `f.x = 1`). Created lazily on first write or
+    // first `prototype` read; for a class constructor its `proto` link is
+    // the parent class's props so statics inherit.
+    JsObject* props = nullptr;
+    // Class constructor: the Ast::Class node (instance fields to run at
+    // construction). Null for ordinary functions.
+    const AstNode* cls = nullptr;
+    // kFnKind* (see below).
+    u8 fnKind = 0;
 };
+
+// JsFunction::fnKind values.
+inline constexpr u8 kFnPlain = 0;        // ordinary function / arrow / native
+inline constexpr u8 kFnClassBase = 1;    // class constructor without `extends`
+inline constexpr u8 kFnClassDerived = 2; // class constructor with `extends`
+inline constexpr u8 kFnMethod = 3;       // class/object method, getter, setter: not constructible
+inline constexpr u8 kFnBound = 4;        // Function.prototype.bind result (nativeCtx = JsBoundFn*)
 
 struct JsValue
 {
@@ -118,6 +164,7 @@ struct JsValue
         JsString* str;
         JsObject* obj; // Object or Array
         JsFunction* fn;
+        JsSymbol* sym;
     } as;
 
     // ---- constructors (value semantics) ----
@@ -175,6 +222,13 @@ struct JsValue
         JsValue v{};
         v.type = JsType::Function;
         v.as.fn = f;
+        return v;
+    }
+    static JsValue Sym(JsSymbol* s)
+    {
+        JsValue v{};
+        v.type = JsType::Symbol;
+        v.as.sym = s;
         return v;
     }
 

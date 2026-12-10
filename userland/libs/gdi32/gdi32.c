@@ -38,6 +38,1107 @@ typedef struct
     INT left, top, right, bottom;
 } RECT;
 
+/* --- Wave 25 pure helpers (shared with host unit tests) ---------- */
+
+#define GDI32_R2_BLACK 1
+#define GDI32_R2_NOTMERGEPEN 2
+#define GDI32_R2_MASKNOTPEN 3
+#define GDI32_R2_NOTCOPYPEN 4
+#define GDI32_R2_MASKPENNOT 5
+#define GDI32_R2_NOT 6
+#define GDI32_R2_XORPEN 7
+#define GDI32_R2_NOTMASKPEN 8
+#define GDI32_R2_MASKPEN 9
+#define GDI32_R2_NOTXORPEN 10
+#define GDI32_R2_NOP 11
+#define GDI32_R2_MERGENOTPEN 12
+#define GDI32_R2_COPYPEN 13
+#define GDI32_R2_MERGEPENNOT 14
+#define GDI32_R2_MERGEPEN 15
+#define GDI32_R2_WHITE 16
+
+#define GDI32_STOCK_BASE 0xD000ULL
+#define GDI32_STOCK_WHITE_BRUSH (GDI32_STOCK_BASE + 0ULL)
+#define GDI32_STOCK_LTGRAY_BRUSH (GDI32_STOCK_BASE + 1ULL)
+#define GDI32_STOCK_GRAY_BRUSH (GDI32_STOCK_BASE + 2ULL)
+#define GDI32_STOCK_DKGRAY_BRUSH (GDI32_STOCK_BASE + 3ULL)
+#define GDI32_STOCK_BLACK_BRUSH (GDI32_STOCK_BASE + 4ULL)
+#define GDI32_STOCK_NULL_BRUSH (GDI32_STOCK_BASE + 5ULL)
+#define GDI32_STOCK_DC_BRUSH (GDI32_STOCK_BASE + 18ULL)
+
+/* Evaluate any of the 16 Win32 binary ROP2 modes over 24-bit COLORREF
+ * RGB channels (pen P against destination D). */
+static inline COLORREF gdi32_rop2_apply(INT rop2, COLORREF pen, COLORREF dst)
+{
+    const COLORREF p = pen & 0x00FFFFFFu;
+    const COLORREF d = dst & 0x00FFFFFFu;
+    switch (rop2)
+    {
+    case GDI32_R2_BLACK:
+        return 0x00000000u;
+    case GDI32_R2_NOTMERGEPEN:
+        return (~(d | p)) & 0x00FFFFFFu;
+    case GDI32_R2_MASKNOTPEN:
+        return (d & ~p) & 0x00FFFFFFu;
+    case GDI32_R2_NOTCOPYPEN:
+        return (~p) & 0x00FFFFFFu;
+    case GDI32_R2_MASKPENNOT:
+        return (p & ~d) & 0x00FFFFFFu;
+    case GDI32_R2_NOT:
+        return (~d) & 0x00FFFFFFu;
+    case GDI32_R2_XORPEN:
+        return (d ^ p) & 0x00FFFFFFu;
+    case GDI32_R2_NOTMASKPEN:
+        return (~(d & p)) & 0x00FFFFFFu;
+    case GDI32_R2_MASKPEN:
+        return (d & p) & 0x00FFFFFFu;
+    case GDI32_R2_NOTXORPEN:
+        return (~(d ^ p)) & 0x00FFFFFFu;
+    case GDI32_R2_NOP:
+        return d;
+    case GDI32_R2_MERGENOTPEN:
+        return (d | ~p) & 0x00FFFFFFu;
+    case GDI32_R2_COPYPEN:
+        return p;
+    case GDI32_R2_MERGEPENNOT:
+        return (p | ~d) & 0x00FFFFFFu;
+    case GDI32_R2_MERGEPEN:
+        return (d | p) & 0x00FFFFFFu;
+    case GDI32_R2_WHITE:
+        return 0x00FFFFFFu;
+    default:
+        return p;
+    }
+}
+
+/* Resolve a GetStockObject brush sentinel (WHITE_BRUSH..NULL_BRUSH,
+ * DC_BRUSH) to its Win32 RGB COLORREF and null-brush flag. Returns 1 if
+ * `handle` is a stock brush, 0 otherwise. */
+static inline int gdi32_stock_brush_info(unsigned long long handle, COLORREF dc_brush_colour, COLORREF* out_colour,
+                                         int* out_is_null)
+{
+    COLORREF c = 0u;
+    int is_null = 0;
+    switch (handle)
+    {
+    case GDI32_STOCK_WHITE_BRUSH:
+        c = 0x00FFFFFFu;
+        break;
+    case GDI32_STOCK_LTGRAY_BRUSH:
+        c = 0x00C0C0C0u;
+        break;
+    case GDI32_STOCK_GRAY_BRUSH:
+        c = 0x00808080u;
+        break;
+    case GDI32_STOCK_DKGRAY_BRUSH:
+        c = 0x00404040u;
+        break;
+    case GDI32_STOCK_BLACK_BRUSH:
+        c = 0x00000000u;
+        break;
+    case GDI32_STOCK_NULL_BRUSH:
+        c = 0x00000000u;
+        is_null = 1;
+        break;
+    case GDI32_STOCK_DC_BRUSH:
+        c = dc_brush_colour & 0x00FFFFFFu;
+        break;
+    default:
+        return 0;
+    }
+    if (out_colour)
+        *out_colour = c;
+    if (out_is_null)
+        *out_is_null = is_null;
+    return 1;
+}
+
+/* Rows pad up to a 4-byte boundary. This is the calculation that
+ * gets written as `w * bpp / 8` and then shears every 24bpp image. */
+static inline unsigned gdi32_dib_stride(int w, unsigned bpp)
+{
+    if (w <= 0 || w > 0x07FFFFF0 || (bpp != 16u && bpp != 24u && bpp != 32u))
+        return 0u;
+    return (unsigned)((((unsigned long long)(unsigned)w * (unsigned long long)bpp + 31ULL) / 32ULL) * 4ULL);
+}
+
+/* DDB scanlines are WORD-aligned (2-byte boundary). */
+static inline unsigned gdi32_ddb_stride(int w, unsigned bpp)
+{
+    if (w <= 0 || w > 0x07FFFFF0 || (bpp != 16u && bpp != 24u && bpp != 32u))
+        return 0u;
+    return (unsigned)((((unsigned long long)(unsigned)w * (unsigned long long)bpp + 15ULL) / 16ULL) * 2ULL);
+}
+
+/* Row count, independent of origin. Rejects 0 and INT32_MIN safely. */
+static inline int gdi32_dib_rows(int h)
+{
+    if (h == 0 || h == (-2147483647 - 1))
+        return 0;
+    long long v = (long long)h;
+    return (int)(v < 0 ? -v : v);
+}
+
+/* Validate and clamp a partial DIB scanline band [start_scan, start_scan + scan_lines)
+ * against total image height `abs_h`. Returns 1 on valid non-empty band, 0 otherwise. */
+static inline int gdi32_dib_band_clamp(int abs_h, UINT start_scan, UINT scan_lines, UINT* out_start, UINT* out_lines)
+{
+    if (abs_h <= 0 || scan_lines == 0u || start_scan >= (UINT)abs_h)
+        return 0;
+    const UINT avail = (UINT)abs_h - start_scan;
+    const UINT clamped = (scan_lines > avail) ? avail : scan_lines;
+    if (out_start)
+        *out_start = start_scan;
+    if (out_lines)
+        *out_lines = clamped;
+    return 1;
+}
+
+/* Map a top-down image row `sy_rel` (0..abs_h-1) into the 0-based row offset
+ * within a DIB scanline band [band_start, band_start + band_lines).
+ * Returns 1 if `sy_rel` falls inside the supplied band, 0 otherwise. */
+static inline int gdi32_dib_band_row_index(int top_down, int abs_h, int sy_rel, UINT band_start, UINT band_lines,
+                                           UINT* out_band_row)
+{
+    if (abs_h <= 0 || sy_rel < 0 || sy_rel >= abs_h || band_lines == 0u)
+        return 0;
+    const UINT full_scan = top_down ? (UINT)sy_rel : (UINT)(abs_h - 1 - sy_rel);
+    if (full_scan < band_start || full_scan - band_start >= band_lines)
+        return 0;
+    if (out_band_row)
+        *out_band_row = full_scan - band_start;
+    return 1;
+}
+
+/* Unpack a single 24bpp BGR scanline into 32bpp BGRA (`0xFFRRGGBB` little-endian
+ * DWORDs) with explicit row-byte bounds check. Returns 1 on success, 0 on error. */
+static inline int gdi32_unpack_24bpp_row_to_bgra(const unsigned char* src_row, unsigned src_row_bytes, DWORD* dst_bgra,
+                                                 int width)
+{
+    if (!src_row || !dst_bgra || width <= 0 || width > 0x07FFFFF0)
+        return 0;
+    if (src_row_bytes < (unsigned)width * 3u)
+        return 0;
+    for (int x = 0; x < width; ++x)
+    {
+        const unsigned off = (unsigned)x * 3u;
+        dst_bgra[x] =
+            ((DWORD)src_row[off]) | ((DWORD)src_row[off + 1u] << 8) | ((DWORD)src_row[off + 2u] << 16) | 0xFF000000u;
+    }
+    return 1;
+}
+
+/* Unpack a top-down WORD-aligned 24bpp DDB into a top-down 32bpp BGRA buffer.
+ * Returns number of rows unpacked, or 0 on invalid dimensions. */
+static inline int gdi32_unpack_24bpp_ddb_to_bgra(const unsigned char* src_bits, int width, int height, DWORD* dst_bgra)
+{
+    if (!src_bits || !dst_bgra || width <= 0 || height <= 0)
+        return 0;
+    const unsigned stride = gdi32_ddb_stride(width, 24u);
+    if (stride == 0u)
+        return 0;
+    for (int y = 0; y < height; ++y)
+    {
+        const unsigned char* srow = src_bits + (unsigned long long)(unsigned)y * (unsigned long long)stride;
+        DWORD* drow = dst_bgra + (unsigned long long)(unsigned)y * (unsigned long long)(unsigned)width;
+        if (!gdi32_unpack_24bpp_row_to_bgra(srow, stride, drow, width))
+            return 0;
+    }
+    return height;
+}
+
+/* Unpack a full or partial scanline band of a 24bpp DWORD-aligned DIB (bottom-up
+ * if `height_signed > 0`, top-down if `height_signed < 0`) into a top-down 32bpp
+ * BGRA buffer covering `width * abs(height_signed)` pixels.
+ * Only rows belonging to [start_scan, start_scan + scan_lines) are written;
+ * returns the number of scanlines unpacked, or 0 on bounds/format failure. */
+#ifdef DUETOS_WAVE25_HOST_TEST
+static inline int gdi32_unpack_24bpp_dib_to_bgra(const unsigned char* src_bits, unsigned long long src_bytes, int width,
+                                                 int height_signed, UINT start_scan, UINT scan_lines, DWORD* dst_bgra,
+                                                 unsigned dst_cap_pixels)
+{
+    const int abs_h = gdi32_dib_rows(height_signed);
+    const unsigned stride = gdi32_dib_stride(width, 24u);
+    UINT band_start = 0u;
+    UINT band_lines = 0u;
+    if (!src_bits || !dst_bgra || abs_h <= 0 || stride == 0u)
+        return 0;
+    if (!gdi32_dib_band_clamp(abs_h, start_scan, scan_lines, &band_start, &band_lines))
+        return 0;
+    const unsigned long long need_src = (unsigned long long)stride * (unsigned long long)band_lines;
+    const unsigned long long need_px = (unsigned long long)(unsigned)width * (unsigned long long)(unsigned)abs_h;
+    if (src_bytes < need_src || (unsigned long long)dst_cap_pixels < need_px)
+        return 0;
+    const int top_down = (height_signed < 0) ? 1 : 0;
+    for (UINT k = 0u; k < band_lines; ++k)
+    {
+        const UINT full_scan = band_start + k;
+        const UINT dst_y = top_down ? full_scan : ((UINT)abs_h - 1u - full_scan);
+        const unsigned char* srow = src_bits + (unsigned long long)k * (unsigned long long)stride;
+        DWORD* drow = dst_bgra + (unsigned long long)dst_y * (unsigned long long)(unsigned)width;
+        if (!gdi32_unpack_24bpp_row_to_bgra(srow, stride, drow, width))
+            return 0;
+    }
+    return (int)band_lines;
+}
+#endif
+
+/* --- Clip / region pure helpers (shared with host unit tests) -----
+ *
+ * Growable rect lists, the exact band-sweep set algebra behind
+ * CombineRgn and the DC clip engine, and the geometry the clipped
+ * draw wrappers use (segment clip, glyph-run visibility, outline
+ * edges), plus the small module heap they draw storage from. No
+ * syscalls: the heap's page source is the two gdi32_os_pages_* hooks,
+ * which the DLL backs with SYS_VIRTUAL_ALLOC and
+ * tests/host/test_gdi32_clip_engine.cpp backs with malloc.
+ *
+ * Compiled for the DLL and for a host test that defines
+ * DUETOS_GDI32_CLIP_HOST_TEST alongside DUETOS_WAVE25_HOST_TEST.
+ *
+ * Ownership: a GdiRectList owns its `heap` block (if any) and must
+ * be released with gdi32_rl_clear. A zero-filled GdiRectList is a
+ * valid empty list. Not thread-safe; callers own the list. */
+#if !defined(DUETOS_WAVE25_HOST_TEST) || defined(DUETOS_GDI32_CLIP_HOST_TEST)
+
+#include "gdi32_region.h"
+
+#define GDI_RL_INLINE 8            /* rects stored without a heap block */
+#define GDI_RL_GROW_STEP 32        /* heap capacity granularity, in rects */
+#define GDI_RL_MAX_RECTS (1 << 20) /* hard ceiling: 16 MiB of rects */
+#define GDI_RL_STACK_SCRATCH 256   /* ints of on-stack sweep scratch (1 KiB) */
+
+/* Same numbering as the Win32 RGN_* combine modes. */
+#define GDI_RL_OP_AND 1
+#define GDI_RL_OP_OR 2
+#define GDI_RL_OP_XOR 3
+#define GDI_RL_OP_DIFF 4
+
+typedef struct
+{
+    int count;
+    int cap;          /* capacity of `heap`; 0 while the list is inline */
+    GdiRgnRect* heap; /* owned; NULL while count <= GDI_RL_INLINE */
+    GdiRgnRect inl[GDI_RL_INLINE];
+} GdiRectList;
+
+/* --- Module heap ---------------------------------------------------
+ *
+ * This DLL links no heap, and the kernel's VirtualAlloc table holds
+ * only a few hundred regions per PROCESS (shared with the app's own
+ * allocations), so spending one kernel region per grown rect list
+ * would starve the application. Instead a small first-fit allocator
+ * sub-divides a few large kernel blocks ("arenas").
+ *
+ * gdi32_os_pages_alloc / gdi32_os_pages_free are the only link to the
+ * outside: the DLL backs them with SYS_VIRTUAL_ALLOC / SYS_VIRTUAL_FREE,
+ * the host test with malloc. Blocks are 16-byte aligned and NOT
+ * zeroed. A request larger than an arena gets a dedicated arena that
+ * is handed back to the kernel when freed; standard arenas are kept
+ * and reused for the life of the process (bounded by peak usage).
+ *
+ * Thread affinity: unsynchronised, like every pool in this module.
+ * Cost: alloc walks the block headers of each arena (first fit with
+ * lazy coalescing) -- tens to a few hundred headers; free is O(arenas). */
+#define GDI_HEAP_ARENA_BYTES (64ULL * 1024ULL)
+#define GDI_HEAP_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+
+/* Test seam: a host test may define GDI32_HEAP_FAULT() to make the
+ * next allocation fail. Always 0 in the DLL. */
+#ifndef GDI32_HEAP_FAULT
+#define GDI32_HEAP_FAULT() 0
+#endif
+
+typedef struct GdiHeapArena
+{
+    struct GdiHeapArena* next;
+    unsigned long long bytes; /* whole arena, this header included */
+} GdiHeapArena;
+
+typedef struct
+{
+    unsigned long long size; /* block bytes, this header included; multiple of 16 */
+    unsigned long long used; /* 1 while allocated */
+} GdiHeapBlock;
+
+/* Page source. Alloc returns NULL on failure, else a block aligned
+ * to at least 16 bytes; free takes only what alloc returned. */
+static void* gdi32_os_pages_alloc(unsigned long long bytes);
+static void gdi32_os_pages_free(void* p);
+
+static GdiHeapArena* g_gdi_heap_arenas;
+static unsigned long long g_gdi_heap_live; /* blocks currently allocated */
+
+/* First free block of `a` that can hold `need` bytes (header
+ * included), merging runs of free neighbours as it walks. */
+static inline void* gdi32_heap_carve(GdiHeapArena* a, unsigned long long need)
+{
+    unsigned char* base = (unsigned char*)a;
+    unsigned long long off = sizeof(GdiHeapArena);
+    while (off < a->bytes)
+    {
+        GdiHeapBlock* b = (GdiHeapBlock*)(void*)(base + off);
+        if (!b->used)
+        {
+            while (off + b->size < a->bytes)
+            {
+                const GdiHeapBlock* nb = (const GdiHeapBlock*)(const void*)(base + off + b->size);
+                if (nb->used)
+                    break;
+                b->size += nb->size;
+            }
+            if (b->size >= need)
+            {
+                if (b->size - need >= 2ULL * sizeof(GdiHeapBlock))
+                {
+                    GdiHeapBlock* rest = (GdiHeapBlock*)(void*)(base + off + need);
+                    rest->size = b->size - need;
+                    rest->used = 0ULL;
+                    b->size = need;
+                }
+                b->used = 1ULL;
+                ++g_gdi_heap_live;
+                return (void*)(b + 1);
+            }
+        }
+        off += b->size;
+    }
+    return (void*)0;
+}
+
+/* Allocate `bytes` (16-byte aligned, uninitialised). NULL when the
+ * request is zero / over GDI_HEAP_MAX_BYTES or the page source is
+ * exhausted. */
+static inline void* gdi32_rl_mem_alloc(unsigned long long bytes)
+{
+    if (bytes == 0ULL || bytes > GDI_HEAP_MAX_BYTES)
+        return (void*)0;
+    if (GDI32_HEAP_FAULT())
+        return (void*)0;
+    const unsigned long long need = ((bytes + 15ULL) & ~15ULL) + sizeof(GdiHeapBlock);
+    for (GdiHeapArena* a = g_gdi_heap_arenas; a; a = a->next)
+    {
+        void* p = gdi32_heap_carve(a, need);
+        if (p)
+            return p;
+    }
+    unsigned long long arena_bytes = need + sizeof(GdiHeapArena);
+    if (arena_bytes < GDI_HEAP_ARENA_BYTES)
+        arena_bytes = GDI_HEAP_ARENA_BYTES;
+    arena_bytes = (arena_bytes + 4095ULL) & ~4095ULL;
+    GdiHeapArena* a = (GdiHeapArena*)gdi32_os_pages_alloc(arena_bytes);
+    if (!a)
+        return (void*)0;
+    a->bytes = arena_bytes;
+    a->next = g_gdi_heap_arenas;
+    g_gdi_heap_arenas = a;
+    GdiHeapBlock* first = (GdiHeapBlock*)(void*)((unsigned char*)a + sizeof(GdiHeapArena));
+    first->size = arena_bytes - sizeof(GdiHeapArena);
+    first->used = 0ULL;
+    return gdi32_heap_carve(a, need);
+}
+
+/* Free a block from gdi32_rl_mem_alloc (NULL is ignored). */
+static inline void gdi32_rl_mem_free(void* p)
+{
+    if (!p)
+        return;
+    GdiHeapBlock* b = ((GdiHeapBlock*)p) - 1;
+    b->used = 0ULL;
+    --g_gdi_heap_live;
+    /* A dedicated (oversize) arena holds exactly this one block, plus
+     * at most a sliver; give it back once nothing in it is in use. */
+    const unsigned long long addr = (unsigned long long)p;
+    for (GdiHeapArena** link = &g_gdi_heap_arenas; *link; link = &(*link)->next)
+    {
+        GdiHeapArena* a = *link;
+        const unsigned long long lo = (unsigned long long)(void*)a;
+        if (addr <= lo || addr >= lo + a->bytes)
+            continue;
+        if (a->bytes > GDI_HEAP_ARENA_BYTES)
+        {
+            const unsigned char* base = (const unsigned char*)a;
+            unsigned long long off = sizeof(GdiHeapArena);
+            int busy = 0;
+            while (off < a->bytes)
+            {
+                const GdiHeapBlock* blk = (const GdiHeapBlock*)(const void*)(base + off);
+                if (blk->used)
+                {
+                    busy = 1;
+                    break;
+                }
+                off += blk->size;
+            }
+            if (!busy)
+            {
+                *link = a->next;
+                gdi32_os_pages_free(a);
+            }
+        }
+        return;
+    }
+}
+
+static inline void gdi32_rl_init(GdiRectList* l)
+{
+    l->count = 0;
+    l->cap = 0;
+    l->heap = (GdiRgnRect*)0;
+}
+
+static inline GdiRgnRect* gdi32_rl_data(GdiRectList* l)
+{
+    return l->heap ? l->heap : l->inl;
+}
+
+static inline const GdiRgnRect* gdi32_rl_cdata(const GdiRectList* l)
+{
+    return l->heap ? l->heap : l->inl;
+}
+
+/* Release any heap block and reset to the empty list. */
+static inline void gdi32_rl_clear(GdiRectList* l)
+{
+    if (l->heap)
+        gdi32_rl_mem_free(l->heap);
+    gdi32_rl_init(l);
+}
+
+/* Ensure room for `need` rects, preserving the contents. Returns 1
+ * on success; 0 (list untouched) if storage could not be obtained. */
+static inline int gdi32_rl_reserve(GdiRectList* l, int need)
+{
+    const int have = l->heap ? l->cap : GDI_RL_INLINE;
+    if (need <= have)
+        return 1;
+    if (need > GDI_RL_MAX_RECTS)
+        return 0;
+    int ncap = have * 2;
+    if (ncap < need)
+        ncap = need;
+    ncap = ((ncap + GDI_RL_GROW_STEP - 1) / GDI_RL_GROW_STEP) * GDI_RL_GROW_STEP;
+    GdiRgnRect* nb = (GdiRgnRect*)gdi32_rl_mem_alloc((unsigned long long)ncap * sizeof(GdiRgnRect));
+    if (!nb)
+        return 0;
+    const GdiRgnRect* old = gdi32_rl_cdata(l);
+    for (int i = 0; i < l->count; ++i)
+        nb[i] = old[i];
+    if (l->heap)
+        gdi32_rl_mem_free(l->heap);
+    l->heap = nb;
+    l->cap = ncap;
+    return 1;
+}
+
+/* Append one rect. Returns 0 (list untouched) on storage failure. */
+static inline int gdi32_rl_push(GdiRectList* l, int left, int top, int right, int bottom)
+{
+    if (!gdi32_rl_reserve(l, l->count + 1))
+        return 0;
+    GdiRgnRect* d = gdi32_rl_data(l) + l->count;
+    d->left = left;
+    d->top = top;
+    d->right = right;
+    d->bottom = bottom;
+    ++l->count;
+    return 1;
+}
+
+/* Replace `dst` with a copy of src[0..n). `src` must not point into
+ * `dst`. Returns 0 (dst untouched) on storage failure. */
+static inline int gdi32_rl_assign(GdiRectList* dst, const GdiRgnRect* src, int n)
+{
+    if (n < 0)
+        n = 0;
+    if (n > GDI_RL_INLINE)
+    {
+        if (!gdi32_rl_reserve(dst, n))
+            return 0;
+    }
+    else if (dst->heap)
+    {
+        gdi32_rl_mem_free(dst->heap);
+        dst->heap = (GdiRgnRect*)0;
+        dst->cap = 0;
+    }
+    GdiRgnRect* d = gdi32_rl_data(dst);
+    for (int i = 0; i < n; ++i)
+        d[i] = src[i];
+    dst->count = n;
+    return 1;
+}
+
+/* Transfer `src` into `dst` (releasing what `dst` held) and leave
+ * `src` empty. Cannot fail. */
+static inline void gdi32_rl_move(GdiRectList* dst, GdiRectList* src)
+{
+    if (dst->heap)
+        gdi32_rl_mem_free(dst->heap);
+    dst->heap = src->heap;
+    dst->cap = src->cap;
+    dst->count = src->count;
+    if (!src->heap)
+    {
+        for (int i = 0; i < src->count; ++i)
+            dst->inl[i] = src->inl[i];
+    }
+    gdi32_rl_init(src);
+}
+
+/* Ascending shell sort. No libc qsort in a freestanding DLL. */
+static inline void gdi32_rl_sort_ints(int* v, int n)
+{
+    for (int gap = n / 2; gap > 0; gap /= 2)
+    {
+        for (int i = gap; i < n; ++i)
+        {
+            const int t = v[i];
+            int j = i;
+            while (j >= gap && v[j - gap] > t)
+            {
+                v[j] = v[j - gap];
+                j -= gap;
+            }
+            v[j] = t;
+        }
+    }
+}
+
+/* Collect the x-extents of every rect that spans the scan band
+ * [y0, y1) into `e` as sorted, merged [left, right) pairs. Overlapping
+ * or touching extents merge, so the input rects need not be disjoint.
+ * `e` must hold 2 * n ints. Returns the number of ints written. */
+static inline int gdi32_rl_band_edges(const GdiRgnRect* r, int n, int y0, int y1, int* e)
+{
+    int k = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (r[i].right <= r[i].left || r[i].bottom <= r[i].top)
+            continue;
+        if (r[i].top > y0 || r[i].bottom < y1)
+            continue;
+        int j = k;
+        while (j > 0 && e[2 * (j - 1)] > r[i].left)
+        {
+            e[2 * j] = e[2 * (j - 1)];
+            e[2 * j + 1] = e[2 * (j - 1) + 1];
+            --j;
+        }
+        e[2 * j] = r[i].left;
+        e[2 * j + 1] = r[i].right;
+        ++k;
+    }
+    int m = 0;
+    for (int j = 0; j < k; ++j)
+    {
+        if (m > 0 && e[2 * j] <= e[2 * m - 1])
+        {
+            if (e[2 * j + 1] > e[2 * m - 1])
+                e[2 * m - 1] = e[2 * j + 1];
+        }
+        else
+        {
+            e[2 * m] = e[2 * j];
+            e[2 * m + 1] = e[2 * j + 1];
+            ++m;
+        }
+    }
+    return 2 * m;
+}
+
+static inline int gdi32_rl_op_state(int op, int in_a, int in_b)
+{
+    switch (op)
+    {
+    case GDI_RL_OP_AND:
+        return (in_a && in_b) ? 1 : 0;
+    case GDI_RL_OP_OR:
+        return (in_a || in_b) ? 1 : 0;
+    case GDI_RL_OP_XOR:
+        return (in_a != in_b) ? 1 : 0;
+    case GDI_RL_OP_DIFF:
+        return (in_a && !in_b) ? 1 : 0;
+    default:
+        return 0;
+    }
+}
+
+/* Exact set algebra `a OP b` by y-band sweep, written to `out` in
+ * canonical form: bands in ascending y, rects within a band in
+ * ascending x, horizontally maximal, and vertically adjacent bands
+ * with identical x-extents merged. Two lists describing the same
+ * point set therefore compare equal rect-for-rect, and the result is
+ * the minimal banded decomposition -- there is no rect cap to fall
+ * back from.
+ *
+ * `out` must not alias the storage `a` or `b` point at; whatever it
+ * held is released. Inputs may be in any order and may overlap
+ * (overlap counts once), so `a OR <empty>` canonicalises a list.
+ *
+ * Returns 1 on success. Returns 0 with `out` empty when storage ran
+ * out or the operands exceed GDI_RL_MAX_RECTS.
+ *
+ * Cost: O(B * N) for B distinct y-edges and N input rects, plus the
+ * y-edge sort. Allocation: none while na + nb <= 32 and the result
+ * fits GDI_RL_INLINE; otherwise one scratch block and the result's
+ * heap block. */
+static inline int gdi32_rl_combine(GdiRectList* out, const GdiRgnRect* a, int na, const GdiRgnRect* b, int nb, int op)
+{
+    int stack_scratch[GDI_RL_STACK_SCRATCH];
+    int* scratch = stack_scratch;
+    int* heap_scratch = (int*)0;
+
+    gdi32_rl_clear(out);
+    if (na < 0)
+        na = 0;
+    if (nb < 0)
+        nb = 0;
+    if (na > GDI_RL_MAX_RECTS || nb > GDI_RL_MAX_RECTS)
+        return 0;
+    const int total = na + nb;
+    if (total == 0)
+        return 1;
+    if (total * 8 > GDI_RL_STACK_SCRATCH)
+    {
+        heap_scratch = (int*)gdi32_rl_mem_alloc((unsigned long long)total * 8ULL * sizeof(int));
+        if (!heap_scratch)
+            return 0;
+        scratch = heap_scratch;
+    }
+    int* ys = scratch;
+    int* ea = scratch + 2 * total;
+    int* eb = scratch + 4 * total;
+    int* ex = scratch + 6 * total;
+
+    int ny = 0;
+    for (int i = 0; i < na; ++i)
+    {
+        if (a[i].right > a[i].left && a[i].bottom > a[i].top)
+        {
+            ys[ny++] = a[i].top;
+            ys[ny++] = a[i].bottom;
+        }
+    }
+    for (int i = 0; i < nb; ++i)
+    {
+        if (b[i].right > b[i].left && b[i].bottom > b[i].top)
+        {
+            ys[ny++] = b[i].top;
+            ys[ny++] = b[i].bottom;
+        }
+    }
+    gdi32_rl_sort_ints(ys, ny);
+    int uy = 0;
+    for (int i = 0; i < ny; ++i)
+    {
+        if (uy == 0 || ys[i] != ys[uy - 1])
+            ys[uy++] = ys[i];
+    }
+
+    int ok = 1;
+    int prev_start = -1; /* index in `out` of the previous emitted band */
+    int prev_n = 0;
+    int prev_bottom = 0;
+    for (int yi = 0; yi + 1 < uy && ok; ++yi)
+    {
+        const int y0 = ys[yi];
+        const int y1 = ys[yi + 1];
+        const int ka = gdi32_rl_band_edges(a, na, y0, y1, ea);
+        const int kb = gdi32_rl_band_edges(b, nb, y0, y1, eb);
+
+        /* Merge-walk both sorted edge lists; an odd index means
+         * "inside" that operand. Emitting only on a state change
+         * yields horizontally maximal extents. */
+        int i = 0;
+        int j = 0;
+        int inside = 0;
+        int start = 0;
+        int nx = 0;
+        while (i < ka || j < kb)
+        {
+            int x;
+            if (j >= kb || (i < ka && ea[i] <= eb[j]))
+                x = ea[i];
+            else
+                x = eb[j];
+            if (i < ka && ea[i] == x)
+                ++i;
+            if (j < kb && eb[j] == x)
+                ++j;
+            const int now = gdi32_rl_op_state(op, i & 1, j & 1);
+            if (now && !inside)
+            {
+                start = x;
+                inside = 1;
+            }
+            else if (!now && inside)
+            {
+                ex[nx++] = start;
+                ex[nx++] = x;
+                inside = 0;
+            }
+        }
+        if (nx == 0)
+            continue;
+
+        const int band_n = nx / 2;
+        int same = (prev_start >= 0 && prev_bottom == y0 && prev_n == band_n) ? 1 : 0;
+        if (same)
+        {
+            const GdiRgnRect* d = gdi32_rl_cdata(out);
+            for (int k = 0; k < band_n; ++k)
+            {
+                if (d[prev_start + k].left != ex[2 * k] || d[prev_start + k].right != ex[2 * k + 1])
+                {
+                    same = 0;
+                    break;
+                }
+            }
+        }
+        if (same)
+        {
+            GdiRgnRect* d = gdi32_rl_data(out);
+            for (int k = 0; k < band_n; ++k)
+                d[prev_start + k].bottom = y1;
+        }
+        else
+        {
+            prev_start = out->count;
+            prev_n = band_n;
+            for (int k = 0; k < band_n; ++k)
+            {
+                if (!gdi32_rl_push(out, ex[2 * k], y0, ex[2 * k + 1], y1))
+                {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        prev_bottom = y1;
+    }
+
+    if (heap_scratch)
+        gdi32_rl_mem_free(heap_scratch);
+    if (!ok)
+    {
+        gdi32_rl_clear(out);
+        return 0;
+    }
+    return 1;
+}
+
+/* 1 if the (pairwise-disjoint) rect list covers every pixel of `q`.
+ * Disjointness makes the covered area the plain sum of the pieces. */
+static inline int gdi32_rl_covers(const GdiRgnRect* r, int n, const GdiRgnRect* q)
+{
+    if (q->right <= q->left || q->bottom <= q->top)
+        return 0;
+    const unsigned long long need = (unsigned long long)((long long)q->right - (long long)q->left) *
+                                    (unsigned long long)((long long)q->bottom - (long long)q->top);
+    unsigned long long got = 0ULL;
+    for (int i = 0; i < n; ++i)
+    {
+        const int l = q->left > r[i].left ? q->left : r[i].left;
+        const int t = q->top > r[i].top ? q->top : r[i].top;
+        const int rr = q->right < r[i].right ? q->right : r[i].right;
+        const int bb = q->bottom < r[i].bottom ? q->bottom : r[i].bottom;
+        if (rr > l && bb > t)
+            got +=
+                (unsigned long long)((long long)rr - (long long)l) * (unsigned long long)((long long)bb - (long long)t);
+    }
+    return got == need ? 1 : 0;
+}
+
+/* 64 x 64 -> 128-bit unsigned multiply from 32-bit limbs (no
+ * __int128, so MSVC-buildable and free of compiler-rt libcalls a
+ * freestanding DLL could not link). */
+static inline void gdi32_mul_u64(unsigned long long a, unsigned long long b, unsigned long long* hi,
+                                 unsigned long long* lo)
+{
+    const unsigned long long a0 = a & 0xFFFFFFFFULL;
+    const unsigned long long a1 = a >> 32;
+    const unsigned long long b0 = b & 0xFFFFFFFFULL;
+    const unsigned long long b1 = b >> 32;
+    const unsigned long long p00 = a0 * b0;
+    const unsigned long long p01 = a0 * b1;
+    const unsigned long long p10 = a1 * b0;
+    const unsigned long long p11 = a1 * b1;
+    const unsigned long long mid = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+    *lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+/* Round-to-nearest a * b / c (ties away from zero) for c != 0 and
+ * |b| <= |c|, magnitudes up to 2^62. Sign and magnitude are split;
+ * with |a| = q*|c| + r the result is q*|b| + (r*|b| + |c|/2) / |c|,
+ * where q*|b| <= |a| fits 64 bits and the 128-bit r*|b| term is
+ * divided by shift-subtract. */
+static inline long long gdi32_muldiv_round(long long a, long long b, long long c)
+{
+    int neg = 0;
+    unsigned long long ua, ub, uc;
+    if (a < 0)
+    {
+        neg ^= 1;
+        ua = 0ULL - (unsigned long long)a;
+    }
+    else
+    {
+        ua = (unsigned long long)a;
+    }
+    if (b < 0)
+    {
+        neg ^= 1;
+        ub = 0ULL - (unsigned long long)b;
+    }
+    else
+    {
+        ub = (unsigned long long)b;
+    }
+    if (c < 0)
+    {
+        neg ^= 1;
+        uc = 0ULL - (unsigned long long)c;
+    }
+    else
+    {
+        uc = (unsigned long long)c;
+    }
+    const unsigned long long q = ua / uc;
+    const unsigned long long r = ua % uc;
+
+    unsigned long long hi, lo;
+    gdi32_mul_u64(r, ub, &hi, &lo);
+    const unsigned long long half = uc / 2ULL;
+    lo += half;
+    if (lo < half)
+        ++hi;
+
+    /* (hi:lo) / uc. The quotient is at most |b|, so it fits 64 bits;
+     * the running remainder stays below uc <= 2^62, so the shift
+     * cannot overflow. */
+    unsigned long long rem = 0ULL;
+    unsigned long long quo = 0ULL;
+    for (int i = 127; i >= 0; --i)
+    {
+        const unsigned long long bit = (i >= 64) ? ((hi >> (i - 64)) & 1ULL) : ((lo >> i) & 1ULL);
+        rem = (rem << 1) | bit;
+        quo <<= 1;
+        if (rem >= uc)
+        {
+            rem -= uc;
+            quo |= 1ULL;
+        }
+    }
+    const unsigned long long res = q * ub + quo;
+    return neg ? -(long long)res : (long long)res;
+}
+
+/* Compare the fractions n1/d1 and n2/d2 (d1, d2 > 0; magnitudes up to
+ * 2^62) exactly, by 128-bit cross-multiplication. Returns <0, 0, >0. */
+static inline int gdi32_frac_cmp(long long n1, long long d1, long long n2, long long d2)
+{
+    const int s1 = (n1 < 0) ? -1 : 1;
+    const int s2 = (n2 < 0) ? -1 : 1;
+    if (s1 != s2)
+        return s1 < s2 ? -1 : 1;
+    const unsigned long long u1 = (n1 < 0) ? (0ULL - (unsigned long long)n1) : (unsigned long long)n1;
+    const unsigned long long u2 = (n2 < 0) ? (0ULL - (unsigned long long)n2) : (unsigned long long)n2;
+    unsigned long long h1, l1, h2, l2;
+    gdi32_mul_u64(u1, (unsigned long long)d2, &h1, &l1);
+    gdi32_mul_u64(u2, (unsigned long long)d1, &h2, &l2);
+    int mag = 0;
+    if (h1 != h2)
+        mag = h1 < h2 ? -1 : 1;
+    else if (l1 != l2)
+        mag = l1 < l2 ? -1 : 1;
+    return s1 < 0 ? -mag : mag;
+}
+
+/* Clip the pixel segment (x0,y0)-(x1,y1), both endpoints inclusive,
+ * to the half-open rect `r`. On success writes endpoints that both
+ * lie inside `r` and returns 1; returns 0 when no part is inside.
+ *
+ * Pixel (px, py) is the unit square centred on it, so the rect's
+ * pixels span [left - 0.5, right - 0.5] x [top - 0.5, bottom - 0.5].
+ * The ideal line is cut against THOSE half-pixel boundaries by exact
+ * Liang-Barsky (doubled coordinates, parameters kept as fractions and
+ * compared by cross-multiplication -- no rounding decides accept vs
+ * reject), so a near-axis-aligned line that merely rounds into an
+ * edge column is kept. The two surviving parameter values are then
+ * evaluated from the ORIGINAL endpoints, rounded to the nearest
+ * pixel, and clamped into the rect (a boundary tie can round one
+ * pixel out).
+ *
+ * The clipped endpoints sit within one pixel of the unclipped
+ * raster; a rasteriser restarted from them stays inside `r` (a rect
+ * is convex). Axis-aligned segments are reproduced exactly. */
+static inline int gdi32_clip_segment(int x0, int y0, int x1, int y1, const GdiRgnRect* r, int* ox0, int* oy0, int* ox1,
+                                     int* oy1)
+{
+    if (r->right <= r->left || r->bottom <= r->top)
+        return 0;
+    const long long dx = (long long)x1 - (long long)x0;
+    const long long dy = (long long)y1 - (long long)y0;
+    /* Constraints p[k] * t <= q[k] in doubled coordinates. */
+    long long p[4];
+    long long q[4];
+    p[0] = -2LL * dx;
+    q[0] = 2LL * (long long)x0 - 2LL * (long long)r->left + 1LL;
+    p[1] = 2LL * dx;
+    q[1] = 2LL * (long long)r->right - 1LL - 2LL * (long long)x0;
+    p[2] = -2LL * dy;
+    q[2] = 2LL * (long long)y0 - 2LL * (long long)r->top + 1LL;
+    p[3] = 2LL * dy;
+    q[3] = 2LL * (long long)r->bottom - 1LL - 2LL * (long long)y0;
+
+    long long en = 0, ed = 1; /* entering parameter tE = en / ed */
+    long long ln = 1, ld = 1; /* leaving parameter  tL = ln / ld */
+    for (int k = 0; k < 4; ++k)
+    {
+        if (p[k] == 0)
+        {
+            if (q[k] < 0)
+                return 0; /* parallel to and outside this boundary */
+            continue;
+        }
+        /* t = q/p with a positive denominator. */
+        const long long tn = (p[k] < 0) ? -q[k] : q[k];
+        const long long td = (p[k] < 0) ? -p[k] : p[k];
+        if (p[k] < 0)
+        {
+            if (gdi32_frac_cmp(tn, td, en, ed) > 0)
+            {
+                en = tn;
+                ed = td;
+            }
+        }
+        else
+        {
+            if (gdi32_frac_cmp(tn, td, ln, ld) < 0)
+            {
+                ln = tn;
+                ld = td;
+            }
+        }
+    }
+    if (gdi32_frac_cmp(en, ed, ln, ld) > 0)
+        return 0;
+
+    /* 0 <= tE <= tL <= 1 here, so |num| <= den as gdi32_muldiv_round
+     * requires. */
+    long long ax = (long long)x0 + gdi32_muldiv_round(dx, en, ed);
+    long long ay = (long long)y0 + gdi32_muldiv_round(dy, en, ed);
+    long long bx = (long long)x0 + gdi32_muldiv_round(dx, ln, ld);
+    long long by = (long long)y0 + gdi32_muldiv_round(dy, ln, ld);
+    const long long xmin = r->left, xmax = (long long)r->right - 1LL;
+    const long long ymin = r->top, ymax = (long long)r->bottom - 1LL;
+    ax = ax < xmin ? xmin : (ax > xmax ? xmax : ax);
+    bx = bx < xmin ? xmin : (bx > xmax ? xmax : bx);
+    ay = ay < ymin ? ymin : (ay > ymax ? ymax : ay);
+    by = by < ymin ? ymin : (by > ymax ? ymax : by);
+    *ox0 = (int)ax;
+    *oy0 = (int)ay;
+    *ox1 = (int)bx;
+    *oy1 = (int)by;
+    return 1;
+}
+
+/* Find the next run of consecutive glyph cells with at least one
+ * pixel inside the rect list, scanning cells [*io_pos, len) of a
+ * text run whose cell `i` occupies [x + i*cell, y, +cell, +cell).
+ * On success returns 1 with the run in *out_start / *out_len and
+ * *io_pos advanced past it; returns 0 when no visible cell remains.
+ * Cells whose rect does not fit 32-bit coordinates are invisible. */
+static inline int gdi32_text_next_run(const GdiRgnRect* r, int n, int x, int y, int len, int cell, int* io_pos,
+                                      int* out_start, int* out_len)
+{
+    int i = *io_pos;
+    int start = -1;
+    for (; i < len; ++i)
+    {
+        const long long cl = (long long)x + (long long)i * (long long)cell;
+        const long long cb = (long long)y + (long long)cell;
+        int vis = 0;
+        if (cl >= (-2147483647LL - 1LL) && cl + (long long)cell <= 2147483647LL && cb <= 2147483647LL)
+        {
+            GdiRgnRect q;
+            q.left = (int)cl;
+            q.top = y;
+            q.right = (int)(cl + (long long)cell);
+            q.bottom = (int)cb;
+            vis = GdiRgnRectIn(r, n, &q);
+        }
+        if (vis)
+        {
+            if (start < 0)
+                start = i;
+        }
+        else if (start >= 0)
+        {
+            break;
+        }
+    }
+    *io_pos = i;
+    if (start < 0)
+        return 0;
+    *out_start = start;
+    *out_len = i - start;
+    return 1;
+}
+
+/* Decompose the 1-pixel outline of [l, t, l+w, t+h) into at most four
+ * pairwise-disjoint edge rects (top, bottom, left, right) -- the same
+ * pixels the kernel's Rectangle primitive paints. Returns the count
+ * written to `out` (0 for an empty or unrepresentable rect). */
+static inline int gdi32_outline_edges(int l, int t, int w, int h, GdiRgnRect* out)
+{
+    if (w <= 0 || h <= 0)
+        return 0;
+    const long long r64 = (long long)l + (long long)w;
+    const long long b64 = (long long)t + (long long)h;
+    if (r64 > 2147483647LL || b64 > 2147483647LL)
+        return 0;
+    const int r = (int)r64;
+    const int b = (int)b64;
+    int n = 0;
+    out[n].left = l;
+    out[n].top = t;
+    out[n].right = r;
+    out[n].bottom = t + 1;
+    ++n;
+    if (h > 1)
+    {
+        out[n].left = l;
+        out[n].top = b - 1;
+        out[n].right = r;
+        out[n].bottom = b;
+        ++n;
+    }
+    if (h > 2)
+    {
+        out[n].left = l;
+        out[n].top = t + 1;
+        out[n].right = l + 1;
+        out[n].bottom = b - 1;
+        ++n;
+        if (w > 1)
+        {
+            out[n].left = r - 1;
+            out[n].top = t + 1;
+            out[n].right = r;
+            out[n].bottom = b - 1;
+            ++n;
+        }
+    }
+    return n;
+}
+
+#endif /* !DUETOS_WAVE25_HOST_TEST || DUETOS_GDI32_CLIP_HOST_TEST */
+
+#ifndef DUETOS_WAVE25_HOST_TEST
+
 #define SYS_GDI_FILL_RECT 65
 #define SYS_GDI_TEXT_OUT 66
 #define SYS_GDI_RECTANGLE 67
@@ -144,44 +1245,50 @@ static HANDLE gdi32_hwnd_from_hdc(HDC dc)
  * The clip engine (per-DC clip-region pool + the SelectClipRgn /
  * ExtSelectClipRgn / IntersectClipRect / ExcludeClipRect family) is
  * defined with the Region API at the end of this file; the draw
- * wrappers above it consult these three helpers. All return "draw
+ * wrappers above it consult these helpers. All return "draw
  * everything" answers when the DC has no clip region set. */
 static int gdi32_clip_pt_visible(HDC dc, INT x, INT y);
 static int gdi32_clip_rect_visible(HDC dc, INT l, INT t, INT r, INT b);
-/* Intersect [l,t,r,b) with the DC clip. Returns the piece count
- * written to `out`, or -1 when the DC has no clip (caller draws the
- * original rect unclipped). */
-static int gdi32_clip_fill_pieces(HDC dc, INT l, INT t, INT r, INT b, RECT* out, int cap);
+/* The DC's clip as a canonical (pairwise-disjoint, banded) rect list.
+ * Sets *out_n to the rect count -- 0 is a legitimately EMPTY clip --
+ * or to -1 when the DC has no clip at all (caller draws unclipped).
+ * The pointer is borrowed: valid until the DC's clip next changes. */
+static const GdiRgnRect* gdi32_clip_rects(HDC dc, int* out_n);
 static void gdi32_clip_release(HDC dc);
+static void gdi32_path_release(HDC dc);
+static void gdi32_dc_release_pen(HDC dc);
+
+/* Page source for the module heap (gdi32_rl_mem_alloc, above): whole
+ * pages straight from the kernel. The heap asks for 64 KiB arenas,
+ * so the rect lists and pool chunks together use only
+ * a handful of the process's VirtualAlloc regions. NULL on failure;
+ * callers fail the Win32 call rather than degrade. */
+static void* gdi32_os_pages_alloc(unsigned long long bytes)
+{
+    const long long addr =
+        gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                       (long long)GDI_PAGE_READWRITE, 0);
+    return (void*)(unsigned long long)addr;
+}
+
+static void gdi32_os_pages_free(void* p)
+{
+    (void)gdi32_syscall3(SYS_VIRTUAL_FREE, (long long)(unsigned long long)p, 0, (long long)GDI_MEM_RELEASE);
+}
 
 /* --- ROP2 shadow -------------------------------------------------
  *
  * The kernel stores a per-DC rop2 for memory-DC drawing
  * (SYS_GDI_SET_ROP2); this user-side shadow answers GetROP2 and
- * drives the window-DC colour transform below. Module-global like
- * g_bk_mode — same single-DC-at-a-time limitation. */
-#define GDI32_R2_BLACK 1
-#define GDI32_R2_NOT 6
-#define GDI32_R2_XORPEN 7
-#define GDI32_R2_COPYPEN 13
-#define GDI32_R2_WHITE 16
-
+ * evaluates all 16 Win32 ROP2 modes (including R2_NOT and R2_XORPEN)
+ * against the DC's tracked background colour for window-DC drawing. */
+static COLORREF g_bk_color = 0x00FFFFFFu;       /* RGB white — GDI default */
+static COLORREF g_dc_brush_color = 0x00FFFFFFu; /* DC_BRUSH default */
 static INT g_rop2 = GDI32_R2_COPYPEN;
 
-/* Window-DC drawing goes through the compositor display list, which
- * carries a colour but no raster op — so the only ROP2 modes a
- * window DC can honour are the ones expressible as a colour:
- * R2_BLACK and R2_WHITE.
- * GAP: R2_NOT / R2_XORPEN on a window DC draw with the pen colour
- * (no destination read-back path) — memory-DC drawing honours them
- * in the kernel. */
 static COLORREF gdi32_rop2_colour(COLORREF c)
 {
-    if (g_rop2 == GDI32_R2_BLACK)
-        return 0x00000000;
-    if (g_rop2 == GDI32_R2_WHITE)
-        return 0x00FFFFFF;
-    return c;
+    return gdi32_rop2_apply(g_rop2, c, g_bk_color);
 }
 
 /* --- DC management --- */
@@ -196,9 +1303,11 @@ __declspec(dllexport) HDC GetWindowDC(HANDLE hWnd)
 __declspec(dllexport) INT ReleaseDC(HANDLE hWnd, HDC dc)
 {
     (void)hWnd;
-    /* Common-DC semantics: attributes (incl. the clip region) reset
-     * between GetDC / ReleaseDC pairs. */
+    /* Common-DC semantics: attributes (incl. the clip region, any path
+     * and the selected pen width) reset between GetDC / ReleaseDC pairs. */
     gdi32_clip_release(dc);
+    gdi32_path_release(dc);
+    gdi32_dc_release_pen(dc);
     return 1;
 }
 /* CreateCompatibleDC — allocates a kernel-side MemDC (no pixel
@@ -217,8 +1326,11 @@ __declspec(dllexport) BOOL DeleteDC(HDC dc)
 {
     if (dc == (HDC)0)
         return 0;
-    /* A recycled kernel DC handle must not inherit this DC's clip. */
+    /* A recycled kernel DC handle must not inherit this DC's clip, path
+     * or pen -- and an abandoned path bracket must not pin its slot. */
     gdi32_clip_release(dc);
+    gdi32_path_release(dc);
+    gdi32_dc_release_pen(dc);
     /* GDI_TAG-wrapped HDCs (window DCs) are not kernel-tracked;
      * succeed silently. Real memory DCs get released. */
     if (((unsigned long long)dc & GDI_TAG) == GDI_TAG)
@@ -308,6 +1420,148 @@ static void gdi32_brush_forget(HBRUSH h)
     }
 }
 
+/* Pen width side table + per-DC selected pen-width table.
+ *
+ * The kernel stores pen width internally with no query syscall, and
+ * WidenPath runs on the user side, so we mirror created HPEN widths and
+ * per-DC selections here. Stock pens (WHITE_PEN=6, BLACK_PEN=7,
+ * NULL_PEN=8 -> 0xD006..0xD008) default to width 1. */
+#define GDI32_MAX_PENS 32
+#define GDI32_MAX_DC_PENS 16
+
+typedef struct
+{
+    HPEN h; /* 0 == free slot */
+    INT width;
+} GDI32_PENWIDTH;
+
+typedef struct
+{
+    HDC dc; /* 0 == free slot */
+    INT width;
+} GDI32_DCPEN;
+
+static GDI32_PENWIDTH g_pen_widths[GDI32_MAX_PENS];
+static GDI32_DCPEN g_dc_pens[GDI32_MAX_DC_PENS];
+
+static void gdi32_pen_remember(HPEN h, INT width)
+{
+    int i;
+    int free_slot = -1;
+    if (!h)
+        return;
+    if (width <= 0)
+        width = 1;
+    for (i = 0; i < GDI32_MAX_PENS; ++i)
+    {
+        if (g_pen_widths[i].h == h)
+        {
+            g_pen_widths[i].width = width;
+            return;
+        }
+        if (free_slot < 0 && !g_pen_widths[i].h)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+    {
+        g_pen_widths[free_slot].h = h;
+        g_pen_widths[free_slot].width = width;
+    }
+}
+
+static int gdi32_pen_lookup(HPEN h, INT* out_width)
+{
+    int i;
+    unsigned long long v;
+    if (!h)
+        return 0;
+    v = (unsigned long long)h;
+    if (v == 0xD006ULL || v == 0xD007ULL || v == 0xD008ULL)
+    {
+        *out_width = 1;
+        return 1;
+    }
+    for (i = 0; i < GDI32_MAX_PENS; ++i)
+    {
+        if (g_pen_widths[i].h == h)
+        {
+            *out_width = g_pen_widths[i].width;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gdi32_pen_forget(HPEN h)
+{
+    int i;
+    if (!h)
+        return;
+    for (i = 0; i < GDI32_MAX_PENS; ++i)
+    {
+        if (g_pen_widths[i].h == h)
+        {
+            g_pen_widths[i].h = (HPEN)0;
+            g_pen_widths[i].width = 0;
+            return;
+        }
+    }
+}
+
+static void gdi32_dc_set_pen_width(HDC dc, INT width)
+{
+    int i;
+    int free_slot = -1;
+    if (!dc)
+        return;
+    if (width <= 0)
+        width = 1;
+    for (i = 0; i < GDI32_MAX_DC_PENS; ++i)
+    {
+        if (g_dc_pens[i].dc == dc)
+        {
+            g_dc_pens[i].width = width;
+            return;
+        }
+        if (free_slot < 0 && !g_dc_pens[i].dc)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+    {
+        g_dc_pens[free_slot].dc = dc;
+        g_dc_pens[free_slot].width = width;
+    }
+}
+
+static INT gdi32_dc_get_pen_width(HDC dc)
+{
+    int i;
+    if (!dc)
+        return 1;
+    for (i = 0; i < GDI32_MAX_DC_PENS; ++i)
+    {
+        if (g_dc_pens[i].dc == dc)
+            return g_dc_pens[i].width > 0 ? g_dc_pens[i].width : 1;
+    }
+    return 1;
+}
+
+static void gdi32_dc_release_pen(HDC dc)
+{
+    int i;
+    if (!dc)
+        return;
+    for (i = 0; i < GDI32_MAX_DC_PENS; ++i)
+    {
+        if (g_dc_pens[i].dc == dc)
+        {
+            g_dc_pens[i].dc = (HDC)0;
+            g_dc_pens[i].width = 0;
+            return;
+        }
+    }
+}
+
 /* --- DIB support -------------------------------------------------
  *
  * A kernel surface is 32bpp BGRA and knows nothing about DIB layout;
@@ -333,46 +1587,80 @@ static unsigned gdi32_rd16(const unsigned char* p)
     return (unsigned)p[0] | ((unsigned)p[1] << 8);
 }
 
-/* Rows pad up to a 4-byte boundary. This is the calculation that
- * gets written as `w * bpp / 8` and then shears every 24bpp image. */
-static unsigned gdi32_dib_stride(int w, unsigned bpp)
-{
-    if (w <= 0 || (bpp != 16 && bpp != 24 && bpp != 32))
-        return 0;
-    return (unsigned)((((long long)w * (long long)bpp + 31) / 32) * 4);
-}
+#define GDI32_BI_RGB 0u
+#define GDI32_BI_BITFIELDS 3u
+#define GDI32_DIB_FMT_RGB565 0x10000u
 
-/* Pull width / height / bpp out of a BITMAPINFOHEADER. Returns 0 if
- * the header is absent, too small, or describes a format the kernel
- * side will refuse anyway. `out_h` keeps its SIGN — negative means a
- * top-down DIB and the kernel needs that, not its magnitude. */
-static int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* out_bpp)
+/* Validate only the 40-byte BITMAPINFOHEADER geometry/bpp/compression without
+ * reading past byte 39. Used by CreateDIBitmap on its bare BITMAPINFOHEADER*
+ * parameter so a 40-byte BI_BITFIELDS header without trailing masks never
+ * reads out of bounds. */
+static int gdi32_dib_header_geometry(const void* hdr, int* out_w, int* out_h, unsigned* out_bpp)
 {
-    const unsigned char* p = (const unsigned char*)bi;
+    const unsigned char* p = (const unsigned char*)hdr;
     if (!p)
         return 0;
-    if (gdi32_rd32(p) < 40)
+    if (gdi32_rd32(p) < 40u)
         return 0; /* BITMAPCOREHEADER (12 bytes) is not supported */
     const int w = (int)gdi32_rd32(p + 4);
     const int h = (int)gdi32_rd32(p + 8);
     const unsigned bpp = gdi32_rd16(p + 14);
-    if (w <= 0 || h == 0)
+    const unsigned comp = gdi32_rd32(p + 16);
+    if (w <= 0 || h == 0 || h == (-2147483647 - 1))
         return 0;
-    if (bpp != 16 && bpp != 24 && bpp != 32)
+    if (comp == GDI32_BI_RGB)
+    {
+        if (bpp != 16u && bpp != 24u && bpp != 32u)
+            return 0;
+    }
+    else if (comp == GDI32_BI_BITFIELDS)
+    {
+        if (bpp != 16u)
+            return 0;
+    }
+    else
+    {
         return 0;
+    }
     *out_w = w;
     *out_h = h;
     *out_bpp = bpp;
     return 1;
 }
 
-/* Row count, independent of origin. h == INT_MIN is filtered by the
- * caller's header check (h == 0 is the only rejected magnitude, and
- * INT_MIN survives it) so negate in 64-bit. */
-static int gdi32_dib_rows(int h)
+/* Pull width / height / bpp / format-flags out of a BITMAPINFOHEADER. Returns 0
+ * if the header is absent, too small, or describes a format the kernel side
+ * will refuse anyway. `out_h` keeps its SIGN — negative means a top-down DIB
+ * and the kernel needs that, not its magnitude. For 16bpp BI_BITFIELDS, validates
+ * the 3 DWORD masks at offsets 40/44/48: {0xF800, 0x07E0, 0x001F} selects RGB565
+ * (`GDI32_DIB_FMT_RGB565`), {0x7C00, 0x03E0, 0x001F} selects RGB555 (`0`), and
+ * any other mask or unsupported compression fails closed. */
+static int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* out_bpp, unsigned* out_flags)
 {
-    long long v = (long long)h;
-    return (int)(v < 0 ? -v : v);
+    int w = 0, h = 0;
+    unsigned bpp = 0u, flags = 0u;
+    if (!gdi32_dib_header_geometry(bi, &w, &h, &bpp))
+        return 0;
+    const unsigned char* p = (const unsigned char*)bi;
+    const unsigned comp = gdi32_rd32(p + 16);
+    if (comp == GDI32_BI_BITFIELDS)
+    {
+        const unsigned rm = gdi32_rd32(p + 40);
+        const unsigned gm = gdi32_rd32(p + 44);
+        const unsigned bm = gdi32_rd32(p + 48);
+        if (rm == 0xF800u && gm == 0x07E0u && bm == 0x001Fu)
+            flags = GDI32_DIB_FMT_RGB565;
+        else if (rm == 0x7C00u && gm == 0x03E0u && bm == 0x001Fu)
+            flags = 0u;
+        else
+            return 0;
+    }
+    *out_w = w;
+    *out_h = h;
+    *out_bpp = bpp;
+    if (out_flags)
+        *out_flags = flags;
+    return 1;
 }
 
 /* Upload `bits` into kernel bitmap `bmp`. Returns the number of
@@ -380,7 +1668,7 @@ static int gdi32_dib_rows(int h)
  * requested: if the caller's buffer ends before the header says it
  * should, the kernel stops at the edge of the mapping rather than
  * reading on, and the short count is how the caller finds out. */
-static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsigned bpp)
+static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsigned bpp, unsigned fmt_flags)
 {
     unsigned stride = gdi32_dib_stride(w, bpp);
     unsigned long long bytes;
@@ -388,8 +1676,8 @@ static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsign
         return 0;
     bytes = (unsigned long long)stride * (unsigned long long)gdi32_dib_rows(h);
     return (int)gdi32_syscall6(SYS_GDI_SET_DIBITS, (long long)(unsigned long long)bmp,
-                               (long long)(unsigned long long)bits, (long long)w, (long long)h, (long long)bpp,
-                               (long long)bytes);
+                               (long long)(unsigned long long)bits, (long long)w, (long long)h,
+                               (long long)(bpp | fmt_flags), (long long)bytes);
 }
 
 /* DIB sections the process owns. A section's defining property is
@@ -410,6 +1698,7 @@ typedef struct
     int w;
     int h; /* signed: keeps the origin convention */
     unsigned bpp;
+    unsigned fmt_flags;
 } GDI32_DIBSECTION;
 
 static GDI32_DIBSECTION g_dibsections[GDI32_MAX_DIBSECTIONS];
@@ -440,7 +1729,7 @@ static void gdi32_flush_dibsections(void)
     {
         GDI32_DIBSECTION* s = &g_dibsections[i];
         if (s->bmp && s->bits)
-            (void)gdi32_push_dibits(s->bmp, s->bits, s->w, s->h, s->bpp);
+            (void)gdi32_push_dibits(s->bmp, s->bits, s->w, s->h, s->bpp, s->fmt_flags);
     }
 }
 
@@ -461,6 +1750,7 @@ static int gdi32_release_dibsection(HBITMAP bmp)
     s->w = 0;
     s->h = 0;
     s->bpp = 0;
+    s->fmt_flags = 0u;
     return 1;
 }
 
@@ -477,14 +1767,10 @@ __declspec(dllexport) HBITMAP CreateCompatibleBitmap(HDC dc, INT w, INT h)
  * them, seed it with `bits`.
  *
  * Win32 CreateBitmap takes a DDB, whose scanlines are WORD-aligned
- * and top-down, not the DWORD-aligned bottom-up DIB layout. The
- * kernel transfer speaks DIB, so a top-down height is passed (a
- * negative value) and only the depths whose WORD and DWORD alignment
- * coincide are accepted.
- * GAP: 32bpp initial bits only; a 24bpp DDB's WORD-aligned rows do
- * not match the DIB stride the kernel assumes — revisit when a PE
- * ships one. A NULL `bits` (the common "give me a scratch surface"
- * call) works at any depth because nothing is read. */
+ * and top-down, not the DWORD-aligned bottom-up DIB layout. 32bpp
+ * DDBs push directly as top-down DIBs; 24bpp WORD-aligned DDB rows
+ * are unpacked cleanly into a temporary 32bpp BGRA buffer before
+ * upload. A NULL `bits` works at any depth because nothing is read. */
 __declspec(dllexport) HBITMAP CreateBitmap(INT w, INT h, UINT planes, UINT bits_per_pel, const void* bits)
 {
     HBITMAP bmp;
@@ -493,10 +1779,29 @@ __declspec(dllexport) HBITMAP CreateBitmap(INT w, INT h, UINT planes, UINT bits_
     bmp = CreateCompatibleBitmap((HDC)0, w, h);
     if (!bmp)
         return (HBITMAP)0;
-    if (bits && bits_per_pel == 32)
+    if (bits && bits_per_pel == 32u)
     {
         /* Negative height: a DDB's first scanline is its top one. */
-        (void)gdi32_push_dibits(bmp, bits, w, -h, 32);
+        (void)gdi32_push_dibits(bmp, bits, w, -h, 32u, 0u);
+    }
+    else if (bits && bits_per_pel == 24u)
+    {
+        const unsigned long long need = (unsigned long long)(unsigned)w * (unsigned long long)(unsigned)h * 4ULL;
+        if (need > 0ULL && need <= 64ULL * 1024ULL * 1024ULL)
+        {
+            long long tmp =
+                gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)need, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                               (long long)GDI_PAGE_READWRITE, 0);
+            if (tmp != 0)
+            {
+                if (gdi32_unpack_24bpp_ddb_to_bgra((const unsigned char*)bits, w, h, (DWORD*)(unsigned long long)tmp) ==
+                    h)
+                {
+                    (void)gdi32_push_dibits(bmp, (const void*)(unsigned long long)tmp, w, -h, 32u, 0u);
+                }
+                (void)gdi32_syscall3(SYS_VIRTUAL_FREE, tmp, 0, (long long)GDI_MEM_RELEASE);
+            }
+        }
     }
     return bmp;
 }
@@ -512,7 +1817,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
                                                DWORD offset)
 {
     int w = 0, h = 0, i;
-    unsigned bpp = 0, stride;
+    unsigned bpp = 0, fmt_flags = 0u, stride;
     unsigned long long need;
     long long base;
     HBITMAP bmp;
@@ -524,7 +1829,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
     (void)offset;
     if (bits)
         *bits = (void*)0;
-    if (!gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return (HBITMAP)0;
     stride = gdi32_dib_stride(w, bpp);
     if (!stride)
@@ -560,6 +1865,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
     slot->w = w;
     slot->h = h;
     slot->bpp = bpp;
+    slot->fmt_flags = fmt_flags;
     if (bits)
         *bits = slot->bits;
     return bmp;
@@ -573,70 +1879,141 @@ __declspec(dllexport) HBITMAP CreateDIBitmap(HDC dc, const void* header, DWORD i
                                              UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0;
+    unsigned bpp = 0u;
+    int src_w = 0, src_h = 0;
+    unsigned src_bpp = 0u, fmt_flags = 0u;
+    const int want_init = ((init & 0x04u) != 0u && bits != (const void*)0);
     HBITMAP bmp;
 
     (void)dc;
-    (void)bi;
     (void)usage;
-    if (!gdi32_dib_header(header, &w, &h, &bpp))
+    /* Parse `header` strictly within its 40-byte BITMAPINFOHEADER bounds;
+     * never read BI_BITFIELDS mask DWORDs past byte 39 of `header`. */
+    if (!gdi32_dib_header_geometry(header, &w, &h, &bpp))
         return (HBITMAP)0;
+    if (want_init)
+    {
+        if (bi != (const void*)0)
+        {
+            if (!gdi32_dib_header(bi, &src_w, &src_h, &src_bpp, &fmt_flags))
+                return (HBITMAP)0;
+        }
+        else
+        {
+            /* No BITMAPINFO supplied: BI_RGB needs no mask table, while
+             * BI_BITFIELDS cannot be unpacked without `bi` masks. */
+            if (gdi32_rd32((const unsigned char*)header + 16) != GDI32_BI_RGB)
+                return (HBITMAP)0;
+            src_w = w;
+            src_h = h;
+            src_bpp = bpp;
+            fmt_flags = 0u;
+        }
+    }
     bmp = CreateCompatibleBitmap((HDC)0, w, gdi32_dib_rows(h));
     if (!bmp)
         return (HBITMAP)0;
-    if ((init & 0x04u) && bits)
-        (void)gdi32_push_dibits(bmp, bits, w, h, bpp);
+    if (want_init)
+        (void)gdi32_push_dibits(bmp, bits, src_w, src_h, src_bpp, fmt_flags);
     return bmp;
 }
 
-/* SetDIBits / GetDIBits — the explicit transfer pair.
- *
- * Both return the number of scanlines moved, which is what a caller
- * checks. `start` / `scans` (a partial-band transfer) are honoured
- * only in the degenerate whole-image case.
- * GAP: no partial scanline bands — a call with start != 0 or scans
- * short of the image height is refused rather than transferring the
- * wrong rows. Revisit when a PE streams a DIB in bands. */
+/* SetDIBits / GetDIBits — explicit full-image and partial scanline-band
+ * transfer pair. Both return the number of scanlines actually moved.
+ * Partial bands (start != 0 or scans < |biHeight|) stage through a
+ * temporary full-image DIB buffer so non-band rows are preserved intact
+ * and bounds are strictly clamped to |biHeight|. */
 __declspec(dllexport) INT SetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, const void* bits, const void* bi,
                                     UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0;
+    unsigned bpp = 0u, fmt_flags = 0u;
+    UINT band_start = 0u, band_lines = 0u;
 
     (void)dc;
     (void)usage;
-    if (!bmp || !bits || !gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!bmp || !bits || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
-    if (start != 0 || scans != (UINT)gdi32_dib_rows(h))
+    const int rows = gdi32_dib_rows(h);
+    if (!gdi32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
         return 0;
-    /* Report what actually moved, not what was asked for. */
-    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp);
+    if (band_start == 0u && band_lines == (UINT)rows)
+        return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
+
+    const unsigned stride = gdi32_dib_stride(w, bpp);
+    if (!stride)
+        return 0;
+    const unsigned long long full_bytes = (unsigned long long)stride * (unsigned long long)(unsigned)rows;
+    if (full_bytes == 0ULL || full_bytes > 64ULL * 1024ULL * 1024ULL)
+        return 0;
+    long long stage_addr =
+        gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)full_bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                       (long long)GDI_PAGE_READWRITE, 0);
+    if (!stage_addr)
+        return 0;
+    unsigned char* stage = (unsigned char*)(unsigned long long)stage_addr;
+    (void)gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, stage_addr, (long long)w, (long long)h,
+                         (long long)(bpp | fmt_flags), (long long)full_bytes);
+    const unsigned long long band_off = (unsigned long long)band_start * (unsigned long long)stride;
+    const unsigned long long band_bytes = (unsigned long long)band_lines * (unsigned long long)stride;
+    const unsigned char* src = (const unsigned char*)bits;
+    for (unsigned long long i = 0ULL; i < band_bytes; ++i)
+        stage[band_off + i] = src[i];
+    const int pushed = gdi32_push_dibits(bmp, stage, w, h, bpp, fmt_flags);
+    (void)gdi32_syscall3(SYS_VIRTUAL_FREE, stage_addr, 0, (long long)GDI_MEM_RELEASE);
+    return (pushed > 0) ? (INT)band_lines : 0;
 }
 
 __declspec(dllexport) INT GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, void* bits, void* bi, UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0, stride;
+    unsigned bpp = 0u, fmt_flags = 0u, stride;
     unsigned long long bytes;
     long long moved;
+    UINT band_start = 0u, band_lines = 0u;
 
     (void)dc;
     (void)usage;
-    if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
+    const int rows = gdi32_dib_rows(h);
     /* Win32 contract: a NULL `bits` means "just fill in the header",
      * which our caller already supplied in full. Report the height. */
     if (!bits)
-        return gdi32_dib_rows(h);
-    if (start != 0 || scans != (UINT)gdi32_dib_rows(h))
+        return rows;
+    if (!gdi32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
         return 0;
     stride = gdi32_dib_stride(w, bpp);
     if (!stride)
         return 0;
-    bytes = (unsigned long long)stride * (unsigned long long)gdi32_dib_rows(h);
-    moved = gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, (long long)(unsigned long long)bits,
-                           (long long)w, (long long)h, (long long)bpp, (long long)bytes);
-    return (INT)moved;
+    bytes = (unsigned long long)stride * (unsigned long long)(unsigned)rows;
+    if (band_start == 0u && band_lines == (UINT)rows)
+    {
+        moved =
+            gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, (long long)(unsigned long long)bits,
+                           (long long)w, (long long)h, (long long)(bpp | fmt_flags), (long long)bytes);
+        return (INT)moved;
+    }
+    if (bytes == 0ULL || bytes > 64ULL * 1024ULL * 1024ULL)
+        return 0;
+    long long stage_addr =
+        gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                       (long long)GDI_PAGE_READWRITE, 0);
+    if (!stage_addr)
+        return 0;
+    moved = gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, stage_addr, (long long)w,
+                           (long long)h, (long long)(bpp | fmt_flags), (long long)bytes);
+    if (moved > 0)
+    {
+        const unsigned char* stage = (const unsigned char*)(unsigned long long)stage_addr;
+        const unsigned long long band_off = (unsigned long long)band_start * (unsigned long long)stride;
+        const unsigned long long band_bytes = (unsigned long long)band_lines * (unsigned long long)stride;
+        unsigned char* dst = (unsigned char*)bits;
+        for (unsigned long long i = 0ULL; i < band_bytes; ++i)
+            dst[i] = stage[band_off + i];
+    }
+    (void)gdi32_syscall3(SYS_VIRTUAL_FREE, stage_addr, 0, (long long)GDI_MEM_RELEASE);
+    return (moved > 0) ? (INT)band_lines : 0;
 }
 __declspec(dllexport) HBRUSH CreateBrushIndirect(const void* lb)
 {
@@ -684,7 +2061,38 @@ __declspec(dllexport) HPEN CreatePen(INT style, INT width, COLORREF clr)
 {
     long long h =
         gdi32_syscall3(SYS_GDI_CREATE_PEN, (long long)style, (long long)width, (long long)(unsigned long long)clr);
+    if (h != 0)
+        gdi32_pen_remember((HPEN)(unsigned long long)h, width);
     return (HPEN)(unsigned long long)h;
+}
+
+/* CreatePenIndirect — create a logical pen from a LOGPEN struct:
+ *   offset 0: UINT     lopnStyle
+ *   offset 4: POINT    lopnWidth  (LONG x, LONG y — x is width)
+ *   offset 12: COLORREF lopnColor */
+__declspec(dllexport) HPEN CreatePenIndirect(const void* lplgpn)
+{
+    if (!lplgpn)
+        return (HPEN)0;
+    const unsigned char* b = (const unsigned char*)lplgpn;
+    const INT style = (INT)gdi32_rd32(b + 0);
+    const INT width = (INT)gdi32_rd32(b + 4);
+    const COLORREF clr = (COLORREF)gdi32_rd32(b + 12);
+    return CreatePen(style, width, clr);
+}
+
+/* ExtCreatePen — create a cosmetic or geometric pen from a LOGBRUSH.
+ *   LOGBRUSH: offset 0 lbStyle(u32), offset 4 lbColor(COLORREF). */
+__declspec(dllexport) HPEN ExtCreatePen(DWORD iPenStyle, DWORD cWidth, const void* plbrush, DWORD cStyle,
+                                        const DWORD* pstyle)
+{
+    (void)cStyle;
+    (void)pstyle;
+    if (!plbrush)
+        return (HPEN)0;
+    const unsigned char* b = (const unsigned char*)plbrush;
+    const COLORREF clr = (COLORREF)gdi32_rd32(b + 4);
+    return CreatePen((INT)(iPenStyle & 0x000000FFu), (INT)cWidth, clr);
 }
 __declspec(dllexport) HFONT CreateFontA(INT h, INT w, INT esc, INT orient, INT weight, DWORD italic, DWORD underline,
                                         DWORD strikeout, DWORD charset, DWORD out_prec, DWORD clip_prec, DWORD quality,
@@ -785,33 +2193,48 @@ __declspec(dllexport) HGDIOBJ GetStockObject(INT idx)
 }
 /* Current-brush shadow for the user-side fill paths.
  *
- * The kernel tracks a selected brush per memory DC, but window DCs
- * have no in-kernel brush state (SelectObject hands back a sentinel
- * for them — see below), and FillPath scan-converts the interior on
- * the user side, so it needs the colour here. Module-global for the
- * same reason g_cur_x / g_cur_y are: v0 programs paint on one DC at
- * a time.
- *
- * GAP: stock brushes (GetStockObject) carry no colour in their
- * sentinel handle, so selecting one leaves the shadow unchanged and
- * a subsequent FillPath uses the last real brush — or black, the
- * same colour the outline replay already draws in, if there was
- * none. Revisit when GetStockObject returns kernel brush handles. */
+ * Records kernel-backed solid brushes, 0xB<COLORREF> fallback sentinels,
+ * and stock brushes (WHITE_BRUSH..NULL_BRUSH and DC_BRUSH) so FillPath /
+ * FillRect / FrameRect / GetObject always resolve real RGB colours. */
 static HBRUSH g_cur_brush = (HBRUSH)0;
+
+__declspec(dllexport) COLORREF SetDCBrushColor(HDC dc, COLORREF clr)
+{
+    (void)dc;
+    COLORREF prev = g_dc_brush_color;
+    g_dc_brush_color = clr & 0x00FFFFFFu;
+    return prev;
+}
+
+__declspec(dllexport) COLORREF GetDCBrushColor(HDC dc)
+{
+    (void)dc;
+    return g_dc_brush_color;
+}
 
 __declspec(dllexport) HGDIOBJ SelectObject(HDC dc, HGDIOBJ obj)
 {
     if (obj == (HGDIOBJ)0)
         return (HGDIOBJ)0;
-    /* Record solid brushes — both the kernel-backed handles in the
-     * side table and the 0xB<COLORREF> fallback sentinels — so the
-     * user-side fill paths know what colour to paint. */
+    /* Record solid brushes, 0xB<COLORREF> sentinels, and stock brushes
+     * (WHITE_BRUSH..NULL_BRUSH, DC_BRUSH) so user-side fills know the colour. */
     {
-        COLORREF brush_col = 0;
+        COLORREF brush_col = 0u;
+        int brush_null = 0;
         const unsigned long long obj_bits = (unsigned long long)obj;
-        if ((obj_bits & 0xF0000000ULL) == 0xB0000000ULL || gdi32_brush_lookup((HBRUSH)obj, &brush_col))
+        if ((obj_bits & 0xF0000000ULL) == 0xB0000000ULL || gdi32_brush_lookup((HBRUSH)obj, &brush_col) ||
+            gdi32_stock_brush_info(obj_bits, g_dc_brush_color, &brush_col, &brush_null))
+        {
             g_cur_brush = (HBRUSH)obj;
+        }
         (void)brush_col;
+        (void)brush_null;
+    }
+    /* Track selected pen width per DC for WidenPath. */
+    {
+        INT pen_w = 1;
+        if (gdi32_pen_lookup((HPEN)obj, &pen_w))
+            gdi32_dc_set_pen_width(dc, pen_w);
     }
     /* GDI_TAG-wrapped HDCs (window DCs) don't have an in-kernel DC
      * table entry for most object types — return a sentinel. But font
@@ -863,6 +2286,8 @@ __declspec(dllexport) BOOL DeleteObject(HGDIOBJ obj)
         return 1; /* brush sentinel */
     if (v < 0x100)
         return 1; /* stock-object sentinel range */
+    if (v >= GDI32_STOCK_BASE && v <= GDI32_STOCK_DC_BRUSH)
+        return 1; /* GetStockObject sentinel — never deleted */
     if (v == 0xD0FFEDULL)
         return 1; /* SelectObject "prev" sentinel */
     if (gdi32_region_delete(obj))
@@ -871,45 +2296,98 @@ __declspec(dllexport) BOOL DeleteObject(HGDIOBJ obj)
      * kernel surface. Release the mapping first, then fall through
      * so the surface itself is deleted exactly once. */
     (void)gdi32_release_dibsection((HBITMAP)obj);
-    /* Drop the brush colour record too, so a recycled kernel handle
-     * cannot inherit the previous brush's colour. */
+    /* Drop the brush colour and pen width records too, so recycled
+     * kernel handles cannot inherit a previous object's attributes. */
     gdi32_brush_forget((HBRUSH)obj);
+    gdi32_pen_forget((HPEN)obj);
     return gdi32_syscall1(SYS_GDI_DELETE_OBJECT, (long long)v) ? 1 : 0;
 }
-__declspec(dllexport) INT GetObjectA(HGDIOBJ obj, INT cb, void* buf)
+static INT gdi32_get_object_common(HGDIOBJ obj, INT cb, void* buf)
 {
-    (void)obj;
-    (void)cb;
-    (void)buf;
-    return 0;
-}
-__declspec(dllexport) INT GetObjectW(HGDIOBJ obj, INT cb, void* buf)
-{
-    (void)obj;
-    (void)cb;
-    (void)buf;
+    if (!obj)
+        return 0;
+    COLORREF col = 0u;
+    int is_null = 0;
+    int is_brush = 0;
+    const unsigned long long v = (unsigned long long)obj;
+    if (gdi32_stock_brush_info(v, g_dc_brush_color, &col, &is_null))
+    {
+        is_brush = 1;
+    }
+    else if (gdi32_brush_lookup((HBRUSH)obj, &col))
+    {
+        is_brush = 1;
+    }
+    else if ((v & 0xF0000000ULL) == 0xB0000000ULL)
+    {
+        col = (COLORREF)(v & 0x00FFFFFFULL);
+        is_brush = 1;
+    }
+    if (is_brush)
+    {
+        struct
+        {
+            UINT lbStyle;
+            COLORREF lbColor;
+            unsigned long long lbHatch;
+        } lb;
+        lb.lbStyle = is_null ? 1u /* BS_NULL */ : 0u /* BS_SOLID */;
+        lb.lbColor = col;
+        lb.lbHatch = 0ULL;
+        const INT full = (INT)sizeof(lb);
+        if (!buf)
+            return full;
+        if (cb <= 0)
+            return 0;
+        const INT n = (cb < full) ? cb : full;
+        const unsigned char* src = (const unsigned char*)&lb;
+        unsigned char* dst = (unsigned char*)buf;
+        for (INT i = 0; i < n; ++i)
+            dst[i] = src[i];
+        return n;
+    }
     return 0;
 }
 
-/* Recover brush colour from the stub's tag. Returns 0 if the
- * brush is NULL or not our tagged format. */
+__declspec(dllexport) INT GetObjectA(HGDIOBJ obj, INT cb, void* buf)
+{
+    return gdi32_get_object_common(obj, cb, buf);
+}
+__declspec(dllexport) INT GetObjectW(HGDIOBJ obj, INT cb, void* buf)
+{
+    return gdi32_get_object_common(obj, cb, buf);
+}
+
+/* Recover brush colour from stock sentinels, the kernel brush side
+ * table, or 0xB<COLORREF> fallback sentinels. */
 static COLORREF gdi32_brush_colour(HBRUSH br)
 {
     unsigned long long v = (unsigned long long)br;
-    COLORREF c;
-    /* Kernel-backed brushes carry no colour in the handle, so their
-     * COLORREF comes from the side table CreateSolidBrush fills. */
+    COLORREF c = 0u;
+    int is_null = 0;
+    if (gdi32_stock_brush_info(v, g_dc_brush_color, &c, &is_null))
+        return c;
     if (gdi32_brush_lookup(br, &c))
         return c;
     if ((v & 0xF0000000ULL) != 0xB0000000ULL)
-        return 0;
+        return 0u;
     return (COLORREF)(v & 0x00FFFFFFULL);
+}
+
+static int gdi32_brush_is_null(HBRUSH br)
+{
+    int is_null = 0;
+    if (gdi32_stock_brush_info((unsigned long long)br, g_dc_brush_color, (COLORREF*)0, &is_null))
+        return is_null;
+    return 0;
 }
 
 /* Call SYS_GDI_FILL_RECT / SYS_GDI_RECTANGLE. Six args: hwnd, x,
  * y, w, h, colour. r8 / r9 via register vars. */
 static BOOL gdi32_rect_core(unsigned num, HANDLE hwnd, INT x, INT y, INT w, INT h, COLORREF colour)
 {
+    if (g_rop2 == GDI32_R2_NOP)
+        return 1;
     colour = gdi32_rop2_colour(colour);
     register long long r10_w asm("r10") = (long long)w;
     register long long r8_h asm("r8") = (long long)h;
@@ -935,6 +2413,94 @@ static BOOL gdi32_text_core(HANDLE hwnd, INT x, INT y, const char* text, UINT le
                        "d"((long long)y), "r"(r10_t), "r"(r8_l), "r"(r9_c)
                      : "memory");
     return rv ? 1 : 0;
+}
+
+/* --- Clipped draw helpers -----------------------------------------
+ *
+ * The kernel draw paths carry no clip region, so the DC clip is
+ * enforced here by decomposing each primitive against the clip's
+ * rect list before it reaches the kernel. Thread affinity: same as
+ * the DC (one thread draws on a DC at a time). No allocation. */
+#define GDI_FONT_CELL_PX 8
+
+/* Fill [l,t,r,b) through the DC clip: one kernel fill per surviving
+ * clip piece, which is exact. A fully clipped fill succeeds at
+ * drawing nothing. */
+static BOOL gdi32_fill_clipped(HDC dc, HANDLE hwnd, INT l, INT t, INT r, INT b, COLORREF col)
+{
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n < 0)
+        return gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, l, t, r - l, b - t, col) ? 1 : 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const INT pl = l > cr[i].left ? l : cr[i].left;
+        const INT pt = t > cr[i].top ? t : cr[i].top;
+        const INT pr = r < cr[i].right ? r : cr[i].right;
+        const INT pb = b < cr[i].bottom ? b : cr[i].bottom;
+        if (pr > pl && pb > pt)
+            (void)gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, pl, pt, pr - pl, pb - pt, col);
+    }
+    return 1;
+}
+
+/* 1-pixel rectangle outline through the DC clip. Unclipped or wholly
+ * visible: the kernel's Rectangle primitive. Partially visible: the
+ * four edges are 1-pixel-thick rects, so each goes through the exact
+ * fill decomposition and no pixel lands outside the clip. */
+static BOOL gdi32_outline_clipped(HDC dc, HANDLE hwnd, INT l, INT t, INT w, INT h, COLORREF col)
+{
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n >= 0)
+    {
+        GdiRgnRect edges[4];
+        const int ne = gdi32_outline_edges(l, t, w, h, edges);
+        if (ne == 0)
+            return 1;
+        GdiRgnRect q;
+        q.left = l;
+        q.top = t;
+        q.right = edges[0].right;
+        q.bottom = (ne > 1) ? edges[1].bottom : edges[0].bottom;
+        if (!GdiRgnRectIn(cr, n, &q))
+            return 1;
+        if (!gdi32_rl_covers(cr, n, &q))
+        {
+            for (int i = 0; i < ne; ++i)
+                (void)gdi32_fill_clipped(dc, hwnd, edges[i].left, edges[i].top, edges[i].right, edges[i].bottom, col);
+            return 1;
+        }
+    }
+    return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, l, t, w, h, col) ? 1 : 0;
+}
+
+/* One line of 8x8-cell text through the DC clip, clipped per glyph:
+ * each maximal run of cells with a visible pixel becomes one kernel
+ * text primitive at that run's own origin; cells wholly outside the
+ * clip are never sent.
+ * GAP: a glyph cell that STRADDLES a clip edge is drawn whole. The
+ * glyph bitmaps live in the kernel (no user-side copy, no glyph
+ * query syscall) and the compositor display list has no clip
+ * channel, so a per-pixel cut cannot be made from user mode. */
+static BOOL gdi32_text_clipped(HDC dc, HANDLE hwnd, INT x, INT y, const char* text, UINT len)
+{
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n < 0)
+        return gdi32_text_core(hwnd, x, y, text, len, 0);
+    if (len > 0x7FFFFFFFu)
+        len = 0x7FFFFFFFu;
+    BOOL rv = 1;
+    int pos = 0;
+    int start = 0;
+    int run = 0;
+    while (gdi32_text_next_run(cr, n, x, y, (int)len, GDI_FONT_CELL_PX, &pos, &start, &run))
+    {
+        if (!gdi32_text_core(hwnd, x + start * GDI_FONT_CELL_PX, y, text + start, (UINT)run, 0))
+            rv = 0;
+    }
+    return rv; /* nothing visible == succeeded at drawing nothing */
 }
 
 /* --- Draw calls --- */
@@ -965,14 +2531,43 @@ __declspec(dllexport) BOOL BitBlt(HDC dst, INT x, INT y, INT w, INT h, HDC src, 
      * `kernel/subsystems/win32/gdi_objects.cpp` (9 x u64). */
     unsigned long long args[9];
     args[0] = (unsigned long long)dst;
+    args[5] = (unsigned long long)src;
+    args[8] = (unsigned long long)rop;
+    /* Destination clip: a 1:1 blit decomposes exactly -- one kernel
+     * blit per clip piece, with the source origin shifted by the same
+     * amount as the destination. */
+    int nclip = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dst, &nclip);
+    if (nclip >= 0)
+    {
+        const long long r64 = (long long)x + (long long)w;
+        const long long b64 = (long long)y + (long long)h;
+        BOOL ok = 1;
+        for (int i = 0; i < nclip; ++i)
+        {
+            const long long pl = x > cr[i].left ? x : cr[i].left;
+            const long long pt = y > cr[i].top ? y : cr[i].top;
+            const long long pr = r64 < cr[i].right ? r64 : cr[i].right;
+            const long long pb = b64 < cr[i].bottom ? b64 : cr[i].bottom;
+            if (pr <= pl || pb <= pt)
+                continue;
+            args[1] = (unsigned long long)(unsigned int)(INT)pl;
+            args[2] = (unsigned long long)(unsigned int)(INT)pt;
+            args[3] = (unsigned long long)(unsigned int)(INT)(pr - pl);
+            args[4] = (unsigned long long)(unsigned int)(INT)(pb - pt);
+            args[6] = (unsigned long long)(unsigned int)(INT)((long long)sx + (pl - (long long)x));
+            args[7] = (unsigned long long)(unsigned int)(INT)((long long)sy + (pt - (long long)y));
+            if (!gdi32_syscall1(SYS_GDI_BITBLT_DC, (long long)(unsigned long long)args))
+                ok = 0;
+        }
+        return ok; /* fully clipped out == succeeded at drawing nothing */
+    }
     args[1] = (unsigned long long)(unsigned int)x;
     args[2] = (unsigned long long)(unsigned int)y;
     args[3] = (unsigned long long)(unsigned int)w;
     args[4] = (unsigned long long)(unsigned int)h;
-    args[5] = (unsigned long long)src;
     args[6] = (unsigned long long)(unsigned int)sx;
     args[7] = (unsigned long long)(unsigned int)sy;
-    args[8] = (unsigned long long)rop;
     return gdi32_syscall1(SYS_GDI_BITBLT_DC, (long long)(unsigned long long)args) ? 1 : 0;
 }
 /* StretchBlt — as BitBlt, with independent source and destination
@@ -1024,19 +2619,21 @@ __declspec(dllexport) INT DrawTextA(HDC dc, const char* text, INT len, void* r, 
         return 0;
     RECT* rc = (RECT*)r;
     unsigned n = gdi32_strnlen(text, len);
-    /* GAP: text clip is whole-run reject on the 8x8 cell bbox. */
-    if (!gdi32_clip_rect_visible(dc, rc->left, rc->top, rc->left + (INT)n * 8, rc->top + 8))
-        return 8;
     /* Default text colour is black — real GDI uses the DC's
-     * stored text colour; v0 ignores SetTextColor. */
-    gdi32_text_core(hwnd, rc->left, rc->top, text, n, 0);
+     * stored text colour; v0 ignores SetTextColor. The DC clip is
+     * applied per glyph cell (see gdi32_text_clipped). */
+    (void)gdi32_text_clipped(dc, hwnd, rc->left, rc->top, text, n);
     return 8; /* "glyph height" best-effort — callers use this as a row height */
 }
 __declspec(dllexport) INT DrawTextW(HDC dc, const wchar_t16* text, INT len, void* r, UINT fmt)
 {
     if (!r || !text)
         return 0;
-    /* GAP: clip-region text clip is whole-rect reject. */
+    /* GAP: the DC clip is whole-rect reject only here. The kernel lays
+     * this text out (DT_CENTER / DT_VCENTER / DT_RIGHT) and paints it
+     * in one SYS_GDI_DRAW_TEXT_W call, so the glyph positions are not
+     * known on the user side and the syscall takes no clip; a
+     * partially clipped rect draws its text unclipped. */
     {
         const RECT* rc = (const RECT*)r;
         if (!gdi32_clip_rect_visible(dc, rc->left, rc->top, rc->right, rc->bottom))
@@ -1072,7 +2669,6 @@ __declspec(dllexport) INT DrawTextW(HDC dc, const wchar_t16* text, INT len, void
  * also assumes 8px cells. */
 #define ETO_OPAQUE 0x0002u
 #define ETO_CLIPPED 0x0004u
-#define GDI_FONT_CELL_PX 8
 
 static int gdi32_eto_clip(UINT opts, const void* rect, INT* out_x, INT* y_in, const char** out_text, UINT* out_len)
 {
@@ -1128,10 +2724,7 @@ __declspec(dllexport) BOOL ExtTextOutA(HDC dc, INT x, INT y, UINT opts, const vo
      * "failed". */
     if (!gdi32_eto_clip(opts, r, &x, &y, &text, &len))
         return 1;
-    /* GAP: clip-region text clip is whole-run reject on the cell bbox. */
-    if (!gdi32_clip_rect_visible(dc, x, y, x + (INT)len * GDI_FONT_CELL_PX, y + GDI_FONT_CELL_PX))
-        return 1;
-    return gdi32_text_core(hwnd, x, y, text, len, 0);
+    return gdi32_text_clipped(dc, hwnd, x, y, text, len);
 }
 __declspec(dllexport) BOOL ExtTextOutW(HDC dc, INT x, INT y, UINT opts, const void* r, const wchar_t16* text, UINT len,
                                        const INT* dx)
@@ -1156,10 +2749,7 @@ __declspec(dllexport) BOOL ExtTextOutW(HDC dc, INT x, INT y, UINT opts, const vo
     UINT clipped_len = n;
     if (!gdi32_eto_clip(opts, r, &x, &y, &clipped_text, &clipped_len))
         return 1;
-    /* GAP: clip-region text clip is whole-run reject on the cell bbox. */
-    if (!gdi32_clip_rect_visible(dc, x, y, x + (INT)clipped_len * GDI_FONT_CELL_PX, y + GDI_FONT_CELL_PX))
-        return 1;
-    return gdi32_text_core(hwnd, x, y, clipped_text, clipped_len, 0);
+    return gdi32_text_clipped(dc, hwnd, x, y, clipped_text, clipped_len);
 }
 __declspec(dllexport) BOOL TextOutA(HDC dc, INT x, INT y, const char* text, INT len)
 {
@@ -1167,10 +2757,7 @@ __declspec(dllexport) BOOL TextOutA(HDC dc, INT x, INT y, const char* text, INT 
     if (!hwnd)
         return 0;
     unsigned n = gdi32_strnlen(text, len);
-    /* GAP: text clip is whole-run reject on the 8x8 cell bbox. */
-    if (!gdi32_clip_rect_visible(dc, x, y, x + (INT)n * GDI_FONT_CELL_PX, y + GDI_FONT_CELL_PX))
-        return 1;
-    return gdi32_text_core(hwnd, x, y, text, n, 0);
+    return gdi32_text_clipped(dc, hwnd, x, y, text, n);
 }
 __declspec(dllexport) BOOL TextOutW(HDC dc, INT x, INT y, const wchar_t16* text, INT len)
 {
@@ -1187,10 +2774,7 @@ __declspec(dllexport) BOOL TextOutW(HDC dc, INT x, INT y, const wchar_t16* text,
         buf[n] = (c > 0 && c < 0x7F) ? (char)c : '?';
     }
     buf[n] = 0;
-    /* GAP: text clip is whole-run reject on the 8x8 cell bbox. */
-    if (!gdi32_clip_rect_visible(dc, x, y, x + (INT)n * GDI_FONT_CELL_PX, y + GDI_FONT_CELL_PX))
-        return 1;
-    return gdi32_text_core(hwnd, x, y, buf, n, 0);
+    return gdi32_text_clipped(dc, hwnd, x, y, buf, n);
 }
 __declspec(dllexport) INT FillRect(HDC dc, const void* r, HBRUSH br)
 {
@@ -1202,19 +2786,13 @@ __declspec(dllexport) INT FillRect(HDC dc, const void* r, HBRUSH br)
     INT h = rc->bottom - rc->top;
     if (w <= 0 || h <= 0)
         return 1;
+    if (gdi32_brush_is_null(br))
+        return 1;
     COLORREF col = gdi32_brush_colour(br);
     /* Clip enforcement: a fill decomposes exactly — one kernel fill
-     * per surviving clip piece. */
-    RECT pieces[8];
-    int np = gdi32_clip_fill_pieces(dc, rc->left, rc->top, rc->right, rc->bottom, pieces, 8);
-    if (np < 0)
-        return gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, rc->left, rc->top, w, h, col) ? 1 : 0;
-    for (int i = 0; i < np; ++i)
-    {
-        (void)gdi32_rect_core(SYS_GDI_FILL_RECT, hwnd, pieces[i].left, pieces[i].top, pieces[i].right - pieces[i].left,
-                              pieces[i].bottom - pieces[i].top, col);
-    }
-    return 1; /* fully clipped out == succeeded at drawing nothing */
+     * per surviving clip piece; fully clipped out == succeeded at
+     * drawing nothing. */
+    return gdi32_fill_clipped(dc, hwnd, rc->left, rc->top, rc->right, rc->bottom, col);
 }
 __declspec(dllexport) INT FrameRect(HDC dc, const void* r, HBRUSH br)
 {
@@ -1226,12 +2804,11 @@ __declspec(dllexport) INT FrameRect(HDC dc, const void* r, HBRUSH br)
     INT h = rc->bottom - rc->top;
     if (w <= 0 || h <= 0)
         return 1;
-    /* GAP: outline clip is whole-shape reject only — a partially
-     * clipped frame draws its full outline. */
-    if (!gdi32_clip_rect_visible(dc, rc->left, rc->top, rc->right, rc->bottom))
+    if (gdi32_brush_is_null(br))
         return 1;
     COLORREF col = gdi32_brush_colour(br);
-    return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, rc->left, rc->top, w, h, col) ? 1 : 0;
+    /* A partially clipped frame draws exactly its visible edge pixels. */
+    return gdi32_outline_clipped(dc, hwnd, rc->left, rc->top, w, h, col);
 }
 /* DC current-point state. Real GDI stores (x, y) per DC; v1
  * uses a single module-global — good enough when programs only
@@ -1248,6 +2825,8 @@ typedef struct
 
 static BOOL gdi32_line_core(HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, COLORREF col)
 {
+    if (g_rop2 == GDI32_R2_NOP)
+        return 1;
     col = gdi32_rop2_colour(col);
     register long long r10_x1 asm("r10") = (long long)x1;
     register long long r8_y1 asm("r8") = (long long)y1;
@@ -1261,48 +2840,94 @@ static BOOL gdi32_line_core(HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, COLORRE
     return rv ? 1 : 0;
 }
 
+/* Line segment through the DC clip: one kernel line per clip rect the
+ * segment crosses, each restarted from endpoints clipped onto the
+ * ideal line. Nothing is drawn outside the clip, and axis-aligned
+ * segments reproduce the unclipped pixels exactly.
+ * GAP: a clipped DIAGONAL sub-segment is re-rasterised from its
+ * clipped endpoints, so its pixels can sit up to one pixel off the
+ * unclipped line's. Matching them needs the Bresenham error term at
+ * the clip entry, which the kernel line primitive does not accept. */
+static BOOL gdi32_line_clipped(HDC dc, HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, COLORREF col)
+{
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n < 0)
+        return gdi32_line_core(hwnd, x0, y0, x1, y1, col);
+    BOOL rv = 1;
+    for (int i = 0; i < n; ++i)
+    {
+        int cx0, cy0, cx1, cy1;
+        if (!gdi32_clip_segment(x0, y0, x1, y1, &cr[i], &cx0, &cy0, &cx1, &cy1))
+            continue;
+        if (!gdi32_line_core(hwnd, cx0, cy0, cx1, cy1, col))
+            rv = 0;
+    }
+    return rv; /* fully clipped out == succeeded at drawing nothing */
+}
+
 /* --- Path bookkeeping (BeginPath / EndPath / Stroke / Fill / CloseFigure) ---
  *
  * Real GDI keeps a "path bracket" per DC: between BeginPath and
  * EndPath every drawing primitive that would have painted instead
  * appends to the DC's current path. After EndPath the path is
- * "closed for recording" and StrokePath / FillPath replay it.
+ * "closed for recording" and FlattenPath / WidenPath / StrokePath /
+ * FillPath / PathToRegion transform or replay it.
  *
- * The DLL is freestanding (no malloc), so the path lives in a
- * small fixed pool of slots keyed by HDC — mirroring the
- * module-global current-point pattern above. Each slot stores a
- * flat point list plus per-subpath start indices (a MoveToEx
- * starts a new subpath). Polyline / Polygon are already line
- * lists, so flattening on record needs no curve handling.
+ * The DLL is freestanding (no malloc), so the path lives in a pool
+ * of slots keyed by HDC: GDI_PATH_SLOTS static slots, plus further
+ * slots taken one at a time from the module heap when more DCs
+ * than that hold a path at once (kept and reused, never returned).
+ * BeginPath fails only if that allocation fails. A DC's slot is
+ * released when its path is consumed or aborted, and by ReleaseDC /
+ * DeleteDC, so an abandoned bracket cannot pin a slot.
  *
- * GAP: fixed GDI_PATH_SLOTS open paths / GDI_PATH_MAX_PTS points /
- * GDI_PATH_MAX_SUBPATHS subpaths — overflow drops the excess
- * (Stroke/Fill still replay what fit). Revisit if a real PE drives
- * a path larger than this.
- * GAP: no curve recording — only the straight-line primitives wired
- * to the recorder (MoveTo/LineTo/Polyline/Polygon) are path-aware;
- * PolyBezier is not. A path slot therefore always holds flat data,
- * which is why FlattenPath is the identity (see below).
+ * Each slot stores a flat point list with per-point Win32 types
+ * (PT_MOVETO / PT_LINETO / PT_BEZIERTO, plus PT_CLOSEFIGURE on the
+ * last point of a closed subpath) alongside cached per-subpath start
+ * indices for scanline filling. Pure curve flattening, arc-to-Bezier
+ * conversion, and stroke-ribbon widening live in gdi32_path_geom.h.
+ *
+ * GAP: a path holds at most GDI_PATH_MAX_PTS points and
+ * GDI_PATH_MAX_SUBPATHS subpaths (real GDI paths are unbounded).
+ * Every recording / flatten / widen call that would exceed either
+ * fails (returns FALSE) and leaves the recorded path intact; nothing
+ * is silently truncated. Lifting it means growable point storage
+ * threaded through the fixed-capacity flatten / widen / scan-fill
+ * helpers in gdi32_path_geom.h and gdi32_fill.h.
  */
+#include "gdi32_path_geom.h"
+
 #define GDI_PATH_SLOTS 4
-#define GDI_PATH_MAX_PTS 256
-#define GDI_PATH_MAX_SUBPATHS 16
+#define GDI_PATH_MAX_PTS 512
+#define GDI_PATH_MAX_SUBPATHS 32
 
 typedef struct
 {
     HDC dc;         /* owning DC; 0 == free slot */
     BOOL recording; /* inside BeginPath..EndPath */
-    BOOL closed;    /* EndPath seen — ready for Stroke/Fill */
+    BOOL closed;    /* EndPath seen — ready for Stroke/Fill/Flatten/Widen */
     INT pt_count;   /* points recorded */
     INT sub_count;  /* subpaths recorded */
     INT pts_x[GDI_PATH_MAX_PTS];
     INT pts_y[GDI_PATH_MAX_PTS];
+    unsigned char pt_type[GDI_PATH_MAX_PTS];
     INT sub_start[GDI_PATH_MAX_SUBPATHS]; /* index into pts_* of each subpath start */
     BOOL sub_closed[GDI_PATH_MAX_SUBPATHS];
 } GdiPath;
 
-static GdiPath g_paths[GDI_PATH_SLOTS];
+/* Overflow slot: one module-heap block each, linked newest-first.
+ * Owned by the module for the life of the process. */
+typedef struct GdiPathExt
+{
+    struct GdiPathExt* next;
+    GdiPath path;
+} GdiPathExt;
 
+static GdiPath g_paths[GDI_PATH_SLOTS];
+static GdiPathExt* g_path_ext;
+
+/* Slot owned by `dc`; with dc == 0, any free slot. */
 static GdiPath* gdi32_path_find(HDC dc)
 {
     for (int i = 0; i < GDI_PATH_SLOTS; ++i)
@@ -1310,7 +2935,37 @@ static GdiPath* gdi32_path_find(HDC dc)
         if (g_paths[i].dc == dc)
             return &g_paths[i];
     }
+    for (GdiPathExt* e = g_path_ext; e; e = e->next)
+    {
+        if (e->path.dc == dc)
+            return &e->path;
+    }
     return (GdiPath*)0;
+}
+
+/* The slot `dc` already owns, else a free one, else a freshly
+ * allocated one. NULL only when the module heap is exhausted.
+ * The returned slot is not yet marked as owned by `dc`. */
+static GdiPath* gdi32_path_acquire(HDC dc)
+{
+    GdiPath* p = gdi32_path_find(dc);
+    if (!p)
+        p = gdi32_path_find((HDC)0);
+    if (!p)
+    {
+        GdiPathExt* e = (GdiPathExt*)gdi32_rl_mem_alloc(sizeof(GdiPathExt));
+        if (!e)
+            return (GdiPath*)0;
+        e->path.dc = (HDC)0;
+        e->path.recording = 0;
+        e->path.closed = 0;
+        e->path.pt_count = 0;
+        e->path.sub_count = 0;
+        e->next = g_path_ext;
+        g_path_ext = e;
+        p = &e->path;
+    }
+    return p;
 }
 
 /* Return the path slot actively recording for `dc`, or NULL if the
@@ -1323,37 +2978,95 @@ static GdiPath* gdi32_path_recording(HDC dc)
     return (GdiPath*)0;
 }
 
-static void gdi32_path_open_subpath(GdiPath* p, INT x, INT y)
+/* Open a subpath at (x, y). Returns 0 with the path untouched when
+ * the subpath or point capacity is exhausted. */
+static BOOL gdi32_path_open_subpath(GdiPath* p, INT x, INT y)
 {
-    if (p->sub_count < GDI_PATH_MAX_SUBPATHS && p->pt_count < GDI_PATH_MAX_PTS)
+    if (p->sub_count >= GDI_PATH_MAX_SUBPATHS || p->pt_count >= GDI_PATH_MAX_PTS)
+        return 0;
+    p->sub_start[p->sub_count] = p->pt_count;
+    p->sub_closed[p->sub_count] = 0;
+    ++p->sub_count;
+    p->pts_x[p->pt_count] = x;
+    p->pts_y[p->pt_count] = y;
+    p->pt_type[p->pt_count] = (unsigned char)GDI_PT_MOVETO;
+    ++p->pt_count;
+    return 1;
+}
+
+/* Append a point. Returns 0 with the path untouched when full. */
+static BOOL gdi32_path_add_point_typed(GdiPath* p, INT x, INT y, unsigned char type)
+{
+    /* A LineTo/Bezier before any MoveTo opens an implicit subpath;
+     * otherwise extend the current subpath with the requested type. */
+    if (p->sub_count == 0)
+        return gdi32_path_open_subpath(p, x, y);
+    if (p->pt_count >= GDI_PATH_MAX_PTS)
+        return 0;
+    p->pts_x[p->pt_count] = x;
+    p->pts_y[p->pt_count] = y;
+    p->pt_type[p->pt_count] = type;
+    ++p->pt_count;
+    return 1;
+}
+
+static BOOL gdi32_path_add_point(GdiPath* p, INT x, INT y)
+{
+    return gdi32_path_add_point_typed(p, x, y, (unsigned char)GDI_PT_LINETO);
+}
+
+/* Reconstruct sub_start[] and sub_closed[] from pt_type[0..pt_count-1].
+ * Keeps subpath metadata strictly in sync after FlattenPath / WidenPath. */
+static void gdi32_path_rebuild_subpaths(GdiPath* p)
+{
+    p->sub_count = 0;
+    for (INT i = 0; i < p->pt_count; ++i)
     {
-        p->sub_start[p->sub_count] = p->pt_count;
-        p->sub_closed[p->sub_count] = 0;
-        ++p->sub_count;
-    }
-    if (p->pt_count < GDI_PATH_MAX_PTS)
-    {
-        p->pts_x[p->pt_count] = x;
-        p->pts_y[p->pt_count] = y;
-        ++p->pt_count;
+        const unsigned char base = GdiPtBaseType(p->pt_type[i]);
+        if ((base == GDI_PT_MOVETO || p->sub_count == 0) && p->sub_count < GDI_PATH_MAX_SUBPATHS)
+        {
+            p->sub_start[p->sub_count] = i;
+            p->sub_closed[p->sub_count] = 0;
+            ++p->sub_count;
+        }
+        if ((p->pt_type[i] & GDI_PT_CLOSEFIGURE) && p->sub_count > 0)
+            p->sub_closed[p->sub_count - 1] = 1;
     }
 }
 
-static void gdi32_path_add_point(GdiPath* p, INT x, INT y)
+static int gdi32_path_has_curves(const GdiPath* p)
 {
-    /* A LineTo before any MoveTo opens an implicit subpath at the
-     * DC's current point; otherwise extend the current subpath. */
-    if (p->sub_count == 0)
+    for (INT i = 0; i < p->pt_count; ++i)
     {
-        gdi32_path_open_subpath(p, x, y);
-        return;
+        if (GdiPtBaseType(p->pt_type[i]) == GDI_PT_BEZIERTO)
+            return 1;
     }
-    if (p->pt_count < GDI_PATH_MAX_PTS)
+    return 0;
+}
+
+/* Flatten any PT_BEZIERTO curves in `p` in place using static scratch
+ * buffers (kept out of the stack frame so __chkstk is never emitted).
+ * Fails closed without modifying `p` if flattening overflows capacity. */
+static BOOL gdi32_path_flatten_in_place(GdiPath* p)
+{
+    static INT s_flat_x[GDI_PATH_MAX_PTS];
+    static INT s_flat_y[GDI_PATH_MAX_PTS];
+    static unsigned char s_flat_t[GDI_PATH_MAX_PTS];
+    if (!gdi32_path_has_curves(p))
+        return 1;
+    INT new_count = 0;
+    if (!GdiPathFlatten(p->pts_x, p->pts_y, p->pt_type, p->pt_count, GDI_BEZIER_DEFAULT_TOL_Q8, s_flat_x, s_flat_y,
+                        s_flat_t, GDI_PATH_MAX_PTS, &new_count))
+        return 0;
+    for (INT i = 0; i < new_count; ++i)
     {
-        p->pts_x[p->pt_count] = x;
-        p->pts_y[p->pt_count] = y;
-        ++p->pt_count;
+        p->pts_x[i] = s_flat_x[i];
+        p->pts_y[i] = s_flat_y[i];
+        p->pt_type[i] = s_flat_t[i];
     }
+    p->pt_count = new_count;
+    gdi32_path_rebuild_subpaths(p);
+    return 1;
 }
 
 __declspec(dllexport) BOOL MoveToEx(HDC dc, INT x, INT y, void* prev)
@@ -1366,10 +3079,11 @@ __declspec(dllexport) BOOL MoveToEx(HDC dc, INT x, INT y, void* prev)
     }
     g_cur_x = x;
     g_cur_y = y;
-    /* Inside a path bracket a MoveTo opens a new subpath. */
+    /* Inside a path bracket a MoveTo opens a new subpath; a path at
+     * capacity fails the call rather than dropping the figure. */
     GdiPath* path = gdi32_path_recording(dc);
-    if (path)
-        gdi32_path_open_subpath(path, x, y);
+    if (path && !gdi32_path_open_subpath(path, x, y))
+        return 0;
     return 1;
 }
 __declspec(dllexport) BOOL LineTo(HDC dc, INT x, INT y)
@@ -1378,9 +3092,14 @@ __declspec(dllexport) BOOL LineTo(HDC dc, INT x, INT y)
     GdiPath* path = gdi32_path_recording(dc);
     if (path)
     {
-        if (path->sub_count == 0)
-            gdi32_path_open_subpath(path, g_cur_x, g_cur_y);
-        gdi32_path_add_point(path, x, y);
+        /* Fail closed (path and current position untouched) when the
+         * implicit MoveTo plus this point would not fit. */
+        const INT need_open = (path->sub_count == 0) ? 1 : 0;
+        if (path->pt_count + need_open + 1 > GDI_PATH_MAX_PTS)
+            return 0;
+        if (need_open)
+            (void)gdi32_path_open_subpath(path, g_cur_x, g_cur_y);
+        (void)gdi32_path_add_point(path, x, y);
         g_cur_x = x;
         g_cur_y = y;
         return 1;
@@ -1388,16 +3107,9 @@ __declspec(dllexport) BOOL LineTo(HDC dc, INT x, INT y)
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd)
         return 0;
-    /* Clip: skip the draw when the segment's bounding box misses the
-     * clip entirely; the current position still advances.
-     * GAP: a partially clipped segment draws in full (no span clip). */
-    INT bl = g_cur_x < x ? g_cur_x : x;
-    INT br2 = g_cur_x > x ? g_cur_x : x;
-    INT bt = g_cur_y < y ? g_cur_y : y;
-    INT bb = g_cur_y > y ? g_cur_y : y;
-    BOOL rv = 1;
-    if (gdi32_clip_rect_visible(dc, bl, bt, br2 + 1, bb + 1))
-        rv = gdi32_line_core(hwnd, g_cur_x, g_cur_y, x, y, 0);
+    /* Clip: only the part of the segment inside the DC clip is drawn
+     * (see gdi32_line_clipped); the current position still advances. */
+    const BOOL rv = gdi32_line_clipped(dc, hwnd, g_cur_x, g_cur_y, x, y, 0);
     g_cur_x = x;
     g_cur_y = y;
     return rv;
@@ -1407,13 +3119,16 @@ __declspec(dllexport) BOOL Polyline(HDC dc, const void* pts, INT n)
     if (!pts || n < 2)
         return 0;
     const POINT* p = (const POINT*)pts;
-    /* Inside a path bracket the run becomes one open subpath. */
+    /* Inside a path bracket the run becomes one open subpath. Fail
+     * closed (path untouched) when the whole run would not fit. */
     GdiPath* path = gdi32_path_recording(dc);
     if (path)
     {
-        gdi32_path_open_subpath(path, p[0].x, p[0].y);
+        if (path->sub_count >= GDI_PATH_MAX_SUBPATHS || n > GDI_PATH_MAX_PTS - path->pt_count)
+            return 0;
+        (void)gdi32_path_open_subpath(path, p[0].x, p[0].y);
         for (INT i = 1; i < n; ++i)
-            gdi32_path_add_point(path, p[i].x, p[i].y);
+            (void)gdi32_path_add_point(path, p[i].x, p[i].y);
         g_cur_x = p[n - 1].x;
         g_cur_y = p[n - 1].y;
         return 1;
@@ -1421,18 +3136,9 @@ __declspec(dllexport) BOOL Polyline(HDC dc, const void* pts, INT n)
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd)
         return 0;
-    /* Clip: per-segment bounding-box reject.
-     * GAP: partially clipped segments draw in full. */
+    /* Clip: each segment draws only its part inside the DC clip. */
     for (INT i = 0; i + 1 < n; ++i)
-    {
-        INT bl = p[i].x < p[i + 1].x ? p[i].x : p[i + 1].x;
-        INT br2 = p[i].x > p[i + 1].x ? p[i].x : p[i + 1].x;
-        INT bt = p[i].y < p[i + 1].y ? p[i].y : p[i + 1].y;
-        INT bb = p[i].y > p[i + 1].y ? p[i].y : p[i + 1].y;
-        if (!gdi32_clip_rect_visible(dc, bl, bt, br2 + 1, bb + 1))
-            continue;
-        (void)gdi32_line_core(hwnd, p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, 0);
-    }
+        (void)gdi32_line_clipped(dc, hwnd, p[i].x, p[i].y, p[i + 1].x, p[i + 1].y, 0);
     return 1;
 }
 __declspec(dllexport) BOOL Polygon(HDC dc, const void* pts, INT n)
@@ -1440,28 +3146,30 @@ __declspec(dllexport) BOOL Polygon(HDC dc, const void* pts, INT n)
     if (!pts || n < 2)
         return 0;
     const POINT* p = (const POINT*)pts;
-    /* Inside a path bracket the polygon becomes one closed subpath. */
+    /* Inside a path bracket the polygon becomes one closed subpath.
+     * Fail closed (path untouched) when it would not fit. */
     GdiPath* path = gdi32_path_recording(dc);
     if (path)
     {
-        gdi32_path_open_subpath(path, p[0].x, p[0].y);
+        if (path->sub_count >= GDI_PATH_MAX_SUBPATHS || n > GDI_PATH_MAX_PTS - path->pt_count)
+            return 0;
+        (void)gdi32_path_open_subpath(path, p[0].x, p[0].y);
         for (INT i = 1; i < n; ++i)
-            gdi32_path_add_point(path, p[i].x, p[i].y);
+            (void)gdi32_path_add_point(path, p[i].x, p[i].y);
         if (path->sub_count > 0)
+        {
             path->sub_closed[path->sub_count - 1] = 1;
+            if (path->pt_count > 0)
+                path->pt_type[path->pt_count - 1] |= (unsigned char)GDI_PT_CLOSEFIGURE;
+        }
         return 1;
     }
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
     if (!hwnd)
         return 0;
     Polyline(dc, pts, n);
-    /* Closing edge gets the same per-segment clip reject. */
-    INT bl = p[n - 1].x < p[0].x ? p[n - 1].x : p[0].x;
-    INT br2 = p[n - 1].x > p[0].x ? p[n - 1].x : p[0].x;
-    INT bt = p[n - 1].y < p[0].y ? p[n - 1].y : p[0].y;
-    INT bb = p[n - 1].y > p[0].y ? p[n - 1].y : p[0].y;
-    if (gdi32_clip_rect_visible(dc, bl, bt, br2 + 1, bb + 1))
-        (void)gdi32_line_core(hwnd, p[n - 1].x, p[n - 1].y, p[0].x, p[0].y, 0);
+    /* Closing edge gets the same per-segment clip. */
+    (void)gdi32_line_clipped(dc, hwnd, p[n - 1].x, p[n - 1].y, p[0].x, p[0].y, 0);
     return 1;
 }
 /* Win32 Rectangle paints a bordered outline + fills the interior
@@ -1476,11 +3184,12 @@ __declspec(dllexport) BOOL Rectangle(HDC dc, INT l, INT t, INT r, INT b)
     INT h = b - t;
     if (w <= 0 || h <= 0)
         return 1;
-    /* GAP: outline clip is whole-shape reject only. */
-    if (!gdi32_clip_rect_visible(dc, l, t, r, b))
-        return 1;
-    return gdi32_rect_core(SYS_GDI_RECTANGLE, hwnd, l, t, w, h, 0);
+    /* A partially clipped rectangle draws exactly its visible edge pixels. */
+    return gdi32_outline_clipped(dc, hwnd, l, t, w, h, 0);
 }
+
+static BOOL gdi32_ellipse_clipped(HDC dc, HANDLE hwnd, INT l, INT t, INT w, INT h);
+
 __declspec(dllexport) BOOL Ellipse(HDC dc, INT l, INT t, INT r, INT b)
 {
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
@@ -1490,10 +3199,235 @@ __declspec(dllexport) BOOL Ellipse(HDC dc, INT l, INT t, INT r, INT b)
     INT h = b - t;
     if (w <= 0 || h <= 0)
         return 1;
-    /* GAP: ellipse clip is whole-shape reject only. */
-    if (!gdi32_clip_rect_visible(dc, l, t, r, b))
+    return gdi32_ellipse_clipped(dc, hwnd, l, t, w, h);
+}
+
+static void gdi32_draw_clipped_line(HDC dc, HANDLE hwnd, INT x0, INT y0, INT x1, INT y1)
+{
+    (void)gdi32_line_clipped(dc, hwnd, x0, y0, x1, y1, 0);
+}
+
+/* Helper: stroke one cubic Bezier segment directly onto a window DC by
+ * flattening it into a small static buffer (no stack pressure). */
+static void gdi32_stroke_cubic_direct(HDC dc, HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, INT x2, INT y2, INT x3,
+                                      INT y3)
+{
+    static INT s_cb_x[65];
+    static INT s_cb_y[65];
+    static unsigned char s_cb_t[65];
+    INT cnt = 0;
+    if (!GdiFlattenCubic(x0, y0, x1, y1, x2, y2, x3, y3, 0, GDI_BEZIER_DEFAULT_TOL_Q8, s_cb_x, s_cb_y, s_cb_t, 65,
+                         &cnt))
+        return;
+    INT px = x0;
+    INT py = y0;
+    for (INT i = 0; i < cnt; ++i)
+    {
+        gdi32_draw_clipped_line(dc, hwnd, px, py, s_cb_x[i], s_cb_y[i]);
+        px = s_cb_x[i];
+        py = s_cb_y[i];
+    }
+}
+
+/* 1-pixel ellipse outline through the DC clip.
+ *
+ * The kernel's Ellipse primitive rasterises a midpoint ellipse of
+ * radii (w/2, h/2) centred on (l + w/2, t + h/2), i.e. over columns
+ * l .. l + 2*(w/2) and rows t .. t + 2*(h/2) inclusive (a single
+ * pixel at (l, t) when w < 2 or h < 2). Unclipped, or with that
+ * whole extent inside the clip, the primitive is used as-is.
+ *
+ * Partially visible: the kernel cannot clip the primitive, so the
+ * same ellipse is stroked as four cubic Beziers flattened to line
+ * segments, each cut to the clip by gdi32_line_clipped. Nothing is
+ * drawn outside the clip.
+ * GAP: that partially clipped outline is a polyline within about one
+ * pixel of the kernel's midpoint raster, not pixel-identical to it.
+ * Pixel identity needs a clip channel on the kernel primitive (or
+ * its raster emitted run by run, which overruns the compositor's
+ * 64-entry per-window display list for any sizeable ellipse). */
+static BOOL gdi32_ellipse_clipped(HDC dc, HANDLE hwnd, INT l, INT t, INT w, INT h)
+{
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n < 0)
+        return gdi32_rect_core(SYS_GDI_ELLIPSE, hwnd, l, t, w, h, 0);
+    if (w < 2 || h < 2)
+    {
+        if (!GdiRgnPtIn(cr, n, l, t))
+            return 1;
+        return gdi32_rect_core(SYS_GDI_ELLIPSE, hwnd, l, t, w, h, 0);
+    }
+    const long long r64 = (long long)l + 2LL * (long long)(w / 2);
+    const long long b64 = (long long)t + 2LL * (long long)(h / 2);
+    if (r64 >= 2147483647LL || b64 >= 2147483647LL)
+        return 0;
+    GdiRgnRect q;
+    q.left = l;
+    q.top = t;
+    q.right = (INT)r64 + 1;
+    q.bottom = (INT)b64 + 1;
+    if (!GdiRgnRectIn(cr, n, &q))
+        return 1; /* wholly clipped out */
+    if (gdi32_rl_covers(cr, n, &q))
+        return gdi32_rect_core(SYS_GDI_ELLIPSE, hwnd, l, t, w, h, 0);
+    /* Coincident start / end rays select the full ellipse. */
+    INT ax[13];
+    INT ay[13];
+    const INT sx = (INT)r64;
+    const INT sy = t + h / 2;
+    const INT cnt = GdiArcToBeziers(l, t, (INT)r64, (INT)b64, sx, sy, sx, sy, 0, ax, ay, 13);
+    if (cnt < 4)
+        return 0; /* coordinates beyond the path-geometry range */
+    for (INT i = 1; i + 2 < cnt; i += 3)
+        gdi32_stroke_cubic_direct(dc, hwnd, ax[i - 1], ay[i - 1], ax[i], ay[i], ax[i + 1], ay[i + 1], ax[i + 2],
+                                  ay[i + 2]);
+    return 1;
+}
+
+/* PolyBezier — draw or record one or more connected cubic Bezier curves.
+ * `count` must be 3*n + 1 (at least 4). Does not use or update the DC's
+ * current position. */
+__declspec(dllexport) BOOL PolyBezier(HDC dc, const void* pts, DWORD count)
+{
+    if (!pts || count < 4u || ((count - 1u) % 3u) != 0u)
+        return 0;
+    const POINT* apt = (const POINT*)pts;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        if (path->sub_count >= GDI_PATH_MAX_SUBPATHS || path->pt_count >= GDI_PATH_MAX_PTS ||
+            count > (DWORD)(GDI_PATH_MAX_PTS - path->pt_count))
+            return 0;
+        gdi32_path_open_subpath(path, apt[0].x, apt[0].y);
+        for (DWORD i = 1u; i < count; ++i)
+            gdi32_path_add_point_typed(path, apt[i].x, apt[i].y, (unsigned char)GDI_PT_BEZIERTO);
         return 1;
-    return gdi32_rect_core(SYS_GDI_ELLIPSE, hwnd, l, t, w, h, 0);
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    for (DWORD i = 1u; i + 2u < count; i += 3u)
+    {
+        gdi32_stroke_cubic_direct(dc, hwnd, apt[i - 1u].x, apt[i - 1u].y, apt[i].x, apt[i].y, apt[i + 1u].x,
+                                  apt[i + 1u].y, apt[i + 2u].x, apt[i + 2u].y);
+    }
+    return 1;
+}
+
+/* PolyBezierTo — draw or record cubic Bezier curves starting from the
+ * DC's current position and updating current position to the final
+ * endpoint. `count` must be a non-zero multiple of 3. */
+__declspec(dllexport) BOOL PolyBezierTo(HDC dc, const void* pts, DWORD count)
+{
+    if (!pts || count < 3u || (count % 3u) != 0u)
+        return 0;
+    const POINT* apt = (const POINT*)pts;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        const INT need_open = (path->sub_count == 0 || path->sub_closed[path->sub_count - 1]) ? 1 : 0;
+        if (need_open && path->sub_count >= GDI_PATH_MAX_SUBPATHS)
+            return 0;
+        if (path->pt_count + need_open > GDI_PATH_MAX_PTS ||
+            count > (DWORD)(GDI_PATH_MAX_PTS - path->pt_count - need_open))
+            return 0;
+        if (need_open)
+            gdi32_path_open_subpath(path, g_cur_x, g_cur_y);
+        for (DWORD i = 0u; i < count; ++i)
+            gdi32_path_add_point_typed(path, apt[i].x, apt[i].y, (unsigned char)GDI_PT_BEZIERTO);
+        g_cur_x = apt[count - 1u].x;
+        g_cur_y = apt[count - 1u].y;
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    INT px = g_cur_x;
+    INT py = g_cur_y;
+    for (DWORD i = 0u; i + 2u < count; i += 3u)
+    {
+        gdi32_stroke_cubic_direct(dc, hwnd, px, py, apt[i].x, apt[i].y, apt[i + 1u].x, apt[i + 1u].y, apt[i + 2u].x,
+                                  apt[i + 2u].y);
+        px = apt[i + 2u].x;
+        py = apt[i + 2u].y;
+    }
+    g_cur_x = px;
+    g_cur_y = py;
+    return 1;
+}
+
+/* Arc — draw or record an elliptical arc (Win32 AD_COUNTERCLOCKWISE
+ * default). Inside a path bracket, opens a new subpath and appends the
+ * 1..4 cubic Bezier segments approximating the arc. Does not update
+ * the current position. */
+__declspec(dllexport) BOOL Arc(HDC dc, INT l, INT t, INT r, INT b, INT x1, INT y1, INT x2, INT y2)
+{
+    INT ax[13];
+    INT ay[13];
+    const INT n = GdiArcToBeziers(l, t, r, b, x1, y1, x2, y2, 0, ax, ay, 13);
+    if (n < 4)
+        return 0;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        if (path->sub_count >= GDI_PATH_MAX_SUBPATHS || path->pt_count + n > GDI_PATH_MAX_PTS)
+            return 0;
+        gdi32_path_open_subpath(path, ax[0], ay[0]);
+        for (INT i = 1; i < n; ++i)
+            gdi32_path_add_point_typed(path, ax[i], ay[i], (unsigned char)GDI_PT_BEZIERTO);
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    for (INT i = 1; i + 2 < n; i += 3)
+        gdi32_stroke_cubic_direct(dc, hwnd, ax[i - 1], ay[i - 1], ax[i], ay[i], ax[i + 1], ay[i + 1], ax[i + 2],
+                                  ay[i + 2]);
+    return 1;
+}
+
+/* ArcTo — like Arc, but connects the current position to the arc start
+ * point with a line segment and updates the current position to the arc
+ * end point. */
+__declspec(dllexport) BOOL ArcTo(HDC dc, INT l, INT t, INT r, INT b, INT x1, INT y1, INT x2, INT y2)
+{
+    INT ax[13];
+    INT ay[13];
+    const INT n = GdiArcToBeziers(l, t, r, b, x1, y1, x2, y2, 0, ax, ay, 13);
+    if (n < 4)
+        return 0;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        const INT need_open = (path->sub_count == 0 || path->sub_closed[path->sub_count - 1]) ? 1 : 0;
+        const INT need_line = (g_cur_x != ax[0] || g_cur_y != ay[0]) ? 1 : 0;
+        const INT need_pts = need_open + need_line + (n - 1);
+        if (need_open && path->sub_count >= GDI_PATH_MAX_SUBPATHS)
+            return 0;
+        if (path->pt_count + need_pts > GDI_PATH_MAX_PTS)
+            return 0;
+        if (need_open)
+            gdi32_path_open_subpath(path, g_cur_x, g_cur_y);
+        if (need_line)
+            gdi32_path_add_point(path, ax[0], ay[0]);
+        for (INT i = 1; i < n; ++i)
+            gdi32_path_add_point_typed(path, ax[i], ay[i], (unsigned char)GDI_PT_BEZIERTO);
+        g_cur_x = ax[n - 1];
+        g_cur_y = ay[n - 1];
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    if (g_cur_x != ax[0] || g_cur_y != ay[0])
+        gdi32_draw_clipped_line(dc, hwnd, g_cur_x, g_cur_y, ax[0], ay[0]);
+    for (INT i = 1; i + 2 < n; i += 3)
+        gdi32_stroke_cubic_direct(dc, hwnd, ax[i - 1], ay[i - 1], ax[i], ay[i], ax[i + 1], ay[i + 1], ax[i + 2],
+                                  ay[i + 2]);
+    g_cur_x = ax[n - 1];
+    g_cur_y = ay[n - 1];
+    return 1;
 }
 
 __declspec(dllexport) COLORREF SetPixel(HDC dc, INT x, INT y, COLORREF col)
@@ -1505,6 +3439,8 @@ __declspec(dllexport) COLORREF SetPixel(HDC dc, INT x, INT y, COLORREF col)
      * pixel is a successful no-op. */
     if (!gdi32_clip_pt_visible(dc, x, y))
         return col;
+    if (g_rop2 == GDI32_R2_NOP)
+        return g_bk_color;
     col = gdi32_rop2_colour(col);
     register long long r10_c asm("r10") = (long long)(unsigned long long)col;
     long long rv;
@@ -1545,9 +3481,8 @@ __declspec(dllexport) COLORREF GetPixel(HDC dc, INT x, INT y)
  * primitive), so it lives only in the shadow — and it is read there:
  * FillPath / StrokeAndFillPath scan-convert against it, ALTERNATE
  * selecting the even-odd rule and WINDING the nonzero rule. */
-static COLORREF g_bk_color = 0x00FFFFFF; /* RGB white — GDI default */
-static INT g_bk_mode = 2;                /* OPAQUE (2) — GDI default */
-static INT g_poly_fill_mode = 1;         /* ALTERNATE (1) — GDI default */
+static INT g_bk_mode = 2;        /* OPAQUE (2) — GDI default */
+static INT g_poly_fill_mode = 1; /* ALTERNATE (1) — GDI default */
 
 __declspec(dllexport) COLORREF SetBkColor(HDC dc, COLORREF clr)
 {
@@ -1886,18 +3821,7 @@ static void gdi32_fill_flush(GdiFillSink* s)
     s->pending = 0;
     /* Clip enforcement matches FillRect: the run decomposes exactly,
      * one kernel fill per surviving clip piece. */
-    RECT pieces[8];
-    const int np = gdi32_clip_fill_pieces(s->dc, s->px0, s->py, s->px1, s->py + s->ph, pieces, 8);
-    if (np < 0)
-    {
-        (void)gdi32_rect_core(SYS_GDI_FILL_RECT, s->hwnd, s->px0, s->py, s->px1 - s->px0, s->ph, s->col);
-        return;
-    }
-    for (int i = 0; i < np; ++i)
-    {
-        (void)gdi32_rect_core(SYS_GDI_FILL_RECT, s->hwnd, pieces[i].left, pieces[i].top,
-                              pieces[i].right - pieces[i].left, pieces[i].bottom - pieces[i].top, s->col);
-    }
+    (void)gdi32_fill_clipped(s->dc, s->hwnd, s->px0, s->py, s->px1, s->py + s->ph, s->col);
 }
 
 static void gdi32_fill_span(void* ctx, int y, int x0, int x1)
@@ -1934,14 +3858,21 @@ static BOOL gdi32_path_fill_interior(HDC dc, HANDLE hwnd, GdiPath* p)
      * no provider for, so the link fails outright (the i386 __chkstk in
      * msvcrt_32/chkstk.S is the wrong architecture). Static keeps it out of
      * the frame entirely. The path recorder it reads from is already
-     * module-global (GDI_PATH_SLOTS, g_poly_fill_mode, g_cur_brush), so
+     * module-global (the path slots, g_poly_fill_mode, g_cur_brush), so
      * this adds no reentrancy limit that was not already there.
-     * GAP: not reentrant -- one thread may fill one path at a time. */
+     * GAP: not reentrant -- one thread may fill one path at a time. This
+     * module has no lock at all (the pools, the module heap, the current
+     * position and the brush / ROP shadows are bare globals), so moving
+     * this one table to per-call storage would not make a fill
+     * thread-safe. The fix is a module-wide GDI lock, which needs a
+     * blocking wait primitive this DLL has no syscall for. */
     static GdiFillEdge edges[GDI_PATH_MAX_PTS];
     GdiFillSink sink;
+    if (g_cur_brush && gdi32_brush_is_null(g_cur_brush))
+        return 1;
     sink.dc = dc;
     sink.hwnd = hwnd;
-    sink.col = g_cur_brush ? gdi32_brush_colour(g_cur_brush) : 0;
+    sink.col = g_cur_brush ? gdi32_brush_colour(g_cur_brush) : 0u;
     sink.px0 = 0;
     sink.px1 = 0;
     sink.py = 0;
@@ -1969,21 +3900,34 @@ static BOOL gdi32_path_discard(GdiPath* p)
     return 1;
 }
 
-/* Replay one path slot via the per-segment line core; if `close`,
+/* Drop whatever path `dc` holds (recording or closed) and free its
+ * slot. Called when the DC goes away, so an abandoned BeginPath
+ * bracket cannot pin a slot for the life of the process. */
+static void gdi32_path_release(HDC dc)
+{
+    if (!dc)
+        return;
+    GdiPath* p = gdi32_path_find(dc);
+    if (p)
+        (void)gdi32_path_discard(p);
+}
+
+/* Replay one path slot via the per-segment clipped line; if `close`,
  * also draw the closing edge of every subpath. Resets the slot to
  * free afterwards (Stroke/Fill discard the path, matching GDI). */
-static BOOL gdi32_path_replay(HANDLE hwnd, GdiPath* p, BOOL close)
+static BOOL gdi32_path_replay(HDC dc, HANDLE hwnd, GdiPath* p, BOOL close)
 {
     for (INT s = 0; s < p->sub_count; ++s)
     {
         INT start = p->sub_start[s];
         INT end = (s + 1 < p->sub_count) ? p->sub_start[s + 1] : p->pt_count;
         for (INT i = start; i + 1 < end; ++i)
-            (void)gdi32_line_core(hwnd, p->pts_x[i], p->pts_y[i], p->pts_x[i + 1], p->pts_y[i + 1], 0);
+            (void)gdi32_line_clipped(dc, hwnd, p->pts_x[i], p->pts_y[i], p->pts_x[i + 1], p->pts_y[i + 1], 0);
         /* Close the figure if requested (FillPath) or if CloseFigure
          * marked this subpath closed. */
         if ((close || p->sub_closed[s]) && end - start >= 2)
-            (void)gdi32_line_core(hwnd, p->pts_x[end - 1], p->pts_y[end - 1], p->pts_x[start], p->pts_y[start], 0);
+            (void)gdi32_line_clipped(dc, hwnd, p->pts_x[end - 1], p->pts_y[end - 1], p->pts_x[start], p->pts_y[start],
+                                     0);
     }
     p->dc = (HDC)0;
     p->recording = 0;
@@ -1997,12 +3941,11 @@ __declspec(dllexport) BOOL BeginPath(HDC dc)
 {
     if (!dc)
         return 0;
-    /* Reuse an existing slot for this DC, else grab a free one. */
-    GdiPath* p = gdi32_path_find(dc);
+    /* Reuse an existing slot for this DC, else grab a free one, else
+     * grow the pool. Fails only when the module heap is exhausted. */
+    GdiPath* p = gdi32_path_acquire(dc);
     if (!p)
-        p = gdi32_path_find((HDC)0);
-    if (!p)
-        return 0; /* GAP: all GDI_PATH_SLOTS in use — see pool note above */
+        return 0;
     p->dc = dc;
     p->recording = 1;
     p->closed = 0;
@@ -2029,6 +3972,8 @@ __declspec(dllexport) BOOL CloseFigure(HDC dc)
     /* Mark the current (last) subpath closed; the next MoveTo opens
      * a fresh one, matching GDI's CloseFigure semantics. */
     p->sub_closed[p->sub_count - 1] = 1;
+    if (p->pt_count > 0)
+        p->pt_type[p->pt_count - 1] |= (unsigned char)GDI_PT_CLOSEFIGURE;
     return 1;
 }
 
@@ -2044,7 +3989,12 @@ __declspec(dllexport) BOOL StrokePath(HDC dc)
          * success (the path was consumed). */
         return gdi32_path_discard(p);
     }
-    return gdi32_path_replay(hwnd, p, 0);
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
+        return 0;
+    }
+    return gdi32_path_replay(dc, hwnd, p, 0);
 }
 
 /* FillPath — fill the path's interior with the current brush, then
@@ -2062,6 +4012,11 @@ __declspec(dllexport) BOOL FillPath(HDC dc)
         /* Non-window DC has no fill primitive — discard and report
          * success (the path was consumed). */
         return gdi32_path_discard(p);
+    }
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
+        return 0;
     }
     const BOOL ok = gdi32_path_fill_interior(dc, hwnd, p);
     (void)gdi32_path_discard(p);
@@ -2081,51 +4036,77 @@ __declspec(dllexport) BOOL StrokeAndFillPath(HDC dc)
     {
         return gdi32_path_discard(p);
     }
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
+        return 0;
+    }
     const BOOL ok = gdi32_path_fill_interior(dc, hwnd, p);
     /* gdi32_path_replay resets the slot on its way out. */
-    (void)gdi32_path_replay(hwnd, p, 1);
+    (void)gdi32_path_replay(dc, hwnd, p, 1);
     return ok;
 }
 
-/* FlattenPath — convert every curve in the path to a sequence of line
- * segments.
- *
- * The recorder only ever stores straight-line data: the primitives
- * wired into the path bracket (MoveToEx / LineTo / Polyline /
- * Polygon) are all line lists, and PolyBezier is not path-aware, so
- * no curve record can reach a path slot. Flattening an already-flat
- * path is the identity, which is exactly what GDI's FlattenPath does
- * to a curve-free path — so this is REAL, not a stub: the point list
- * it leaves behind is the correct flattened path, and GetPath after
- * FlattenPath returns what Windows would return.
- *
- * GAP: when curve recording lands (PolyBezier / Arc / ArcTo inside a
- * path bracket), this must grow the actual subdivision. The pin is
- * the curve recorder, not this call. */
+/* FlattenPath — convert every cubic Bezier curve in the closed path
+ * into adaptive PT_LINETO segments via GdiPathFlatten. Preserves
+ * PT_CLOSEFIGURE flags and fails closed without mutating the path if
+ * capacity is exceeded. */
 __declspec(dllexport) BOOL FlattenPath(HDC dc)
 {
     GdiPath* p = gdi32_path_find(dc);
-    return p && p->closed ? 1 : 0;
+    if (!p || !p->closed)
+        return 0;
+    return gdi32_path_flatten_in_place(p);
 }
 
-/* WidenPath — replace the path with the outline that StrokePath
- * would paint with the currently selected pen, so a subsequent
- * FillPath paints the stroke as an area.
- *
- * Unlike FlattenPath this is a genuine omission, not an identity:
- * a correct implementation needs two things this DLL does not have
- * yet — a user-side record of the selected pen's width (CreatePen
- * hands its width straight to the kernel and keeps nothing, so
- * there is no width to widen BY), and polygon offsetting with join
- * and cap handling to turn each subpath into a closed ribbon. Both
- * are more than a marker's worth of work; until they land the path
- * is left exactly as recorded, so FillPath after WidenPath fills the
- * path's interior rather than its stroke. */
+/* WidenPath — replace the closed path with the closed outline polygon
+ * that StrokePath would paint with the DC's currently selected pen
+ * width, so a subsequent FillPath paints the stroke ribbon as an area.
+ * Uses static scratch buffers to stay well under the 4 KB __chkstk
+ * stack-probe threshold and fails closed without corrupting the path
+ * on capacity overflow. */
 __declspec(dllexport) BOOL WidenPath(HDC dc)
 {
-    // STUB: path data unchanged — no pen-width tracking, no outline offsetting.
+    static INT s_widen_flat_x[GDI_PATH_MAX_PTS];
+    static INT s_widen_flat_y[GDI_PATH_MAX_PTS];
+    static unsigned char s_widen_flat_t[GDI_PATH_MAX_PTS];
+    static INT s_widen_out_x[GDI_PATH_MAX_PTS];
+    static INT s_widen_out_y[GDI_PATH_MAX_PTS];
+    static unsigned char s_widen_out_t[GDI_PATH_MAX_PTS];
+
     GdiPath* p = gdi32_path_find(dc);
-    return p && p->closed ? 1 : 0;
+    if (!p || !p->closed)
+        return 0;
+
+    INT flat_count = 0;
+    if (!GdiPathFlatten(p->pts_x, p->pts_y, p->pt_type, p->pt_count, GDI_BEZIER_DEFAULT_TOL_Q8, s_widen_flat_x,
+                        s_widen_flat_y, s_widen_flat_t, GDI_PATH_MAX_PTS, &flat_count))
+        return 0;
+
+    const INT pen_w = gdi32_dc_get_pen_width(dc);
+    INT wide_count = 0;
+    if (!GdiPathWiden(s_widen_flat_x, s_widen_flat_y, s_widen_flat_t, flat_count, pen_w, GDI_WIDEN_DEFAULT_MITER_LIMIT,
+                      s_widen_out_x, s_widen_out_y, s_widen_out_t, GDI_PATH_MAX_PTS, &wide_count))
+        return 0;
+
+    INT out_subs = 0;
+    for (INT i = 0; i < wide_count; ++i)
+    {
+        if (GdiPtBaseType(s_widen_out_t[i]) == GDI_PT_MOVETO)
+            ++out_subs;
+    }
+    if (out_subs > GDI_PATH_MAX_SUBPATHS)
+        return 0;
+
+    for (INT i = 0; i < wide_count; ++i)
+    {
+        p->pts_x[i] = s_widen_out_x[i];
+        p->pts_y[i] = s_widen_out_y[i];
+        p->pt_type[i] = s_widen_out_t[i];
+    }
+    p->pt_count = wide_count;
+    gdi32_path_rebuild_subpaths(p);
+    return 1;
 }
 
 /* AbortPath — discard a path (recording or closed) without replaying.
@@ -2142,11 +4123,13 @@ __declspec(dllexport) BOOL AbortPath(HDC dc)
  *
  * If `pts` is NULL, returns the point count (so the caller can
  * allocate). Otherwise fills `pts` (array of POINT) and `types`
- * (array of BYTE: PT_MOVETO=6, PT_LINETO=2, PT_CLOSEFIGURE=1 flag).
- * `buf_count` is the size of both arrays; if the path has more
- * points than that, the call fails. Returns -1 on error. */
+ * (array of BYTE: PT_MOVETO=6, PT_LINETO=2, PT_BEZIERTO=4,
+ * PT_CLOSEFIGURE=1 flag). `buf_count` is the size of both arrays; if
+ * the path has more points than that, the call fails. Returns -1 on
+ * error. */
 #define PT_MOVETO 0x06
 #define PT_LINETO 0x02
+#define PT_BEZIERTO 0x04
 #define PT_CLOSEFIGURE 0x01
 
 __declspec(dllexport) INT GetPath(HDC dc, void* pts, unsigned char* types, INT buf_count)
@@ -2164,27 +4147,7 @@ __declspec(dllexport) INT GetPath(HDC dc, void* pts, unsigned char* types, INT b
     {
         out[i].x = p->pts_x[i];
         out[i].y = p->pts_y[i];
-        /* Determine the type: is this point the start of a subpath? */
-        int is_moveto = 0;
-        for (INT s = 0; s < p->sub_count; ++s)
-        {
-            if (p->sub_start[s] == i)
-            {
-                is_moveto = 1;
-                break;
-            }
-        }
-        types[i] = is_moveto ? PT_MOVETO : PT_LINETO;
-    }
-    /* Mark the last point of each closed subpath with PT_CLOSEFIGURE. */
-    for (INT s = 0; s < p->sub_count; ++s)
-    {
-        if (p->sub_closed[s])
-        {
-            INT end = (s + 1 < p->sub_count) ? p->sub_start[s + 1] - 1 : p->pt_count - 1;
-            if (end >= 0 && end < p->pt_count)
-                types[end] |= PT_CLOSEFIGURE;
-        }
+        types[i] = p->pt_type[i];
     }
     return p->pt_count;
 }
@@ -2196,27 +4159,36 @@ __declspec(dllexport) INT GetPath(HDC dc, void* pts, unsigned char* types, INT b
  *
  * The pure rect-list geometry (bbox, point/rect containment, offset,
  * equality) lives in gdi32_region.h so it can be unit-tested on the
- * host (tests/host/test_gdi32_region.cpp); this file owns the HRGN
- * pool and the dllexport wrappers.
+ * host (tests/host/test_gdi32_region.cpp); the growable rect list and
+ * the exact band-sweep set algebra are the gdi32_rl_* helpers at the
+ * top of this file (tests/host/test_gdi32_clip_engine.cpp). This
+ * section owns the HRGN pool and the dllexport wrappers.
  *
- * Regions are user-mode rectangle lists. CreateRectRgn makes a
- * single-rect region; CombineRgn merges two source regions into a
- * destination per the RGN_* mode. The handle is an index into a
- * fixed pool, tagged GDI_RGN_TAG so DeleteObject can free the slot
- * and the kernel-bitmap branch never mistakes it for a bitmap.
+ * Regions are user-mode rectangle lists held in canonical banded form
+ * (see gdi32_rl_combine): pairwise disjoint, sorted, and minimal, so
+ * two regions covering the same pixels hold identical lists. A list
+ * of up to GDI_RL_INLINE rects lives inside the slot; a larger one
+ * moves to a module-heap block the slot owns. CombineRgn is exact for
+ * every mode and every operand -- there is no rect cap and no
+ * bounding-box fallback; it fails (ERROR, destination untouched) only
+ * when that allocation fails.
  *
- * CombineRgn runs the exact rect-list set algebra from
- * gdi32_region.h (AND = pairwise intersection, DIFF = band
- * subtraction, OR/XOR = disjoint composition) and only collapses to
- * a bounding-box over-approximation when the exact result exceeds
- * GDI_RGN_MAX_RECTS rects.
+ * The handle is an index into the slot pool, tagged GDI_RGN_TAG so
+ * DeleteObject can free the slot and the kernel-bitmap branch never
+ * mistakes it for a bitmap. The pool is GDI_RGN_SLOTS static slots
+ * plus chunks of GDI_RGN_CHUNK_SLOTS allocated on demand (kept and
+ * reused, never returned), up to GDI_RGN_HANDLE_LIMIT live regions --
+ * the Win32 per-process GDI handle quota, past which CreateRectRgn
+ * returns NULL just as it does on Windows.
  *
- * GAP: GDI_RGN_SLOTS regions / GDI_RGN_MAX_RECTS rects each —
- * CreateRectRgn over capacity returns NULL; over-capacity combine
- * results collapse to a bounding box (see CombineRgn).
+ * Thread affinity: none enforced. Like the rest of this module the
+ * pools are unsynchronised; callers serialise GDI use per process.
  */
 #define GDI_RGN_SLOTS 16
-#define GDI_RGN_MAX_RECTS 8
+#define GDI_RGN_CHUNK_SLOTS 64
+#define GDI_RGN_MAX_CHUNKS 156
+#define GDI_RGN_HANDLE_LIMIT (GDI_RGN_SLOTS + GDI_RGN_MAX_CHUNKS * GDI_RGN_CHUNK_SLOTS) /* 10000 */
+#define GDI_RGN_ELLIPSE_BANDS 8
 #define GDI_RGN_TAG 0x52470000ULL /* 'RG' — region handle tag */
 #define GDI_RGN_TAG_MASK 0xFFFF0000ULL
 
@@ -2231,6 +4203,12 @@ __declspec(dllexport) INT GetPath(HDC dc, void* pts, unsigned char* types, INT b
 #define RGN_COMPLEXREGION 3
 #define RGN_ERROR 0
 
+/* The combine modes are passed straight through to gdi32_rl_combine. */
+typedef char gdi32_rgn_op_numbering_check[(RGN_AND == GDI_RL_OP_AND && RGN_OR == GDI_RL_OP_OR &&
+                                           RGN_XOR == GDI_RL_OP_XOR && RGN_DIFF == GDI_RL_OP_DIFF)
+                                              ? 1
+                                              : -1];
+
 /* Pure rect-list geometry (host-tested freestanding header). RECT and
  * GdiRgnRect are both four ints in the same order; the wrappers copy
  * field-by-field rather than pun, so no layout assumption is baked in. */
@@ -2241,30 +4219,23 @@ typedef void* HRGN;
 typedef struct
 {
     BOOL used;
-    INT count; /* number of rects; 0 == empty (NULLREGION) */
-    RECT rects[GDI_RGN_MAX_RECTS];
+    GdiRectList list; /* canonical banded rects; owns its heap block */
 } GdiRegion;
 
 static GdiRegion g_regions[GDI_RGN_SLOTS];
+static GdiRegion* g_region_chunks[GDI_RGN_MAX_CHUNKS]; /* each GDI_RGN_CHUNK_SLOTS slots, or NULL */
 
-/* Defined below CombineRgn (kept near their historical position);
- * forward-declared so CombineRgn can use the exact set algebra. */
-static int gdi32_rgn_copy_rects(const GdiRegion* rg, GdiRgnRect* out);
-static INT gdi32_rgn_complexity(const GdiRegion* rg);
-
-/* Store an exact rect-list result into a destination region. */
-static void gdi32_rgn_store(GdiRegion* dst, const GdiRgnRect* rects, int count)
+/* Pool slot for a handle index, or NULL if its chunk was never
+ * allocated / the index is out of range. */
+static GdiRegion* gdi32_rgn_slot(unsigned idx)
 {
-    if (count > GDI_RGN_MAX_RECTS)
-        count = GDI_RGN_MAX_RECTS;
-    dst->count = count;
-    for (int i = 0; i < count; ++i)
-    {
-        dst->rects[i].left = rects[i].left;
-        dst->rects[i].top = rects[i].top;
-        dst->rects[i].right = rects[i].right;
-        dst->rects[i].bottom = rects[i].bottom;
-    }
+    if (idx < GDI_RGN_SLOTS)
+        return &g_regions[idx];
+    const unsigned ext = idx - GDI_RGN_SLOTS;
+    const unsigned chunk = ext / GDI_RGN_CHUNK_SLOTS;
+    if (chunk >= GDI_RGN_MAX_CHUNKS || !g_region_chunks[chunk])
+        return (GdiRegion*)0;
+    return &g_region_chunks[chunk][ext % GDI_RGN_CHUNK_SLOTS];
 }
 
 /* Map an HRGN back to its pool slot, or NULL if the handle isn't
@@ -2274,10 +4245,10 @@ static GdiRegion* gdi32_rgn_resolve(HRGN h)
     unsigned long long v = (unsigned long long)h;
     if ((v & GDI_RGN_TAG_MASK) != GDI_RGN_TAG)
         return (GdiRegion*)0;
-    unsigned idx = (unsigned)(v & 0xFFFFULL);
-    if (idx >= GDI_RGN_SLOTS || !g_regions[idx].used)
+    GdiRegion* rg = gdi32_rgn_slot((unsigned)(v & 0xFFFFULL));
+    if (!rg || !rg->used)
         return (GdiRegion*)0;
-    return &g_regions[idx];
+    return rg;
 }
 
 static HRGN gdi32_rgn_handle(unsigned idx)
@@ -2285,6 +4256,10 @@ static HRGN gdi32_rgn_handle(unsigned idx)
     return (HRGN)(GDI_RGN_TAG | (unsigned long long)idx);
 }
 
+/* Claim a free slot (empty region). Scans the static slots, then the
+ * chunks in order, allocating the first missing chunk when every
+ * existing slot is taken. NULL when GDI_RGN_HANDLE_LIMIT regions are
+ * live or the module heap cannot supply a new chunk. */
 static GdiRegion* gdi32_rgn_alloc(unsigned* out_idx)
 {
     for (unsigned i = 0; i < GDI_RGN_SLOTS; ++i)
@@ -2292,20 +4267,78 @@ static GdiRegion* gdi32_rgn_alloc(unsigned* out_idx)
         if (!g_regions[i].used)
         {
             g_regions[i].used = 1;
-            g_regions[i].count = 0;
+            gdi32_rl_clear(&g_regions[i].list);
             *out_idx = i;
             return &g_regions[i];
+        }
+    }
+    for (unsigned c = 0; c < GDI_RGN_MAX_CHUNKS; ++c)
+    {
+        if (!g_region_chunks[c])
+        {
+            GdiRegion* fresh =
+                (GdiRegion*)gdi32_rl_mem_alloc((unsigned long long)GDI_RGN_CHUNK_SLOTS * sizeof(GdiRegion));
+            if (!fresh)
+                return (GdiRegion*)0;
+            for (unsigned i = 0; i < GDI_RGN_CHUNK_SLOTS; ++i)
+            {
+                fresh[i].used = 0;
+                gdi32_rl_init(&fresh[i].list);
+            }
+            g_region_chunks[c] = fresh;
+        }
+        GdiRegion* chunk = g_region_chunks[c];
+        for (unsigned i = 0; i < GDI_RGN_CHUNK_SLOTS; ++i)
+        {
+            if (!chunk[i].used)
+            {
+                chunk[i].used = 1;
+                gdi32_rl_clear(&chunk[i].list);
+                *out_idx = GDI_RGN_SLOTS + c * GDI_RGN_CHUNK_SLOTS + i;
+                return &chunk[i];
+            }
         }
     }
     return (GdiRegion*)0;
 }
 
+/* Reset a region to one rect (normalised by the caller), or to the
+ * empty region when the rect encloses no area. Cannot fail: a single
+ * rect always fits the inline storage. */
+static void gdi32_rgn_set_rect(GdiRegion* rg, INT l, INT t, INT r, INT b)
+{
+    gdi32_rl_clear(&rg->list);
+    if (r > l && b > t)
+    {
+        rg->list.inl[0].left = l;
+        rg->list.inl[0].top = t;
+        rg->list.inl[0].right = r;
+        rg->list.inl[0].bottom = b;
+        rg->list.count = 1;
+    }
+}
+
+/* RGN_* complexity code for a rect count. */
+static INT gdi32_rl_complexity(const GdiRectList* l)
+{
+    if (l->count == 0)
+        return RGN_NULLREGION;
+    return l->count == 1 ? RGN_SIMPLEREGION : RGN_COMPLEXREGION;
+}
+
+static INT gdi32_rgn_complexity(const GdiRegion* rg)
+{
+    return gdi32_rl_complexity(&rg->list);
+}
+
+/* CreateRectRgn -- NULL when the region pool is at the GDI handle
+ * quota or its next chunk cannot be allocated. */
 __declspec(dllexport) HRGN CreateRectRgn(INT l, INT t, INT r, INT b)
 {
     unsigned idx;
     GdiRegion* rg = gdi32_rgn_alloc(&idx);
     if (!rg)
-        return (HRGN)0; /* GAP: pool exhausted */
+        return (HRGN)0;
     /* Normalise so left<=right, top<=bottom (GDI does the same). */
     if (r < l)
     {
@@ -2319,18 +4352,7 @@ __declspec(dllexport) HRGN CreateRectRgn(INT l, INT t, INT r, INT b)
         t = b;
         b = tmp;
     }
-    if (r > l && b > t)
-    {
-        rg->rects[0].left = l;
-        rg->rects[0].top = t;
-        rg->rects[0].right = r;
-        rg->rects[0].bottom = b;
-        rg->count = 1;
-    }
-    else
-    {
-        rg->count = 0; /* empty region */
-    }
+    gdi32_rgn_set_rect(rg, l, t, r, b);
     return gdi32_rgn_handle(idx);
 }
 
@@ -2342,40 +4364,10 @@ __declspec(dllexport) HRGN CreateRectRgnIndirect(const void* prc)
     return CreateRectRgn(rc->left, rc->top, rc->right, rc->bottom);
 }
 
-/* Union bounding box of every rect in a region into *out; returns
- * 1 if the region is non-empty. */
-static int gdi32_rgn_bbox(const GdiRegion* rg, RECT* out)
-{
-    if (!rg || rg->count == 0)
-        return 0;
-    *out = rg->rects[0];
-    for (INT i = 1; i < rg->count; ++i)
-    {
-        if (rg->rects[i].left < out->left)
-            out->left = rg->rects[i].left;
-        if (rg->rects[i].top < out->top)
-            out->top = rg->rects[i].top;
-        if (rg->rects[i].right > out->right)
-            out->right = rg->rects[i].right;
-        if (rg->rects[i].bottom > out->bottom)
-            out->bottom = rg->rects[i].bottom;
-    }
-    return 1;
-}
-
-static void gdi32_rgn_set_single(GdiRegion* dst, const RECT* rc)
-{
-    if (rc->right > rc->left && rc->bottom > rc->top)
-    {
-        dst->rects[0] = *rc;
-        dst->count = 1;
-    }
-    else
-    {
-        dst->count = 0;
-    }
-}
-
+/* CombineRgn -- exact for RGN_AND / OR / XOR / DIFF / COPY. The
+ * result is built in a temporary list and moved into hDst only on
+ * success, so hDst may alias either source (Win32 allows
+ * CombineRgn(h, h, other, ...)) and is left untouched on ERROR. */
 __declspec(dllexport) INT CombineRgn(HRGN hDst, HRGN hSrc1, HRGN hSrc2, INT mode)
 {
     GdiRegion* dst = gdi32_rgn_resolve(hDst);
@@ -2385,135 +4377,38 @@ __declspec(dllexport) INT CombineRgn(HRGN hDst, HRGN hSrc1, HRGN hSrc2, INT mode
 
     if (mode == RGN_COPY)
     {
-        /* Element-wise copy of the live rects only. A whole-struct
-         * assignment (*dst = *s1) gets lowered to a memcpy libcall,
-         * which freestanding DLLs don't link; per-RECT copies inline. */
-        dst->count = s1->count;
-        for (INT i = 0; i < s1->count && i < (INT)GDI_RGN_MAX_RECTS; i++)
-            dst->rects[i] = s1->rects[i];
-        dst->used = 1;
-        return dst->count == 0 ? RGN_NULLREGION : (dst->count == 1 ? RGN_SIMPLEREGION : RGN_COMPLEXREGION);
+        if (dst != s1 && !gdi32_rl_assign(&dst->list, gdi32_rl_cdata(&s1->list), s1->list.count))
+            return RGN_ERROR;
+        return gdi32_rgn_complexity(dst);
     }
 
     GdiRegion* s2 = gdi32_rgn_resolve(hSrc2);
     if (!s2)
         return RGN_ERROR;
-
-    /* Exact rect-list set algebra (gdi32_region.h). The sources are
-     * copied out first, so hDst may alias either source (Win32 allows
-     * CombineRgn(h, h, other, ...)). */
-    GdiRgnRect ra[GDI_RGN_MAX_RECTS];
-    GdiRgnRect rb[GDI_RGN_MAX_RECTS];
-    GdiRgnRect res[GDI_RGN_MAX_RECTS];
-    const int na = gdi32_rgn_copy_rects(s1, ra);
-    const int nb = gdi32_rgn_copy_rects(s2, rb);
-    int nres;
-    switch (mode)
-    {
-    case RGN_AND:
-        nres = GdiRgnIntersect(ra, na, rb, nb, res, GDI_RGN_MAX_RECTS);
-        break;
-    case RGN_OR:
-        nres = GdiRgnUnion(ra, na, rb, nb, res, GDI_RGN_MAX_RECTS);
-        break;
-    case RGN_XOR:
-        nres = GdiRgnXor(ra, na, rb, nb, res, GDI_RGN_MAX_RECTS);
-        break;
-    case RGN_DIFF:
-        nres = GdiRgnSubtract(ra, na, rb, nb, res, GDI_RGN_MAX_RECTS);
-        break;
-    default:
+    if (mode != RGN_AND && mode != RGN_OR && mode != RGN_XOR && mode != RGN_DIFF)
         return RGN_ERROR;
-    }
 
-    dst->used = 1;
-    if (nres >= 0)
-    {
-        gdi32_rgn_store(dst, res, nres);
-        return gdi32_rgn_complexity(dst);
-    }
-
-    /* GAP: exact result exceeded GDI_RGN_MAX_RECTS rects — collapse
-     * to a bounding-box over-approximation (per-mode, mirroring the
-     * pre-exact behaviour). Revisit by raising GDI_RGN_MAX_RECTS if
-     * a real PE trips this. */
-    RECT b1, b2;
-    const int have1 = gdi32_rgn_bbox(s1, &b1);
-    const int have2 = gdi32_rgn_bbox(s2, &b2);
-    RECT result = {0, 0, 0, 0};
-    if (mode == RGN_AND)
-    {
-        if (have1 && have2)
-        {
-            result.left = b1.left > b2.left ? b1.left : b2.left;
-            result.top = b1.top > b2.top ? b1.top : b2.top;
-            result.right = b1.right < b2.right ? b1.right : b2.right;
-            result.bottom = b1.bottom < b2.bottom ? b1.bottom : b2.bottom;
-        }
-    }
-    else if (mode == RGN_DIFF)
-    {
-        if (have1)
-            result = b1;
-    }
-    else /* RGN_OR / RGN_XOR: union bounding box */
-    {
-        if (have1 && have2)
-        {
-            result.left = b1.left < b2.left ? b1.left : b2.left;
-            result.top = b1.top < b2.top ? b1.top : b2.top;
-            result.right = b1.right > b2.right ? b1.right : b2.right;
-            result.bottom = b1.bottom > b2.bottom ? b1.bottom : b2.bottom;
-        }
-        else if (have1)
-        {
-            result = b1;
-        }
-        else if (have2)
-        {
-            result = b2;
-        }
-    }
-    gdi32_rgn_set_single(dst, &result);
-    return dst->count == 0 ? RGN_NULLREGION : RGN_SIMPLEREGION;
+    GdiRectList res;
+    gdi32_rl_init(&res);
+    if (!gdi32_rl_combine(&res, gdi32_rl_cdata(&s1->list), s1->list.count, gdi32_rl_cdata(&s2->list), s2->list.count,
+                          mode))
+        return RGN_ERROR;
+    gdi32_rl_move(&dst->list, &res);
+    return gdi32_rgn_complexity(dst);
 }
 
 /* DeleteObject hook: if `obj` is one of our region handles, free
- * its slot and return 1. Returns 0 for any non-region handle so
- * DeleteObject continues to its kernel-bitmap path. */
+ * its slot (and any heap rect storage) and return 1. Returns 0 for
+ * any non-region handle so DeleteObject continues to its
+ * kernel-bitmap path. */
 static int gdi32_region_delete(HGDIOBJ obj)
 {
     GdiRegion* rg = gdi32_rgn_resolve((HRGN)obj);
     if (!rg)
         return 0;
+    gdi32_rl_clear(&rg->list);
     rg->used = 0;
-    rg->count = 0;
     return 1;
-}
-
-/* Copy a region's live RECTs into a GdiRgnRect[] for the freestanding
- * geometry helpers. Returns the count copied (clamped to capacity). */
-static int gdi32_rgn_copy_rects(const GdiRegion* rg, GdiRgnRect* out)
-{
-    int n = rg->count;
-    if (n > GDI_RGN_MAX_RECTS)
-        n = GDI_RGN_MAX_RECTS;
-    for (int i = 0; i < n; ++i)
-    {
-        out[i].left = rg->rects[i].left;
-        out[i].top = rg->rects[i].top;
-        out[i].right = rg->rects[i].right;
-        out[i].bottom = rg->rects[i].bottom;
-    }
-    return n;
-}
-
-/* RGN_* complexity code for a region's current rect count. */
-static INT gdi32_rgn_complexity(const GdiRegion* rg)
-{
-    if (rg->count == 0)
-        return RGN_NULLREGION;
-    return rg->count == 1 ? RGN_SIMPLEREGION : RGN_COMPLEXREGION;
 }
 
 /* GetRgnBox — fill *prc with the region bounding box; return the
@@ -2524,10 +4419,8 @@ __declspec(dllexport) INT GetRgnBox(HRGN hrgn, RECT* prc)
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
     if (!rg || !prc)
         return RGN_ERROR;
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_rgn_copy_rects(rg, buf);
     GdiRgnRect box;
-    GdiRgnBBox(buf, n, &box);
+    GdiRgnBBox(gdi32_rl_cdata(&rg->list), rg->list.count, &box);
     prc->left = box.left;
     prc->top = box.top;
     prc->right = box.right;
@@ -2541,9 +4434,7 @@ __declspec(dllexport) BOOL PtInRegion(HRGN hrgn, INT x, INT y)
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
     if (!rg)
         return 0;
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_rgn_copy_rects(rg, buf);
-    return GdiRgnPtIn(buf, n, x, y) ? 1 : 0;
+    return GdiRgnPtIn(gdi32_rl_cdata(&rg->list), rg->list.count, x, y) ? 1 : 0;
 }
 
 /* RectInRegion — TRUE if any part of *prc lies within the region. */
@@ -2552,26 +4443,19 @@ __declspec(dllexport) BOOL RectInRegion(HRGN hrgn, const RECT* prc)
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
     if (!rg || !prc)
         return 0;
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_rgn_copy_rects(rg, buf);
     GdiRgnRect q = {prc->left, prc->top, prc->right, prc->bottom};
     GdiRgnNormRect(&q); /* a user RECT may be inverted */
-    return GdiRgnRectIn(buf, n, &q) ? 1 : 0;
+    return GdiRgnRectIn(gdi32_rl_cdata(&rg->list), rg->list.count, &q) ? 1 : 0;
 }
 
-/* OffsetRgn — translate the region in place; return its complexity. */
+/* OffsetRgn -- translate the region in place; return its complexity.
+ * Translation preserves the canonical order. */
 __declspec(dllexport) INT OffsetRgn(HRGN hrgn, INT dx, INT dy)
 {
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
     if (!rg)
         return RGN_ERROR;
-    for (INT i = 0; i < rg->count; ++i)
-    {
-        rg->rects[i].left += dx;
-        rg->rects[i].right += dx;
-        rg->rects[i].top += dy;
-        rg->rects[i].bottom += dy;
-    }
+    GdiRgnOffset(gdi32_rl_data(&rg->list), rg->list.count, dx, dy);
     return gdi32_rgn_complexity(rg);
 }
 
@@ -2583,41 +4467,30 @@ __declspec(dllexport) BOOL SetRectRgn(HRGN hrgn, INT l, INT t, INT r, INT b)
         return 0;
     GdiRgnRect nr = {l, t, r, b};
     if (GdiRgnNormRect(&nr))
-    {
-        rg->rects[0].left = nr.left;
-        rg->rects[0].top = nr.top;
-        rg->rects[0].right = nr.right;
-        rg->rects[0].bottom = nr.bottom;
-        rg->count = 1;
-    }
+        gdi32_rgn_set_rect(rg, nr.left, nr.top, nr.right, nr.bottom);
     else
-    {
-        rg->count = 0; /* degenerate rect → empty region */
-    }
+        gdi32_rgn_set_rect(rg, 0, 0, 0, 0); /* degenerate rect -> empty region */
     return 1;
 }
 
-/* EqualRgn — TRUE if the two regions hold the same rectangle list. */
+/* EqualRgn -- TRUE if the two regions cover the same pixels. Every
+ * region is stored canonically, so that is a rect-for-rect compare. */
 __declspec(dllexport) BOOL EqualRgn(HRGN h1, HRGN h2)
 {
     GdiRegion* a = gdi32_rgn_resolve(h1);
     GdiRegion* b = gdi32_rgn_resolve(h2);
     if (!a || !b)
         return 0;
-    GdiRgnRect ba[GDI_RGN_MAX_RECTS];
-    GdiRgnRect bb[GDI_RGN_MAX_RECTS];
-    const int na = gdi32_rgn_copy_rects(a, ba);
-    const int nb = gdi32_rgn_copy_rects(b, bb);
-    return GdiRgnEqual(ba, na, bb, nb) ? 1 : 0;
+    return GdiRgnEqual(gdi32_rl_cdata(&a->list), a->list.count, gdi32_rl_cdata(&b->list), b->list.count) ? 1 : 0;
 }
 
 /* CreateEllipticRgn — build a region approximating an axis-aligned
  * ellipse. Uses the scan-line decomposition in gdi32_region.h,
- * bounded to GDI_RGN_MAX_RECTS bands. */
+ * bounded to GDI_RGN_ELLIPSE_BANDS bands. */
 __declspec(dllexport) HRGN CreateEllipticRgn(INT l, INT t, INT r, INT b)
 {
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    int n = GdiRgnEllipseRects(l, t, r, b, buf, GDI_RGN_MAX_RECTS);
+    GdiRgnRect buf[GDI_RGN_ELLIPSE_BANDS];
+    int n = GdiRgnEllipseRects(l, t, r, b, buf, GDI_RGN_ELLIPSE_BANDS);
     if (n <= 0)
     {
         /* Degenerate — return an empty region (matching GDI). */
@@ -2627,73 +4500,119 @@ __declspec(dllexport) HRGN CreateEllipticRgn(INT l, INT t, INT r, INT b)
     GdiRegion* rg = gdi32_rgn_alloc(&idx);
     if (!rg)
         return (HRGN)0;
-    rg->count = n;
-    for (int i = 0; i < n; ++i)
+    /* Canonicalise (bands of equal extent merge). */
+    if (!gdi32_rl_combine(&rg->list, buf, n, (const GdiRgnRect*)0, 0, GDI_RL_OP_OR))
     {
-        rg->rects[i].left = buf[i].left;
-        rg->rects[i].top = buf[i].top;
-        rg->rects[i].right = buf[i].right;
-        rg->rects[i].bottom = buf[i].bottom;
+        rg->used = 0;
+        return (HRGN)0;
     }
     return gdi32_rgn_handle(idx);
 }
 
 /* --- DC clip regions ---------------------------------------------
  *
- * Per-DC clip state, keyed by HDC in a fixed pool (same pattern as
- * the path slots). A DC with no slot has NO clip — the implicit
- * clip is the whole device surface. A slot with count == 0 is a
- * legitimately EMPTY clip (everything clipped out), reachable via
- * IntersectClipRect with a disjoint rect.
+ * Per-DC clip state, keyed by HDC in a pool of slots (same pattern
+ * as the path slots): GDI_CLIP_SLOTS static slots plus chunks of
+ * GDI_CLIP_CHUNK_SLOTS allocated on demand (kept and reused), so any
+ * number of DCs can hold a clip at once. A clip call fails (ERROR)
+ * only when such an allocation fails, and then leaves the DC's
+ * previous clip in force.
  *
- * Enforcement is user-side, in the draw wrappers above: FillRect
- * decomposes into one kernel fill per clip piece (exact), SetPixel
- * tests membership (exact), and the outline / text primitives
- * reject whole shapes by bounding box.
- * GAP: partially clipped outlines / text / memory-DC blits draw
- * unclipped — the kernel draw paths carry no clip region. Revisit
- * when the compositor display list grows a clip channel.
+ * A DC with no slot has NO clip -- the implicit clip is the whole
+ * device surface. A slot with count == 0 is a legitimately EMPTY
+ * clip (everything clipped out), reachable via IntersectClipRect
+ * with a disjoint rect. The clip is a canonical rect list like a
+ * region's, and every combine is exact (no rect cap, no bounding-box
+ * collapse).
+ *
+ * Enforcement is user-side, in the draw wrappers above. Exact:
+ * fills (FillRect / FillPath spans), SetPixel, rectangle outlines
+ * (FrameRect / Rectangle), axis-aligned lines, and 1:1 blits
+ * (BitBlt). Nothing-outside-the-clip but not pixel-identical to the
+ * unclipped raster: diagonal lines and partially clipped ellipse
+ * outlines (see gdi32_line_clipped / gdi32_ellipse_clipped). Per
+ * glyph cell rather than per pixel: text (see gdi32_text_clipped).
+ * GAP: not clipped at all when partially visible -- DrawTextW (the
+ * kernel lays the text out) and the scaled blits StretchBlt /
+ * StretchDIBits / SetDIBitsToDevice (cutting the destination would
+ * change the source sampling grid). All of the above residue needs
+ * the same thing: a clip rect list carried on the compositor's
+ * display-list primitives, i.e. new kernel ABI.
  */
 #define GDI_CLIP_SLOTS 8
+#define GDI_CLIP_CHUNK_SLOTS 16
 #define GDI_DEVICE_W 1024 /* keep in sync with GetDeviceCaps HORZRES */
 #define GDI_DEVICE_H 768  /* keep in sync with GetDeviceCaps VERTRES */
 
 typedef struct
 {
-    HDC dc; /* 0 == free slot */
-    INT count;
-    RECT rects[GDI_RGN_MAX_RECTS];
+    HDC dc;           /* 0 == free slot */
+    GdiRectList list; /* canonical banded rects; owns its heap block */
 } GdiDcClip;
 
+typedef struct GdiDcClipChunk
+{
+    struct GdiDcClipChunk* next;
+    GdiDcClip slots[GDI_CLIP_CHUNK_SLOTS];
+} GdiDcClipChunk;
+
 static GdiDcClip g_dc_clips[GDI_CLIP_SLOTS];
+static GdiDcClipChunk* g_dc_clip_chunks;
+
+/* Slot whose owner is `key`; key == 0 finds a free slot. */
+static GdiDcClip* gdi32_clip_scan(HDC key)
+{
+    for (int i = 0; i < GDI_CLIP_SLOTS; ++i)
+    {
+        if (g_dc_clips[i].dc == key)
+            return &g_dc_clips[i];
+    }
+    for (GdiDcClipChunk* c = g_dc_clip_chunks; c; c = c->next)
+    {
+        for (int i = 0; i < GDI_CLIP_CHUNK_SLOTS; ++i)
+        {
+            if (c->slots[i].dc == key)
+                return &c->slots[i];
+        }
+    }
+    return (GdiDcClip*)0;
+}
 
 static GdiDcClip* gdi32_clip_find(HDC dc)
 {
     if (!dc)
         return (GdiDcClip*)0;
-    for (int i = 0; i < GDI_CLIP_SLOTS; ++i)
-    {
-        if (g_dc_clips[i].dc == dc)
-            return &g_dc_clips[i];
-    }
-    return (GdiDcClip*)0;
+    return gdi32_clip_scan(dc);
 }
 
+/* The DC's slot, claiming a free one (as an EMPTY clip the caller
+ * must fill) or growing the pool if it has none. NULL only when the
+ * module heap cannot supply a new chunk. */
 static GdiDcClip* gdi32_clip_get(HDC dc)
 {
-    GdiDcClip* s = gdi32_clip_find(dc);
-    if (s || !dc)
+    if (!dc)
+        return (GdiDcClip*)0;
+    GdiDcClip* s = gdi32_clip_scan(dc);
+    if (s)
         return s;
-    for (int i = 0; i < GDI_CLIP_SLOTS; ++i)
+    s = gdi32_clip_scan((HDC)0);
+    if (!s)
     {
-        if (!g_dc_clips[i].dc)
+        GdiDcClipChunk* c = (GdiDcClipChunk*)gdi32_rl_mem_alloc(sizeof(GdiDcClipChunk));
+        if (!c)
+            return (GdiDcClip*)0;
+        for (int i = 0; i < GDI_CLIP_CHUNK_SLOTS; ++i)
         {
-            g_dc_clips[i].dc = dc;
-            g_dc_clips[i].count = 0;
-            return &g_dc_clips[i];
+            c->slots[i].dc = (HDC)0;
+            gdi32_rl_init(&c->slots[i].list);
         }
+        c->next = g_dc_clip_chunks;
+        g_dc_clip_chunks = c;
+        s = &c->slots[0];
     }
-    return (GdiDcClip*)0; /* GAP: clip pool exhausted — caller fails */
+    s->dc = dc;
+    gdi32_rl_clear(&s->list);
+    return s;
 }
 
 static void gdi32_clip_release(HDC dc)
@@ -2701,76 +4620,71 @@ static void gdi32_clip_release(HDC dc)
     GdiDcClip* s = gdi32_clip_find(dc);
     if (s)
     {
+        gdi32_rl_clear(&s->list);
         s->dc = (HDC)0;
-        s->count = 0;
     }
 }
 
-/* Copy a clip slot's rects — or, for a DC with no clip (s == NULL),
- * the device rect — into a GdiRgnRect list of GDI_RGN_MAX_RECTS
- * capacity. Returns the count. */
-static int gdi32_clip_base_rects(const GdiDcClip* s, GdiRgnRect* out)
+/* A clip slot's rects -- or, for a DC with no clip (s == NULL), the
+ * device rect written to *dev. Returns the list and sets *out_n. */
+static const GdiRgnRect* gdi32_clip_base_rects(const GdiDcClip* s, GdiRgnRect* dev, int* out_n)
 {
     if (!s)
     {
-        out[0].left = 0;
-        out[0].top = 0;
-        out[0].right = GDI_DEVICE_W;
-        out[0].bottom = GDI_DEVICE_H;
-        return 1;
+        dev->left = 0;
+        dev->top = 0;
+        dev->right = GDI_DEVICE_W;
+        dev->bottom = GDI_DEVICE_H;
+        *out_n = 1;
+        return dev;
     }
-    int n = s->count;
-    if (n > GDI_RGN_MAX_RECTS)
-        n = GDI_RGN_MAX_RECTS;
-    for (int i = 0; i < n; ++i)
-    {
-        out[i].left = s->rects[i].left;
-        out[i].top = s->rects[i].top;
-        out[i].right = s->rects[i].right;
-        out[i].bottom = s->rects[i].bottom;
-    }
-    return n;
+    *out_n = s->list.count;
+    return gdi32_rl_cdata(&s->list);
 }
 
-static void gdi32_clip_store(GdiDcClip* s, const GdiRgnRect* rects, int count)
+/* Install a computed clip on `dc`, taking ownership of `res` (always
+ * left empty). Returns the new complexity, or RGN_ERROR -- previous
+ * clip untouched -- when no slot can be had. */
+static INT gdi32_clip_install(HDC dc, GdiRectList* res)
 {
-    if (count > GDI_RGN_MAX_RECTS)
-        count = GDI_RGN_MAX_RECTS;
-    s->count = count;
-    for (int i = 0; i < count; ++i)
+    GdiDcClip* s = gdi32_clip_get(dc);
+    if (!s)
     {
-        s->rects[i].left = rects[i].left;
-        s->rects[i].top = rects[i].top;
-        s->rects[i].right = rects[i].right;
-        s->rects[i].bottom = rects[i].bottom;
+        gdi32_rl_clear(res);
+        return RGN_ERROR;
     }
-}
-
-static INT gdi32_clip_complexity(const GdiDcClip* s)
-{
-    if (s->count == 0)
-        return RGN_NULLREGION;
-    return s->count == 1 ? RGN_SIMPLEREGION : RGN_COMPLEXREGION;
+    gdi32_rl_move(&s->list, res);
+    return gdi32_rl_complexity(&s->list);
 }
 
 /* Enforcement helpers (forward-declared near the top of the file). */
+static const GdiRgnRect* gdi32_clip_rects(HDC dc, int* out_n)
+{
+    const GdiDcClip* s = gdi32_clip_find(dc);
+    if (!s)
+    {
+        *out_n = -1;
+        return (const GdiRgnRect*)0;
+    }
+    *out_n = s->list.count;
+    return gdi32_rl_cdata(&s->list);
+}
+
 static int gdi32_clip_pt_visible(HDC dc, INT x, INT y)
 {
-    GdiDcClip* s = gdi32_clip_find(dc);
-    if (!s)
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n < 0)
         return 1;
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_clip_base_rects(s, buf);
-    return GdiRgnPtIn(buf, n, x, y);
+    return GdiRgnPtIn(cr, n, x, y);
 }
 
 static int gdi32_clip_rect_visible(HDC dc, INT l, INT t, INT r, INT b)
 {
-    GdiDcClip* s = gdi32_clip_find(dc);
-    if (!s)
+    int n = 0;
+    const GdiRgnRect* cr = gdi32_clip_rects(dc, &n);
+    if (n < 0)
         return 1;
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_clip_base_rects(s, buf);
     GdiRgnRect q;
     q.left = l;
     q.top = t;
@@ -2778,39 +4692,7 @@ static int gdi32_clip_rect_visible(HDC dc, INT l, INT t, INT r, INT b)
     q.bottom = b;
     if (!GdiRgnNormRect(&q))
         return 0;
-    return GdiRgnRectIn(buf, n, &q);
-}
-
-static int gdi32_clip_fill_pieces(HDC dc, INT l, INT t, INT r, INT b, RECT* out, int cap)
-{
-    GdiDcClip* s = gdi32_clip_find(dc);
-    if (!s)
-        return -1; /* no clip — caller draws the original rect */
-    GdiRgnRect base[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_clip_base_rects(s, base);
-    GdiRgnRect q;
-    q.left = l;
-    q.top = t;
-    q.right = r;
-    q.bottom = b;
-    if (!GdiRgnNormRect(&q))
-        return 0;
-    GdiRgnRect res[GDI_RGN_MAX_RECTS];
-    /* n disjoint rects ∩ one rect yields ≤ n pieces — cannot
-     * overflow GDI_RGN_MAX_RECTS. */
-    int m = GdiRgnIntersect(base, n, &q, 1, res, GDI_RGN_MAX_RECTS);
-    if (m < 0)
-        m = 0;
-    if (m > cap)
-        m = cap;
-    for (int i = 0; i < m; ++i)
-    {
-        out[i].left = res[i].left;
-        out[i].top = res[i].top;
-        out[i].right = res[i].right;
-        out[i].bottom = res[i].bottom;
-    }
-    return m;
+    return GdiRgnRectIn(cr, n, &q);
 }
 
 /* SelectClipRgn — set (a COPY of) the region as the DC's clip; a
@@ -2828,17 +4710,15 @@ __declspec(dllexport) INT SelectClipRgn(HDC dc, HRGN hrgn)
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
     if (!rg)
         return RGN_ERROR;
-    GdiDcClip* s = gdi32_clip_get(dc);
-    if (!s)
-        return RGN_ERROR; /* GAP: clip pool exhausted */
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_rgn_copy_rects(rg, buf);
-    gdi32_clip_store(s, buf, n);
-    return gdi32_clip_complexity(s);
+    GdiRectList res;
+    gdi32_rl_init(&res);
+    if (!gdi32_rl_assign(&res, gdi32_rl_cdata(&rg->list), rg->list.count))
+        return RGN_ERROR;
+    return gdi32_clip_install(dc, &res);
 }
 
 /* ExtSelectClipRgn — combine a region with the DC's current clip
- * (device surface when none is set) per the RGN_* mode. */
+ * (device surface when none is set) per the RGN_* mode. Exact. */
 __declspec(dllexport) INT ExtSelectClipRgn(HDC dc, HRGN hrgn, INT mode)
 {
     if (!dc)
@@ -2856,60 +4736,22 @@ __declspec(dllexport) INT ExtSelectClipRgn(HDC dc, HRGN hrgn, INT mode)
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
     if (!rg)
         return RGN_ERROR;
-
-    GdiRgnRect base[GDI_RGN_MAX_RECTS];
-    const int bn = gdi32_clip_base_rects(gdi32_clip_find(dc), base);
-    GdiRgnRect rr[GDI_RGN_MAX_RECTS];
-    const int rn = gdi32_rgn_copy_rects(rg, rr);
-    GdiRgnRect res[GDI_RGN_MAX_RECTS];
-    int m;
-    switch (mode)
-    {
-    case RGN_AND:
-        m = GdiRgnIntersect(base, bn, rr, rn, res, GDI_RGN_MAX_RECTS);
-        break;
-    case RGN_OR:
-        m = GdiRgnUnion(base, bn, rr, rn, res, GDI_RGN_MAX_RECTS);
-        break;
-    case RGN_XOR:
-        m = GdiRgnXor(base, bn, rr, rn, res, GDI_RGN_MAX_RECTS);
-        break;
-    case RGN_DIFF:
-        m = GdiRgnSubtract(base, bn, rr, rn, res, GDI_RGN_MAX_RECTS);
-        break;
-    default:
+    if (mode != RGN_AND && mode != RGN_OR && mode != RGN_XOR && mode != RGN_DIFF)
         return RGN_ERROR;
-    }
-    GdiDcClip* s = gdi32_clip_get(dc);
-    if (!s)
-        return RGN_ERROR; /* GAP: clip pool exhausted */
-    if (m >= 0)
-    {
-        gdi32_clip_store(s, res, m);
-    }
-    else
-    {
-        /* GAP: exact combine overflowed GDI_RGN_MAX_RECTS — collapse
-         * to the union bounding box of both operands (over-
-         * approximation: clips less than the exact result would). */
-        GdiRgnRect b1, b2, box;
-        const int h1 = GdiRgnBBox(base, bn, &b1);
-        const int h2 = GdiRgnBBox(rr, rn, &b2);
-        box = h1 ? b1 : b2;
-        if (h1 && h2)
-        {
-            box.left = b1.left < b2.left ? b1.left : b2.left;
-            box.top = b1.top < b2.top ? b1.top : b2.top;
-            box.right = b1.right > b2.right ? b1.right : b2.right;
-            box.bottom = b1.bottom > b2.bottom ? b1.bottom : b2.bottom;
-        }
-        gdi32_clip_store(s, &box, (h1 || h2) ? 1 : 0);
-    }
-    return gdi32_clip_complexity(s);
+
+    GdiRgnRect dev;
+    int bn = 0;
+    const GdiRgnRect* base = gdi32_clip_base_rects(gdi32_clip_find(dc), &dev, &bn);
+    GdiRectList res;
+    gdi32_rl_init(&res);
+    if (!gdi32_rl_combine(&res, base, bn, gdi32_rl_cdata(&rg->list), rg->list.count, mode))
+        return RGN_ERROR;
+    return gdi32_clip_install(dc, &res);
 }
 
 /* GetClipRgn — copy the DC's clip into `hrgn`. Returns 0 if the DC
- * has no clip region, 1 on success, -1 on a bad handle. */
+ * has no clip region, 1 on success, -1 on a bad handle or when the
+ * copy's storage cannot be allocated. */
 __declspec(dllexport) INT GetClipRgn(HDC dc, HRGN hrgn)
 {
     GdiRegion* rg = gdi32_rgn_resolve(hrgn);
@@ -2918,9 +4760,8 @@ __declspec(dllexport) INT GetClipRgn(HDC dc, HRGN hrgn)
     GdiDcClip* s = gdi32_clip_find(dc);
     if (!s)
         return 0;
-    rg->count = s->count;
-    for (INT i = 0; i < s->count; ++i)
-        rg->rects[i] = s->rects[i];
+    if (!gdi32_rl_assign(&rg->list, gdi32_rl_cdata(&s->list), s->list.count))
+        return -1;
     return 1;
 }
 
@@ -2932,14 +4773,8 @@ __declspec(dllexport) INT OffsetClipRgn(HDC dc, INT dx, INT dy)
     GdiDcClip* s = gdi32_clip_find(dc);
     if (!s)
         return RGN_SIMPLEREGION; /* no clip — whole surface, unmoved */
-    for (INT i = 0; i < s->count; ++i)
-    {
-        s->rects[i].left += dx;
-        s->rects[i].right += dx;
-        s->rects[i].top += dy;
-        s->rects[i].bottom += dy;
-    }
-    return gdi32_clip_complexity(s);
+    GdiRgnOffset(gdi32_rl_data(&s->list), s->list.count, dx, dy);
+    return gdi32_rl_complexity(&s->list);
 }
 
 /* IntersectClipRect — shrink the clip to its intersection with the
@@ -2948,31 +4783,26 @@ __declspec(dllexport) INT IntersectClipRect(HDC dc, INT l, INT t, INT r, INT b)
 {
     if (!dc)
         return RGN_ERROR;
-    GdiRgnRect base[GDI_RGN_MAX_RECTS];
-    const int bn = gdi32_clip_base_rects(gdi32_clip_find(dc), base);
+    GdiRgnRect dev;
+    int bn = 0;
+    const GdiRgnRect* base = gdi32_clip_base_rects(gdi32_clip_find(dc), &dev, &bn);
     GdiRgnRect q;
     q.left = l;
     q.top = t;
     q.right = r;
     q.bottom = b;
-    GdiRgnRect res[GDI_RGN_MAX_RECTS];
-    int m = 0;
-    if (GdiRgnNormRect(&q))
-    {
-        /* ≤ bn disjoint pieces — cannot overflow the cap. */
-        m = GdiRgnIntersect(base, bn, &q, 1, res, GDI_RGN_MAX_RECTS);
-        if (m < 0)
-            m = 0;
-    }
-    GdiDcClip* s = gdi32_clip_get(dc);
-    if (!s)
-        return RGN_ERROR; /* GAP: clip pool exhausted */
-    gdi32_clip_store(s, res, m);
-    return gdi32_clip_complexity(s);
+    /* A degenerate rect intersects to the EMPTY clip. */
+    const int qn = GdiRgnNormRect(&q) ? 1 : 0;
+    GdiRectList res;
+    gdi32_rl_init(&res);
+    if (!gdi32_rl_combine(&res, base, bn, &q, qn, GDI_RL_OP_AND))
+        return RGN_ERROR;
+    return gdi32_clip_install(dc, &res);
 }
 
 /* ExcludeClipRect — remove the rect from the clip. With no clip
- * set, the clip becomes device surface \ rect. */
+ * set, the clip becomes device surface \ rect. Exact: a hole punched
+ * in N rects is stored as however many bands it takes. */
 __declspec(dllexport) INT ExcludeClipRect(HDC dc, INT l, INT t, INT r, INT b)
 {
     if (!dc)
@@ -2987,37 +4817,17 @@ __declspec(dllexport) INT ExcludeClipRect(HDC dc, INT l, INT t, INT r, INT b)
     {
         /* Empty rect excludes nothing. */
         if (existing)
-            return gdi32_clip_complexity(existing);
+            return gdi32_rl_complexity(&existing->list);
         return RGN_SIMPLEREGION;
     }
-    GdiRgnRect base[GDI_RGN_MAX_RECTS];
-    const int bn = gdi32_clip_base_rects(existing, base);
-    /* bn ≤ 8 rects minus one rect → ≤ 32 pieces, which always fits
-     * GDI_RGN_WORK_CAP; only the ≤ 8 store cap can overflow. */
-    GdiRgnRect res[GDI_RGN_WORK_CAP];
-    int m = GdiRgnSubtract(base, bn, &q, 1, res, GDI_RGN_WORK_CAP);
-    GdiDcClip* s = gdi32_clip_get(dc);
-    if (!s)
-        return RGN_ERROR; /* GAP: clip pool exhausted */
-    if (m >= 0 && m <= GDI_RGN_MAX_RECTS)
-    {
-        gdi32_clip_store(s, res, m);
-    }
-    else if (m > GDI_RGN_MAX_RECTS)
-    {
-        /* GAP: exact exclusion needs more than GDI_RGN_MAX_RECTS
-         * rects — collapse to the surviving pieces' bounding box
-         * (over-approximation: the excluded band may still draw). */
-        GdiRgnRect box;
-        GdiRgnBBox(res, m, &box);
-        gdi32_clip_store(s, &box, 1);
-    }
-    else
-    {
-        /* Unreachable with the caps above; keep the base clip. */
-        gdi32_clip_store(s, base, bn);
-    }
-    return gdi32_clip_complexity(s);
+    GdiRgnRect dev;
+    int bn = 0;
+    const GdiRgnRect* base = gdi32_clip_base_rects(existing, &dev, &bn);
+    GdiRectList res;
+    gdi32_rl_init(&res);
+    if (!gdi32_rl_combine(&res, base, bn, &q, 1, GDI_RL_OP_DIFF))
+        return RGN_ERROR;
+    return gdi32_clip_install(dc, &res);
 }
 
 /* GetClipBox — bounding box of the DC's clip (device surface when
@@ -3027,42 +4837,37 @@ __declspec(dllexport) INT GetClipBox(HDC dc, RECT* r)
     if (!r)
         return RGN_ERROR;
     GdiDcClip* s = gdi32_clip_find(dc);
-    if (!s)
-    {
-        r->left = 0;
-        r->top = 0;
-        r->right = GDI_DEVICE_W;
-        r->bottom = GDI_DEVICE_H;
-        return RGN_SIMPLEREGION;
-    }
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_clip_base_rects(s, buf);
+    GdiRgnRect dev;
+    int n = 0;
+    const GdiRgnRect* rects = gdi32_clip_base_rects(s, &dev, &n);
     GdiRgnRect box;
-    GdiRgnBBox(buf, n, &box);
+    GdiRgnBBox(rects, n, &box);
     r->left = box.left;
     r->top = box.top;
     r->right = box.right;
     r->bottom = box.bottom;
-    return gdi32_clip_complexity(s);
+    if (!s)
+        return RGN_SIMPLEREGION;
+    return gdi32_rl_complexity(&s->list);
 }
 
 /* PtVisible / RectVisible — visibility against the DC's clip
  * (device surface when no clip is set). */
 __declspec(dllexport) BOOL PtVisible(HDC dc, INT x, INT y)
 {
-    GdiDcClip* s = gdi32_clip_find(dc);
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_clip_base_rects(s, buf);
-    return GdiRgnPtIn(buf, n, x, y) ? 1 : 0;
+    GdiRgnRect dev;
+    int n = 0;
+    const GdiRgnRect* rects = gdi32_clip_base_rects(gdi32_clip_find(dc), &dev, &n);
+    return GdiRgnPtIn(rects, n, x, y) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL RectVisible(HDC dc, const RECT* prc)
 {
     if (!prc)
         return 0;
-    GdiDcClip* s = gdi32_clip_find(dc);
-    GdiRgnRect buf[GDI_RGN_MAX_RECTS];
-    const int n = gdi32_clip_base_rects(s, buf);
+    GdiRgnRect dev;
+    int n = 0;
+    const GdiRgnRect* rects = gdi32_clip_base_rects(gdi32_clip_find(dc), &dev, &n);
     GdiRgnRect q;
     q.left = prc->left;
     q.top = prc->top;
@@ -3070,40 +4875,34 @@ __declspec(dllexport) BOOL RectVisible(HDC dc, const RECT* prc)
     q.bottom = prc->bottom;
     if (!GdiRgnNormRect(&q))
         return 0;
-    return GdiRgnRectIn(buf, n, &q) ? 1 : 0;
+    return GdiRgnRectIn(rects, n, &q) ? 1 : 0;
 }
 
-/* PathToRegion — convert the closed path into a region. Each subpath
- * contributes its bounding box as one rect in the region (up to
- * GDI_RGN_MAX_RECTS). Consumes the path (matching GDI). */
+/* PathToRegion -- convert the closed path into a region: the exact
+ * union of every subpath's bounding box (one box per subpath, however
+ * many subpaths there are). Consumes the path (matching GDI). NULL
+ * when there is no closed path, or a region slot / rect storage
+ * cannot be had. */
 __declspec(dllexport) HRGN PathToRegion(HDC dc)
 {
     GdiPath* p = gdi32_path_find(dc);
     if (!p || !p->closed || p->sub_count == 0)
     {
         if (p)
-        {
-            p->dc = (HDC)0;
-            p->closed = 0;
-            p->pt_count = 0;
-            p->sub_count = 0;
-        }
+            (void)gdi32_path_discard(p);
         return (HRGN)0;
     }
 
-    unsigned idx;
-    GdiRegion* rg = gdi32_rgn_alloc(&idx);
-    if (!rg)
+    if (!gdi32_path_flatten_in_place(p))
     {
-        p->dc = (HDC)0;
-        p->closed = 0;
-        p->pt_count = 0;
-        p->sub_count = 0;
+        (void)gdi32_path_discard(p);
         return (HRGN)0;
     }
 
-    rg->count = 0;
-    for (INT s = 0; s < p->sub_count && rg->count < (INT)GDI_RGN_MAX_RECTS; ++s)
+    GdiRectList boxes;
+    gdi32_rl_init(&boxes);
+    int ok = 1;
+    for (INT s = 0; s < p->sub_count && ok; ++s)
     {
         INT start = p->sub_start[s];
         INT end = (s + 1 < p->sub_count) ? p->sub_start[s + 1] : p->pt_count;
@@ -3123,22 +4922,29 @@ __declspec(dllexport) HRGN PathToRegion(HDC dc)
                 maxy = p->pts_y[i];
         }
         if (maxx > minx && maxy > miny)
-        {
-            rg->rects[rg->count].left = minx;
-            rg->rects[rg->count].top = miny;
-            rg->rects[rg->count].right = maxx;
-            rg->rects[rg->count].bottom = maxy;
-            ++rg->count;
-        }
+            ok = gdi32_rl_push(&boxes, minx, miny, maxx, maxy);
     }
 
-    /* Consume the path. */
-    p->dc = (HDC)0;
-    p->closed = 0;
-    p->pt_count = 0;
-    p->sub_count = 0;
+    /* Consume the path whatever happens next. */
+    (void)gdi32_path_discard(p);
 
-    return gdi32_rgn_handle(idx);
+    HRGN out = (HRGN)0;
+    if (ok)
+    {
+        unsigned idx;
+        GdiRegion* rg = gdi32_rgn_alloc(&idx);
+        if (rg)
+        {
+            /* The boxes may overlap; OR with nothing unions and
+             * canonicalises them. */
+            if (gdi32_rl_combine(&rg->list, gdi32_rl_cdata(&boxes), boxes.count, (const GdiRgnRect*)0, 0, GDI_RL_OP_OR))
+                out = gdi32_rgn_handle(idx);
+            else
+                rg->used = 0;
+        }
+    }
+    gdi32_rl_clear(&boxes);
+    return out;
 }
 
 __declspec(dllexport) int StartDocW(HDC hdc, const void* lpdi)
@@ -3481,28 +5287,59 @@ __declspec(dllexport) BOOL SwapBuffers(HDC dc)
     return dc ? 1 : 0;
 }
 
-__declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
-                                        INT SrcWidth, INT SrcHeight, const void* lpBits, const void* lpbmi, UINT iUsage,
-                                        DWORD rop)
+static INT gdi32_stretch_dibits_band(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
+                                     INT SrcWidth, INT SrcHeight, UINT start_scan, UINT scan_lines, int use_band,
+                                     const void* lpBits, const void* lpbmi, UINT iUsage, DWORD rop)
 {
     (void)iUsage;
     (void)rop;
     if (!dc || !lpBits || !lpbmi || SrcWidth <= 0 || SrcHeight <= 0 || DestWidth <= 0 || DestHeight <= 0)
         return 0;
-    const unsigned char* bmi = (const unsigned char*)lpbmi;
-    INT bi_w = (INT)gdi32_rd32(bmi + 4u);
-    INT bi_h_raw = (INT)gdi32_rd32(bmi + 8u);
-    UINT bpp = gdi32_rd16(bmi + 14u);
+    int bi_w = 0;
+    int bi_h_raw = 0;
+    unsigned bpp = 0u;
+    unsigned fmt_flags = 0u;
+    if (!gdi32_dib_header(lpbmi, &bi_w, &bi_h_raw, &bpp, &fmt_flags))
+        return 0;
     int top_down = (bi_h_raw < 0);
     INT bi_h = top_down ? -bi_h_raw : bi_h_raw;
-    if (bi_w <= 0 || bi_h <= 0)
-        return 0;
+    UINT band_start = 0u;
+    UINT band_lines = (UINT)bi_h;
+    if (use_band)
+    {
+        if (!gdi32_dib_band_clamp(bi_h, start_scan, scan_lines, &band_start, &band_lines))
+            return 0;
+    }
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
-    if (!hwnd || (bpp != 32u && bpp != 24u))
-        return SrcHeight;
+    if (!hwnd)
+        return use_band ? (INT)band_lines : SrcHeight;
     INT dw = DestWidth > 2048 ? 2048 : DestWidth;
     INT dh = DestHeight > 2048 ? 2048 : DestHeight;
-    unsigned long long bytes = (unsigned long long)(unsigned int)dw * (unsigned long long)(unsigned int)dh * 4ULL;
+
+    /* Find the vertical destination slice [dy_first, dy_last] covered by the
+     * supplied scanline band so partial-band SetDIBitsToDevice never clobbers
+     * rows outside [band_start, band_start + band_lines). */
+    INT dy_first = dh;
+    INT dy_last = -1;
+    for (INT dy = 0; dy < dh; ++dy)
+    {
+        INT sy_rel = ySrc + (INT)(((long long)dy * (long long)SrcHeight) / (long long)dh);
+        if (sy_rel < 0 || sy_rel >= bi_h)
+            continue;
+        UINT band_row = 0u;
+        if (gdi32_dib_band_row_index(top_down, bi_h, sy_rel, band_start, band_lines, &band_row))
+        {
+            if (dy < dy_first)
+                dy_first = dy;
+            if (dy > dy_last)
+                dy_last = dy;
+        }
+    }
+    if (dy_last < dy_first)
+        return 0;
+
+    const INT out_h = dy_last - dy_first + 1;
+    unsigned long long bytes = (unsigned long long)(unsigned int)dw * (unsigned long long)(unsigned int)out_h * 4ULL;
     long long buf_addr =
         gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
                        (long long)GDI_PAGE_READWRITE, 0);
@@ -3510,18 +5347,19 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
         return 0;
     DWORD* dst = (DWORD*)(unsigned long long)buf_addr;
     const unsigned char* src = (const unsigned char*)lpBits;
-    unsigned long long src_stride =
-        (((unsigned long long)(unsigned int)bi_w * (unsigned long long)bpp + 31ULL) / 32ULL) * 4ULL;
-    for (INT dy = 0; dy < dh; ++dy)
+    unsigned long long src_stride = (unsigned long long)gdi32_dib_stride(bi_w, bpp);
+    for (INT dy = dy_first; dy <= dy_last; ++dy)
     {
         INT sy_rel = ySrc + (INT)(((long long)dy * (long long)SrcHeight) / (long long)dh);
         if (sy_rel < 0)
             sy_rel = 0;
         else if (sy_rel >= bi_h)
             sy_rel = bi_h - 1;
-        INT row = top_down ? sy_rel : (bi_h - 1 - sy_rel);
-        const unsigned char* srow = src + (unsigned long long)(unsigned int)row * src_stride;
-        DWORD* drow = dst + (unsigned long long)(unsigned int)dy * (unsigned long long)(unsigned int)dw;
+        UINT band_row = 0u;
+        if (!gdi32_dib_band_row_index(top_down, bi_h, sy_rel, band_start, band_lines, &band_row))
+            continue;
+        const unsigned char* srow = src + (unsigned long long)band_row * src_stride;
+        DWORD* drow = dst + (unsigned long long)(unsigned int)(dy - dy_first) * (unsigned long long)(unsigned int)dw;
         for (INT dx = 0; dx < dw; ++dx)
         {
             INT sx = xSrc + (INT)(((long long)dx * (long long)SrcWidth) / (long long)dw);
@@ -3535,29 +5373,61 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
                 DWORD px = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
                 drow[dx] = px;
             }
-            else
+            else if (bpp == 24u)
             {
                 const unsigned char* p = srow + (unsigned long long)(unsigned int)sx * 3ULL;
                 DWORD px = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
                 drow[dx] = px;
             }
+            else
+            {
+                const unsigned char* p = srow + (unsigned long long)(unsigned int)sx * 2ULL;
+                unsigned v = (unsigned)p[0] | ((unsigned)p[1] << 8);
+                unsigned r, g, b;
+                if (fmt_flags & GDI32_DIB_FMT_RGB565)
+                {
+                    unsigned r5 = (v >> 11) & 0x1Fu;
+                    unsigned g6 = (v >> 5) & 0x3Fu;
+                    unsigned b5 = v & 0x1Fu;
+                    r = (r5 << 3) | (r5 >> 2);
+                    g = (g6 << 2) | (g6 >> 4);
+                    b = (b5 << 3) | (b5 >> 2);
+                }
+                else
+                {
+                    unsigned r5 = (v >> 10) & 0x1Fu;
+                    unsigned g5 = (v >> 5) & 0x1Fu;
+                    unsigned b5 = v & 0x1Fu;
+                    r = (r5 << 3) | (r5 >> 2);
+                    g = (g5 << 3) | (g5 >> 2);
+                    b = (b5 << 3) | (b5 >> 2);
+                }
+                drow[dx] = (DWORD)(b | (g << 8) | (r << 16) | 0xFF000000u);
+            }
         }
     }
     (void)gdi32_syscall6(102 /* SYS_GDI_BITBLT */, (long long)(unsigned long long)hwnd, (long long)xDest,
-                         (long long)yDest, (long long)dw, (long long)dh, buf_addr);
+                         (long long)(yDest + dy_first), (long long)dw, (long long)out_h, buf_addr);
     (void)gdi32_syscall3(SYS_VIRTUAL_FREE, buf_addr, 0, (long long)GDI_MEM_RELEASE);
-    return SrcHeight;
+    return use_band ? out_h : SrcHeight;
+}
+
+__declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
+                                        INT SrcWidth, INT SrcHeight, const void* lpBits, const void* lpbmi, UINT iUsage,
+                                        DWORD rop)
+{
+    return gdi32_stretch_dibits_band(dc, xDest, yDest, DestWidth, DestHeight, xSrc, ySrc, SrcWidth, SrcHeight, 0u, 0u,
+                                     0, lpBits, lpbmi, iUsage, rop);
 }
 
 __declspec(dllexport) INT SetDIBitsToDevice(HDC dc, INT xDest, INT yDest, DWORD w, DWORD h, INT xSrc, INT ySrc,
                                             UINT StartScan, UINT cLines, const void* lpvBits, const void* lpbmi,
                                             UINT ColorUse)
 {
-    (void)StartScan;
-    if (cLines == 0)
+    if (cLines == 0u || w == 0u || h == 0u)
         return 0;
-    return StretchDIBits(dc, xDest, yDest, (INT)w, (INT)h, xSrc, ySrc, (INT)w, (INT)h, lpvBits, lpbmi, ColorUse,
-                         0x00CC0020u);
+    return gdi32_stretch_dibits_band(dc, xDest, yDest, (INT)w, (INT)h, xSrc, ySrc, (INT)w, (INT)h, StartScan, cLines, 1,
+                                     lpvBits, lpbmi, ColorUse, 0x00CC0020u);
 }
 
 __declspec(dllexport) HRGN CreatePolygonRgn(const void* pptl, INT cPoint, INT iMode)
@@ -3581,3 +5451,4 @@ __declspec(dllexport) HRGN CreatePolygonRgn(const void* pptl, INT cPoint, INT iM
     }
     return CreateRectRgn(min_x, min_y, max_x, max_y);
 }
+#endif /* !DUETOS_WAVE25_HOST_TEST */

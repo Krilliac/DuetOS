@@ -1,5 +1,6 @@
 #include "arch/x86_64/thermal.h"
 
+#include "acpi/acpi_power.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/cpu_sensor_math.h"
 #include "arch/x86_64/msr_safe.h"
@@ -17,16 +18,16 @@ namespace
 
 namespace csm = ::duetos::arch::cpu_sensor_math;
 
-constexpr u32 kMsrIa32ThermStatus = 0x19C;
-constexpr u32 kMsrTemperatureTarget = 0x1A2;
-constexpr u32 kMsrIa32PackageThermStatus = 0x1B1;
+constexpr u32 kMsrIa32ThermStatus = kMsrIntelThermStatus;
+constexpr u32 kMsrTemperatureTarget = kMsrIntelTempTarget;
+constexpr u32 kMsrIa32PackageThermStatus = kMsrIntelPkgThermStatus;
 
 // AMD SMN index/data pair in PCI config space on the root complex
 // (device 0:0.0), and the Zen reported-temperature register address
 // within the SMN aperture.
 constexpr u8 kSmnIndexReg = 0x60;
 constexpr u8 kSmnDataReg = 0x64;
-constexpr u32 kSmnZenReportedTemp = 0x00059800;
+constexpr u32 kSmnZenReportedTemp = kSmnZenCurTmpOffset;
 constexpr u16 kPciVendorAmd = 0x1022;
 
 // The SMN index/data pair is a two-step non-atomic sequence: write the
@@ -47,6 +48,7 @@ enum class Probe : u8
     None,
     IntelMsr,
     AmdSmn,
+    AcpiZone,
 };
 
 constinit Probe g_probe = Probe::Unresolved;
@@ -77,29 +79,36 @@ bool SmnRead32(u32 smn_addr, u32* out)
 /// Intel box under KVM wedged on a #GP.
 Probe ResolveProbe()
 {
-    if (!CpuHas(kCpuFeatMsr))
-        return Probe::None;
-
-    if (CpuVendorIsIntel())
+    if (CpuHas(kCpuFeatMsr))
     {
-        // Ask. A hypervisor that declines to expose IA32_THERM_STATUS
-        // answers with a #GP that ReadMsrSafe turns into `false`; a
-        // part that has it answers with the register.
-        u64 ts = 0;
-        if (ReadMsrSafe(kMsrIa32ThermStatus, &ts) && ts != 0)
-            return Probe::IntelMsr;
-        return Probe::None;
+        if (CpuVendorIsIntel() && IntelThermalFamilySupported(CpuInfoGet().family))
+        {
+            // Ask. A hypervisor that declines to expose IA32_THERM_STATUS
+            // answers with a #GP that ReadMsrSafe turns into `false`; a
+            // part that has it answers with a valid reading (bit 31).
+            u64 ts = 0;
+            u64 pkg = 0;
+            if ((ReadMsrSafe(kMsrIa32ThermStatus, &ts) && (ts & (1ULL << 31u)) != 0ULL) ||
+                (ReadMsrSafe(kMsrIa32PackageThermStatus, &pkg) && (pkg & (1ULL << 31u)) != 0ULL))
+            {
+                return Probe::IntelMsr;
+            }
+        }
+        else if (CpuVendorIsAmd() && csm::ZenFamilySupported(CpuInfoGet().family))
+        {
+            u32 raw = 0;
+            if (SmnRead32(kSmnZenReportedTemp, &raw) && raw != 0u)
+                return Probe::AmdSmn;
+        }
     }
 
-    if (CpuVendorIsAmd())
-    {
-        if (!csm::ZenFamilySupported(CpuInfoGet().family))
-            return Probe::None;
-        u32 raw = 0;
-        if (SmnRead32(kSmnZenReportedTemp, &raw) && raw != 0)
-            return Probe::AmdSmn;
-        return Probe::None;
-    }
+    // Read-only ACPI ThermalZone `_TMP` fallback for platforms whose CPU
+    // thermal MSR/SMN is unavailable or masked by firmware. On QEMU no
+    // `_TMP` exists so this cleanly returns Probe::None ("unsupported").
+    u32 dk = 0;
+    i32 mc = 0;
+    if (acpi::AcpiReadThermalZoneDeciK(&dk) && DecodeAcpiThermalZoneMilliC(dk, &mc))
+        return Probe::AcpiZone;
 
     return Probe::None;
 }
@@ -119,35 +128,39 @@ ThermalReading ReadIntel()
     // TJMax. Absent on some SKUs; the architectural default is 100 C.
     // Flagged so a caller can tell the measured limit from the
     // fallback rather than believing every part is a 100 C part.
-    u8 tj_max = 100;
     u64 tj = 0;
+    u8 tj_max = 100u;
     if (ReadMsrSafe(kMsrTemperatureTarget, &tj))
-    {
-        const u8 reported = u8((tj >> 16) & 0xFF);
-        if (reported != 0)
-        {
-            tj_max = reported;
-            r.tj_max_valid = true;
-        }
-    }
+        tj_max = DecodeIntelTjMax(tj, &r.tj_max_valid);
     r.tj_max_c = tj_max;
 
     u64 ts = 0;
-    if (ReadMsrSafe(kMsrIa32ThermStatus, &ts) && (ts & (1u << 31)) != 0)
+    if (ReadMsrSafe(kMsrIa32ThermStatus, &ts))
     {
-        r.core_valid = true;
-        const u8 dist = u8((ts >> 16) & 0x7F);
-        r.core_temp_c = (tj_max > dist) ? u8(tj_max - dist) : 0;
-        if ((ts & 1) != 0)
-            r.thermal_throttle_hit = true;
+        const IntelThermDecoded core = DecodeIntelThermStatus(ts, tj_max);
+        if (core.valid)
+        {
+            r.core_valid = true;
+            r.core_temp_c = core.temp_c;
+            r.raw_milli_c = static_cast<i32>(core.temp_c) * 1000;
+            if (core.throttling || core.critical)
+                r.thermal_throttle_hit = true;
+        }
     }
 
     u64 pkg = 0;
-    if (ReadMsrSafe(kMsrIa32PackageThermStatus, &pkg) && (pkg & (1u << 31)) != 0)
+    if (ReadMsrSafe(kMsrIa32PackageThermStatus, &pkg))
     {
-        r.package_valid = true;
-        const u8 dist = u8((pkg >> 16) & 0x7F);
-        r.package_temp_c = (tj_max > dist) ? u8(tj_max - dist) : 0;
+        const IntelThermDecoded pack = DecodeIntelThermStatus(pkg, tj_max);
+        if (pack.valid)
+        {
+            r.package_valid = true;
+            r.package_temp_c = pack.temp_c;
+            if (!r.core_valid)
+                r.raw_milli_c = static_cast<i32>(pack.temp_c) * 1000;
+            if (pack.throttling || pack.critical)
+                r.thermal_throttle_hit = true;
+        }
     }
 
     r.valid = r.core_valid || r.package_valid;
@@ -163,15 +176,56 @@ ThermalReading ReadAmd()
     if (!SmnRead32(kSmnZenReportedTemp, &raw))
         return r;
 
+    const i32 tctl_mc = csm::ZenTempMilliC(raw);
     r.core_valid = true;
-    r.core_temp_c = csm::MilliCToWholeC(csm::ZenTempMilliC(raw));
+    r.core_temp_c = csm::MilliCToWholeC(tctl_mc);
+    r.raw_milli_c = tctl_mc;
     r.valid = true;
 
-    // GAP: no package figure and no junction limit on this path — the
-    // Zen SMN register carries neither, and the per-CCD sensors sit at
-    // different SMN addresses that vary by family and model. Revisit
-    // when a multi-CCD part is under test. `tj_max_valid` stays false
-    // so callers render the limit as unknown rather than as 0 C.
+    // Read-only Zen per-CCD `THM_DIE_TEMP` SMN offsets (Zen 2/3 0x00059954+4*i,
+    // Zen 4/5 0x00059B08+4*i). Populate `ccd_temp_c[]` and surface the hottest
+    // active CCD as `package_temp_c` when at least one CCD reports valid.
+    const CpuInfo& ci = CpuInfoGet();
+    u8 max_ccd_c = 0u;
+    for (u32 ccd = 0u; ccd < kThermalMaxCcds; ++ccd)
+    {
+        const u32 smn_off = ZenCcdTempSmnOffset(ci.family, ci.model, ccd);
+        if (smn_off == 0u)
+            break;
+        u32 ccd_raw = 0;
+        i32 ccd_mc = 0;
+        if (!SmnRead32(smn_off, &ccd_raw))
+            continue;
+        if (!DecodeZenCcdTempMilliC(ccd_raw, &ccd_mc))
+            continue;
+        const u8 ccd_c = csm::MilliCToWholeC(ccd_mc);
+        r.ccd_temp_c[r.ccd_count++] = ccd_c;
+        if (!r.package_valid || ccd_c > max_ccd_c)
+        {
+            max_ccd_c = ccd_c;
+            r.package_valid = true;
+            r.package_temp_c = max_ccd_c;
+        }
+    }
+
+    // `tj_max_valid` stays false on AMD SMN so callers render the junction
+    // limit as unknown rather than fabricating a 100 C default.
+    return r;
+}
+
+ThermalReading ReadAcpiZone()
+{
+    ThermalReading r = {};
+    u32 dk = 0;
+    i32 mc = 0;
+    if (!acpi::AcpiReadThermalZoneDeciK(&dk) || !DecodeAcpiThermalZoneMilliC(dk, &mc))
+        return r;
+
+    r.valid = true;
+    r.source = ThermalSource::AcpiZone;
+    r.core_valid = true;
+    r.core_temp_c = csm::MilliCToWholeC(mc);
+    r.raw_milli_c = mc;
     return r;
 }
 
@@ -183,6 +237,8 @@ const char* SourceName(ThermalSource s)
         return "intel-msr";
     case ThermalSource::AmdSmn:
         return "amd-smn";
+    case ThermalSource::AcpiZone:
+        return "acpi-tz";
     case ThermalSource::None:
         break;
     }
@@ -201,6 +257,9 @@ ThermalReading ThermalRead()
         break;
     case Probe::AmdSmn:
         r = ReadAmd();
+        break;
+    case Probe::AcpiZone:
+        r = ReadAcpiZone();
         break;
     case Probe::None:
     case Probe::Unresolved:
@@ -269,6 +328,11 @@ void ThermalProbe()
     {
         SerialWrite("unknown");
     }
+    if (r.ccd_count > 0u)
+    {
+        SerialWrite(" ccds=");
+        SerialWriteHex(r.ccd_count);
+    }
     SerialWrite(r.thermal_throttle_hit ? " throttle=HIT\n" : " throttle=clear\n");
 }
 
@@ -289,8 +353,20 @@ void ThermalSelfTest()
     // Pre-Zen and post-Zen5 families must report unsupported.
     if (csm::ZenFamilySupported(0x15) || csm::ZenFamilySupported(0x06))
         PanicWithValue("arch/thermal", "non-Zen family reported as supported", 4);
-    if (!csm::ZenFamilySupported(0x19))
-        PanicWithValue("arch/thermal", "Zen3/4 family reported as unsupported", 5);
+    if (!csm::ZenFamilySupported(0x19) || !csm::ZenFamilySupported(0x1A))
+        PanicWithValue("arch/thermal", "Zen4/5 family reported as unsupported", 5);
+    // Zen 4/5 CCD THM_DIE_TEMP offset + valid-bit decode: 0xB18 = valid | 792 -> 50 C.
+    if (ZenCcdTempSmnOffset(0x1Au, 0x44u, 0u) != kSmnZen45CcdTempBase)
+        PanicWithValue("arch/thermal", "Zen5 CCD0 SMN offset mismatch", 6);
+    i32 ccd_mc = 0;
+    if (!DecodeZenCcdTempMilliC(0x00000B18u, &ccd_mc) || ccd_mc != 50000)
+        PanicWithValue("arch/thermal", "Zen CCD decode != 50000 mC", 7);
+    if (DecodeZenCcdTempMilliC(0x00000318u, &ccd_mc))
+        PanicWithValue("arch/thermal", "Zen CCD accepted invalid bit-11=0", 8);
+    // ACPI _TMP deci-Kelvin -> mC: 3182 dK = 45000 mC.
+    i32 acpi_mc = 0;
+    if (!DecodeAcpiThermalZoneMilliC(3182ULL, &acpi_mc) || acpi_mc != 45000)
+        PanicWithValue("arch/thermal", "ACPI _TMP deci-Kelvin decode mismatch", 9);
 
     // --- unsupported-vs-zero invariant on the live reading --------
     const ThermalReading r = ThermalRead();
@@ -302,13 +378,13 @@ void ThermalSelfTest()
     // `valid` flag is claiming more than the record carries.
     if (r.valid && !r.core_valid && !r.package_valid)
         PanicWithValue("arch/thermal", "valid reading with no populated figure", 0);
-    // The AMD path knows no junction limit; asserting it here stops a
-    // future edit from quietly reintroducing a 100 C default there.
-    if (r.source == ThermalSource::AmdSmn && r.tj_max_valid)
-        PanicWithValue("arch/thermal", "AMD path claimed a junction limit", r.tj_max_c);
+    // The AMD and ACPI paths know no junction limit; asserting it here stops
+    // a future edit from quietly reintroducing a 100 C default there.
+    if ((r.source == ThermalSource::AmdSmn || r.source == ThermalSource::AcpiZone) && r.tj_max_valid)
+        PanicWithValue("arch/thermal", "AMD/ACPI path claimed a junction limit", r.tj_max_c);
 
     SerialLineGuard guard;
-    SerialWrite("[thermal-selftest] PASS (Zen decode + unsupported-vs-zero; source=");
+    SerialWrite("[thermal-selftest] PASS (Zen4/5 + ACPI decode + unsupported-vs-zero; source=");
     SerialWrite(SourceName(r.source));
     SerialWrite(")\n");
 }

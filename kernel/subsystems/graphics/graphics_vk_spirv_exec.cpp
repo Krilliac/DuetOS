@@ -1,7 +1,12 @@
 #include "subsystems/graphics/graphics_vk_spirv.h"
 
+#include "mm/kheap.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
 #include "util/soft_float.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 // SampleImageRgba8 / QueryImageSize / SamplerAddressModeFor live
 // in `duetos::subsystems::graphics::internal` and are declared in
@@ -31,8 +36,9 @@
  * forbids shader recursion, so each function is live at most once on
  * the call stack — no explicit call-stack model is needed. Pointer
  * (inout) parameters bind by aliasing the argument's storage; an
- * OpAccessChain whose base is itself a pointer parameter is the one
- * remaining GAP (see BindParam).
+ * OpAccessChain whose base is itself a pointer parameter resolves through
+ * the parameter's packed storage/offset (DoAccessChain's IdKind::Param
+ * branch), so chained access into an inout struct parameter works.
  *
  * The interpreter has a per-shader instruction budget (`kStepBudget`)
  * to bound runaway loops. Exceeding the budget aborts execution
@@ -82,12 +88,22 @@ using ::duetos::core::Sf32;
 using ::duetos::core::Sf32FromBits;
 using ::duetos::core::Sf32ToBits;
 
-constexpr u32 kStepBudget = 32768; // max instructions per ExecuteEntryPoint call
+constexpr u32 kStepBudget = 32768; // max instructions per invocation
 constexpr u32 kSsaHeapBytes = 16384;
+constexpr u32 kMultiSsaHeapBytes = 4096;
 // Max native recursion depth of OpFunctionCall. Real shader call
 // graphs are shallow; this only bounds a malicious self-/mutually-
 // recursive module so it can't overflow the kernel stack.
 constexpr u32 kMaxCallDepth = 16;
+
+inline void MemoryBarrierFence()
+{
+#if defined(_MSC_VER)
+    _ReadWriteBarrier();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 
 // SPIR-V opcodes the executor switches on. Numbering = SPIRV-Headers.
 constexpr u16 kOpExtInst = 12;
@@ -172,11 +188,11 @@ constexpr u16 kOpSMod = 139;
 constexpr u16 kOpSRem = 138;
 constexpr u16 kOpFRem = 140;
 constexpr u16 kOpFMod = 141;
-// Derivative opcodes — meaningful only when a fragment shader runs
-// in 2x2-quad scope so finite differences can be measured between
-// neighbouring invocations. The serial interpreter executes one
-// invocation at a time, so the spec-correct "0" return is what we
-// have to give. GAP: real derivatives need 2x2-quad execution.
+// Derivative opcodes — in 2x2-quad mode (`ExecuteFragmentQuad`) these
+// synchronize all 4 lanes of the quad and compute true finite
+// differences across neighbor invocations on arbitrary computed values.
+// In single-invocation mode (`ExecuteEntryPoint`) they fall back to the
+// precomputed per-input-location analytic derivatives.
 constexpr u16 kOpDPdx = 207;
 constexpr u16 kOpDPdy = 208;
 constexpr u16 kOpFwidth = 209;
@@ -186,18 +202,19 @@ constexpr u16 kOpFwidthFine = 212;
 constexpr u16 kOpDPdxCoarse = 213;
 constexpr u16 kOpDPdyCoarse = 214;
 constexpr u16 kOpFwidthCoarse = 215;
-// Workgroup / memory barriers — serial interpreter has no parallel
-// execution so the spec-correct collapse is a no-op. GAP: real
-// barriers matter once the executor runs multiple invocations
-// concurrently per workgroup.
+// Workgroup / memory barriers — in cooperative compute workgroup
+// execution (`ExecuteComputeWorkgroup`), `OpControlBarrier` pauses each
+// invocation until every active invocation in the workgroup arrives,
+// then flushes shared/storage writes before releasing all lanes.
 constexpr u16 kOpControlBarrier = 224;
 constexpr u16 kOpMemoryBarrier = 225;
-// Atomic ops — serial interpreter has no contention so these
-// collapse to plain Load / Store / IAdd on the pointed-to scalar.
-// GAP: real atomicity matters once compute dispatch is parallel.
+// Atomic ops — execute read-modify-write directly against the resolved
+// memory cell in Workgroup / StorageBuffer / Uniform / Private / Function
+// storage.
 constexpr u16 kOpAtomicLoad = 227;
 constexpr u16 kOpAtomicStore = 228;
 constexpr u16 kOpAtomicExchange = 229;
+constexpr u16 kOpAtomicCompareExchange = 230;
 constexpr u16 kOpAtomicIIncrement = 232;
 constexpr u16 kOpAtomicIDecrement = 233;
 constexpr u16 kOpAtomicIAdd = 234;
@@ -240,49 +257,140 @@ constexpr u32 kGlslLength = 66;
 constexpr u32 kGlslCross = 68;
 constexpr u32 kGlslNormalize = 69;
 
-// Per-invocation SSA state. Stored on the stack of
-// `ExecuteEntryPoint`; the heap is a flat byte buffer indexed by
-// `ssa_offset[id]` for composite values; for scalar ids the
-// value fits in `ssa_value[id].bits`.
+// Per-invocation SSA state. All variable-sized arrays are carved from
+// a single `mm::KMalloc` arena (sized to `prog->id_bound`), keeping the
+// 16 KiB kernel stack and `.bss` free of 64 KiB allocations.
 struct ExecContext
 {
     Program* prog;
-    Value scalar[kMaxIds];
-    u32 composite_offset[kMaxIds];
-    u8 heap[kSsaHeapBytes];
+    u32 id_cap;
+    u32 heap_cap;
+    Value* scalar;
+    u32* composite_offset;
+    u8* heap;
     u32 heap_used;
-    u32 type_of[kMaxIds];         // type_id per result-id; cached at first def
-    u32 var_index[kMaxIds];       // 1-based Variable index for pointer results / params
-    u32 sampled_binding[kMaxIds]; // (set<<8)|binding|0x80000000 for UniformConstant loads
-    u32 input_loc[kMaxIds];       // 1-based Input location for OpDPdx/OpDPdy lookup
-    u32 prev_block_label;         // for Phi resolution
+    u32* type_of;         // type_id per result-id; cached at first def
+    u32* var_index;       // 1-based Variable index for pointer results / params
+    u32* sampled_binding; // (set<<8)|binding|0x80000000 for UniformConstant loads
+    u32* input_loc;       // 1-based Input location for single-lane OpDPdx/OpDPdy fallback
+    // Per-invocation storage overrides (non-null in multi-invocation
+    // compute workgroup or 2x2-quad fragment execution).
+    u8* input_override;
+    u32 input_override_cap;
+    u8* output_override;
+    u32 output_override_cap;
+    u8* private_override;
+    u32 private_override_cap;
+    u32 prev_block_label; // for Phi resolution
     u32 cur_block_label;
+    u32 cur_bb;
+    u32 cur_instr;
     u32 jump_target; // 0 = no jump
     bool returned;
-    // True iff the shader hit OpKill. Distinct from `returned`
-    // because the rasterizer needs to know whether the per-pixel
-    // colour write should be SKIPPED (kill) versus written normally
-    // (clean return). Sticky across function calls within a single
-    // ExecuteEntryPoint — once a fragment kills itself it stays
-    // killed for the rest of this invocation.
     bool killed;
+    bool failed;
+    bool cooperative_barrier;
+    bool paused_at_barrier;
+    bool quad_mode;
+    bool paused_at_deriv;
+    u16 paused_deriv_op;
+    u32 paused_deriv_tid;
+    u32 paused_deriv_rid;
+    u32 paused_deriv_src_id;
     u32 step_count;
-    // Set by OpReturnValue to the operand id of the returned value;
-    // read by an OpFunctionCall caller to copy the callee's result
-    // into the call's result id. Zero for void returns / no call in
-    // flight. A single slot suffices because ExecuteCallee saves and
-    // restores it around each nested call, so even a (bounded —
-    // see call_depth) recursive call graph never clobbers a caller's
-    // pending value.
     u32 return_value_id;
-    // Native recursion depth of the SPIR-V function-call interpreter.
-    // Vulkan forbids shader recursion, but an untrusted module can
-    // still encode a self-calling function; without this cap that
-    // recurses ExecuteCallee->ExecuteBlock->ExecuteCallee until the
-    // kernel stack overflows (the per-instruction kStepBudget bounds
-    // total work, NOT native stack depth). Capped in ExecuteCallee.
     u32 call_depth;
 };
+
+inline u64 AlignUp8(u64 n)
+{
+    return (n + 7u) & ~7ull;
+}
+
+// Allocate `count` ExecContext instances plus all of their SSA and
+// optional per-invocation storage arrays in one `mm::KMalloc` block.
+// Returns `nullptr` on OOM or invalid bounds; caller frees via
+// `mm::KFree(contexts)`.
+ExecContext* AllocExecContexts(Program* prog, u32 count, u32 heap_cap, bool need_input_override,
+                               bool need_output_override, bool need_private_override)
+{
+    if (prog == nullptr || count == 0)
+        return nullptr;
+    u32 id_cap = prog->id_bound;
+    if (id_cap == 0)
+        id_cap = 1;
+    if (id_cap > kMaxIds)
+        id_cap = kMaxIds;
+
+    const u32 in_bytes = need_input_override ? (prog->input.used > 0 ? prog->input.used : 4u) : 0u;
+    const u32 out_bytes = need_output_override ? (prog->output.used > 0 ? prog->output.used : 4u) : 0u;
+    const u32 priv_bytes =
+        need_private_override ? (prog->private_storage.used > 0 ? prog->private_storage.used : 4u) : 0u;
+
+    const u64 hdr_bytes = AlignUp8(static_cast<u64>(count) * sizeof(ExecContext));
+    const u64 scalar_bytes = AlignUp8(static_cast<u64>(id_cap) * sizeof(Value));
+    const u64 u32_arr_bytes = AlignUp8(static_cast<u64>(id_cap) * sizeof(u32));
+    const u64 heap_aligned = AlignUp8(heap_cap);
+    const u64 in_aligned = AlignUp8(in_bytes);
+    const u64 out_aligned = AlignUp8(out_bytes);
+    const u64 priv_aligned = AlignUp8(priv_bytes);
+    // 5 u32 arrays: composite_offset, type_of, var_index, sampled_binding, input_loc
+    const u64 per_ctx = scalar_bytes + 5u * u32_arr_bytes + heap_aligned + in_aligned + out_aligned + priv_aligned;
+    const u64 total_bytes = hdr_bytes + static_cast<u64>(count) * per_ctx;
+    constexpr u64 kMaxArenaBytes = 16ull * 1024u * 1024u;
+    if (total_bytes == 0 || total_bytes > kMaxArenaBytes)
+        return nullptr;
+
+    void* raw = ::duetos::mm::KMalloc(total_bytes);
+    if (raw == nullptr)
+        return nullptr;
+    auto* bytes = static_cast<u8*>(raw);
+    for (u64 i = 0; i < total_bytes; ++i)
+        bytes[i] = 0u;
+
+    auto* ctxs = reinterpret_cast<ExecContext*>(bytes);
+    u8* cursor = bytes + hdr_bytes;
+    for (u32 c = 0; c < count; ++c)
+    {
+        ExecContext& ec = ctxs[c];
+        ec.prog = prog;
+        ec.id_cap = id_cap;
+        ec.heap_cap = heap_cap;
+        ec.scalar = reinterpret_cast<Value*>(cursor);
+        cursor += scalar_bytes;
+        ec.composite_offset = reinterpret_cast<u32*>(cursor);
+        cursor += u32_arr_bytes;
+        ec.type_of = reinterpret_cast<u32*>(cursor);
+        cursor += u32_arr_bytes;
+        ec.var_index = reinterpret_cast<u32*>(cursor);
+        cursor += u32_arr_bytes;
+        ec.sampled_binding = reinterpret_cast<u32*>(cursor);
+        cursor += u32_arr_bytes;
+        ec.input_loc = reinterpret_cast<u32*>(cursor);
+        cursor += u32_arr_bytes;
+        ec.heap = cursor;
+        cursor += heap_aligned;
+        if (in_bytes > 0)
+        {
+            ec.input_override = cursor;
+            ec.input_override_cap = in_bytes;
+            cursor += in_aligned;
+        }
+        if (out_bytes > 0)
+        {
+            ec.output_override = cursor;
+            ec.output_override_cap = out_bytes;
+            cursor += out_aligned;
+        }
+        if (priv_bytes > 0)
+        {
+            ec.private_override = cursor;
+            ec.private_override_cap = priv_bytes;
+            cursor += priv_aligned;
+        }
+    }
+    return ctxs;
+}
 
 const TypeRecord* TypeOf(const Program* p, u32 type_id)
 {
@@ -378,17 +486,21 @@ u32 TypeByteSize(const Program* p, u32 type_id, u32 depth = 0)
 
 bool AllocComposite(ExecContext& ec, u32 id, u32 type_id, u32* out_offset, u32* out_count)
 {
-    // `id` is a SPIR-V result id taken raw from the untrusted module
-    // (the parser does not clamp it). Bound it before indexing the
-    // fixed [kMaxIds] tables — an out-of-range id is a guest-driven
-    // OOB write into the static ExecContext otherwise.
-    if (id == 0 || id >= kMaxIds)
+    if (id == 0 || id >= ec.id_cap)
         return false;
     const u32 n = ComponentCount(ec.prog, type_id);
     if (n == 0)
         return false;
+    // Reuse the existing SSA composite slot when a loop re-executes the same
+    // defining instruction, preventing per-iteration heap exhaustion.
+    if (ec.composite_offset[id] != 0u && ec.type_of[id] == type_id && ec.prog->id_kinds[id] != IdKind::Param)
+    {
+        *out_offset = ec.composite_offset[id] - 1u;
+        *out_count = n;
+        return true;
+    }
     const u32 bytes = n * 4u;
-    if (ec.heap_used + bytes > kSsaHeapBytes)
+    if (bytes > ec.heap_cap || ec.heap_used > ec.heap_cap - bytes)
         return false;
     *out_offset = ec.heap_used;
     *out_count = n;
@@ -400,7 +512,7 @@ bool AllocComposite(ExecContext& ec, u32 id, u32 type_id, u32* out_offset, u32* 
 
 bool IsComposite(const ExecContext& ec, u32 id)
 {
-    if (id == 0 || id >= kMaxIds)
+    if (id == 0 || id >= ec.id_cap)
         return false;
     return ec.composite_offset[id] != 0u;
 }
@@ -423,9 +535,7 @@ const u32* CompositeDataC(const ExecContext& ec, u32 id)
 
 void SetScalar(ExecContext& ec, u32 id, u32 type_id, u32 bits)
 {
-    // `id` is a guest-supplied result/pointer id; reject out-of-range
-    // before writing the [kMaxIds] tables (see AllocComposite).
-    if (id == 0 || id >= kMaxIds)
+    if (id == 0 || id >= ec.id_cap)
         return;
     ec.scalar[id].bits = bits;
     ec.composite_offset[id] = 0u;
@@ -434,7 +544,7 @@ void SetScalar(ExecContext& ec, u32 id, u32 type_id, u32 bits)
 
 u32 GetScalarBits(const ExecContext& ec, u32 id)
 {
-    if (id == 0 || id >= kMaxIds)
+    if (id == 0 || id >= ec.id_cap)
         return 0;
     if (ec.prog->id_kinds[id] == IdKind::Constant)
         return ec.prog->constants[ec.prog->id_to_index[id]].components[0].bits;
@@ -447,7 +557,7 @@ u32 GetScalarBits(const ExecContext& ec, u32 id)
 // or vector operands uniformly.
 u32 LoadOperandComponents(const ExecContext& ec, u32 id, u32* out, u32 cap)
 {
-    if (id == 0 || id >= kMaxIds || cap == 0)
+    if (id == 0 || id >= ec.id_cap || cap == 0)
         return 0;
     if (ec.prog->id_kinds[id] == IdKind::Constant)
     {
@@ -511,16 +621,21 @@ void DoBinaryIntOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_id
         switch (op)
         {
         case kOpIAdd:
-            r[i] = static_cast<u32>(ai + bi);
+            r[i] = a[i] + b[i];
             break;
         case kOpISub:
-            r[i] = static_cast<u32>(ai - bi);
+            r[i] = a[i] - b[i];
             break;
         case kOpIMul:
-            r[i] = static_cast<u32>(ai * bi);
+            r[i] = a[i] * b[i];
             break;
         case kOpSDiv:
-            r[i] = (bi == 0) ? 0u : static_cast<u32>(ai / bi);
+            if (bi == 0)
+                r[i] = 0u;
+            else if (a[i] == 0x80000000u && bi == -1)
+                r[i] = 0x80000000u;
+            else
+                r[i] = static_cast<u32>(ai / bi);
             break;
         case kOpUDiv:
             r[i] = (b[i] == 0) ? 0u : (a[i] / b[i]);
@@ -530,7 +645,7 @@ void DoBinaryIntOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_id
             break;
         case kOpSMod:
         {
-            if (bi == 0)
+            if (bi == 0 || (a[i] == 0x80000000u && bi == -1))
             {
                 r[i] = 0;
                 break;
@@ -542,10 +657,13 @@ void DoBinaryIntOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_id
             break;
         }
         case kOpSRem:
-            r[i] = (bi == 0) ? 0u : static_cast<u32>(ai % bi); // C remainder semantics
+            if (bi == 0 || (a[i] == 0x80000000u && bi == -1))
+                r[i] = 0u;
+            else
+                r[i] = static_cast<u32>(ai % bi); // C remainder semantics
             break;
         case kOpSNegate:
-            r[i] = static_cast<u32>(-ai);
+            r[i] = 0u - a[i];
             break;
         case kOpNot:
             r[i] = ~a[i];
@@ -697,155 +815,239 @@ void DoBinaryFloatOp(ExecContext& ec, u16 op, u32 type_id, u32 result_id, u32 a_
     StoreResultComponents(ec, result_id, type_id, r, n);
 }
 
-void DoLoad(ExecContext& ec, u32 type_id, u32 result_id, u32 ptr_id)
+constexpr u32 kInvalidPtrOffset = 0x00FFFFFFu;
+constexpr u32 kSampledBindingValidBit = 0x80000000u;
+constexpr u32 kSampledBindingInvalidBit = 0x40000000u;
+
+bool DecodeSampledBinding(const ExecContext& ec, u32 id, u32* dset_out, u32* dbind_out)
 {
-    // `ptr_id` is a raw operand from the untrusted module; bound it
-    // before indexing p->id_kinds[kMaxIds].
-    if (ptr_id == 0 || ptr_id >= kMaxIds)
-        return;
-    // Pointer is either an OpVariable id (direct), a Param aliasing a
-    // pointer argument, or an OpAccessChain result.
-    const Program* p = ec.prog;
-    u32 src_bytes_offset = 0;
-    u32 src_limit = kMaxStorageBytes;
-    const u8* src_base = nullptr;
-    StorageClass sc = StorageClass::Private;
-    u32 var_plus1 = 0;
+    if (id < ec.id_cap && (ec.sampled_binding[id] & kSampledBindingValidBit) != 0u)
+    {
+        if ((ec.sampled_binding[id] & kSampledBindingInvalidBit) != 0u)
+            return false;
+        *dset_out = (ec.sampled_binding[id] >> 8) & 0xFFu;
+        *dbind_out = ec.sampled_binding[id] & 0xFFu;
+        return true;
+    }
+    *dset_out = 0u;
+    *dbind_out = 0u;
+    return true;
+}
+
+struct ResolvedPtr
+{
+    const u8* read_ptr;
+    u8* write_ptr;
+    u32 avail_bytes;
+    StorageClass sc;
+    u32 var_plus1;
+};
+
+ResolvedPtr ResolvePointer(ExecContext& ec, u32 ptr_id)
+{
+    ResolvedPtr res{};
+    if (ptr_id == 0 || ptr_id >= ec.id_cap)
+        return res;
+    Program* p = ec.prog;
+    u32 byte_offset = 0;
     if (p->id_kinds[ptr_id] == IdKind::Variable)
     {
-        var_plus1 = p->id_to_index[ptr_id] + 1u;
+        res.var_plus1 = p->id_to_index[ptr_id] + 1u;
         const VariableRecord& v = p->variables[p->id_to_index[ptr_id]];
-        sc = v.storage;
-        src_bytes_offset = v.storage_offset;
+        res.sc = v.storage;
+        byte_offset = v.storage_offset;
     }
     else
     {
-        var_plus1 = ec.var_index[ptr_id];
+        res.var_plus1 = ec.var_index[ptr_id];
         const u32 packed = ec.scalar[ptr_id].bits;
-        sc = static_cast<StorageClass>((packed >> 24) & 0xFFu);
-        src_bytes_offset = packed & 0x00FFFFFFu;
+        res.sc = static_cast<StorageClass>((packed >> 24) & 0xFFu);
+        byte_offset = packed & 0x00FFFFFFu;
+        if (byte_offset == kInvalidPtrOffset)
+            return res;
     }
-    switch (sc)
+
+    const u8* ro_base = nullptr;
+    u8* rw_base = nullptr;
+    u32 limit = kMaxStorageBytes;
+    switch (res.sc)
     {
     case StorageClass::Input:
-        src_base = p->input.bytes;
-        if (var_plus1 != 0 && result_id != 0 && result_id < kMaxIds)
+        if (ec.input_override != nullptr)
         {
-            const VariableRecord& v = p->variables[var_plus1 - 1u];
-            if (v.location < Program::kMaxInputLocations)
-                ec.input_loc[result_id] = v.location + 1u;
+            ro_base = ec.input_override;
+            rw_base = ec.input_override;
+            limit = ec.input_override_cap;
+        }
+        else
+        {
+            ro_base = p->input.bytes;
+            rw_base = p->input.bytes;
         }
         break;
     case StorageClass::Output:
-        src_base = p->output.bytes;
+        if (ec.output_override != nullptr)
+        {
+            ro_base = ec.output_override;
+            rw_base = ec.output_override;
+            limit = ec.output_override_cap;
+        }
+        else
+        {
+            ro_base = p->output.bytes;
+            rw_base = p->output.bytes;
+        }
         break;
     case StorageClass::UniformConstant:
-        src_base = p->uniform_constant.bytes;
-        if (var_plus1 != 0 && result_id != 0 && result_id < kMaxIds)
+        ro_base = p->uniform_constant.bytes;
+        rw_base = p->uniform_constant.bytes;
+        break;
+    case StorageClass::Workgroup:
+        ro_base = p->workgroup.bytes;
+        rw_base = p->workgroup.bytes;
+        if (res.var_plus1 != 0)
         {
-            const VariableRecord& v = p->variables[var_plus1 - 1u];
-            const u32 dset = (v.descriptor_set == 0xFFFFFFFFu) ? 0u : v.descriptor_set;
-            const u32 dbind = (v.descriptor_binding == 0xFFFFFFFFu) ? 0u : v.descriptor_binding;
-            ec.sampled_binding[result_id] = (dset << 8) | (dbind & 0xFFu) | 0x80000000u;
+            const VariableRecord& v = p->variables[res.var_plus1 - 1u];
+            if (v.storage_offset > kMaxStorageBytes || v.byte_size > kMaxStorageBytes - v.storage_offset)
+                return res;
+            const u32 var_end = v.storage_offset + v.byte_size;
+            if (byte_offset < v.storage_offset || byte_offset >= var_end)
+                return res;
+            limit = var_end;
         }
         break;
     case StorageClass::Uniform:
-        src_base = p->uniform.bytes;
-        if (var_plus1 != 0)
+    case StorageClass::StorageBuffer:
+        if (res.sc == StorageClass::Uniform)
         {
-            const VariableRecord& v = p->variables[var_plus1 - 1u];
-            if (v.descriptor_set < Program::kMaxDescriptorSets && v.descriptor_binding < Program::kMaxBindingsPerSet &&
-                p->descriptor_data[v.descriptor_set][v.descriptor_binding] != nullptr)
+            ro_base = p->uniform.bytes;
+            rw_base = p->uniform.bytes;
+        }
+        if (res.var_plus1 != 0)
+        {
+            const VariableRecord& v = p->variables[res.var_plus1 - 1u];
+            const bool has_set = (v.descriptor_set != 0xFFFFFFFFu);
+            const bool has_bind = (v.descriptor_binding != 0xFFFFFFFFu);
+            if (has_set || has_bind)
             {
-                src_base = p->descriptor_data[v.descriptor_set][v.descriptor_binding];
-                src_limit = p->descriptor_data_size[v.descriptor_set][v.descriptor_binding];
+                const u32 dset = has_set ? v.descriptor_set : 0u;
+                const u32 dbind = has_bind ? v.descriptor_binding : 0u;
+                if (dset >= Program::kMaxDescriptorSets || dbind >= Program::kMaxBindingsPerSet)
+                {
+                    ro_base = nullptr;
+                    rw_base = nullptr;
+                    limit = 0u;
+                }
+                else if (p->descriptor_data[dset][dbind] != nullptr)
+                {
+                    // Descriptor buffers always start at offset 0 for this variable,
+                    // independent of its fallback offset inside p->uniform.bytes.
+                    if (byte_offset < v.storage_offset)
+                        return res;
+                    byte_offset -= v.storage_offset;
+                    ro_base = p->descriptor_data[dset][dbind];
+                    rw_base = p->descriptor_rw_data[dset][dbind];
+                    limit = p->descriptor_data_size[dset][dbind];
+                }
             }
         }
         break;
     case StorageClass::PushConstant:
-        src_base = p->push_constant.bytes;
+        ro_base = p->push_constant.bytes;
+        rw_base = p->push_constant.bytes;
         break;
+    case StorageClass::Private:
+    case StorageClass::Function:
     default:
-        src_base = p->private_storage.bytes;
+        if (ec.private_override != nullptr)
+        {
+            ro_base = ec.private_override;
+            rw_base = ec.private_override;
+            limit = ec.private_override_cap;
+        }
+        else
+        {
+            ro_base = p->private_storage.bytes;
+            rw_base = p->private_storage.bytes;
+        }
         break;
+    }
+
+    if (byte_offset >= limit)
+        return res;
+    res.avail_bytes = limit - byte_offset;
+    if (ro_base != nullptr)
+        res.read_ptr = ro_base + byte_offset;
+    if (rw_base != nullptr)
+        res.write_ptr = rw_base + byte_offset;
+    return res;
+}
+
+inline u32 ReadLeU32(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
+}
+
+inline void WriteLeU32(u8* p, u32 v)
+{
+    p[0] = static_cast<u8>(v & 0xFFu);
+    p[1] = static_cast<u8>((v >> 8) & 0xFFu);
+    p[2] = static_cast<u8>((v >> 16) & 0xFFu);
+    p[3] = static_cast<u8>((v >> 24) & 0xFFu);
+}
+
+void DoLoad(ExecContext& ec, u32 type_id, u32 result_id, u32 ptr_id)
+{
+    if (ptr_id == 0 || ptr_id >= ec.id_cap)
+        return;
+    const Program* p = ec.prog;
+    const ResolvedPtr rp = ResolvePointer(ec, ptr_id);
+    if (result_id != 0 && result_id < ec.id_cap && rp.var_plus1 != 0)
+    {
+        const VariableRecord& v = p->variables[rp.var_plus1 - 1u];
+        if (rp.sc == StorageClass::Input && v.location < Program::kMaxInputLocations)
+            ec.input_loc[result_id] = v.location + 1u;
+        else if (rp.sc == StorageClass::UniformConstant)
+        {
+            const u32 dset = (v.descriptor_set == 0xFFFFFFFFu) ? 0u : v.descriptor_set;
+            const u32 dbind = (v.descriptor_binding == 0xFFFFFFFFu) ? 0u : v.descriptor_binding;
+            if (dset < Program::kMaxDescriptorSets && dbind < Program::kMaxBindingsPerSet)
+                ec.sampled_binding[result_id] = (dset << 8) | dbind | kSampledBindingValidBit;
+            else
+                ec.sampled_binding[result_id] = kSampledBindingValidBit | kSampledBindingInvalidBit;
+        }
     }
     const u32 n = ComponentCount(p, type_id);
     u32 buf[16]{};
-    for (u32 i = 0; i < n && i < 16; ++i)
+    if (rp.read_ptr != nullptr)
     {
-        const u32 b = src_bytes_offset + i * 4u;
-        if (b + 4u > src_limit)
-            break;
-        buf[i] = (static_cast<u32>(src_base[b]) | (static_cast<u32>(src_base[b + 1]) << 8) |
-                  (static_cast<u32>(src_base[b + 2]) << 16) | (static_cast<u32>(src_base[b + 3]) << 24));
+        for (u32 i = 0; i < n && i < 16; ++i)
+        {
+            const u32 b = i * 4u;
+            if (b + 4u > rp.avail_bytes)
+                break;
+            buf[i] = ReadLeU32(rp.read_ptr + b);
+        }
     }
     StoreResultComponents(ec, result_id, type_id, buf, n);
 }
 
 void DoStore(ExecContext& ec, u32 ptr_id, u32 value_id)
 {
-    // `ptr_id` is a raw operand from the untrusted module; bound it
-    // before indexing p->id_kinds[kMaxIds].
-    if (ptr_id == 0 || ptr_id >= kMaxIds)
+    if (ptr_id == 0 || ptr_id >= ec.id_cap)
         return;
-    Program* p = ec.prog;
-    u32 dst_bytes_offset = 0;
-    u8* dst_base = nullptr;
-    if (p->id_kinds[ptr_id] == IdKind::Variable)
-    {
-        VariableRecord& v = p->variables[p->id_to_index[ptr_id]];
-        switch (v.storage)
-        {
-        case StorageClass::Input:
-            dst_base = p->input.bytes;
-            break;
-        case StorageClass::Output:
-            dst_base = p->output.bytes;
-            break;
-        case StorageClass::UniformConstant:
-            dst_base = p->uniform_constant.bytes;
-            break;
-        case StorageClass::Uniform:
-            dst_base = p->uniform.bytes;
-            break;
-        case StorageClass::PushConstant:
-            dst_base = p->push_constant.bytes;
-            break;
-        default:
-            dst_base = p->private_storage.bytes;
-            break;
-        }
-        dst_bytes_offset = v.storage_offset;
-    }
-    else
-    {
-        const u32 packed = ec.scalar[ptr_id].bits;
-        const u32 sc = (packed >> 24) & 0xFFu;
-        dst_bytes_offset = packed & 0x00FFFFFFu;
-        switch (static_cast<StorageClass>(sc))
-        {
-        case StorageClass::Input:
-            dst_base = p->input.bytes;
-            break;
-        case StorageClass::Output:
-            dst_base = p->output.bytes;
-            break;
-        default:
-            dst_base = p->private_storage.bytes;
-            break;
-        }
-    }
+    const ResolvedPtr rp = ResolvePointer(ec, ptr_id);
+    if (rp.write_ptr == nullptr)
+        return;
     u32 buf[16]{};
     const u32 n = LoadOperandComponents(ec, value_id, buf, 16);
     for (u32 i = 0; i < n; ++i)
     {
-        const u32 b = dst_bytes_offset + i * 4u;
-        if (b + 4u > kMaxStorageBytes)
+        const u32 b = i * 4u;
+        if (b + 4u > rp.avail_bytes)
             break;
-        dst_base[b + 0] = static_cast<u8>(buf[i] & 0xFFu);
-        dst_base[b + 1] = static_cast<u8>((buf[i] >> 8) & 0xFFu);
-        dst_base[b + 2] = static_cast<u8>((buf[i] >> 16) & 0xFFu);
-        dst_base[b + 3] = static_cast<u8>((buf[i] >> 24) & 0xFFu);
+        WriteLeU32(rp.write_ptr + b, buf[i]);
     }
 }
 
@@ -853,13 +1055,26 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
 {
     // Resolve a pointer (OpVariable, OpFunctionParameter, or prior
     // OpAccessChain result) + chain of index ids into (storage<<24 | offset).
+    // Any out-of-bounds index or offset overflow encodes `kInvalidPtrOffset`
+    // so subsequent loads return 0 and stores are dropped instead of aliasing
+    // offset 0.
     Program* p = ec.prog;
-    if (base_ptr_id == 0 || base_ptr_id >= kMaxIds)
-        return;
     StorageClass base_storage = StorageClass::Private;
+    u32 var_plus1 = 0;
+    auto store_invalid = [&]()
+    {
+        const u32 packed = (static_cast<u32>(base_storage) << 24) | kInvalidPtrOffset;
+        SetScalar(ec, result_id, type_id, packed);
+        if (result_id != 0 && result_id < ec.id_cap)
+            ec.var_index[result_id] = var_plus1;
+    };
+    if (base_ptr_id == 0 || base_ptr_id >= ec.id_cap)
+    {
+        store_invalid();
+        return;
+    }
     u32 offset = 0;
     u32 cur_type_id = 0;
-    u32 var_plus1 = 0;
     if (p->id_kinds[base_ptr_id] == IdKind::Variable)
     {
         var_plus1 = p->id_to_index[base_ptr_id] + 1u;
@@ -876,63 +1091,108 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
         base_storage = static_cast<StorageClass>((packed_base >> 24) & 0xFFu);
         offset = packed_base & 0x00FFFFFFu;
         cur_type_id = ec.type_of[base_ptr_id];
+        if (offset == kInvalidPtrOffset)
+        {
+            store_invalid();
+            return;
+        }
     }
     else
     {
+        store_invalid();
         return;
     }
     // Strip the outer Pointer.
     if (const TypeRecord* tr = TypeOf(p, cur_type_id); tr != nullptr && tr->kind == TypeKind::Pointer)
         cur_type_id = tr->component_id;
+    u64 offset64 = offset;
     for (u32 k = 0; k < idx_count; ++k)
     {
         const TypeRecord* ct = TypeOf(p, cur_type_id);
         if (ct == nullptr)
-            break;
+        {
+            store_invalid();
+            return;
+        }
         const u32 idx_id = idx_ids[k];
         u32 idx = 0;
         if (idx_id < kMaxIds && p->id_kinds[idx_id] == IdKind::Constant)
             idx = p->constants[p->id_to_index[idx_id]].components[0].bits;
-        else if (idx_id < kMaxIds)
+        else if (idx_id < ec.id_cap)
             idx = ec.scalar[idx_id].bits;
         switch (ct->kind)
         {
         case TypeKind::Struct:
         {
             if (idx >= ct->member_count)
+            {
+                store_invalid();
                 return;
-            offset += ct->member_offsets[idx];
+            }
+            u64 moff = ct->member_offsets[idx];
+            if (idx > 0 && moff == 0)
+            {
+                for (u32 m = 0; m < idx; ++m)
+                    moff += TypeByteSize(p, ct->members[m]);
+            }
+            offset64 += moff;
             cur_type_id = ct->members[idx];
             break;
         }
         case TypeKind::Vector:
         {
-            offset += idx * 4u; // 32-bit components
+            if (idx >= ct->component_count)
+            {
+                store_invalid();
+                return;
+            }
+            offset64 += static_cast<u64>(idx) * 4u; // 32-bit components
             cur_type_id = ct->component_id;
             break;
         }
         case TypeKind::Array:
         {
-            const u32 elem_stride = (ct->array_stride != 0) ? ct->array_stride : TypeByteSize(p, ct->component_id);
-            offset += idx * elem_stride;
+            if (!ct->is_runtime_array && idx >= ct->component_count)
+            {
+                store_invalid();
+                return;
+            }
+            const u64 elem_stride = (ct->array_stride != 0) ? ct->array_stride : TypeByteSize(p, ct->component_id);
+            if (elem_stride == 0u || static_cast<u64>(idx) > kInvalidPtrOffset / elem_stride)
+            {
+                store_invalid();
+                return;
+            }
+            offset64 += static_cast<u64>(idx) * elem_stride;
             cur_type_id = ct->component_id;
             break;
         }
         case TypeKind::Matrix:
         {
+            if (idx >= ct->component_count)
+            {
+                store_invalid();
+                return;
+            }
             const TypeRecord* col = TypeOf(p, ct->component_id);
-            const u32 col_size = (col != nullptr) ? col->component_count * 4u : 16u;
-            offset += idx * col_size;
+            const u64 col_size = (col != nullptr) ? static_cast<u64>(col->component_count) * 4u : 16u;
+            offset64 += static_cast<u64>(idx) * col_size;
             cur_type_id = ct->component_id;
             break;
         }
         default:
+            store_invalid();
+            return;
+        }
+        if (offset64 >= kInvalidPtrOffset)
+        {
+            store_invalid();
             return;
         }
     }
-    const u32 packed = (static_cast<u32>(base_storage) << 24) | (offset & 0x00FFFFFFu);
+    const u32 packed = (static_cast<u32>(base_storage) << 24) | static_cast<u32>(offset64);
     SetScalar(ec, result_id, type_id, packed);
-    if (result_id != 0 && result_id < kMaxIds)
+    if (result_id != 0 && result_id < ec.id_cap)
         ec.var_index[result_id] = var_plus1;
 }
 
@@ -985,7 +1245,7 @@ void DoVectorShuffle(ExecContext& ec, u32 type_id, u32 result_id, u32 v1_id, u32
             r[i] = b[idx - n1];
     }
     StoreResultComponents(ec, result_id, type_id, r, n);
-    if (result_id != 0 && result_id < kMaxIds && v1_id < kMaxIds && ec.input_loc[v1_id] != 0)
+    if (result_id != 0 && result_id < ec.id_cap && v1_id < ec.id_cap && ec.input_loc[v1_id] != 0)
     {
         bool only_v1 = (v2_id == v1_id);
         if (!only_v1)
@@ -1077,10 +1337,7 @@ void DoExtInst(ExecContext& ec, u32 type_id, u32 result_id, u32 sub_op, const u3
         break;
     case kGlslSAbs:
         for (u32 i = 0; i < n; ++i)
-        {
-            const i32 v = static_cast<i32>(a[i]);
-            r[i] = static_cast<u32>(v < 0 ? -v : v);
-        }
+            r[i] = ((a[i] & 0x80000000u) != 0u) ? (0u - a[i]) : a[i];
         StoreResultComponents(ec, result_id, type_id, r, n);
         break;
     case kGlslFloor:
@@ -1220,7 +1477,7 @@ u32 ExecuteCallee(ExecContext& ec, u32 fn_id);
 void BindParam(ExecContext& ec, u32 param_id, u32 arg_id)
 {
     const Program* p = ec.prog;
-    if (param_id == 0 || param_id >= kMaxIds || arg_id == 0 || arg_id >= kMaxIds)
+    if (param_id == 0 || param_id >= ec.id_cap || arg_id == 0 || arg_id >= ec.id_cap)
         return;
     if (p->id_kinds[arg_id] == IdKind::Variable)
     {
@@ -1228,10 +1485,9 @@ void BindParam(ExecContext& ec, u32 param_id, u32 arg_id)
         // packed (storage_class<<24 | byte_offset) encoding that DoLoad /
         // DoStore expect for a non-Variable pointer id, so reads and
         // writes through the (IdKind::Param) parameter resolve to the
-        // variable's storage. GAP: an OpAccessChain whose base is a
-        // pointer parameter still needs the base to be a Variable
-        // (DoAccessChain), so chained access through an inout struct
-        // parameter is not yet resolved — rare outside hand-written GLSL.
+        // variable's storage. An OpAccessChain whose base is such a
+        // parameter is handled by DoAccessChain's IdKind::Param branch,
+        // which reads the packed storage/offset and pointee type set here.
         const VariableRecord& v = p->variables[p->id_to_index[arg_id]];
         const u32 packed = (static_cast<u32>(v.storage) << 24) | (v.storage_offset & 0x00FFFFFFu);
         ec.scalar[param_id].bits = packed;
@@ -1282,16 +1538,17 @@ void CopyValueId(ExecContext& ec, u32 dst_id, u32 dst_type_id, u32 src_id)
     StoreResultComponents(ec, dst_id, dst_type_id, buf, n);
 }
 
-void ExecuteBlock(ExecContext& ec, u32 block_index)
+void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
 {
     const Program* p = ec.prog;
     const BasicBlockRecord& bb = p->blocks[block_index];
     ec.cur_block_label = bb.label_id;
-    for (u32 i = bb.instr_begin; i < bb.instr_end; ++i)
+    for (u32 i = start_instr; i < bb.instr_end; ++i)
     {
         if (++ec.step_count > kStepBudget)
         {
             ++::duetos::subsystems::graphics::internal::g_spirv_step_budget_exhausted;
+            ec.failed = true;
             ec.returned = true;
             ec.jump_target = 0;
             return;
@@ -1503,24 +1760,30 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
             break;
         case kOpSampledImage:
             // Combines a SampledImage from an Image + Sampler.
-            // Operands: (T, R, image, sampler). v0 just records
-            // the image id as the result — the executor's sample
-            // path looks at the texture-side bits.
+            // Operands: (T, R, image, sampler). Propagate the image's
+            // descriptor binding so OpImageSample* resolves the right
+            // (set, binding) slot cleanly.
             if (wc >= 4)
+            {
                 SetScalar(ec, rid, tid, w[3]);
+                if (rid != 0 && rid < ec.id_cap && w[3] < ec.id_cap)
+                    ec.sampled_binding[rid] = ec.sampled_binding[w[3]];
+            }
             break;
         case kOpImageQuerySize:
         case kOpImageQuerySizeLod:
         {
-            // Operands: (T, R, image, [lod]). v0 ignores LOD (no
-            // mipmaps yet). Returns ivec2 / ivec3 of the image
-            // extent via descriptor lookup.
             if (wc >= 4)
             {
-                const u64 bound = LookupDescriptor(ec.prog, 0, 0);
+                u32 dset = 0;
+                u32 dbind = 0;
                 u32 w_dim = 0, h_dim = 0, d_dim = 0;
-                if (bound != 0)
-                    ::duetos::subsystems::graphics::internal::QueryImageSize(bound, &w_dim, &h_dim, &d_dim);
+                if (DecodeSampledBinding(ec, w[3], &dset, &dbind))
+                {
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
+                        ::duetos::subsystems::graphics::internal::QueryImageSize(bound, &w_dim, &h_dim, &d_dim);
+                }
                 u32 r3[3] = {w_dim, h_dim, d_dim};
                 StoreResultComponents(ec, rid, tid, r3, 3);
             }
@@ -1530,69 +1793,32 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
         case kOpImageSampleExplicitLod:
         {
             // Operands: (T, R, sampled-image, coord, [ImageOperands, ...]).
-            // v0 texture-sample tier:
-            //   When descriptor binding (0, 0) is set, return a
-            //   procedural checkerboard sampled at the UV coord:
-            //   `tile = (u * 8) ^ (v * 8) > 0.5 ? white : grey`.
-            //   The pattern is visually distinct from the UV
-            //   gradient — proves the descriptor-set lookup
-            //   fired AND the sample fed a real coord.
-            //   Otherwise return the UV coord as (u, v, 0, 1) —
-            //   the "missing texture" diagnostic.
+            // Format-preserving 2D texture fetch via SampleImageSf32 (handles
+            // RGBA8, BGRA8, RGBA8_SRGB, RGB565, R8, RGBA32F, etc. with nearest
+            // & bilinear filtering and Repeat/MirroredRepeat/ClampToEdge/
+            // ClampToBorder wrap modes). Unbound, out-of-range, or invalid
+            // descriptor handles fail safely to opaque black (0, 0, 0, 1).
             if (wc >= 5)
             {
                 u32 coord_buf[4]{};
                 const u32 cn = LoadOperandComponents(ec, w[4], coord_buf, 4);
-                u32 r4[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
+                u32 r4[4] = {0u, 0u, 0u, Sf32ToBits(::duetos::core::Sf32One())};
                 u32 dset = 0;
                 u32 dbind = 0;
-                if (w[3] < kMaxIds && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
+                if (DecodeSampledBinding(ec, w[3], &dset, &dbind) && cn >= 2)
                 {
-                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
-                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
-                }
-                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
-                if (bound != 0 && cn >= 2)
-                {
-                    // Real texture fetch via the descriptor handle.
-                    // Resolves through ImageView->Image->backing
-                    // (set up by VkBindImageMemory). The addressing
-                    // mode comes from the VkSampler the caller
-                    // attached at descriptor-update time (REPEAT /
-                    // MIRROR / CLAMP_TO_EDGE / CLAMP_TO_BORDER);
-                    // when no sampler is bound, falls back to
-                    // ClampToEdge — a defined, undisruptive default
-                    // for shaders that don't pin a sampler explicitly.
-                    const u64 sampler = LookupSampler(ec.prog, dset, dbind);
-                    const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u =
-                        ::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler);
-                    const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v =
-                        ::duetos::subsystems::graphics::internal::SamplerAddressModeVFor(sampler);
-                    const u8 filter = ::duetos::subsystems::graphics::internal::SamplerMagFilterFor(sampler);
-                    const u32 argb = ::duetos::subsystems::graphics::internal::SampleImageRgba8(
-                        bound, coord_buf[0], coord_buf[1], mode_u, mode_v, filter);
-                    // Decompose back to RGBA Sf32 components for
-                    // the shader: bits 16..23 = R, 8..15 = G, 0..7 = B,
-                    // 24..31 = A.
-                    const u8 R = static_cast<u8>((argb >> 16) & 0xFFu);
-                    const u8 G = static_cast<u8>((argb >> 8) & 0xFFu);
-                    const u8 B = static_cast<u8>(argb & 0xFFu);
-                    const u8 A = static_cast<u8>((argb >> 24) & 0xFFu);
-                    const Sf32 inv255 =
-                        ::duetos::core::Sf32Div(::duetos::core::Sf32One(), ::duetos::core::Sf32FromU32(255u));
-                    r4[0] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(R), inv255));
-                    r4[1] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(G), inv255));
-                    r4[2] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(B), inv255));
-                    r4[3] = Sf32ToBits(::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(A), inv255));
-                }
-                else
-                {
-                    if (cn >= 1)
-                        r4[0] = coord_buf[0];
-                    if (cn >= 2)
-                        r4[1] = coord_buf[1];
-                    if (cn >= 3)
-                        r4[2] = coord_buf[2];
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
+                    {
+                        const u64 sampler = LookupSampler(ec.prog, dset, dbind);
+                        const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u =
+                            ::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler);
+                        const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v =
+                            ::duetos::subsystems::graphics::internal::SamplerAddressModeVFor(sampler);
+                        const u8 filter = ::duetos::subsystems::graphics::internal::SamplerMagFilterFor(sampler);
+                        (void)::duetos::subsystems::graphics::internal::SampleImageSf32(
+                            bound, coord_buf[0], coord_buf[1], r4, mode_u, mode_v, filter);
+                    }
                 }
                 StoreResultComponents(ec, rid, tid, r4, 4);
             }
@@ -1601,18 +1827,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
         case kOpImageFetch:
         case kOpImageRead:
         {
-            // Unfiltered, integer-coordinate fetch from the bound
-            // (set 0, binding 0) image. Coordinates are signed
-            // integer scalars / vectors per spec; v0 supports 2D
-            // images so the first two components matter. The result
-            // is a 4-component vector; we unpack the BGRA8 backing
-            // into [0,1] floats — symmetric with the OpImageSample
-            // path. Out-of-bounds reads return (0,0,0,1) per spec
-            // (sampler-less reads have no border colour).
-            //
-            // Operands: (T, R, image, coord, [ImageOperands ...]).
-            // ImageOperands are accepted but ignored — v0 has no
-            // mip chain (LOD), no MS sample-select, no offsets.
+            // Unfiltered, integer-coordinate fetch from the bound image.
+            // Out-of-bounds or invalid-binding reads return (0, 0, 0, 1).
             if (wc >= 5)
             {
                 u32 coord_buf[4]{};
@@ -1620,26 +1836,18 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
                 u32 r4[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
                 u32 dset = 0;
                 u32 dbind = 0;
-                if (w[3] < kMaxIds && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
+                if (DecodeSampledBinding(ec, w[3], &dset, &dbind) && cn >= 1)
                 {
-                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
-                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
-                }
-                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
-                if (bound != 0 && cn >= 1)
-                {
-                    const i32 px = static_cast<i32>(coord_buf[0]);
-                    const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
-                    if (px >= 0 && py >= 0)
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
                     {
-                        // Format-aware fetch: returns four Sf32 bit
-                        // patterns directly, so HDR formats
-                        // (R32G32B32A32_SFLOAT) round-trip without
-                        // losing precision through a BGRA8 packing.
-                        // FetchTexel does the bounds check and falls
-                        // back to (0, 0, 0, 1) on OOB / no-backing.
-                        ::duetos::subsystems::graphics::internal::FetchTexel(bound, static_cast<u32>(px),
-                                                                             static_cast<u32>(py), r4);
+                        const i32 px = static_cast<i32>(coord_buf[0]);
+                        const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
+                        if (px >= 0 && py >= 0)
+                        {
+                            ::duetos::subsystems::graphics::internal::FetchTexel(bound, static_cast<u32>(px),
+                                                                                 static_cast<u32>(py), r4);
+                        }
                     }
                 }
                 StoreResultComponents(ec, rid, tid, r4, 4);
@@ -1649,26 +1857,28 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
         case kOpImageWrite:
         {
             // Storage-image write — no result id. Operands:
-            // (image, coord, texel, [ImageOperands ...]). v0
-            // dispatches the pack to the bound image's `format`
-            // field via WriteTexel; HDR formats round-trip raw
-            // f32, UNORM formats clamp + scale per channel. OOB
-            // writes are silently dropped per spec.
+            // (image, coord, texel, [ImageOperands ...]). OOB writes and
+            // invalid descriptor bindings are silently dropped per spec.
             if (wc >= 4)
             {
                 u32 coord_buf[4]{};
                 u32 texel_buf[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
                 const u32 cn = LoadOperandComponents(ec, w[2], coord_buf, 4);
                 (void)LoadOperandComponents(ec, w[3], texel_buf, 4);
-                const u64 bound = LookupDescriptor(ec.prog, 0, 0);
-                if (bound != 0 && cn >= 1)
+                u32 dset = 0;
+                u32 dbind = 0;
+                if (DecodeSampledBinding(ec, w[1], &dset, &dbind) && cn >= 1)
                 {
-                    const i32 px = static_cast<i32>(coord_buf[0]);
-                    const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
-                    if (px >= 0 && py >= 0)
+                    const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
+                    if (bound != 0)
                     {
-                        ::duetos::subsystems::graphics::internal::WriteTexel(bound, static_cast<u32>(px),
-                                                                             static_cast<u32>(py), texel_buf);
+                        const i32 px = static_cast<i32>(coord_buf[0]);
+                        const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
+                        if (px >= 0 && py >= 0)
+                        {
+                            ::duetos::subsystems::graphics::internal::WriteTexel(bound, static_cast<u32>(px),
+                                                                                 static_cast<u32>(py), texel_buf);
+                        }
                     }
                 }
             }
@@ -1682,7 +1892,7 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
             {
                 if (w[k + 1] == ec.prev_block_label)
                 {
-                    SetScalar(ec, rid, tid, GetScalarBits(ec, w[k]));
+                    CopyValueId(ec, rid, tid, w[k]);
                     break;
                 }
             }
@@ -1793,10 +2003,20 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
         case kOpFwidthCoarse:
             if (rid != 0 && wc >= 4)
             {
+                if (ec.quad_mode && ec.call_depth == 0)
+                {
+                    ec.paused_at_deriv = true;
+                    ec.paused_deriv_op = op;
+                    ec.paused_deriv_tid = tid;
+                    ec.paused_deriv_rid = rid;
+                    ec.paused_deriv_src_id = w[3];
+                    ec.cur_instr = i + 1u;
+                    return;
+                }
                 const u32 src_id = w[3];
                 u32 comp[16]{};
                 const u32 n = LoadOperandComponents(ec, src_id, comp, 16);
-                u32 loc_plus1 = (src_id < kMaxIds) ? ec.input_loc[src_id] : 0u;
+                u32 loc_plus1 = (src_id < ec.id_cap) ? ec.input_loc[src_id] : 0u;
                 if (loc_plus1 != 0 && (loc_plus1 - 1u) < Program::kMaxInputLocations)
                 {
                     const u32 loc = loc_plus1 - 1u;
@@ -1825,32 +2045,59 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
             }
             break;
         case kOpControlBarrier:
+            MemoryBarrierFence();
+            if (ec.cooperative_barrier && ec.call_depth == 0)
+            {
+                ec.paused_at_barrier = true;
+                ec.cur_instr = i + 1u;
+                return;
+            }
+            break;
         case kOpMemoryBarrier:
-            // GAP: real barriers matter only when multiple
-            // invocations from the same workgroup run concurrently.
-            // The serial dispatcher runs them one at a time, so the
-            // barrier is already satisfied trivially. No-op.
+            MemoryBarrierFence();
             break;
         case kOpAtomicLoad:
         {
-            // Atomic load reduces to a plain pointer dereference
-            // when there's no contention. Operands:
-            // (T, R, pointer, scope, semantics).
-            if (rid != 0 && wc >= 4)
-                SetScalar(ec, rid, tid, GetScalarBits(ec, w[3]));
+            // Operands: (T, R, pointer, scope, semantics).
+            if (rid != 0 && wc >= 6u)
+            {
+                MemoryBarrierFence();
+                const ResolvedPtr rp = ResolvePointer(ec, w[3]);
+                const u32 val = (rp.read_ptr != nullptr && rp.avail_bytes >= 4u) ? ReadLeU32(rp.read_ptr) : 0u;
+                SetScalar(ec, rid, tid, val);
+            }
             break;
         }
         case kOpAtomicStore:
         {
-            // Operands: (pointer, scope, semantics, value). v0
-            // collapses to a plain store via SetScalar on the
-            // pointer's slot — same semantics as OpStore for a
-            // scalar target.
-            if (wc >= 5)
+            // Operands: (pointer, scope, semantics, value).
+            if (wc >= 5u)
             {
-                const u32 ptr_id = w[1];
-                const u32 ptr_type = ec.type_of[ptr_id];
-                SetScalar(ec, ptr_id, ptr_type, GetScalarBits(ec, w[4]));
+                const ResolvedPtr rp = ResolvePointer(ec, w[1]);
+                if (rp.write_ptr != nullptr && rp.avail_bytes >= 4u)
+                    WriteLeU32(rp.write_ptr, GetScalarBits(ec, w[4]));
+                MemoryBarrierFence();
+            }
+            break;
+        }
+        case kOpAtomicCompareExchange:
+        {
+            // Operands: (T, R, pointer, scope, equal_sem, unequal_sem, value, comparator).
+            if (rid != 0 && wc >= 9u)
+            {
+                const ResolvedPtr rp = ResolvePointer(ec, w[3]);
+                if (rp.read_ptr == nullptr || rp.write_ptr == nullptr || rp.avail_bytes < 4u)
+                {
+                    SetScalar(ec, rid, tid, 0u);
+                    break;
+                }
+                const u32 old_bits = ReadLeU32(rp.read_ptr);
+                SetScalar(ec, rid, tid, old_bits);
+                const u32 val_bits = GetScalarBits(ec, w[7]);
+                const u32 cmp_bits = GetScalarBits(ec, w[8]);
+                if (old_bits == cmp_bits)
+                    WriteLeU32(rp.write_ptr, val_bits);
+                MemoryBarrierFence();
             }
             break;
         }
@@ -1867,21 +2114,23 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
         case kOpAtomicOr:
         case kOpAtomicXor:
         {
-            // RMW atomics return the OLD value and update the
-            // pointer. Operands typically: (T, R, pointer, scope,
-            // semantics, [value]).
-            // v0 collapses to non-atomic since the serial
-            // interpreter has no contention. Update-side semantics
-            // mirror the matching non-atomic op family.
-            if (rid != 0 && wc >= 4)
+            // RMW atomics return the OLD value from the real memory cell
+            // and write back the updated value.
+            // Operands: (T, R, pointer, scope, semantics, [value]).
+            const u32 min_wc = (op == kOpAtomicIIncrement || op == kOpAtomicIDecrement) ? 6u : 7u;
+            if (rid != 0 && wc >= min_wc)
             {
-                const u32 ptr_id = w[3];
-                const u32 old_bits = GetScalarBits(ec, ptr_id);
+                const ResolvedPtr rp = ResolvePointer(ec, w[3]);
+                if (rp.read_ptr == nullptr || rp.write_ptr == nullptr || rp.avail_bytes < 4u)
+                {
+                    SetScalar(ec, rid, tid, 0u);
+                    break;
+                }
+                const u32 old_bits = ReadLeU32(rp.read_ptr);
                 SetScalar(ec, rid, tid, old_bits);
-                const u32 ptr_type = ec.type_of[ptr_id];
                 u32 new_bits = old_bits;
                 const i32 ai = static_cast<i32>(old_bits);
-                const u32 val_bits = (wc >= 7) ? GetScalarBits(ec, w[6]) : 0u;
+                const u32 val_bits = (wc >= 7u) ? GetScalarBits(ec, w[6]) : 0u;
                 const i32 bi = static_cast<i32>(val_bits);
                 switch (op)
                 {
@@ -1924,7 +2173,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
                 default:
                     break;
                 }
-                SetScalar(ec, ptr_id, ptr_type, new_bits);
+                WriteLeU32(rp.write_ptr, new_bits);
+                MemoryBarrierFence();
             }
             break;
         }
@@ -2004,7 +2254,7 @@ u32 ExecuteCallee(ExecContext& ec, u32 fn_id)
         const u32 cur_label = p->blocks[cur_bb].label_id;
         ec.prev_block_label = ec.cur_block_label;
         ec.cur_block_label = cur_label;
-        ExecuteBlock(ec, cur_bb); // shares ec.step_count (bounds work); ec.call_depth bounds stack depth
+        ExecuteBlock(ec, cur_bb, p->blocks[cur_bb].instr_begin);
         if (ec.returned || ec.killed)
             break;
         if (ec.jump_target == 0)
@@ -2032,20 +2282,10 @@ u32 ExecuteCallee(ExecContext& ec, u32 fn_id)
     return ret_id;
 }
 
-} // namespace
-
-// Sticky bit captured from the last completed `ExecuteEntryPoint`
-// call. The shader rasterizer reads it via
-// `ExecuteEntryPointWasKilled()` immediately after running an FS
-// to decide whether to write or drop the pixel.
-static bool g_last_killed = false;
-
-bool ExecuteEntryPoint(Program* prog, const char* name)
+const FunctionRecord* FindEntryFunction(const Program* prog, const char* name)
 {
     if (prog == nullptr || !prog->parse_ok || name == nullptr)
-        return false;
-    g_last_killed = false;
-    // Find the entry point.
+        return nullptr;
     u32 ep_idx = 0xFFFFFFFFu;
     for (u32 i = 0; i < prog->entry_point_count; ++i)
     {
@@ -2068,48 +2308,416 @@ bool ExecuteEntryPoint(Program* prog, const char* name)
         }
     }
     if (ep_idx == 0xFFFFFFFFu)
-        return false;
+        return nullptr;
     const u32 fn_id = prog->entry_points[ep_idx].function_id;
     if (fn_id >= kMaxIds || prog->id_kinds[fn_id] != IdKind::Function)
-        return false;
+        return nullptr;
     const FunctionRecord& f = prog->functions[prog->id_to_index[fn_id]];
-    if (f.bb_begin >= prog->block_count)
-        return false;
+    if (f.bb_begin >= prog->block_count || f.bb_end > prog->block_count || f.bb_begin >= f.bb_end)
+        return nullptr;
+    return &f;
+}
 
-    // Keep the per-invocation ExecContext in static .bss rather than
-    // the 16 KiB kernel stack: at kMaxIds=2048 + kSsaHeapBytes=16384
-    // ExecContext is ~64 KiB, and the CPU rasterizer executes shaders
-    // serially one invocation at a time.
-    static ExecContext ec_storage; // single-threaded interpreter; share storage to keep kstack lean
-    ExecContext& ec = ec_storage;
-    auto* bytes = reinterpret_cast<u8*>(&ec);
-    for (u64 i = 0; i < sizeof(ExecContext); ++i)
-        bytes[i] = 0u;
-    ec.prog = prog;
-
-    u32 cur_bb = f.bb_begin;
-    while (cur_bb < f.bb_end && !ec.returned)
+void StepInvocation(ExecContext& ec, const FunctionRecord& f)
+{
+    const Program* prog = ec.prog;
+    while (ec.cur_bb < f.bb_end && !ec.returned && !ec.killed && !ec.failed && !ec.paused_at_barrier &&
+           !ec.paused_at_deriv)
     {
-        const u32 cur_label = prog->blocks[cur_bb].label_id;
-        ec.prev_block_label = ec.cur_block_label;
-        ec.cur_block_label = cur_label;
-        ExecuteBlock(ec, cur_bb);
-        if (ec.returned)
+        const u32 cur_label = prog->blocks[ec.cur_bb].label_id;
+        ExecuteBlock(ec, ec.cur_bb, ec.cur_instr);
+        if (ec.returned || ec.killed || ec.failed || ec.paused_at_barrier || ec.paused_at_deriv)
             break;
         if (ec.jump_target == 0)
+        {
+            ec.returned = true;
             break;
+        }
         const i32 next = FindBlock(prog, ec.jump_target);
-        if (next < 0)
-            return false;
-        if (static_cast<u32>(next) >= f.bb_end)
-            return false;
+        if (next < 0 || static_cast<u32>(next) >= f.bb_end)
+        {
+            ec.failed = true;
+            ec.returned = true;
+            break;
+        }
         ec.prev_block_label = cur_label;
-        cur_bb = static_cast<u32>(next);
+        ec.cur_bb = static_cast<u32>(next);
+        ec.cur_block_label = prog->blocks[ec.cur_bb].label_id;
+        ec.cur_instr = prog->blocks[ec.cur_bb].instr_begin;
         ec.jump_target = 0;
     }
+}
+
+void WriteInputBuiltinToBuf(const Program* prog, u8* buf, u32 cap, u32 builtin, const void* data, u32 byte_size)
+{
+    if (prog == nullptr || buf == nullptr || data == nullptr)
+        return;
+    for (u32 i = 0; i < prog->variable_count; ++i)
+    {
+        const VariableRecord& v = prog->variables[i];
+        if (v.storage != StorageClass::Input || v.builtin != builtin)
+            continue;
+        if (v.storage_offset >= cap)
+            continue;
+        const u32 avail = cap - v.storage_offset;
+        u32 n = (byte_size < v.byte_size) ? byte_size : v.byte_size;
+        if (n > avail)
+            n = avail;
+        const auto* src = static_cast<const u8*>(data);
+        for (u32 b = 0; b < n; ++b)
+            buf[v.storage_offset + b] = src[b];
+        return;
+    }
+}
+
+void WriteInputLocationToBuf(const Program* prog, u8* buf, u32 cap, u32 location, const void* data, u32 byte_size)
+{
+    if (prog == nullptr || buf == nullptr || data == nullptr)
+        return;
+    for (u32 i = 0; i < prog->variable_count; ++i)
+    {
+        const VariableRecord& v = prog->variables[i];
+        if (v.storage != StorageClass::Input || v.location != location)
+            continue;
+        if (v.storage_offset >= cap)
+            continue;
+        const u32 avail = cap - v.storage_offset;
+        u32 n = (byte_size < v.byte_size) ? byte_size : v.byte_size;
+        if (n > avail)
+            n = avail;
+        const auto* src = static_cast<const u8*>(data);
+        for (u32 b = 0; b < n; ++b)
+            buf[v.storage_offset + b] = src[b];
+        return;
+    }
+}
+
+bool ReadOutputLocationFromBuf(const Program* prog, const u8* buf, u32 cap, u32 location, void* out, u32 byte_size)
+{
+    if (prog == nullptr || buf == nullptr || out == nullptr)
+        return false;
+    for (u32 i = 0; i < prog->variable_count; ++i)
+    {
+        const VariableRecord& v = prog->variables[i];
+        if (v.storage != StorageClass::Output || v.location != location)
+            continue;
+        if (v.storage_offset >= cap)
+            return false;
+        const u32 avail = cap - v.storage_offset;
+        u32 n = (byte_size < v.byte_size) ? byte_size : v.byte_size;
+        if (n > avail)
+            n = avail;
+        auto* dst = static_cast<u8*>(out);
+        for (u32 b = 0; b < n; ++b)
+            dst[b] = buf[v.storage_offset + b];
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// Sticky bit captured from the last completed `ExecuteEntryPoint`
+// call. The shader rasterizer reads it via
+// `ExecuteEntryPointWasKilled()` immediately after running an FS
+// to decide whether to write or drop the pixel.
+static bool g_last_killed = false;
+
+bool ExecuteEntryPoint(Program* prog, const char* name)
+{
+    g_last_killed = false;
+    const FunctionRecord* f = FindEntryFunction(prog, name);
+    if (f == nullptr)
+        return false;
+
+    ExecContext* ec_ptr = AllocExecContexts(prog, 1u, kSsaHeapBytes, false, false, false);
+    if (ec_ptr == nullptr)
+        return false;
+
+    ExecContext& ec = ec_ptr[0];
+    ec.cur_bb = f->bb_begin;
+    ec.cur_block_label = prog->blocks[ec.cur_bb].label_id;
+    ec.cur_instr = prog->blocks[ec.cur_bb].instr_begin;
+
+    StepInvocation(ec, *f);
+    const bool ok = !ec.failed;
+    const bool killed = ec.killed;
+    ::duetos::mm::KFree(ec_ptr);
+
+    if (!ok)
+        return false;
     ++::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions;
-    g_last_killed = ec.killed;
+    g_last_killed = killed;
     return true;
+}
+
+bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_workgroups[3], const u32 workgroup_id[3],
+                             const u32 local_size[3])
+{
+    if (num_workgroups == nullptr || workgroup_id == nullptr || local_size == nullptr)
+        return false;
+    const FunctionRecord* f = FindEntryFunction(prog, name);
+    if (f == nullptr)
+        return false;
+
+    const u32 lx_dim = (local_size[0] > 0u) ? local_size[0] : 1u;
+    const u32 ly_dim = (local_size[1] > 0u) ? local_size[1] : 1u;
+    const u32 lz_dim = (local_size[2] > 0u) ? local_size[2] : 1u;
+    const u64 wg_total = static_cast<u64>(lx_dim) * ly_dim * lz_dim;
+    if (wg_total == 0u || wg_total > kMaxWorkgroupInvocations)
+        return false;
+    const u32 inv_count = static_cast<u32>(wg_total);
+
+    // Zero workgroup-shared memory before launching this workgroup so
+    // previous workgroups cannot leak stale state.
+    for (u32 b = 0; b < prog->workgroup.used && b < kMaxStorageBytes; ++b)
+        prog->workgroup.bytes[b] = 0u;
+
+    ExecContext* ctxs = AllocExecContexts(prog, inv_count, kMultiSsaHeapBytes,
+                                          /*need_input_override=*/true,
+                                          /*need_output_override=*/false,
+                                          /*need_private_override=*/true);
+    if (ctxs == nullptr)
+        return false;
+
+    // Seed each invocation's isolated built-in inputs and initial cursor.
+    u32 idx = 0;
+    for (u32 lz = 0; lz < lz_dim; ++lz)
+    {
+        for (u32 ly = 0; ly < ly_dim; ++ly)
+        {
+            for (u32 lx = 0; lx < lx_dim; ++lx)
+            {
+                ExecContext& ec = ctxs[idx];
+                const u32 li[3] = {lx, ly, lz};
+                const u32 gi[3] = {workgroup_id[0] * lx_dim + lx, workgroup_id[1] * ly_dim + ly,
+                                   workgroup_id[2] * lz_dim + lz};
+                const u32 li_index = idx;
+                WriteInputBuiltinToBuf(prog, ec.input_override, ec.input_override_cap, builtins::kNumWorkgroups,
+                                       num_workgroups, 12u);
+                WriteInputBuiltinToBuf(prog, ec.input_override, ec.input_override_cap, builtins::kWorkgroupId,
+                                       workgroup_id, 12u);
+                WriteInputBuiltinToBuf(prog, ec.input_override, ec.input_override_cap, builtins::kLocalInvocationId, li,
+                                       12u);
+                WriteInputBuiltinToBuf(prog, ec.input_override, ec.input_override_cap, builtins::kGlobalInvocationId,
+                                       gi, 12u);
+                WriteInputBuiltinToBuf(prog, ec.input_override, ec.input_override_cap, builtins::kLocalInvocationIndex,
+                                       &li_index, 4u);
+                ec.cur_bb = f->bb_begin;
+                ec.cur_block_label = prog->blocks[ec.cur_bb].label_id;
+                ec.cur_instr = prog->blocks[ec.cur_bb].instr_begin;
+                ec.cooperative_barrier = true;
+                ++idx;
+            }
+        }
+    }
+
+    // Cooperative lock-step barrier scheduler: every live invocation runs
+    // until it either finishes or arrives at OpControlBarrier. Once every
+    // active invocation has reached the barrier, flush memory and release
+    // all invocations together.
+    constexpr u32 kMaxBarrierRounds = 4096;
+    for (u32 round = 0; round < kMaxBarrierRounds; ++round)
+    {
+        u32 active = 0;
+        u32 at_barrier = 0;
+        bool progressed = false;
+        for (u32 i = 0; i < inv_count; ++i)
+        {
+            ExecContext& ec = ctxs[i];
+            if (ec.returned || ec.failed)
+                continue;
+            ++active;
+            if (ec.paused_at_barrier)
+            {
+                ++at_barrier;
+                continue;
+            }
+            StepInvocation(ec, *f);
+            progressed = true;
+            if (ec.paused_at_barrier)
+                ++at_barrier;
+        }
+        if (active == 0)
+            break;
+        if (at_barrier == active)
+        {
+            MemoryBarrierFence();
+            for (u32 i = 0; i < inv_count; ++i)
+            {
+                if (!ctxs[i].returned && !ctxs[i].failed)
+                    ctxs[i].paused_at_barrier = false;
+            }
+            continue;
+        }
+        if (!progressed)
+            break;
+    }
+
+    u32 completed = 0;
+    bool any_failed = false;
+    for (u32 i = 0; i < inv_count; ++i)
+    {
+        if (ctxs[i].failed)
+            any_failed = true;
+        if (ctxs[i].returned && !ctxs[i].failed)
+            ++completed;
+    }
+    ::duetos::mm::KFree(ctxs);
+
+    ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
+    return (completed == inv_count) && !any_failed;
+}
+
+bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInputs inputs[4],
+                         QuadFragmentOutputs outputs[4])
+{
+    if (inputs == nullptr || outputs == nullptr)
+        return false;
+    for (u32 l = 0; l < 4u; ++l)
+        outputs[l] = QuadFragmentOutputs{};
+
+    const FunctionRecord* f = FindEntryFunction(prog, name);
+    if (f == nullptr)
+        return false;
+
+    ExecContext* lanes = AllocExecContexts(prog, 4u, kMultiSsaHeapBytes,
+                                           /*need_input_override=*/true,
+                                           /*need_output_override=*/true,
+                                           /*need_private_override=*/true);
+    if (lanes == nullptr)
+        return false;
+
+    for (u32 l = 0; l < 4u; ++l)
+    {
+        ExecContext& ec = lanes[l];
+        WriteInputBuiltinToBuf(prog, ec.input_override, ec.input_override_cap, builtins::kFragCoord,
+                               inputs[l].frag_coord, 16u);
+        const u32 vc = (inputs[l].varying_count < kMaxQuadVaryings) ? inputs[l].varying_count : kMaxQuadVaryings;
+        for (u32 v = 0; v < vc; ++v)
+        {
+            const u32 comp_n = (inputs[l].varying_components[v] < kMaxQuadVaryingComponents)
+                                   ? inputs[l].varying_components[v]
+                                   : kMaxQuadVaryingComponents;
+            WriteInputLocationToBuf(prog, ec.input_override, ec.input_override_cap, inputs[l].varying_locations[v],
+                                    inputs[l].varying_data[v], comp_n * 4u);
+        }
+        ec.cur_bb = f->bb_begin;
+        ec.cur_block_label = prog->blocks[ec.cur_bb].label_id;
+        ec.cur_instr = prog->blocks[ec.cur_bb].instr_begin;
+        ec.quad_mode = true;
+    }
+
+    constexpr u32 kMaxQuadRounds = 4096;
+    for (u32 round = 0; round < kMaxQuadRounds; ++round)
+    {
+        u32 active = 0;
+        u32 at_deriv = 0;
+        bool progressed = false;
+        for (u32 l = 0; l < 4u; ++l)
+        {
+            ExecContext& ec = lanes[l];
+            if (ec.returned || ec.killed || ec.failed)
+                continue;
+            ++active;
+            if (ec.paused_at_deriv)
+            {
+                ++at_deriv;
+                continue;
+            }
+            StepInvocation(ec, *f);
+            progressed = true;
+            if (ec.paused_at_deriv)
+                ++at_deriv;
+        }
+        if (active == 0)
+            break;
+        if (at_deriv == active)
+        {
+            // Every active lane has evaluated the operand of its derivative
+            // instruction; compute real 2x2 finite differences across lanes:
+            //   lane 0 = (0,0), lane 1 = (1,0), lane 2 = (0,1), lane 3 = (1,1).
+            for (u32 l = 0; l < 4u; ++l)
+            {
+                ExecContext& ec = lanes[l];
+                if (!ec.paused_at_deriv)
+                    continue;
+                const u16 dop = ec.paused_deriv_op;
+                const u32 src_id = ec.paused_deriv_src_id;
+                u32 lane_vals[4][16]{};
+                u32 n = 0;
+                for (u32 k = 0; k < 4u; ++k)
+                {
+                    const u32 kn = LoadOperandComponents(lanes[k], src_id, lane_vals[k], 16u);
+                    if (kn > n)
+                        n = kn;
+                }
+                if (n == 0)
+                    n = 1;
+
+                const bool is_coarse = (dop == kOpDPdxCoarse || dop == kOpDPdyCoarse || dop == kOpFwidthCoarse);
+                const bool is_dx = (dop == kOpDPdx || dop == kOpDPdxFine || dop == kOpDPdxCoarse);
+                const bool is_dy = (dop == kOpDPdy || dop == kOpDPdyFine || dop == kOpDPdyCoarse);
+
+                // Neighbor pair selection per SPIR-V spec:
+                //   Fine dPdx:   top row (0,1) -> v[1]-v[0]; bottom row (2,3) -> v[3]-v[2]
+                //   Coarse dPdx: all lanes     -> v[1]-v[0]
+                //   Fine dPdy:   left col (0,2)-> v[2]-v[0]; right col (1,3) -> v[3]-v[1]
+                //   Coarse dPdy: all lanes     -> v[2]-v[0]
+                const u32 x_lo = is_coarse ? 0u : ((l < 2u) ? 0u : 2u);
+                const u32 x_hi = is_coarse ? 1u : ((l < 2u) ? 1u : 3u);
+                const u32 y_lo = is_coarse ? 0u : (((l & 1u) == 0u) ? 0u : 1u);
+                const u32 y_hi = is_coarse ? 2u : (((l & 1u) == 0u) ? 2u : 3u);
+
+                u32 res[16]{};
+                for (u32 c = 0; c < n && c < 16u; ++c)
+                {
+                    const Sf32 dx =
+                        ::duetos::core::Sf32Sub(Sf32FromBits(lane_vals[x_hi][c]), Sf32FromBits(lane_vals[x_lo][c]));
+                    const Sf32 dy =
+                        ::duetos::core::Sf32Sub(Sf32FromBits(lane_vals[y_hi][c]), Sf32FromBits(lane_vals[y_lo][c]));
+                    if (is_dx)
+                        res[c] = Sf32ToBits(dx);
+                    else if (is_dy)
+                        res[c] = Sf32ToBits(dy);
+                    else
+                        res[c] = Sf32ToBits(
+                            ::duetos::core::Sf32Add(::duetos::core::Sf32Abs(dx), ::duetos::core::Sf32Abs(dy)));
+                }
+                StoreResultComponents(ec, ec.paused_deriv_rid, ec.paused_deriv_tid, res, n);
+            }
+            for (u32 l = 0; l < 4u; ++l)
+                lanes[l].paused_at_deriv = false;
+            continue;
+        }
+        if (!progressed)
+            break;
+    }
+
+    u32 completed = 0;
+    for (u32 l = 0; l < 4u; ++l)
+    {
+        ExecContext& ec = lanes[l];
+        outputs[l].killed = ec.killed;
+        if (!ec.failed && (ec.returned || ec.killed))
+        {
+            outputs[l].ok = true;
+            ++completed;
+            if (!ec.killed)
+            {
+                outputs[l].color_bits[0] = 0u;
+                outputs[l].color_bits[1] = 0u;
+                outputs[l].color_bits[2] = 0u;
+                outputs[l].color_bits[3] = Sf32ToBits(::duetos::core::Sf32One());
+                (void)ReadOutputLocationFromBuf(prog, ec.output_override, ec.output_override_cap, 0u,
+                                                outputs[l].color_bits, sizeof(outputs[l].color_bits));
+            }
+        }
+    }
+    ::duetos::mm::KFree(lanes);
+
+    ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
+    return completed > 0;
 }
 
 bool ExecuteEntryPointWasKilled()

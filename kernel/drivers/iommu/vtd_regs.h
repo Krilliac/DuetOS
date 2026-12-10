@@ -140,6 +140,56 @@ inline constexpr u32 kGstsIres = 1U << 25;  // Interrupt Remap Enable Status
 inline constexpr u32 kGstsIrtps = 1U << 24; // IRT Pointer Status
 inline constexpr u32 kGstsCfis = 1U << 23;  // Compatibility Format Interrupt Status
 
+// Fault Status Register (FSTS, offset 0x034) — Intel VT-d §10.4.9.
+// RW1C bits clear sticky fault/overflow/error status when written as 1;
+// PPF clears automatically in hardware once all FRCD.F bits are cleared.
+inline constexpr u32 kFstsPfo = 1U << 0;        // Primary Fault Overflow (RW1C)
+inline constexpr u32 kFstsPpf = 1U << 1;        // Primary Pending Fault (RO)
+inline constexpr u32 kFstsAfo = 1U << 2;        // Advanced Fault Overflow (RW1C)
+inline constexpr u32 kFstsApf = 1U << 3;        // Advanced Pending Fault (RW1C)
+inline constexpr u32 kFstsIqe = 1U << 4;        // Invalidation Queue Error (RW1C)
+inline constexpr u32 kFstsIce = 1U << 5;        // Invalidation Completion Error (RW1C)
+inline constexpr u32 kFstsIte = 1U << 6;        // Invalidation Time-out Error (RW1C)
+inline constexpr u32 kFstsPro = 1U << 7;        // Page Request Overflow (RW1C)
+inline constexpr u32 kFstsFriMask = 0xFFU << 8; // Fault Record Index (RO)
+inline constexpr u32 kFstsFriShift = 8;
+inline constexpr u32 kFstsClearMask = kFstsPfo | kFstsAfo | kFstsApf | kFstsIqe | kFstsIce | kFstsIte | kFstsPro;
+// Queue-error bits are owned by the queued-invalidation path: they halt or
+// abort the invalidation queue and need descriptor-level recovery (VT-d rev
+// 4.1 Sec. 6.5.2.10). Fault-record draining clears only the rest, as Linux
+// dmar_fault() (drivers/iommu/intel/dmar.c) RW1Cs only PFO|PPF|PRO.
+inline constexpr u32 kFstsQueueErrMask = kFstsIqe | kFstsIce | kFstsIte;
+inline constexpr u32 kFstsFaultClearMask = kFstsClearMask & ~kFstsQueueErrMask;
+
+// Fault Event Control Register (FECTL, offset 0x038) — Intel VT-d §10.4.10.
+inline constexpr u32 kFectlIm = 1U << 31; // Interrupt Mask (1 = masked, 0 = unmasked)
+inline constexpr u32 kFectlIp = 1U << 30; // Interrupt Pending (RO)
+
+// Fault Event Address / Upper Address / Data Registers (offsets 0x040..0x03C)
+// — Intel VT-d §10.4.11–§10.4.13 (standard x86 LAPIC MSI message format).
+inline constexpr u32 kFeaddrMsiBase = 0xFEE00000U;
+inline constexpr u32 kFeaddrDestShift = 12;
+inline constexpr u32 kFedataDeliveryFixed = 0U << 8;
+inline constexpr u32 kFedataTriggerEdge = 0U << 15;
+
+// Fault Recording Register (FRCD) high 64-bit word F bit (RW1C).
+inline constexpr u64 kFrcdFaultBit = 1ULL << 63;
+
+inline constexpr u32 MakeFeaddr(u32 dest_apic_id)
+{
+    return kFeaddrMsiBase | ((dest_apic_id & 0xFFU) << kFeaddrDestShift);
+}
+
+inline constexpr u32 MakeFeuaddr(u32 dest_apic_id)
+{
+    return dest_apic_id & 0xFFFFFF00U;
+}
+
+inline constexpr u32 MakeFedata(u8 vector)
+{
+    return kFedataDeliveryFixed | kFedataTriggerEdge | static_cast<u32>(vector);
+}
+
 // Decoded SAGAW level → AGAW value lookup.
 // Returns 0 for "not advertised in SAGAW bitmask."
 inline constexpr u32 SagawBitToAgawBits(u8 sagaw_bit_index)

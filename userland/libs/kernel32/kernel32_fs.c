@@ -1,11 +1,101 @@
-#ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
+#if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
+#endif
+
+#ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
+/* Case-insensitive ASCII DOS wildcard glob matcher for FindFirstFile /
+ * FindNextFile. Iterative O(N*M) two-pointer backtracking (zero recursion,
+ * O(1) stack):
+ *   - '*' matches 0 or more characters
+ *   - '?' matches any single character
+ *   - empty pattern "" matches any non-null name (unfiltered walk)
+ *   - "*.*" matches any non-empty name (including dotless names)
+ *   - trailing ".*" matches names with or without an extension (e.g. "foo.*"
+ *     matches both "foo" and "foo.txt")
+ *   - trailing "*." matches names with no dot in the matched suffix */
+static inline int duet_dos_glob_lower_a(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (int)(unsigned char)(c + ('a' - 'A'));
+    return (int)(unsigned char)c;
+}
+
+static inline int duet_win32_dos_glob_match(const char* pattern, const char* name)
+{
+    if (pattern == (const char*)0 || pattern[0] == '\0')
+        return (name != (const char*)0) ? 1 : 0;
+    if (name == (const char*)0)
+        return 0;
+    /* Win32 FindFirstFile DOS-glob semantics: "*.*" matches any non-empty
+     * entry (including dotless directory names like "encodings"). */
+    if (pattern[0] == '*' && pattern[1] == '.' && pattern[2] == '*' && pattern[3] == '\0')
+        return name[0] != '\0' ? 1 : 0;
+
+    const char* p = pattern;
+    const char* n = name;
+    const char* star_p = (const char*)0;
+    const char* star_n = (const char*)0;
+
+    while (*n != '\0')
+    {
+        if (*p == '*')
+        {
+            while (*p == '*')
+                ++p;
+            /* Trailing "*." matches iff remaining name contains no '.'. */
+            if (p[0] == '.' && p[1] == '\0')
+            {
+                const char* scan = n;
+                while (*scan != '\0' && *scan != '.')
+                    ++scan;
+                if (*scan == '\0')
+                    return 1;
+                if (star_p != (const char*)0)
+                {
+                    p = star_p;
+                    ++star_n;
+                    n = star_n;
+                    continue;
+                }
+                return 0;
+            }
+            star_p = p;
+            star_n = n;
+            continue;
+        }
+        if (*p == '?' || (*p != '\0' && duet_dos_glob_lower_a(*p) == duet_dos_glob_lower_a(*n)))
+        {
+            ++p;
+            ++n;
+            continue;
+        }
+        if (star_p != (const char*)0)
+        {
+            p = star_p;
+            ++star_n;
+            n = star_n;
+            continue;
+        }
+        return 0;
+    }
+
+    while (*p == '*')
+        ++p;
+    /* Win32 trailing ".*" or "." also matches end-of-name with no extension
+     * (e.g. "foo.*" matches "foo", "foo." matches "foo"). */
+    if (p[0] == '.' && p[1] == '*' && p[2] == '\0')
+        return 1;
+    if (p[0] == '.' && p[1] == '\0')
+        return 1;
+    return (*p == '\0') ? 1 : 0;
+}
+#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+
+#if !defined(DUETOS_VERIFY_VERSION_IMPL_ONLY) && !defined(DUETOS_WAVE25_HOST_TEST)
 
 /* ------------------------------------------------------------------
  * File system — Find*, Copy/Move/Delete, dir ops.
- * All report "not found" / ACCESS_DENIED to keep real programs
- * on their graceful-failure paths.
  * ------------------------------------------------------------------ */
 
 /* SYS_DIR_OPEN  = 154,  rdi = const char* path. Returns handle on
@@ -21,19 +111,15 @@
  * 592 bytes / WIN32_FIND_DATAA 320 bytes, starting with FILETIME * 3
  * + DWORD * 4 + name fields — see the struct + _Static_asserts below).
  *
- * FindFirstFile* + FindNextFile* both hand a 320-byte WIN32_FIND_DATA
- * to user code — we zero-fill the leading FILETIME / size DWORDs we
- * don't have data for, then fill cFileName from report.name. The
- * caller's `void*` is treated as opaque storage; we never read it.
+ * FindFirstFile* + FindNextFile* both hand a 320/592-byte WIN32_FIND_DATA
+ * to user code — we fill FILETIME / size DWORDs and cFileName from
+ * report.name, filtering every entry against the normalized DOS wildcard
+ * pattern (`*` and `?`, case-insensitive ASCII) via
+ * `duet_win32_dos_glob_match`.
  *
- * Path filter (e.g. "C:\\dir\\*.txt") is NOT honoured — we walk
- * every entry the kernel returns. Sub-GAP: glob filtering. The
- * Win32 enumeration habit is to walk every entry then match
- * cFileName client-side anyway, so most callers don't notice.
- *
- * Path translation: strip a trailing "\\*" / "\\*.*" wildcard, then
- * convert backslashes to forward slashes so the kernel's "/disk/<idx>"
- * routing recognises the path.
+ * Path translation: split the trailing glob leaf into `pattern_out`,
+ * convert backslashes to forward slashes, and map drive prefixes into
+ * the kernel's "/disk/<idx>" routing.
  */
 struct Win32DirEntryReport_t
 {
@@ -456,69 +542,21 @@ static void NormalizePathW(const wchar_t16* in, char* out, unsigned long out_cap
     out[use_cap - 1] = '\0';
 }
 
-/* Case-insensitive Win32 glob matcher. Honours '*' (match any
- * run, including empty) and '?' (match exactly one char).
- * Recursion is bounded by `*` count + pattern length; with the
- * 63-byte pattern cap from NormalizePath* this is safe.
- *
- * Empty pattern means "match anything" (no filter set). */
-static int FindGlobLowerA(char c)
-{
-    if (c >= 'A' && c <= 'Z')
-        return c + ('a' - 'A');
-    return (int)(unsigned char)c;
-}
 static int FindGlobMatch(const char* pattern, const char* name)
 {
-    if (pattern == 0 || pattern[0] == '\0')
-        return 1;
-    if (name == 0)
-        return 0;
-    /* Win32 FindFirstFile DOS-glob semantics: "*.*" matches any non-empty
-     * entry (including dotless directory names like "encodings"). */
-    if (pattern[0] == '*' && pattern[1] == '.' && pattern[2] == '*' && pattern[3] == '\0')
-        return name[0] != '\0';
-    while (*pattern)
-    {
-        /* Win32 trailing ".*" also matches end-of-name with no extension
-         * (e.g. "foo.*" matches "foo", "enc*.*" matches "encodings"). */
-        if (pattern[0] == '.' && pattern[1] == '*' && pattern[2] == '\0' && *name == '\0')
-            return 1;
-        if (*pattern == '*')
-        {
-            ++pattern;
-            if (*pattern == '\0')
-                return 1;
-            for (;;)
-            {
-                if (FindGlobMatch(pattern, name))
-                    return 1;
-                if (*name == '\0')
-                    return 0;
-                ++name;
-            }
-        }
-        if (*name == '\0')
-            return 0;
-        if (*pattern != '?' && FindGlobLowerA(*pattern) != FindGlobLowerA(*name))
-            return 0;
-        ++pattern;
-        ++name;
-    }
-    return *name == '\0';
+    return duet_win32_dos_glob_match(pattern, name);
 }
 
 /* Per-handle pattern table — FindFirstFile installs a slot,
- * FindNextFile looks it up, FindClose retires it. 8 slots cover
- * a typical Win32 PE's nested enumerations (most PEs have one
- * outer + one inner enumerate at a time). */
+ * FindNextFile looks it up, FindClose retires it. 16 slots cover
+ * nested Win32 directory enumerations cleanly. */
 struct FindHandleSlot
 {
     long long handle;
     int in_use;
     char pattern[64];
 };
-static struct FindHandleSlot g_find_slots[8];
+static struct FindHandleSlot g_find_slots[16];
 
 static void FindSlotInstall(long long h, const char* pattern)
 {
@@ -1135,7 +1173,17 @@ __declspec(dllexport) BOOL DeleteFileA(const char* path)
                      : "a"((long long)143), /* SYS_FILE_UNLINK */
                        "D"((long long)kpath), "S"((long long)len)
                      : "memory");
-    return status == 0 ? 1 : 0;
+    if (status == 0)
+        return 1;
+    /* NTSTATUS -> Win32: sharing violation (a handle lacks FILE_SHARE_DELETE),
+     * access denied, otherwise the file was not found. */
+    if ((unsigned long long)status == 0xC0000043ULL)
+        SetLastError(32u /* ERROR_SHARING_VIOLATION */);
+    else if ((unsigned long long)status == 0xC0000022ULL)
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    else
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
+    return 0;
 }
 
 __declspec(dllexport) BOOL DeleteFileW(const wchar_t16* path)
@@ -1178,7 +1226,18 @@ __declspec(dllexport) BOOL MoveFileA(const char* src, const char* dst)
                      : "a"((long long)144), /* SYS_FILE_RENAME */
                        "D"((long long)ksrc), "S"((long long)slen), "d"((long long)kdst), "r"(r10)
                      : "memory");
-    return status == 0 ? 1 : 0;
+    if (status == 0)
+        return 1;
+    /* NTSTATUS -> Win32: sharing violation (the source or a replaced
+     * destination is held without FILE_SHARE_DELETE), access denied,
+     * otherwise the kernel's undifferentiated collision / missing source. */
+    if ((unsigned long long)status == 0xC0000043ULL)
+        SetLastError(32u /* ERROR_SHARING_VIOLATION */);
+    else if ((unsigned long long)status == 0xC0000022ULL)
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    else
+        SetLastError(183u /* ERROR_ALREADY_EXISTS */);
+    return 0;
 }
 
 __declspec(dllexport) BOOL MoveFileW(const wchar_t16* src, const wchar_t16* dst)
@@ -2492,8 +2551,9 @@ __declspec(dllexport) BOOL GetVersionExW(void* info)
     return 1;
 }
 
-#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY && !DUETOS_WAVE25_HOST_TEST */
 
+#ifndef DUETOS_WAVE25_HOST_TEST
 #ifdef DUETOS_VERIFY_VERSION_IMPL_ONLY
 typedef unsigned int DWORD;
 typedef int BOOL;
@@ -3229,9 +3289,10 @@ __declspec(dllexport) DWORD SearchPathW(const wchar_t16* lpPath, const wchar_t16
  * path exists, then hand it back". That is a real answer, not a
  * placeholder — it is what the contract asks for on a filesystem
  * with no alias table. */
-// GAP: no 8.3 alias table exists to consult, so a genuine short name
-// authored elsewhere (an image copied off a Windows volume) round-trips
-// unchanged instead of expanding — revisit if a short-name tier lands.
+// GAP (DEFERRED): expanding a genuine short name (e.g. PROGRA~1) needs a
+// per-volume 8.3 alias table, and no DuetOS filesystem driver or syscall
+// exposes one; guessing "~N" from enumeration order would return the wrong
+// file. Such a name therefore round-trips unchanged when it exists.
 __declspec(dllexport) DWORD GetLongPathNameW(const wchar_t16* lpszShortPath, wchar_t16* lpszLongPath, DWORD cchBuffer)
 {
     if (lpszShortPath == (const wchar_t16*)0)
@@ -3310,9 +3371,10 @@ __declspec(dllexport) DWORD QueryDosDeviceW(const wchar_t16* lpDeviceName, wchar
  * mounted into a directory, so the owning mount point of any path
  * is its drive root. A rooted path with no drive letter belongs to
  * the current drive. */
-// GAP: no directory-mounted (junction-style) volumes exist, so the walk
-// stops at the drive root instead of probing each ancestor for a mount
-// point — revisit when the VFS grows nested mounts.
+// GAP (DEFERRED): the VFS has no directory-mounted (junction-style)
+// volumes and no syscall to enumerate mount points, so there is nothing to
+// probe on each ancestor; the drive root is the only possible answer until
+// nested mounts exist.
 __declspec(dllexport) BOOL GetVolumePathNameW(const wchar_t16* lpszFileName, wchar_t16* lpszVolumePathName,
                                               DWORD cchBufferLength)
 {
@@ -3352,23 +3414,32 @@ __declspec(dllexport) BOOL GetVolumePathNameW(const wchar_t16* lpszFileName, wch
 /* Owned by kernel32_io.c. */
 __declspec(dllexport) BOOL GetFileSizeEx(HANDLE h, long long* lpFileSize);
 __declspec(dllexport) BOOL GetFileTime(HANDLE f, void* create, void* access, void* write);
+__declspec(dllexport) BOOL GetFileInformationByHandle(HANDLE f, void* info);
+__declspec(dllexport) DWORD GetFinalPathNameByHandleW(HANDLE h, wchar_t16* lpszFilePath, DWORD cchFilePath,
+                                                      DWORD dwFlags);
+__declspec(dllexport) BOOL SetFileTime(HANDLE hFile, const void* lpCreationTime, const void* lpLastAccessTime,
+                                       const void* lpLastWriteTime);
 
 /* FILE_INFO_BY_HANDLE_CLASS values we answer. */
 #define DUETOS_FileBasicInfo 0
 #define DUETOS_FileStandardInfo 1
+#define DUETOS_FileNameInfo 2
+#define DUETOS_FileDispositionInfo 4
+#define DUETOS_FileAllocationInfo 5
+#define DUETOS_FileEndOfFileInfo 6
+#define DUETOS_FileStreamInfo 7
+#define DUETOS_FileCompressionInfo 8
+#define DUETOS_FileAttributeTagInfo 9
+#define DUETOS_FileStorageInfo 16
+#define DUETOS_FileAlignmentInfo 17
+#define DUETOS_FileIdInfo 18
+#define DUETOS_FileDispositionInfoEx 21
 
-/* GetFileInformationByHandleEx — the two classes that carry the
- * information DuetOS actually holds about an open handle.
- *
- * FileStandardInfo's sizes come from the real GetFileSizeEx, and
- * FileBasicInfo's timestamps and attributes come from the same
- * source GetFileTime / GetFileInformationByHandle use. Every other
- * class is refused with ERROR_INVALID_PARAMETER rather than
- * zero-filled, so a caller that needs FileIdInfo or
- * FileStreamInfo finds out instead of consuming zeroes as data. */
-// GAP: only FileBasicInfo and FileStandardInfo are answered; the remaining
-// FILE_INFO_BY_HANDLE_CLASS values fail loudly — add a class here when the
-// kernel gains a query that can back it.
+/* GetFileInformationByHandleEx — standard Win32 info classes backed by
+ * DuetOS handle metadata: FileBasicInfo, FileStandardInfo, FileNameInfo,
+ * FileStreamInfo, FileCompressionInfo, FileAttributeTagInfo,
+ * FileStorageInfo, FileAlignmentInfo, and FileIdInfo. Remaining
+ * directory/remote classes fail with ERROR_INVALID_PARAMETER. */
 __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileInformationClass, void* lpFileInformation,
                                                         DWORD dwBufferSize)
 {
@@ -3425,20 +3496,258 @@ __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileIn
         return 1;
     }
 
+    if (FileInformationClass == DUETOS_FileNameInfo)
+    {
+        /* FILE_NAME_INFO: DWORD FileNameLength (in bytes) + WCHAR FileName[1]. */
+        if (dwBufferSize < 8)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        wchar_t16 path[260];
+        const DWORD chars = GetFinalPathNameByHandleW(hFile, path, 260u, 0u);
+        if (chars == 0u || chars >= 260u)
+            return 0;
+        /* Strip leading "\\?\" prefix if present to match Win32 FileNameInfo. */
+        const wchar_t16* src = path;
+        DWORD src_chars = chars;
+        if (src_chars >= 6u && src[0] == '\\' && src[1] == '\\' && src[2] == '?' && src[3] == '\\' && src[5] == ':')
+        {
+            src += 6u;
+            src_chars -= 6u;
+        }
+        const DWORD name_bytes = src_chars * 2u;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        *(DWORD*)(b + 0) = name_bytes;
+        if (dwBufferSize < 4u + name_bytes)
+        {
+            SetLastError(234 /* ERROR_MORE_DATA */);
+            return 0;
+        }
+        wchar_t16* dst = (wchar_t16*)(b + 4);
+        for (DWORD i = 0; i < src_chars; ++i)
+            dst[i] = src[i];
+        if (dwBufferSize >= 4u + name_bytes + 2u)
+            dst[src_chars] = 0;
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileStreamInfo)
+    {
+        /* FILE_STREAM_INFO: NextEntryOffset(4) + StreamNameLength(4) +
+         * StreamSize(8) + StreamAllocationSize(8) + StreamName(WCHAR[7] "::$DATA") = 38 bytes (40 aligned). */
+        static const wchar_t16 kDefaultStream[] = {':', ':', '$', 'D', 'A', 'T', 'A', 0};
+        const DWORD name_chars = 7u;
+        const DWORD needed = 24u + name_chars * 2u;
+        if (dwBufferSize < needed)
+        {
+            SetLastError(234 /* ERROR_MORE_DATA */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+            return 0;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        for (DWORD i = 0; i < needed; ++i)
+            b[i] = 0;
+        *(DWORD*)(b + 0) = 0u;              /* NextEntryOffset = 0 (last entry) */
+        *(DWORD*)(b + 4) = name_chars * 2u; /* StreamNameLength in bytes */
+        *(long long*)(b + 8) = size;        /* StreamSize */
+        *(long long*)(b + 16) = size;       /* StreamAllocationSize */
+        wchar_t16* dst = (wchar_t16*)(b + 24);
+        for (DWORD i = 0; i < name_chars; ++i)
+            dst[i] = kDefaultStream[i];
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileCompressionInfo)
+    {
+        /* FILE_COMPRESSION_INFO: LARGE_INTEGER CompressedFileSize +
+         * WORD CompressionFormat + 3x BYTE shift + 3x BYTE reserved = 16 bytes. */
+        if (dwBufferSize < 16)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+            return 0;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        for (DWORD i = 0; i < 16; ++i)
+            b[i] = 0;
+        *(long long*)(b + 0) = size; /* CompressedFileSize */
+        /* CompressionFormat = 0 (COMPRESSION_FORMAT_NONE) */
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileAttributeTagInfo)
+    {
+        /* FILE_ATTRIBUTE_TAG_INFO: DWORD FileAttributes + DWORD ReparseTag = 8 bytes. */
+        if (dwBufferSize < 8)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        *(DWORD*)(b + 0) = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+        *(DWORD*)(b + 4) = 0u;    /* ReparseTag (no reparse points) */
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileStorageInfo)
+    {
+        /* FILE_STORAGE_INFO: 7 * ULONG = 28 bytes. */
+        if (dwBufferSize < 28)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        DWORD* d = (DWORD*)lpFileInformation;
+        d[0] = 512u;  /* LogicalBytesPerSector */
+        d[1] = 4096u; /* PhysicalBytesPerSectorForAtomicity */
+        d[2] = 4096u; /* PhysicalBytesPerSectorForPerformance */
+        d[3] = 4096u; /* FileSystemEffectivePhysicalBytesPerSectorForAtomicity */
+        d[4] = 0u;    /* Flags */
+        d[5] = 0u;    /* ByteOffsetForSectorAlignment */
+        d[6] = 0u;    /* ByteOffsetForPartitionAlignment */
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileAlignmentInfo)
+    {
+        /* FILE_ALIGNMENT_INFO: ULONG AlignmentRequirement = 4 bytes. */
+        if (dwBufferSize < 4)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        *(DWORD*)lpFileInformation = 0u; /* FILE_BYTE_ALIGNMENT */
+        return 1;
+    }
+
+    if (FileInformationClass == DUETOS_FileIdInfo)
+    {
+        /* FILE_ID_INFO: ULONGLONG VolumeSerialNumber + FILE_ID_128 FileId = 24 bytes. */
+        if (dwBufferSize < 24)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        unsigned char bhfi[52];
+        if (!GetFileInformationByHandle(hFile, bhfi))
+            return 0;
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        for (DWORD i = 0; i < 24; ++i)
+            b[i] = 0;
+        *(unsigned long long*)(b + 0) = (unsigned long long)(*(DWORD*)(bhfi + 28)); /* VolumeSerialNumber */
+        *(DWORD*)(b + 8) = *(DWORD*)(bhfi + 48);                                    /* nFileIndexLow */
+        *(DWORD*)(b + 12) = *(DWORD*)(bhfi + 44);                                   /* nFileIndexHigh */
+        return 1;
+    }
+
     SetLastError(87 /* ERROR_INVALID_PARAMETER */);
     return 0;
 }
 
-// STUB: every FILE_INFO_BY_HANDLE_CLASS is refused — DuetOS has no
-// by-handle truncate, no set-times and no delete-on-close syscall, so there
-// is nothing to route a write to. Returning FALSE + ERROR_NOT_SUPPORTED is
-// what a caller can act on; the marker stays until those syscalls exist.
 __declspec(dllexport) BOOL SetFileInformationByHandle(HANDLE hFile, int FileInformationClass, void* lpFileInformation,
                                                       DWORD dwBufferSize)
 {
-    (void)hFile;
-    (void)lpFileInformation;
-    (void)dwBufferSize;
+    if (FileInformationClass == DUETOS_FileBasicInfo)
+    {
+        /* FILE_BASIC_INFO: 40 bytes (CreationTime, LastAccessTime, LastWriteTime,
+         * ChangeTime, FileAttributes). Forward timestamps to SetFileTime. */
+        if (lpFileInformation == (void*)0 || dwBufferSize < 40)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (!kernel32_is_file_handle_raw((unsigned long long)(UINT_PTR)hFile))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        const unsigned char* b = (const unsigned char*)lpFileInformation;
+        return SetFileTime(hFile, b + 0, b + 8, b + 16);
+    }
+
+    if (FileInformationClass == DUETOS_FileDispositionInfo || FileInformationClass == DUETOS_FileDispositionInfoEx)
+    {
+        const DWORD min_sz = (FileInformationClass == DUETOS_FileDispositionInfo) ? 1u : 4u;
+        if (lpFileInformation == (void*)0 || dwBufferSize < min_sz)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (!kernel32_is_file_handle_raw((unsigned long long)(UINT_PTR)hFile))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        const DWORD flags = (FileInformationClass == DUETOS_FileDispositionInfo)
+                                ? (DWORD)(*(const unsigned char*)lpFileInformation)
+                                : (*(const DWORD*)lpFileInformation);
+        if ((flags & 1u) == 0u)
+            return 1; /* clearing delete-on-close is a valid no-op */
+        SetLastError(50 /* ERROR_NOT_SUPPORTED */);
+        return 0;
+    }
+
+    if (FileInformationClass == DUETOS_FileAllocationInfo || FileInformationClass == DUETOS_FileEndOfFileInfo)
+    {
+        /* FILE_ALLOCATION_INFO / FILE_END_OF_FILE_INFO: single 8-byte
+         * signed LARGE_INTEGER length. */
+        if (lpFileInformation == (void*)0 || dwBufferSize < 8)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        const unsigned char* p = (const unsigned char*)lpFileInformation;
+        unsigned long long uval = 0;
+        for (int i = 0; i < 8; ++i)
+            uval |= ((unsigned long long)p[i]) << (i * 8);
+        long long target_size = (long long)uval;
+        if (target_size < 0)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (!kernel32_is_file_handle_raw((unsigned long long)(UINT_PTR)hFile))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                           "D"((long long)(UINT_PTR)hFile), "S"(target_size)
+                         : "memory");
+        if (rv != 0)
+        {
+            SetLastError(5 /* ERROR_ACCESS_DENIED */);
+            return 0;
+        }
+        return 1;
+    }
+
     /* Distinguish "I know this class and cannot do it" from "I do not
      * know this class at all" so a caller's diagnostics stay useful. */
     if (FileInformationClass >= 0 && FileInformationClass <= 22)
@@ -3747,13 +4056,39 @@ __declspec(dllexport) BOOL IsDBCSLeadByte(unsigned char TestChar)
     return 0;
 }
 
+int kernel32_file_times_op(unsigned long long op, HANDLE f, unsigned long long times[3]);
+
+/* SetFileTime - store the supplied FILETIMEs in the kernel per-file
+ * timestamp overlay (SYS_WIN32_EXT_OP op 3, kCapFsWrite). A NULL
+ * pointer travels as 0 = "leave unchanged"; so does an all-ones
+ * FILETIME (Win32's "stop updating" sentinel -- the kernel performs no
+ * automatic updates to stop). Every later GetFileTime / FileBasicInfo
+ * query on the same file, from any process, observes the values. */
 __declspec(dllexport) BOOL SetFileTime(HANDLE hFile, const void* lpCreationTime, const void* lpLastAccessTime,
                                        const void* lpLastWriteTime)
 {
-    (void)lpCreationTime;
-    (void)lpLastAccessTime;
-    (void)lpLastWriteTime;
-    return (hFile != (HANDLE)0 && hFile != (HANDLE)(long long)-1) ? 1 : 0;
+    if (!kernel32_is_file_handle_raw((unsigned long long)hFile))
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    const void* ins[3] = {lpCreationTime, lpLastAccessTime, lpLastWriteTime};
+    unsigned long long t[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (ins[i] != (const void*)0)
+        {
+            const unsigned char* p = (const unsigned char*)ins[i];
+            for (int k = 0; k < 8; ++k)
+                t[i] |= ((unsigned long long)p[k]) << (k * 8);
+        }
+    }
+    if (!kernel32_file_times_op(3 /* FileSetTimes */, hFile, t))
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) BOOL CancelIo(HANDLE hFile)
@@ -3858,3 +4193,4 @@ __declspec(dllexport) void* AddDllDirectory(const wchar_t16* NewDirectory)
     return (void*)0xD11D0001ULL;
 }
 #endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+#endif /* !DUETOS_WAVE25_HOST_TEST */

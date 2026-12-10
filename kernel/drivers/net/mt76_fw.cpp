@@ -1,7 +1,11 @@
 #include "drivers/net/mt76_fw.h"
 
+#include "drivers/net/mt7921_contract.h"
+
+#ifndef DUETOS_HOST_TEST
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#endif
 
 namespace duetos::drivers::net
 {
@@ -40,7 +44,8 @@ u32 Fletcher32(const u8* data, u32 size)
     u32 i = 0;
     while (i + 1 < size)
     {
-        const u16 word = static_cast<u16>(data[i]) | (static_cast<u16>(data[i + 1]) << 8);
+        const u16 word =
+            static_cast<u16>(static_cast<u16>(data[i]) | static_cast<u16>(static_cast<u16>(data[i + 1]) << 8u));
         sum1 = (sum1 + word) % 0xFFFFu;
         sum2 = (sum2 + sum1) % 0xFFFFu;
         i += 2;
@@ -96,6 +101,100 @@ const char* Mt76FirmwareBasenameForFamily(Mt76Family family)
     }
 }
 
+const char* Mt76RomPatchBasenameForFamily(Mt76Family family)
+{
+    switch (family)
+    {
+    case Mt76Family::Mt7921:
+        return mt7921::kRomPatchFirmwarePath;
+    case Mt76Family::Mt7922:
+        return mt7921::kMt7922RomPatchFirmwarePath;
+    case Mt76Family::Mt7925:
+        return mt7921::kMt7925RomPatchFirmwarePath;
+    default:
+        return nullptr;
+    }
+}
+
+::duetos::core::Result<void> Mt76FirmwareVerifyStagingPair(Mt76Family family, const u8* rom_patch, u32 rom_patch_size,
+                                                           const u8* wifi_ram, u32 wifi_ram_size,
+                                                           Mt76FirmwareStagingVerification* out_result)
+{
+    if (out_result != nullptr)
+        *out_result = {};
+    if (rom_patch == nullptr || wifi_ram == nullptr || out_result == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (family != Mt76Family::Mt7921 && family != Mt76Family::Mt7922 && family != Mt76Family::Mt7925)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    mt7921::FirmwareSummary patch_summary = {};
+    const mt7921::Status patch_status =
+        mt7921::ValidateFirmwareContainer(mt7921::FirmwareKind::RomPatch, rom_patch, rom_patch_size, &patch_summary);
+    if (patch_status != mt7921::Status::Ok)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    mt7921::FirmwareSummary ram_summary = {};
+    const mt7921::Status ram_status =
+        mt7921::ValidateFirmwareContainer(mt7921::FirmwareKind::WifiRam, wifi_ram, wifi_ram_size, &ram_summary);
+    if (ram_status != mt7921::Status::Ok)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    if (patch_summary.requires_encrypted_download || ram_summary.requires_encrypted_download)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    constexpr u32 kMaxRegions = 32u;
+    mt7921::FirmwareRegionDescriptor patch_regions[kMaxRegions] = {};
+    mt7921::FirmwareRegionDescriptor ram_regions[kMaxRegions] = {};
+    u32 patch_region_count = 0;
+    u32 ram_region_count = 0;
+
+    if (mt7921::ExtractFirmwareRegions(mt7921::FirmwareKind::RomPatch, rom_patch, rom_patch_size, patch_regions,
+                                       kMaxRegions, &patch_region_count) != mt7921::Status::Ok)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+    if (mt7921::ExtractFirmwareRegions(mt7921::FirmwareKind::WifiRam, wifi_ram, wifi_ram_size, ram_regions, kMaxRegions,
+                                       &ram_region_count) != mt7921::Status::Ok)
+    {
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+
+    u32 total_chunks = 0;
+    for (u32 i = 0; i < patch_region_count; ++i)
+    {
+        if (!patch_regions[i].downloadable)
+            continue;
+        const u32 region_chunks =
+            (patch_regions[i].payload_bytes + kMt76FwScatterChunkMaxBytes - 1u) / kMt76FwScatterChunkMaxBytes;
+        if (region_chunks > 0xFFFFFFFFu - total_chunks)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+        total_chunks += region_chunks;
+    }
+    for (u32 i = 0; i < ram_region_count; ++i)
+    {
+        if (!ram_regions[i].downloadable)
+            continue;
+        const u32 region_chunks =
+            (ram_regions[i].payload_bytes + kMt76FwScatterChunkMaxBytes - 1u) / kMt76FwScatterChunkMaxBytes;
+        if (region_chunks > 0xFFFFFFFFu - total_chunks)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+        total_chunks += region_chunks;
+    }
+
+    out_result->valid = true;
+    out_result->family = family;
+    out_result->rom_patch_regions = patch_summary.region_count;
+    out_result->rom_patch_payload_bytes = patch_summary.payload_bytes;
+    out_result->wifi_ram_regions = ram_summary.region_count;
+    out_result->wifi_ram_download_regions = ram_summary.download_region_count;
+    out_result->wifi_ram_payload_bytes = ram_summary.payload_bytes;
+    out_result->start_override_address = ram_summary.start_override_address;
+    out_result->total_scatter_chunks = total_chunks;
+    out_result->rom_patch_fletcher32 = Fletcher32(rom_patch, rom_patch_size);
+    out_result->wifi_ram_fletcher32 = Fletcher32(wifi_ram, wifi_ram_size);
+    return ::duetos::core::Result<void>{};
+}
+
 ::duetos::core::Result<void> Mt76FirmwareParse(const u8* blob, u32 blob_size, Mt76FirmwareParsed* parsed)
 {
     if (blob == nullptr || parsed == nullptr)
@@ -132,6 +231,7 @@ const char* Mt76FirmwareBasenameForFamily(Mt76Family family)
 
 void Mt76FirmwareLog(const Mt76FirmwareParsed& parsed)
 {
+#ifndef DUETOS_HOST_TEST
     arch::SerialWrite("[mt76-fw] flavour=");
     arch::SerialWrite(Mt76FwFlavourName(parsed.flavour));
     arch::SerialWrite(" size=");
@@ -148,10 +248,14 @@ void Mt76FirmwareLog(const Mt76FirmwareParsed& parsed)
     arch::SerialWrite(" fletcher32=");
     arch::SerialWriteHex(parsed.fletcher32);
     arch::SerialWrite("\n");
+#else
+    (void)parsed;
+#endif
 }
 
 void Mt76FirmwareSelfTest()
 {
+#ifndef DUETOS_HOST_TEST
     // Build a synthetic v3 container: 8-byte magic + 4 padding +
     // version + build date + region count + minimum payload tail.
     constexpr u32 kSize = 32u * 1024;
@@ -230,10 +334,21 @@ void Mt76FirmwareSelfTest()
     // Basename mapping spot-check.
     KASSERT(Mt76FirmwareBasenameForFamily(Mt76Family::Mt7921) != nullptr, "drivers/net/mt76_fw",
             "MT7921 basename should be set");
+    KASSERT(Mt76FirmwareBasenameForFamily(Mt76Family::Mt7922) != nullptr, "drivers/net/mt76_fw",
+            "MT7922 basename should be set");
+    KASSERT(Mt76FirmwareBasenameForFamily(Mt76Family::Mt7925) != nullptr, "drivers/net/mt76_fw",
+            "MT7925 basename should be set");
+    KASSERT(Mt76RomPatchBasenameForFamily(Mt76Family::Mt7921) != nullptr, "drivers/net/mt76_fw",
+            "MT7921 ROM patch basename should be set");
+    KASSERT(Mt76RomPatchBasenameForFamily(Mt76Family::Mt7922) != nullptr, "drivers/net/mt76_fw",
+            "MT7922 ROM patch basename should be set");
+    KASSERT(Mt76RomPatchBasenameForFamily(Mt76Family::Mt7925) != nullptr, "drivers/net/mt76_fw",
+            "MT7925 ROM patch basename should be set");
     KASSERT(Mt76FirmwareBasenameForFamily(Mt76Family::Unknown) == nullptr, "drivers/net/mt76_fw",
             "Unknown family basename should be null");
 
     arch::SerialWrite("[mt76-fw] selftest pass\n");
+#endif
 }
 
 } // namespace duetos::drivers::net

@@ -8,6 +8,7 @@
 #include "net/stack.h"
 #include "sched/sched.h"
 #include "subsystems/audio/audio_backend.h"
+#include "drivers/video/aero_start_menu.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
@@ -18,6 +19,7 @@
 #include "drivers/video/shadow.h"
 #include "drivers/video/taskbar_start.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/widget.h"
 
 namespace duetos::drivers::video
@@ -114,6 +116,24 @@ constinit u32 g_search_y = 0;
 constinit u32 g_search_w = 0;
 constinit u32 g_search_h = 0;
 
+// Wave 17 Aero taskbar cached bounds & hover preview state.
+constinit u32 g_cc_x = 0;
+constinit u32 g_cc_y = 0;
+constinit u32 g_cc_w = 0;
+constinit u32 g_cc_h = 0;
+constinit u32 g_aero_orb_x = 0;
+constinit u32 g_aero_orb_y = 0;
+constinit u32 g_aero_orb_w = 0;
+constinit u32 g_aero_orb_h = 0;
+constinit WindowHandle g_aero_hover_win = kWindowInvalid;
+constinit AeroRect g_aero_hover_pill = {0u, 0u, 0u, 0u};
+constinit AeroHoverPreviewLayout g_aero_preview_layout = {};
+constinit u8 g_window_abi_override[kMaxWindows] = {
+    0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+    0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+    0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu,
+};
+
 // Last-painted app-button layout. Updated by TaskbarRedraw; consumed by
 // TaskbarTabAt. Capacity has to cover the island's pinned launchers PLUS
 // the running windows that aren't pinned, so it is deliberately larger
@@ -141,7 +161,8 @@ u32 TextRowY()
 bool IsDuetFamily(ThemeId id)
 {
     return id == ThemeId::Duet || id == ThemeId::DuetLight || id == ThemeId::DuetBlue || id == ThemeId::DuetViolet ||
-           id == ThemeId::DuetGreen || id == ThemeId::DuetClassic;
+           id == ThemeId::DuetGreen || id == ThemeId::DuetClassic || id == ThemeId::DuetAero ||
+           id == ThemeId::DuetAeroLight;
 }
 
 // START button + tab metrics. Shared by the paint pass and by the
@@ -584,6 +605,696 @@ void DrawTaskbarGlyph(u32 gx, u32 gy, u32 size, u32 ink, u32 bg, bool have_role,
     }
 }
 
+ShellAbiKind ResolveWindowAbi(WindowHandle h)
+{
+    if (h < kMaxWindows && g_window_abi_override[h] <= 2u)
+    {
+        return static_cast<ShellAbiKind>(g_window_abi_override[h]);
+    }
+    const u8 cls = TaskbarClassifyTitleAbi(WindowTitle(h), WindowOwnerPid(h));
+    return (cls <= 2u) ? static_cast<ShellAbiKind>(cls) : ShellAbiKind::Duet;
+}
+
+const char* AeroAbiLabel(ShellAbiKind abi)
+{
+    switch (abi)
+    {
+    case ShellAbiKind::Pe64:
+        return "PE64";
+    case ShellAbiKind::Elf:
+        return "ELF";
+    case ShellAbiKind::Duet:
+    default:
+        return "DUET";
+    }
+}
+
+u32 LerpRgb(u32 a, u32 b, u32 num, u32 den)
+{
+    if (den == 0u)
+    {
+        return a & 0x00FFFFFFu;
+    }
+    if (num >= den)
+    {
+        return b & 0x00FFFFFFu;
+    }
+    const u32 ar = (a >> 16) & 0xFFu;
+    const u32 ag = (a >> 8) & 0xFFu;
+    const u32 ab = a & 0xFFu;
+    const u32 br = (b >> 16) & 0xFFu;
+    const u32 bg = (b >> 8) & 0xFFu;
+    const u32 bb = b & 0xFFu;
+    const u32 inv = den - num;
+    const u32 r = (ar * inv + br * num + den / 2u) / den;
+    const u32 g = (ag * inv + bg * num + den / 2u) / den;
+    const u32 bl = (ab * inv + bb * num + den / 2u) / den;
+    return (r << 16) | (g << 8) | bl;
+}
+
+u32 IntegerSqrt(u32 n)
+{
+    u32 x = n;
+    u32 y = (x + 1u) / 2u;
+    while (y < x)
+    {
+        x = y;
+        y = (x + n / x) / 2u;
+    }
+    return x;
+}
+
+// Render the Concept D (Aero Neo) 36px circular Start Orb:
+//   - Soft radial sky-blue halo glow (`16px` idle / `22px` hover/open)
+//   - Anti-aliased 3-stop vertical glass gradient (`#5EEAD4 -> #0EA5E9 -> #1D4ED8`)
+//   - Curved top white specular gloss dome
+//   - Crisp 1px `white/60` (`0x99FFFFFF`) circular rim
+//   - Procedural pure-white `◈` Duet diamond emblem (zero external bitmap)
+void DrawAeroStartOrb(const AeroStartOrbRect& orb, const AeroStartOrbStyle& style)
+{
+    if (orb.diameter == 0u || orb.radius == 0u)
+    {
+        return;
+    }
+    const auto info = FramebufferGet();
+    const i32 cx = orb.cx;
+    const i32 cy = orb.cy;
+    const i32 r = static_cast<i32>(orb.radius);
+    const i32 glow_r = static_cast<i32>(orb.radius + style.glow_radius_px);
+    const u32 halo_rgb = style.halo_argb & 0x00FFFFFFu;
+    const u32 halo_max_a = (style.halo_argb >> 24) & 0xFFu;
+
+    // 1. Radial outer sky-blue halo glow (quadratic falloff outside the orb rim).
+    if (halo_max_a > 0u && style.glow_radius_px > 0u)
+    {
+        const i32 min_y = (cy - glow_r > 0) ? (cy - glow_r) : 0;
+        const i32 max_y =
+            (cy + glow_r < static_cast<i32>(info.height)) ? (cy + glow_r) : static_cast<i32>(info.height) - 1;
+        const i32 min_x = (cx - glow_r > 0) ? (cx - glow_r) : 0;
+        const i32 max_x =
+            (cx + glow_r < static_cast<i32>(info.width)) ? (cx + glow_r) : static_cast<i32>(info.width) - 1;
+        const u32 inner_sq = static_cast<u32>(r * r);
+        const u32 outer_sq = static_cast<u32>(glow_r * glow_r);
+        for (i32 py = min_y; py <= max_y; ++py)
+        {
+            const i32 dy = py - cy;
+            const u32 dy_sq = static_cast<u32>(dy * dy);
+            for (i32 px = min_x; px <= max_x; ++px)
+            {
+                const i32 dx = px - cx;
+                const u32 d2 = static_cast<u32>(dx * dx) + dy_sq;
+                if (d2 <= inner_sq || d2 >= outer_sq)
+                {
+                    continue;
+                }
+                const u32 dist = IntegerSqrt(d2);
+                const u32 delta = (dist > static_cast<u32>(r)) ? (dist - static_cast<u32>(r)) : 0u;
+                if (delta >= style.glow_radius_px)
+                {
+                    continue;
+                }
+                const u32 rem = style.glow_radius_px - delta;
+                const u32 a = (halo_max_a * rem * rem) / (style.glow_radius_px * style.glow_radius_px * 2u);
+                if (a > 2u)
+                {
+                    FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), (a << 24) | halo_rgb);
+                }
+            }
+        }
+    }
+
+    // 2. Anti-aliased 3-stop vertical gradient body + curved top specular + rim.
+    const u32 rim_a = (style.rim_argb >> 24) & 0xFFu;
+    const u32 rim_rgb = style.rim_argb & 0x00FFFFFFu;
+    const u32 spec_max_a = (style.specular_argb >> 24) & 0xFFu;
+    const u32 spec_rgb = style.specular_argb & 0x00FFFFFFu;
+    const i32 r_scaled = r * 4;
+    const i32 r_outer_sq = (r_scaled + 2) * (r_scaled + 2);
+    const i32 r_inner_sq = (r_scaled - 4) * (r_scaled - 4);
+    const i32 r_rim_sq = (r_scaled - 7) * (r_scaled - 7);
+    const u32 mid_row = (orb.diameter * 52u) / 100u;
+
+    for (u32 row = 0u; row < orb.diameter; ++row)
+    {
+        const u32 py = orb.y + row;
+        if (py >= info.height)
+        {
+            continue;
+        }
+        const u32 base_rgb = (row <= mid_row)
+                                 ? LerpRgb(style.grad_top_argb, style.grad_mid_argb, row, (mid_row > 0u) ? mid_row : 1u)
+                                 : LerpRgb(style.grad_mid_argb, style.grad_bot_argb, row - mid_row,
+                                           (orb.diameter > mid_row) ? (orb.diameter - mid_row) : 1u);
+        const i32 dy4 = (static_cast<i32>(py) - cy) * 4;
+        const i32 dy_sq = dy4 * dy4;
+        for (u32 col = 0u; col < orb.diameter; ++col)
+        {
+            const u32 px = orb.x + col;
+            if (px >= info.width)
+            {
+                continue;
+            }
+            const i32 dx4 = (static_cast<i32>(px) - cx) * 4;
+            const i32 d2 = dx4 * dx4 + dy_sq;
+            if (d2 > r_outer_sq)
+            {
+                continue;
+            }
+
+            u32 px_rgb = base_rgb;
+
+            // Curved upper-half Aero gloss specular dome.
+            if (row > 1u && row < orb.diameter / 2u)
+            {
+                const i32 sdx = static_cast<i32>(px) - cx;
+                const i32 sdy = static_cast<i32>(py) - (cy - r / 3);
+                const i32 ell =
+                    (sdx * sdx * 100) / ((r - 3) * (r - 3) + 1) + (sdy * sdy * 100) / ((r / 2) * (r / 2) + 1);
+                if (ell < 90)
+                {
+                    const u32 fade = (orb.diameter / 2u - row) * 255u / (orb.diameter / 2u);
+                    const u32 sa = (spec_max_a * fade * static_cast<u32>(90 - ell)) / (255u * 135u);
+                    px_rgb = BlendOver(px_rgb, spec_rgb, static_cast<u8>(sa));
+                }
+            }
+
+            // Crisp 1px inset rim highlight.
+            if (d2 >= r_rim_sq)
+            {
+                px_rgb = BlendOver(px_rgb, rim_rgb, static_cast<u8>(rim_a));
+            }
+
+            // Sub-pixel edge anti-aliasing.
+            if (d2 <= r_inner_sq)
+            {
+                FramebufferPutPixel(px, py, px_rgb);
+            }
+            else
+            {
+                const u32 span = static_cast<u32>(r_outer_sq - r_inner_sq);
+                const u32 cov = (span > 0u) ? ((static_cast<u32>(r_outer_sq - d2) * 255u) / span) : 255u;
+                FramebufferBlendPixel(px, py, (cov << 24) | px_rgb);
+            }
+        }
+    }
+
+    // 3. Crisp centered white `◈` Duet diamond emblem (outer hollow diamond + inner solid diamond).
+    const u32 emb = style.emblem_argb & 0x00FFFFFFu;
+    constexpr i32 kOuterR = 7;
+    for (i32 off = -1; off <= 0; ++off)
+    {
+        const i32 rr = kOuterR + off;
+        FramebufferDrawLine(cx, cy - rr, cx + rr, cy, emb);
+        FramebufferDrawLine(cx + rr, cy, cx, cy + rr, emb);
+        FramebufferDrawLine(cx, cy + rr, cx - rr, cy, emb);
+        FramebufferDrawLine(cx - rr, cy, cx, cy - rr, emb);
+    }
+    // Inner luminous core diamond (radius 3).
+    for (i32 dy = -3; dy <= 3; ++dy)
+    {
+        const i32 abs_y = (dy < 0) ? -dy : dy;
+        const i32 half = 3 - abs_y;
+        const u32 sx = static_cast<u32>(cx - half);
+        const u32 sy = static_cast<u32>(cy + dy);
+        FramebufferFillRect(sx, sy, static_cast<u32>(2 * half + 1), 1u, emb);
+    }
+}
+
+void DrawAeroHoverPreviewCard(WindowHandle h, const AeroHoverPreviewLayout& lay, bool light)
+{
+    if (h == kWindowInvalid || !WindowIsAlive(h) || lay.card.w == 0u || lay.card.h == 0u)
+    {
+        return;
+    }
+
+    const ShellStyleConfig& style = ShellStyleCurrent();
+    const ShellAbiKind abi = ResolveWindowAbi(h);
+    const u32 abi_rgb = ShellAbiAccentColor(abi, light) & 0x00FFFFFFu;
+    const u32 card_bg = light ? 0x00E4EFFAu : 0x000F1726u;
+    const u32 card_tint = light ? 0xDCE4EFFAu : 0xE20F1726u;
+    const u32 border_rgb = light ? 0x0094A3B8u : 0x00334866u;
+    const u32 text_primary = light ? 0x000F172Au : 0x00E6EDF7u;
+    const u32 text_muted = light ? 0x00475569u : 0x0094A3B8u;
+    constexpr u32 kRadius = 9u;
+
+    if (ThemeTactilityEffective())
+    {
+        RenderSoftShadow(static_cast<i32>(lay.card.x), static_cast<i32>(lay.card.y), lay.card.w, lay.card.h, 14u,
+                         light ? 64u : 128u, 0x00000000u);
+    }
+    if (style.glass_refraction == ShellGlassMode::Preblurred && AuroraWallpaperHasPreblurred())
+    {
+        AuroraWallpaperBlitPreblurredGlass(lay.card.x, lay.card.y, lay.card.w, lay.card.h, card_tint,
+                                           light ? 218u : 226u);
+    }
+    else if (style.glass_refraction == ShellGlassMode::LiveFrosted)
+    {
+        FramebufferApplyBackdropBlur(lay.card.x, lay.card.y, lay.card.w, lay.card.h, 5u, 1u, card_tint, kRadius);
+    }
+    else
+    {
+        FramebufferFillRoundRect(lay.card.x, lay.card.y, lay.card.w, lay.card.h, kRadius, card_bg);
+    }
+
+    FramebufferDrawRoundRect(lay.card.x, lay.card.y, lay.card.w, lay.card.h, kRadius, border_rgb);
+    // 2px ABI top accent hairline + 1px specular sheen.
+    if (lay.card.w > 2u * kRadius)
+    {
+        FramebufferFillRect(lay.card.x + kRadius, lay.card.y + 1u, lay.card.w - 2u * kRadius, 2u, abi_rgb);
+    }
+
+    // Header: window title, ABI pill badge, and hoverable close button.
+    const char* title = WindowTitle(h);
+    const char* safe_title = (title != nullptr && title[0] != '\0') ? title : "Window";
+    const u32 title_max_w = (lay.abi_badge.x > lay.header.x + 4u) ? (lay.abi_badge.x - lay.header.x - 4u) : 60u;
+    {
+        char tbuf[32] = {};
+        u32 tn = 0u;
+        while (safe_title[tn] != '\0' && tn + 1u < sizeof(tbuf))
+        {
+            tbuf[tn] = safe_title[tn];
+            ++tn;
+        }
+        tbuf[tn] = '\0';
+        while (tn > 2u && ChromeTextMeasure(ChromeTextRole::Caption, tbuf, ChromeTextWeight::Bold) > title_max_w)
+        {
+            tbuf[tn - 1u] = '.';
+            tbuf[tn - 2u] = '.';
+            tbuf[tn] = '\0';
+            --tn;
+        }
+        ChromeTextDraw(ChromeTextRole::Caption, lay.header.x, lay.header.y + 5u, tbuf, text_primary, card_bg,
+                       ChromeTextWeight::Bold);
+    }
+
+    // ABI badge pill.
+    const char* abi_txt = AeroAbiLabel(abi);
+    const u32 badge_bg = BlendOver(card_bg, abi_rgb, 0x36u);
+    FramebufferBlendRoundRect(lay.abi_badge.x, lay.abi_badge.y, lay.abi_badge.w, lay.abi_badge.h, 4u,
+                              (0x36u << 24) | abi_rgb);
+    FramebufferDrawRoundRect(lay.abi_badge.x, lay.abi_badge.y, lay.abi_badge.w, lay.abi_badge.h, 4u, abi_rgb);
+    const u32 bw = ChromeTextMeasure(ChromeTextRole::Caption, abi_txt);
+    ChromeTextDraw(ChromeTextRole::Caption,
+                   lay.abi_badge.x + ((lay.abi_badge.w > bw) ? (lay.abi_badge.w - bw) / 2u : 2u), lay.abi_badge.y + 2u,
+                   abi_txt, abi_rgb, badge_bg);
+
+    // Close (`x`) button.
+    u32 cx = 0u;
+    u32 cy = 0u;
+    CursorPosition(&cx, &cy);
+    const bool close_hov = lay.close_btn.Contains(cx, cy);
+    if (close_hov)
+    {
+        FramebufferFillRoundRect(lay.close_btn.x, lay.close_btn.y, lay.close_btn.w, lay.close_btn.h, 4u, 0x00DC2626u);
+    }
+    const u32 x_ink = close_hov ? 0x00FFFFFFu : text_muted;
+    const i32 x0 = static_cast<i32>(lay.close_btn.x + 5u);
+    const i32 y0 = static_cast<i32>(lay.close_btn.y + 5u);
+    const i32 x1 = static_cast<i32>(lay.close_btn.x + lay.close_btn.w - 6u);
+    const i32 y1 = static_cast<i32>(lay.close_btn.y + lay.close_btn.h - 6u);
+    FramebufferDrawLine(x0, y0, x1, y1, x_ink);
+    FramebufferDrawLine(x0, y1, x1, y0, x_ink);
+
+    // Miniature window thumbnail frame.
+    const u32 frame_top = light ? 0x00CBDDF2u : BlendOver(0x000A101Cu, abi_rgb, 42u);
+    const u32 frame_bot = light ? 0x00DFECFAu : 0x00080E1Au;
+    FramebufferFillRectGradient(lay.frame.x, lay.frame.y, lay.frame.w, lay.frame.h, frame_top, frame_bot);
+    FramebufferDrawRoundRect(lay.frame.x, lay.frame.y, lay.frame.w, lay.frame.h, 5u, BlendOver(card_bg, abi_rgb, 110u));
+    // Miniature titlebar + role icon + live status readout inside thumbnail.
+    FramebufferBlendFill(lay.frame.x + 1u, lay.frame.y + 1u, (lay.frame.w > 2u) ? (lay.frame.w - 2u) : lay.frame.w, 12u,
+                         light ? 0x80FFFFFFu : 0x26FFFFFFu);
+    FramebufferFillRect(lay.frame.x + 6u, lay.frame.y + 5u, 4u, 4u, abi_rgb);
+    FramebufferFillRect(lay.frame.x + lay.frame.w - 14u, lay.frame.y + 5u, 8u, 3u, 0x00F87171u);
+
+    ThemeRole role{};
+    const bool have_role = ThemeRoleForWindow(h, &role);
+    DrawTaskbarGlyph(lay.frame.x + 12u, lay.frame.y + 24u, 14u, abi_rgb, frame_bot, have_role, role);
+
+    const bool vis = WindowIsVisible(h);
+    const bool active = vis && (h == WindowActive());
+    const char* status_lbl = active ? "Active Window" : (vis ? "Running" : "Minimized");
+    ChromeTextDraw(ChromeTextRole::Caption, lay.frame.x + 34u, lay.frame.y + 24u, status_lbl, text_primary, frame_bot,
+                   ChromeTextWeight::Bold);
+    const char* sub = WindowGetSubtitle(h);
+    const char* meta =
+        (sub != nullptr && sub[0] != '\0')
+            ? sub
+            : (abi == ShellAbiKind::Pe64 ? "Win32 PE64" : (abi == ShellAbiKind::Elf ? "Linux ELF64" : "Duet Native"));
+    ChromeTextDraw(ChromeTextRole::Caption, lay.frame.x + 34u, lay.frame.y + 39u, meta, text_muted, frame_bot);
+}
+
+void DrawAeroTaskbar()
+{
+    const auto info = FramebufferGet();
+    const bool light = (ThemeCurrentId() == ThemeId::DuetAeroLight);
+    const ShellStyleConfig& style = ShellStyleCurrent();
+    const bool centered = (style.taskbar_align == ShellTaskbarAlign::Centered);
+
+    const u32 bar_x = 0u;
+    const u32 bar_w = info.width;
+    const u32 bar_h = (g_h >= kAeroTaskbarHeight) ? g_h : kAeroTaskbarHeight;
+    g_bar_x = bar_x;
+    g_bar_w = bar_w;
+    g_bar_radius = 0u;
+
+    // Subtle upward depth lift shadow.
+    if (ThemeTactilityEffective() && g_y >= 6u)
+    {
+        const u8 sh = light ? 44u : 84u;
+        RenderSoftShadow(0, static_cast<i32>(g_y) - 6, bar_w, 6u, 8u, sh, 0x00000000u);
+    }
+
+    // Grounded 44px frosted glass surface: pre-blurred wallpaper -> cobalt gradient -> 1px top specular.
+    const u32 glass_tint = light ? 0xD6DCEAF8u : 0xDF07101Fu;
+    const u32 bar_bg_approx = light ? 0x00DCEAF8u : 0x00060D1Au;
+    const u32 text_primary = light ? 0x000F172Au : 0x00E6EDF7u;
+    const u32 text_muted = light ? 0x00475569u : 0x0094A3B8u;
+    const u32 accent_rgb = light ? 0x000284C7u : 0x0038BDF8u;
+
+    if (style.glass_refraction == ShellGlassMode::Preblurred && AuroraWallpaperHasPreblurred())
+    {
+        AuroraWallpaperBlitPreblurredGlass(bar_x, g_y, bar_w, bar_h, glass_tint, light ? 214u : 220u);
+    }
+    else if (style.glass_refraction == ShellGlassMode::LiveFrosted)
+    {
+        FramebufferApplyBackdropBlur(bar_x, g_y, bar_w, bar_h, 6u, 1u, glass_tint, 0u);
+    }
+    else
+    {
+        FramebufferFillRectGradient(bar_x, g_y, bar_w, bar_h, light ? 0x00F4F9FFu : 0x0007101Fu,
+                                    light ? 0x00D0E2F8u : 0x00040914u);
+    }
+    // Subtle vertical glass sheen over the upper half + 1px top specular highlight.
+    FramebufferBlendFill(bar_x, g_y + 1u, bar_w, bar_h / 2u, light ? 0x40FFFFFFu : 0x12FFFFFFu);
+    FramebufferBlendFill(bar_x, g_y, bar_w, 1u, light ? 0xE6FFFFFFu : 0x38FFFFFFu);
+
+    // Build running/minimized window roster.
+    WindowHandle roster[kMaxTabs] = {};
+    u32 roster_count = 0u;
+    const u32 reg_count = WindowRegistryCount();
+    for (u32 i = 0u; i < reg_count && roster_count < kMaxTabs; ++i)
+    {
+        if (!WindowIsAlive(i))
+        {
+            continue;
+        }
+        if (WindowIsVisible(i) || IsWindowMinimizedHint(i))
+        {
+            roster[roster_count++] = i;
+        }
+    }
+
+    const AeroTaskbarButtonsLayout lay =
+        ComputeAeroTaskbarButtonsLayout(info.width, info.height, bar_h, centered, roster_count, true, g_y);
+
+    u32 cur_x = 0u;
+    u32 cur_y = 0u;
+    CursorPosition(&cur_x, &cur_y);
+
+    // 1. Concept D 36px Circular Start Orb.
+    const bool orb_hovered = lay.orb.Contains(cur_x, cur_y);
+    const bool orb_open = AeroStartMenuIsOpen() || MenuIsStartMenuOpen();
+    const AeroStartOrbStyle orb_style = ComputeAeroStartOrbStyle(orb_hovered, orb_open, light);
+    DrawAeroStartOrb(lay.orb, orb_style);
+    g_aero_orb_x = lay.orb.x;
+    g_aero_orb_y = lay.orb.y;
+    g_aero_orb_w = lay.orb.diameter;
+    g_aero_orb_h = lay.orb.diameter;
+
+    // 2. Compact Search Pill (`Alt+Space`).
+    g_search_x = g_search_y = g_search_w = g_search_h = 0u;
+    if (lay.search_pill.w > 0u && lay.search_pill.h > 0u)
+    {
+        const AeroRect& sp = lay.search_pill;
+        const bool ql_open = QuickLauncherIsOpen();
+        const bool sp_hov = sp.Contains(cur_x, cur_y);
+        const u32 sp_fill = ql_open
+                                ? ((0x3Cu << 24) | accent_rgb)
+                                : (sp_hov ? (light ? 0x70FFFFFFu : 0x26FFFFFFu) : (light ? 0x48FFFFFFu : 0x16FFFFFFu));
+        const u32 sp_border = ql_open ? accent_rgb : (light ? 0x00A7BCD4u : 0x002B3D56u);
+        const u32 sp_bg = BlendOver(bar_bg_approx, sp_fill & 0x00FFFFFFu, static_cast<u8>((sp_fill >> 24) & 0xFFu));
+        FramebufferBlendRoundRect(sp.x, sp.y, sp.w, sp.h, 8u, sp_fill);
+        FramebufferDrawRoundRect(sp.x, sp.y, sp.w, sp.h, 8u, sp_border);
+
+        const i32 lcx = static_cast<i32>(sp.x + 12u);
+        const i32 lcy = static_cast<i32>(sp.y + sp.h / 2u - 1u);
+        const u32 lens_rgb = ql_open ? accent_rgb : text_primary;
+        FramebufferDrawCircle(lcx, lcy, 4u, lens_rgb);
+        FramebufferDrawLine(lcx + 3, lcy + 3, lcx + 6, lcy + 6, lens_rgb);
+
+        const u32 sy = sp.y + ((sp.h > 11u) ? (sp.h - 11u) / 2u : 4u);
+        ChromeTextDraw(ChromeTextRole::Caption, sp.x + 24u, sy, ql_open ? "Palette..." : "Alt+Space",
+                       (ql_open || sp_hov) ? text_primary : text_muted, sp_bg);
+
+        g_search_x = sp.x;
+        g_search_y = sp.y;
+        g_search_w = sp.w;
+        g_search_h = sp.h;
+    }
+
+    // 3. Running Window Capsules with 2px Glowing ABI Bottom Underline.
+    g_tab_count = 0u;
+    WindowHandle hovered_win = kWindowInvalid;
+    AeroRect hovered_pill{};
+    for (u32 i = 0u; i < lay.pill_count && i < roster_count; ++i)
+    {
+        const WindowHandle h = roster[i];
+        const AeroRect& pr = lay.pills[i];
+        const bool visible = WindowIsVisible(h);
+        const bool is_active = visible && (h == WindowActive());
+        const bool hovered = pr.Contains(cur_x, cur_y);
+        const ShellAbiKind abi = ResolveWindowAbi(h);
+        const u32 abi_rgb = ShellAbiAccentColor(abi, light) & 0x00FFFFFFu;
+
+        const u32 fill_argb =
+            is_active ? (light ? 0x80FFFFFFu : 0x2AFFFFFFu)
+                      : (hovered ? (light ? 0x64FFFFFFu : 0x22FFFFFFu) : (light ? 0x42FFFFFFu : 0x16FFFFFFu));
+        const u32 border_rgb =
+            is_active ? BlendOver(bar_bg_approx, abi_rgb, 140u)
+                      : (hovered ? (light ? 0x0094A3B8u : 0x00476082u) : (light ? 0x00B8CBE0u : 0x0024354Du));
+        const u32 pill_bg =
+            BlendOver(bar_bg_approx, fill_argb & 0x00FFFFFFu, static_cast<u8>((fill_argb >> 24) & 0xFFu));
+
+        FramebufferBlendRoundRect(pr.x, pr.y, pr.w, pr.h, 8u, fill_argb);
+        FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, 8u, border_rgb);
+
+        // Role glyph + ABI dot + truncated title.
+        ThemeRole role{};
+        const bool have_role = ThemeRoleForWindow(h, &role);
+        DrawTaskbarGlyph(pr.x + 8u, pr.y + (pr.h > 10u ? (pr.h - 10u) / 2u : 2u), 10u,
+                         is_active ? abi_rgb : text_primary, pill_bg, have_role, role);
+
+        const char* title = WindowTitle(h);
+        if (title != nullptr && pr.w > 28u)
+        {
+            const u32 text_x = pr.x + 23u;
+            const u32 text_max_w = pr.w - 29u;
+            char tbuf[32] = {};
+            u32 tn = 0u;
+            while (title[tn] != '\0' && tn + 1u < sizeof(tbuf))
+            {
+                tbuf[tn] = title[tn];
+                ++tn;
+            }
+            tbuf[tn] = '\0';
+            const ChromeTextWeight wgt = is_active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+            while (tn > 2u && ChromeTextMeasure(ChromeTextRole::Caption, tbuf, wgt) > text_max_w)
+            {
+                tbuf[tn - 1u] = '.';
+                tbuf[tn - 2u] = '.';
+                tbuf[tn] = '\0';
+                --tn;
+            }
+            const u32 ty = pr.y + ((pr.h > 11u) ? (pr.h - 11u) / 2u - 1u : 4u);
+            ChromeTextDraw(ChromeTextRole::Caption, text_x, ty, tbuf, visible ? text_primary : text_muted, pill_bg,
+                           wgt);
+        }
+
+        // 2px glowing bottom ABI accent underline (wider + halo when active).
+        if (style.abi_accents_enabled && pr.w > 16u)
+        {
+            const u32 ul_w = is_active ? (pr.w - 14u) : (visible ? (pr.w / 2u) : 14u);
+            const u32 ul_x = pr.x + (pr.w - ul_w) / 2u;
+            const u32 ul_y = pr.y + pr.h - 4u;
+            if (is_active || hovered)
+            {
+                FramebufferBlendFill(ul_x > 1u ? ul_x - 1u : ul_x, ul_y - 1u, ul_w + 2u, 4u, (0x58u << 24) | abi_rgb);
+            }
+            FramebufferFillRect(ul_x, ul_y, ul_w, 2u, abi_rgb);
+        }
+
+        if (g_tab_count < kMaxTabs)
+        {
+            g_tabs[g_tab_count++] = {pr.x, pr.y, pr.w, pr.h, h};
+        }
+        if (hovered)
+        {
+            hovered_win = h;
+            hovered_pill = pr;
+        }
+    }
+
+    // Keep hover preview alive while pointer is on pill, preview card, or crossing the 8px bridge.
+    if (hovered_win != kWindowInvalid)
+    {
+        g_aero_hover_win = hovered_win;
+        g_aero_hover_pill = hovered_pill;
+        g_aero_preview_layout =
+            ComputeAeroHoverPreviewLayout(hovered_pill, info.width, info.height, ShellTopStripHeight());
+    }
+    else if (g_aero_hover_win != kWindowInvalid && WindowIsAlive(g_aero_hover_win) &&
+             (WindowIsVisible(g_aero_hover_win) || IsWindowMinimizedHint(g_aero_hover_win)) &&
+             AeroHoverCardHasPointerOrBridge(g_aero_hover_pill, g_aero_preview_layout.card, cur_x, cur_y))
+    {
+        // Retain armed preview across card + vertical gap corridor.
+    }
+    else
+    {
+        g_aero_hover_win = kWindowInvalid;
+        g_aero_hover_pill = {};
+        g_aero_preview_layout = {};
+    }
+
+    // 4. Right cluster: Control Center pill, Clock pill, and 6px Show Desktop sliver.
+    g_cc_x = g_cc_y = g_cc_w = g_cc_h = 0u;
+    g_net_cell_x = g_net_cell_y = g_net_cell_w = g_net_cell_h = 0u;
+    g_vol_cell_x = g_vol_cell_y = g_vol_cell_w = g_vol_cell_h = 0u;
+    g_chevron_x = g_chevron_y = g_chevron_w = g_chevron_h = 0u;
+
+    if (lay.control_center_pill.w > 0u)
+    {
+        const AeroRect& cc = lay.control_center_pill;
+        const bool cc_hov = cc.Contains(cur_x, cur_y);
+        if (cc_hov)
+        {
+            FramebufferBlendRoundRect(cc.x, cc.y, cc.w, cc.h, 8u, light ? 0x60FFFFFFu : 0x22FFFFFFu);
+            FramebufferDrawRoundRect(cc.x, cc.y, cc.w, cc.h, 8u, light ? 0x0094A3B8u : 0x00334866u);
+        }
+
+        // Guard shield dot (emerald), Network waves (sky), Speaker volume icon.
+        const u32 mid_y = cc.y + cc.h / 2u;
+        // Shield glyph (Guard enforcing)
+        FramebufferDrawRect(cc.x + 10u, mid_y - 5u, 8u, 9u, 0x0034D399u, 1u);
+        FramebufferFillRect(cc.x + 12u, mid_y - 3u, 4u, 5u, 0x0034D399u);
+        // Network waves
+        const i32 ncx = static_cast<i32>(cc.x + 36u);
+        const i32 ncy = static_cast<i32>(mid_y + 4u);
+        const bool have_nic = duetos::drivers::net::NicCount() > 0u;
+        const u32 net_rgb = have_nic ? accent_rgb : text_muted;
+        FramebufferStrokeArc(ncx, ncy, 6, -140, 100, 1u, net_rgb);
+        FramebufferStrokeArc(ncx, ncy, 3, -140, 100, 1u, net_rgb);
+        FramebufferFillRect(static_cast<u32>(ncx) - 1u, static_cast<u32>(ncy) - 1u, 2u, 2u, net_rgb);
+        // Speaker icon
+        const u32 vx = cc.x + 54u;
+        const u32 vy = mid_y - 5u;
+        const bool muted = duetos::subsystems::audio::AudioIsMuted();
+        FramebufferFillRect(vx, vy + 3u, 3u, 4u, text_primary);
+        FramebufferFillRect(vx + 3u, vy + 2u, 1u, 6u, text_primary);
+        FramebufferFillRect(vx + 4u, vy + 1u, 1u, 8u, text_primary);
+        if (muted)
+        {
+            FramebufferDrawLine(static_cast<i32>(vx + 6u), static_cast<i32>(vy + 1u), static_cast<i32>(vx + 12u),
+                                static_cast<i32>(vy + 8u), 0x00F87171u);
+        }
+        else
+        {
+            FramebufferStrokeArc(static_cast<i32>(vx + 5u), static_cast<i32>(vy + 5u), 3, -50, 100, 1u, text_primary);
+            FramebufferStrokeArc(static_cast<i32>(vx + 5u), static_cast<i32>(vy + 5u), 5, -50, 100, 1u, text_primary);
+        }
+
+        g_cc_x = cc.x;
+        g_cc_y = cc.y;
+        g_cc_w = cc.w;
+        g_cc_h = cc.h;
+    }
+
+    // Clock pill (`HH:MM` + `WWW M/D`).
+    g_clock_x = g_clock_y = g_clock_w = g_clock_h = 0u;
+    if (lay.clock_pill.w > 0u)
+    {
+        const AeroRect& cl = lay.clock_pill;
+        const bool cl_hov = cl.Contains(cur_x, cur_y);
+        u32 cl_bg = bar_bg_approx;
+        if (cl_hov)
+        {
+            const u32 fill = light ? 0x60FFFFFFu : 0x22FFFFFFu;
+            cl_bg = BlendOver(bar_bg_approx, fill & 0x00FFFFFFu, static_cast<u8>((fill >> 24) & 0xFFu));
+            FramebufferBlendRoundRect(cl.x, cl.y, cl.w, cl.h, 8u, fill);
+        }
+
+        duetos::arch::RtcTime rtc{};
+        duetos::arch::RtcRead(&rtc);
+        char clk[6] = {
+            static_cast<char>('0' + (rtc.hour / 10u) % 10u),   static_cast<char>('0' + (rtc.hour % 10u)),   ':',
+            static_cast<char>('0' + (rtc.minute / 10u) % 10u), static_cast<char>('0' + (rtc.minute % 10u)), '\0',
+        };
+        static const char* kWd[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+        u32 wy = rtc.year;
+        u32 wm = (rtc.month >= 1u && rtc.month <= 12u) ? rtc.month : 1u;
+        if (wm < 3u)
+        {
+            wm += 12u;
+            --wy;
+        }
+        const u32 K = wy % 100u;
+        const u32 J = wy / 100u;
+        const u32 dow = ((rtc.day + (13u * (wm + 1u)) / 5u + K + K / 4u + J / 4u + 5u * J) % 7u + 6u) % 7u;
+        char date[12] = {};
+        u32 d_off = 0u;
+        date[d_off++] = kWd[dow][0];
+        date[d_off++] = kWd[dow][1];
+        date[d_off++] = kWd[dow][2];
+        date[d_off++] = ' ';
+        if (rtc.month >= 10u)
+        {
+            date[d_off++] = static_cast<char>('0' + rtc.month / 10u);
+        }
+        date[d_off++] = static_cast<char>('0' + rtc.month % 10u);
+        date[d_off++] = '/';
+        if (rtc.day >= 10u)
+        {
+            date[d_off++] = static_cast<char>('0' + rtc.day / 10u);
+        }
+        date[d_off++] = static_cast<char>('0' + rtc.day % 10u);
+        date[d_off] = '\0';
+
+        const bool use_ttf_clock = (ChromeTextRoleHeight(ChromeTextRole::Title) == 13u);
+        const TaskbarClockRows rows = ComputeTaskbarClockRows(g_y, bar_h, use_ttf_clock);
+        const u32 clk_w = ChromeTextMeasure(ChromeTextRole::Title, clk);
+        const u32 dt_w = ChromeTextMeasure(ChromeTextRole::Caption, date);
+        const u32 clk_x = cl.x + ((cl.w > clk_w + 4u) ? (cl.w - clk_w - 4u) : 2u);
+        const u32 dt_x = cl.x + ((cl.w > dt_w + 4u) ? (cl.w - dt_w - 4u) : 2u);
+        ChromeTextDraw(ChromeTextRole::Title, clk_x, rows.top_y, clk, text_primary, cl_bg);
+        ChromeTextDraw(ChromeTextRole::Caption, dt_x, rows.bot_y, date, text_muted, cl_bg);
+
+        g_clock_x = cl.x;
+        g_clock_y = cl.y;
+        g_clock_w = cl.w;
+        g_clock_h = cl.h;
+    }
+
+    // Far-right 6px Aero Show Desktop glass sliver.
+    {
+        const AeroRect& sd = lay.show_desktop_sliver;
+        const bool sd_hov = sd.Contains(cur_x, cur_y);
+        const bool armed = WindowShowDesktopActive();
+        const u32 sd_fill = armed ? ((0x90u << 24) | accent_rgb)
+                                  : (sd_hov ? ((0x60u << 24) | accent_rgb) : (light ? 0x44FFFFFFu : 0x20FFFFFFu));
+        FramebufferBlendFill(sd.x, sd.y, sd.w, sd.h, sd_fill);
+        FramebufferBlendFill(sd.x, sd.y, 1u, sd.h, light ? 0x99FFFFFFu : 0x44FFFFFFu);
+        g_show_desktop_x = sd.x;
+        g_show_desktop_y = sd.y;
+        g_show_desktop_w = sd.w;
+        g_show_desktop_h = sd.h;
+    }
+
+    // 5. Compact Live Hover Thumbnail Preview card above hovered window capsule.
+    if (g_aero_hover_win != kWindowInvalid && WindowIsAlive(g_aero_hover_win))
+    {
+        DrawAeroHoverPreviewCard(g_aero_hover_win, g_aero_preview_layout, light);
+    }
+}
+
 } // namespace
 
 void TaskbarInit(u32 y, u32 height, u32 bg_rgb, u32 fg_rgb, u32 accent_rgb, u32 tab_inactive_rgb, u32 border_rgb)
@@ -614,6 +1325,26 @@ void TaskbarReanchor()
     const auto info = FramebufferGet();
     if (info.height == 0 || g_h == 0)
         return;
+
+    // Wave 17 Duet Aero Studio: grounded full-width 44px glass taskbar.
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        const u32 aero_h =
+            (ThemeCurrent().taskbar_height >= kAeroTaskbarHeight) ? ThemeCurrent().taskbar_height : kAeroTaskbarHeight;
+        g_h = aero_h;
+        if (g_dock == TaskbarDock::Top)
+        {
+            g_y = ShellTopStripHeight();
+        }
+        else
+        {
+            g_y = (info.height > g_h) ? (info.height - g_h) : 0u;
+        }
+        g_bar_x = 0u;
+        g_bar_w = info.width;
+        g_bar_radius = 0u;
+        return;
+    }
 
     // Aurora island layout: the strip lifts off the screen edge and
     // becomes a centred, content-width, rounded surface. Only defined
@@ -716,6 +1447,16 @@ void TaskbarRedraw()
     // stale FramebufferInit) AFTER TaskbarInit set g_y from the
     // pre-rebind dimensions.
     TaskbarReanchor();
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        DrawAeroTaskbar();
+        return;
+    }
+    g_cc_x = g_cc_y = g_cc_w = g_cc_h = 0u;
+    g_aero_orb_x = g_aero_orb_y = g_aero_orb_w = g_aero_orb_h = 0u;
+    g_aero_hover_win = kWindowInvalid;
+    g_aero_hover_pill = {};
+    g_aero_preview_layout = {};
     const auto info = FramebufferGet();
     // Every anchor below measures from the painted strip rect, not
     // from the framebuffer edges: under the Aurora island layout the
@@ -1898,6 +2639,32 @@ u32 TaskbarHeight()
 
 void TaskbarStartBounds(u32* x_out, u32* y_out, u32* w_out, u32* h_out)
 {
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        u32 ox = g_aero_orb_x;
+        u32 oy = g_aero_orb_y;
+        u32 ow = g_aero_orb_w;
+        u32 oh = g_aero_orb_h;
+        if ((ow == 0u || oh == 0u) && FramebufferAvailable())
+        {
+            const auto info = FramebufferGet();
+            const bool centered = (ShellStyleCurrent().taskbar_align == ShellTaskbarAlign::Centered);
+            const AeroStartOrbRect orb = ComputeAeroStartOrbRect(info.width, info.height, g_h, centered, 0u);
+            ox = orb.x;
+            oy = orb.y;
+            ow = orb.diameter;
+            oh = orb.diameter;
+        }
+        if (x_out)
+            *x_out = ox;
+        if (y_out)
+            *y_out = oy;
+        if (w_out)
+            *w_out = ow;
+        if (h_out)
+            *h_out = oh;
+        return;
+    }
     const TaskbarStartRect r = ComputeTaskbarStartRect(g_bar_x, g_y, g_h, g_bar_radius);
     if (x_out)
         *x_out = r.x;
@@ -1944,6 +2711,31 @@ const char* TaskbarHoverTooltipText(u32 x, u32 y)
         return QuickLauncherIsOpen() ? "Close Quick Search (Esc)" : "Search apps, windows... (Ctrl+Space)";
     }
 
+    if (IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        if (RectContains(x, y, g_aero_orb_x, g_aero_orb_y, g_aero_orb_w, g_aero_orb_h))
+        {
+            return "DuetOS Start (Win)";
+        }
+        if (RectContains(x, y, g_search_x, g_search_y, g_search_w, g_search_h))
+        {
+            return "Command Palette (Alt+Space)";
+        }
+        if (RectContains(x, y, g_cc_x, g_cc_y, g_cc_w, g_cc_h))
+        {
+            return "Control Center & Per-PID Audio (Win+A)";
+        }
+        if (RectContains(x, y, g_show_desktop_x, g_show_desktop_y, g_show_desktop_w, g_show_desktop_h))
+        {
+            return WindowShowDesktopActive() ? "Restore Open Windows" : "Show Desktop";
+        }
+        if (RectContains(x, y, g_clock_x, g_clock_y, g_clock_w, g_clock_h))
+        {
+            return "Date & Calendar";
+        }
+        return nullptr;
+    }
+
     const TaskbarStartRect sr = ComputeTaskbarStartRect(g_bar_x, g_y, g_h, g_bar_radius);
     if (sr.Contains(x, y))
     {
@@ -1972,6 +2764,82 @@ const char* TaskbarHoverTooltipText(u32 x, u32 y)
     }
 
     return nullptr;
+}
+
+void TaskbarSetWindowAbi(u32 window_handle, u8 abi_kind)
+{
+    if (window_handle >= kMaxWindows)
+    {
+        return;
+    }
+    g_window_abi_override[window_handle] = (abi_kind <= 2u) ? abi_kind : 0xFFu;
+}
+
+void TaskbarControlCenterBounds(u32* x_out, u32* y_out, u32* w_out, u32* h_out)
+{
+    const bool use_cc = IsDuetAeroTheme(ThemeCurrentId()) && (g_cc_w > 0u && g_cc_h > 0u);
+    if (x_out)
+        *x_out = use_cc ? g_cc_x : g_chevron_x;
+    if (y_out)
+        *y_out = use_cc ? g_cc_y : g_chevron_y;
+    if (w_out)
+        *w_out = use_cc ? g_cc_w : g_chevron_w;
+    if (h_out)
+        *h_out = use_cc ? g_cc_h : g_chevron_h;
+}
+
+u32 TaskbarHoverPreviewWindow()
+{
+    if (!IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        return kWindowInvalid;
+    }
+    if (g_aero_hover_win != kWindowInvalid && WindowIsAlive(g_aero_hover_win) &&
+        (WindowIsVisible(g_aero_hover_win) || IsWindowMinimizedHint(g_aero_hover_win)))
+    {
+        return g_aero_hover_win;
+    }
+    return kWindowInvalid;
+}
+
+bool TaskbarHoverPreviewContains(u32 x, u32 y)
+{
+    if (TaskbarHoverPreviewWindow() == kWindowInvalid)
+    {
+        return false;
+    }
+    return g_aero_preview_layout.card.Contains(x, y);
+}
+
+bool TaskbarHoverPreviewCloseHit(u32 x, u32 y, u32* out_window)
+{
+    if (TaskbarHoverPreviewWindow() == kWindowInvalid)
+    {
+        return false;
+    }
+    if (!g_aero_preview_layout.close_btn.Contains(x, y))
+    {
+        return false;
+    }
+    if (out_window != nullptr)
+    {
+        *out_window = g_aero_hover_win;
+    }
+    return true;
+}
+
+void TaskbarRedrawHoverPreview()
+{
+    if (!g_ready || !FramebufferAvailable() || !IsDuetAeroTheme(ThemeCurrentId()))
+    {
+        return;
+    }
+    if (g_aero_hover_win == kWindowInvalid || !WindowIsAlive(g_aero_hover_win))
+    {
+        return;
+    }
+    const bool light = (ThemeCurrentId() == ThemeId::DuetAeroLight);
+    DrawAeroHoverPreviewCard(g_aero_hover_win, g_aero_preview_layout, light);
 }
 
 } // namespace duetos::drivers::video

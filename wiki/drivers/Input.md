@@ -115,7 +115,7 @@ gamepad-candidate arm of `XhciDescriptorSelfTest`, which runs at
 `XhciInit`.
 
 Composite HID devices are claimed per-interface. A `PortRecord`
-carries `hid_ifaces[kMaxHidInterfacesPerPort]` (cap 4) in
+carries `hid_ifaces[kMaxHidInterfacesPerPort]` (cap 8) in
 descriptor order rather than a single first-match claim, so a
 gaming keyboard whose consumer-control interface precedes its boot
 keyboard — the shape real hardware ships — yields both, each with
@@ -128,8 +128,8 @@ interface with no usable interrupt-IN endpoint is dropped.
 over the array for consumers that only need "is there one behind
 this port". Host-tested by
 `tests/host/test_xhci_hid_composite.cpp`. GAP: interfaces past the
-cap of 4 are counted in `hid_ifaces_dropped` and logged rather than
-bound — revisit if hardware appears with more than four HID
+cap of 8 are counted in `hid_ifaces_dropped` and logged rather than
+bound — revisit if hardware appears with more than eight HID
 interfaces on one device.
 
 The consumer side landed the same day. `SYS_GAMEPAD_STATE` (230)
@@ -142,11 +142,22 @@ whose size must equal the wire size exactly; there is no write arm,
 so ring 3 can read pad state but cannot inject reports. A
 disconnected slot is not an error — it returns `connected = 0` with
 zeroed pad state. `userland/libs/xinput1_4/xinput1_4.c` maps that
-wire to `XINPUT_STATE` / `XINPUT_CAPABILITIES`. See
-[Roadmap item 22](../reference/Roadmap.md) for what is left
-(rumble, battery level, keystroke queue, DirectInput8) and
-[Design decision 065](../reference/Design-Decisions.md) for why the
-ABI is read-only.
+wire to `XINPUT_STATE` / `XINPUT_CAPABILITIES`.
+
+**Rumble & Force-Feedback (Wave 5):** `ParseConfigForHidBoot` also captures any
+optional Interrupt-OUT endpoint on gamepad interfaces (`kEpTypeInterruptOut = 3`);
+`BringUpHidGamepad` configures it before priming the IN ring and binds a per-slot
+rumble sink (`GamepadBindRumbleSink` / `GamepadSetRumble`) backed by
+`XhciSendHidOutputReport` (Interrupt-OUT when present, else EP0 HID `SET_REPORT`
+with EP0 completion recovery). `SYS_GAMEPAD_RUMBLE` (`234`, statically and
+dynamically gated on `kCapInput`) accepts `(slot, left_motor, right_motor)`,
+dispatches the descriptor-driven or Xbox 360 rumble report outside the slot
+spinlock, and backs real `XInputSetState` (`xinput1_4.dll` / `xinput1_3.dll`,
+honouring `XInputEnable` mute zeroing) and `dinput8.dll` `IDirectInputEffect`
+force-feedback (`CreateEffect` / `EnumEffects` / `SendForceFeedbackCommand`).
+See [Roadmap item 22](../reference/Roadmap.md) for the remaining battery-level
+plumbing and [Design decision 065](../reference/Design-Decisions.md) for the
+gamepad ABI split.
 
 ## Bluetooth HID Keyboard
 

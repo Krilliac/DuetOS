@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/tpm/tpm_crb.h"
 #include "drivers/tpm/tpm_seal.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -7,11 +8,12 @@
 /*
  * DuetOS — TPM 2.0 command layer (sealing half only).
  *
- * Sits on `drivers/tpm/tpm_tis` (byte pipe) and `drivers/tpm/tpm_wire`
- * (marshalling) and exposes the small set of operations DuetOS is
- * willing to perform. Read the header of `tpm_wire.h` before extending
- * this file: the set of commands that may reach the bus is an
- * allow-list, and the identity half is permanently excluded from it.
+ * Sits on `drivers/tpm/tpm_tis` (FIFO/TIS byte pipe), `drivers/tpm/tpm_crb`
+ * (CRB MMIO transport for AMD fTPM / Intel PTT), and `drivers/tpm/tpm_wire`
+ * (marshalling), exposing the small set of operations DuetOS is willing to
+ * perform. Read the header of `tpm_wire.h` before extending this file: the
+ * set of commands that may reach the bus is an allow-list, and the identity
+ * half is permanently excluded from it.
  *
  * WHAT THIS DELIBERATELY DOES NOT EXPOSE, at any privilege level:
  *   - the endorsement key, its public half, or its certificate
@@ -39,6 +41,69 @@
 namespace duetos::drivers::tpm
 {
 
+// ---------------------------------------------------------------------------
+// Transport, Vendor Family, and TPM2_GetCapability Constants
+// ---------------------------------------------------------------------------
+
+enum class TpmTransport : u8
+{
+    None = 0u,
+    FifoTis = 1u,
+    CrbMmio = 2u,
+};
+
+enum class TpmVendorFamily : u8
+{
+    Unknown = 0u,
+    AmdFtpm = 1u,      // "AMD\0" / "AMD " — AMD PSP firmware TPM
+    IntelPtt = 2u,     // "INTC"           — Intel Platform Trust Technology
+    Infineon = 3u,     // "IFX\0" / "IFX " — Infineon OPTIGA discrete TPM
+    Nuvoton = 4u,      // "NTC\0" / "NTC " — Nuvoton NPCT discrete TPM
+    StMicro = 5u,      // "STM " / "STM\0" — STMicroelectronics discrete TPM
+    SwTpm = 6u,        // "SWTP" / "IBM "  — software TPM (QEMU swtpm)
+    MicrosoftSim = 7u, // "MSFT"           — Microsoft TPM 2.0 simulator
+};
+
+// TCG TPM Vendor ID Registry 4-byte ASCII codes (big-endian u32).
+inline constexpr u32 kTpmMfgAmdNul = 0x414D4400u;        // "AMD\0"
+inline constexpr u32 kTpmMfgAmdSpace = 0x414D4420u;      // "AMD "
+inline constexpr u32 kTpmMfgIntel = 0x494E5443u;         // "INTC"
+inline constexpr u32 kTpmMfgInfineonNul = 0x49465800u;   // "IFX\0"
+inline constexpr u32 kTpmMfgInfineonSpace = 0x49465820u; // "IFX "
+inline constexpr u32 kTpmMfgNuvotonNul = 0x4E544300u;    // "NTC\0"
+inline constexpr u32 kTpmMfgNuvotonSpace = 0x4E544320u;  // "NTC "
+inline constexpr u32 kTpmMfgStMicroSpace = 0x53544D20u;  // "STM "
+inline constexpr u32 kTpmMfgStMicroNul = 0x53544D00u;    // "STM\0"
+inline constexpr u32 kTpmMfgSwTpm = 0x53575450u;         // "SWTP"
+inline constexpr u32 kTpmMfgIbmSpace = 0x49424D20u;      // "IBM "
+inline constexpr u32 kTpmMfgIbmNul = 0x49424D00u;        // "IBM\0"
+inline constexpr u32 kTpmMfgMicrosoft = 0x4D534654u;     // "MSFT"
+
+// TPM2_GetCapability capability and property constants (TCG Part 2).
+inline constexpr u32 kTpmCapPcrs = 0x00000005u;
+inline constexpr u32 kTpmCapTpmProperties = 0x00000006u;
+
+inline constexpr u32 kTpmPtManufacturer = 0x00000105u;
+inline constexpr u32 kTpmPtVendorString1 = 0x00000106u;
+inline constexpr u32 kTpmPtFirmwareVersion1 = 0x0000010Bu;
+inline constexpr u32 kTpmPtFirmwareVersion2 = 0x0000010Cu;
+
+// Hash algorithm IDs for TPM_CAP_PCRS bank decoding.
+inline constexpr u16 kTpmAlgSha1 = 0x0004u;
+inline constexpr u16 kTpmAlgSha256 = 0x000Bu;
+inline constexpr u16 kTpmAlgSha384 = 0x000Cu;
+inline constexpr u16 kTpmAlgSha512 = 0x000Du;
+inline constexpr u16 kTpmAlgSm3_256 = 0x0012u;
+
+// Bitmask flags for active PCR banks.
+inline constexpr u32 kTpmPcrBankSha1 = 1u << 0u;
+inline constexpr u32 kTpmPcrBankSha256 = 1u << 1u;
+inline constexpr u32 kTpmPcrBankSha384 = 1u << 2u;
+inline constexpr u32 kTpmPcrBankSha512 = 1u << 3u;
+inline constexpr u32 kTpmPcrBankSm3 = 1u << 4u;
+
+inline constexpr u32 kMaxTpmPcrBanks = 8u;
+
 /// Chip identity. This is a MODEL identifier (vendor / part / stepping),
 /// not a unit identifier — every chip of the same part reports the same
 /// values, so it cannot single out a machine. It is surfaced to the
@@ -49,12 +114,126 @@ struct TpmIdentity
     u16 device_id = 0;
     u8 revision_id = 0;
     bool started = false; // TPM2_Startup accepted (or was already done)
+    TpmTransport transport = TpmTransport::None;
+    u32 manufacturer_id = 0u;
+    TpmVendorFamily vendor_family = TpmVendorFamily::Unknown;
+    u32 pcr_banks_mask = 0u;
+    u8 active_pcr_bank_count = 0u;
+    u32 firmware_version_1 = 0u;
+    u32 firmware_version_2 = 0u;
 };
 
-/// Probe the TIS window, start the TPM if firmware has not, and mix a
-/// sample of its RNG into the kernel entropy pool. Safe to call once;
-/// later calls are no-ops. Never panics — a missing or broken TPM
-/// degrades to `present=no` and the rest of boot continues.
+// ---------------------------------------------------------------------------
+// Hardened CRB Control State Machine & Capability Decoders (freestanding)
+// ---------------------------------------------------------------------------
+
+enum class CrbControlState : u8
+{
+    Idle = 0u,
+    Ready = 1u,
+    Executing = 2u,
+    Error = 3u,
+    Absent = 4u,
+};
+
+struct CrbHardenedTimeouts
+{
+    u32 locality_polls = 20000u;
+    u32 ready_polls = 20000u;
+    u32 idle_polls = 20000u;
+    u32 start_polls = 200000u;
+    u32 cancel_polls = 20000u;
+};
+
+struct TpmCapabilityProperties
+{
+    u32 manufacturer_id = 0u;
+    TpmVendorFamily vendor_family = TpmVendorFamily::Unknown;
+    u32 firmware_version_1 = 0u;
+    u32 firmware_version_2 = 0u;
+    bool has_manufacturer = false;
+    bool has_firmware_version = false;
+    u32 property_count = 0u;
+};
+
+struct TpmPcrBankInfo
+{
+    u16 hash_alg = 0u;
+    u8 select_size = 0u;
+    u32 active_pcr_mask = 0u;
+};
+
+struct TpmCapabilityPcrs
+{
+    u32 bank_count = 0u;
+    u32 bank_mask = 0u;
+    bool has_sha256_bank = false;
+    TpmPcrBankInfo banks[kMaxTpmPcrBanks]{};
+};
+
+/// Classify the live CRB control register snapshot (`CRB_CTRL_STS`, `CRB_CTRL_START`).
+CrbControlState TpmCrbClassifyControlState(u32 ctrl_sts, u32 ctrl_start) noexcept;
+
+/// Hardened CRB locality 0 acquisition over `CRB_LOC_STATE` / `CRB_LOC_CTRL` / `CRB_LOC_STS`.
+/// Detects already-granted locality 0, handles `beenSeized`, fails closed on `0xFFFFFFFF`
+/// (`NoDevice`), and enforces bounded polling (`Timeout`).
+::duetos::core::Result<void> TpmCrbAcquireLocalityHardened(const crb::CrbRegOps& ops, u32 poll_limit = 20000u) noexcept;
+
+/// Hardened CRB Idle/Error/Stuck-Start -> Ready transition over `CRB_CTRL_REQ` / `CRB_CTRL_STS`.
+/// Cancels a stuck `CRB_CTRL_START` if set, recovers latched `CTRL_STS.tpmSts` errors,
+/// and enforces bounded polling on `cmdReady` handshake completion.
+::duetos::core::Result<void> TpmCrbEnsureReadyHardened(
+    const crb::CrbRegOps& ops, const CrbHardenedTimeouts& timeouts = CrbHardenedTimeouts{}) noexcept;
+
+/// Hardened CRB Ready -> Idle transition over `CRB_CTRL_REQ` / `CRB_CTRL_STS` (respects
+/// `idle_bypass` when advertised by `CRB_INTF_ID`, enforces bounded timeout otherwise).
+::duetos::core::Result<void> TpmCrbTransitionIdleHardened(
+    const crb::CrbRegOps& ops, bool idle_bypass = false,
+    const CrbHardenedTimeouts& timeouts = CrbHardenedTimeouts{}) noexcept;
+
+/// Hardened end-to-end CRB MMIO transaction enforcing the sealing-only allow-list,
+/// hardened locality + Ready/Idle transitions, bounded `CRB_CTRL_START` polling with
+/// `CRB_CTRL_CANCEL` on timeout, and response-size TOCTOU defense.
+::duetos::core::Result<u32> TpmCrbTransactHardened(
+    const crb::CrbRegOps& ops, const crb::CrbDeviceInfo& info, const u8* cmd, u32 cmd_len, u8* rsp, u32 rsp_cap,
+    const CrbHardenedTimeouts& timeouts = CrbHardenedTimeouts{}) noexcept;
+
+/// Map a big-endian 4-byte `TPM_PT_MANUFACTURER` ID (e.g. `AMD `, `INTC`, `IFX `, `NTC `)
+/// to its vendor family.
+TpmVendorFamily TpmDecodeManufacturer(u32 manufacturer_id) noexcept;
+
+/// Stable short string for a `TpmVendorFamily`.
+const char* TpmVendorFamilyName(TpmVendorFamily family) noexcept;
+
+/// Format a 4-byte big-endian `TPM_PT_MANUFACTURER` ID as a printable 4-char C-string.
+void TpmFormatManufacturerId(u32 manufacturer_id, char out[5]) noexcept;
+
+/// Map a TPM hash algorithm ID (`kTpmAlgSha*`) to a `kTpmPcrBank*` bit flag (0 if unknown).
+u32 TpmPcrBankFlagFromAlg(u16 hash_alg) noexcept;
+
+/// Build a `TPM2_GetCapability` command (allow-listed read-only metadata command `0x17A`).
+/// Returns total command bytes written, or 0 on invalid arguments/overflow.
+u32 TpmBuildGetCapability(u8* out, u32 capacity, u32 capability, u32 property, u32 property_count) noexcept;
+
+/// Parse a `TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES)` response, extracting
+/// `TPM_PT_MANUFACTURER` and `TPM_PT_FIRMWARE_VERSION_1/2` safely within bounds.
+bool TpmParseGetCapabilityProperties(const u8* data, u32 length, TpmCapabilityProperties* out,
+                                     bool* out_more_data = nullptr) noexcept;
+
+/// Parse a `TPM2_GetCapability(TPM_CAP_PCRS)` response, extracting active PCR banks
+/// (`SHA-1`, `SHA-256`, `SHA-384`, `SHA-512`, `SM3`) safely within bounds.
+bool TpmParseGetCapabilityPcrs(const u8* data, u32 length, TpmCapabilityPcrs* out,
+                               bool* out_more_data = nullptr) noexcept;
+
+// ---------------------------------------------------------------------------
+// Kernel TPM 2.0 Command Layer (Sealing Half Only)
+// ---------------------------------------------------------------------------
+
+/// Probe the ACPI TPM2 table and TIS/CRB window, start the TPM if firmware
+/// has not, query read-only capabilities (manufacturer & PCR banks), and mix
+/// a sample of its RNG into the kernel entropy pool. Safe to call once;
+/// later calls are no-ops. Never panics — a missing or broken TPM degrades
+/// to `present=no` and the rest of boot continues.
 void TpmInit();
 
 /// True iff a TPM responded to the probe AND accepted TPM2_Startup.
@@ -109,8 +288,8 @@ void TpmPcrExtendSoftware(u8 pcr[32], const u8 digest[32]);
 /// secret, or `NoDevice` when no TPM is present.
 ::duetos::core::Result<void> TpmUnseal(const SealedBlob& blob, u8* out_secret, u32 out_capacity, u16* out_length);
 
-/// Boot self-test. The wire/decode assertions always run; the live
-/// round-trip (GetRandom + PCR read) only runs when a TPM is present,
+/// Boot self-test. The wire/decode/CRB-state-machine assertions always run;
+/// the live round-trip (GetRandom + PCR read) only runs when a TPM is present,
 /// and reports which of the two it did so a passing line can never be
 /// mistaken for evidence about hardware that is not there.
 void TpmSelfTest();

@@ -30,9 +30,9 @@
 #include "subsystems/translation/translate.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
-#include "diag/fix_journal.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "util/random.h"
@@ -41,8 +41,10 @@
 #include "sched/sched.h"
 #include "subsystems/linux/linux_syscall_table_generated.h"
 #include "subsystems/linux/syscall.h"
+#include "subsystems/win32/apc_syscall.h"
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/nt_syscall_table_generated.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::translation
 {
@@ -53,17 +55,23 @@ namespace
 // NTSTATUS values we produce for the NT→Linux translator. Only
 // the handful we actually need; Windows defines many more.
 //   STATUS_SUCCESS              (0)          — fall-through success
+//   STATUS_UNSUCCESSFUL         (0xC0000001) — catch-all failure
 //   STATUS_NOT_IMPLEMENTED      (0xC0000002) — no translation
-//   STATUS_INVALID_HANDLE       (0xC0000008) — bad FILE_HANDLE
+//   STATUS_INVALID_INFO_CLASS   (0xC0000003) — unsupported info class
+//   STATUS_INFO_LENGTH_MISMATCH (0xC0000004) — wrong info buffer size
+//   STATUS_INVALID_HANDLE       (0xC0000008) — bad handle
 //   STATUS_INVALID_PARAMETER    (0xC000000D) — bad arg shape
 //   STATUS_ACCESS_DENIED        (0xC0000022) — cap denied
-//   STATUS_UNSUCCESSFUL         (0xC0000001) — catch-all failure
 constexpr i64 kStatusSuccess = 0;
+constexpr i64 kStatusUserApc = 0x000000C0ll;
+constexpr i64 kStatusAlerted = 0x00000101ll;
+constexpr i64 kStatusUnsuccessful = static_cast<i64>(0xC0000001ll);
 constexpr i64 kStatusNotImplemented = static_cast<i64>(0xC0000002ll);
+constexpr i64 kStatusInvalidInfoClass = static_cast<i64>(0xC0000003ll);
+constexpr i64 kStatusInfoLengthMismatch = static_cast<i64>(0xC0000004ll);
 constexpr i64 kStatusInvalidHandle = static_cast<i64>(0xC0000008ll);
 constexpr i64 kStatusInvalidParam = static_cast<i64>(0xC000000Dll);
 constexpr i64 kStatusAccessDenied = static_cast<i64>(0xC0000022ll);
-constexpr i64 kStatusUnsuccessful = static_cast<i64>(0xC0000001ll);
 
 // Native hit counter. Bucketed on syscall_nr & 0x3FF (native
 // dispatch is 0..30; one bucket per nr is plenty). Simple
@@ -411,6 +419,7 @@ enum : u64
     kNtSetDefaultLocale = 0x019D,
     kNtSetDefaultUILanguage = 0x019E,
     kNtFlushInstructionCache = 0x00F1,
+    kNtAlertThread = 0x0070,
     kNtTestAlert = 0x01D3,
 };
 
@@ -601,18 +610,329 @@ i64 NtDoQuerySystemTime(arch::TrapFrame* f)
     return kStatusSuccess;
 }
 
-// NtSetInformationThread(HANDLE Thread, THREADINFOCLASS Class,
-// PVOID Info, ULONG Length): real Windows treats most info classes
-// as silent-success no-ops once validation passes; v0 has no
-// thread-info-class effects (priority/affinity/etc.) so synthetic
-// STATUS_SUCCESS matches what the CRT startup sequence expects.
-// GAP: thread-info classes that DO matter (TLS slot, exit status)
-// — revisit when a real workload depends on one.
-i64 NtDoSetInformationThread(arch::TrapFrame* /*f*/)
+// Per-TID metadata recorded by NtSetInformationThread when the
+// underlying scheduler struct does not carry a dedicated field
+// (ThreadHideFromDebugger). Protected by a leaf spinlock that is
+// never held across CopyFromUser, logging, or scheduler calls.
+constexpr u32 kHiddenThreadRingCap = 64;
+constinit sync::SpinLock g_thread_meta_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+constinit u64 g_hidden_tids[kHiddenThreadRingCap] = {};
+constinit u32 g_hidden_tids_next = 0;
+
+void RecordHiddenFromDebugger(u64 tid)
 {
-    FIX_NOTE_GAP("subsystems/translation/translate.cpp:NtDoSetInformationThread",
-                 "apply TLS-slot / exit-status thread-info classes");
-    return kStatusSuccess;
+    if (tid == 0)
+        return;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_thread_meta_lock);
+    for (u32 i = 0; i < kHiddenThreadRingCap; ++i)
+    {
+        if (g_hidden_tids[i] == tid)
+        {
+            sync::SpinLockRelease(g_thread_meta_lock, flags);
+            return;
+        }
+    }
+    g_hidden_tids[g_hidden_tids_next % kHiddenThreadRingCap] = tid;
+    ++g_hidden_tids_next;
+    sync::SpinLockRelease(g_thread_meta_lock, flags);
+}
+
+// Resolve a Win32 thread handle belonging to `caller` to its immutable
+// scheduler TID. Handles pseudo-handles (0, -1, -2, 0xFFFFFFFF, 0xFFFFFFFE),
+// Process::win32_threads handles, and direct same-process TIDs.
+bool ResolveSameProcessThreadHandle(core::Process* caller, u64 handle, u64* out_tid, bool* out_is_self)
+{
+    if (caller == nullptr || out_tid == nullptr)
+        return false;
+    const u64 self_tid = sched::CurrentTaskId();
+    if (handle == 0 || handle == static_cast<u64>(-1) || handle == static_cast<u64>(-2) || handle == 0xFFFFFFFFULL ||
+        handle == 0xFFFFFFFEULL)
+    {
+        *out_tid = self_tid;
+        if (out_is_self != nullptr)
+            *out_is_self = true;
+        return self_tid != ~0ULL;
+    }
+    if (handle >= core::Process::kWin32ThreadBase &&
+        handle < core::Process::kWin32ThreadBase + core::Process::kWin32ThreadCap)
+    {
+        const u64 slot = handle - core::Process::kWin32ThreadBase;
+        u64 tid = 0;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(caller->win32_thread_lock);
+        const auto& h = caller->win32_threads[slot];
+        if (h.in_use && !h.creating && !h.exited)
+            tid = h.tid;
+        sync::SpinLockRelease(caller->win32_thread_lock, flags);
+        if (tid == 0)
+            return false;
+        *out_tid = tid;
+        if (out_is_self != nullptr)
+            *out_is_self = (tid == self_tid);
+        return true;
+    }
+    if (sched::SchedTaskBelongsToProcessByTid(handle, caller))
+    {
+        *out_tid = handle;
+        if (out_is_self != nullptr)
+            *out_is_self = (handle == self_tid);
+        return true;
+    }
+    return false;
+}
+
+// Windows THREADINFOCLASS values supported by NtSetInformationThread.
+enum : u64
+{
+    kThreadZeroTlsCell = 1,
+    kThreadPriority = 2,
+    kThreadBasePriority = 3,
+    kThreadAffinityMask = 4,
+    kThreadImpersonationToken = 5,
+    kThreadQuerySetWin32StartAddress = 9,
+    kThreadIdealProcessor = 13,
+    kThreadHideFromDebugger = 17,
+    kThreadNameInformation = 38,
+};
+
+constexpr u64 kUserCanonicalVaLimit = 0x0000800000000000ULL;
+
+// NtSetInformationThread(HANDLE Thread, THREADINFOCLASS Class,
+// PVOID Info, ULONG Length).
+// Validates the target handle (same-process only), checks exact
+// per-class buffer length, copies user payloads via CopyFromUser,
+// and dispatches onto existing scheduler / Win32 / Process APIs.
+i64 NtDoSetInformationThread(arch::TrapFrame* f)
+{
+    core::Process* caller = core::CurrentProcess();
+    if (caller == nullptr)
+        return kStatusInvalidHandle;
+
+    const u64 handle = f->rsi;
+    const u64 info_class = f->rdx & 0xFFFFFFFFULL;
+    const u64 info_va = f->r10;
+    const u64 info_len = f->r8 & 0xFFFFFFFFULL;
+
+    u64 target_tid = 0;
+    bool is_self = false;
+    if (!ResolveSameProcessThreadHandle(caller, handle, &target_tid, &is_self))
+        return kStatusInvalidHandle;
+
+    switch (info_class)
+    {
+    case kThreadZeroTlsCell:
+    {
+        if (info_len != sizeof(u32))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        u32 slot = 0;
+        if (!mm::CopyFromUser(&slot, reinterpret_cast<const void*>(info_va), sizeof(slot)))
+            return kStatusInvalidParam;
+        if (slot >= core::Process::kWin32TlsCap)
+            return kStatusInvalidParam;
+        u64 generation = 0;
+        {
+            sync::SpinLockGuard guard(caller->tls_lock);
+            generation = caller->tls_slot_generation[slot];
+        }
+        if (is_self)
+            sched::SetCurrentTaskTlsSlotValue(slot, generation, 0);
+        return kStatusSuccess;
+    }
+
+    case kThreadPriority:
+    case kThreadBasePriority:
+    {
+        if (info_len != sizeof(i32))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        i32 prio = 0;
+        if (!mm::CopyFromUser(&prio, reinterpret_cast<const void*>(info_va), sizeof(prio)))
+            return kStatusInvalidParam;
+
+        u32 new_class = 0x20u; // NORMAL_PRIORITY_CLASS
+        if (info_class == kThreadPriority)
+        {
+            // Absolute NT KPRIORITY in [0..31].
+            if (prio < 0 || prio > 31)
+                return kStatusInvalidParam;
+            if (prio <= 3)
+                new_class = 0x40u; // IDLE_PRIORITY_CLASS
+            else if (prio <= 6)
+                new_class = 0x4000u; // BELOW_NORMAL_PRIORITY_CLASS
+            else if (prio <= 9)
+                new_class = 0x20u; // NORMAL_PRIORITY_CLASS
+            else if (prio <= 12)
+                new_class = 0x8000u; // ABOVE_NORMAL_PRIORITY_CLASS
+            else if (prio <= 15)
+                new_class = 0x80u; // HIGH_PRIORITY_CLASS
+            else
+                new_class = 0x100u; // REALTIME_PRIORITY_CLASS
+        }
+        else
+        {
+            // Relative Win32/NT base priority increment in [-15..15].
+            if (prio < -15 || prio > 15)
+                return kStatusInvalidParam;
+            if (prio <= -15)
+                new_class = 0x40u; // IDLE_PRIORITY_CLASS
+            else if (prio < 0)
+                new_class = 0x4000u; // BELOW_NORMAL_PRIORITY_CLASS
+            else if (prio == 0)
+                new_class = 0x20u; // NORMAL_PRIORITY_CLASS
+            else if (prio == 1)
+                new_class = 0x8000u; // ABOVE_NORMAL_PRIORITY_CLASS
+            else if (prio < 15)
+                new_class = 0x80u; // HIGH_PRIORITY_CLASS
+            else
+                new_class = 0x100u; // REALTIME_PRIORITY_CLASS
+        }
+
+        const bool elevates = (new_class == 0x8000u || new_class == 0x80u || new_class == 0x100u);
+        if (elevates && !core::ProcessHasCap(caller, core::kCapSchedPriority))
+            return kStatusAccessDenied;
+
+        __atomic_store_n(&caller->win32_priority_class, new_class, __ATOMIC_RELEASE);
+        return kStatusSuccess;
+    }
+
+    case kThreadAffinityMask:
+    {
+        if (info_len != sizeof(u64))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        u64 mask = 0;
+        if (!mm::CopyFromUser(&mask, reinterpret_cast<const void*>(info_va), sizeof(mask)))
+            return kStatusInvalidParam;
+        if (mask == 0)
+            return kStatusInvalidParam;
+        const u32 mask32 = static_cast<u32>(mask & 0xFFFFFFFFULL);
+        if (mask32 == 0)
+            return kStatusInvalidParam;
+        const sched::AffinityResult res = sched::SchedSetAffinityMaskByTid(target_tid, mask32);
+        if (res == sched::AffinityResult::Success)
+            return kStatusSuccess;
+        if (res == sched::AffinityResult::InvalidMask)
+            return kStatusInvalidParam;
+        return kStatusInvalidHandle;
+    }
+
+    case kThreadIdealProcessor:
+    {
+        if (info_len != sizeof(u32))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        u32 cpu = 0;
+        if (!mm::CopyFromUser(&cpu, reinterpret_cast<const void*>(info_va), sizeof(cpu)))
+            return kStatusInvalidParam;
+        // MAXIMUM_PROCESSORS (64 on x64) is Windows' "no preference / query" sentinel.
+        constexpr u32 kMaximumProcessors = 64u;
+        if (cpu == kMaximumProcessors)
+            return kStatusSuccess;
+        const u32 cpu_limit = arch::SmpCpuIdLimit();
+        const u32 online_bound = (cpu_limit > 0u) ? cpu_limit : 1u;
+        if (cpu >= online_bound)
+            return kStatusInvalidParam;
+        const sched::AffinityResult res = sched::SchedSetAffinityByTid(target_tid, cpu);
+        if (res == sched::AffinityResult::Success)
+            return kStatusSuccess;
+        if (res == sched::AffinityResult::InvalidMask)
+            return kStatusInvalidParam;
+        return kStatusInvalidHandle;
+    }
+
+    case kThreadHideFromDebugger:
+    {
+        // Windows requires ThreadInformationLength == 0 for ThreadHideFromDebugger.
+        if (info_len != 0)
+            return kStatusInfoLengthMismatch;
+        RecordHiddenFromDebugger(target_tid);
+        return kStatusSuccess;
+    }
+
+    case kThreadQuerySetWin32StartAddress:
+    {
+        if (info_len != sizeof(u64))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        u64 start_va = 0;
+        if (!mm::CopyFromUser(&start_va, reinterpret_cast<const void*>(info_va), sizeof(start_va)))
+            return kStatusInvalidParam;
+        if (start_va >= kUserCanonicalVaLimit)
+            return kStatusInvalidParam;
+        return kStatusSuccess;
+    }
+
+    case kThreadImpersonationToken:
+    {
+        if (info_len != sizeof(u64))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        u64 token_handle = 0;
+        if (!mm::CopyFromUser(&token_handle, reinterpret_cast<const void*>(info_va), sizeof(token_handle)))
+            return kStatusInvalidParam;
+        // NULL token reverts impersonation to the process's primary token.
+        if (token_handle == 0)
+            return kStatusSuccess;
+        // Accept DuetOS OpenProcessToken handle (1) and Windows pseudo-token handles (-4/-5/-6).
+        const bool known_self_token = (token_handle == 1ULL) || (token_handle == static_cast<u64>(-4)) ||
+                                      (token_handle == static_cast<u64>(-5)) ||
+                                      (token_handle == static_cast<u64>(-6)) || (token_handle == 0xFFFFFFFCULL) ||
+                                      (token_handle == 0xFFFFFFFBULL) || (token_handle == 0xFFFFFFFAULL);
+        return known_self_token ? kStatusSuccess : kStatusInvalidHandle;
+    }
+
+    case kThreadNameInformation:
+    {
+        struct UnicodeString64
+        {
+            u16 length;
+            u16 maximum_length;
+            u32 pad;
+            u64 buffer;
+        };
+        static_assert(sizeof(UnicodeString64) == 16, "UNICODE_STRING on x86_64 must be 16 bytes");
+        if (info_len != sizeof(UnicodeString64))
+            return kStatusInfoLengthMismatch;
+        if (info_va == 0)
+            return kStatusInvalidParam;
+        UnicodeString64 us{};
+        if (!mm::CopyFromUser(&us, reinterpret_cast<const void*>(info_va), sizeof(us)))
+            return kStatusInvalidParam;
+        if ((us.length & 1u) != 0u || us.length > us.maximum_length)
+            return kStatusInvalidParam;
+        constexpr u32 kMaxThreadNameBytes = 2048u;
+        if (us.length > kMaxThreadNameBytes)
+            return kStatusInvalidParam;
+        if (us.length > 0u)
+        {
+            if (us.buffer == 0 || us.buffer >= kUserCanonicalVaLimit ||
+                us.buffer + static_cast<u64>(us.length) > kUserCanonicalVaLimit)
+                return kStatusInvalidParam;
+            // Validate readability of the entire UTF-16LE buffer in bounded chunks.
+            u8 chunk[256];
+            u32 copied = 0;
+            while (copied < us.length)
+            {
+                const u32 rem = static_cast<u32>(us.length) - copied;
+                const u32 take = (rem < sizeof(chunk)) ? rem : static_cast<u32>(sizeof(chunk));
+                if (!mm::CopyFromUser(chunk, reinterpret_cast<const void*>(us.buffer + copied), take))
+                    return kStatusInvalidParam;
+                copied += take;
+            }
+        }
+        return kStatusSuccess;
+    }
+
+    default:
+        return kStatusInvalidInfoClass;
+    }
 }
 
 // NtQueryDefaultLocale(BOOLEAN UserProfile, PLCID DefaultLocaleId).
@@ -694,14 +1014,35 @@ i64 NtDoFlushInstructionCache(arch::TrapFrame* /*f*/)
     return kStatusSuccess;
 }
 
-// NtTestAlert(): drain a pending alert. v0 has no alertable-wait
-// state machine, so there's nothing to drain — STATUS_SUCCESS
-// matches the "no alert was pending" Windows behaviour.
-// GAP: alertable waits not wired — once they land this should
-// consume the alert flag and run any queued user-APC.
+// NtAlertThread(HANDLE ThreadHandle): mark the target same-process thread's
+// per-task `alerted` flag so its next NtTestAlert observes STATUS_ALERTED.
+i64 NtDoAlertThread(arch::TrapFrame* f)
+{
+    core::Process* caller = core::CurrentProcess();
+    if (caller == nullptr)
+        return kStatusInvalidHandle;
+
+    const u64 handle = f->rsi;
+    u64 target_tid = 0;
+    if (!ResolveSameProcessThreadHandle(caller, handle, &target_tid, nullptr))
+        return kStatusInvalidHandle;
+
+    return sched::SchedTaskSetAlerted(target_tid) ? kStatusSuccess : kStatusInvalidHandle;
+}
+
+// NtTestAlert(): consume the calling task's per-task alert flag and check
+// whether any user-mode APC is pending in its process queue. Returns:
+//   STATUS_ALERTED  (0x00000101) — the thread's alert flag was set (now cleared)
+//   STATUS_USER_APC (0x000000C0) — at least one user APC is queued for this task
+//   STATUS_SUCCESS  (0x00000000) — neither alert nor user APC pending
 i64 NtDoTestAlert(arch::TrapFrame* /*f*/)
 {
-    FIX_NOTE_GAP("subsystems/translation/translate.cpp:NtDoTestAlert", "drain alert flag + run queued user-APC");
+    const bool was_alerted = sched::SchedTaskTestAndClearAlert();
+    const bool has_pending_apc = win32::HasPendingUserApcForCurrentTask();
+    if (was_alerted)
+        return kStatusAlerted;
+    if (has_pending_apc)
+        return kStatusUserApc;
     return kStatusSuccess;
 }
 
@@ -820,7 +1161,7 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         r = {true, NtDoQuerySystemTime(frame)};
         break;
     case kNtSetInformationThread:
-        LogNtTranslation(nt_nr, "synthetic:success-noop");
+        LogNtTranslation(nt_nr, "native:set-information-thread");
         r = {true, NtDoSetInformationThread(frame)};
         break;
     case kNtQueryDefaultLocale:
@@ -843,8 +1184,12 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         LogNtTranslation(nt_nr, "synthetic:icache-coherent-x86");
         r = {true, NtDoFlushInstructionCache(frame)};
         break;
+    case kNtAlertThread:
+        LogNtTranslation(nt_nr, "native:alert-thread");
+        r = {true, NtDoAlertThread(frame)};
+        break;
     case kNtTestAlert:
-        LogNtTranslation(nt_nr, "synthetic:no-alert-pending");
+        LogNtTranslation(nt_nr, "native:test-alert");
         r = {true, NtDoTestAlert(frame)};
         break;
     case kNtTerminateThread:

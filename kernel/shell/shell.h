@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/video/console_mux.h"
 #include "util/types.h"
 
 /*
@@ -111,5 +112,164 @@ const char* ShellHistoryGet(u32 n);
 /// surface and the operator can't tell what they have entered.
 /// No-op when the input buffer is empty (idle).
 void ShellRedrawAfterLogLine();
+
+// ---------------------------------------------------------------
+// Per-session console/shell multiplexing (Wave 19).
+//
+// Each open `ConsoleSessionId` owns an independent line-edit buffer,
+// command history ring, and output sink inside `console_mux`. Switching
+// sessions snapshots the outgoing session's live input + history and
+// restores the incoming session's state, then rebinds `Console` output
+// to `sid` so every existing shell command emits into the active session.
+// ---------------------------------------------------------------
+
+/// Active `ConsoleSessionId` currently bound to the kernel shell.
+duetos::drivers::video::ConsoleSessionId ShellActiveSession();
+
+/// Switch the shell's active session (saving the current session's live
+/// line-edit buffer + command history ring and restoring `sid`'s state).
+/// Returns false if `sid` is not an open session.
+bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Execute a single command line in session `sid` (emitting all output to
+/// `sid`'s sink) and restore the previously active session afterwards.
+bool ShellExecuteInSession(duetos::drivers::video::ConsoleSessionId sid, const char* line);
+
+/// Boot self-test exercising per-session shell state isolation and output
+/// routing without disturbing session 0.
+void ShellSelfTest();
+bool ShellSelfTestPassed();
+
+// ---------------------------------------------------------------
+// Pure freestanding session-state sync bridge shared by `shell.cpp`
+// and host unit tests (`test_terminal_osk_imageview_wave19.cpp`).
+// ---------------------------------------------------------------
+struct ShellSessionLiveView
+{
+    char* input;
+    u32* len;
+    char (*history)[duetos::drivers::video::kMuxLineEditCap];
+    u32* history_head;
+    u32* history_count;
+    u32* history_cursor;
+    duetos::drivers::video::ConsoleSessionId* active_session;
+    bool* redraw_suppressed;
+};
+
+inline void ShellMuxSaveLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view) noexcept
+{
+    using namespace duetos::drivers::video;
+    ConsoleMuxSession* sess = ConsoleMuxGetSession(sid);
+    if (sess == nullptr)
+    {
+        return;
+    }
+    const u32 copy_len = (*view.len < kMuxLineEditCap) ? *view.len : (kMuxLineEditCap - 1u);
+    for (u32 i = 0u; i < copy_len; ++i)
+    {
+        sess->edit_buf[i] = view.input[i];
+    }
+    sess->edit_buf[copy_len] = '\0';
+    sess->edit_len = copy_len;
+
+    sess->history_head = *view.history_head;
+    sess->history_count = *view.history_count;
+    sess->history_cursor = *view.history_cursor;
+    for (u32 h = 0u; h < kMuxHistoryDepth; ++h)
+    {
+        for (u32 c = 0u; c < kMuxLineEditCap; ++c)
+        {
+            sess->history[h][c] = view.history[h][c];
+            if (view.history[h][c] == '\0')
+            {
+                break;
+            }
+        }
+        sess->history[h][kMuxLineEditCap - 1u] = '\0';
+    }
+}
+
+inline void ShellMuxLoadLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view) noexcept
+{
+    using namespace duetos::drivers::video;
+    const ConsoleMuxSession* sess = ConsoleMuxGetSession(sid);
+    if (sess == nullptr)
+    {
+        *view.len = 0u;
+        view.input[0] = '\0';
+        return;
+    }
+    const u32 copy_len = (sess->edit_len < kMuxLineEditCap) ? sess->edit_len : (kMuxLineEditCap - 1u);
+    for (u32 i = 0u; i < copy_len; ++i)
+    {
+        view.input[i] = sess->edit_buf[i];
+    }
+    view.input[copy_len] = '\0';
+    *view.len = copy_len;
+
+    *view.history_head = sess->history_head % kMuxHistoryDepth;
+    *view.history_count = (sess->history_count <= kMuxHistoryDepth) ? sess->history_count : kMuxHistoryDepth;
+    *view.history_cursor = (sess->history_cursor <= *view.history_count) ? sess->history_cursor : 0u;
+    for (u32 h = 0u; h < kMuxHistoryDepth; ++h)
+    {
+        for (u32 c = 0u; c < kMuxLineEditCap; ++c)
+        {
+            view.history[h][c] = sess->history[h][c];
+            if (sess->history[h][c] == '\0')
+            {
+                break;
+            }
+        }
+        view.history[h][kMuxLineEditCap - 1u] = '\0';
+    }
+}
+
+/// Resolve the active session id; if `*view.active_session` was closed externally,
+/// fall back to `kConsoleSessionDefault` AND restore session 0's saved edit buffer
+/// and history ring into `view` so live buffers never carry stale closed-session state.
+inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const ShellSessionLiveView& view) noexcept
+{
+    using namespace duetos::drivers::video;
+    if (!ConsoleMuxIsSessionOpen(*view.active_session))
+    {
+        *view.active_session = kConsoleSessionDefault;
+        (void)ConsoleMuxSetActiveSession(kConsoleSessionDefault);
+        ShellMuxLoadLive(kConsoleSessionDefault, view);
+        if (view.redraw_suppressed != nullptr)
+        {
+            *view.redraw_suppressed = false;
+        }
+    }
+    return *view.active_session;
+}
+
+/// Switch `*view.active_session` to `sid`, saving the outgoing session if still open
+/// and loading `sid`'s saved edit buffer + history ring.
+inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view) noexcept
+{
+    using namespace duetos::drivers::video;
+    if (!ConsoleMuxIsSessionOpen(sid))
+    {
+        return false;
+    }
+    const ConsoleSessionId cur = ShellMuxResolveActive(view);
+    if (sid == cur)
+    {
+        (void)ConsoleMuxSetActiveSession(sid);
+        return true;
+    }
+    ShellMuxSaveLive(cur, view);
+    if (!ConsoleMuxSetActiveSession(sid))
+    {
+        return false;
+    }
+    *view.active_session = sid;
+    ShellMuxLoadLive(sid, view);
+    if (view.redraw_suppressed != nullptr)
+    {
+        *view.redraw_suppressed = false;
+    }
+    return true;
+}
 
 } // namespace duetos::core

@@ -31,8 +31,23 @@
 #include "kernel32_32_internal.h"
 
 #define WAIT_OBJECT_0 0u
+#define WAIT_IO_COMPLETION 0xC0u
 #define WAIT_TIMEOUT 0x102u
 #define WAIT_FAILED 0xFFFFFFFFu
+
+#define DUET32_APC_QUEUE_SLOTS 16
+
+typedef void(__stdcall* DUET32_PAPCFUNC)(unsigned long dwParam);
+
+typedef struct Duet32ApcSlot
+{
+    unsigned target_tid;
+    DUET32_PAPCFUNC pfn;
+    unsigned long data;
+    int in_use;
+} Duet32ApcSlot;
+
+static Duet32ApcSlot g_apc32_queue[DUET32_APC_QUEUE_SLOTS];
 
 /* Per-type handle span — the kernel's ipc::kHandleTableCapacity.
  * Mirrored here because a freestanding DLL cannot include the kernel
@@ -61,21 +76,15 @@ static inline unsigned duet32_tid(void)
  * rdi = type (0 mutex / 1 event / 2 semaphore), rsi = name, rdx =
  * name cap, r10 = type-specific init word, r8 = open_only.
  *
- * i386 ABI LIMIT: the kernel reads `init` as a u64, and the
- * semaphore encoding packs initial in the low half and maximum in the
- * HIGH half. arg4 arrives from esi zero-extended, so the high half is
- * unconditionally zero from a 32-bit caller — a named semaphore
- * created through 185 would come back with max_count == 0 and reject
- * every release. Named semaphores therefore take the unnamed
- * SYS_SEM_CREATE (51) path and are registered in the process-local
- * table below instead.
- *
- * GAP: named semaphores are process-local on i386 - two processes
- * opening the same semaphore name get two distinct objects. Mutexes
- * and events (whose init word fits in 32 bits) do reach the kernel
- * namespace and are shared correctly. Revisit if the kernel grows a
- * 6-argument named-create that splits initial/maximum across two
- * slots.
+ * i386 ABI NOTE: type 2 packs the semaphore's initial count in the
+ * low half of r10 and its maximum in the HIGH half, which a 32-bit
+ * caller cannot set (esi -> r10 is zero-extended). Named semaphores
+ * therefore use type 3, the split-count form: r10 = initial, r9 (ebp,
+ * duet_syscall6's sixth slot) = maximum. They live in the same
+ * kernel namespace as every other named object, so two processes
+ * opening one name share one semaphore, exactly like mutexes and
+ * events. The process-local table below is only a by-name cache of
+ * handles this process already holds.
  * ------------------------------------------------------------------ */
 
 #define DUET32_NAME_LEN 32
@@ -270,16 +279,38 @@ __declspec(dllexport) BOOL __stdcall ResetEvent(HANDLE h)
  * Semaphores — SYS_SEM_CREATE 51 / RELEASE 52 / WAIT 53
  * ------------------------------------------------------------------ */
 
+/* Split-count named-semaphore create / open (SYS_NAMED_KOBJ_OPEN_OR_
+ * CREATE type 3; see the ABI note above). Open-only lookups use type 2
+ * because the counts are ignored when nothing is created. */
+static int duet32_named_sem(const char* name, unsigned initial, unsigned maximum, int open_only)
+{
+    if (open_only)
+        return duet32_named_kobj(DUET32_KIND_SEM, name, 0u, 1);
+    return duet_syscall6(185 /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, 3u /* split-count semaphore */,
+                         (unsigned)(unsigned long)name, DUET32_NAME_LEN, initial, 0u, maximum);
+}
+
 __declspec(dllexport) HANDLE __stdcall CreateSemaphoreA(void* sec, long initial, long maximum, const char* name)
 {
     (void)sec;
-    /* Named semaphores stay process-local — see the ABI note at the
-     * top of the named-object section. */
+    if (initial < 0 || maximum <= 0 || initial > maximum)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return (HANDLE)0;
+    }
     if (name != (const char*)0 && name[0] != 0)
     {
-        HANDLE local = duet32_name_lookup(DUET32_KIND_SEM, name);
-        if (local != (HANDLE)0)
-            return local;
+        const int rv = duet32_named_sem(name, (unsigned)initial, (unsigned)maximum, 0);
+        if (rv != -1)
+        {
+            HANDLE h = (HANDLE)(unsigned long)(unsigned)rv;
+            if (duet32_name_lookup(DUET32_KIND_SEM, name) == (HANDLE)0)
+                duet32_name_register(DUET32_KIND_SEM, name, h);
+            return h;
+        }
+        /* Kernel namespace full or name refused (e.g. a Global-prefixed name without
+         * the capability): fall through to an unnamed object so the
+         * caller still gets a working semaphore, as for mutexes. */
     }
     const int rv = duet_syscall2(51 /* SYS_SEM_CREATE */, (unsigned)initial, (unsigned)maximum);
     if (rv < 0)
@@ -316,7 +347,14 @@ __declspec(dllexport) HANDLE __stdcall OpenSemaphoreW(DWORD dwDesiredAccess, BOO
     duet32_name_w_to_a(name, a_name);
     if (a_name[0] == 0)
         return (HANDLE)0;
-    return duet32_name_lookup(DUET32_KIND_SEM, a_name);
+    HANDLE local = duet32_name_lookup(DUET32_KIND_SEM, a_name);
+    if (local != (HANDLE)0)
+        return local;
+    const int rv = duet32_named_sem(a_name, 0u, 0u, 1 /* open_only */);
+    if (rv == -1)
+        return (HANDLE)0;
+    duet32_name_register(DUET32_KIND_SEM, a_name, (HANDLE)(unsigned long)(unsigned)rv);
+    return (HANDLE)(unsigned long)(unsigned)rv;
 }
 
 /* ReleaseSemaphore — SYS_SEM_RELEASE returns the PREVIOUS count on
@@ -355,16 +393,157 @@ __declspec(dllexport) DWORD __stdcall WaitForSingleObject(HANDLE h, DWORD timeou
     return (DWORD)duet_syscall2(syscall_num, handle, timeout_ms);
 }
 
-/* WaitForSingleObjectEx — the i386 companion has no APC queue (no
- * QueueUserAPC export), so an alertable wait has nothing to be
- * alerted by and degrades to the plain wait. */
-// GAP: bAlertable is accepted but never returns WAIT_IO_COMPLETION -
-// the i386 set exports no QueueUserAPC, so no APC can ever be pending.
-// Revisit together with a 32-bit QueueUserAPC.
+/* QueueUserAPC — 32-bit PE32 parity with kernel32_sync.c.
+ * Routes through the kernel-resident queue (SYS_QUEUE_USER_APC = 187) first,
+ * falling back to the 16-slot local overflow buffer on failure/full. */
+__declspec(dllexport) DWORD __stdcall QueueUserAPC(DUET32_PAPCFUNC pfn, HANDLE hThread, unsigned long dwData)
+{
+    if (pfn == (DUET32_PAPCFUNC)0)
+        return 0;
+    const unsigned raw_h = (unsigned)(unsigned long)hThread;
+    const unsigned target_tid = (raw_h == 0u || raw_h == 0xFFFFFFFFu || raw_h == 0xFFFFFFFEu) ? duet32_tid() : raw_h;
+    const int rv =
+        duet_syscall5(187 /* SYS_QUEUE_USER_APC */, target_tid, (unsigned)(unsigned long)pfn, (unsigned)dwData, 0u, 0u);
+    if (rv == 0)
+        return 1;
+    for (int i = 0; i < DUET32_APC_QUEUE_SLOTS; ++i)
+    {
+        if (!g_apc32_queue[i].in_use)
+        {
+            g_apc32_queue[i].target_tid = target_tid;
+            g_apc32_queue[i].pfn = pfn;
+            g_apc32_queue[i].data = dwData;
+            g_apc32_queue[i].in_use = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Drain queued user-APCs for the calling thread from both the kernel queue
+ * (SYS_DRAIN_USER_APC = 188) and the local 16-slot overflow buffer. The kernel
+ * writes 8-byte u64 slots via CopyToUser, so the local sinks are explicitly
+ * 64-bit `unsigned long long` to avoid overflowing the 32-bit stack, and the
+ * callback is invoked via 1-arg `__stdcall` to preserve i386 stack balance. */
+static unsigned int duet32_drain_apc_queue(void)
+{
+    const unsigned self_tid = duet32_tid();
+    unsigned int fired = 0;
+    for (;;)
+    {
+        unsigned long long pfn_raw = 0;
+        unsigned long long data_raw = 0;
+        unsigned long long arg1_raw = 0;
+        unsigned long long arg2_raw = 0;
+        const int rv = duet_syscall4(188 /* SYS_DRAIN_USER_APC */, (unsigned)(unsigned long)&pfn_raw,
+                                     (unsigned)(unsigned long)&data_raw, (unsigned)(unsigned long)&arg1_raw,
+                                     (unsigned)(unsigned long)&arg2_raw);
+        if (rv != 1)
+            break;
+        DUET32_PAPCFUNC pfn = (DUET32_PAPCFUNC)(unsigned long)pfn_raw;
+        if (pfn != (DUET32_PAPCFUNC)0)
+        {
+            pfn((unsigned long)data_raw);
+            ++fired;
+        }
+    }
+    for (int i = 0; i < DUET32_APC_QUEUE_SLOTS; ++i)
+    {
+        if (g_apc32_queue[i].in_use && g_apc32_queue[i].target_tid == self_tid)
+        {
+            DUET32_PAPCFUNC pfn = g_apc32_queue[i].pfn;
+            const unsigned long data = g_apc32_queue[i].data;
+            g_apc32_queue[i].in_use = 0;
+            g_apc32_queue[i].pfn = (DUET32_PAPCFUNC)0;
+            g_apc32_queue[i].data = 0;
+            if (pfn != (DUET32_PAPCFUNC)0)
+            {
+                pfn(data);
+                ++fired;
+            }
+        }
+    }
+    return fired;
+}
+
+/* WaitForSingleObjectEx — honours bAlertable by draining queued user-APCs via
+ * SYS_DRAIN_USER_APC (188) and chunking finite/infinite waits into 10 ms
+ * slices, returning WAIT_IO_COMPLETION (0xC0) when an APC executes. */
 __declspec(dllexport) DWORD __stdcall WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable)
 {
-    (void)bAlertable;
-    return WaitForSingleObject(h, timeout_ms);
+    if (!bAlertable)
+        return WaitForSingleObject(h, timeout_ms);
+    if (duet32_drain_apc_queue() > 0)
+        return WAIT_IO_COMPLETION;
+    if (timeout_ms == 0u)
+    {
+        const DWORD rv = WaitForSingleObject(h, 0u);
+        if (rv != WAIT_TIMEOUT)
+            return rv;
+        if (duet32_drain_apc_queue() > 0)
+            return WAIT_IO_COMPLETION;
+        return WAIT_TIMEOUT;
+    }
+    DWORD remaining = timeout_ms;
+    const DWORD kSliceMs = 10u;
+    for (;;)
+    {
+        DWORD chunk = kSliceMs;
+        if (timeout_ms != 0xFFFFFFFFu)
+        {
+            if (remaining == 0u)
+                return WAIT_TIMEOUT;
+            if (remaining < kSliceMs)
+                chunk = remaining;
+        }
+        const DWORD rv = WaitForSingleObject(h, chunk);
+        if (rv != WAIT_TIMEOUT)
+            return rv;
+        if (duet32_drain_apc_queue() > 0)
+            return WAIT_IO_COMPLETION;
+        if (timeout_ms != 0xFFFFFFFFu)
+        {
+            if (remaining <= chunk)
+                remaining = 0u;
+            else
+                remaining -= chunk;
+        }
+    }
+}
+
+/* SleepEx — alertable sleep for 32-bit PE32 callers. Mirrors kernel32_sync.c:
+ * chunks alertable sleeps in 10 ms slices via SYS_SLEEP_MS (19), draining
+ * queued user-APCs between slices and returning WAIT_IO_COMPLETION (0xC0) when
+ * any APC runs. */
+__declspec(dllexport) DWORD __stdcall SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
+{
+    if (bAlertable && duet32_drain_apc_queue() > 0)
+        return WAIT_IO_COMPLETION;
+    if (!bAlertable)
+    {
+        (void)duet_syscall1(19 /* SYS_SLEEP_MS */, dwMilliseconds);
+        return 0u;
+    }
+    DWORD remaining = dwMilliseconds;
+    const DWORD kSliceMs = 10u;
+    for (;;)
+    {
+        if (duet32_drain_apc_queue() > 0)
+            return WAIT_IO_COMPLETION;
+        if (remaining == 0u && dwMilliseconds != 0xFFFFFFFFu)
+            return 0u;
+        DWORD chunk = kSliceMs;
+        if (dwMilliseconds != 0xFFFFFFFFu && remaining < kSliceMs)
+            chunk = remaining;
+        (void)duet_syscall1(19 /* SYS_SLEEP_MS */, chunk);
+        if (dwMilliseconds != 0xFFFFFFFFu)
+        {
+            if (remaining <= chunk)
+                remaining = 0u;
+            else
+                remaining -= chunk;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------

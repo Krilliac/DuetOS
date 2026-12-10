@@ -13,6 +13,8 @@
  * inside any per-domain handler file. Decls in syscall_internal.h.
  */
 
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/serial.h"
@@ -140,7 +142,11 @@ i64 CopyAndCanonicalizeLinuxPathAt(core::Process* p, i64 dirfd, u64 user_path, c
             core::LinuxFdAcquired acquired{};
             if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
                 return kEBADF;
-            if (acquired.snapshot.state != 11)
+            const bool is_virtual_dir = (acquired.snapshot.state == 2 &&
+                                         ((acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts &&
+                                           acquired.snapshot.vfs_subkind == kDevPtsSubkindDir) ||
+                                          LinuxCgroupIsDirFd(acquired.snapshot)));
+            if (acquired.snapshot.state != 11 && !is_virtual_dir)
             {
                 core::LinuxFdAcquiredRelease(&acquired);
                 return kENOTDIR;
@@ -163,7 +169,8 @@ i64 CopyAndCanonicalizeLinuxPathAt(core::Process* p, i64 dirfd, u64 user_path, c
     }
 
     bool loop = false;
-    if (!fs::VfsResolvePathFollowingSymlinks(p->root, base_dir, raw, out, sizeof(out), follow_final_symlink, 8, &loop))
+    if (!fs::VfsResolvePathFollowingSymlinksForProcess(p, base_dir, raw, out, sizeof(out), follow_final_symlink, 8,
+                                                       &loop))
     {
         return loop ? kELOOP : kENAMETOOLONG;
     }

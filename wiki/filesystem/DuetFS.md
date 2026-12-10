@@ -15,7 +15,8 @@ first Rust subsystem in the kernel. The on-disk format is at
 
 - mkfs (format an empty image)
 - create / unlink (files + directories)
-- read / write (with auto-grow that appends inline extents — up to 8 per node)
+- read / write (journaled CoW with auto-grow across 8 inline + up to 510 indirect extents via `DEXT` blocks = 518 extents/file)
+- **separate named dirent table + multi-block directories** (`DDIR` blocks, 56 × 72-byte named slots/block across inline + indirect directory extents = up to 29,008 entries/dir; decouples hard-link names from `Node::name`, supports POSIX `rename` / `duetfs_rename`, and transparently CoW-migrates legacy `[u32]` dir blocks on mutation)
 - truncate (grow + shrink; shrink frees full tail blocks and zeroes retained stale ranges)
 - **symbolic links** (`create_symlink` / `readlink`, target stored inline up to 1 KiB)
 - **auto-symlink resolution** in `lookup_path` (POSIX-`lstat`-style — intermediate links followed transparently, final left as-is for `readlink`); `duetfs_lookup_follow` is the POSIX-`stat`-style variant that also resolves the final component. Cycle detection caps the chain at `MAX_SYMLINK_HOPS = 8` and surfaces `kStatusSymlinkLoop`.
@@ -44,14 +45,18 @@ Those features are wired through their FFI entry points
 `duetfs_lz4_compress`, `duetfs_snapshot_create`, `duetfs_xattr_*`)
 but not yet activated by the kernel's live mount path.
 
-CoW, multi-block CRC tables, and B-tree directory indexes land in
-later slices.
+Journaled Copy-on-Write file/directory writes, multi-block CRC tables (up to
+32 blocks / 128 MiB), single-level indirect extent blocks (`DEXT`), and
+multi-block named dirent tables (`DDIR`) have all landed. A B-tree directory
+index remains optional future work if workloads exceed linear multi-block scan
+latency.
 
 The lineage is **clean-room from RedoxFS** ([redox-os/redoxfs](https://github.com/redox-os/redoxfs),
-MIT). RedoxFS uses a B-tree directory index; DuetFS keeps flat
-child-id arrays — the B-tree lands later, when a directory grows
-past ~1000 entries. (DuetFS does ship AES-XTS encryption as of v6,
-though it is not yet active on the live mount path.)
+MIT). DuetFS stores named dirent blocks (`DDIR`) across inline and indirect
+directory extents (up to 29,008 entries/dir) with transparent read/upgrade
+compatibility for legacy flat `[u32]` child-id arrays. (DuetFS does ship
+AES-XTS encryption as of v6, though it is not yet active on the live mount
+path.)
 
 ## Files
 
@@ -330,13 +335,18 @@ and the format stays trivially walkable from a Rust-only `no_std` crate.
 
 ## Pending work
 
-Tracked in [`Roadmap.md`](../reference/Roadmap.md):
+Landed in Waves 3–5: multi-block CRC table (up to 32 CRC blocks = 128 MiB via
+`DiskLayout::for_total_blocks`), journaled Copy-on-Write file-data and
+snapshot-pinned directory writes, and single-level 4 KiB indirect extent blocks
+(`Node::indirect_extent_block` at offset 168, `DEXT` magic, 510 indirect
+entries -> 518 total extents per file with full CoW/journal/snapshot/CRC/`fsck`
+support and automatic reclamation when shrinking `<= 8` extents).
 
-- Multi-block CRC table (lifts the 4 MiB cap to 32 MiB / 128 MiB).
+Remaining work tracked in [`Roadmap.md`](../reference/Roadmap.md):
+
 - Multi-block directories (raise the 1024-child cap).
-- Indirect extents (for files needing > 8 extents).
 - Separate dirent table (decouples hard-link names from the inode's `name`; supports `new_path` ≠ target's name).
 - B-tree directory index (when first directory grows past ~1000 entries).
-- **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed). CoW.
+- **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed).
 - Re-enable on-disk auto-mount under an emulator (`duetfs.cpp:213` GAP).
 - Userland syscall surface (file open/read/write that route through DuetFS via the existing VFS).

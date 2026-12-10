@@ -81,6 +81,14 @@ u64 AddressSpaceProbePteRaw(const AddressSpace*, u64)
 {
     Trap("AddressSpaceProbePteRaw");
 }
+PhysAddr AddressSpaceProbePte(const AddressSpace*, u64)
+{
+    Trap("AddressSpaceProbePte");
+}
+bool AddressSpaceIsExclusivePrePublication(const AddressSpace*)
+{
+    return true;
+}
 bool AddressSpaceProtectUserPage(AddressSpace*, u64, u64)
 {
     Trap("AddressSpaceProtectUserPage");

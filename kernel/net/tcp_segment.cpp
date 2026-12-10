@@ -14,6 +14,7 @@
  * Callers that enter the state machine are responsible for holding it.
  */
 
+#include "net/ipv6.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
@@ -73,8 +74,10 @@ u32 OoSegmentCount(const Tcb& t)
 // SYN includes MSS + window scale + SACK-permitted + timestamps;
 // ESTABLISHED only includes timestamps + SACK blocks (when we have
 // out-of-order RX state to report).
-u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
+static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, bool* out_emitted_accecn)
 {
+    if (out_emitted_accecn != nullptr)
+        *out_emitted_accecn = false;
     u32 i = 0;
     const bool syn = (flags & kFlagSyn) != 0;
     if (syn)
@@ -82,7 +85,7 @@ u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
         // MSS
         opts[i++] = kOptMss;
         opts[i++] = 4;
-        const u16 mss = kDefaultMss;
+        const u16 mss = t.is_ipv6 ? static_cast<u16>(kDefaultMssV6) : static_cast<u16>(kDefaultMss);
         opts[i++] = u8(mss >> 8);
         opts[i++] = u8(mss & 0xFF);
         // Window scale (RFC-7323). We always advertise 0 on SYN —
@@ -172,10 +175,34 @@ u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
             }
         }
     }
+    // RFC 9768 §3.2.3 AccECN Option (11 bytes: Kind 172/174, Len 11,
+    // three 24-bit big-endian counters). Emitted on SYN-ACK and on
+    // non-SYN ACKs whenever a receiver counter changed (option_pending),
+    // provided the 11-byte option fits within the 40-byte TCP option cap.
+    if (t.accecn.mode == AccEcnMode::Accurate && (flags & kFlagRst) == 0)
+    {
+        const bool is_synack = syn && ((flags & kFlagAck) != 0);
+        const bool is_ack_change = !syn && ((flags & kFlagAck) != 0) && t.accecn.option_pending;
+        if ((is_synack || is_ack_change) && (kMaxTcpOptBytes - i) >= kAccEcnOptionFullLen)
+        {
+            const u32 written = AccEcnBuildOption(t.accecn, t.accecn.emit_order1, opts + i, kMaxTcpOptBytes - i);
+            if (written > 0u)
+            {
+                i += written;
+                if (out_emitted_accecn != nullptr)
+                    *out_emitted_accecn = true;
+            }
+        }
+    }
     // Pad to a 4-byte boundary with NOPs, never exceeding the 40-byte TCP option limit.
     while ((i & 3) != 0 && i < kMaxTcpOptBytes)
         opts[i++] = kOptNop;
     return i;
+}
+
+u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
+{
+    return BuildOptionsWithAccEcn(t, flags, opts, nullptr);
 }
 
 // Parse inbound options. Updates the TCB's peer_supports_* fields
@@ -190,6 +217,8 @@ struct ParsedOptions
     bool has_timestamp;
     u32 tsval;
     u32 tsecr;
+    bool has_accecn;
+    AccEcnOption accecn_opt;
 };
 
 ParsedOptions ParseOptions(const u8* opts, u32 opts_len)
@@ -210,6 +239,14 @@ ParsedOptions ParseOptions(const u8* opts, u32 opts_len)
     po.has_timestamp = rs.has_timestamp;
     po.tsval = rs.tsval;
     po.tsecr = rs.tsecr;
+    po.has_accecn = rs.has_accecn;
+    po.accecn_opt.order1 = rs.accecn_order1;
+    po.accecn_opt.has_e0b = (rs.accecn_fields & ::duetos::net::parsers::kTcpAccEcnFieldE0b) != 0u;
+    po.accecn_opt.has_ceb = (rs.accecn_fields & ::duetos::net::parsers::kTcpAccEcnFieldCeb) != 0u;
+    po.accecn_opt.has_e1b = (rs.accecn_fields & ::duetos::net::parsers::kTcpAccEcnFieldE1b) != 0u;
+    po.accecn_opt.e0b = rs.accecn_e0b;
+    po.accecn_opt.ceb = rs.accecn_ceb;
+    po.accecn_opt.e1b = rs.accecn_e1b;
     return po;
 }
 
@@ -324,14 +361,11 @@ DUETOS_NO_SANITIZE_WRAP bool ApplySackScoreboard(Tcb& t, const SackBlock* blocks
 }
 
 // ------------------------------------------------------------------
-// ECN data plane (RFC 3168). Negotiation (§6.1.1) lives in the
-// handshake paths; these two helpers are the established-state data
-// plane: the TX transform every outgoing segment passes through, and
-// the once-per-window congestion response to an inbound ECE.
-//
-// GAP: AccECN (RFC 9768) deliberately not implemented — classic ECN
-// feedback only; revisit if/when an L4S/DOCSIS target needs the
-// per-packet CE counting.
+// ECN data plane (RFC 9768 Accurate ECN + RFC 3168 classic fallback).
+// Negotiation lives in the handshake paths; these helpers drive the
+// TX transform (IP TOS ECN codepoint + TCP AE/CWR/ECE bits) and the
+// once-per-window congestion response shared by both AccECN and
+// classic ECN.
 // ------------------------------------------------------------------
 
 u8 EcnApplyTx(Tcb& t, u8& flags, u32 payload_len)
@@ -348,10 +382,7 @@ u8 EcnApplyTx(Tcb& t, u8& flags, u32 payload_len)
     {
         // ECT(0) on data segments only — pure ACKs stay not-ECT
         // (§6.1.4).
-        // GAP: retransmissions also leave with ECT(0) — §6.1.5 prefers
-        // not-ECT on retransmits; revisit if ECN blackholing shows up
-        // against real middleboxes.
-        tos = 0x02;
+        tos = kIpEcnEct0;
         if (t.sent_cwr)
         {
             // §6.1.5: the first data segment after a reduction carries
@@ -363,6 +394,52 @@ u8 EcnApplyTx(Tcb& t, u8& flags, u32 payload_len)
     return tos;
 }
 
+u8 EcnApplyTx(Tcb& t, u8& byte12_off, u8& flags, u32 payload_len)
+{
+    if ((flags & kFlagRst) != 0)
+    {
+        byte12_off &= u8(~kTcpFlagAe);
+        return kIpEcnNotEct;
+    }
+    if ((flags & kFlagSyn) != 0)
+    {
+        if ((flags & kFlagAck) == 0)
+        {
+            if (t.accecn.handshake == AccEcnHandshake::SynSent)
+                AccEcnPackFlags(byte12_off, flags, AccEcnSynFlags());
+            return kIpEcnNotEct;
+        }
+        // Passive-open SYN-ACK: emit RFC 9768 Table 2 feedback, classic
+        // RFC 3168 (0,0,1), or 000 according to negotiated mode.
+        if (t.accecn.mode == AccEcnMode::Accurate)
+            AccEcnPackFlags(byte12_off, flags, t.accecn.synack_ace);
+        else if (t.accecn.mode == AccEcnMode::Classic || t.ecn_ok)
+            AccEcnPackFlags(byte12_off, flags, kAceClassicSynAck);
+        else
+            AccEcnPackFlags(byte12_off, flags, kAceNoEcn);
+        return kIpEcnNotEct;
+    }
+    if (t.accecn.mode == AccEcnMode::Accurate)
+    {
+        u8 ace = 0;
+        if (t.accecn.handshake == AccEcnHandshake::ClientAckPending)
+        {
+            // RFC 9768 §3.1.2: the 3WHS final ACK carries Table 2 feedback
+            // for the SYN-ACK's IP ECN field before switching to r_cep & 7.
+            ace = t.accecn.final_ack_ace;
+            t.accecn.handshake = AccEcnHandshake::Established;
+        }
+        else
+        {
+            ace = u8(t.accecn.r_cep & 0x07u);
+        }
+        AccEcnPackFlags(byte12_off, flags, ace);
+        return (payload_len > 0) ? kIpEcnEct0 : kIpEcnNotEct;
+    }
+    byte12_off &= u8(~kTcpFlagAe);
+    return EcnApplyTx(t, flags, payload_len);
+}
+
 DUETOS_NO_SANITIZE_WRAP bool EcnOnEce(Tcb& t)
 {
     // One reduction per window of data (§6.1.2): a loss-recovery
@@ -370,8 +447,18 @@ DUETOS_NO_SANITIZE_WRAP bool EcnOnEce(Tcb& t)
     // window edge after an ECN reduction.
     if (t.in_fast_recovery || static_cast<i32>(t.snd_una - t.ecn_react_seq) < 0)
         return false;
+    if (t.cc_algo == CcAlgo::Bbr)
+    {
+        const u32 mss = t.mss_send ? t.mss_send : 1u;
+        t.cwnd = BbrOnLoss(t.bbr, t.cwnd, mss);
+        t.ssthresh = t.cwnd;
+        if (t.accecn.mode != AccEcnMode::Accurate)
+            t.sent_cwr = true;
+        t.ecn_react_seq = t.snd_nxt;
+        return true;
+    }
     // Same CA hooks as the loss path: CUBIC beta-reduction when
-    // enabled, Reno halving otherwise — but no retransmit (ECE is
+    // enabled, Reno halving otherwise — but no retransmit (ECE/CE is
     // congestion-equivalent to loss without the drop).
     if (t.cubic.enabled)
     {
@@ -386,23 +473,84 @@ DUETOS_NO_SANITIZE_WRAP bool EcnOnEce(Tcb& t)
     if (t.ssthresh < 2u * t.mss_send)
         t.ssthresh = 2u * t.mss_send;
     t.cwnd = t.ssthresh;
-    t.sent_cwr = true;           // next data segment announces CWR
-    t.ecn_react_seq = t.snd_nxt; // ignore further ECEs this window
+    if (t.accecn.mode != AccEcnMode::Accurate)
+        t.sent_cwr = true;       // classic ECN: next data segment announces CWR
+    t.ecn_react_seq = t.snd_nxt; // ignore further ECN signals this window
     return true;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TCP_SEG_NOINLINE __declspec(noinline)
+#else
+#define TCP_SEG_NOINLINE __attribute__((noinline))
+#endif
+
+static TCP_SEG_NOINLINE bool SendSegmentV6(const Tcb& t, u8 flags, u8 byte12_off, u8 ip_tos, u32 seq, u32 ack,
+                                           const u8* opt_block, u32 opt_len, const u8* payload, u32 payload_len)
+{
+    constexpr u32 kMaxIpv6TcpBytes = static_cast<u32>(kEthFrameMaxBytes - 14u - kIpv6HeaderBytes);
+    const u32 tcp_header_len = 20u + opt_len;
+    if (tcp_header_len > kMaxIpv6TcpBytes || payload_len > kMaxIpv6TcpBytes - tcp_header_len)
+        return false;
+    const u32 tcp_len = tcp_header_len + payload_len;
+    u8 tcp[kMaxIpv6TcpBytes];
+    tcp[0] = u8(t.local_port >> 8);
+    tcp[1] = u8(t.local_port & 0xFF);
+    tcp[2] = u8(t.peer_port >> 8);
+    tcp[3] = u8(t.peer_port & 0xFF);
+    tcp[4] = u8(seq >> 24);
+    tcp[5] = u8(seq >> 16);
+    tcp[6] = u8(seq >> 8);
+    tcp[7] = u8(seq);
+    tcp[8] = u8(ack >> 24);
+    tcp[9] = u8(ack >> 16);
+    tcp[10] = u8(ack >> 8);
+    tcp[11] = u8(ack);
+    tcp[12] = byte12_off;
+    tcp[13] = flags;
+    const u32 advertised = t.rcv_wnd >> t.rcv_wscale;
+    const u16 win = (advertised > 0xFFFF) ? 0xFFFF : u16(advertised);
+    tcp[14] = u8(win >> 8);
+    tcp[15] = u8(win & 0xFF);
+    tcp[16] = 0;
+    tcp[17] = 0;
+    tcp[18] = 0;
+    tcp[19] = 0;
+    for (u32 i = 0; i < opt_len; ++i)
+        tcp[20 + i] = opt_block[i];
+    for (u32 i = 0; i < payload_len; ++i)
+        tcp[tcp_header_len + i] = payload[i];
+    return ::duetos::net::Ipv6SendTcpSegment(t.interface_binding, t.peer_mac, t.local_mac, t.local_ip6, t.remote_ip6,
+                                             ip_tos, tcp, tcp_len);
 }
 
 bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payload_len)
 {
     if (payload_len > kSegmentBytes)
         return false;
-    // RFC 3168 data plane: fold ECE/CWR into the flags and pick the
-    // IP TOS ECN codepoint before any byte is laid down.
-    const u8 ip_tos = EcnApplyTx(t, flags, payload_len);
     u8 opt_block[40];
-    const u32 opt_len = BuildOptions(t, flags, opt_block);
+    bool emitted_accecn = false;
+    const u32 opt_len = BuildOptionsWithAccEcn(t, flags, opt_block, &emitted_accecn);
     if (opt_len > sizeof(opt_block))
         return false;
     const u32 tcp_header_len = 20 + opt_len;
+    // RFC 9768 / RFC 3168 TX transform: fold AE/CWR/ECE into byte 12/13
+    // and select the IP TOS/Traffic-Class ECN codepoint before checksumming.
+    u8 byte12_off = u8((tcp_header_len / 4) << 4);
+    const u8 ip_tos = EcnApplyTx(t, byte12_off, flags, payload_len);
+    if (emitted_accecn && (flags & kFlagSyn) == 0)
+        t.accecn.option_pending = false;
+    if (t.is_ipv6)
+    {
+        const bool ok = SendSegmentV6(t, flags, byte12_off, ip_tos, seq, ack, opt_block, opt_len, payload, payload_len);
+        if (ok)
+        {
+            ++g_stats.segs_tx;
+            if ((flags & kFlagRst) != 0)
+                ++g_stats.rst_tx;
+        }
+        return ok;
+    }
     const u32 frame_len = 14 + 20 + tcp_header_len + payload_len;
     if (frame_len > kEthFrameMaxBytes)
         return false;
@@ -450,7 +598,7 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     tcp[9] = u8(ack >> 16);
     tcp[10] = u8(ack >> 8);
     tcp[11] = u8(ack);
-    tcp[12] = u8((tcp_header_len / 4) << 4);
+    tcp[12] = byte12_off;
     tcp[13] = flags;
     // Advertise rcv_wnd shifted by rcv_wscale. The header field is
     // 16 bits; we shift our internal window down so the peer
@@ -499,6 +647,38 @@ void SendStandaloneRst(const NetInterfaceSnapshot& interface, const MacAddress& 
     // (SEQ=ACK_in, no-ACK). Otherwise RST carries SEQ=0 + ACK=peer_seq +
     // len; we use the second form so the peer's half-open state can
     // tear down without needing to validate our ACK.
+    u32 seq;
+    u32 ack;
+    u8 flags;
+    if ((peer_flags & kFlagAck) != 0)
+    {
+        seq = peer_ack;
+        ack = 0;
+        flags = kFlagRst;
+    }
+    else
+    {
+        seq = 0;
+        ack = peer_seq + 1;
+        flags = kFlagRst | kFlagAck;
+    }
+    SendSegment(t, flags, seq, ack, nullptr, 0);
+}
+
+void SendStandaloneRstV6(const NetInterfaceSnapshot& interface, const MacAddress& peer_mac, const Ipv6Address& peer_ip6,
+                         const Ipv6Address& local_ip6, u16 peer_port, u16 local_port, u32 peer_seq, u32 peer_ack,
+                         u8 peer_flags)
+{
+    Tcb t = {};
+    t.interface_binding = interface.binding;
+    t.is_ipv6 = true;
+    t.local_ip6 = local_ip6;
+    t.remote_ip6 = peer_ip6;
+    t.local_mac = interface.mac;
+    t.peer_mac = peer_mac;
+    t.local_port = local_port;
+    t.peer_port = peer_port;
+    t.rcv_wnd = 0;
     u32 seq;
     u32 ack;
     u8 flags;
@@ -791,10 +971,30 @@ void DropTcb(u32 idx)
     sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
     const u8 gen = u8(t.generation + 1);
+    t.cc_algo = CcAlgo::Cubic;
+    t.bbr = BbrState{};
     t.in_use = false;
     t.generation = gen;
     t.state = State::Closed;
     ++g_stats.closes;
+}
+
+void SetTcbCcAlgo(Tcb& t, CcAlgo algo)
+{
+    t.cc_algo = algo;
+    if (algo == CcAlgo::Bbr)
+    {
+        const u32 mss = t.mss_send ? t.mss_send : kDefaultMss;
+        BbrInit(t.bbr, mss, NowTicks());
+    }
+    else if (algo == CcAlgo::Cubic)
+    {
+        t.cubic.enabled = true;
+    }
+    else
+    {
+        t.cubic.enabled = false;
+    }
 }
 
 // -------------------------------------------------------------------
@@ -882,6 +1082,8 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
     if (t.rtx_queue == nullptr)
         return 0;
     u32 acked = 0;
+    u32 bbr_rtt_ticks = 0;
+    const u64 ack_now = NowTicks();
     for (u32 i = 0; i < kRtxQueueMax; ++i)
     {
         SegmentBuf& sb = t.rtx_queue[i];
@@ -892,16 +1094,24 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
         {
             // Fully acked.
             acked += sb.len;
+            if (ack_now >= sb.ticks_sent)
+            {
+                const u32 seg_rtt = u32(ack_now - sb.ticks_sent);
+                if (seg_rtt > 0 && (bbr_rtt_ticks == 0 || seg_rtt < bbr_rtt_ticks))
+                    bbr_rtt_ticks = seg_rtt;
+            }
             // RTT sample — RFC-6298 §3 + Karn's algorithm: only
             // sample segments that were never retransmitted.
             // Approximation: trust the timestamp echo if present.
             if (has_timestamp && tsecr != 0)
             {
-                const u64 now = NowTicks();
+                const u64 now = ack_now;
                 const u64 sent = u64(tsecr);
                 if (now >= sent)
                 {
                     const u32 rtt = u32(now - sent);
+                    if (rtt > 0 && (bbr_rtt_ticks == 0 || rtt < bbr_rtt_ticks))
+                        bbr_rtt_ticks = rtt;
                     // CUBIC needs the minimum observed RTT (delay_min).
                     if (t.cubic.delay_min_ticks == 0 || rtt < t.cubic.delay_min_ticks)
                         t.cubic.delay_min_ticks = rtt;
@@ -945,7 +1155,22 @@ u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = 
         // kill switch (cubic.enabled) reverts to pure NewReno.
         if (grow_cwnd)
         {
-            if (t.cwnd < t.ssthresh)
+            if (t.cc_algo == CcAlgo::Bbr)
+            {
+                const u32 mss = t.mss_send ? t.mss_send : kDefaultMss;
+                u32 interval_ticks = 0;
+                if (t.bbr.last_delivery_ticks != 0 && ack_now > t.bbr.last_delivery_ticks)
+                    interval_ticks = u32(ack_now - t.bbr.last_delivery_ticks);
+                else if (bbr_rtt_ticks > 0)
+                    interval_ticks = bbr_rtt_ticks;
+                else
+                    interval_ticks = 1u;
+                t.bbr.last_delivery_ticks = ack_now;
+                const u32 inflight = t.snd_nxt - t.snd_una;
+                const BbrRateSample rs{acked, interval_ticks, bbr_rtt_ticks, inflight, mss, t.sndbuf_count == 0, false};
+                t.cwnd = BbrOnAck(t.bbr, rs, t.cwnd, ack_now);
+            }
+            else if (t.cwnd < t.ssthresh)
                 t.cwnd += t.mss_send;
             else
             {
@@ -1075,7 +1300,7 @@ bool DeliverPayload(Tcb& t, u32 seq, const u8* data, u32 len)
     return false;
 }
 
-void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, bool ip_ce)
+void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
 {
     Tcb& t = g_tcbs[idx];
     (void)peer_ip;
@@ -1085,6 +1310,8 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     const u32 ack = (u32(tcp[8]) << 24) | (u32(tcp[9]) << 16) | (u32(tcp[10]) << 8) | u32(tcp[11]);
     const u8 data_off_bytes = (tcp[12] >> 4) * 4;
     const u8 flags = tcp[13];
+    const u8 seg_ace = AccEcnUnpackAce(tcp[12], flags);
+    const u8 ecn_code = ip_ecn & 0x03u;
     const u16 win = (u16(tcp[14]) << 8) | u16(tcp[15]);
     (void)src_port;
     (void)dst_port;
@@ -1164,11 +1391,23 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             t.peer_supports_wscale = po.has_wscale;
             t.snd_wscale = po.has_wscale ? po.wscale : 0;
             t.peer_supports_sack = po.sack_permitted;
-            // RFC 3168 §6.1.1 — the SYN-ACK confirms ECN iff
-            // ECE=1 and CWR=0. Any other combination (incl. both
-            // clear, both set, or CWR only) means the peer
-            // declined; we fall back to classic TCP.
-            t.ecn_ok = (flags & kFlagEce) != 0 && (flags & kFlagCwr) == 0;
+            // RFC 9768 §3.1.2 Table 2 + RFC 3168 §6.1.1 fallback:
+            //   - AccECN SYN-ACK (010/011/100/110) -> AccECN mode
+            //   - Classic ECN SYN-ACK (001: ECE=1, CWR=0, AE=0) -> Classic ECN
+            //   - Anything else (000, 101, 111) -> ECN Off
+            if (t.accecn.handshake == AccEcnHandshake::SynSent)
+            {
+                const AccEcnMode negotiated = AccEcnCompleteClientHandshake(t.accecn, seg_ace, ecn_code);
+                t.ecn_ok = (negotiated != AccEcnMode::Off);
+                if (negotiated == AccEcnMode::Accurate && po.has_accecn)
+                    AccEcnSeedMirroredOption(t.accecn, po.accecn_opt);
+            }
+            else
+            {
+                t.ecn_ok = (flags & kFlagEce) != 0 && (flags & kFlagCwr) == 0 && (tcp[12] & kTcpFlagAe) == 0;
+                t.accecn.mode = t.ecn_ok ? AccEcnMode::Classic : AccEcnMode::Off;
+                t.accecn.handshake = AccEcnHandshake::Established;
+            }
             if (po.mss > 0)
             {
                 constexpr u16 kMinPeerMss = 536;
@@ -1239,10 +1478,21 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     }
 
     // SYN_RCVD: expect ACK for our SYN+ACK.
+    bool handshake_ack = false;
     if (t.state == State::SynRcvd)
     {
         if ((flags & kFlagAck) != 0 && AckInWindow(ack, t.snd_una, t.snd_nxt))
         {
+            handshake_ack = true;
+            if (t.accecn.mode == AccEcnMode::Accurate)
+            {
+                if (!AccEcnCompleteServerHandshake(t.accecn, seg_ace, po.has_accecn, po.accecn_opt))
+                    t.ecn_ok = false;
+            }
+            else
+            {
+                t.accecn.handshake = AccEcnHandshake::Established;
+            }
             (void)UpdateSendWindow(t, seq, ack, win, flags);
             t.snd_una = ack;
             t.sack_high = ack; // seed the SACK scoreboard at snd_una.
@@ -1285,15 +1535,32 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             // merely waking a writer is insufficient because a caller which
             // already queued bytes has no reason to call Send again.
             (void)UpdateSendWindow(t, seq, ack, win, flags);
-            // ECN data plane (RFC 3168 §6.1.2-§6.1.5) — synchronized
-            // states only, AFTER both §3.9 sequence-number acceptability
-            // and ACK-in-window validation.
-            if (t.ecn_ok && (flags & kFlagSyn) == 0)
+            // ECN data plane (RFC 9768 Accurate ECN + RFC 3168 classic
+            // fallback) — synchronized states only, AFTER both §3.9
+            // sequence-number acceptability and ACK-in-window validation.
+            if (t.accecn.mode == AccEcnMode::Accurate && (flags & kFlagSyn) == 0)
             {
-                // §6.1.3: an IP-layer CE mark obliges us to echo ECE on
-                // every outgoing ACK until the peer's CWR confirms it
-                // reacted.
-                if (ip_ce)
+                // RX accounting: increment r_cep on CE and 24-bit byte
+                // counters on ECT(0)/ECT(1)/CE payload bytes.
+                AccEcnOnRxPacket(t.accecn, ecn_code, payload_len);
+                // TX feedback consumption: skip on the 3WHS final ACK
+                // because its ACE carries Table 2 SYN-ACK feedback rather
+                // than the data-phase r_cep counter.
+                if (!handshake_ack)
+                {
+                    const u32 newly_acked_bytes = u32(ack - t.snd_una);
+                    const u32 mss = t.mss_send ? t.mss_send : 1u;
+                    const u32 newly_acked_pkts = (newly_acked_bytes > 0u) ? ((newly_acked_bytes + mss - 1u) / mss) : 0u;
+                    if (AccEcnOnRxAck(t.accecn, seg_ace, po.has_accecn, po.accecn_opt, newly_acked_pkts))
+                        (void)EcnOnEce(t);
+                }
+            }
+            else if (t.ecn_ok && (flags & kFlagSyn) == 0)
+            {
+                // Classic RFC 3168 §6.1.3: an IP-layer CE mark obliges us to
+                // echo ECE on every outgoing ACK until the peer's CWR confirms
+                // it reacted.
+                if (ecn_code == kIpEcnCe)
                     t.peer_ce_pending = true;
                 // §6.1.5: the peer's CWR retires our ECE obligation.
                 if ((flags & kFlagCwr) != 0)
@@ -1313,7 +1580,12 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 if (t.dup_acks == 3 && !t.in_fast_recovery)
                 {
                     t.in_fast_recovery = true;
-                    if (t.cubic.enabled)
+                    if (t.cc_algo == CcAlgo::Bbr)
+                    {
+                        const u32 mss = t.mss_send ? t.mss_send : 1u;
+                        t.ssthresh = BbrOnLoss(t.bbr, t.cwnd, mss);
+                    }
+                    else if (t.cubic.enabled)
                     {
                         // CUBIC loss reaction: ssthresh = cwnd*beta (0.7),
                         // record W_max with fast-convergence, end the epoch.
@@ -1492,7 +1764,8 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     // FIN / fast retransmit / window updates send immediately.
     if (payload_len > 0 || (flags & kFlagFin) != 0)
     {
-        if ((flags & kFlagFin) != 0 || payload_len >= t.mss_send)
+        const bool accecn_ce_ack = (t.accecn.mode == AccEcnMode::Accurate && ecn_code == kIpEcnCe);
+        if ((flags & kFlagFin) != 0 || payload_len >= t.mss_send || accecn_ce_ack)
         {
             SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
             t.delack_pending = false;
@@ -1520,8 +1793,8 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
 }
 
 void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, const MacAddress& peer_mac,
-                     Ipv4Address peer_ip, u16 peer_port, u16 local_port, u32 peer_seq, u8 peer_flags,
-                     const ParsedOptions& po, sync::IrqFlags& lock_flags)
+                     Ipv4Address peer_ip, u16 peer_port, u16 local_port, u32 peer_seq, u8 peer_byte12, u8 peer_flags,
+                     u8 ip_ecn, const ParsedOptions& po, sync::IrqFlags& lock_flags)
 {
     Tcb& parent = g_tcbs[listener_idx];
     // Gate on completed-awaiting-accept AND still-handshaking children.
@@ -1584,6 +1857,8 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
         return;
     }
     child.initializing = false;
+    child.cc_algo = CcAlgo::Cubic;
+    child.bbr = BbrState{};
     child.is_listener = false;
     child.state = State::SynRcvd;
     child.interface_binding = interface.binding;
@@ -1620,21 +1895,125 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     child.peer_supports_sack = po.sack_permitted;
     if (po.has_timestamp)
         child.ts_recent = po.tsval;
-    // RFC 3168 §6.1.1 — ECN-Setup-SYN sets ECE=1 AND CWR=1. A
-    // SYN with only one of the two bits is NOT an ECN setup; treat
-    // as classic TCP. On match, our SYN-ACK echoes ECE=1, CWR=0.
-    const bool ecn_setup = (peer_flags & kFlagEce) != 0 && (peer_flags & kFlagCwr) != 0;
-    child.ecn_ok = ecn_setup;
-    child.ecn_react_seq = child.iss; // ECE reactions armed from the first byte
+    // RFC 9768 §3.1.2 Table 2 + RFC 3168 §6.1.1 passive negotiation:
+    //   - (AE=1, CWR=1, ECE=1) -> AccECN with SYN IP-ECN feedback code
+    //   - (AE=0, CWR=1, ECE=1) -> Classic RFC 3168 ECN (SYN-ACK ECE=1)
+    //   - anything else        -> ECN Off
+    const u8 syn_ace = AccEcnUnpackAce(peer_byte12, peer_flags);
+    AccEcnInitServerOnSyn(child.accecn, syn_ace, ip_ecn);
+    child.ecn_ok = (child.accecn.mode != AccEcnMode::Off);
+    child.ecn_react_seq = child.iss; // ECN reactions armed from the first byte
     BucketInsert(idx);
-    const u8 synack_flags = u8(kFlagSyn | kFlagAck | (ecn_setup ? kFlagEce : 0));
-    SendSegment(child, synack_flags, child.iss, child.rcv_nxt, nullptr, 0);
+    SendSegment(child, u8(kFlagSyn | kFlagAck), child.iss, child.rcv_nxt, nullptr, 0);
+    child.rtx_deadline = NowTicks() + child.rto_ticks;
+}
+
+void HandleListenSynV6(u32 listener_idx, const NetInterfaceSnapshot& interface, const MacAddress& peer_mac,
+                       const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6, u16 peer_port, u16 local_port,
+                       u32 peer_seq, u8 peer_byte12, u8 peer_flags, u8 ip_ecn, const ParsedOptions& po,
+                       sync::IrqFlags& lock_flags)
+{
+    Tcb& parent = g_tcbs[listener_idx];
+    if (parent.backlog_count + parent.syn_backlog_count >= parent.backlog_max)
+    {
+        ++g_stats.backlog_drops;
+        return;
+    }
+    const u32 idx = AllocSlot();
+    if (idx == kTcbCap)
+    {
+        ++g_stats.backlog_drops;
+        return;
+    }
+    Tcb& child = g_tcbs[idx];
+    const u8 gen = u8(child.generation + 1);
+    const TcbId parent_id = MakeId(listener_idx, parent.generation);
+    ResetTcbStorage(child);
+    child.generation = gen;
+    child.in_use = true;
+    child.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, lock_flags);
+    if (!AllocTcbBuffers(child))
+    {
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        child.in_use = false;
+        child.initializing = false;
+        ++g_stats.backlog_drops;
+        return;
+    }
+    lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+    Tcb* current_parent = TcbFromId(parent_id);
+    if (current_parent == nullptr || !current_parent->is_listener || !current_parent->is_ipv6 ||
+        LookupExactV6(interface.binding, dst_ip6, local_port, peer_ip6, peer_port) != kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        FreeTcbBuffers(child);
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        child.in_use = false;
+        child.initializing = false;
+        ++g_stats.backlog_drops;
+        return;
+    }
+    Tcb& parent_after_alloc = *current_parent;
+    if (parent_after_alloc.backlog_count + parent_after_alloc.syn_backlog_count >= parent_after_alloc.backlog_max)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        FreeTcbBuffers(child);
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        child.in_use = false;
+        child.initializing = false;
+        ++g_stats.backlog_drops;
+        return;
+    }
+    child.initializing = false;
+    child.cc_algo = CcAlgo::Cubic;
+    child.bbr = BbrState{};
+    child.is_listener = false;
+    child.is_ipv6 = true;
+    child.state = State::SynRcvd;
+    child.interface_binding = interface.binding;
+    child.local_ip6 = dst_ip6;
+    child.remote_ip6 = peer_ip6;
+    child.local_mac = interface.mac;
+    child.peer_mac = peer_mac;
+    child.local_port = local_port;
+    child.peer_port = peer_port;
+    child.refs = 1;
+    child.parent_listener = parent_id;
+    ++parent_after_alloc.syn_backlog_count;
+    child.iss = GenIsnV6(child.local_ip6, child.local_port, child.remote_ip6, child.peer_port);
+    child.snd_una = child.iss;
+    child.snd_nxt = child.iss + 1;
+    child.snd_wl1 = peer_seq;
+    child.snd_wl2 = 0;
+    child.irs = peer_seq;
+    child.rcv_nxt = peer_seq + 1;
+    {
+        constexpr u16 kMinPeerMss = 536;
+        u16 clamped = (po.mss > 0 && po.mss < kDefaultMssV6) ? po.mss : static_cast<u16>(kDefaultMssV6);
+        if (clamped < kMinPeerMss)
+            clamped = kMinPeerMss;
+        child.mss_send = clamped;
+    }
+    child.cwnd = 4u * child.mss_send;
+    child.peer_supports_wscale = po.has_wscale;
+    child.snd_wscale = po.has_wscale ? po.wscale : 0;
+    child.peer_supports_timestamps = po.has_timestamp;
+    child.peer_supports_sack = po.sack_permitted;
+    if (po.has_timestamp)
+        child.ts_recent = po.tsval;
+    const u8 syn_ace = AccEcnUnpackAce(peer_byte12, peer_flags);
+    AccEcnInitServerOnSyn(child.accecn, syn_ace, ip_ecn);
+    child.ecn_ok = (child.accecn.mode != AccEcnMode::Off);
+    child.ecn_react_seq = child.iss;
+    BucketInsert(idx);
+    SendSegment(child, u8(kFlagSyn | kFlagAck), child.iss, child.rcv_nxt, nullptr, 0);
     child.rtx_deadline = NowTicks() + child.rto_ticks;
 }
 
 } // namespace internal
 
-void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, bool ip_ce)
+void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn)
 {
     using namespace internal;
     if (tcp == nullptr || tcp_len < 20)
@@ -1662,7 +2041,7 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     const u32 idx = LookupExact(interface.binding, local_ip, dst_port, peer_ip, src_port);
     if (idx != kTcbCap)
     {
-        DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ce);
+        DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ecn);
         sync::SpinLockRelease(g_tcb_lock, lock_flags);
         return;
     }
@@ -1676,7 +2055,8 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
             const u8* opts = tcp + 20;
             const u32 opts_len = data_off_bytes - 20;
             ParsedOptions po = ParseOptions(opts, opts_len);
-            HandleListenSyn(lidx, interface, peer_mac, peer_ip, src_port, dst_port, seq, flags, po, lock_flags);
+            HandleListenSyn(lidx, interface, peer_mac, peer_ip, src_port, dst_port, seq, tcp[12], flags, ip_ecn, po,
+                            lock_flags);
             sync::SpinLockRelease(g_tcb_lock, lock_flags);
             return;
         }
@@ -1685,6 +2065,58 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     // Anything else gets an RST (unless it itself is an RST).
     if ((flags & kFlagRst) == 0)
         SendStandaloneRst(interface, peer_mac, peer_ip, src_port, dst_port, seq, ack, flags);
+    sync::SpinLockRelease(g_tcb_lock, lock_flags);
+}
+
+void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6,
+                 const u8* tcp, u64 tcp_len, u8 ip_ecn)
+{
+    using namespace internal;
+    if (tcp == nullptr || tcp_len < 20)
+        return;
+    const StackInterfacePinGuard interface_guard(iface_index);
+    if (!interface_guard)
+        return;
+    const NetInterfaceSnapshot& interface = interface_guard.snapshot();
+    auto lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+    ++g_stats.segs_rx;
+    const u16 src_port = (u16(tcp[0]) << 8) | u16(tcp[1]);
+    const u16 dst_port = (u16(tcp[2]) << 8) | u16(tcp[3]);
+    const u32 seq = (u32(tcp[4]) << 24) | (u32(tcp[5]) << 16) | (u32(tcp[6]) << 8) | u32(tcp[7]);
+    const u32 ack = (u32(tcp[8]) << 24) | (u32(tcp[9]) << 16) | (u32(tcp[10]) << 8) | u32(tcp[11]);
+    const u8 data_off_bytes = static_cast<u8>((tcp[12] >> 4) * 4);
+    const u8 flags = tcp[13];
+    if (data_off_bytes < 20 || static_cast<u64>(data_off_bytes) > tcp_len)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        return;
+    }
+
+    const u32 idx = LookupExactV6(interface.binding, dst_ip6, dst_port, peer_ip6, src_port);
+    if (idx != kTcbCap)
+    {
+        DeliverSegment(idx, peer_mac, Ipv4Address{}, tcp, tcp_len, ip_ecn);
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        return;
+    }
+
+    if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) == 0)
+    {
+        const u32 lidx = LookupListenerV6(interface.binding, dst_ip6, dst_port);
+        if (lidx != kTcbCap)
+        {
+            const u8* opts = tcp + 20;
+            const u32 opts_len = static_cast<u32>(data_off_bytes - 20);
+            ParsedOptions po = ParseOptions(opts, opts_len);
+            HandleListenSynV6(lidx, interface, peer_mac, peer_ip6, dst_ip6, src_port, dst_port, seq, tcp[12], flags,
+                              ip_ecn, po, lock_flags);
+            sync::SpinLockRelease(g_tcb_lock, lock_flags);
+            return;
+        }
+    }
+
+    if ((flags & kFlagRst) == 0)
+        SendStandaloneRstV6(interface, peer_mac, peer_ip6, dst_ip6, src_port, dst_port, seq, ack, flags);
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
 }
 

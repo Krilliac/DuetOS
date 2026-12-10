@@ -208,6 +208,19 @@ u64 RandomU64()
     s = s * 6364136223846793005ull + 1442695040888963407ull;
     return s;
 }
+void RandomFillBytes(void* buf, u64 len)
+{
+    if (buf == nullptr || len == 0u)
+        return;
+    auto* p = static_cast<u8*>(buf);
+    u64 i = 0;
+    while (i < len)
+    {
+        const u64 r = RandomU64();
+        for (u32 b = 0; b < 8u && i < len; ++b, ++i)
+            p[i] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
+    }
+}
 const char* FindBootCmdline(uptr)
 {
     return nullptr;
@@ -1800,9 +1813,9 @@ void TestDhcpAckArpSeedingAndSpoofRejection()
         dhcp[5] = static_cast<u8>(reply_xid >> 16);
         dhcp[6] = static_cast<u8>(reply_xid >> 8);
         dhcp[7] = static_cast<u8>(reply_xid & 0xFFu);
-        std::memcpy(dhcp + 16, lease_ip.octets, 4); // yiaddr
-        std::memcpy(dhcp + 20, src_ip.octets, 4);   // siaddr
-        std::memcpy(dhcp + 28, kHostMac.octets, 6); // chaddr
+        std::memcpy(dhcp + 16, lease_ip.octets, 4); // yiadd
+        std::memcpy(dhcp + 20, src_ip.octets, 4);   // siadd
+        std::memcpy(dhcp + 28, kHostMac.octets, 6); // chadd
         dhcp[236] = 0x63;
         dhcp[237] = 0x82;
         dhcp[238] = 0x53;
@@ -1863,6 +1876,279 @@ void TestDhcpAckArpSeedingAndSpoofRejection()
     EXPECT_EQ(std::memcmp(entry.mac.octets, gw_mac.octets, 6), 0);
 }
 
+// -----------------------------------------------------------------
+// Wave 10 IPv6 Security: 128-bit conntrack isolation & [::1] wire guard
+// -----------------------------------------------------------------
+void TestWave10Ipv6ConntrackAndLoopbackIsolation()
+{
+    ResetNetStackForTest();
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    firewall::FwSetDefaultPolicy(firewall::Direction::Egress, firewall::Action::Allow);
+
+    const Ipv6Address our_ll = Ipv6InterfaceLinkLocal(0);
+    EXPECT_FALSE(Ipv6AddressIsZero(our_ll));
+    const Ipv6Address peer_a{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
+    const Ipv6Address peer_b{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}};
+
+    auto inject_v6_udp = [&](const Ipv6Address& src, const Ipv6Address& dst, u16 sport, u16 dport, const char* msg)
+    {
+        const u32 mlen = static_cast<u32>(std::strlen(msg));
+        const u32 ulen = 8u + mlen;
+        u8 frame[160] = {};
+        std::memcpy(frame, kHostMac.octets, 6);
+        std::memcpy(frame + 6, kPeerMac.octets, 6);
+        frame[12] = 0x86;
+        frame[13] = 0xDD;
+        u8 udp[64] = {};
+        udp[0] = static_cast<u8>(sport >> 8);
+        udp[1] = static_cast<u8>(sport & 0xFFu);
+        udp[2] = static_cast<u8>(dport >> 8);
+        udp[3] = static_cast<u8>(dport & 0xFFu);
+        udp[4] = static_cast<u8>(ulen >> 8);
+        udp[5] = static_cast<u8>(ulen & 0xFFu);
+        std::memcpy(udp + 8, msg, mlen);
+        u16 ck = Ipv6PseudoChecksum(src, dst, 17, udp, ulen);
+        if (ck == 0)
+            ck = 0xFFFFu;
+        udp[6] = static_cast<u8>(ck >> 8);
+        udp[7] = static_cast<u8>(ck & 0xFFu);
+        const u64 hlen = Ipv6HeaderBuild(frame + 14, src, dst, 17, static_cast<u16>(ulen), 64);
+        std::memcpy(frame + 14 + hlen, udp, ulen);
+        NetStackInjectRx(0, frame, 14 + hlen + ulen);
+    };
+
+    // 1. Egress IPv6 UDP to peer_a installs a 128-bit conntrack entry that allows
+    //    return traffic ONLY from peer_a — rejecting off-path peer_b and IPv4 0.0.0.0.
+    const i32 wild_sock = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+    EXPECT_TRUE(wild_sock >= 0);
+    if (wild_sock < 0)
+        return;
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(wild_sock), Ipv6Address{}, 46100u));
+
+    const u8 req[3] = {'r', 'e', 'q'};
+    EXPECT_TRUE(Ipv6SendUdp(0, kPeerMac, peer_a, 5353u, our_ll, 46100u, req, sizeof(req)));
+
+    // Off-path peer_b must be denied under Ingress=Deny.
+    inject_v6_udp(peer_b, our_ll, 5353u, 46100u, "evil");
+    u8 rx[32] = {};
+    u32 rx_len = 0;
+    Ipv6Address rx_src{};
+    u16 rx_port = 0;
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(wild_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    // Crafted IPv4 0.0.0.0 packet must NOT match the native IPv6 conntrack entry.
+    EXPECT_EQ(firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp, Ipv4Address{}, Ipv4Address{},
+                                   5353u, 46100u, 0, nullptr),
+              firewall::Action::Deny);
+
+    // Legitimate reply from peer_a -> our_ll hits exact 128-bit reverse conntrack.
+    inject_v6_udp(peer_a, our_ll, 5353u, 46100u, "ok!");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(wild_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), 3);
+    EXPECT_TRUE(Ipv6AddressEqual(rx_src, peer_a));
+    EXPECT_EQ(rx_port, 5353u);
+    EXPECT_EQ(std::memcmp(rx, "ok!", 3), 0);
+
+    // 2. External wire IPv6 UDP cannot reach [::1]-bound sockets (even with Ingress=Allow),
+    //    and wire frames with loopback source ::1 are dropped before delivery.
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+    const i32 lb_sock = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+    EXPECT_TRUE(lb_sock >= 0);
+    if (lb_sock < 0)
+    {
+        SocketRelease(static_cast<u32>(wild_sock));
+        return;
+    }
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(lb_sock), Ipv6AddressLoopback(), 46101u));
+
+    // Wire packet destined directly to ::1 -> dropped by Ipv6HandleIncoming.
+    inject_v6_udp(peer_a, Ipv6AddressLoopback(), 5353u, 46101u, "lb1");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(lb_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    // Wire packet destined to interface link-local on same port -> must not hit [::1]-bound socket.
+    inject_v6_udp(peer_a, our_ll, 5353u, 46101u, "lb2");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(lb_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    // Spoofed loopback source ::1 on wire -> dropped even for wildcard :: socket.
+    inject_v6_udp(Ipv6AddressLoopback(), our_ll, 5353u, 46100u, "spf");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(wild_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    SocketRelease(static_cast<u32>(lb_sock));
+    SocketRelease(static_cast<u32>(wild_sock));
+
+    // 3. IPv4 127.0.0.1 SocketConnect must NOT connect to a [::1]-only AF_INET6 listener,
+    //    while IPv6 ::1 SocketConnectV6 succeeds.
+    const i32 l6 = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+    const i32 c4 = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    const i32 c6 = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+    EXPECT_TRUE(l6 >= 0 && c4 >= 0 && c6 >= 0);
+    if (l6 < 0 || c4 < 0 || c6 < 0)
+    {
+        if (c6 >= 0)
+            SocketRelease(static_cast<u32>(c6));
+        if (c4 >= 0)
+            SocketRelease(static_cast<u32>(c4));
+        if (l6 >= 0)
+            SocketRelease(static_cast<u32>(l6));
+        return;
+    }
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(l6), Ipv6AddressLoopback(), 46102u));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(l6), 4u));
+    EXPECT_FALSE(SocketConnect(static_cast<u32>(c4), Ipv4Address{{127, 0, 0, 1}}, 46102u));
+    EXPECT_TRUE(SocketConnectV6(static_cast<u32>(c6), Ipv6AddressLoopback(), 46102u));
+    Ipv6Address acc_peer{};
+    u16 acc_port = 0;
+    const i32 acc = SocketAcceptNonblockingV6(static_cast<u32>(l6), &acc_peer, &acc_port);
+    EXPECT_TRUE(acc >= 0);
+    EXPECT_TRUE(Ipv6AddressIsLoopback(acc_peer));
+    if (acc >= 0)
+        SocketRelease(static_cast<u32>(acc));
+    SocketRelease(static_cast<u32>(c6));
+    SocketRelease(static_cast<u32>(c4));
+    SocketRelease(static_cast<u32>(l6));
+}
+
+// -----------------------------------------------------------------
+// Wave 11: Explicit IPv6 CIDR/Prefix Firewall Rules (FwAddRuleV6)
+// -----------------------------------------------------------------
+void TestWave11Ipv6PrefixFirewallRules()
+{
+    firewall::FwInit();
+    firewall::ConntrackReset();
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    firewall::FwSetDefaultPolicy(firewall::Direction::Egress, firewall::Action::Allow);
+
+    const Ipv6Address prefix64{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0}};
+    const Ipv6Address host_a{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0x01}};
+    const Ipv6Address host_b{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0x02}};
+    const Ipv6Address other64{{0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0x56, 0x79, 0, 0, 0, 0, 0, 0, 0, 0x01}};
+    const Ipv6Address local6{{0xfd, 0x00, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x10}};
+
+    // 1. Invalid prefix > 128 rejected cleanly.
+    {
+        firewall::FwRuleV6 bad_src{};
+        bad_src.dir = firewall::Direction::Ingress;
+        bad_src.proto = firewall::Proto::Tcp;
+        bad_src.src_ip6 = host_a;
+        bad_src.src_prefix6 = 129;
+        bad_src.dst_ip6 = Ipv6Address{};
+        bad_src.dst_prefix6 = 0;
+        bad_src.src_port = {0, 0xFFFFu};
+        bad_src.dst_port = {443, 443};
+        bad_src.action = firewall::Action::Allow;
+        EXPECT_EQ(firewall::FwAddRuleV6(bad_src), firewall::kFwMaxRules);
+
+        firewall::FwRuleV6 bad_dst = bad_src;
+        bad_dst.src_prefix6 = 64;
+        bad_dst.dst_prefix6 = 255;
+        EXPECT_EQ(firewall::FwAddRuleV6(bad_dst), firewall::kFwMaxRules);
+
+        EXPECT_FALSE(firewall::Ipv6PrefixMatch(host_a, 129, host_a));
+    }
+
+    // 2. First-match-wins Allow/Deny priority: /128 Deny for host_a BEFORE /64 Allow for prefix64.
+    firewall::FwRuleV6 deny_host_a{};
+    deny_host_a.dir = firewall::Direction::Ingress;
+    deny_host_a.proto = firewall::Proto::Tcp;
+    deny_host_a.src_ip6 = host_a;
+    deny_host_a.src_prefix6 = 128;
+    deny_host_a.dst_ip6 = local6;
+    deny_host_a.dst_prefix6 = 128;
+    deny_host_a.src_port = {0, 0xFFFFu};
+    deny_host_a.dst_port = {443, 443};
+    deny_host_a.action = firewall::Action::Deny;
+    const u32 idx_deny_a = firewall::FwAddRuleV6(deny_host_a);
+    EXPECT_TRUE(idx_deny_a < firewall::kFwMaxRules);
+
+    firewall::FwRuleV6 allow_sub64{};
+    allow_sub64.dir = firewall::Direction::Ingress;
+    allow_sub64.proto = firewall::Proto::Tcp;
+    allow_sub64.src_ip6 = prefix64;
+    allow_sub64.src_prefix6 = 64;
+    allow_sub64.dst_ip6 = local6;
+    allow_sub64.dst_prefix6 = 64;
+    allow_sub64.src_port = {0, 0xFFFFu};
+    allow_sub64.dst_port = {443, 443};
+    allow_sub64.action = firewall::Action::Allow;
+    const u32 idx_allow64 = firewall::FwAddRuleV6(allow_sub64);
+    EXPECT_TRUE(idx_allow64 < firewall::kFwMaxRules);
+
+    u32 matched = firewall::kFwMaxRules;
+    // host_a hits the earlier /128 Deny rule.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, host_a, local6, 51000, 443, 0,
+                                     &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, idx_deny_a);
+
+    // host_b in same /64 misses /128 Deny and hits /64 Allow.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, host_b, local6, 51000, 443, 0,
+                                     &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(matched, idx_allow64);
+
+    // other64 outside /64 misses both rules and hits default Deny.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, other64, local6, 51000, 443, 0,
+                                     &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, firewall::kFwMaxRules);
+
+    // 3. /0 wildcard IPv6 rule matches any IPv6 peer, and NEVER aliases IPv4 FwEvaluate.
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+    firewall::FwRuleV6 deny_all_v6{};
+    deny_all_v6.dir = firewall::Direction::Ingress;
+    deny_all_v6.proto = firewall::Proto::Udp;
+    deny_all_v6.src_ip6 = Ipv6Address{};
+    deny_all_v6.src_prefix6 = 0;
+    deny_all_v6.dst_ip6 = Ipv6Address{};
+    deny_all_v6.dst_prefix6 = 0;
+    deny_all_v6.src_port = {0, 0xFFFFu};
+    deny_all_v6.dst_port = {5353, 5353};
+    deny_all_v6.action = firewall::Action::Deny;
+    const u32 idx_v6_any = firewall::FwAddRuleV6(deny_all_v6);
+    EXPECT_TRUE(idx_v6_any < firewall::kFwMaxRules);
+
+    // IPv6 UDP :5353 denied by ::/0 rule.
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, other64, local6, 40000, 5353,
+                                     0, &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, idx_v6_any);
+
+    // IPv4 UDP :5353 (even 0.0.0.0 -> 0.0.0.0) MUST NOT match the IPv6 ::/0 rule.
+    EXPECT_EQ(firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp, Ipv4Address{{0, 0, 0, 0}},
+                                   Ipv4Address{{0, 0, 0, 0}}, 40000, 5353, 0, &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(matched, firewall::kFwMaxRules);
+
+    // 4. IPv4 CIDR rule NEVER aliases IPv6 FwEvaluateV6, and FwClearRulesV6 preserves IPv4 rules.
+    firewall::Rule deny_v4_cidr{};
+    deny_v4_cidr.active = true;
+    deny_v4_cidr.dir = firewall::Direction::Ingress;
+    deny_v4_cidr.proto = firewall::Proto::Udp;
+    deny_v4_cidr.src = {Ipv4Address{{10, 0, 0, 0}}, 8};
+    deny_v4_cidr.dst = {Ipv4Address{{0, 0, 0, 0}}, 0};
+    deny_v4_cidr.src_port = {0, 0xFFFFu};
+    deny_v4_cidr.dst_port = {8080, 8080};
+    deny_v4_cidr.action = firewall::Action::Deny;
+    const u32 idx_v4 = firewall::FwAdd(deny_v4_cidr);
+    EXPECT_TRUE(idx_v4 < firewall::kFwMaxRules);
+
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, other64, local6, 40000, 8080,
+                                     0, &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(matched, firewall::kFwMaxRules);
+
+    // FwClearRulesV6 removes IPv6 rules while keeping IPv4 rules active.
+    firewall::FwClearRulesV6();
+    EXPECT_EQ(firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, other64, local6, 40000, 5353,
+                                     0, &matched),
+              firewall::Action::Allow);
+    EXPECT_EQ(firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp, Ipv4Address{{10, 1, 2, 3}},
+                                   kHostIp, 40000, 8080, 0, &matched),
+              firewall::Action::Deny);
+    EXPECT_EQ(matched, idx_v4);
+
+    firewall::FwInit();
+}
+
 } // namespace
 
 int main()
@@ -1881,5 +2167,7 @@ int main()
     TestM3TcpMssAndCubicSaturation();
     TestL1Icmpv6AndDhcpXid();
     TestDhcpAckArpSeedingAndSpoofRejection();
+    TestWave10Ipv6ConntrackAndLoopbackIsolation();
+    TestWave11Ipv6PrefixFirewallRules();
     return duetos_host_test::finish_main("net_security_hardening");
 }

@@ -1,6 +1,7 @@
 #include "env/environment.h"
 
 #include "acpi/acpi.h"
+#include "acpi/acpi_notify.h"
 #include "acpi/acpi_sci.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
@@ -341,17 +342,18 @@ void EmitBanner(const SystemEnvironment& e)
                 }
             };
             dispatch_gpe_bits(sp.gpe0_status, 0);
-            // GPE1 starts at `FADT.Gpe1Base` per ACPI 6.5
-            // §5.2.9. The PM1 block does not expose this to us
-            // through the existing `acpi.h` accessors; default
-            // to 32 (the common "GPE0 holds 0..31, GPE1 holds
-            // 32..63" layout). A future slice that wires
-            // `FADT.gpe1_base` correctly would replace the
-            // constant; for now the worst case is mis-named
-            // method lookups that miss in the namespace and
-            // are skipped silently.
-            dispatch_gpe_bits(sp.gpe1_status, 32);
+            const u32 gpe1_base = acpi::Gpe1Base() != 0 ? static_cast<u32>(acpi::Gpe1Base()) : 32u;
+            dispatch_gpe_bits(sp.gpe1_status, gpe1_base);
+            // Re-enable only selectively-armed GPE bits now that EC
+            // `_Qxx` and `_Lxx`/`_Exx` handlers have drained.
+            acpi::AcpiSciReenableGpes(sp.gpe0_status, sp.gpe1_status);
         }
+
+        // Deliver device Notify() events the AML above (or any other AML
+        // evaluation since the last pass: _BCM, _PS0, battery/thermal
+        // methods) queued. Process context, no locks held: consumers may
+        // take mutexes and evaluate AML. Bounded per pass.
+        (void)acpi::AcpiNotifyDrain();
 
         // AC / lid / thermal may have moved (the SCI woke us, or
         // the poll period elapsed). Recompose picks it up and

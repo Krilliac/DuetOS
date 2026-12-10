@@ -157,7 +157,8 @@ int main()
         EXPECT_EQ(rec.count, 4);
     }
 
-    // DIEDFL_FORCEFEEDBACK returns 0 devices cleanly until interrupt-OUT FF lands.
+    // DIEDFL_FORCEFEEDBACK filters by each slot's advertised FFB capability
+    // flag (returns 0 devices here because the synthetic slots have cap_flags=0).
     {
         EnumRecord rec{};
         const uint32_t hr = duet_di8_enum_devices_with_reader(

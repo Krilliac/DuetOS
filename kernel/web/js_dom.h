@@ -40,6 +40,8 @@
  *           getElementsByTagName / getElementsByClassName,
  *           classList.add / remove / contains / toggle / replace / item /
  *           length,
+ *   Timers: setTimeout / setInterval / clearTimeout / clearInterval, driven by
+ *           the browser event loop via JsDomContextRunTimers (below).
  *           addEventListener / removeEventListener / dispatchEvent /
  *           click() — capture + target + bubble phases, once + passive
  *           listener options, stopPropagation / preventDefault, and an
@@ -50,7 +52,10 @@
  *   - Live HTMLCollection semantics (children/childNodes/getElementsBy*
  *     and querySelectorAll all return snapshots, not live collections).
  *   - CSSOM / element.style.
- *   - Timers (setTimeout) and network (fetch / XMLHttpRequest).
+ *   - Network (fetch / XMLHttpRequest): the engine has no Promise, so there
+ *     is no fetch() yet.
+ *   - setTimeout/setInterval do not forward extra arguments to the callback
+ *     and take no string-eval form (the callback must be a function).
  *   - The full HTMLElement property surface (offsetWidth, dataset, …).
  */
 
@@ -101,45 +106,80 @@ JsDomResult JsRunOnDocument(Document* doc, const char* script, u32 len, Arena& d
                             u32 console_cap);
 
 /*
- * Retained DOM+JS context. Unlike JsRunOnDocument (one-shot: build an
- * interpreter, run one script, discard everything), a JsDomContext
- * PERSISTS the JS interpreter, its global env, and the DOM binding's
- * listener table + wrapper cache across multiple RunScript calls and
- * across the run→dispatch gap. This is the foundation for browser
- * interactivity: a page <script> can register an `addEventListener`
- * during render, and a later user click (translated by the browser app
- * into a Node dispatch) still finds that listener alive.
+ * Retained per-tab DOM+JS contexts. Unlike JsRunOnDocument (one-shot: build an
+ * interpreter, run one script, discard everything), each JsDomContext
+ * PERSISTS its own JS interpreter, global env, arena backing store, and DOM
+ * binding listener table + wrapper cache across multiple RunScript calls,
+ * across the run→dispatch gap, and across tab switches.
  *
- * The context is an opaque, file-static SINGLETON — exactly one page is
- * active at a time. (GAP: no tabs / no concurrent pages — a second
- * Create resets the first. The browser app owns one loaded page, so the
- * singleton matches today's need; lifting it to per-tab needs the arena
- * backing store to become per-context rather than the single
- * g_jsDomArena.)
+ * Contexts live in a bounded table of `kJsDomMaxTabs` independent slots keyed
+ * by caller-assigned `tab_id` (clean create / switch / destroy lifecycle with
+ * zero leaks). Each tab owns an isolated JS arena so scripts, globals, and
+ * event listeners in one tab never clobber another tab.
  *
  * Lifetime contract the caller (apps/browser.cpp) must honor:
- *   - The DOM nodes live in `domArena` (the browser's persistent render
- *     arena that owns `doc`), NOT in the context's JS arena. The browser
- *     keeps that arena + `doc` alive for as long as it dispatches into
- *     the context. DispatchClick takes a raw Node* into that tree.
- *   - The JS arena (listeners, closures, wrapper cache) is reset ONLY by
- *     Create (a new page). It is NOT reset between RunScript and
- *     DispatchClick, so a listener registered by one script survives to
- *     be fired by a later dispatch.
+ *   - The DOM nodes live in `domArena` (the tab's persistent render arena that
+ *     owns `doc`), NOT in the context's JS arena. The browser keeps that arena
+ *     + `doc` alive for as long as the tab's context is live. DispatchClick
+ *     takes a raw Node* into that tree.
+ *   - A tab's JS arena (listeners, closures, wrapper cache) is reset ONLY by
+ *     CreateForTab on the same `tab_id` (navigation/reload) or DestroyForTab
+ *     (tab close). Switching active tabs preserves every open tab's context.
  */
 struct JsDomContext;
 
+inline constexpr u32 kJsDomMaxTabs = 16;
+inline constexpr u32 kJsDomDefaultTabId = 0;
+inline constexpr u32 kJsDomInvalidTabId = 0xFFFFFFFFu;
+
 /*
- * (Re)create the single active context bound to `doc`. Resets the JS
- * arena, reinstalls the language builtins + the live `document` binding,
- * and points the DOM binding at `doc` / `domArena` (the arena that owns
- * `doc`, so script-created nodes persist). `console_out` (optional) is
- * mirrored the captured console.log output of each RunScript; pass null
- * if the caller doesn't need it. Returns the singleton (never null on a
- * valid `doc`), or null if `doc` is null or the global env / builtins
- * fail to install.
+ * (Re)create the retained context bound to `doc` for the default tab slot
+ * (`kJsDomDefaultTabId`). Equivalent to `JsDomContextCreateForTab(
+ * kJsDomDefaultTabId, doc, domArena, console_out, console_cap)`.
  */
 JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_out, u32 console_cap);
+
+/*
+ * Create or replace the retained context for `tab_id` in the bounded per-tab
+ * table (`kJsDomMaxTabs` slots). If `tab_id` already owns a slot, that slot is
+ * cleanly reset in place (navigation/reload); otherwise a free slot is claimed.
+ * Sets `tab_id` as the active tab context. Returns null if `doc` is null,
+ * `tab_id == kJsDomInvalidTabId`, all `kJsDomMaxTabs` slots are occupied by
+ * other tabs, or builtins fail to install.
+ */
+JsDomContext* JsDomContextCreateForTab(u32 tab_id, Document* doc, Arena& domArena, char* console_out, u32 console_cap);
+
+/*
+ * Look up an existing live context by `tab_id`, or null if none exists.
+ */
+JsDomContext* JsDomContextFindForTab(u32 tab_id);
+
+/*
+ * Switch the active context handle to `tab_id` without disturbing any other
+ * tab's state. Returns the newly active context, or null if `tab_id` is not
+ * live (leaving the previous active tab unchanged).
+ */
+JsDomContext* JsDomContextSwitchTab(u32 tab_id);
+
+/*
+ * Return the currently active tab context (or null if none) and its tab_id
+ * (or `kJsDomInvalidTabId`).
+ */
+JsDomContext* JsDomContextActive();
+u32 JsDomContextActiveTabId();
+
+/*
+ * Destroy and reclaim a tab's context slot cleanly (arena rewound, listeners
+ * and wrapper cache cleared, slot freed). Idempotent; safe on unknown/null.
+ */
+void JsDomContextDestroyForTab(u32 tab_id);
+void JsDomContextDestroy(JsDomContext* ctx);
+void JsDomContextDestroyAll();
+
+/*
+ * Number of currently live per-tab contexts in the table (0..kJsDomMaxTabs).
+ */
+u32 JsDomContextLiveCount();
 
 /*
  * Lex/parse/evaluate `script` (length `len`) against the RETAINED
@@ -169,6 +209,30 @@ bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target);
  */
 bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type);
 bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, const char* key, u32 keyCode);
+
+/*
+ * Timers. The embedder (the browser event loop) owns time: it passes a
+ * monotonic millisecond clock. Call JsDomContextSetClock (or RunTimers, which
+ * sets it) BEFORE running a script so setTimeout/setInterval delays are
+ * measured from "now" rather than from 0.
+ *
+ * JsDomContextRunTimers fires every timer whose due time is <= `nowMs`
+ * (earliest first, at most 32 per call), re-arming intervals, and returns the
+ * number fired. Each call refills the interpreter with a fresh
+ * kJsDomTimerPumpStepBudget shared by all callbacks of that pump (the pump
+ * runs under the compositor lock, so it is far below a script's budget); once
+ * it is spent the pump stops and any still-due timers fire on the next call. A timer registered by a callback becomes due at least 1 ms
+ * later, so it fires on a later pump, never in the same one. A callback that
+ * throws is dropped silently and the loop continues. Callbacks may mutate the
+ * DOM; check JsDomContextConsumeDirty afterwards.
+ *
+ * JsDomContextNextTimerDue reports the earliest due time (false when no timer
+ * is pending) so the loop can sleep until then.
+ */
+inline constexpr u64 kJsDomTimerPumpStepBudget = 500'000;
+void JsDomContextSetClock(JsDomContext* ctx, u64 nowMs);
+u32 JsDomContextRunTimers(JsDomContext* ctx, u64 nowMs);
+bool JsDomContextNextTimerDue(JsDomContext* ctx, u64* dueMs);
 
 /*
  * Read-and-clear the context's "DOM was mutated" flag. Returns true iff a

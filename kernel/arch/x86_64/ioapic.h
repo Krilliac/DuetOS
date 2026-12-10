@@ -67,4 +67,38 @@ void IoApicRoute(u32 gsi, u8 vector, u8 lapic_id, u8 isa_irq);
 void IoApicMask(u32 gsi);
 void IoApicUnmask(u32 gsi);
 
+/// Interrupt-remapping translator for redirection entries, installed by the
+/// IOMMU layer when interrupt remapping covers IOAPICs. `compat_rte` is the
+/// compatibility-format entry IoApicRoute would program (or an
+/// already-programmed entry during IoApicSetRteRemapHook conversion); the
+/// hook programs and invalidates the matching remap-table entry and stores
+/// the entry to write instead in `*out_rte` (same mask bit). Returning false
+/// refuses: the pin is left masked. Called with the pin already masked.
+using IoApicRteRemapHook = bool (*)(u8 ioapic_id, u32 pin, u64 compat_rte, u64* out_rte);
+
+/// Redirection-entry bits the IOAPIC layer owns across a remap translation:
+/// mask (16), trigger mode (15) and pin polarity (13). Their meaning is the
+/// same in compatibility and remappable format (AMD-Vi keeps the
+/// compatibility layout; VT-d remappable format, spec 5.1.5.1, keeps bits
+/// 16/15/13), and the IOAPIC itself -- not the remap table -- applies them.
+inline constexpr u64 kIoApicRteLayerOwnedBits = (1ULL << 16) | (1ULL << 15) | (1ULL << 13);
+
+/// The entry actually written for a hook translation: the hook's entry with
+/// mask / trigger / polarity forced back to the compatibility entry's. A
+/// hook can therefore never unmask a pin the caller left masked, nor turn a
+/// level-triggered active-low pin (ACPI SCI, PCI INTx) into an edge /
+/// active-high one.
+constexpr u64 IoApicMergeRemappedRte(u64 compat_rte, u64 hook_rte)
+{
+    return (hook_rte & ~kIoApicRteLayerOwnedBits) | (compat_rte & kIoApicRteLayerOwnedBits);
+}
+
+/// Install `hook` (nullptr uninstalls; entries already converted keep their
+/// format). Every already-routed pin (vector >= 0x10) on every mapped IOAPIC
+/// is converted with mask -> hook -> write (original mask state restored).
+/// If the hook refuses any pin, every converted pin gets its original entry
+/// back, the hook is NOT installed, and false is returned. Boot-time contract
+/// like the rest of this module: callers serialise IoApic* calls.
+bool IoApicSetRteRemapHook(IoApicRteRemapHook hook);
+
 } // namespace duetos::arch

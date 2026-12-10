@@ -102,6 +102,8 @@ EXPORTS
     GetOverlappedResultEx           = kernel32.GetOverlappedResultEx
     GetProcAddress                  = kernel32.GetProcAddress
     GetProcessHeap                  = kernel32.GetProcessHeap
+    GetQueuedCompletionStatus       = kernel32.GetQueuedCompletionStatus
+    GetQueuedCompletionStatusEx     = kernel32.GetQueuedCompletionStatusEx
     GetStdHandle                    = kernel32.GetStdHandle
     GetStringTypeW                  = kernel32.GetStringTypeW
     GetSystemDefaultLCID            = kernel32.GetSystemDefaultLCID
@@ -194,6 +196,7 @@ EXPORTS
     SetErrorMode                    = kernel32.SetErrorMode
     SetEvent                        = kernel32.SetEvent
     SetFileAttributesW              = kernel32.SetFileAttributesW
+    SetFileInformationByHandle      = kernel32.SetFileInformationByHandle
     SetFilePointerEx                = kernel32.SetFilePointerEx
     SetLastError                    = kernel32.SetLastError
     SetNamedPipeHandleState         = kernel32.SetNamedPipeHandleState

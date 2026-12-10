@@ -66,6 +66,7 @@ constexpr u16 kOpTypeFloat = 22;
 constexpr u16 kOpTypeVector = 23;
 constexpr u16 kOpTypeMatrix = 24;
 constexpr u16 kOpTypeArray = 28;
+constexpr u16 kOpTypeRuntimeArray = 29;
 constexpr u16 kOpTypeStruct = 30;
 constexpr u16 kOpTypePointer = 32;
 constexpr u16 kOpTypeFunction = 33;
@@ -155,6 +156,8 @@ void RegisterId(Program* p, u32 id, IdKind kind, u32 table_index)
         return;
     p->id_kinds[id] = kind;
     p->id_to_index[id] = table_index;
+    if (id + 1u > p->id_bound)
+        p->id_bound = id + 1u;
 }
 
 // Round byte size up to 4-byte alignment for storage placement.
@@ -202,8 +205,24 @@ u32 ComputeByteSize(Program* p, u32 type_id)
     }
     case TypeKind::Array:
     {
+        if (t.is_runtime_array)
+        {
+            t.byte_size = 0;
+            break;
+        }
         const u32 elem_size = (t.array_stride != 0) ? t.array_stride : ComputeByteSize(p, t.component_id);
-        t.byte_size = elem_size * t.component_count;
+        if (elem_size == 0xFFFFFFFFu)
+        {
+            t.byte_size = 0xFFFFFFFFu;
+            break;
+        }
+        const u64 total = static_cast<u64>(elem_size) * static_cast<u64>(t.component_count);
+        if (total > 0x00FFFFFFull)
+        {
+            t.byte_size = 0xFFFFFFFFu;
+            break;
+        }
+        t.byte_size = static_cast<u32>(total);
         break;
     }
     case TypeKind::Struct:
@@ -259,6 +278,15 @@ bool AssignStorage(Program* p, VariableRecord& var)
     case StorageClass::Uniform:
         h = &p->uniform;
         break;
+    case StorageClass::Workgroup:
+        p->has_workgroup_storage = true;
+        h = &p->workgroup;
+        break;
+    case StorageClass::StorageBuffer:
+        // SSBOs are backed directly by descriptor_rw_data[] / descriptor_data[],
+        // never copied into the fixed 4 KiB per-storage heap.
+        var.storage_offset = 0;
+        return true;
     case StorageClass::PushConstant:
         h = &p->push_constant;
         break;
@@ -269,13 +297,22 @@ bool AssignStorage(Program* p, VariableRecord& var)
     }
     if (h == nullptr)
         return false;
-    const u32 size = AlignUp4(var.byte_size);
-    if (h->used + size > kMaxStorageBytes)
+    if (var.byte_size > kMaxStorageBytes)
     {
         // UBOs bound via descriptor_data[] are read directly from their
         // host-visible VkBuffer backing rather than copied into the fixed
         // uniform heap, so large UBO declarations (e.g. uniform arrays)
         // must still succeed parsing cleanly.
+        if (var.storage == StorageClass::Uniform)
+        {
+            var.storage_offset = 0;
+            return true;
+        }
+        return false;
+    }
+    const u32 size = AlignUp4(var.byte_size);
+    if (size > kMaxStorageBytes || h->used > kMaxStorageBytes - size)
+    {
         if (var.storage == StorageClass::Uniform)
         {
             var.storage_offset = 0;
@@ -307,7 +344,7 @@ bool FirstPassScan(Program* p)
         const u32 w0 = p->words[i];
         const u32 wc = w0 >> 16;
         const u16 op = static_cast<u16>(w0 & 0xFFFFu);
-        if (wc == 0 || i + wc > p->word_count)
+        if (wc == 0 || wc > p->word_count - i)
             return false;
         switch (op)
         {
@@ -318,13 +355,14 @@ bool FirstPassScan(Program* p)
         case kOpTypeVector:
         case kOpTypeMatrix:
         case kOpTypeArray:
+        case kOpTypeRuntimeArray:
         case kOpTypeStruct:
         case kOpTypePointer:
         case kOpTypeFunction:
         case kOpTypeImage:
         case kOpTypeSampler:
         case kOpTypeSampledImage:
-            if (next_type_idx >= kMaxTypes)
+            if (wc < 2 || next_type_idx >= kMaxTypes || p->words[i + 1] == 0 || p->words[i + 1] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 1], IdKind::Type, next_type_idx++);
             break;
@@ -333,27 +371,33 @@ bool FirstPassScan(Program* p)
         case kOpConstant:
         case kOpConstantComposite:
         case kOpConstantNull:
-            if (next_const_idx >= kMaxConstants)
+            if (wc < 3 || next_const_idx >= kMaxConstants || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 2], IdKind::Constant, next_const_idx++);
             break;
         case kOpVariable:
-            if (next_var_idx >= kMaxVariables)
+            if (wc < 4 || next_var_idx >= kMaxVariables || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 2], IdKind::Variable, next_var_idx++);
             break;
         case kOpFunction:
-            if (next_func_idx >= kMaxFunctions)
+            if (wc < 3 || next_func_idx >= kMaxFunctions || p->words[i + 2] == 0 || p->words[i + 2] >= kMaxIds)
                 return false;
             RegisterId(p, p->words[i + 2], IdKind::Function, next_func_idx++);
             break;
         case kOpFunctionParameter:
+            if (wc < 3)
+                return false;
             RegisterId(p, p->words[i + 2], IdKind::Param, 0);
             break;
         case kOpLabel:
+            if (wc < 2)
+                return false;
             RegisterId(p, p->words[i + 1], IdKind::Label, 0);
             break;
         case kOpExtInstImport:
+            if (wc < 3)
+                return false;
             RegisterId(p, p->words[i + 1], IdKind::ExtInst, 0);
             if (StringEqualsC(&p->words[i + 2], wc - 2, "GLSL.std.450"))
                 p->ext_inst_glsl_id = p->words[i + 1];
@@ -395,6 +439,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeInt:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Int;
             t.width = p->words[i + 2];
@@ -403,6 +449,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeFloat:
         {
+            if (wc < 3)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Float;
             t.width = p->words[i + 2];
@@ -410,6 +458,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeVector:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Vector;
             t.component_id = p->words[i + 2];
@@ -418,6 +468,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeMatrix:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Matrix;
             t.component_id = p->words[i + 2];
@@ -426,15 +478,31 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeArray:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Array;
+            t.is_runtime_array = false;
             t.component_id = p->words[i + 2];
             // OpTypeArray's length is an id pointing at an OpConstant of int type.
             const u32 len_id = p->words[i + 3];
             if (len_id >= kMaxIds || p->id_kinds[len_id] != IdKind::Constant)
                 return false;
             ConstantRecord& c = p->constants[p->id_to_index[len_id]];
+            if (c.components[0].bits == 0u)
+                return false;
             t.component_count = c.components[0].bits;
+            break;
+        }
+        case kOpTypeRuntimeArray:
+        {
+            if (wc < 3)
+                return false;
+            TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
+            t.kind = TypeKind::Array;
+            t.is_runtime_array = true;
+            t.component_id = p->words[i + 2];
+            t.component_count = 0; // runtime-sized; bounds checked against descriptor_data_size
             break;
         }
         case kOpTypeStruct:
@@ -452,6 +520,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypePointer:
         {
+            if (wc < 4)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Pointer;
             t.ptr_class = static_cast<StorageClass>(p->words[i + 2]);
@@ -460,6 +530,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpTypeFunction:
         {
+            if (wc < 3)
+                return false;
             TypeRecord& t = p->types[p->id_to_index[p->words[i + 1]]];
             t.kind = TypeKind::Function;
             t.return_id = p->words[i + 2];
@@ -506,6 +578,8 @@ bool BuildTypesAndConstants(Program* p)
         }
         case kOpConstant:
         {
+            if (wc < 4)
+                return false;
             ConstantRecord& c = p->constants[p->id_to_index[p->words[i + 2]]];
             c.type_id = p->words[i + 1];
             c.component_count = 1;
@@ -570,7 +644,7 @@ bool BuildVariablesAndEntries(Program* p)
             v.descriptor_set = 0xFFFFFFFFu;
             v.descriptor_binding = 0xFFFFFFFFu;
             // Pointee type -> byte size.
-            if (p->id_kinds[v.type_id] == IdKind::Type)
+            if (v.type_id < kMaxIds && p->id_kinds[v.type_id] == IdKind::Type)
             {
                 const TypeRecord& tr = p->types[p->id_to_index[v.type_id]];
                 if (tr.kind == TypeKind::Pointer)
@@ -586,7 +660,7 @@ bool BuildVariablesAndEntries(Program* p)
         }
         case kOpEntryPoint:
         {
-            if (ep_idx >= kMaxEntryPoints)
+            if (wc < 4 || ep_idx >= kMaxEntryPoints)
                 return false;
             EntryPointRecord& ep = p->entry_points[ep_idx++];
             ep.execution_model = p->words[i + 1];
@@ -685,7 +759,7 @@ void ApplyDecorations(Program* p)
         const u32 w0 = p->words[i];
         const u32 wc = w0 >> 16;
         const u16 op = static_cast<u16>(w0 & 0xFFFFu);
-        if (op == kOpDecorate)
+        if (op == kOpDecorate && wc >= 3)
         {
             const u32 target = p->words[i + 1];
             const u32 decoration = p->words[i + 2];
@@ -708,7 +782,7 @@ void ApplyDecorations(Program* p)
                 t.array_stride = p->words[i + 3];
             }
         }
-        else if (op == kOpMemberDecorate)
+        else if (op == kOpMemberDecorate && wc >= 4)
         {
             const u32 target = p->words[i + 1];
             const u32 member = p->words[i + 2];
@@ -831,6 +905,49 @@ bool BuildFunctionsAndInstructions(Program* p)
                 // fields.
                 ir.type_id = (wc >= 2) ? p->words[i + 1] : 0;
                 ir.result_id = (wc >= 3) ? p->words[i + 2] : 0;
+                if (ir.result_id < kMaxIds && ir.result_id + 1u > p->id_bound)
+                    p->id_bound = ir.result_id + 1u;
+                // Flag modules containing screen-space derivative ops (OpDPdx..OpFwidthCoarse)
+                // so the fragment rasterizer routes them through 2x2-quad execution.
+                if (op >= 207u && op <= 215u)
+                    p->has_derivatives = true;
+                // Validate and flag workgroup/memory barriers and integer atomics.
+                if (op == 224u) // OpControlBarrier
+                {
+                    if (wc < 4u)
+                        return false;
+                    p->has_barriers = true;
+                }
+                else if (op == 225u) // OpMemoryBarrier
+                {
+                    if (wc < 3u)
+                        return false;
+                    p->has_barriers = true;
+                }
+                else if (op == 227u || op == 232u || op == 233u) // OpAtomicLoad / IIncrement / IDecrement
+                {
+                    if (wc < 6u)
+                        return false;
+                    p->has_atomics = true;
+                }
+                else if (op == 228u) // OpAtomicStore
+                {
+                    if (wc < 5u)
+                        return false;
+                    p->has_atomics = true;
+                }
+                else if (op == 230u) // OpAtomicCompareExchange
+                {
+                    if (wc < 9u)
+                        return false;
+                    p->has_atomics = true;
+                }
+                else if (op == 229u || (op >= 234u && op <= 242u)) // Exchange/IAdd/ISub/SMin/UMin/SMax/UMax/And/Or/Xor
+                {
+                    if (wc < 7u)
+                        return false;
+                    p->has_atomics = true;
+                }
             }
             break;
         }
@@ -854,6 +971,9 @@ bool Parse(const u32* words, u32 word_count, Program* prog)
         bytes[i] = 0u;
     prog->words = words;
     prog->word_count = word_count;
+    prog->id_bound = (words[3] > 0u) ? words[3] : 1u;
+    if (prog->id_bound > kMaxIds)
+        prog->id_bound = kMaxIds;
     for (u32 i = 0; i < kMaxIds; ++i)
         prog->id_kinds[i] = IdKind::None;
 
@@ -867,6 +987,10 @@ bool Parse(const u32* words, u32 word_count, Program* prog)
     ApplyDecorations(prog);
     if (!BuildFunctionsAndInstructions(prog))
         return false;
+    if (prog->id_bound == 0u)
+        prog->id_bound = 1u;
+    if (prog->id_bound > kMaxIds)
+        prog->id_bound = kMaxIds;
     prog->parse_ok = true;
     return true;
 }
@@ -1047,7 +1171,20 @@ void BindDescriptorBuffer(Program* prog, u32 set, u32 binding, const void* data,
     if (set >= Program::kMaxDescriptorSets || binding >= Program::kMaxBindingsPerSet)
         return;
     prog->descriptor_data[set][binding] = static_cast<const u8*>(data);
+    prog->descriptor_rw_data[set][binding] = nullptr;
     prog->descriptor_data_size[set][binding] = (data != nullptr) ? byte_size : 0u;
+}
+
+void BindDescriptorBufferRW(Program* prog, u32 set, u32 binding, void* data, u32 byte_size)
+{
+    if (prog == nullptr)
+        return;
+    if (set >= Program::kMaxDescriptorSets || binding >= Program::kMaxBindingsPerSet)
+        return;
+    auto* ptr = static_cast<u8*>(data);
+    prog->descriptor_data[set][binding] = ptr;
+    prog->descriptor_rw_data[set][binding] = ptr;
+    prog->descriptor_data_size[set][binding] = (ptr != nullptr) ? byte_size : 0u;
 }
 
 void WriteInputLocationDerivatives(Program* prog, u32 location, const u32 ddx_bits[4], const u32 ddy_bits[4])

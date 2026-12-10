@@ -22,9 +22,13 @@
 #include "core/panic.h"
 #include "cpu/percpu.h"
 #include "debug/inspect.h"
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/ntfs.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -42,6 +46,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/vdso_vvar.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "subsystems/win32/heap.h"
@@ -118,6 +123,7 @@
 #include "generated_psapi_dll.h"
 #include "generated_riched32_dll.h"
 #include "generated_rpcrt4_dll.h"
+#include "generated_rpcrt4_32_dll.h"
 #include "generated_secur32_dll.h"
 #include "generated_setupapi_dll.h"
 #include "generated_shcore_dll.h"
@@ -355,6 +361,50 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
             }
         }
     }
+    else if (v.backend == VfsBackend::DuetFs)
+    {
+        const auto dev = fs::duetfs::DeviceForMountHandle(v.duetfs_block_handle);
+        if (dev.read != nullptr)
+        {
+            usize got = 0;
+            if (fs::duetfs::duetfs_read_file(&dev, v.duetfs_node_id, 0, buf, static_cast<usize>(sz), &got) ==
+                    fs::duetfs::kStatusOk &&
+                got == sz)
+            {
+                ok = true;
+            }
+        }
+    }
+    else if (v.backend == VfsBackend::Ntfs)
+    {
+        const fs::ntfs::Volume* vol = fs::ntfs::NtfsVolumeByHandle(v.ntfs_block_handle);
+        if (vol != nullptr && vol->mft_record_size > 0 && vol->mft_record_size <= fs::ntfs::kMaxMftRecordSize)
+        {
+            auto* rec = static_cast<u8*>(mm::KMalloc(vol->mft_record_size));
+            if (rec != nullptr)
+            {
+                if (fs::ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
+                {
+                    fs::ntfs::DataLocation data{};
+                    u64 got = 0;
+                    if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
+                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz)
+                    {
+                        ok = true;
+                    }
+                }
+                mm::KFree(rec);
+            }
+        }
+    }
+    else if (v.backend == VfsBackend::Exfat)
+    {
+        const fs::exfat::Volume* vol = fs::exfat::ExfatVolumeByIndex(v.exfat_volume_idx);
+        if (vol != nullptr)
+        {
+            ok = (fs::exfat::ExfatReadAt(vol, &v.exfat_entry, 0, buf, sz) == static_cast<i64>(sz));
+        }
+    }
 
     if (!ok)
     {
@@ -399,12 +449,40 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
     for (u64 i = 0; i < sizeof(kBinLinuxVdsoBytes); ++i)
         dst[i] = kBinLinuxVdsoBytes[i];
 
+    // vvar data page one page below the image (vdso.S reads it at
+    // __ehdr_start - 4096): the kernel-global seqlocked clock page,
+    // shared read-only + NX. If it is unavailable a private zero page
+    // (mode 0 = "use the syscall") keeps every vDSO entry correct.
+    const u64 vvar_va = base_va - kPageSize;
+    constexpr u64 kVvarFlags = kPagePresent | kPageUser | kPageNoExecute;
+    bool vvar_mapped = AddressSpaceMapSharedUserFrame(as, vvar_va, VvarFrame(), kVvarFlags);
+    if (!vvar_mapped)
+    {
+        auto zero_r = AllocateFrame();
+        if (zero_r)
+        {
+            auto* z = static_cast<u8*>(PhysToVirt(zero_r.value()));
+            for (u64 i = 0; i < kPageSize; ++i)
+                z[i] = 0;
+            vvar_mapped = AddressSpaceMapUserPage(as, vvar_va, zero_r.value(), kVvarFlags);
+            if (!vvar_mapped)
+                FreeFrame(zero_r.value());
+        }
+    }
+    if (!vvar_mapped)
+    {
+        FreeFrame(frame);
+        KLOG_WARN_AV(::duetos::core::LogArea::Loader, "proc/spawn", "vDSO vvar map refused", vvar_va);
+        return false;
+    }
+
     // R-X user mapping. No write — the blob is read-only at
     // runtime. No kPageGlobal — per-process mapping.
     const u64 flags = kPagePresent | kPageUser;
     if (!AddressSpaceMapUserPage(as, base_va, frame, flags))
     {
         FreeFrame(frame);
+        (void)AddressSpaceUnmapUserPage(as, vvar_va);
         KLOG_WARN_AV(::duetos::core::LogArea::Loader, "proc/spawn", "vDSO map refused", base_va);
         return false;
     }
@@ -428,13 +506,30 @@ bool ReadLinuxElfFile(const fs::RamfsNode* root, const char* path, u8** out_buf,
     *out_buf = nullptr;
     *out_len = 0;
 
+    const Process* cur_proc = CurrentProcess();
+    const bool use_custom_proc_root =
+        (cur_proc != nullptr && root == cur_proc->root && ProcessHasCustomVfsRoot(cur_proc));
+    const bool use_proc_symlink_resolve =
+        use_custom_proc_root || (cur_proc != nullptr && root == cur_proc->root && root == fs::RamfsTrustedRoot() &&
+                                 fs::VfsHasGlobalRootOverride());
+
     char normalized[256]{};
     bool sym_loop = false;
-    if (!fs::VfsResolvePathFollowingSymlinks(root, "/", path, normalized, sizeof(normalized), true, 8, &sym_loop) ||
-        sym_loop)
+    const bool resolved_sym =
+        use_proc_symlink_resolve
+            ? fs::VfsResolvePathFollowingSymlinksForProcess(cur_proc, "/", path, normalized, sizeof(normalized), true,
+                                                            8, &sym_loop)
+            : fs::VfsResolvePathFollowingSymlinks(root, "/", path, normalized, sizeof(normalized), true, 8, &sym_loop);
+    if (!resolved_sym || sym_loop)
     {
         if (!fs::VfsCanonicalizePath("/", path, normalized, sizeof(normalized)))
             return false;
+    }
+
+    if (use_custom_proc_root)
+    {
+        const fs::VfsNode jailed = fs::VfsResolveForProcess(cur_proc, normalized, sizeof(normalized));
+        return ReadResolvedVfsFile(jailed, out_buf, out_len, max_bytes);
     }
 
     // Rewrite legacy /fat/<rest> alias to /disk/0/<rest>.
@@ -570,6 +665,10 @@ bool PopulateLinuxInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, con
     spec.interp_base = r.interp_base;
     spec.main_entry_va = r.main_entry_va;
     spec.clktck = 100;
+    // Callers map the vDSO (MapLinuxVdso) before building the stack; only
+    // advertise it when the image page is really there.
+    if ((mm::AddressSpaceProbePteRaw(as, kLinuxVdsoBaseVa) & mm::kPagePresent) != 0)
+        spec.sysinfo_ehdr = kLinuxVdsoBaseVa;
     spec.execfn = exec_path;
     spec.argv = argv;
     spec.argc = argc;
@@ -1057,7 +1156,7 @@ const PreloadEntry kPreloadTable[] = {
 };
 const u64 kPreloadTableCount = sizeof(kPreloadTable) / sizeof(kPreloadTable[0]);
 
-// 32-bit (PE32) preload set — 21 companion DLLs, each mapped at
+// 32-bit (PE32) preload set — the companion DLLs, each mapped at
 // the same ImageBase it was built with (low 4 GiB).
 const PreloadEntry kPreloadTablePe32[] = {
     {"kernel32.dll", fs::generated::kBinKernel32_32DllBytes, fs::generated::kBinKernel32_32DllBytes_len,
@@ -1106,6 +1205,10 @@ const PreloadEntry kPreloadTablePe32[] = {
      /*essential=*/true},
     {"wininet.dll", fs::generated::kBinWininet_32DllBytes, fs::generated::kBinWininet_32DllBytes_len,
      /*essential=*/true},
+    // DCOM transport for ole32.dll (string bindings, NDR, ncacn_ip_tcp).
+    // Loaded on demand like any import; not essential for non-COM images.
+    {"rpcrt4.dll", fs::generated::kBinRpcrt4_32DllBytes, fs::generated::kBinRpcrt4_32DllBytes_len,
+     /*essential=*/false},
     // Clean-room offline Steamworks shim (PE32). Same `steam_shim=1` policy
     // as PE64 `steam_api64.dll` above.
     {"steam_api.dll", fs::generated::kBinSteamApi_32DllBytes, fs::generated::kBinSteamApi_32DllBytes_len,

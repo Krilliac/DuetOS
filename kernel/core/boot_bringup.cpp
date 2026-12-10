@@ -19,11 +19,14 @@
 #include "util/unicode.h"
 #include "util/vt_parser.h"
 #include "acpi/acpi.h"
+#include "acpi/slit.h"
 #include "acpi/acpi_power.h"
 #include "acpi/acpi_sci.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
 #include "acpi/ec.h"
+#include "arch/aarch64/timer_arm64.h"
+#include "arch/aarch64/exc_dispatch.h"
 #include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cet.h"
@@ -70,6 +73,7 @@
 #include "drivers/audio/hda_jack.h"
 #include "drivers/audio/hda_jack_inventory.h"
 #include "subsystems/audio/audio_backend.h"
+#include "drivers/usb/usb_audio.h"
 #include "drivers/gpu/cea861.h"
 #include "drivers/gpu/cvt.h"
 #include "drivers/gpu/display_power.h"
@@ -92,10 +96,16 @@
 #include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/input/touchpad.h"
+#include "drivers/input/touchpad_hid.h"
+#include "drivers/input/touchpad_ptp.h"
+#include "drivers/iommu/amdvi.h"
 #include "drivers/iommu/dmar.h"
 #include "drivers/iommu/iommu.h"
 #include "drivers/iommu/ivrs.h"
 #include "drivers/tpm/tpm.h"
+#include "drivers/tpm/tpm_crb.h"
+#include "drivers/tpm/tpm_crb_fde.h"
 #include "drivers/tpm/tpm_measure.h"
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_paging.h"
@@ -118,8 +128,18 @@
 #include "net/drsh/drsh.h"
 #include "net/cookies.h"
 #include "net/http.h"
+#include "net/http_pool.h"
+#include "net/ipp.h"
+#include "net/print_spooler.h"
+#include "net/net_adv_selftest.h"
+#include "net/ipv6_wire.h"
+#include "net/nfs.h"
+#include "net/nfs_transport.h"
 #include "net/bluetooth/hci.h"
 #include "net/bluetooth/hid.h"
+#include "net/bluetooth/bt_stack_selftest.h"
+#include "net/bluetooth/btuart.h"
+#include "net/smb2.h"
 #include "net/wireless/beacon.h"
 #include "net/wireless/inventory.h"
 #include "crypto/aes.h"
@@ -136,6 +156,10 @@
 #include "crypto/prf.h"
 #include "crypto/sha1.h"
 #include "crypto/sha256.h"
+#include "crypto/sha512.h"
+#include "crypto/ed25519.h"
+#include "crypto/blake2s.h"
+#include "crypto/chacha20_poly1305.h"
 #include "net/wireless/eapol.h"
 #include "net/wireless/fourway.h"
 #include "net/wireless/gcmp.h"
@@ -149,6 +173,7 @@
 #include "drivers/mei/mei.h"
 #include "drivers/npu/npu.h"
 #include "drivers/pci/pci.h"
+#include "drivers/pci/smbus_i2c.h"
 #include "drivers/psp/psp.h"
 #include "drivers/virtio/virtio.h"
 #include "drivers/power/power.h"
@@ -160,20 +185,29 @@
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/usb_class_desc.h"
+#include "drivers/usb/usb4.h"
+#include "drivers/usb/usb4_pci.h"
 #include "drivers/usb/msc_scsi.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
 #include "net/net_smoke.h"
 #include "net/firewall.h"
+#include "net/nat.h"
 #include "net/stack.h"
 #include "net/tcp.h"
+#include "net/tcp_bbr.h"
 #include "net/tls.h"
 #include "net/tls_socket.h"
+#include "net/wireguard.h"
+#include "subsystems/graphics/d2d_dwrite.h"
+#include "subsystems/graphics/d2d_bridge.h"
+#include "subsystems/graphics/d2d_syscall.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/storage/raid.h"
 #include "fs/boot_slot.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
@@ -182,7 +216,14 @@
 #include "fs/file_route.h"
 #include "fs/gpt.h"
 #include "fs/installer.h"
+#include "fs/io_uring.h"
 #include "fs/ntfs.h"
+#include "fs/page_cache_identity.h"
+#include "fs/quota.h"
+#include "fs/quota_bridge.h"
+#include "fs/updater.h"
+#include "fs/pkg_manager.h"
+#include "fs/pkg_vfs_store.h"
 #include "apps/calculator.h"
 #include "apps/about.h"
 #include "apps/browser.h"
@@ -227,9 +268,16 @@
 #include "apps/terminal.h"
 #include "apps/trash.h"
 #include "web/js/engine.h"
+#include "accessibility/screen_reader.h"
+#include "accessibility/a11y_compositor.h"
+#include "i18n/ime_input_bridge.h"
+#include "i18n/live_ui_hooks.h"
+#include "drivers/tty/pty.h"
+#include "drivers/tty/devpts.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/osk.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/svg.h"
 #include "drivers/video/chrome_text.h"
@@ -269,6 +317,7 @@
 #include "mm/zone.h"
 #include "ipc/handle_table.h"
 #include "ipc/iocp.h"
+#include "subsystems/win32/iocp_syscall.h"
 #include "diag/event_trace.h"
 #include "diag/fault_inject.h"
 #include "diag/fault_react.h"
@@ -287,6 +336,8 @@
 #include "diag/gdb_server.h"
 #include "diag/minidump.h"
 #include "diag/perf_profile.h"
+#include "diag/profiler.h"
+#include "proc/checkpoint_io.h"
 #include "diag/fma/diagnose.h"
 #include "diag/hung_task.h"
 #include "diag/kstat.h"
@@ -335,7 +386,11 @@
 #include "power/suspend.h"
 #include "security/login.h"
 #include "core/boot_cmdline.h"
+#include "core/boot_safety_policy.h"
 #include "core/init.h"
+#include "core/livepatch.h"
+#include "core/livepatch_elf.h"
+#include "core/sys_checkpoint_livepatch.h"
 #include "core/menu_dispatch.h"
 #include "core/panic.h"
 #include "core/serial_input.h"
@@ -343,6 +398,8 @@
 #include "core/service_bootstrap_live.h"
 #include "core/session_restore.h"
 #include "syscall/cap_gate.h"
+#include "proc/cgroup.h"
+#include "proc/cgroup_fs.h"
 #include "proc/process.h"
 #include "util/random.h"
 #include "security/domain_dump.h"
@@ -358,10 +415,14 @@
 #include "proc/spawn.h"
 #include "diag/runtime_checker.h"
 #include "diag/ubsan.h"
+#include "subsystems/linux/inotify.h"
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/ring3_smoke.h"
 #include "subsystems/linux/syscall.h"
 #include "subsystems/win32/apc_selftest.h"
 #include "subsystems/win32/custom_selftest.h"
+#include "subsystems/win32/dir_syscall.h"
 #include "subsystems/win32/heap_selftest.h"
 #include "subsystems/win32/job_syscall.h"
 #include "subsystems/win32/section.h"
@@ -370,6 +431,9 @@
 #include "subsystems/win32/nt_coverage.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/token_syscall.h"
+#include "subsystems/win32/win32_controls.h"
+#include "subsystems/win32/controls_dispatch.h"
+#include "subsystems/win32/controls_syscall.h"
 #include "subsystems/win32/window_syscall.h"
 #include "loader/apiset_static.h"
 #include "loader/sxs_dll.h"
@@ -378,11 +442,15 @@
 #include "loader/elf_loader.h"
 #include "shell/shell.h"
 #include "syscall/syscall.h"
+#include "virt/vmx_svm.h"
+#include "virt/vmm_device.h"
 #include "mm/kheap.h"
 #include "mm/slab.h"
 #include "mm/kstack.h"
 #include "mm/multiboot2.h"
+#include "mm/page.h"
 #include "mm/paging.h"
+#include "../../boot/uefi/boot_info.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -394,6 +462,7 @@
 #include "security/pentest_gui.h"
 #include "security/policy.h"
 #include "security/purple_team.h"
+#include "security/session_switch.h"
 #include "test/smoke_profile.h"
 #include "core/boot_bringup.h"
 
@@ -440,26 +509,10 @@ constinit bool g_expensive_selftests = false;
 // UEFI telemetry probe in BootBringupDevices.
 constinit bool g_uefi_read_vars = false;
 
-// Minimal substring search — the kernel has no strstr in scope here and
-// the cmdline is a short, NUL-terminated string.
-bool CmdlineContains(const char* haystack, const char* needle)
-{
-    if (haystack == nullptr || needle == nullptr)
-        return false;
-    for (const char* h = haystack; *h != '\0'; ++h)
-    {
-        const char* a = h;
-        const char* b = needle;
-        while (*a != '\0' && *b != '\0' && *a == *b)
-        {
-            ++a;
-            ++b;
-        }
-        if (*b == '\0')
-            return true;
-    }
-    return false;
-}
+// Resolved physical address of the Multiboot2 info structure populated during
+// `BootBringupEarly`: raw handoff pointer on GRUB/Multiboot2 boots, or
+// `DuetosBootInfo::mb_info_phys` on direct UEFI handoff.
+constinit duetos::uptr g_resolved_mb_info_phys = 0;
 
 bool CmdlineEnablesExpensiveSelfTests(const char* cmdline)
 {
@@ -505,6 +558,51 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite(duetos::core::StackCanaryEntropySourceName());
     SerialWrite(")\n");
 
+    // Resolve direct UEFI handoff (`kDuetosUefiBootMagic` + `DuetosBootInfo`)
+    // vs legacy Multiboot2 handoff BEFORE reading cmdline or parsing mmap.
+    duetos::uptr mb_info_phys = multiboot_info;
+    bool uefi_handoff_valid = false;
+    bool has_boot_layout = false;
+    duetos::mm::FrameAllocatorBootLayout boot_layout{};
+    if (multiboot_magic == duetos::boot::kDuetosUefiBootMagic)
+    {
+        if (multiboot_info != 0 && multiboot_info <= duetos::mm::kDirectMapBytes - sizeof(duetos::boot::DuetosBootInfo))
+        {
+            const auto* bi = reinterpret_cast<const duetos::boot::DuetosBootInfo*>(multiboot_info);
+            if (duetos::boot::ValidateDuetosBootInfo(bi))
+            {
+                uefi_handoff_valid = true;
+                mb_info_phys = static_cast<duetos::uptr>(bi->mb_info_phys);
+                duetos::security::KaslrSetAppliedSlide(bi->kaslr_slide);
+                if (bi->kaslr_slide != 0ULL)
+                {
+                    const duetos::u64 linked_end = bi->kernel_linked_end_phys != 0ULL
+                                                       ? bi->kernel_linked_end_phys
+                                                       : (bi->kernel_phys_end - bi->kaslr_slide);
+                    duetos::mm::SetKernelPhysSlide(duetos::boot::kKernelLinkedMinPhys, linked_end, bi->kaslr_slide);
+                }
+                boot_layout.kaslr_slide = bi->kaslr_slide;
+                boot_layout.kernel_phys_base = bi->kernel_phys_base;
+                boot_layout.kernel_phys_end = bi->kernel_phys_end;
+                boot_layout.kernel_blob_phys_base = bi->kernel_blob_phys_base;
+                boot_layout.kernel_blob_phys_end = bi->kernel_blob_phys_end;
+                boot_layout.kernel_linked_end_phys = bi->kernel_linked_end_phys;
+                boot_layout.uefi_reserved_base = bi->uefi_reserved_base;
+                boot_layout.uefi_reserved_end = bi->uefi_reserved_end;
+                has_boot_layout = true;
+            }
+            else
+            {
+                mb_info_phys = 0;
+            }
+        }
+        else
+        {
+            mb_info_phys = 0;
+        }
+    }
+    g_resolved_mb_info_phys = mb_info_phys;
+
     // Detect an external debugger host (duetos-vmm --gdb adds
     // "debugstub=1" to the cmdline). Parsed here — early, while the low
     // Multiboot2 info page is still identity-mapped, which also primes the
@@ -512,11 +610,37 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // down its boot-time int3 / hardware-breakpoint / watchpoint self-tests
     // below: those execute int3 / arm DR slots, which the host debugger
     // intercepts as #BP/#DB and would wedge or corrupt the boot.
-    duetos::core::DebugStubInit(duetos::core::FindBootCmdline(multiboot_info));
+    duetos::core::DebugStubInit(duetos::core::FindBootCmdline(mb_info_phys));
     if (duetos::core::DebugStubAttached())
     {
         SerialWrite("[boot] debug stub attached — standing down int3/DR boot "
                     "self-tests (host owns #BP/#DB)\n");
+    }
+
+    duetos::core::BootSafetyPolicyInit(duetos::core::FindBootCmdline(mb_info_phys));
+    {
+        const auto policy = duetos::core::BootSafetyPolicyGet();
+        if (policy.nomodeset)
+        {
+            duetos::drivers::gpu::SetSafeMode(true);
+            duetos::drivers::gpu::amd::SetSafeMode(true);
+        }
+        if (policy.no_disk_write)
+        {
+            duetos::drivers::storage::NvmeSetNoDiskWrite(true);
+            duetos::drivers::storage::AhciSetNoDiskWrite(true);
+        }
+        SerialWrite("[boot] safety-policy safe=");
+        SerialWrite(policy.safe_mode ? "1" : "0");
+        SerialWrite(" nomodeset=");
+        SerialWrite(policy.nomodeset ? "1" : "0");
+        SerialWrite(" no_disk_write=");
+        SerialWrite(policy.no_disk_write ? "1" : "0");
+        SerialWrite(" hw_probe=");
+        SerialWrite(policy.hw_probe ? "1" : "0");
+        SerialWrite(" iommu=");
+        SerialWrite(duetos::core::BootIommuModeName(policy.iommu_mode));
+        SerialWrite("\n");
     }
 
     // Parse the learned-autonomic-policy knobs from the same cmdline
@@ -526,7 +650,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     //   shields=on|off             — safety-shield master (off boots
     //                                straight into un-shielded policy
     //                                data collection during testing)
-    duetos::env::PolicyConfigInitFromCmdline(duetos::core::FindBootCmdline(multiboot_info));
+    duetos::env::PolicyConfigInitFromCmdline(duetos::core::FindBootCmdline(mb_info_phys));
 
     // klog online as early as Serial. Self-test prints one line at
     // each severity so visual inspection of the early boot log
@@ -608,6 +732,28 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     {
         SerialWrite("[boot] Multiboot2 handoff verified.\n");
     }
+    else if (multiboot_magic == duetos::boot::kDuetosUefiBootMagic)
+    {
+        if (uefi_handoff_valid)
+        {
+            if constexpr (duetos::core::kIsDebugBuild)
+            {
+                SerialWrite("[boot] UEFI handoff verified (kaslr_slide=");
+                SerialWriteHex(duetos::security::KaslrGetKernelSlide());
+                SerialWrite(").\n");
+            }
+            else
+            {
+                SerialWrite("[boot] UEFI handoff verified (kaslr=");
+                SerialWrite(duetos::security::KaslrGetKernelSlide() != 0ULL ? "active" : "none");
+                SerialWrite(").\n");
+            }
+        }
+        else
+        {
+            SerialWrite("[boot] WARNING: UEFI boot magic with invalid DuetosBootInfo.\n");
+        }
+    }
     else
     {
         SerialWrite("[boot] WARNING: unexpected boot magic.\n");
@@ -626,11 +772,16 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     duetos::arch::CpuMinimumFeatureGate();
     duetos::arch::CpuMitigationsProbe();
     duetos::arch::CetProbe();
+    DUETOS_BOOT_SELFTEST(duetos::arch::CetSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::arch::aarch64::Aarch64CoreSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::arch::aarch64::Aarch64PlatformSelfTest());
     duetos::arch::FpuInit();
     duetos::arch::AsmEntryAnchorReport();
 
     SerialWrite("[boot] Detecting hypervisor.\n");
     duetos::arch::HypervisorProbe();
+    DUETOS_BOOT_SELFTEST(duetos::virt::HypervisorSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::virt::VmmDeviceSelfTest());
 
     // The MSR sensor probes (thermal / RAPL / cpufreq) used to run
     // here. They now PROBE their MSRs through `arch::ReadMsrSafe`
@@ -699,6 +850,10 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
 
     SerialWrite("[boot] Exercising process / capability helpers.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::ProcessSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::RtCgroupSelfTest());
+    duetos::proc::cgroup::CgroupFsInit();
+    DUETOS_BOOT_SELFTEST(duetos::proc::cgroup::CgroupFsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::CgroupLinuxSelfTest());
 
     SerialWrite("[boot] Exercising PE app-compat sidecar parser.\n");
     DUETOS_BOOT_SELFTEST(duetos::core::compat::SelfTest());
@@ -1071,8 +1226,16 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // current_task is the well-defined nullptr from the constinit
     // PerCpu literal.
 
-    SerialWrite("[boot] Parsing Multiboot2 memory map.\n");
-    FrameAllocatorInit(multiboot_info);
+    if (has_boot_layout)
+    {
+        SerialWrite("[boot] Parsing UEFI-synthesized Multiboot2 memory map.\n");
+        FrameAllocatorInit(mb_info_phys, &boot_layout);
+    }
+    else
+    {
+        SerialWrite("[boot] Parsing Multiboot2 memory map.\n");
+        FrameAllocatorInit(mb_info_phys);
+    }
 
     SerialWrite("  total frames : ");
     SerialWriteHex(TotalFrames());
@@ -1080,6 +1243,11 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite("  free frames  : ");
     SerialWriteHex(FreeFramesCount());
     SerialWrite("\n");
+}
+
+duetos::uptr BootResolvedMultibootInfo()
+{
+    return g_resolved_mb_info_phys;
 }
 
 
@@ -1317,6 +1485,9 @@ void BootBringupMemPaging()
         {
             SerialWrite("[boot] WARN: hot-patch self-test failed — see serial log\n");
         }
+        DUETOS_BOOT_SELFTEST(duetos::core::livepatch::KcfiLivePatchSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::core::livepatch::LivepatchElfSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::core::CheckpointLivepatchSyscallSelfTest());
     }
 
 #ifdef DUETOS_GDB_DEMO
@@ -1409,6 +1580,9 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // online by here; parses ramfs-mib= from the cmdline and builds
     // the /run, /run/lock, /tmp directory skeleton.
     duetos::fs::RamVolInit(multiboot_info);
+    // Flush the early-boot sealed auth database (created in BootBringupDesktop
+    // before RamVol was ready) onto writable RamVol at `/system/secrets/auth.duet`.
+    (void)duetos::core::AuthSavePersisted();
     // Make the volume reachable from the path namespace at /run and /tmp so
     // the shell, file_route, and Linux/Win32 apps have a writable hierarchical
     // RAM tier (64 MiB quota). Mount-failure is non-fatal: the direct
@@ -1431,6 +1605,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
                                               });
     }
     RESULT_LOG_AND_DROP(duetos::core::RunPhase(duetos::core::Phase::Vfs), "boot", "RunPhase Vfs");
+
+    // Register personality FS-watch sinks with the kernel-owned pub/sub
+    // registry before any FS mutation or userland smoke runs. Both calls
+    // are idempotent and require zero heap allocation.
+    duetos::subsystems::linux::internal::InotifyFsWatchInit();
+    duetos::subsystems::win32::Win32DirNotifyInit();
 
     SerialWrite("[boot] Parsing ACPI tables.\n");
     duetos::acpi::AcpiInit(multiboot_info);
@@ -1455,12 +1635,14 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         duetos::security::RegisterDriverDomain("acpi/aml", aml_init, aml_teardown);
     }
     DUETOS_BOOT_SELFTEST(duetos::acpi::AmlEvalSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::acpi::AmlRegionSelfTest());
     duetos::acpi::AcpiEcInit();
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiEcSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiPowerSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiSleepPrepSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::arch::AcpiWakeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiMadtX2ApicSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::acpi::slit::SlitSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiSciSelfTest());
 
     // VT-d DMAR discovery + parse. Reads the ACPI DMAR table (when
@@ -1488,6 +1670,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // IOMMU register here either.
     duetos::drivers::iommu::IvrsInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::IvrsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::AmdViSelfTest());
 
     // TPM 2.0 over the FIFO/TIS window. Sits here because it needs
     // ACPI (to learn whether the platform is FIFO or CRB) and MMIO,
@@ -1498,6 +1681,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // kernel/drivers/tpm/tpm_wire.h for what is deliberately refused.
     duetos::drivers::tpm::TpmInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::tpm::TpmSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::tpm::crb::TpmCrbSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::tpm::crb::TpmCrbFdeSelfTest());
 
     // Measured boot as a LOCAL tripwire: extend PCR 8/9 with what
     // actually booted, fold PCR 0..9 into one digest, and compare it
@@ -1512,9 +1697,35 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // DUETOS_BOOT_SELFTESTS=OFF (Release/LTO) still initialize VtdPagingInit
     // before IommuEnableAtBoot() runs. The self-test below exercises the
     // in-memory walk regardless of hardware presence.
+    switch (duetos::core::BootIommuPolicy())
+    {
+    case duetos::core::BootIommuMode::Off:
+        duetos::drivers::iommu::IommuSetPolicyMode(duetos::drivers::iommu::IommuPolicyMode::Off);
+        break;
+    case duetos::core::BootIommuMode::Passthrough:
+        duetos::drivers::iommu::IommuSetPolicyMode(duetos::drivers::iommu::IommuPolicyMode::Passthrough);
+        break;
+    case duetos::core::BootIommuMode::Strict:
+        duetos::drivers::iommu::IommuSetPolicyMode(duetos::drivers::iommu::IommuPolicyMode::Strict);
+        break;
+    case duetos::core::BootIommuMode::Default:
+        break;
+    }
+    duetos::drivers::iommu::IommuSetIntrRemapRequested(duetos::core::BootIommuIntremapRequested());
+    if (duetos::drivers::video::FramebufferAvailable())
+    {
+        const auto fb_info = duetos::drivers::video::FramebufferGet();
+        if (fb_info.phys != 0ULL && fb_info.pitch != 0U && fb_info.height != 0U)
+        {
+            const duetos::u64 fb_bytes = static_cast<duetos::u64>(fb_info.pitch) * fb_info.height;
+            (void)duetos::drivers::iommu::IommuRegisterCriticalUnityRegion(fb_info.phys, fb_bytes, "uefi-gop-fb");
+        }
+    }
+
     duetos::drivers::iommu::IommuInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::vtd_paging::VtdPagingSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::VtdFaultSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::VtdFaultIrqSelfTest());
 
     // Vendor-neutral IOMMU enable. Routes through
     // drivers/iommu/iommu.cpp which picks Intel vs AMD based on
@@ -1525,7 +1736,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // `iommu=off` on the kernel cmdline is the boot-time escape hatch:
     // if VT-d enforcement is suspected in a real-hardware regression, an
     // operator disables it without rebuilding.
-    if (CmdlineContains(cmdline, "iommu=off"))
+    if (duetos::core::BootIommuPolicy() == duetos::core::BootIommuMode::Off || CmdlineContains(cmdline, "iommu=off"))
     {
         SerialWrite("[boot] IOMMU enable skipped — iommu=off on cmdline\n");
     }
@@ -1847,6 +2058,15 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         // on a 1-CPU TCG guest. Proves high->low band pop order plus
         // the anti-starvation escape valve.
         duetos::sched::MlfqPreemptSelfTest();
+        // Bounded Priority Inheritance self-test (Wave 7): proves owner
+        // boost on contention, waiter-exit recomputation with multi-mutex
+        // preservation, transitive lock-chain propagation (depth capped),
+        // and idle decay suppression while holding a PI boost.
+        duetos::sched::SchedPiSelfTest();
+        // B2-followup Steps 3b & 4 (Wave 18): 2-deep ctxsw lock handoff +
+        // LIFO unwind, lockdep held-set seeding/stripping, try-steal backoff
+        // budgets, and per-CPU lockless fastpath gate.
+        duetos::sched::SchedB2Steps3b4SelfTest();
     }
     // Idle task FIRST so the runqueue is never empty — even if the
     // reaper or any subsequent worker blocks before the boot task
@@ -2028,6 +2248,8 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
                                               []()
                                               {
                                                   duetos::diag::PerfProfileSelfTest();
+                                                  duetos::diag::profiler::CheckpointProfilerSelfTest();
+                                                  duetos::proc::checkpoint::CheckpointPerfCliSelfTest();
                                                   return duetos::core::Result<void>{};
                                               });
         // RCU (plan B1.4) — quiescent-state read-copy-update keyed
@@ -2244,6 +2466,8 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Enumerating PCI bus.\n");
     duetos::drivers::pci::PciEnumerate();
+    duetos::drivers::pci::SmbusI2cProbe();
+    DUETOS_BOOT_SELFTEST(duetos::drivers::pci::SmbusI2cSelfTest());
 
     // NetStackInit starts the TCP timer task, so it belongs after scheduler
     // bring-up, but every protocol table and built-in interface self-test must
@@ -2256,6 +2480,7 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Probing VirtIO PCI devices.\n");
     duetos::drivers::virtio::VirtioInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioInputSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::virtio::VirtioSelfTest());
 
     // Initialise the ME/PSP fence BEFORE the coprocessor probes
     // so each probe can register its BAR + BDF immediately after
@@ -2319,6 +2544,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::BluetoothDiagSelfTest());
     duetos::net::bluetooth::BtHidInit();
     DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::BtHidSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::BtUpperStackSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::UnicodeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::BmpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::TgaSelfTest());
@@ -2331,6 +2557,11 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::util::Adler32SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha1SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha256SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::Sha512SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::Ed25519SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::ChaCha20Poly1305SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::Blake2sSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::wireguard::WireGuardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::HmacSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Pbkdf2SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::PrfSelfTest());
@@ -2456,8 +2687,18 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::hid::HidSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::HidKeyboardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::input::GamepadSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadHidSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::input::touchpad::TouchpadPtpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbClassDescriptorSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::BtusbSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::bluetooth::uart::BtUartSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::usb::UsbAudioSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::ipp::UvcPrinterIppSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::spooler::PrintSpoolerSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::usb::xhci::HotplugRecoverySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::SdhciUsb4SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::SdhciUsb4BusSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::usb::msc::MscSelfTest());
 
     // ath9k_htc USB Wi-Fi adapters (AR9271 / AR7010 family) are the
@@ -2533,6 +2774,9 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::env::EnvironmentMonitorStart();
 
     DUETOS_BOOT_SELFTEST(duetos::net::firewall::FwSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::nat::NatSelfTest());
+    duetos::net::nat::NatInit();
+    duetos::net::firewall::FwRegisterNatHook(&duetos::net::nat::NatFirewallHook);
 #ifdef DUETOS_DRSH_AUTOSTART
     // Red-team fixture only.  The `true` external-policy argument is
     // required because QEMU user-mode host forwarding arrives from the
@@ -2560,6 +2804,8 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::security::MePspGuardActivate();
     DUETOS_BOOT_SELFTEST(duetos::security::MePspGuardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::net::tcp::SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::tcp::TcpBbrSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::IoUringSelfTest());
     // Wireless data plane: full "join SSID → DHCP → ping gateway"
     // over a GCMP-encrypted link. Runs here because it needs the
     // IP stack (NetStackInit, above) live.
@@ -2583,7 +2829,14 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::subsystems::graphics::GraphicsIcdInit();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::GraphicsIcdSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::spirv::SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dDwriteSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dVkDepthSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::graphics::d2d::D2dSyscallSelfTest());
     duetos::subsystems::win32::GdiInit();
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::Win32ControlsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::ControlsDispatchSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::controls::ControlsSyscallSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::IocpSyscallSelfTest());
 
     SerialWrite("[boot] Bringing up block device layer.\n");
     duetos::drivers::storage::BlockLayerInit();
@@ -2593,21 +2846,23 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Bringing up NVMe controller.\n");
     duetos::drivers::storage::NvmeInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::NvmeSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::storage::RaidSelfTest());
 
     SerialWrite("[boot] Bringing up AHCI controller(s).\n");
     duetos::drivers::storage::AhciInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::storage::AhciSelfTest());
 
-    // GAP: neither the block-storage nor the NIC drivers have an S3
-    // quiesce/re-init pair, and the platform resets their controllers
-    // on wake — so from this point on the machine declines S3 rather
-    // than resuming onto a dead queue. Registered here, at the attach
-    // site, rather than unconditionally at PowerSuspendInit: the veto
-    // has to describe what is actually present. Revisit per driver;
-    // each one that grows a restore path moves to
-    // PowerSuspendRegister and drops its veto line.
-    duetos::power::PowerSuspendVeto("block-storage", "no NVMe/AHCI controller re-init after platform reset");
-    duetos::power::PowerSuspendVeto("net", "no NIC controller re-init after platform reset");
+    // Register S3 quiesce/resume callbacks for NVMe, AHCI, and NIC
+    // backends. Each prepare hook refuses cleanly if I/O or a NIC
+    // operation is in flight, otherwise quiesces hardware/BME; each
+    // resume hook re-initializes controller registers over existing
+    // cached MMIO + DMA buffers without calling mm::MapMmio.
+    duetos::power::PowerSuspendRegister("nvme", duetos::drivers::storage::NvmeSuspendPrepare,
+                                        duetos::drivers::storage::NvmeSuspendResume);
+    duetos::power::PowerSuspendRegister("ahci", duetos::drivers::storage::AhciSuspendPrepare,
+                                        duetos::drivers::storage::AhciSuspendResume);
+    duetos::power::PowerSuspendRegister("net", duetos::drivers::net::NetSuspendPrepare,
+                                        duetos::drivers::net::NetSuspendResume);
 
     // Security event ring + IR runbook: stand up the structured
     // event surface BEFORE any wall TU starts publishing. Storage
@@ -2644,6 +2899,12 @@ void BootBringupDevices(bool force_net_smoke)
 
     DUETOS_BOOT_SELFTEST(duetos::fs::TmpFsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::RamVolSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::quota::QuotaSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::quota::QuotaBridgeSelfTest());
+    // Wave 22 transactional PkgVfsStore + CRC-32 DB persistence + RDP ops
+    // bridge self-test. Lives here after RamVolInit + RamVolSelfTest so the
+    // RamVol-backed /var/pkg store is online.
+    DUETOS_BOOT_SELFTEST(duetos::fs::pkg::PkgRdpOpsSelfTest());
 
     SerialWrite("[boot] Probing GPT on block devices.\n");
     duetos::fs::gpt::GptProbeAllBlockDevices();
@@ -2665,10 +2926,19 @@ void BootBringupDevices(bool force_net_smoke)
     // GPT registry was empty so DumpReservedLba always returned 0, and
     // AHCI wasn't up yet. Here it can actually exercise the owned-region
     // write path on an installed disk that carries a crash-dump partition.
-    DUETOS_BOOT_SELFTEST(duetos::diag::minidump::DiskPersistSelfTest());
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        DUETOS_BOOT_SELFTEST(duetos::diag::minidump::DiskPersistSelfTest());
+    }
+    else
+    {
+        SerialWrite("[boot] no-disk-write=1 active — skipping minidump::DiskPersistSelfTest\n");
+    }
 
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    // POSIX open-file semantics for rename / unlink (fat32.h tracking).
+    duetos::fs::RegisterFat32IdentityProbes();
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32OwnershipSelfTest());
     // fs/fat32 fault domain self-registers via
@@ -2722,6 +2992,12 @@ void BootBringupDevices(bool force_net_smoke)
     // and asserts Content-Length + chunked decode, redirect chains,
     // the Set-Cookie hook, and hostile-input rejection.
     DUETOS_BOOT_SELFTEST(duetos::net::http::HttpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::http::HttpPoolSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::ipv6::NetIpv6WireSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::NetAdvSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::smb2::Smb2SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::nfs::NfsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::net::nfs::NfsTransportSelfTest());
     // Cookie jar: Set-Cookie parse, domain/path/expiry/secure/host-only
     // matching, eviction, and same-name overwrite. In-memory only; disk
     // round-trip requires a live FAT32 volume (GAP'd from the self-test).
@@ -2736,6 +3012,7 @@ void BootBringupDevices(bool force_net_smoke)
     // immediately rather than waiting for an operator to type
     // `install <handle> INSTALL` on a real disk.
     DUETOS_BOOT_SELFTEST(duetos::fs::installer::InstallerSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::updater::UpdaterSelfTest());
 
     // Auto-register every probed FAT32 volume in the mount registry
     // so `VfsMountResolve` (and therefore the file-routing layer)
@@ -2774,17 +3051,57 @@ void BootBringupDevices(bool force_net_smoke)
     duetos::fs::duetfs::DuetFsBoot();
     DUETOS_BOOT_SELFTEST(duetos::fs::duetfs::DuetFsSelfTest());
 
+    // Optional DuetFS root-boot / pivot handoff (`root=duetfs` or
+    // `root=/disks/duetfsN` on the kernel command line). Seeds the target root
+    // layout idempotently and pivots the global `/` root onto that DuetFS
+    // directory node while keeping kernel-embedded system prefixes reachable.
+    {
+        const char* cmdline = duetos::core::FindBootCmdline(0);
+        duetos::u32 root_handle = duetos::fs::duetfs::kBootHandleSentinel;
+        char root_mount[duetos::fs::duetfs::kDiskMountPathCap] = {};
+        if (duetos::fs::duetfs::ResolveRootPivotTarget(cmdline, &root_handle, root_mount, sizeof(root_mount)))
+        {
+            const auto dev = duetos::fs::duetfs::DeviceForMountHandle(root_handle);
+            if (dev.read != nullptr &&
+                (!duetos::core::BootNoDiskWrite() || root_handle == duetos::fs::duetfs::kBootHandleSentinel))
+            {
+                duetos::fs::duetfs::SeedBootRootLayout(dev, "DuetOS v0 (DuetFS root)\n");
+            }
+            const duetos::fs::VfsNode pivot_node =
+                duetos::fs::VfsResolve(duetos::fs::RamfsTrustedRoot(), root_mount, sizeof(root_mount));
+            if (duetos::fs::VfsPivotGlobalRoot(pivot_node, /*allow_embedded_fallback=*/true))
+            {
+                SerialWrite("[duetfs/boot] pivoted global root to ");
+                SerialWrite(root_mount);
+                SerialWrite("\n");
+            }
+            else
+            {
+                duetos::core::Panic("duetfs/boot", "root=duetfs VfsPivotGlobalRoot failed");
+            }
+        }
+    }
+
     SerialWrite("[boot] Routing Win32 file syscalls through FAT32.\n");
     DUETOS_BOOT_SELFTEST(duetos::fs::routing::SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::routing::RamVolFdSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::routing::NtfsFdSelfTest());
 
     // Notes save/load round-trip — runs here (post-FAT32-probe) so
     // the SKIP path stays only "no FAT32 volume" rather than "Notes
     // ran before storage was up". Skipped silently if NOTES.TXT
-    // pre-exists on the boot image.
-    DUETOS_BOOT_SELFTEST(duetos::apps::notes::NotesPersistSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::apps::screenshot::ScreenshotSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::apps::trash::TrashSelfTest());
+    // pre-exists on the boot image or `no-disk-write=1` / `hw-safe=1`.
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        DUETOS_BOOT_SELFTEST(duetos::apps::notes::NotesPersistSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::apps::screenshot::ScreenshotSelfTest());
+        DUETOS_BOOT_SELFTEST(duetos::apps::trash::TrashSelfTest());
+    }
+    else
+    {
+        SerialWrite("[boot] no-disk-write=1 active — skipping FAT32 write self-tests (chrome-only screenshot)\n");
+        DUETOS_BOOT_SELFTEST(duetos::apps::screenshot::ScreenshotSelfTest());
+    }
 
     // FAT32 is online. Promote the Files app's default view from
     // RAM to DISK so the first time a user clicks Start -> FILES
@@ -2798,28 +3115,31 @@ void BootBringupDevices(bool force_net_smoke)
     // boot Calendar simply starts with an empty event store.
     duetos::apps::calendar::CalendarLoad();
 
-    // Install the FAT32 file sink — replaces the early tmpfs
-    // sink (single-slot API). The tmpfs `/tmp/boot.log`
-    // captured the early-boot lines; from here on, every
-    // Info+ log entry goes to `KERNEL.LOG` on the FAT32 root.
-    // Non-fatal if FAT32 is unavailable — Install logs and
-    // returns.
-    duetos::core::KlogPersistInstall();
-    DUETOS_BOOT_SELFTEST(duetos::core::KlogPersistSelfTest());
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        // Install the FAT32 file sink — replaces the early tmpfs
+        // sink (single-slot API). The tmpfs `/tmp/boot.log`
+        // captured the early-boot lines; from here on, every
+        // Info+ log entry goes to `KERNEL.LOG` on the FAT32 root.
+        // Non-fatal if FAT32 is unavailable — Install logs and
+        // returns.
+        duetos::core::KlogPersistInstall();
+        DUETOS_BOOT_SELFTEST(duetos::core::KlogPersistSelfTest());
 
-    // Install the FAT32 sink for the fix journal — KERNEL.FIX on
-    // the root volume. Same install-after-FAT32 contract as klog;
-    // the rotation policy ages the prior session's KERNEL.FIX into
-    // KERNEL.F0..F<N-1> so a reviewer can pull gaps from previous
-    // boots too.
-    duetos::diag::FixJournalPersistInstall();
-    DUETOS_BOOT_SELFTEST(duetos::diag::FixJournalPersistSelfTest());
+        // Install the FAT32 sink for the fix journal — KERNEL.FIX on
+        // the root volume. Same install-after-FAT32 contract as klog;
+        // the rotation policy ages the prior session's KERNEL.FIX into
+        // KERNEL.F0..F<N-1> so a reviewer can pull gaps from previous
+        // boots too.
+        duetos::diag::FixJournalPersistInstall();
+        DUETOS_BOOT_SELFTEST(duetos::diag::FixJournalPersistSelfTest());
 
-    // KPath FAT32 sink — KERNEL.KPATH.TSV. Pairs with the fix-
-    // journal sink (same FAT32 volume, same install-after-mount
-    // ordering). Lets the offline diff tool
-    // `tools/test/kpath-coverage.sh` compare coverage across runs.
-    duetos::diag::KPathPersistInstall();
+        // KPath FAT32 sink — KERNEL.KPATH.TSV. Pairs with the fix-
+        // journal sink (same FAT32 volume, same install-after-mount
+        // ordering). Lets the offline diff tool
+        // `tools/test/kpath-coverage.sh` compare coverage across runs.
+        duetos::diag::KPathPersistInstall();
+    }
 
     // Cross-boot introspection: load the prior boot's journal
     // (KERNEL.F0, which the persist install just rotated into
@@ -2887,6 +3207,7 @@ void BootBringupDevices(bool force_net_smoke)
     // REGISTRY.HIV and are restored here). Self-test runs first so
     // a regression surfaces before the live load mutates the pool.
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryHiveSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryWatchSelfTest());
     duetos::subsystems::win32::registry::RegistryHiveLoad();
     SerialWrite("[bringup-tail] registry-hive done\n");
 
@@ -2937,8 +3258,88 @@ void BootBringupDevices(bool force_net_smoke)
     // persist now — deferring it past the boot self-test storm avoids
     // a measured ~1 s full-core CPU spike from repeated KERNEL.FIX
     // rewrites colliding with the storage self-tests.
-    duetos::diag::FixJournalPersistEnablePeriodic();
-    SerialWrite("[bringup-tail] fix-journal-periodic armed\n");
+    if (!duetos::core::BootNoDiskWrite())
+    {
+        duetos::diag::FixJournalPersistEnablePeriodic();
+        SerialWrite("[bringup-tail] fix-journal-periodic armed\n");
+    }
+
+    if (duetos::core::BootIsHwProbe())
+    {
+        auto write_dec = [](duetos::u64 v)
+        {
+            char buf[24];
+            duetos::u32 pos = sizeof(buf);
+            buf[--pos] = '\0';
+            if (v == 0ULL)
+            {
+                buf[--pos] = '0';
+            }
+            while (v != 0ULL && pos > 0)
+            {
+                buf[--pos] = static_cast<char>('0' + (v % 10ULL));
+                v /= 10ULL;
+            }
+            SerialWrite(&buf[pos]);
+        };
+        const auto& cpu = duetos::arch::CpuInfoGet();
+        const auto fb = duetos::drivers::video::FramebufferGet();
+        const auto iommu_vendor = duetos::drivers::iommu::IommuDetectedVendor();
+        const char* iommu_vstr = "none";
+        switch (iommu_vendor)
+        {
+        case duetos::drivers::iommu::IommuVendor::Intel:
+            iommu_vstr = "intel-vtd";
+            break;
+        case duetos::drivers::iommu::IommuVendor::Amd:
+            iommu_vstr = "amd-vi";
+            break;
+        case duetos::drivers::iommu::IommuVendor::Both:
+            iommu_vstr = "both";
+            break;
+        case duetos::drivers::iommu::IommuVendor::None:
+            iommu_vstr = "none";
+            break;
+        }
+        SerialWrite("[hw-probe] cpu_vendor=");
+        SerialWrite(cpu.vendor[0] != '\0' ? cpu.vendor : "unknown");
+        SerialWrite(" phys_bits=");
+        write_dec(cpu.max_phys_addr_bits);
+        SerialWrite(" inv_tsc=");
+        SerialWrite(cpu.invariant_tsc ? "1" : "0");
+        SerialWrite(" pci=");
+        write_dec(duetos::drivers::pci::PciDeviceCount());
+        SerialWrite(" smbus_i2c=");
+        write_dec(duetos::drivers::pci::SmbusI2cControllerCount());
+        SerialWrite(" gpu=");
+        write_dec(duetos::drivers::gpu::GpuCount());
+        SerialWrite(" nic=");
+        write_dec(duetos::drivers::net::NicCount());
+        SerialWrite(" fb=");
+        if (duetos::drivers::video::FramebufferAvailable())
+        {
+            write_dec(fb.width);
+            SerialWrite("x");
+            write_dec(fb.height);
+            SerialWrite("x");
+            write_dec(fb.bpp);
+            SerialWrite("@");
+            SerialWriteHex(fb.phys);
+        }
+        else
+        {
+            SerialWrite("none");
+        }
+        SerialWrite(" iommu=");
+        SerialWrite(iommu_vstr);
+        SerialWrite(":");
+        SerialWrite(duetos::drivers::iommu::IommuPolicyModeName(duetos::drivers::iommu::IommuGetPolicyMode()));
+        SerialWrite(" safe=");
+        SerialWrite(duetos::core::BootIsSafeMode() ? "1" : "0");
+        SerialWrite(" no_disk_write=");
+        SerialWrite(duetos::core::BootNoDiskWrite() ? "1" : "0");
+        SerialWrite("\n");
+    }
 
     // Metrics checkpoint: everything above is bringup overhead; what
     // the system consumes from here on is steady-state.
@@ -4345,6 +4746,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::AuthSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::AuthLazyMigrationSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::AuthPersistSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::AuthBruteForceProbe());
 
     // Role-based access control: seed the built-in role table and
@@ -4371,6 +4773,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::pkg::MultiuserPkgRdpSrvSelfTest());
     duetos::drivers::video::SplashAdvancePhase("auth ready");
 
     // Shell welcome + initial prompt. Landing here after every
@@ -4378,6 +4782,15 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // prompt — the user sees the tail end of the kernel's own
     // output, then their own typing cursor.
     duetos::core::ShellInit();
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::ConsoleSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::tty::PtySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::tty::DevPtsSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::I18nA11yBridgeSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::ImeA11yLiveHooksSelfTest());
 
     // Demo clickable button, owned by window A. x/y are offsets
     // (The CLICK ME demo button previously registered here has

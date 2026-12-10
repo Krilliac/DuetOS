@@ -51,9 +51,9 @@ u64 NowNs()
     const u64 period_fs = arch::HpetPeriodFemtoseconds();
     if (period_fs != 0)
     {
-        return (arch::HpetReadCounter() * period_fs) / 1'000'000ULL;
+        return (arch::HpetReadCounter() * period_fs) / 1000000ULL;
     }
-    constexpr u64 kNsPerTick = 1'000'000'000ULL / ::duetos::time::kTickHz;
+    constexpr u64 kNsPerTick = 1000000000ULL / ::duetos::time::kTickHz;
     return arch::TimerTicks() * kNsPerTick;
 }
 
@@ -901,6 +901,81 @@ void DoCustom(arch::TrapFrame* frame)
         arch::SerialWriteHex(GetSystemDefaultPolicy());
         arch::SerialWrite("\n");
         frame->rax = old;
+        return;
+    }
+    case kOpQueryProcessImagePath:
+    {
+        // Read-only cross-process image path query for PSAPI /
+        // QueryFullProcessImageNameW.
+        //   rsi = hProcess (0 or -1 for self, or Win32 process handle)
+        //   rdx = user char* destination buffer
+        //   r10 = user buffer capacity in bytes (1..kQueryProcessImagePathMaxCap)
+        // Returns path length (excluding NUL) on success, or -1 on invalid/dead
+        // handle or bad user buffer.
+        const u64 handle = frame->rsi;
+        const u64 user_buf = frame->rdx;
+        const u64 user_cap = frame->r10;
+        if (user_buf == 0 || user_cap == 0 || user_cap > kQueryProcessImagePathMaxCap)
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+
+        core::ScopedProcessRef target_ref;
+        core::Process* target = proc;
+        const bool is_self = IsSelfProcessHandle(handle);
+        if (!is_self)
+        {
+            target_ref.Reset(core::ProcessLookupWin32ProcessHandleRetained(proc, handle));
+            target = target_ref.Get();
+            if (target == nullptr)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+        }
+
+        char dir_copy[sizeof(core::Process::sxs_dir)]{};
+        char name_copy[core::Process::kNameCap]{};
+        auto snapshot_strings = [&]()
+        {
+            for (u64 i = 0; i + 1 < sizeof(dir_copy) && target->sxs_dir[i] != '\0'; ++i)
+                dir_copy[i] = target->sxs_dir[i];
+            const char* src_name = (target->name != nullptr) ? target->name : target->name_storage;
+            if (src_name != nullptr)
+            {
+                for (u64 i = 0; i + 1 < sizeof(name_copy) && src_name[i] != '\0'; ++i)
+                    name_copy[i] = src_name[i];
+            }
+        };
+
+        if (!is_self)
+        {
+            core::ScopedProcessRuntimeAccess target_runtime(target);
+            if (!target_runtime)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            snapshot_strings();
+            target_runtime.Unlock();
+        }
+        else
+        {
+            snapshot_strings();
+        }
+
+        char kbuf[260]{};
+        const u64 full_len = FormatProcessImagePath(dir_copy, name_copy, kbuf, sizeof(kbuf));
+        const u64 stored_len = (full_len < sizeof(kbuf) - 1) ? full_len : (sizeof(kbuf) - 1);
+        const u64 copy_len = (stored_len < user_cap - 1) ? stored_len : (user_cap - 1);
+        kbuf[copy_len] = '\0';
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), kbuf, copy_len + 1))
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        frame->rax = stored_len;
         return;
     }
     default:

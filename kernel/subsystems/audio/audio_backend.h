@@ -121,10 +121,13 @@ struct AudioProducerSlot
 {
     bool active;
     bool anchored;
+    bool owner_bound; // true for per-PID slots; false for explicit AcquireProducer slots
     duetos::u32 owner_tag;
+    duetos::u64 owner_pid;
     duetos::u64 write_abs_frame;
     duetos::u64 frames_written;
     duetos::u32 underrun_count;
+    duetos::u64 last_activity_seq;
 };
 
 struct AudioCursorTable
@@ -134,6 +137,7 @@ struct AudioCursorTable
     duetos::u32 last_lpib_frame;
     duetos::u64 play_abs_frame;
     duetos::u64 clear_abs_frame;
+    duetos::u64 activity_clock;
     AudioProducerSlot slots[kMaxAudioProducers];
 };
 
@@ -149,6 +153,7 @@ constexpr void CursorTableInit(AudioCursorTable* table, duetos::u32 buffer_frame
     table->last_lpib_frame = 0;
     table->play_abs_frame = 0;
     table->clear_abs_frame = bf;
+    table->activity_clock = 0;
     for (duetos::u32 i = 0; i < kMaxAudioProducers; ++i)
         table->slots[i] = {};
 }
@@ -181,15 +186,113 @@ constexpr duetos::u32 CursorTableAcquire(AudioCursorTable* table, duetos::u32 ow
             table->slots[i] = {
                 .active = true,
                 .anchored = false,
+                .owner_bound = false,
                 .owner_tag = owner_tag,
+                .owner_pid = 0,
                 .write_abs_frame = 0,
                 .frames_written = 0,
                 .underrun_count = 0,
+                .last_activity_seq = ++table->activity_clock,
             };
             return i;
         }
     }
     return kInvalidProducerId;
+}
+
+/// Look up an active owner-bound producer slot owned by `owner_pid`, acquire a
+/// free slot, or evict the least-recently-used owner-bound slot (preferring
+/// slots already behind or idle relative to `play_abs_frame`) when all
+/// `kMaxAudioProducers` slots are occupied. Explicit non-owner-bound slots
+/// acquired via `CursorTableAcquire` are never matched, evicted, or released
+/// by owner-PID operations (even when `owner_pid == 0`).
+constexpr duetos::u32 CursorTableFindOrAcquireOwner(AudioCursorTable* table, duetos::u64 owner_pid)
+{
+    if (table == nullptr)
+        return kInvalidProducerId;
+    if (table->buffer_frames == 0)
+        CursorTableInit(table);
+
+    duetos::u32 free_slot = kInvalidProducerId;
+    for (duetos::u32 i = 0; i < kMaxAudioProducers; ++i)
+    {
+        if (table->slots[i].active)
+        {
+            if (table->slots[i].owner_bound && table->slots[i].owner_pid == owner_pid)
+            {
+                table->slots[i].last_activity_seq = ++table->activity_clock;
+                return i;
+            }
+        }
+        else if (free_slot == kInvalidProducerId)
+        {
+            free_slot = i;
+        }
+    }
+
+    duetos::u32 chosen = free_slot;
+    if (chosen == kInvalidProducerId)
+    {
+        // Table full: evict only among owner-bound slots (preferring idle/
+        // caught-up slots with oldest activity_seq, falling back to oldest
+        // owner-bound activity_seq). Never evict explicit kernel slots.
+        duetos::u32 stale_victim = kInvalidProducerId;
+        duetos::u64 stale_seq = 0xFFFFFFFFFFFFFFFFULL;
+        duetos::u32 oldest_victim = kInvalidProducerId;
+        duetos::u64 oldest_seq = 0xFFFFFFFFFFFFFFFFULL;
+        for (duetos::u32 i = 0; i < kMaxAudioProducers; ++i)
+        {
+            const AudioProducerSlot& s = table->slots[i];
+            if (!s.owner_bound)
+                continue;
+            if (s.last_activity_seq < oldest_seq)
+            {
+                oldest_seq = s.last_activity_seq;
+                oldest_victim = i;
+            }
+            const bool is_stale = (!s.anchored || s.write_abs_frame <= table->play_abs_frame);
+            if (is_stale && s.last_activity_seq < stale_seq)
+            {
+                stale_seq = s.last_activity_seq;
+                stale_victim = i;
+            }
+        }
+        chosen = (stale_victim != kInvalidProducerId) ? stale_victim : oldest_victim;
+        if (chosen == kInvalidProducerId)
+            return kInvalidProducerId;
+    }
+
+    table->slots[chosen] = {
+        .active = true,
+        .anchored = false,
+        .owner_bound = true,
+        .owner_tag = static_cast<duetos::u32>(owner_pid & 0xFFFFFFFFu),
+        .owner_pid = owner_pid,
+        .write_abs_frame = 0,
+        .frames_written = 0,
+        .underrun_count = 0,
+        .last_activity_seq = ++table->activity_clock,
+    };
+    return chosen;
+}
+
+/// Release every active owner-bound producer slot belonging to `owner_pid`.
+/// Leaves explicit non-owner-bound slots acquired via `CursorTableAcquire`
+/// untouched. Returns the number of slots freed.
+constexpr duetos::u32 CursorTableReleaseForOwner(AudioCursorTable* table, duetos::u64 owner_pid)
+{
+    if (table == nullptr)
+        return 0;
+    duetos::u32 released = 0;
+    for (duetos::u32 i = 0; i < kMaxAudioProducers; ++i)
+    {
+        if (table->slots[i].active && table->slots[i].owner_bound && table->slots[i].owner_pid == owner_pid)
+        {
+            table->slots[i] = {};
+            ++released;
+        }
+    }
+    return released;
 }
 
 constexpr bool CursorTableRelease(AudioCursorTable* table, duetos::u32 producer_id)
@@ -310,7 +413,128 @@ constexpr duetos::u32 CursorTableWritePcm(AudioCursorTable* table, duetos::i16* 
 
     slot.write_abs_frame += to_write;
     slot.frames_written += to_write;
+    slot.last_activity_seq = ++table->activity_clock;
     return to_write;
+}
+
+/// Mix `frame_count` stereo S16LE frames for `owner_pid`, automatically
+/// reusing its cursor slot (or acquiring / LRU-evicting one when full).
+constexpr duetos::u32 CursorTableWriteForOwner(AudioCursorTable* table, duetos::i16* ring_samples,
+                                               duetos::u64 owner_pid, const duetos::i16* samples,
+                                               duetos::u32 frame_count, duetos::u32 lpib_bytes,
+                                               duetos::u8 master_volume = 100, bool muted = false,
+                                               duetos::u32 bytes_per_frame = kBytesPerFrame)
+{
+    if (table == nullptr || ring_samples == nullptr || samples == nullptr || frame_count == 0)
+        return 0;
+    const duetos::u32 id = CursorTableFindOrAcquireOwner(table, owner_pid);
+    if (id == kInvalidProducerId)
+        return 0;
+    return CursorTableWritePcm(table, ring_samples, id, samples, frame_count, lpib_bytes, master_volume, muted,
+                               bytes_per_frame);
+}
+
+// ---------------------------------------------------------------------------
+// Capture / input DMA ring state machine (pure constexpr, host-testable)
+// ---------------------------------------------------------------------------
+
+inline constexpr duetos::u32 kCaptureBufferPages = 4;
+inline constexpr duetos::u32 kCaptureBufferBytes = kCaptureBufferPages * 4096u;
+inline constexpr duetos::u32 kCaptureBufferFrames = kCaptureBufferBytes / kBytesPerFrame;
+
+struct AudioCaptureRingState
+{
+    duetos::u32 buffer_frames;
+    duetos::u32 last_dma_frame;
+    duetos::u64 write_abs_frame;
+    duetos::u64 read_abs_frame;
+    duetos::u32 overrun_count;
+};
+
+constexpr void CaptureRingInit(AudioCaptureRingState* st, duetos::u32 buffer_frames = kCaptureBufferFrames)
+{
+    if (st == nullptr)
+        return;
+    st->buffer_frames = (buffer_frames == 0) ? kCaptureBufferFrames : buffer_frames;
+    st->last_dma_frame = 0;
+    st->write_abs_frame = 0;
+    st->read_abs_frame = 0;
+    st->overrun_count = 0;
+}
+
+constexpr void CaptureRingSyncDmaPos(AudioCaptureRingState* st, duetos::u32 dma_pos_bytes,
+                                     duetos::u32 bytes_per_frame = kBytesPerFrame)
+{
+    if (st == nullptr || st->buffer_frames == 0 || bytes_per_frame == 0)
+        return;
+    const duetos::u32 dma_frame = LpibBytesToFrame(dma_pos_bytes, st->buffer_frames, bytes_per_frame);
+    const duetos::u32 delta = (dma_frame >= st->last_dma_frame) ? (dma_frame - st->last_dma_frame)
+                                                                : (st->buffer_frames - st->last_dma_frame + dma_frame);
+    st->write_abs_frame += delta;
+    st->last_dma_frame = dma_frame;
+    if (st->write_abs_frame - st->read_abs_frame > st->buffer_frames)
+    {
+        st->read_abs_frame = st->write_abs_frame - st->buffer_frames;
+        ++st->overrun_count;
+    }
+}
+
+constexpr duetos::u32 CaptureRingAvailableFrames(const AudioCaptureRingState* st)
+{
+    if (st == nullptr || st->buffer_frames == 0 || st->write_abs_frame <= st->read_abs_frame)
+        return 0;
+    const duetos::u64 avail = st->write_abs_frame - st->read_abs_frame;
+    return (avail > st->buffer_frames) ? st->buffer_frames : static_cast<duetos::u32>(avail);
+}
+
+constexpr duetos::u32 CaptureRingWriteInject(AudioCaptureRingState* st, duetos::i16* ring_samples,
+                                             const duetos::i16* src_samples, duetos::u32 frame_count)
+{
+    if (st == nullptr || ring_samples == nullptr || src_samples == nullptr || frame_count == 0 ||
+        st->buffer_frames == 0)
+        return 0;
+    for (duetos::u32 f = 0; f < frame_count; ++f)
+    {
+        const duetos::u32 dst_frame = static_cast<duetos::u32>((st->write_abs_frame + f) % st->buffer_frames);
+        const duetos::u32 dst_idx = dst_frame * kChannels;
+        const duetos::u32 src_idx = f * kChannels;
+        ring_samples[dst_idx + 0] = src_samples[src_idx + 0];
+        ring_samples[dst_idx + 1] = src_samples[src_idx + 1];
+    }
+    st->write_abs_frame += frame_count;
+    st->last_dma_frame = static_cast<duetos::u32>(st->write_abs_frame % st->buffer_frames);
+    if (st->write_abs_frame - st->read_abs_frame > st->buffer_frames)
+    {
+        st->read_abs_frame = st->write_abs_frame - st->buffer_frames;
+        ++st->overrun_count;
+    }
+    return frame_count;
+}
+
+constexpr duetos::u32 CaptureRingRead(AudioCaptureRingState* st, const duetos::i16* ring_samples,
+                                      duetos::i16* dst_samples, duetos::u32 max_frames)
+{
+    if (st == nullptr || ring_samples == nullptr || dst_samples == nullptr || max_frames == 0 ||
+        st->buffer_frames == 0 || st->write_abs_frame <= st->read_abs_frame)
+        return 0;
+    if (st->write_abs_frame - st->read_abs_frame > st->buffer_frames)
+    {
+        st->read_abs_frame = st->write_abs_frame - st->buffer_frames;
+        ++st->overrun_count;
+    }
+    const duetos::u64 avail = st->write_abs_frame - st->read_abs_frame;
+    const duetos::u32 to_read =
+        (static_cast<duetos::u64>(max_frames) <= avail) ? max_frames : static_cast<duetos::u32>(avail);
+    for (duetos::u32 f = 0; f < to_read; ++f)
+    {
+        const duetos::u32 src_frame = static_cast<duetos::u32>((st->read_abs_frame + f) % st->buffer_frames);
+        const duetos::u32 src_idx = src_frame * kChannels;
+        const duetos::u32 dst_idx = f * kChannels;
+        dst_samples[dst_idx + 0] = ring_samples[src_idx + 0];
+        dst_samples[dst_idx + 1] = ring_samples[src_idx + 1];
+    }
+    st->read_abs_frame += to_read;
+    return to_read;
 }
 
 /// Bring the backend up: locate the first HDA controller, allocate
@@ -320,9 +544,21 @@ constexpr duetos::u32 CursorTableWritePcm(AudioCursorTable* table, duetos::i16* 
 /// the buffer has been populated.
 ///
 /// Returns `NotReady` if no HDA controller is registered or the
-/// HDA driver hasn't been brought up; `OutOfMemory` if the DMA
-/// allocation fails; `InvalidArgument` from the underlying HDA
-/// arm path if the controller advertises no output streams.
+/// HDA driver hasn't been brought up; `Busy` if the HdaPcm layer
+/// (drivers/audio/hda_pcm.h) currently owns the codec output route
+/// (hda::HdaClaimRoute; CaptureInit does the same for the input route
+/// and Shutdown / CaptureShutdown release after the SD halts);
+/// `OutOfMemory` if the DMA allocation fails; `InvalidArgument` from
+/// the underlying HDA arm path if the controller advertises no output
+/// streams.
+///
+/// GAP (review W3): this backend still programs its own BDL / ring /
+/// stream descriptor instead of running on the HdaPcm layer's
+/// period-structured ring (IOC-driven service, underrun zero-fill).
+/// Porting it means replacing the cursor-table mixer's direct ring
+/// writes, StreamPos() / LPIB consumers, the HDMI re-route path and the
+/// capture ring with HdaPcm handles; until then the two are kept apart
+/// by route arbitration only.
 ::duetos::core::Result<void> Init();
 
 /// True iff Init configured an audible DAC→pin codec path. When
@@ -415,6 +651,55 @@ bool GetProducerCursorInfo(duetos::u32 producer_id, AudioProducerCursorInfo* out
 /// master gain, and saturating-add composition across concurrent producers).
 duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples, duetos::u32 frame_count);
 
+/// Mix `frame_count` frames of S16LE-stereo PCM on behalf of `owner_pid`,
+/// reusing that process's producer cursor slot (or acquiring / LRU-evicting
+/// one when the table is full). Used by `SYS_AUDIO_WRITE`.
+duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count);
+
+/// Release all audio mixer producer cursor slots owned by `owner_pid`.
+/// Called on process teardown (`kernel/proc/process.cpp`) so exiting PEs do
+/// not leave stale cursor slots behind. Returns the number of slots released.
+duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid);
+
+// ---------------------------------------------------------------------------
+// HDA capture / input stream surface
+// ---------------------------------------------------------------------------
+
+/// Bring up the HDA capture/input DMA stream (`StreamDirection::Input`),
+/// BDL + ring buffer, and best-effort codec ADC input path. Idempotent.
+::duetos::core::Result<void> CaptureInit();
+
+/// Tear down the HDA capture stream and free its DMA buffers. Idempotent.
+::duetos::core::Result<void> CaptureShutdown();
+
+/// Start / stop the HDA input stream descriptor (RUN=1 / RUN=0).
+::duetos::core::Result<void> CaptureStart();
+::duetos::core::Result<void> CaptureStop();
+
+/// True iff `CaptureInit` succeeded and the input stream DMA ring is armed.
+bool CaptureIsActive();
+
+/// True iff `CaptureInit` configured a codec ADC→pin input path.
+bool CaptureCodecRouted();
+
+/// Current HDA input stream DMA position in bytes (DPIB with LPIB fallback).
+duetos::u32 CaptureStreamPos();
+
+/// Total frames the capture buffer ring holds (`kCaptureBufferFrames`).
+duetos::u32 CaptureBufferFrames();
+
+/// Zero the capture ring and reset read/write cursors.
+void CaptureWriteSilence();
+
+/// Read up to `max_frames` of captured S16LE-stereo PCM from the capture
+/// ring (syncing live HDA input DMA position first when running).
+duetos::u32 ReadCapturePcmS16Stereo(duetos::i16* out_samples, duetos::u32 max_frames);
+
+/// Inject synthetic/loopback S16LE-stereo PCM frames into the capture ring
+/// (used by boot self-test and loopback verification when no physical mic
+/// codec is present).
+duetos::u32 WriteCaptureTestPattern(const duetos::i16* samples, duetos::u32 frame_count);
+
 /// Fill the entire buffer with a `freq_hz` sine wave at amplitude
 /// `amplitude_q15` (peak absolute value out of 32767). Convenience
 /// for system-tone producers and the self-test. amplitude_q15 = 0
@@ -436,6 +721,136 @@ duetos::u8 AudioGetMasterVolume();
 /// stored master volume.
 void AudioSetMuted(bool muted);
 bool AudioIsMuted();
+
+/// Snapshot of an active audio producer stream for the Control Center
+/// per-PID mixer.
+struct AudioOwnerMixerEntry
+{
+    duetos::u64 pid;
+    char name[24];
+    duetos::u8 volume_pct; // 0..100
+    bool muted;
+    duetos::u8 abi_kind; // 0=Duet, 1=Pe64, 2=Elf
+};
+
+/// Optional label/ABI hint recorded for `owner_pid` (e.g. from window creation).
+void AudioRegisterOwnerLabel(duetos::u64 owner_pid, const char* name, duetos::u8 abi_kind);
+
+/// Populate `out[0..min(written, max_entries))` with active audio streams.
+duetos::u32 AudioListOwnerMixers(AudioOwnerMixerEntry* out, duetos::u32 max_entries);
+
+/// Set per-PID stream volume (`0..100`) combined multiplicatively with master volume.
+bool AudioSetOwnerVolume(duetos::u64 owner_pid, duetos::u8 volume_pct);
+
+/// Set or toggle per-PID stream mute flag.
+bool AudioSetOwnerMute(duetos::u64 owner_pid, bool muted);
+bool AudioToggleOwnerMute(duetos::u64 owner_pid);
+
+/// Query effective per-PID volume scaling `[0..100]` and mute state.
+duetos::u8 AudioEffectiveOwnerVolume(duetos::u64 owner_pid, bool* out_muted);
+
+/// Output device backend selector (Intel HDA analog, USB Audio Class 1.0/2.0,
+/// or Intel HDA HDMI/DisplayPort digital audio).
+enum class AudioOutputBackend : duetos::u8
+{
+    Hda = 0,
+    UsbAudio = 1,
+    HdaHdmi = 2,
+};
+
+/// Resolve the effective output backend given the operator preference and
+/// live hardware availability. Automatically falls back to `Hda` if the
+/// active USB Audio or HDA HDMI/DP sink is hot-unplugged, or uses `UsbAudio`
+/// when HDA is absent and USB Audio is attached.
+constexpr AudioOutputBackend AudioResolveEffectiveBackend(AudioOutputBackend preferred, bool hda_active,
+                                                          bool usb_audio_active, bool hda_hdmi_active = false)
+{
+    if (preferred == AudioOutputBackend::UsbAudio)
+        return usb_audio_active ? AudioOutputBackend::UsbAudio : AudioOutputBackend::Hda;
+    if (preferred == AudioOutputBackend::HdaHdmi)
+    {
+        if (hda_hdmi_active)
+            return AudioOutputBackend::HdaHdmi;
+        if (hda_active)
+            return AudioOutputBackend::Hda;
+        return usb_audio_active ? AudioOutputBackend::UsbAudio : AudioOutputBackend::Hda;
+    }
+    if (!hda_active && usb_audio_active)
+        return AudioOutputBackend::UsbAudio;
+    return AudioOutputBackend::Hda;
+}
+
+/// Live capability snapshot for the active output endpoint (`Hda`, `HdaHdmi`,
+/// or `UsbAudio`).
+struct AudioEndpointCaps
+{
+    bool valid;
+    AudioOutputBackend backend;
+    duetos::u32 active_sample_rate_hz;
+    duetos::u32 preferred_sample_rate_hz;
+    duetos::u8 max_channels;
+    duetos::u8 active_channels;
+    duetos::u8 bits_per_sample;
+    bool supports_volume_control;
+    bool supports_mute_control;
+    bool supports_uac2_clock;
+    bool hdmi_eld_valid;
+    bool hdmi_hdcp;
+    duetos::u8 volume_pct;
+    bool muted;
+    char name[24];
+};
+
+/// Select the preferred audio output backend (`Hda`, `UsbAudio`, or `HdaHdmi`).
+/// Selecting `UsbAudio` fails (returns false) if no playback-capable USB Audio
+/// device is currently attached; selecting `HdaHdmi` fails if no HDMI/DP pin
+/// has valid PD+ELDV.
+bool AudioSetOutputBackend(AudioOutputBackend backend);
+
+/// Effective currently-active output backend (reflects automatic fallback
+/// to `Hda` if a selected USB Audio or HDMI/DP sink is hot-unplugged).
+AudioOutputBackend AudioGetOutputBackend();
+
+/// True iff a playback-capable USB Audio Class 1.0/2.0 device is attached.
+bool AudioIsUsbAudioAvailable();
+
+/// True iff a connected HDA HDMI/DP digital audio sink with valid PD+ELDV is
+/// available.
+bool AudioIsHdaHdmiAvailable();
+
+/// Populate `*out` with live capabilities of the currently active output
+/// endpoint. Returns false if `out == nullptr` or no backend is active.
+bool AudioGetActiveEndpointCapabilities(AudioEndpointCaps* out);
+
+/// Request a live output sample rate on the active endpoint:
+///   - `UsbAudio`: clamps/validates against parsed UAC 2.0 clock ranges,
+///     stages `CS_SAM_FREQ_CONTROL` `SET CUR`, and updates `UsbAudioIsochPacer`.
+///   - `HdaHdmi`: validates against cached ELD v2 LPCM SADs (falling back to
+///     `HdaEldBestLpcmRate`) and re-dispatches HDA HDMI codec verbs.
+///   - `Hda`: returns the fixed 48 kHz analog mixer rate when active.
+/// Returns the applied sample rate in Hz, or 0 on failure / inactive backend.
+duetos::u32 AudioRequestSampleRate(duetos::u32 sample_rate_hz);
+
+/// Current active output sample rate in Hz (`kSampleRateHz` by default).
+duetos::u32 AudioGetActiveSampleRate();
+
+/// Convert arbitrary interleaved S16LE input PCM (`src_channels` in 1..8,
+/// `src_rate_hz` in [8000, 384000] Hz) using `hda_hdmi`'s fixed-point
+/// ITU-R BS.775 downmixer and 4-point Hermite resampler, and mix the resulting
+/// stereo frames into the active mixer ring (at `frame_offset`) or active UAC
+/// 2.0 playback ring. Returns output stereo frames written.
+duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame_count, duetos::u32 src_rate_hz,
+                                   duetos::u8 src_channels, duetos::u32 frame_offset = 0u);
+
+#if defined(DUETOS_HOST_TEST)
+/// Reset audio backend state for hosted tests, optionally activating a host
+/// backing buffer for the 48 kHz stereo S16LE mixer ring (zero real HDA MMIO).
+void AudioHostTestReset(bool activate_hda_ring = true);
+
+/// Read-only view of the host-test 48 kHz stereo S16LE mixer ring
+/// (`kBufferFrames * kChannels` samples), or nullptr if not activated.
+const duetos::i16* AudioHostTestMixerRing();
+#endif
 
 /// Tear down: stop the stream, free DMA, clear state. Idempotent.
 ::duetos::core::Result<void> Shutdown();

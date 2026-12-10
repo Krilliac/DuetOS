@@ -3,17 +3,18 @@
  *
  * Apps create an IXAudio2, then a mastering voice, then source
  * voices. v0 hands out objects whose Submit / Start / Stop succeed
- * but no audio is actually played — the kernel HDA driver mixer
+ * but no audio is actually played — the kernel HDA driver mixe
  * isn't yet wired through here. This is sufficient for engines that
  * gate startup on XAudio2Create returning S_OK and the master voice
  * existing.
  *
  * Exports:
- *   XAudio2Create, CreateAudioReverb, CreateAudioVolumeMeter
+ *   XAudio2Create, CreateAudioReverb, CreateAudioVolumeMete
  *
  * Build: tools/build/build-stub-dll.sh (base 0x10290000).
  */
 
+#include "../common/duet_audio_mix.h"
 #include "../dx_shared.h"
 
 /* IID_IXAudio2 (2.9) = {2B02E3CF-2E0B-4ec3-BE45-1B2A3FE7210D}
@@ -57,12 +58,16 @@ static long long xa2_audio_write(const void* pcm, UINT byte_len)
     return rv;
 }
 
+typedef struct X2Impl X2Impl;
+
 typedef struct VoiceImpl
 {
     void* const* lpVtbl;
     UINT kind; /* 0=source, 1=submix, 2=mastering */
     UINT channels;
     UINT sample_rate;
+    UINT bits_per_sample;
+    UINT format_code;
     UINT block_align;
     UINT playing;
     float volume;
@@ -70,8 +75,21 @@ typedef struct VoiceImpl
     float channel_volumes[VOICE_MAX_CHANNELS];
     float output_matrix[VOICE_MAX_MATRIX];
     UINT output_matrix_len;
+    UINT output_matrix_src_ch;
+    UINT output_matrix_dst_ch;
+    UINT output_matrix_set;
+    X2Impl* engine;
+    struct VoiceImpl* send_target;
     unsigned long long samples_played;
 } VoiceImpl;
+
+struct X2Impl
+{
+    void* const* lpVtbl;
+    ULONG refcount;
+    VoiceImpl* mastering_voice;
+    UINT engine_running;
+};
 
 static void voice_GetVoiceDetails(VoiceImpl* self, void* details)
 {
@@ -142,6 +160,27 @@ static void voice_GetChannelVolumes(VoiceImpl* self, UINT channels, float* vols)
     for (UINT i = 0; i < channels; ++i)
         vols[i] = (self && i < VOICE_MAX_CHANNELS) ? self->channel_volumes[i] : 1.0f;
 }
+static HRESULT voice_SetOutputVoices(VoiceImpl* self, const void* send_list)
+{
+    if (!self)
+        return DX_E_POINTER;
+    self->send_target = NULL;
+    if (send_list)
+    {
+        /* XAUDIO2_VOICE_SENDS (x64): +0 UINT SendCount, +8 const XAUDIO2_SEND_DESCRIPTOR* pSends
+         * XAUDIO2_SEND_DESCRIPTOR (x64): +0 UINT Flags, +8 IXAudio2Voice* pOutputVoice */
+        const BYTE* sl = (const BYTE*)send_list;
+        UINT count = *(const UINT*)(sl + 0);
+        const BYTE* sends = *(const BYTE* const*)(sl + 8);
+        if (count > 0u && sends != NULL)
+        {
+            VoiceImpl* target = *(VoiceImpl* const*)(sends + 8);
+            if (target != NULL && target != self)
+                self->send_target = target;
+        }
+    }
+    return DX_S_OK;
+}
 static HRESULT voice_SetOutputMatrix(VoiceImpl* self, void* dst_voice, UINT src_ch, UINT dst_ch, const float* matrix,
                                      UINT op)
 {
@@ -157,6 +196,9 @@ static HRESULT voice_SetOutputMatrix(VoiceImpl* self, void* dst_voice, UINT src_
         for (UINT i = 0; i < n; ++i)
             self->output_matrix[i] = matrix[i];
         self->output_matrix_len = n;
+        self->output_matrix_src_ch = src_ch;
+        self->output_matrix_dst_ch = dst_ch;
+        self->output_matrix_set = 1u;
     }
     return DX_S_OK;
 }
@@ -176,8 +218,11 @@ static void voice_GetOutputMatrix(VoiceImpl* self, void* dst_voice, UINT src_ch,
 }
 static void voice_DestroyVoice(VoiceImpl* self)
 {
-    if (self)
-        dx_heap_free(self);
+    if (!self)
+        return;
+    if (self->engine && self->engine->mastering_voice == self)
+        self->engine->mastering_voice = NULL;
+    dx_heap_free(self);
 }
 
 static HRESULT master_GetChannelMask(VoiceImpl* self, DWORD* channel_mask)
@@ -212,6 +257,26 @@ static HRESULT source_Stop(VoiceImpl* self, UINT flags, UINT op)
         self->playing = 0u;
     return DX_S_OK;
 }
+static void xa2_fill_voice_params(const VoiceImpl* v, UINT fmt, UINT src_ch, UINT src_rate, UINT dst_rate,
+                                  DuetAudioMixParams* out)
+{
+    duet_audio_params_init_default(out);
+    out->src_format = fmt;
+    out->src_channels = (src_ch >= 1u && src_ch <= DUET_AUDIO_MAX_CHANNELS) ? src_ch : 2u;
+    out->src_sample_rate = src_rate ? src_rate : 48000u;
+    out->dst_sample_rate = dst_rate ? dst_rate : 48000u;
+    out->master_gain_q15 = duet_audio_float_to_gain_q15(v->volume);
+    for (UINT i = 0u; i < DUET_AUDIO_MAX_CHANNELS; ++i)
+        out->channel_gain_q15[i] = duet_audio_float_to_gain_q15(v->channel_volumes[i]);
+    if (v->output_matrix_set && v->output_matrix_dst_ch == 2u && v->output_matrix_src_ch == out->src_channels &&
+        v->output_matrix_len >= 2u * out->src_channels)
+    {
+        out->use_matrix = 1;
+        for (UINT i = 0u; i < 2u * out->src_channels; ++i)
+            out->matrix_q15[i] = duet_audio_float_to_gain_q15(v->output_matrix[i]);
+    }
+}
+
 static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, const void* wma)
 {
     (void)wma;
@@ -225,12 +290,85 @@ static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, co
     /* XAUDIO2_BUFFER (x64): +0 UINT Flags, +4 UINT AudioBytes, +8 const BYTE* pAudioData */
     const BYTE* b = (const BYTE*)buffer;
     UINT audio_bytes = *(const UINT*)(b + 4);
-    const void* audio_data = *(const void* const*)(b + 8);
+    const BYTE* audio_data = *(const BYTE* const*)(b + 8);
     if (audio_data && audio_bytes > 0)
     {
-        (void)xa2_audio_write(audio_data, audio_bytes);
         UINT align = self->block_align ? self->block_align : 4u;
-        self->samples_played += (unsigned long long)(audio_bytes / align);
+        UINT total_src_frames = audio_bytes / align;
+        if (total_src_frames == 0u)
+            return DX_S_OK;
+
+        /* Effective source rate incorporates frequency ratio (pitch shift). */
+        UINT eff_src_rate = self->sample_rate ? self->sample_rate : 48000u;
+        int ratio_q15 = duet_audio_float_to_gain_q15(self->freq_ratio);
+        if (ratio_q15 > 0 && ratio_q15 != DUET_AUDIO_Q15_UNITY)
+        {
+            long long scaled = ((long long)eff_src_rate * (long long)ratio_q15) >> 15;
+            if (scaled < 4000)
+                scaled = 4000;
+            if (scaled > 192000)
+                scaled = 192000;
+            eff_src_rate = (UINT)scaled;
+        }
+
+        VoiceImpl* submix = (self->send_target && self->send_target->kind == 1u) ? self->send_target : NULL;
+        VoiceImpl* master = NULL;
+        if (submix && submix->send_target && submix->send_target->kind == 2u)
+            master = submix->send_target;
+        else if (self->send_target && self->send_target->kind == 2u)
+            master = self->send_target;
+        else if (self->engine)
+            master = self->engine->mastering_voice;
+
+        UINT dst_rate = (master && master->sample_rate) ? master->sample_rate : 48000u;
+        DuetAudioMixParams src_params;
+        xa2_fill_voice_params(self, self->format_code, self->channels, eff_src_rate, dst_rate, &src_params);
+
+        DuetAudioMixParams submix_params;
+        if (submix)
+            xa2_fill_voice_params(submix, DUET_AUDIO_FMT_S16, 2u, dst_rate, dst_rate, &submix_params);
+
+        DuetAudioMixParams master_params;
+        if (master)
+            xa2_fill_voice_params(master, DUET_AUDIO_FMT_S16, 2u, dst_rate, 48000u, &master_params);
+
+        /* Bound per-chunk source frames so upsampling fits inside the 256-frame
+         * stack buffers without exceeding Windows ABI's 4 KiB __chkstk limit. */
+        UINT step_frames = 128u;
+        if (eff_src_rate < dst_rate)
+        {
+            step_frames = (128u * eff_src_rate) / dst_rate;
+            if (step_frames == 0u)
+                step_frames = 1u;
+        }
+
+        short stage_a[256u * 2u];
+        short stage_b[256u * 2u];
+        UINT offset_frames = 0u;
+        while (offset_frames < total_src_frames)
+        {
+            UINT chunk = total_src_frames - offset_frames;
+            if (chunk > step_frames)
+                chunk = step_frames;
+            UINT frames =
+                duet_audio_mix_to_s16_stereo(audio_data + offset_frames * align, chunk, &src_params, stage_a, 256u, 0);
+            short* active_buf = stage_a;
+            if (frames > 0u && submix)
+            {
+                frames = duet_audio_mix_to_s16_stereo(active_buf, frames, &submix_params, stage_b, 256u, 0);
+                active_buf = stage_b;
+            }
+            if (frames > 0u && master)
+            {
+                short* out_buf = (active_buf == stage_a) ? stage_b : stage_a;
+                frames = duet_audio_mix_to_s16_stereo(active_buf, frames, &master_params, out_buf, 256u, 0);
+                active_buf = out_buf;
+            }
+            if (frames > 0u)
+                (void)xa2_audio_write(active_buf, frames * 4u);
+            offset_frames += chunk;
+        }
+        self->samples_played += (unsigned long long)total_src_frames;
     }
     return DX_S_OK;
 }
@@ -289,6 +427,7 @@ static void voice_fill_base_vtbl(void** vtbl, int slots)
     for (int i = 0; i < slots; ++i)
         vtbl[i] = DX_HSTUB;
     vtbl[0] = (void*)voice_GetVoiceDetails;
+    vtbl[1] = (void*)voice_SetOutputVoices;
     vtbl[5] = (void*)voice_GetEffectState;
     vtbl[9] = (void*)voice_GetFilterParameters;
     vtbl[11] = (void*)voice_GetOutputFilterParameters;
@@ -346,6 +485,8 @@ static VoiceImpl* voice_alloc(UINT kind)
     v->kind = kind;
     v->channels = 2u;
     v->sample_rate = 48000u;
+    v->bits_per_sample = 16u;
+    v->format_code = DUET_AUDIO_FMT_S16;
     v->block_align = 4u;
     v->volume = 1.0f;
     v->freq_ratio = 1.0f;
@@ -364,12 +505,6 @@ static VoiceImpl* voice_alloc(UINT kind)
  * ---------------------------------------------------------------- */
 
 #define X2_VTBL_SLOTS 15
-
-typedef struct X2Impl
-{
-    void* const* lpVtbl;
-    ULONG refcount;
-} X2Impl;
 
 static HRESULT x2_QueryInterface(X2Impl* self, REFIID riid, void** out)
 {
@@ -411,11 +546,9 @@ static void x2_UnregisterForCallbacks(X2Impl* self, void* callback)
 static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt, UINT flags, float max_freq,
                                     void* callback, const void* sends, const void* effect_chain)
 {
-    (void)self;
     (void)flags;
     (void)max_freq;
     (void)callback;
-    (void)sends;
     (void)effect_chain;
     if (!voice)
         return DX_E_POINTER;
@@ -425,32 +558,22 @@ static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt,
         *voice = NULL;
         return DX_E_OUTOFMEMORY;
     }
+    v->engine = self;
     if (fmt)
     {
-        /* WAVEFORMATEX: +0 WORD wFormatTag, +2 WORD nChannels,
-         * +4 DWORD nSamplesPerSec, +8 DWORD nAvgBytesPerSec,
-         * +12 WORD nBlockAlign, +14 WORD wBitsPerSample. */
-        const BYTE* wf = (const BYTE*)fmt;
-        WORD ch = *(const WORD*)(wf + 2);
-        DWORD rate = *(const DWORD*)(wf + 4);
-        WORD align = *(const WORD*)(wf + 12);
-        if (ch > 0u && ch <= 8u)
-            v->channels = (UINT)ch;
-        if (rate >= 8000u && rate <= 192000u)
-            v->sample_rate = (UINT)rate;
-        if (align > 0u)
-            v->block_align = (UINT)align;
+        duet_audio_parse_waveformat(fmt, &v->format_code, &v->channels, &v->sample_rate, &v->bits_per_sample,
+                                    &v->block_align);
     }
+    if (sends)
+        (void)voice_SetOutputVoices(v, sends);
     *voice = v;
     return DX_S_OK;
 }
 static HRESULT x2_CreateSubmixVoice(X2Impl* self, void** voice, UINT input_channels, UINT input_sample_rate, UINT flags,
                                     UINT processing_stage, const void* sends, const void* effect_chain)
 {
-    (void)self;
     (void)flags;
     (void)processing_stage;
-    (void)sends;
     (void)effect_chain;
     if (!voice)
         return DX_E_POINTER;
@@ -460,17 +583,19 @@ static HRESULT x2_CreateSubmixVoice(X2Impl* self, void** voice, UINT input_chann
         *voice = NULL;
         return DX_E_OUTOFMEMORY;
     }
+    v->engine = self;
     if (input_channels > 0u && input_channels <= 8u)
         v->channels = input_channels;
     if (input_sample_rate > 0u)
         v->sample_rate = input_sample_rate;
+    if (sends)
+        (void)voice_SetOutputVoices(v, sends);
     *voice = v;
     return DX_S_OK;
 }
 static HRESULT x2_CreateMasteringVoice(X2Impl* self, void** voice, UINT input_channels, UINT input_sample_rate,
                                        UINT flags, const void* device_id, const void* effect_chain, UINT category)
 {
-    (void)self;
     (void)flags;
     (void)device_id;
     (void)effect_chain;
@@ -483,21 +608,26 @@ static HRESULT x2_CreateMasteringVoice(X2Impl* self, void** voice, UINT input_ch
         *voice = NULL;
         return DX_E_OUTOFMEMORY;
     }
+    v->engine = self;
     if (input_channels > 0u && input_channels <= 8u)
         v->channels = input_channels;
     if (input_sample_rate > 0u)
         v->sample_rate = input_sample_rate;
+    if (self)
+        self->mastering_voice = v;
     *voice = v;
     return DX_S_OK;
 }
 static HRESULT x2_StartEngine(X2Impl* self)
 {
-    (void)self;
+    if (self)
+        self->engine_running = 1u;
     return DX_S_OK;
 }
 static void x2_StopEngine(X2Impl* self)
 {
-    (void)self;
+    if (self)
+        self->engine_running = 0u;
 }
 static HRESULT x2_CommitChanges(X2Impl* self, UINT op_set)
 {
@@ -559,6 +689,7 @@ __declspec(dllexport) HRESULT XAudio2Create(void** out, UINT flags, UINT process
     dx_memzero(x, sizeof(*x));
     x->lpVtbl = g_x2_vtbl;
     x->refcount = 1;
+    x->engine_running = 1u;
     *out = x;
     return DX_S_OK;
 }

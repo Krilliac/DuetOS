@@ -72,6 +72,10 @@ struct KMessagePortSnapshot
 using KMessagePortHostCopyWindowHook = void (*)(void* context);
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct KMessagePort
 {
     // MUST be first: HandleTable resolves the object as KObject*.
@@ -91,6 +95,9 @@ struct KMessagePort
     MessageRing ring;
     alignas(16) u8 storage[kMessagePortStorageBytes];
 };
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 
 /// Allocate one port object.  Message bytes use the embedded bounded storage;
 /// no per-message or secondary queue allocation occurs.

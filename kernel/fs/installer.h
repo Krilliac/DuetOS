@@ -58,8 +58,9 @@ struct Volume;
 }
 namespace duetos::fs::boot_slot
 {
+struct GrubRootConfig;
 struct State;
-}
+} // namespace duetos::fs::boot_slot
 
 namespace duetos::fs::installer
 {
@@ -100,8 +101,12 @@ struct Report
     u64 system_last_lba;
     u64 crashdump_first_lba;
     u64 crashdump_last_lba;
-    u32 staged_slot; // boot_slot::Slot (as u32) the embedded kernel ELF was staged into on the
-                     // ESP; 0 (kInvalid) when no kernel was embedded or staging failed.
+    u32 staged_slot;              // boot_slot::Slot (as u32) the embedded kernel ELF was staged into on the
+                                  // ESP; 0 (kInvalid) when no kernel was embedded or staging failed.
+    bool efi_staged;              // true if /EFI/BOOT/BOOTX64.EFI was staged & verified on the ESP.
+    bool slot_a_staged;           // true if /boot/duetos-kernel-a.elf was staged & verified on the ESP.
+    bool slot_b_staged;           // true if /boot/duetos-kernel-b.elf was staged & verified on the ESP.
+    bool duetfs_sentinel_written; // true if /etc/installed was written on a DuetFS system partition.
 };
 
 enum class Status : u32
@@ -121,6 +126,33 @@ enum class Status : u32
 
 const char* StatusName(Status s);
 
+/// Explicit optional boot-artifact payloads for `StageBootArtifacts` /
+/// `InstallWithArtifacts`. Any null/zero payload falls back to the
+/// build-embedded RAMFS blob when `allow_ramfs_fallback` is true.
+struct BootArtifacts
+{
+    const u8* efi_bytes = nullptr;
+    u64 efi_size = 0;
+    const u8* kernel_a_bytes = nullptr;
+    u64 kernel_a_size = 0;
+    const u8* kernel_b_bytes = nullptr;
+    u64 kernel_b_size = 0;
+    const boot_slot::GrubRootConfig* grub_root = nullptr;
+    u64 initial_epoch = 0;
+    bool allow_ramfs_fallback = true;
+};
+
+/// Outcome of `StageBootArtifacts` against an ESP FAT32 volume.
+struct BootStageReport
+{
+    bool efi_staged = false;
+    bool slot_a_staged = false;
+    bool slot_b_staged = false;
+    bool grub_cfg_written = false;
+    bool slot_state_written = false;
+    u32 staged_slot = 0; // boot_slot::Slot as u32 (pending/active staged slot, 0 = none).
+};
+
 /// Run the install pipeline against `block_handle`. Returns
 /// `Status::Ok` and fills `*out_report` on success. On any failure
 /// returns the matching status, leaves `*out_report` untouched, and
@@ -134,6 +166,25 @@ const char* StatusName(Status s);
 /// CRC-checked blocks, encryption / compression / snapshots
 /// available). The ESP is always FAT32 (UEFI-spec-mandated).
 Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report);
+
+/// Like `Install`, allowing explicit kernel/EFI blobs and GRUB root
+/// configuration to be staged onto the ESP instead of relying solely
+/// on `.incbin`-embedded RAMFS blobs. Passing `artifacts == nullptr`
+/// behaves identically to `Install`.
+Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
+                            Report* out_report);
+
+/// Stage-first atomic replacement + byte-for-byte read-back check on a
+/// writable FAT32 volume. Used by both `installer` and `updater` to
+/// atomically stage kernel ELF slot images, `BOOTX64.EFI`, slot-state
+/// metadata, and `grub.cfg`.
+bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* bytes, u64 len);
+
+/// Stage the ESP directory skeleton (`/EFI`, `/EFI/BOOT`, `/boot`,
+/// `/boot/grub`), optional `/EFI/BOOT/BOOTX64.EFI`, A/B kernel slot
+/// images (`/boot/duetos-kernel-{a,b}.elf`), `/boot/duetos-slot.cfg`,
+/// and `/boot/grub/grub.cfg`. Idempotent on already-initialised ESPs.
+bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artifacts, BootStageReport* out_report);
 
 /// Pure-math layout planner — given `disk_sectors`, fills in the
 /// inclusive LBA ranges Install would assign for ESP / system /
@@ -168,13 +219,122 @@ void InstallerSelfTest();
 /// Returns nullptr when no FAT32 volume is registered at all.
 const fat32::Volume* FindBootSlotVolume();
 
+/// Build the sibling staging path `<path>.tmp` into `out[0..out_cap)`.
+/// Rejects null/empty inputs, paths ending with `/`, and buffers too small
+/// to hold `<path>.tmp` plus the NUL terminator.
+inline bool MakeStagingPath(const char* path, char* out, u64 out_cap)
+{
+    if (path == nullptr || out == nullptr || out_cap < 6u)
+    {
+        return false;
+    }
+    u64 len = 0;
+    while (path[len] != '\0')
+    {
+        ++len;
+        if (len + 5u > out_cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    if (len == 0 || path[len - 1u] == '/')
+    {
+        out[0] = '\0';
+        return false;
+    }
+    for (u64 i = 0; i < len; ++i)
+    {
+        out[i] = path[i];
+    }
+    out[len + 0u] = '.';
+    out[len + 1u] = 't';
+    out[len + 2u] = 'm';
+    out[len + 3u] = 'p';
+    out[len + 4u] = '\0';
+    return true;
+}
+
+enum class StageReplaceResult : u8
+{
+    Ok = 0,
+    InvalidArgs = 1,
+    StageWriteFailed = 2,
+    StageVerifyFailed = 3,
+    StageFlushFailed = 4,
+    SwapFailed = 5,
+};
+
+/// Callback table for backend-agnostic stage-first atomic file replacement.
+struct StageReplaceOps
+{
+    bool (*write_stage)(void* ctx, const char* staging_path, const void* buf, u64 len);
+    bool (*verify_stage)(void* ctx, const char* staging_path, const void* buf, u64 len);
+    bool (*flush)(void* ctx);
+    bool (*swap_into_place)(void* ctx, const char* staging_path, const char* target_path);
+    void (*remove_stage)(void* ctx, const char* staging_path);
+};
+
+/// Stage-first atomic replacement state machine:
+///   1. Build sibling `<target_path>.tmp`.
+///   2. Write full payload to staging path.
+///   3. Verify staged size and byte-for-byte contents.
+///   4. Flush staging bytes to durable media.
+///   5. Atomically swap/rename staging path into `target_path` and flush.
+/// On any failure in steps 2-4, cleans up staging via `remove_stage` so the
+/// existing `target_path` is never deleted or left missing.
+inline StageReplaceResult StageFirstAtomicReplace(const StageReplaceOps& ops, void* ctx, const char* target_path,
+                                                  const void* buf, u64 len)
+{
+    if (target_path == nullptr || buf == nullptr || len == 0 || ops.write_stage == nullptr ||
+        ops.verify_stage == nullptr || ops.flush == nullptr || ops.swap_into_place == nullptr ||
+        ops.remove_stage == nullptr)
+    {
+        return StageReplaceResult::InvalidArgs;
+    }
+    char staging[260];
+    if (!MakeStagingPath(target_path, staging, sizeof(staging)))
+    {
+        return StageReplaceResult::InvalidArgs;
+    }
+    if (!ops.write_stage(ctx, staging, buf, len))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::StageWriteFailed;
+    }
+    if (!ops.verify_stage(ctx, staging, buf, len))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::StageVerifyFailed;
+    }
+    if (!ops.flush(ctx))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::StageFlushFailed;
+    }
+    if (!ops.swap_into_place(ctx, staging, target_path))
+    {
+        ops.remove_stage(ctx, staging);
+        return StageReplaceResult::SwapFailed;
+    }
+    (void)ops.flush(ctx);
+    return StageReplaceResult::Ok;
+}
+
 /// Persist `state` to `/boot/duetos-slot.cfg` on `vol` via
-/// `boot_slot::SaveVia` + the FAT32 bounded-write tier (same-size
-/// in-place overwrite, else delete + create), then regenerate
-/// `/boot/grub/grub.cfg` from the same state — when the volume has
-/// a `/boot/grub` directory (i.e. it is an ESP) — so GRUB's
-/// `set default` always tracks the state machine. Flushes the
+/// `boot_slot::SaveVia` + stage-first atomic replacement (write to
+/// `.tmp`, verify read-back + size, flush, promote into place, clean up
+/// staging), then regenerate `/boot/grub/grub.cfg` from the same state
+/// — when the volume has a `/boot/grub` directory (i.e. it is an ESP) —
+/// so GRUB's `set default` always tracks the state machine. Flushes the
 /// volume on success. Returns false on any write failure.
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state);
+
+/// Like `PersistSlotState`, regenerating `/boot/grub/grub.cfg` with the
+/// caller's `GrubRootConfig` (passing `nullptr` uses the default
+/// multi-disk `search --no-floppy --file` fallback with `(hd0,gptN)`
+/// hints).
+bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& state,
+                              const boot_slot::GrubRootConfig* root_cfg);
 
 } // namespace duetos::fs::installer

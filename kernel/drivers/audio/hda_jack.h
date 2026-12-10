@@ -145,6 +145,26 @@ struct HdaPinConfigDefault
     bool jack_detect_override;
 };
 
+/// Freestanding constexpr decoder for a CONFIG_DEFAULT dword (verb 0xF1C).
+/// Always succeeds — invalid configurations land in their respective
+/// `*::Other` / `*::Unknown` enum values. Safe to call in hosted tests
+/// without linking kernel serial/panic symbols.
+inline constexpr HdaPinConfigDefault HdaDecodePinConfigDefaultPure(u32 raw)
+{
+    HdaPinConfigDefault c{};
+    c.raw = raw;
+    c.port_connectivity = static_cast<HdaPortConnectivity>((raw >> 30u) & 0x3u);
+    c.location_gross = static_cast<u8>((raw >> 28u) & 0x3u);
+    c.location_geometric = static_cast<u8>((raw >> 24u) & 0xFu);
+    c.default_device = static_cast<HdaDefaultDevice>((raw >> 20u) & 0xFu);
+    c.connection_type = static_cast<HdaConnectionType>((raw >> 16u) & 0xFu);
+    c.color = static_cast<HdaJackColor>((raw >> 12u) & 0xFu);
+    c.default_association = static_cast<u8>((raw >> 4u) & 0xFu);
+    c.sequence = static_cast<u8>(raw & 0xFu);
+    c.jack_detect_override = ((raw >> 8u) & 0x1u) != 0u;
+    return c;
+}
+
 /// Decode a CONFIG_DEFAULT dword. The dword is the verb response
 /// from `GET_CONFIG_DEFAULT` (0xF1C). Always succeeds — invalid
 /// configurations land in their respective `*::Other` / `*::Unknown`
@@ -153,7 +173,7 @@ HdaPinConfigDefault HdaDecodePinConfigDefault(u32 raw);
 
 /// True iff the bit-31 jack-presence flag is set in a
 /// `GET_PIN_SENSE` response.
-inline bool HdaJackPresent(u32 pin_sense_response)
+inline constexpr bool HdaJackPresent(u32 pin_sense_response)
 {
     return (pin_sense_response & kHdaPinSensePresentBit) != 0;
 }

@@ -74,19 +74,23 @@ bool SectionCreate(core::ResourceDomainKey domain, u64 size_bytes, u32 page_prot
 bool SectionRetain(SectionKey key);
 void SectionRelease(SectionKey key);
 
-// Snapshot whether an exact view protection is supported and is a subset of
-// the immutable maximum stored by SectionCreate. Callers may use this to
-// return an ingress error before reserving process/view state; the map API
-// repeats the check transactionally and remains authoritative.
+// Snapshot whether an exact view protection is supported, is a subset of the
+// immutable maximum stored by SectionCreate, and complies with this section
+// generation's sticky W^X history. Callers may use this to return an ingress
+// error before reserving process/view state; the map API repeats the check
+// transactionally under the per-slot map mutex and remains authoritative.
 bool SectionViewProtectionIsCompatible(SectionKey key, u32 view_protect);
 
 // Atomically map the full frame vector and adopt one view reference on
 // success. Failure leaves neither PTEs nor a reference behind. Unknown,
-// copy-on-write, writable+executable, and maximum-exceeding protections fail.
+// copy-on-write, writable+executable, maximum-exceeding, and sticky-W^X
+// conflicting protections fail. Subsequent read-only views of a section with
+// writable history inherit `kPageUserEverWritable` on their leaf PTEs.
 bool SectionMapAndRetainView(SectionKey key, mm::AddressSpace* target_as, u64 base_va, u32 view_protect);
 
 // Atomically unmap the exact expected frame vector and release the view
-// reference on success. A stale key or PTE mismatch leaves both intact.
+// reference on success. A stale key, out-of-range VA, zero active-view count,
+// or PTE mismatch leaves both mappings and references intact.
 bool SectionUnmapAndReleaseView(SectionKey key, mm::AddressSpace* target_as, u64 base_va);
 
 // Page-rounded size of the exact live generation, or zero for a stale key.

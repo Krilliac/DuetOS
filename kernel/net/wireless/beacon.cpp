@@ -162,8 +162,17 @@ void ParseRsnIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
     p->rsn_akm_count = akm_recorded;
     for (u8 i = 0; i < akm_recorded; ++i)
         p->rsn_akm_suites[i] = akm_buf[i];
-    if (off + 2 <= ie_len)
-        p->rsn_capabilities = ReadLe16(ie_payload, off);
+    p->rsn_capabilities = (off + 2 <= ie_len) ? ReadLe16(ie_payload, off) : static_cast<u16>(0);
+    // Keep the element byte-exact for the 4-way message 3 comparison.
+    p->rsn_ie_raw_overflow =
+        !BeaconCaptureRawElement(kIeRsn, ie_payload, ie_len, p->rsn_ie_raw, kRsnIeCaptureMaxBytes, &p->rsn_ie_raw_len);
+}
+
+void ParseRsnxe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
+{
+    p->rsnxe_present = true;
+    p->rsnxe_raw_overflow =
+        !BeaconCaptureRawElement(kIeRsnx, ie_payload, ie_len, p->rsnxe_raw, kRsnxeCaptureMaxBytes, &p->rsnxe_raw_len);
 }
 
 void ParseRatesIe(const u8* ie_payload, u8 ie_len, BeaconParsed* p)
@@ -297,6 +306,9 @@ const char* WirelessSecurityName(WirelessSecurity s)
             break;
         case kIeRsn:
             ParseRsnIe(payload, len, parsed);
+            break;
+        case kIeRsnx:
+            ParseRsnxe(payload, len, parsed);
             break;
         case kIeVendorSpecific:
             ParseVendorIe(payload, len, parsed);
@@ -562,10 +574,19 @@ void BeaconSelfTest()
         rsn3[ro++] = 0x00;
         rsn3[ro++] = 0x00;
         so = AppendIe(sae, so, kIeRsn, rsn3, static_cast<u8>(ro));
+        const u8 rsnxe_body[1] = {0x20}; // SAE hash-to-element bit
+        so = AppendIe(sae, so, kIeRsnx, rsnxe_body, 1);
         BeaconParsed p{};
         auto r5 = BeaconParse(sae, so, &p);
         KASSERT(r5.has_value(), "net/wireless/beacon", "beacon selftest sae parse error");
         KASSERT(p.security == WirelessSecurity::Wpa3, "net/wireless/beacon", "beacon selftest SAE should derive Wpa3");
+        KASSERT(BeaconOffersAkm(p, kAkmSae) && !BeaconOffersAkm(p, kAkmPsk), "net/wireless/beacon",
+                "beacon selftest SAE AKM list wrong");
+        KASSERT(p.rsn_ie_raw_len == 2u + ro && p.rsn_ie_raw[0] == kIeRsn && p.rsn_ie_raw[1] == ro &&
+                    !p.rsn_ie_raw_overflow,
+                "net/wireless/beacon", "beacon selftest raw RSN element not captured");
+        KASSERT(p.rsnxe_present && p.rsnxe_raw_len == 3u && p.rsnxe_raw[0] == kIeRsnx && p.rsnxe_raw[2] == 0x20u,
+                "net/wireless/beacon", "beacon selftest raw RSNXE not captured");
     }
 
     arch::SerialWrite("[80211] beacon selftest pass\n");

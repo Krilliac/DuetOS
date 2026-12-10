@@ -144,10 +144,16 @@ __declspec(dllexport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle)
  *   - anything else → FALSE. No "dump it to stdout anyway" fallback:
  *     that masks stale-handle bugs in the caller.
  *
- * GAP: lpOverlapped is not honoured — the 32-bit set has no IOCP
- * surface, so an overlapped write would silently behave
- * synchronously at the current cursor. Rejected rather than faked;
- * see the matching note in kernel32_32_fs.c::ReadFile. */
+ * lpOverlapped on a kernel file handle completes synchronously at
+ * OVERLAPPED.Offset through the positional SYS_FILE_WRITE_AT (no
+ * per-handle lock, cursor untouched; see kernel32_32_fs.c::ReadFile for
+ * the contract). Offset 0xFFFFFFFF:0xFFFFFFFF (FILE_WRITE_TO_END_OF_FILE)
+ * is not a position: it writes at the cursor like a plain write. */
+extern int Duet32OverlappedBegin(void* ov, unsigned* off_lo, unsigned* off_hi);
+extern void Duet32OverlappedComplete(void* ov, unsigned status, unsigned bytes);
+extern void Duet32OverlappedPostFile(unsigned h, void* ov, unsigned bytes);
+extern void Duet32FileIoLock(unsigned h);
+extern void Duet32FileIoUnlock(unsigned h);
 __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD n, DWORD* lpWritten, void* lpOverlapped)
 {
     const unsigned h_low = (unsigned)(unsigned long)h;
@@ -156,13 +162,36 @@ __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD 
 
     if (Duet32IsFileHandle(h))
     {
+        unsigned off_lo = 0u;
+        unsigned off_hi = 0u;
         if (lpOverlapped != (void*)0)
-            return 0;
-        const int frv = duet_syscall3(43 /* SYS_FILE_WRITE */, h_low, (unsigned)(unsigned long)buf, n);
+            (void)Duet32OverlappedBegin(lpOverlapped, &off_lo, &off_hi);
+        int frv;
+        if (lpOverlapped != (void*)0 && (off_lo & off_hi) != 0xFFFFFFFFu)
+        {
+            /* Positional: no cursor, so no per-handle lock. */
+            frv = duet_syscall5(243 /* SYS_FILE_WRITE_AT */, h_low, (unsigned)(unsigned long)buf, n, off_lo, off_hi);
+        }
+        else
+        {
+            /* Cursor write under the handle's lock (kernel32_32_fileio.h). */
+            Duet32FileIoLock(h_low);
+            frv = duet_syscall3(43 /* SYS_FILE_WRITE */, h_low, (unsigned)(unsigned long)buf, n);
+            Duet32FileIoUnlock(h_low);
+        }
         if (frv < 0)
+        {
+            if (lpOverlapped != (void*)0)
+                Duet32OverlappedComplete(lpOverlapped, 0xC0000001u /* STATUS_UNSUCCESSFUL */, 0u);
             return 0;
+        }
         if (lpWritten != (DWORD*)0)
             *lpWritten = (DWORD)frv;
+        if (lpOverlapped != (void*)0)
+        {
+            Duet32OverlappedComplete(lpOverlapped, 0u, (unsigned)frv);
+            Duet32OverlappedPostFile(h_low, lpOverlapped, (unsigned)frv);
+        }
         return 1;
     }
 
@@ -371,8 +400,22 @@ __declspec(dllexport) HANDLE __stdcall GetProcessHeap(void)
     return (HANDLE)DUET32_PROCESS_HEAP_VA;
 }
 
+/* Growable private heaps (HeapCreate with dwMaximumSize == 0) are served
+ * in user mode by kernel32_32_heap.c; every other handle goes to HEAPEX. */
+struct K32Heap;
+extern struct K32Heap* k32_32_uheap_find(HANDLE h);
+extern HANDLE k32_32_uheap_create(DWORD options, unsigned initial);
+extern void* k32_32_uheap_alloc(struct K32Heap* h, DWORD flags, unsigned bytes);
+extern BOOL k32_32_uheap_free(struct K32Heap* h, DWORD flags, void* p);
+extern unsigned k32_32_uheap_size(struct K32Heap* h, DWORD flags, const void* p);
+extern void* k32_32_uheap_realloc(struct K32Heap* h, DWORD flags, void* p, unsigned bytes);
+extern BOOL k32_32_uheap_destroy(struct K32Heap* h);
+
 __declspec(dllexport) void* __stdcall HeapAlloc(HANDLE hHeap, DWORD dwFlags, unsigned dwBytes)
 {
+    struct K32Heap* uh = k32_32_uheap_find(hHeap);
+    if (uh != (struct K32Heap*)0)
+        return k32_32_uheap_alloc(uh, dwFlags, dwBytes);
     const unsigned rv = (unsigned)duet_syscall2(194 /* SYS_HEAPEX_ALLOC */, (unsigned)(unsigned long)hHeap, dwBytes);
     /* HEAP_ZERO_MEMORY is honoured in the DLL, as on 64-bit — the
      * kernel hands back uninitialised heap bytes. */
@@ -387,7 +430,9 @@ __declspec(dllexport) void* __stdcall HeapAlloc(HANDLE hHeap, DWORD dwFlags, uns
 
 __declspec(dllexport) BOOL __stdcall HeapFree(HANDLE hHeap, DWORD dwFlags, void* lpMem)
 {
-    (void)dwFlags;
+    struct K32Heap* uh = k32_32_uheap_find(hHeap);
+    if (uh != (struct K32Heap*)0)
+        return k32_32_uheap_free(uh, dwFlags, lpMem);
     /* Win32 treats HeapFree(NULL) as success; the kernel would
      * reject it as a bad pointer. Same guard as the 64-bit sibling. */
     if (lpMem == (void*)0)
@@ -398,7 +443,9 @@ __declspec(dllexport) BOOL __stdcall HeapFree(HANDLE hHeap, DWORD dwFlags, void*
 
 __declspec(dllexport) unsigned __stdcall HeapSize(HANDLE hHeap, DWORD dwFlags, const void* lpMem)
 {
-    (void)dwFlags;
+    struct K32Heap* uh = k32_32_uheap_find(hHeap);
+    if (uh != (struct K32Heap*)0)
+        return k32_32_uheap_size(uh, dwFlags, lpMem);
     if (lpMem == (const void*)0)
         return 0;
     return (unsigned)duet_syscall2(196 /* SYS_HEAPEX_SIZE */, (unsigned)(unsigned long)hHeap,
@@ -414,6 +461,9 @@ __declspec(dllexport) unsigned __stdcall HeapSize(HANDLE hHeap, DWORD dwFlags, c
  * lost the caller's data. HEAPEX_REALLOC has been available all along. */
 __declspec(dllexport) void* __stdcall HeapReAlloc(HANDLE hHeap, DWORD dwFlags, void* lpMem, unsigned dwBytes)
 {
+    struct K32Heap* uh = k32_32_uheap_find(hHeap);
+    if (uh != (struct K32Heap*)0)
+        return k32_32_uheap_realloc(uh, dwFlags, lpMem, dwBytes);
     const unsigned rv = (unsigned)duet_syscall3(197 /* SYS_HEAPEX_REALLOC */, (unsigned)(unsigned long)hHeap,
                                                 (unsigned)(unsigned long)lpMem, dwBytes);
     if (rv != 0 && (dwFlags & HEAP_ZERO_MEMORY) != 0 && lpMem == (void*)0)
@@ -552,18 +602,20 @@ __declspec(dllexport) BOOL __stdcall IsProcessorFeaturePresent(DWORD ProcessorFe
     return 0;
 }
 
+#define DUET32_UEF_SLOT_OFF 0x600u
+
 typedef long(__stdcall* PTOP_LEVEL_EXCEPTION_FILTER32)(void*);
 
 __declspec(dllexport) void* __stdcall SetUnhandledExceptionFilter(void* filter)
 {
-    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + 0x600u);
+    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + DUET32_UEF_SLOT_OFF);
     unsigned prev = __atomic_exchange_n(slot, (unsigned)(unsigned long)filter, __ATOMIC_SEQ_CST);
     return (void*)(unsigned long)prev;
 }
 
 __declspec(dllexport) long __stdcall UnhandledExceptionFilter(void* info)
 {
-    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + 0x600u);
+    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + DUET32_UEF_SLOT_OFF);
     unsigned cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (cur != 0u)
     {
@@ -772,34 +824,66 @@ __declspec(dllexport) BOOL __stdcall GetCPInfo(UINT CodePage, DUETOS_CPINFO32* l
  * Heap creation / teardown
  * ------------------------------------------------------------------ */
 
-/* HeapCreate — the static CRT creates its main heap here and then
+/* HeapCreate - the static CRT creates its main heap here and then
  * routes every subsequent HeapAlloc/HeapFree through the returned
- * handle. We alias it to the per-process heap: the CRT's "private"
- * heap IS the process heap. Returning NULL would send the CRT down
- * its abort path.
+ * handle. Returning NULL would send the CRT down its abort path.
  *
- * GAP: no private arena — a HeapDestroy on this handle cannot
- * actually reclaim the CRT's allocations because they live in the
- * shared process heap, and two HeapCreate callers share one arena
- * rather than being isolated. SYS_HEAPEX_CREATE (192) exists and
- * would give a real secondary heap; wiring it is a follow-on slice
- * because it also needs HeapDestroy (193) and the CRT's teardown
- * ordering checked. The handle value matters either way — it must be
- * one Win32HeapResolveHandle accepts, which the previous 0x12340000
- * sentinel was not. */
+ * A heap with a finite dwMaximumSize gets a real private arena from
+ * SYS_HEAPEX_CREATE (192): sized from dwMaximumSize (clamped by the
+ * kernel to its 1 MiB / 256-page slot) so allocations are isolated and
+ * HeapDestroy (193) reclaims them. A growable heap (dwMaximumSize == 0,
+ * which is what the static CRT's main heap asks for) is a user-mode
+ * segment heap over VirtualAlloc (kernel32_32_heap.c /
+ * kernel32_32_uheap.h): isolated, reclaimed by HeapDestroy, honouring
+ * HEAP_NO_SERIALIZE / HEAP_GENERATE_EXCEPTIONS /
+ * HEAP_CREATE_ENABLE_EXECUTE. Only when that cannot be created (all
+ * registry slots taken, or no memory for the first segment) does it
+ * fall back to aliasing the process heap, the handle every HEAPEX call
+ * accepts. */
 __declspec(dllexport) HANDLE __stdcall HeapCreate(DWORD flOptions, unsigned dwInitialSize, unsigned dwMaximumSize)
 {
-    (void)flOptions;
-    (void)dwInitialSize;
-    (void)dwMaximumSize;
-    return (HANDLE)DUET32_PROCESS_HEAP_VA; /* alias of GetProcessHeap */
+    if (dwMaximumSize != 0)
+    {
+        if (dwInitialSize > dwMaximumSize)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return (HANDLE)0;
+        }
+        /* Page count of the maximum, rounded up without overflow. */
+        unsigned pages = (dwMaximumSize >> 12) + ((dwMaximumSize & 0xFFFu) != 0 ? 1u : 0u);
+        if (pages == 0)
+            pages = 1;
+        const unsigned rv = (unsigned)duet_syscall1(192 /* SYS_HEAPEX_CREATE */, pages);
+        if (rv == 0)
+        {
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return (HANDLE)0;
+        }
+        return (HANDLE)(unsigned long)rv;
+    }
+    const HANDLE uh = k32_32_uheap_create(flOptions, dwInitialSize);
+    if (uh != (HANDLE)0)
+        return uh;
+    return (HANDLE)DUET32_PROCESS_HEAP_VA; /* fallback: alias of GetProcessHeap */
 }
 
-/* HeapDestroy — the per-process heap is never torn down; succeed.
- * Only reached on the CRT's error/teardown path. */
+/* HeapDestroy - the process heap (and the growable-heap alias of it) is
+ * never torn down; succeed. A private arena from HeapCreate is released
+ * through SYS_HEAPEX_DESTROY; an unknown handle fails with
+ * ERROR_INVALID_HANDLE. */
 __declspec(dllexport) BOOL __stdcall HeapDestroy(HANDLE hHeap)
 {
-    (void)hHeap;
+    const unsigned h = (unsigned)(unsigned long)hHeap;
+    if (h == DUET32_PROCESS_HEAP_VA || h == 0)
+        return 1;
+    struct K32Heap* uh = k32_32_uheap_find(hHeap);
+    if (uh != (struct K32Heap*)0)
+        return k32_32_uheap_destroy(uh);
+    if (duet_syscall1(193 /* SYS_HEAPEX_DESTROY */, h) == 0)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     return 1;
 }
 
@@ -807,17 +891,9 @@ __declspec(dllexport) BOOL __stdcall HeapDestroy(HANDLE hHeap)
  * Environment / module path
  * ------------------------------------------------------------------ */
 
-/* GetEnvironmentVariableA — v0 has no per-process environment table,
- * so every variable reports "not found". The CRT's getenv tolerates a
- * 0 (variable absent) return. */
-// STUB: empty environment — every variable reports not-found.
-__declspec(dllexport) DWORD __stdcall GetEnvironmentVariableA(const char* lpName, char* lpBuffer, DWORD nSize)
-{
-    (void)lpName;
-    (void)lpBuffer;
-    (void)nSize;
-    return 0;
-}
+/* The environment-variable / environment-block exports (Get / Set /
+ * Expand / GetEnvironmentStrings / Free) live in kernel32_32_env.c,
+ * backed by the per-process table in kernel32_32_envtable.h. */
 
 /* GetModuleFileNameA — read the real module name populated in
  * kProcEnvVa+0x40 (prepending "X:\\" when it has no drive prefix),
@@ -866,26 +942,120 @@ typedef struct
     DWORD Type;
 } DUETOS_MBI32;
 
-/* VirtualQuery — fill a MEMORY_BASIC_INFORMATION for the queried
- * address. v0 reports a synthetic single committed page, mirroring the
- * 64-bit kernel32 VirtualQuery: enough for callers that probe a
- * region's state. */
-// GAP: synthetic region info (single committed page), not backed by the
-// kernel's region ledger — AllocationBase is the page-aligned query
-// address, not the true allocation/module base; revisit with a
-// region-query syscall if a guest relies on the real base.
+_Static_assert(sizeof(DUETOS_MBI32) == 28u, "i386 MEMORY_BASIC_INFORMATION must be 28 bytes");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, BaseAddress) == 0u, "BaseAddress@0");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, AllocationBase) == 4u, "AllocationBase@4");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, AllocationProtect) == 8u, "AllocationProtect@8");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, RegionSize) == 12u, "RegionSize@12");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, State) == 16u, "State@16");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, Protect) == 20u, "Protect@20");
+_Static_assert(__builtin_offsetof(DUETOS_MBI32, Type) == 24u, "Type@24");
+
+/* 48-byte wire layout written by SYS_PROCESS_VM_QUERY (134). */
+typedef struct
+{
+    unsigned long long BaseAddress;
+    unsigned long long AllocationBase;
+    DWORD AllocationProtect;
+    DWORD _pad0;
+    unsigned long long RegionSize;
+    DWORD State;
+    DWORD Protect;
+    DWORD Type;
+    DWORD _pad1;
+} DUETOS_MBI64_WIRE;
+
+_Static_assert(sizeof(DUETOS_MBI64_WIRE) == 48u, "SYS_PROCESS_VM_QUERY wire struct must be 48 bytes");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, BaseAddress) == 0u, "wire BaseAddress@0");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, AllocationBase) == 8u, "wire AllocationBase@8");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, AllocationProtect) == 16u, "wire AllocationProtect@16");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, RegionSize) == 24u, "wire RegionSize@24");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, State) == 32u, "wire State@32");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, Protect) == 36u, "wire Protect@36");
+_Static_assert(__builtin_offsetof(DUETOS_MBI64_WIRE, Type) == 40u, "wire Type@40");
+
+#define DUET32_MEM_FREE 0x00010000u
+#define DUET32_PAGE_NOACCESS 0x00000001u
+#define DUET32_VM_USER_LIMIT 0x80000000u
+#define DUET32_VQ_COALESCE_COMMIT_PAGES 64u
+#define DUET32_VQ_COALESCE_FREE_PAGES 16u
+
+static void k32_32_zero_mbi_wire(DUETOS_MBI64_WIRE* wire)
+{
+    unsigned char* z = (unsigned char*)wire;
+    for (unsigned i = 0; i < sizeof(*wire); ++i)
+        z[i] = 0;
+}
+
+/* VirtualQuery — query the calling process's real page-table mapping
+ * state via SYS_PROCESS_VM_QUERY (134) with the self pseudo-handle
+ * (0xFFFFFFFF), unpacking the 48-byte kernel wire struct into the
+ * 28-byte i386 MEMORY_BASIC_INFORMATION, normalising MEM_FREE fields
+ * per Win32 contract, and coalescing contiguous identically-attributed
+ * pages forward within a bounded probe cap. */
 __declspec(dllexport) unsigned __stdcall VirtualQuery(const void* lpAddress, DUETOS_MBI32* lpBuffer, unsigned dwLength)
 {
     if (lpBuffer == (DUETOS_MBI32*)0 || dwLength < sizeof(*lpBuffer))
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
-    void* base = (void*)((unsigned long)lpAddress & ~0xFFFUL);
-    lpBuffer->BaseAddress = base;
-    lpBuffer->AllocationBase = base;
-    lpBuffer->AllocationProtect = 0x04; /* PAGE_READWRITE */
-    lpBuffer->RegionSize = 0x1000;
-    lpBuffer->State = 0x1000; /* MEM_COMMIT */
-    lpBuffer->Protect = 0x04; /* PAGE_READWRITE */
-    lpBuffer->Type = 0x20000; /* MEM_PRIVATE */
+    }
+    DUETOS_MBI64_WIRE wire;
+    k32_32_zero_mbi_wire(&wire);
+    const int st = duet_syscall3(134 /* SYS_PROCESS_VM_QUERY */, 0xFFFFFFFFu, (unsigned)(unsigned long)lpAddress,
+                                 (unsigned)(unsigned long)&wire);
+    if (st != 0)
+    {
+        SetLastError(((unsigned)st == 0xC0000005u) ? 998u /* ERROR_NOACCESS */ : 87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+
+    const unsigned base_va = (unsigned)wire.BaseAddress;
+    unsigned region_size = (wire.RegionSize > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)wire.RegionSize;
+    const DWORD state = wire.State;
+    const DWORD prot = (state == DUET32_MEM_FREE) ? DUET32_PAGE_NOACCESS : wire.Protect;
+    const DWORD alloc_prot = (state == DUET32_MEM_FREE) ? 0u : wire.AllocationProtect;
+    const DWORD type = (state == DUET32_MEM_FREE) ? 0u : wire.Type;
+
+    /* Coalesce contiguous forward pages with matching (State, Protect, Type)
+     * so multi-page VirtualAlloc regions report their full contiguous span. */
+    const unsigned max_extra_pages =
+        (state == DUET32_MEM_FREE) ? DUET32_VQ_COALESCE_FREE_PAGES : DUET32_VQ_COALESCE_COMMIT_PAGES;
+    if (region_size != 0u && base_va < DUET32_VM_USER_LIMIT)
+    {
+        unsigned probed = 1u;
+        while (probed < max_extra_pages)
+        {
+            const unsigned next_va = base_va + region_size;
+            if (next_va <= base_va || next_va >= DUET32_VM_USER_LIMIT)
+                break;
+            DUETOS_MBI64_WIRE next_wire;
+            k32_32_zero_mbi_wire(&next_wire);
+            if (duet_syscall3(134 /* SYS_PROCESS_VM_QUERY */, 0xFFFFFFFFu, next_va,
+                              (unsigned)(unsigned long)&next_wire) != 0)
+                break;
+            const DWORD next_state = next_wire.State;
+            const DWORD next_prot = (next_state == DUET32_MEM_FREE) ? DUET32_PAGE_NOACCESS : next_wire.Protect;
+            const DWORD next_type = (next_state == DUET32_MEM_FREE) ? 0u : next_wire.Type;
+            const unsigned next_sz =
+                (next_wire.RegionSize > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (unsigned)next_wire.RegionSize;
+            if (next_state != state || next_prot != prot || next_type != type || next_sz == 0u)
+                break;
+            if (next_sz > DUET32_VM_USER_LIMIT - next_va)
+                break;
+            region_size += next_sz;
+            ++probed;
+        }
+    }
+
+    lpBuffer->BaseAddress = (void*)(unsigned long)base_va;
+    lpBuffer->AllocationBase =
+        (state == DUET32_MEM_FREE) ? (void*)0 : (void*)(unsigned long)(unsigned)wire.AllocationBase;
+    lpBuffer->AllocationProtect = alloc_prot;
+    lpBuffer->RegionSize = region_size;
+    lpBuffer->State = state;
+    lpBuffer->Protect = prot;
+    lpBuffer->Type = type;
     return sizeof(*lpBuffer);
 }
 

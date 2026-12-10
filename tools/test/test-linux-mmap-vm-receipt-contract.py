@@ -245,7 +245,7 @@ int visible = 7;
             self.replace,
             "DetachUserPageByIndexLocked",
             "TlbShootdownAddr",
-            "FreeFrame",
+            "RetireOwnedFrame",
             "reservation_token = 0",
             "--as->reservation_count",
             "return true",
@@ -258,7 +258,7 @@ int visible = 7;
             "AddressSpaceMutationGuard mutation(*as)",
             "RangeOverlapsReservation(as, virt, virt + kPageSize)",
             "WalkToPteIn",
-            "*pte =",
+            "__atomic_compare_exchange_n(pte",
         )
 
 

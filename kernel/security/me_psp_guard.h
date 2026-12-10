@@ -159,6 +159,208 @@ void MePspGuardActivate();
 /// overlapped a fenced range. Resets to 0 only by `MePspGuardInit`.
 u64 MePspGuardRefusalCount();
 
+// ---------------------------------------------------------------------------
+// Wave 25: Read-Only Hardware Posture Decoders (Intel CSME & AMD PSP/ASP).
+// Strictly read-only value decoders over caller-supplied register snapshots —
+// ZERO PCI configuration writes and ZERO MMIO writes.
+// ---------------------------------------------------------------------------
+
+// Intel CSME HECI1 PCI config space offsets (read-only observation).
+inline constexpr u8 kCsmePciRegHfsts1 = 0x40u;
+inline constexpr u8 kCsmePciRegHfsts2 = 0x48u;
+
+// Intel CSME HFSTS1 bitfields, LSB-first. Source: coreboot
+// src/soc/intel/skylake/include/soc/me.h `union me_hfsts1`:
+//   working_state 0-3, mfg_mode 4, fpt_bad 5, operation_state 6-8,
+//   fw_init_complete 9, ft_bup_ld_flr 10, update_in_progress 11,
+//   error_code 12-15, operation_mode 16-19, reserved 20-23,
+//   boot_options_present 24, reserved 25-29, d3_support_valid 30,
+//   d0i3_support_valid 31.
+inline constexpr u32 kHfsts1WorkingStateMask = 0x0000000Fu;
+inline constexpr u32 kHfsts1ManufacturingMode = 1u << 4u;
+inline constexpr u32 kHfsts1FptBad = 1u << 5u;
+inline constexpr u32 kHfsts1OpStateShift = 6u;
+inline constexpr u32 kHfsts1OpStateMask = 0x7u << kHfsts1OpStateShift;
+inline constexpr u32 kHfsts1FwInitComplete = 1u << 9u;
+inline constexpr u32 kHfsts1BupLoadFailure = 1u << 10u;
+inline constexpr u32 kHfsts1FwUpdateInProgress = 1u << 11u;
+inline constexpr u32 kHfsts1ErrorCodeShift = 12u;
+inline constexpr u32 kHfsts1ErrorCodeMask = 0xFu << kHfsts1ErrorCodeShift;
+inline constexpr u32 kHfsts1OpModeShift = 16u;
+inline constexpr u32 kHfsts1OpModeMask = 0xFu << kHfsts1OpModeShift;
+inline constexpr u32 kHfsts1BootOptionsPresent = 1u << 24u;
+inline constexpr u32 kHfsts1D3SupportValid = 1u << 30u;
+inline constexpr u32 kHfsts1D0i3SupportValid = 1u << 31u;
+
+// Intel CSME HFSTS1 Current Working State values.
+inline constexpr u8 kCsmeWorkStateReset = 0u;
+inline constexpr u8 kCsmeWorkStateInit = 1u;
+inline constexpr u8 kCsmeWorkStateRecovery = 2u;
+inline constexpr u8 kCsmeWorkStateDisabled = 4u;
+inline constexpr u8 kCsmeWorkStateNormal = 5u;
+
+// Intel CSME HFSTS1 Operation Mode values.
+inline constexpr u8 kCsmeRawOpModeNormal = 0u;
+inline constexpr u8 kCsmeRawOpModeDebug = 2u;
+inline constexpr u8 kCsmeRawOpModeSoftTempDisable = 3u; // HAP / AltMeDisable
+inline constexpr u8 kCsmeRawOpModeSecOverrideJumper = 4u;
+inline constexpr u8 kCsmeRawOpModeSecOverrideMei = 5u;
+inline constexpr u8 kCsmeRawOpModeEnhancedDebug = 6u;
+inline constexpr u8 kCsmeRawOpModeHapAltDisable = 7u;
+
+// Intel CSME HFSTS2 bitfields, LSB-first. Source: coreboot
+// src/soc/intel/skylake/include/soc/me.h `union me_hfsts2`:
+//   reserved 0-3, cpu_replaced_sts 4, reserved 5-7, cpu_replaced_valid 8,
+//   low_power_state 9, reserved 10-15, current_state 16-23,
+//   current_pmevent 24-27, progress_code 28-31.
+// Reserved bits are not decoded; no recovery / power-gating flag exists in
+// this register, so none is derived from it.
+inline constexpr u32 kHfsts2CpuReplacedSts = 1u << 4u;
+inline constexpr u32 kHfsts2CpuReplacedValid = 1u << 8u;
+inline constexpr u32 kHfsts2LowPowerState = 1u << 9u;
+inline constexpr u32 kHfsts2CurrentStateShift = 16u;
+inline constexpr u32 kHfsts2CurrentStateMask = 0xFFu << kHfsts2CurrentStateShift;
+inline constexpr u32 kHfsts2CurrentPmEventShift = 24u;
+inline constexpr u32 kHfsts2CurrentPmEventMask = 0xFu << kHfsts2CurrentPmEventShift;
+inline constexpr u32 kHfsts2ProgressCodeShift = 28u;
+inline constexpr u32 kHfsts2ProgressCodeMask = 0xFu << kHfsts2ProgressCodeShift;
+
+enum class CsmeOperationMode : u8
+{
+    Unavailable = 0,
+    Normal = 1,
+    HapDisabled = 2,
+    Recovery = 3,
+    Manufacturing = 4,
+    Debug = 5,
+    SecurityOverride = 6,
+    Unknown = 7,
+};
+
+const char* CsmeOperationModeName(CsmeOperationMode mode);
+
+/// Decoded read-only Intel CSME hardware posture from HFSTS1 + HFSTS2.
+struct CsmeHardwarePosture
+{
+    bool valid;
+    u32 raw_hfsts1;
+    u32 raw_hfsts2;
+    u8 working_state;
+    u8 raw_operation_mode;
+    u8 error_code;
+    CsmeOperationMode mode;
+    bool fw_init_complete;
+    bool manufacturing_mode;
+    bool flash_descriptor_override;
+    bool fpt_bad;
+    bool bup_load_failure;
+    bool update_in_progress;
+    bool boot_options_present;
+    // HFSTS2 fields; only meaningful when `hfsts2_valid` (HFSTS2 read was not
+    // the all-1s value of an unbacked config read).
+    bool hfsts2_valid;
+    bool cpu_replaced;    // cpu_replaced_sts AND cpu_replaced_valid
+    bool low_power_state; // HFSTS2 bit 9
+    u8 current_state;     // HFSTS2 bits 16-23 (raw)
+    u8 current_pmevent;   // HFSTS2 bits 24-27 (raw)
+    u8 progress_code;     // HFSTS2 bits 28-31 (raw)
+};
+
+/// Pure read-only decoder for Intel CSME HFSTS1 (PCI 0x40) and HFSTS2 (PCI 0x48).
+/// Fails closed (`valid = false`, `mode = Unavailable`) on unbacked all-0xFF /
+/// all-0x00 PCI reads. Performs ZERO PCI config writes.
+CsmeHardwarePosture DecodeIntelCsmePosture(u32 hfsts1, u32 hfsts2);
+
+// AMD PSP capability register bits, LSB-first. Source: Linux
+// drivers/crypto/ccp/psp-dev.h `union psp_cap_register`:
+//   sev 0, tee 1, dbc_thru_ext 2, sfs 3, security_reporting 7, fused_part 8,
+//   boot_integrity 9, debug_lock_on 10, tsme_status 13,
+//   anti_rollback_status 15, rpmc_production_enabled 16,
+//   rpmc_spirom_available 17, hsp_tpm_available 18, rom_armor_enforced 19.
+// Bits 8 and up are only meaningful when security_reporting (bit 7) is set;
+// otherwise they decode as `PspSecurityBit::Unknown`.
+inline constexpr u32 kPspCapSev = 1u << 0u;
+inline constexpr u32 kPspCapTee = 1u << 1u;
+inline constexpr u32 kPspCapDbcThruExt = 1u << 2u;
+inline constexpr u32 kPspCapSfs = 1u << 3u;
+inline constexpr u32 kPspCapSecurityReporting = 1u << 7u;
+inline constexpr u32 kPspCapFusedPart = 1u << 8u;
+inline constexpr u32 kPspCapBootIntegrity = 1u << 9u;
+inline constexpr u32 kPspCapDebugLockOn = 1u << 10u;
+inline constexpr u32 kPspCapTsmeStatus = 1u << 13u;
+inline constexpr u32 kPspCapAntiRollbackStatus = 1u << 15u;
+inline constexpr u32 kPspCapRpmcProductionEnabled = 1u << 16u;
+inline constexpr u32 kPspCapRpmcSpiromAvailable = 1u << 17u;
+inline constexpr u32 kPspCapHspTpmAvailable = 1u << 18u;
+inline constexpr u32 kPspCapRomArmorEnforced = 1u << 19u;
+
+// AMD64 CPUID Fn8000_001F EAX memory encryption capability bits.
+inline constexpr u32 kAmdCpuid8000001fSme = 1u << 0u;
+inline constexpr u32 kAmdCpuid8000001fSev = 1u << 1u;
+inline constexpr u32 kAmdCpuid8000001fPageFlushMsr = 1u << 2u;
+inline constexpr u32 kAmdCpuid8000001fSevEs = 1u << 3u;
+inline constexpr u32 kAmdCpuid8000001fSevSnp = 1u << 4u;
+
+enum class AmdPspMode : u8
+{
+    Unavailable = 0,         // capability register unbacked (all-0s / all-1s)
+    SecurityReporting = 1,   // readable, security_reporting set: bits 8+ decoded
+    NoSecurityReporting = 2, // readable, security_reporting clear: bits 8+ unknown
+};
+
+const char* AmdPspModeName(AmdPspMode mode);
+
+/// Tri-state for PSP security-report bits that are only defined when the
+/// firmware sets `security_reporting`.
+enum class PspSecurityBit : u8
+{
+    Unknown = 0,
+    Clear = 1,
+    Set = 2,
+};
+
+/// Decoded read-only AMD PSP/ASP capability + memory-encryption posture.
+struct AmdPspHardwarePosture
+{
+    bool valid;
+    u32 raw_capability;
+    u32 raw_cpuid_8000001f_eax;
+    AmdPspMode mode;
+    // Capability bits 0-3 / 7 (always defined when `valid`).
+    bool psp_sev;
+    bool psp_tee;
+    bool psp_dbc_thru_ext;
+    bool psp_sfs;
+    bool security_reporting;
+    // Security-report bits (Unknown unless `security_reporting`).
+    PspSecurityBit fused_part;
+    PspSecurityBit boot_integrity;
+    PspSecurityBit debug_lock_on;
+    PspSecurityBit tsme_status;
+    PspSecurityBit anti_rollback_status;
+    PspSecurityBit rpmc_production_enabled;
+    PspSecurityBit rpmc_spirom_available;
+    PspSecurityBit hsp_tpm_available;
+    PspSecurityBit rom_armor_enforced;
+    // CPUID Fn8000_001F EAX (independent of the PSP register).
+    bool sme_supported;
+    bool sev_supported;
+    bool sev_es_supported;
+    bool sev_snp_supported;
+};
+
+/// Pure read-only decoder for the AMD PSP capability register
+/// (`union psp_cap_register`) and CPUID Fn8000_001F EAX SME/SEV/SEV-ES/SEV-SNP
+/// capability posture. Fails closed on unbacked all-0xFF / all-0x00
+/// `psp_capability`. Performs ZERO hardware writes.
+AmdPspHardwarePosture DecodeAmdPspPosture(u32 psp_capability, u32 cpuid_8000001f_eax);
+
+/// Record and query the last read-only hardware posture snapshots observed at boot.
+void MePspGuardRecordCsmePosture(u32 hfsts1, u32 hfsts2);
+void MePspGuardRecordAmdPspPosture(u32 psp_capability, u32 cpuid_8000001f_eax);
+CsmeHardwarePosture MePspGuardCsmePosture();
+AmdPspHardwarePosture MePspGuardAmdPspPosture();
+
 /// Boot self-test. Asserts:
 ///   - Tag lookup is wired up for every CoProcessor enumerator.
 ///   - The forbidden-range check correctly accepts a benign

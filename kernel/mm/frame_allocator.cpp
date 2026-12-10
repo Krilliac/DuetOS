@@ -94,6 +94,18 @@ constinit u64 g_free_count = 0;
 constinit u64 g_total_frames = 0;
 constinit u64 g_peak_used_frames = 0;
 
+// Persistent UEFI/KASLR protected physical ranges recorded at
+// `FrameAllocatorInit` so `FreeFrame` panics on any bug attempting to free
+// slid kernel/blob frames, the linked VA override window, or loader page
+// tables / boot info. All zero on legacy Multiboot2/GRUB boots.
+constinit PhysAddr g_linked_override_end_phys = 0;
+constinit PhysAddr g_slid_kernel_start_phys = 0;
+constinit PhysAddr g_slid_kernel_end_phys = 0;
+constinit PhysAddr g_slid_blob_start_phys = 0;
+constinit PhysAddr g_slid_blob_end_phys = 0;
+constinit PhysAddr g_uefi_reserved_start_phys = 0;
+constinit PhysAddr g_uefi_reserved_end_phys = 0;
+
 // Snapshot of the multiboot2 info structure taken in FrameAllocatorInit
 // while the bootloader's buffer is still fresh. Late-boot consumers
 // (acpi::AcpiInit's FindRsdpInMultiboot, future framebuffer re-walk,
@@ -408,12 +420,61 @@ u64 ComputeHighestUsableAddr(uptr info_phys)
 // GRUB places the info struct in low RAM just past the kernel — a naïve
 // "above _kernel_end" search will pick an address that overwrites it.
 // ---------------------------------------------------------------------------
-u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes)
+u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameAllocatorBootLayout* layout)
 {
     const u64 kernel_end_phys = reinterpret_cast<u64>(_kernel_end_phys);
     const u64 info_end_phys = info_phys + info_size;
-    u64 floor = kernel_end_phys > info_end_phys ? kernel_end_phys : info_end_phys;
+    u64 floor = kernel_end_phys;
+    if (layout == nullptr)
+    {
+        if (info_end_phys > floor)
+        {
+            floor = info_end_phys;
+        }
+    }
+    else
+    {
+        // Keep the bitmap strictly above both the linked higher-half VA
+        // override window (so PhysToVirt(home) is guaranteed 1:1) and the
+        // slid kernel/blob physical ranges.
+        if (layout->kernel_linked_end_phys > floor)
+        {
+            floor = layout->kernel_linked_end_phys;
+        }
+        if (layout->kernel_phys_end > floor)
+        {
+            floor = layout->kernel_phys_end;
+        }
+        if (layout->kernel_blob_phys_end > floor)
+        {
+            floor = layout->kernel_blob_phys_end;
+        }
+    }
     const u64 identity_limit = 1ULL * 1024 * 1024 * 1024; // 1 GiB
+
+    struct AvoidRange
+    {
+        u64 base;
+        u64 end;
+    };
+    AvoidRange avoids[4] = {};
+    u32 avoid_count = 0;
+    avoids[avoid_count++] = {static_cast<u64>(info_phys), info_end_phys};
+    if (layout != nullptr)
+    {
+        if (layout->uefi_reserved_end > layout->uefi_reserved_base)
+        {
+            avoids[avoid_count++] = {layout->uefi_reserved_base, layout->uefi_reserved_end};
+        }
+        if (layout->kernel_phys_end > layout->kernel_phys_base)
+        {
+            avoids[avoid_count++] = {layout->kernel_phys_base, layout->kernel_phys_end};
+        }
+        if (layout->kernel_blob_phys_end > layout->kernel_blob_phys_base)
+        {
+            avoids[avoid_count++] = {layout->kernel_blob_phys_base, layout->kernel_blob_phys_end};
+        }
+    }
 
     u64 chosen = 0;
     ForEachMmapEntry(info_phys,
@@ -427,7 +488,7 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes)
                          u64 start = entry.base_addr;
                          u64 end = entry.base_addr + entry.length;
 
-                         // Must start after the kernel image AND the Multiboot2 info struct.
+                         // Must start after the kernel image (and slid ranges on UEFI).
                          if (start < floor)
                          {
                              start = floor;
@@ -440,6 +501,28 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes)
                          if (end > identity_limit)
                          {
                              end = identity_limit;
+                         }
+
+                         // Avoid overlapping mb_info, UEFI reserved page tables/boot_info,
+                         // or slid kernel/blob ranges even when uefi_reserved sits high in RAM.
+                         bool adjusted = true;
+                         while (adjusted && end > start && end - start >= bitmap_bytes)
+                         {
+                             adjusted = false;
+                             const u64 cand_end = start + bitmap_bytes;
+                             for (u32 i = 0; i < avoid_count; ++i)
+                             {
+                                 if (avoids[i].end <= avoids[i].base)
+                                 {
+                                     continue;
+                                 }
+                                 if (start < avoids[i].end && cand_end > avoids[i].base)
+                                 {
+                                     start = (avoids[i].end + kPageSize - 1) & ~(kPageSize - 1);
+                                     adjusted = true;
+                                     break;
+                                 }
+                             }
                          }
 
                          if (end > start && end - start >= bitmap_bytes)
@@ -456,6 +539,11 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes)
 // Public API
 // ---------------------------------------------------------------------------
 void FrameAllocatorInit(uptr multiboot_info_phys)
+{
+    FrameAllocatorInit(multiboot_info_phys, nullptr);
+}
+
+void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout* layout)
 {
     KLOG_TRACE_SCOPE("mm/frame", "FrameAllocatorInit");
     if (multiboot_info_phys == 0)
@@ -555,7 +643,7 @@ void FrameAllocatorInit(uptr multiboot_info_phys)
         SerialWrite("\n");
     }
 
-    const u64 home = FindBitmapHome(multiboot_info_phys, info_size, g_bitmap_bytes);
+    const u64 home = FindBitmapHome(multiboot_info_phys, info_size, g_bitmap_bytes, layout);
     if (home == 0)
     {
         PanicFrame("no available region large enough for the bitmap");
@@ -605,14 +693,58 @@ void FrameAllocatorInit(uptr multiboot_info_phys)
     // there — too much legacy hardware still pokes around down here.
     ReserveRange(0, 0x100000);
 
-    // Kernel image.
-    ReserveRange(reinterpret_cast<u64>(_kernel_start_phys), reinterpret_cast<u64>(_kernel_end_phys));
+    // Kernel image (and, on slid UEFI boots, the full linked VA override
+    // window so PhysToVirt(frame) can never alias the slid kernel image).
+    u64 linked_kernel_end = reinterpret_cast<u64>(_kernel_end_phys);
+    if (layout != nullptr && layout->kernel_linked_end_phys > linked_kernel_end)
+    {
+        linked_kernel_end = layout->kernel_linked_end_phys;
+    }
+    g_linked_override_end_phys = linked_kernel_end;
+    ReserveRange(reinterpret_cast<u64>(_kernel_start_phys), linked_kernel_end);
 
     // Installer kernel-ELF embed blob. Lives at a high physical region
     // (32 MiB+) so it stays clear of the DMA zone; reserve its actual
     // extent so the allocator never hands those frames out. Zero-length
     // when DUETOS_INSTALLER_KERNEL_EMBED is OFF → no-op.
     ReserveRange(reinterpret_cast<u64>(_kernel_blob_start_phys), reinterpret_cast<u64>(_kernel_blob_end_phys));
+
+    // Direct UEFI handoff physical ranges: slid kernel image, slid embedded
+    // blob (if any), and UEFI loader persistent page-table / boot-info region.
+    g_slid_kernel_start_phys = 0;
+    g_slid_kernel_end_phys = 0;
+    g_slid_blob_start_phys = 0;
+    g_slid_blob_end_phys = 0;
+    g_uefi_reserved_start_phys = 0;
+    g_uefi_reserved_end_phys = 0;
+    if (layout != nullptr)
+    {
+        if (layout->kernel_phys_end > layout->kernel_phys_base)
+        {
+            g_slid_kernel_start_phys = layout->kernel_phys_base;
+            g_slid_kernel_end_phys = layout->kernel_phys_end;
+            ReserveRange(layout->kernel_phys_base, layout->kernel_phys_end);
+        }
+        if (layout->kernel_blob_phys_end > layout->kernel_blob_phys_base)
+        {
+            g_slid_blob_start_phys = layout->kernel_blob_phys_base;
+            g_slid_blob_end_phys = layout->kernel_blob_phys_end;
+            ReserveRange(layout->kernel_blob_phys_base, layout->kernel_blob_phys_end);
+        }
+        else if (layout->kaslr_slide != 0 &&
+                 reinterpret_cast<u64>(_kernel_blob_end_phys) > reinterpret_cast<u64>(_kernel_blob_start_phys))
+        {
+            g_slid_blob_start_phys = reinterpret_cast<u64>(_kernel_blob_start_phys) + layout->kaslr_slide;
+            g_slid_blob_end_phys = reinterpret_cast<u64>(_kernel_blob_end_phys) + layout->kaslr_slide;
+            ReserveRange(g_slid_blob_start_phys, g_slid_blob_end_phys);
+        }
+        if (layout->uefi_reserved_end > layout->uefi_reserved_base)
+        {
+            g_uefi_reserved_start_phys = layout->uefi_reserved_base;
+            g_uefi_reserved_end_phys = layout->uefi_reserved_end;
+            ReserveRange(layout->uefi_reserved_base, layout->uefi_reserved_end);
+        }
+    }
 
     // The bitmap itself.
     ReserveRange(home, home + g_bitmap_bytes);
@@ -1280,11 +1412,31 @@ void FreeFrame(PhysAddr frame)
     // handed out, so a FreeFrame call inside that range is always a
     // caller bug.
     const u64 kimg_start = reinterpret_cast<u64>(_kernel_start_phys);
-    const u64 kimg_end = reinterpret_cast<u64>(_kernel_end_phys);
+    const u64 kimg_end = g_linked_override_end_phys > reinterpret_cast<u64>(_kernel_end_phys)
+                             ? g_linked_override_end_phys
+                             : reinterpret_cast<u64>(_kernel_end_phys);
     if (frame >= kimg_start && frame < kimg_end)
     {
         core::PanicWithValue("mm/frame_allocator", "FreeFrame attempts to free a kernel-image frame (bug in caller)",
                              frame);
+    }
+    if (g_slid_kernel_end_phys > g_slid_kernel_start_phys && frame >= g_slid_kernel_start_phys &&
+        frame < g_slid_kernel_end_phys)
+    {
+        core::PanicWithValue("mm/frame_allocator",
+                             "FreeFrame attempts to free a slid kernel-image frame (bug in caller)", frame);
+    }
+    if (g_slid_blob_end_phys > g_slid_blob_start_phys && frame >= g_slid_blob_start_phys &&
+        frame < g_slid_blob_end_phys)
+    {
+        core::PanicWithValue("mm/frame_allocator",
+                             "FreeFrame attempts to free a slid kernel-blob frame (bug in caller)", frame);
+    }
+    if (g_uefi_reserved_end_phys > g_uefi_reserved_start_phys && frame >= g_uefi_reserved_start_phys &&
+        frame < g_uefi_reserved_end_phys)
+    {
+        core::PanicWithValue("mm/frame_allocator",
+                             "FreeFrame attempts to free a UEFI reserved boot/page-table frame (bug in caller)", frame);
     }
     // Guard against freeing a frame that's currently in use as a
     // kernel page table. SplitPsPage allocates new PT frames during
@@ -1779,13 +1931,16 @@ void FrameAllocatorRegisterKernelPt(PhysAddr frame)
 {
     if (frame == kNullFrame)
         return;
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     if (g_kernel_pt_count >= kMaxKernelPtFrames)
     {
-        // Best-effort: log once and continue. Late-registered tables
-        // aren't covered by the FreeFrame guard, but the kernel still
-        // runs — the guard is a defensive net, not a correctness gate.
-        KLOG_ONCE_WARN("mm/frame_allocator", "kernel PT registry full — late tables unguarded");
+        // Best-effort without logging under spinlock (`paging -> serial` cycle risk).
         return;
+    }
+    for (u32 i = 0; i < g_kernel_pt_count; ++i)
+    {
+        if (g_kernel_pt_frames[i] == frame)
+            return;
     }
     g_kernel_pt_frames[g_kernel_pt_count++] = frame;
 }
@@ -1794,6 +1949,7 @@ bool FrameAllocatorIsRegisteredKernelPt(PhysAddr frame)
 {
     if (frame == kNullFrame)
         return false;
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
     for (u32 i = 0; i < g_kernel_pt_count; ++i)
     {
         if (g_kernel_pt_frames[i] == frame)

@@ -58,9 +58,311 @@ struct FramebufferInfo
     u32 width;  // pixels
     u32 height; // pixels
     u32 pitch;  // bytes per scanline (>= width * bytes_per_pixel)
-    u8 bpp;     // bits per pixel (we only support 32 today)
+    u8 bpp;     // bits per pixel (32 or 24-bit packed fallback)
     u8 _pad[3];
 };
+
+// ---------------------------------------------------------------------------
+// Color-channel packing, >4 GiB geometry validation, PAT WC math, and HiDPI
+// scaling — pure constexpr helpers shared by framebuffer.cpp and host tests.
+// ---------------------------------------------------------------------------
+
+struct FramebufferColorLayout
+{
+    u8 bpp;
+    u8 red_pos;
+    u8 red_size;
+    u8 green_pos;
+    u8 green_size;
+    u8 blue_pos;
+    u8 blue_size;
+    bool is_native_bgrx;
+};
+
+constexpr FramebufferColorLayout FramebufferDefaultBgrxLayout()
+{
+    return {32U, 16U, 8U, 8U, 8U, 0U, 8U, true};
+}
+
+constexpr FramebufferColorLayout FramebufferRgbxLayout()
+{
+    return {32U, 0U, 8U, 8U, 8U, 16U, 8U, false};
+}
+
+constexpr bool FramebufferColorLayoutValid(const FramebufferColorLayout& layout)
+{
+    if (layout.bpp != 32U && layout.bpp != 24U)
+    {
+        return false;
+    }
+    if (layout.red_size == 0U || layout.green_size == 0U || layout.blue_size == 0U)
+    {
+        return false;
+    }
+    if (layout.red_size > 16U || layout.green_size > 16U || layout.blue_size > 16U)
+    {
+        return false;
+    }
+    const u32 bpp32 = static_cast<u32>(layout.bpp);
+    if (static_cast<u32>(layout.red_pos) + static_cast<u32>(layout.red_size) > bpp32 ||
+        static_cast<u32>(layout.green_pos) + static_cast<u32>(layout.green_size) > bpp32 ||
+        static_cast<u32>(layout.blue_pos) + static_cast<u32>(layout.blue_size) > bpp32)
+    {
+        return false;
+    }
+    const u64 r_mask = ((1ULL << layout.red_size) - 1ULL) << layout.red_pos;
+    const u64 g_mask = ((1ULL << layout.green_size) - 1ULL) << layout.green_pos;
+    const u64 b_mask = ((1ULL << layout.blue_size) - 1ULL) << layout.blue_pos;
+    if ((r_mask & g_mask) != 0ULL || (r_mask & b_mask) != 0ULL || (g_mask & b_mask) != 0ULL)
+    {
+        return false;
+    }
+    return true;
+}
+
+constexpr FramebufferColorLayout FramebufferMakeColorLayout(u8 bpp, u8 red_pos, u8 red_size, u8 green_pos,
+                                                            u8 green_size, u8 blue_pos, u8 blue_size)
+{
+    if (red_size == 0U && green_size == 0U && blue_size == 0U)
+    {
+        if (bpp == 24U)
+        {
+            return {24U, 16U, 8U, 8U, 8U, 0U, 8U, false};
+        }
+        return FramebufferDefaultBgrxLayout();
+    }
+    const bool native_bgrx = (bpp == 32U && red_pos == 16U && red_size == 8U && green_pos == 8U && green_size == 8U &&
+                              blue_pos == 0U && blue_size == 8U);
+    return {bpp, red_pos, red_size, green_pos, green_size, blue_pos, blue_size, native_bgrx};
+}
+
+namespace detail
+{
+
+constexpr u32 ScaleChannel8ToBits(u32 ch8, u8 bits)
+{
+    if (bits == 8U)
+    {
+        return ch8 & 0xFFU;
+    }
+    if (bits == 0U || bits > 16U)
+    {
+        return 0U;
+    }
+    if (bits < 8U)
+    {
+        return (ch8 & 0xFFU) >> (8U - static_cast<u32>(bits));
+    }
+    const u32 extra = static_cast<u32>(bits - 8U);
+    const u32 c = ch8 & 0xFFU;
+    return (c << extra) | (c >> (8U - extra));
+}
+
+constexpr u32 ScaleChannelBitsTo8(u32 raw, u8 bits)
+{
+    if (bits == 8U)
+    {
+        return raw & 0xFFU;
+    }
+    if (bits == 0U || bits > 16U)
+    {
+        return 0U;
+    }
+    if (bits > 8U)
+    {
+        return (raw >> (static_cast<u32>(bits) - 8U)) & 0xFFU;
+    }
+    const u32 mask = (1U << static_cast<u32>(bits)) - 1U;
+    const u32 v = raw & mask;
+    u32 out = v << (8U - static_cast<u32>(bits));
+    u32 fill_shift = static_cast<u32>(bits);
+    while (fill_shift < 8U)
+    {
+        out |= out >> fill_shift;
+        fill_shift <<= 1;
+    }
+    return out & 0xFFU;
+}
+
+} // namespace detail
+
+/// Pack canonical DuetOS `0xAARRGGBB` / `0x00RRGGBB` into the hardware pixel
+/// word described by `layout` (BGRA/BGRX, RGBA/RGBX, 24-bit packed, or
+/// arbitrary 32-bit RGB channel masks).
+constexpr u32 FramebufferPackColor(u32 argb8888, const FramebufferColorLayout& layout)
+{
+    if (layout.is_native_bgrx)
+    {
+        return argb8888 & 0x00FFFFFFU;
+    }
+    if (!FramebufferColorLayoutValid(layout))
+    {
+        return argb8888 & 0x00FFFFFFU;
+    }
+    const u32 r = detail::ScaleChannel8ToBits((argb8888 >> 16) & 0xFFU, layout.red_size);
+    const u32 g = detail::ScaleChannel8ToBits((argb8888 >> 8) & 0xFFU, layout.green_size);
+    const u32 b = detail::ScaleChannel8ToBits(argb8888 & 0xFFU, layout.blue_size);
+    return (r << layout.red_pos) | (g << layout.green_pos) | (b << layout.blue_pos);
+}
+
+/// Unpack a raw hardware pixel word described by `layout` back to canonical
+/// `0x00RRGGBB`.
+constexpr u32 FramebufferUnpackColor(u32 packed, const FramebufferColorLayout& layout)
+{
+    if (layout.is_native_bgrx)
+    {
+        return packed & 0x00FFFFFFU;
+    }
+    if (!FramebufferColorLayoutValid(layout))
+    {
+        return packed & 0x00FFFFFFU;
+    }
+    const u32 r_mask = static_cast<u32>((1ULL << layout.red_size) - 1ULL);
+    const u32 g_mask = static_cast<u32>((1ULL << layout.green_size) - 1ULL);
+    const u32 b_mask = static_cast<u32>((1ULL << layout.blue_size) - 1ULL);
+    const u32 r = detail::ScaleChannelBitsTo8((packed >> layout.red_pos) & r_mask, layout.red_size);
+    const u32 g = detail::ScaleChannelBitsTo8((packed >> layout.green_pos) & g_mask, layout.green_size);
+    const u32 b = detail::ScaleChannelBitsTo8((packed >> layout.blue_pos) & b_mask, layout.blue_size);
+    return (r << 16) | (g << 8) | b;
+}
+
+inline constexpr u64 kFramebufferMaxBytes = 256ULL * 1024ULL * 1024ULL;
+inline constexpr u64 kFramebufferMaxPhysAddr = 0x000FFFFFFFFFFFFFULL; // 52-bit PA ceiling
+
+struct FramebufferGeometryValidation
+{
+    bool valid;
+    u64 total_bytes;
+    u32 bytes_per_pixel;
+    bool above_4gib;
+};
+
+/// Overflow-safe validation of firmware framebuffer geometry and 64-bit
+/// physical base (supports >4 GiB 64-bit BARs up to 52-bit PA).
+constexpr FramebufferGeometryValidation ValidateFramebufferGeometry(u64 phys, u32 width, u32 height, u32 pitch, u8 bpp)
+{
+    FramebufferGeometryValidation res{};
+    if (phys == 0ULL || width == 0U || height == 0U || (bpp != 32U && bpp != 24U))
+    {
+        return res;
+    }
+    const u32 bytes_per_pixel = static_cast<u32>(bpp / 8U);
+    const u64 min_pitch = static_cast<u64>(width) * static_cast<u64>(bytes_per_pixel);
+    if (static_cast<u64>(pitch) < min_pitch)
+    {
+        return res;
+    }
+    if (bpp == 32U && (pitch & 3U) != 0U)
+    {
+        return res;
+    }
+    if (static_cast<u64>(pitch) > (~0ULL / static_cast<u64>(height)))
+    {
+        return res;
+    }
+    const u64 total_bytes = static_cast<u64>(pitch) * static_cast<u64>(height);
+    if (total_bytes == 0ULL || total_bytes > kFramebufferMaxBytes)
+    {
+        return res;
+    }
+    if (total_bytes > (~0ULL - phys))
+    {
+        return res;
+    }
+    const u64 phys_end = phys + total_bytes;
+    if (phys_end > kFramebufferMaxPhysAddr + 1ULL)
+    {
+        return res;
+    }
+
+    res.valid = true;
+    res.total_bytes = total_bytes;
+    res.bytes_per_pixel = bytes_per_pixel;
+    res.above_4gib = (phys >= 0x100000000ULL) || (phys_end > 0x100000000ULL);
+    return res;
+}
+
+// x86_64 PAT (Page Attribute Table) Write-Combining helpers.
+inline constexpr u32 kMsrIa32Pat = 0x277U;
+inline constexpr u8 kPatTypeUc = 0x00U;
+inline constexpr u8 kPatTypeWc = 0x01U;
+inline constexpr u8 kPatTypeWt = 0x04U;
+inline constexpr u8 kPatTypeWp = 0x05U;
+inline constexpr u8 kPatTypeWb = 0x06U;
+inline constexpr u8 kPatTypeUcMinus = 0x07U;
+// PA6 (PAT=1, PCD=1, PWT=0) resets to UC- (0x07) architecturally, so any CPU
+// that has not yet loaded the WC entry falls back safely to UC- rather than WB.
+inline constexpr u8 kPatWcSlotIndex = 6U;
+
+constexpr u64 PatEncodeSlot(u64 pat_msr, u8 slot, u8 mem_type)
+{
+    if (slot >= 8U)
+    {
+        return pat_msr;
+    }
+    const u64 shift = static_cast<u64>(slot) * 8ULL;
+    const u64 mask = ~(0xFFULL << shift);
+    return (pat_msr & mask) | (static_cast<u64>(mem_type) << shift);
+}
+
+constexpr u8 PatDecodeSlot(u64 pat_msr, u8 slot)
+{
+    if (slot >= 8U)
+    {
+        return 0U;
+    }
+    return static_cast<u8>((pat_msr >> (static_cast<u64>(slot) * 8ULL)) & 0xFFULL);
+}
+
+constexpr u8 PatFindWcSlot(u64 pat_msr)
+{
+    for (u8 slot = 4U; slot < 8U; ++slot)
+    {
+        if (PatDecodeSlot(pat_msr, slot) == kPatTypeWc)
+        {
+            return slot;
+        }
+    }
+    for (u8 slot = 1U; slot < 4U; ++slot)
+    {
+        if (PatDecodeSlot(pat_msr, slot) == kPatTypeWc)
+        {
+            return slot;
+        }
+    }
+    return 0xFFU;
+}
+
+constexpr u64 PatSlotToPteFlags4K(u8 slot)
+{
+    constexpr u64 kPwt = 1ULL << 3;
+    constexpr u64 kPcd = 1ULL << 4;
+    constexpr u64 kPat = 1ULL << 7;
+    u64 flags = 0ULL;
+    if ((slot & 1U) != 0U)
+    {
+        flags |= kPwt;
+    }
+    if ((slot & 2U) != 0U)
+    {
+        flags |= kPcd;
+    }
+    if ((slot & 4U) != 0U)
+    {
+        flags |= kPat;
+    }
+    return flags;
+}
+
+// HiDPI integer UI scale threshold.
+inline constexpr u32 kFramebufferHiDpiWidthThreshold = 2200U;
+
+/// Pure HiDPI integer UI scale factor: 1 for < 2200 px wide, 2 for >= 2200 px
+/// wide (e.g. 2560x1440 / 3840x2160 4K panels).
+constexpr u32 FramebufferComputeDpiScale(u32 width)
+{
+    return (width >= kFramebufferHiDpiWidthThreshold) ? 2U : 1U;
+}
 
 /// Axis-aligned dirty-rect that pixel-write primitives accumulate
 /// during a compose pass. The compose-end blit and the virtio-gpu
@@ -282,6 +584,23 @@ bool FramebufferAvailable();
 /// uptime once Init has returned; framebuffer parameters don't
 /// change after boot.
 FramebufferInfo FramebufferGet();
+
+/// Active hardware pixel channel layout parsed from Multiboot2 tag 8 (or
+/// default BGRX when rebound to a standard 32-bpp software/virtio scanout).
+FramebufferColorLayout FramebufferGetColorLayout();
+
+/// Integer UI scale factor for the active framebuffer: 1 when unavailable or
+/// width < 2200 px; 2 when width >= 2200 px (4K / HiDPI panels).
+u32 FramebufferDpiScale();
+
+/// Safely program x86_64 PAT Write-Combining (WC) on the active MMIO-mapped
+/// framebuffer pages. CPUID-gated and fault-recoverable via `ReadMsrSafe` /
+/// `WriteMsrSafe`: returns false and leaves the framebuffer safely UC on
+/// unsupported CPUs / hypervisors without ever panicking.
+bool FramebufferEnableWriteCombining();
+
+/// True iff PAT Write-Combining is currently active on the live framebuffer.
+bool FramebufferWriteCombiningEnabled();
 
 /// Fill the entire surface with `rgb` (0x00RRGGBB). No-op if
 /// !Available().

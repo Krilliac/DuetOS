@@ -5,17 +5,26 @@
 > **Execution context:** Kernel — runs in the calling process's context
 > on top of a TCP socket; never on the IRQ RX path
 >
-> **Maturity:** active — TLS 1.2 client (RSA + ECDHE-ECDSA web roots)
-> lands end-to-end; `wget https://` and the browser fetch over it
+> **Maturity:** active — TLS 1.3 (RFC 8446, `TLS_AES_128_GCM_SHA256` + X25519)
+> and TLS 1.2 ECDHE-ECDSA (`0xC02B`) / ECDHE-RSA (`0xC02F`) over X25519 + RSA
+> (`0x009C`) fallback land end-to-end, with uncompressed & compressed P-256 /
+> P-384 EC point support; `wget https://` and the browser negotiate TLS 1.3
+> automatically via `TlsSocketConnect`
 
 ## Overview
 
-`kernel/net/tls.{h,cpp}` is the in-kernel TLS 1.2 client. It drives a
-full handshake against a real server over a TCP socket, encrypts and
-decrypts the record layer, validates the server's certificate chain
-against an embedded root store, and hands a plaintext byte stream to the
-HTTP client above it. The HTTPS path is what `wget https://`, the
-browser, and the install fetchers use.
+`kernel/net/tls13.{h,cpp}` + `kernel/net/tls.{h,cpp}` + `kernel/net/tls_socket.{h,cpp}`
+implement the in-kernel TLS 1.3 (RFC 8446) client with transparent TLS 1.2
+ECDHE/RSA fallback. A single `ClientHello` offers `TLS_AES_128_GCM_SHA256` (`0x1301`) +
+`supported_versions {1.3, 1.2}` + X25519 `key_share` + SNI + TLS 1.2
+`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (`0xC02B`),
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (`0xC02F`), and
+`TLS_RSA_WITH_AES_128_GCM_SHA256` (`0x009C`) fallback; `TlsSocketHandshake`
+selects TLS 1.3 when the server negotiates `0x0304` (or falls back to TLS 1.2
+ECDHE-ECDSA / ECDHE-RSA / RSA with X25519 `ServerKeyExchange` parsed in
+`tls_rust`), verifies `CertificateVerify` / `ServerKeyExchange`, enforces RFC
+8446 §4.1.3 downgrade sentinels, validates the certificate chain against the
+embedded root store, and exposes encrypted stream I/O to HTTP callers.
 
 This page was originally a roadmap for work that has since landed; it now
 documents the shipped client and its known limits.
@@ -145,28 +154,27 @@ documents the shipped client and its known limits.
 
 | Need | Have |
 | --- | --- |
-| SHA-256 / SHA-384 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `hmac.h` |
+| SHA-256 / SHA-384 / SHA-512 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `sha512.{h,cpp}`, `hmac.h` |
 | AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` |
 | TLS PRF (P_SHA256) | `net::tls::TlsPrfSha256` |
-| RSA PKCS#1 v1.5 verify | `kernel/crypto/rsa.{h,cpp}` |
+| RSA PKCS#1 v1.5 & RSASSA-PSS verify | `kernel/crypto/rsa.{h,cpp}` (SHA-256 / SHA-384 / SHA-512) |
 | BigInt (4096-bit) | `kernel/crypto/bigint.{h,cpp}` |
 | ASN.1 / X.509 DER | `kernel/crypto/asn1.{h,cpp}`, `x509.{h,cpp}` |
 | ECDSA P-256 / P-384 | `kernel/net/ec.{h,cpp}` |
+| Ed25519 (RFC 8032) | `kernel/crypto/ed25519.{h,cpp}` |
 | TCP socket | `SYS_SOCKET_OP` |
 
 ## Rust vs C++ split
 
-The five untrusted byte-walkers — record header, handshake header,
-ServerHello body, Certificate-message body, ServerHelloDone body — are
-implemented in the `duetos_tls` Rust crate
-(`kernel/net/tls_rust/src/lib.rs`, `no_std`, FFI-walled). They are
-**live**, not dead: the C++ wrappers in `tls.cpp` (`TlsPeekRecord`,
-`TlsPeekHandshake`, `TlsParseServerHello`, `TlsParseCertificateLeaf`,
-`TlsParseServerHelloDone`, `tls.cpp:268` onward) delegate straight to
-`duetos_tls_*` and translate the FFI structs back into the `tls.h`
-shapes. The C++ side owns the public API, the handshake state machine,
-the crypto, and the cert chain; the Rust crate owns only the
-bounds-checked parsing of peer-controlled lengths. See
+The untrusted byte-walkers — TLS 1.2 record/handshake/ServerHello/Certificate/ServerHelloDone
+parsers AND TLS 1.3 ServerHello/HRR, EncryptedExtensions, Certificate,
+CertificateVerify, and inner-plaintext padding-strip parsers (`duetos_tls13_*`) —
+are implemented in the `duetos_tls` Rust crate (`kernel/net/tls_rust/src/lib.rs`,
+`no_std`, FFI-walled, 80 hosted tests, fuzzed by `tests/fuzz/fuzz_tls.cpp`
+selectors 0–9). They are **live**, not dead: `tls.cpp` and `tls13.cpp` delegate
+directly to `duetos_tls_*` / `duetos_tls13_*`. The C++ side owns the public API,
+the TLS 1.3/1.2 state machines, HKDF/X25519/AEAD/signature crypto, and the cert
+chain; the Rust crate owns bounds-checked parsing of peer-controlled lengths. See
 [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 ## Capability / Privilege Surface
@@ -180,7 +188,8 @@ capability of its own.
 Each layer pins a known-answer vector at boot (grep the serial transcript):
 
 - `[bigint] PASS` (incl. RSA-4096), `[asn1] PASS`, `[rsa] PASS`,
-  `[x509] PASS`, `[aes-gcm] PASS`.
+  `[x509] PASS`, `[aes-gcm] PASS`, `[sha512-selftest] PASS (fips180-4 kats + streaming)`,
+  `[ed25519-selftest] PASS (rfc8032 kats + malleability-reject)`.
 - `[ec-selftest] PASS (P-256+P-384, 4 pos / 4 neg)`.
 - `[x509-verify-selftest] PASS (… basicConstraints+keyUsage issuer gate;
   …)` — parses every embedded anchor and self-signature-verifies one
@@ -199,9 +208,16 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
   non-critical extension is ignored and an ordinary CA block stays
   usable. `SanSuppressionChecks()` pins the SAN-suppresses-CN rule
   through `HostMatches()` itself.
-  Hosted mirror: `tests/host/test_x509_verify.cpp` (gates every PR).
+  Hosted mirrors: `tests/host/test_x509_verify.cpp`,
+  `tests/host/test_sha512_x509.cpp`, and
+  `tests/host/test_ed25519_x509.cpp` (gate every PR).
 - `[tls] PASS (prf + cke + record-aead + transcript + finished +
   srv-fin verify)`.
+- `[net/tls-selftest] PASS (rfc8446 tls13)` (RFC 8448 key-schedule KATs,
+  AEAD tamper/seq/exhaustion, downgrade sentinel, and hostile-record state
+  checks; hosted mirror `tests/host/test_tls13.cpp` adds RFC 8448 byte-exact
+  server-flight replay, synthetic RSA-PSS + ECDSA-P256 loopback, and TLS 1.2
+  fallback).
 
 ## Known Limits / GAPs
 
@@ -210,13 +226,18 @@ Sourced from live `// GAP:` markers — re-derive with
 
 - **Cert signature algorithms fail closed beyond the expanded baseline.**
   Supports `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
-  `id-RSASSA-PSS` (SHA-256 / MGF1-SHA-256 / `saltLength == 32`), and
-  ECDSA P-256 / P-384.
+  `sha512WithRSAEncryption`, `id-RSASSA-PSS` (matching hash/MGF1/saltLen
+  triples for SHA-256/32, SHA-384/48, and SHA-512/64), ECDSA P-256 /
+  P-384 (`ecdsa-with-SHA256`, `ecdsa-with-SHA384`, `ecdsa-with-SHA512`),
+  and `id-Ed25519` (`1.3.101.112`, RFC 8410 absent parameters enforced),
+  with strict RFC 5280 inner TBS == outer `signatureAlgorithm` equality
+  and RSA public-key sanity enforcement (odd modulus, odd `e >= 3`,
+  `e < n`, RFC 8017 padding floors).
   - `x509_verify.cpp` (`ParseEcSpki`) — P-521 (and other non-P-256/P-384
     curves) not supported.
   - `x509_verify.cpp` (`VerifySig` / `IssuerSigns`) — legacy SHA-1
-    (`sha1WithRSA`, `ecdsa-with-SHA1`) intentionally refused; `Ed25519`
-    and `sha512WithRSA` / `ecdsa-with-SHA512` fail closed.
+    (`sha1WithRSA`, `ecdsa-with-SHA1`) intentionally refused; `Ed448`
+    fails closed.
 - **Chain depth capped at `kMaxChainDepth = 4`** (`leaf` + up to 3
   intermediate CAs + root anchor), cycle-free and honoring
   `pathLenConstraint` at every hop.
@@ -233,27 +254,31 @@ Sourced from live `// GAP:` markers — re-derive with
 - **Full subjectAltName `dNSName` traversal** — the first 16 entries
   are cached on `ParsedCert` and `HostMatches` walks the full validated
   `GeneralNames` DER slice when more than 16 `dNSName` entries appear.
-- **Structured subjectAltName GeneralNames are refused, not skipped.**
-  `otherName [0]`, `x400Address [3]`, `directoryName [4]` and
-  `ediPartyName [5]` carry nested schemas the verifier does not
-  implement, so a certificate whose SAN contains one fails closed rather
-  than having that entry waved through unvalidated. `directoryName` is
-  the one that appears in the wild; implement its schema before
-  accepting it. Same reasoning as the critical-extension rule: do not
-  admit a structure you have not checked.
+- **Structured subjectAltName GeneralNames:** `directoryName [4]` is parsed and
+  validated (Wave 12) for SAN + `NameConstraints` prefix matching, alongside
+  critical `ExtendedKeyUsage` enforcement (`serverAuth`/`clientAuth`/`OCSPSigning`).
+  Unimplemented structured forms (`otherName [0]`, `x400Address [3]`,
+  `ediPartyName [5]`) still fail closed rather than waving unvalidated entries through.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.
-- **Compressed EC points rejected** (`ec.cpp:415`) — SEC1 0x02/0x03
-  forms fail closed; only 0x04 uncompressed is accepted.
+- **Compressed EC points & NIST P-521 supported** (`ec.cpp`) — SEC1 `0x02`/`0x03`
+  compressed and `0x04` uncompressed forms are accepted for NIST P-256, P-384,
+  and P-521 (`secp521r1`, Mersenne $p = 2^{521}-1$ arithmetic) with strict
+  quadratic-residue and parity verification.
 - **No cert verifier installed by default for non-browser callers**
-  (`tls_socket.cpp:174`) — a caller that never calls
-  `TlsSocketSetVerifier` gets a connection whose chain is **not**
-  validated. Browser / `wget` callers install the verifier; embed-it-and-
-  forget callers must do the same.
-- **TLS 1.2 only; RSA + ECDHE-ECDSA web suites.** No TLS 1.3, no session
-  resumption, no OCSP / CRL revocation, no constant-time hardening of the
-  asymmetric paths. The hostname check is exact CN / SAN match.
+  (`tls_socket.cpp:165`) — a caller that never calls
+  `TlsSocketSetVerifier` fails closed (refuses the server chain). Browser /
+  `wget` callers install `net::x509::Verify`; loopback self-tests install an
+  explicit test verifier.
+- **TLS 1.3 (incl. HRR, PSK/0-RTT key schedule, mTLS & stapled OCSP) + CRL/OCSP + TLS 1.2 ECDHE/RSA suites.**
+  HelloRetryRequest, PSK session resumption, RFC 8446 §7.1 0-RTT early-data
+  secret derivation + anti-replay filter, client certificate authentication
+  (`CertificateRequest` → client `Certificate` + `CertificateVerify`),
+  freestanding CRL & OCSP BasicResponse revocation + TLS 1.3 OCSP stapling,
+  and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
+  are implemented and verified in `tls_rust` (96/96 tests), `fuzz_tls`, and
+  `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
 
 ## Troubleshooting
 

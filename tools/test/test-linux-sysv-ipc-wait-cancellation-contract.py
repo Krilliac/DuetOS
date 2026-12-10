@@ -183,9 +183,13 @@ class LinuxSysvIpcWaitCancellationContract(unittest.TestCase):
         reject_legacy_blocking(sem_wait)
 
     def test_sysv_message_waiters_drop_lock_and_detect_removal_aba(self) -> None:
+        # msgrcv wakes EVERY blocked sender (Linux ipc/msg.c ss_wakeup): senders
+        # wait for different byte counts, so waking one whose message still does
+        # not fit would re-park it and strand a sender that now fits. The waves
+        # 3-25 Linux review pass 1 changed WakeOne -> WakeAll deliberately.
         cases = (
             (r"i64\s+DoMsgsnd", "&q.write_wq", "return -11", "WaitQueueWakeAll(&q.read_wq)"),
-            (r"i64\s+DoMsgrcv", "&q.read_wq", "return -42", "WaitQueueWakeOne(&q.write_wq)"),
+            (r"i64\s+DoMsgrcv", "&q.read_wq", "return -42", "WaitQueueWakeAll(&q.write_wq)"),
         )
         for signature, queue, nowait_error, producer_wake in cases:
             body = function_body(MSG_SOURCE, signature)

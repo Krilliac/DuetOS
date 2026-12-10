@@ -16,9 +16,9 @@
 /*
  * Restart-safe virtio-net v0. One stable context owns the queue memory,
  * exact stack receipt, operation admission, and polling worker generation.
- * The transport has no detach callback, so VirtioNetQuiesce is the truthful
- * explicit boundary for orderly shutdown/re-probe; surprise removal remains
- * a documented gap in virtio_net.h.
+ * Surprise-removal MMIO guards and `VirtioNetDetach` integrate with the
+ * VirtIO PCI fabric's detach path; `VirtioNetSuspendPrepare`/`Resume`
+ * provide S3 quiesce and zero-remap restoration.
  */
 
 namespace duetos::drivers::virtio
@@ -91,6 +91,8 @@ struct NetState
     bool dma_armed;
     bool dma_published;
     bool device_faulted;
+    bool s3_suspended;
+    u64 negotiated_features;
     u32 iface_index;
     VirtioNetActivation activation;
     u8 mac[6];
@@ -129,6 +131,8 @@ constinit NetState g_net = {
     .dma_armed = false,
     .dma_published = false,
     .device_faulted = false,
+    .s3_suspended = false,
+    .negotiated_features = 0,
     .iface_index = kInvalidInterface,
     .activation = {},
     .mac = {},
@@ -377,10 +381,15 @@ bool ResetDevice(NetState& state)
 {
     if (state.layout.common_cfg == nullptr)
         return false;
+    if (VirtioStatusGone(ReadDeviceStatus(state)))
+        return false;
     WriteDeviceStatus(state, 0);
     for (u32 tries = 0; tries < 10000; ++tries)
     {
-        if (ReadDeviceStatus(state) == 0)
+        const u8 st = ReadDeviceStatus(state);
+        if (VirtioStatusGone(st))
+            return false;
+        if (st == 0)
             return true;
         asm volatile("pause" ::: "memory");
     }
@@ -605,6 +614,11 @@ bool SendFrame(NetState& state, const void* frame, u32 len)
                 completed = head == 0;
                 break;
             }
+            if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&state.layout))
+            {
+                completed = false;
+                break;
+            }
             asm volatile("pause" ::: "memory");
         }
     }
@@ -635,6 +649,13 @@ u32 DrainRx(NetState& state, u32 budget)
         return 0;
 
     u32 processed = 0;
+    if (VirtioPciDeviceGone(&state.layout))
+    {
+        MarkDeviceFaulted(state);
+        (void)driver_lifetime::DriverOperationGateClose(&state.operations);
+        ReleaseOperation(state);
+        return 0;
+    }
     for (u32 checked = 0; checked < budget; ++checked)
     {
         u32 head = 0;
@@ -773,7 +794,15 @@ contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_comple
         state.irq_vector = 0;
     }
     // Clear BME before the device reset, then require both independent
-    // read-back proofs before releasing DMA.
+    // read-back proofs before releasing DMA. If the device physically
+    // vanished (PCI vendor/device == 0xFFFF/0xFFFFFFFF), it cannot DMA.
+    if (VirtioPciDeviceGone(&state.layout))
+    {
+        proof.bus_master_disabled = true;
+        proof.device_reset = true;
+        state.dma_published = false;
+        return proof;
+    }
     proof.bus_master_disabled = SetBusMaster(state, false);
     proof.device_reset = ResetDevice(state);
     if (proof.device_reset && proof.bus_master_disabled)
@@ -975,6 +1004,7 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
         (void)AbortBringUp(g_net, 0);
         return false;
     }
+    g_net.negotiated_features = wanted_features;
 
     // Queue setup publishes physical addresses into device registers while
     // BME remains off. Every failure from here uses reset+BME-off rollback.
@@ -1114,6 +1144,100 @@ bool VirtioNetQuiesce()
     SetPhase(g_net, LifecyclePhase::Idle);
     arch::SerialWrite("[virtio-net] quiesced: worker/stack joined, device reset, BME off\n");
     return true;
+}
+
+bool VirtioNetDetach(pci::DeviceAddress addr)
+{
+    if (!VirtioNetIsStaged(addr))
+        return false;
+    MarkDeviceFaulted(g_net);
+    (void)driver_lifetime::DriverOperationGateClose(&g_net.operations);
+    const bool quiesced = VirtioNetQuiesce();
+    if (quiesced)
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+        g_net.transport_staged = false;
+        g_net.layout = {};
+        g_net.transport_fingerprint = {};
+        g_net.pci_command_safe = 0;
+        g_net.s3_suspended = false;
+        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+    }
+    return quiesced;
+}
+
+bool VirtioNetSuspendPrepare()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+    if (g_net.phase != LifecyclePhase::Running)
+    {
+        const bool ok = (g_net.phase == LifecyclePhase::Idle);
+        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+        return ok;
+    }
+    if (driver_lifetime::DriverOperationGatePinCount(&g_net.operations) != 0u)
+    {
+        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+        return false;
+    }
+    (void)driver_lifetime::DriverOperationGateClose(&g_net.operations);
+    if (driver_lifetime::DriverOperationGatePinCount(&g_net.operations) != 0u)
+    {
+        (void)driver_lifetime::DriverOperationGateOpen(&g_net.operations);
+        sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+        return false;
+    }
+    g_net.s3_suspended = true;
+    sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+
+    // Quiesce hardware (BME off + reset) while retaining mapped MMIO and DMA rings.
+    if (!VirtioPciDeviceGone(&g_net.layout))
+    {
+        (void)SetBusMaster(g_net, false);
+        (void)ResetDevice(g_net);
+    }
+    g_net.dma_published = false;
+    return true;
+}
+
+void VirtioNetSuspendResume()
+{
+    if (!g_net.s3_suspended)
+        return;
+
+    // Re-initialize using cached MMIO pointers and existing DMA frames ONLY
+    // (never call mm::MapMmio or AllocateFrame during S3 resume).
+    bool ok = false;
+    if (!VirtioPciDeviceGone(&g_net.layout) && PrepareDevice(g_net) &&
+        VirtioNegotiate(&g_net.layout, g_net.negotiated_features) && VirtioQueueReprogram(&g_net.layout, &g_net.rxq) &&
+        VirtioQueueReprogram(&g_net.layout, &g_net.txq))
+    {
+        g_net.rx_posted_mask = 0u;
+        g_net.dma_published = true;
+        if (SetBusMaster(g_net, true))
+        {
+            VirtioMarkDriverOk(&g_net.layout);
+            if ((ReadDeviceStatus(g_net) & kStatusDriverOk) != 0u)
+            {
+                for (u16 descriptor = 0u; descriptor < g_net.rxq.queue_size; ++descriptor)
+                    PostRxDescriptor(g_net, descriptor);
+                ok = true;
+            }
+        }
+    }
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+    g_net.s3_suspended = false;
+    if (ok)
+    {
+        (void)driver_lifetime::DriverOperationGateOpen(&g_net.operations);
+    }
+    else
+    {
+        g_net.device_faulted = true;
+        g_net.phase = LifecyclePhase::Quarantined;
+    }
+    sync::SpinLockRelease(g_net.lifecycle_lock, flags);
 }
 
 } // namespace duetos::drivers::virtio

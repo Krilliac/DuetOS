@@ -48,7 +48,8 @@ inline constexpr u32 kRcvBufBytes = 32768;
 inline constexpr u32 kSndBufBytes = 32768;
 inline constexpr u32 kSegmentBytes = 1460; ///< One MSS-sized segment payload buffer.
 inline constexpr u32 kDefaultMss = 1460;
-inline constexpr u32 kMaxRetries = 7; ///< RFC-6298: drop the connection after 7 retransmits.
+inline constexpr u32 kDefaultMssV6 = 1400; ///< IPv6 MSS: fits 14B Eth + 40B IPv6 + <=60B TCP + 1400B in 1514B.
+inline constexpr u32 kMaxRetries = 7;      ///< RFC-6298: drop the connection after 7 retransmits.
 
 // Default RTO bounds (ms). RFC-6298 §2.4 says min 1 s for the
 // initial RTO; we use 1 s to stay friendly to real networks. The
@@ -197,6 +198,20 @@ bool Alive(TcbId id);
 /// State accessor (diagnostics + readiness probes at the socket layer).
 State GetState(TcbId id);
 
+/// Number of live ESTABLISHED children currently queued in a listening
+/// TCB's accept backlog ring. Returns 0 on invalid/non-listener TCBs.
+u32 BacklogCount(TcbId listener);
+
+/// Number of in-order bytes currently buffered in the TCB's receive ring
+/// ready to be consumed by RecvNonblocking without blocking. Returns 0 on
+/// invalid or listening TCBs.
+u32 RecvPendingBytes(TcbId id);
+
+/// Free byte capacity in the TCB's send buffer when the connection can
+/// accept outbound bytes (Established/CloseWait and !tx_closed). Returns 0
+/// on invalid, listening, closed, or full TCBs.
+u32 SendFreeBytes(TcbId id);
+
 /// Has the peer's FIN been seen + ACK'd? True once we transition out
 /// of ESTABLISHED via the peer-FIN path. Used by the socket layer to
 /// report orderly EOF after the RX buffer is drained.
@@ -205,6 +220,16 @@ bool PeerClosed(TcbId id);
 /// Endpoint accessors. Either out pointer may be null.
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
 bool GetPeerEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port);
+
+/// Native IPv6 TCP API (RFC 8200 / RFC 793). Shares the TCB table with IPv4
+/// without altering IPv4 lookup, hashing, or framing behavior.
+TcbId ListenV6(u32 iface_index, const Ipv6Address& local_ip6, u16 local_port, u32 backlog);
+TcbId AcceptNonblockingV6(TcbId listener, Ipv6Address* out_peer_ip6, u16* out_peer_port);
+TcbId ConnectV6(u32 iface_index, const Ipv6Address& dst_ip6, u16 dst_port, u16 local_port,
+                const MacAddress* peer_mac_opt = nullptr);
+bool GetLocalEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
+bool GetPeerEndpointV6(TcbId id, Ipv6Address* out_ip6, u16* out_port);
+bool IsIpv6(TcbId id);
 
 /// Wait queues for blocking I/O at the socket layer.
 sched::WaitQueue* RecvWaitQueue(TcbId id);
@@ -220,14 +245,21 @@ bool SetKeepAlive(TcbId id, bool on);
 // segment to the matching TCB (or LISTEN parent), runs the state
 // machine, and reschedules the timer task as needed.
 //
-// `ip_ce` is the IP-layer ECN Congestion Experienced mark (TOS ECN
-// field == 0b11, RFC 3168): the IPv4 recv path threads it through so
-// ecn_ok connections can schedule the ECE echo. Callers without an
-// ECN-capable network layer (IPv6 today) leave the default.
+// `ip_ecn` is the 2-bit IP-layer ECN codepoint (TOS bits 0..1:
+// 0=Not-ECT, 1=ECT(1), 2=ECT(0), 3=CE per RFC 3168 / RFC 9768): the
+// IPv4 recv path threads it through so AccECN and classic ECN
+// connections observe every ECN marking. Callers without an ECN-capable
+// network layer leave the default (0 = Not-ECT).
 // -------------------------------------------------------------------
 
 void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
-               bool ip_ce = false);
+               u8 ip_ecn = 0);
+
+/// IPv6 TCP RX hook. Called from `Ipv6HandleIncoming` in `net/ipv6.cpp` after
+/// RFC 8200 fixed/extension header parsing, pseudo-header checksum validation,
+/// and IPv6 ingress firewall evaluation.
+void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6,
+                 const u8* tcp, u64 tcp_len, u8 ip_ecn = 0);
 
 // -------------------------------------------------------------------
 // Timer tick. The tcp-timer kernel task calls this every kTimerTickMs

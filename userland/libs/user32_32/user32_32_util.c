@@ -31,6 +31,10 @@
  */
 
 #include "user32_32_internal.h"
+#include "user32_32_msg_pure.h"
+#include "user32_32_nls.h"
+#include "user32_32_wndextra.h"
+#include "../user32/user32_casemap.h"
 #include "../user32/user32_wsprintf_core.h"
 
 /* ------------------------------------------------------------------
@@ -49,9 +53,9 @@ struct user32_window_record
     HWND hwnd;
     HWND parent;
     int ctrl_id;
-    int enabled;
     char cls[USER32_CLASS_NAME_MAX];
     char title[WIN_TITLE_MAX];
+    struct user32_wnd_extra_buf extra;
     int in_use;
 };
 static struct user32_window_record s_windows[USER32_WINDOW_CAP];
@@ -68,7 +72,7 @@ static struct user32_window_record* user32_record_find(HWND hwnd)
     return 0;
 }
 
-void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id)
+void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND parent, int ctrl_id, int cb_wnd_extra)
 {
     if (!hwnd)
         return;
@@ -90,9 +94,25 @@ void user32_record_create(HWND hwnd, const char* cls, const char* title, HWND pa
         return;
     r->parent = parent;
     r->ctrl_id = ctrl_id;
-    r->enabled = 1;
     user32_strcpy_ascii(r->cls, USER32_CLASS_NAME_MAX, cls);
     user32_strcpy_ascii(r->title, WIN_TITLE_MAX, title);
+    user32_wnd_extra_init(&r->extra, cb_wnd_extra);
+}
+
+int user32_record_get_extra_long(HWND hwnd, int index, unsigned* out_val)
+{
+    const struct user32_window_record* r = user32_record_find(hwnd);
+    if (!r)
+        return 0;
+    return user32_wnd_extra_get_long(&r->extra, index, out_val);
+}
+
+int user32_record_set_extra_long(HWND hwnd, int index, unsigned value, unsigned* out_prev)
+{
+    struct user32_window_record* r = user32_record_find(hwnd);
+    if (!r)
+        return 0;
+    return user32_wnd_extra_set_long(&r->extra, index, value, out_prev);
 }
 
 HWND user32_record_child_by_id(HWND parent, int ctrl_id)
@@ -111,19 +131,33 @@ int user32_record_ctrl_id(HWND hwnd)
     return r ? r->ctrl_id : 0;
 }
 
+/* Enabled state IS the WS_DISABLED style bit, as on Windows. It lives
+ * in the kernel's per-window style slot rather than in the bounded
+ * record table above, so it holds for every window this process owns
+ * (including one past USER32_WINDOW_CAP), a window created with
+ * WS_DISABLED starts disabled, and SetWindowLong(GWL_STYLE) and
+ * EnableWindow / IsWindowEnabled always agree. */
+#define USER32_WS_DISABLED 0x08000000u
+
 int user32_record_enabled(HWND hwnd)
 {
-    const struct user32_window_record* r = user32_record_find(hwnd);
-    /* A window with no record is not one this process created; Win32
-     * reports unknown windows as enabled. */
-    return r ? r->enabled : 1;
+    /* The slot read yields 0 for a handle this process cannot resolve,
+     * which reads as "enabled": the same answer an unknown window got
+     * before, and it keeps the input filter from touching messages
+     * that are not addressed to one of our windows. */
+    if (!hwnd)
+        return 1;
+    return (user32_get_long(hwnd, USER32_LONG_STYLE) & USER32_WS_DISABLED) ? 0 : 1;
 }
 
 void user32_record_set_enabled(HWND hwnd, int enabled)
 {
-    struct user32_window_record* r = user32_record_find(hwnd);
-    if (r)
-        r->enabled = enabled;
+    unsigned style;
+    if (!hwnd)
+        return;
+    style = user32_get_long(hwnd, USER32_LONG_STYLE);
+    style = enabled ? (style & ~USER32_WS_DISABLED) : (style | USER32_WS_DISABLED);
+    (void)user32_set_long(hwnd, USER32_LONG_STYLE, style);
 }
 
 void user32_record_destroy(HWND hwnd)
@@ -135,6 +169,7 @@ void user32_record_destroy(HWND hwnd)
     r->hwnd = 0;
     r->cls[0] = '\0';
     r->title[0] = '\0';
+    user32_wnd_extra_init(&r->extra, 0);
 }
 
 void user32_record_set_title(HWND hwnd, const char* title)
@@ -188,9 +223,17 @@ unsigned user32_record_class(HWND hwnd, char* out, unsigned cap)
  * handled — the single-character form is what most callers of
  * CharUpperW actually use.
  *
- * GAP: case mapping is ASCII A-Z / a-z only. Correct Unicode casing
- * needs a case-folding table, which belongs with the NLS surface
- * rather than here.
+ * Bytes are interpreted in the ANSI code page (Windows-1252, see
+ * user32_32_nls.h): the A forms case-map and classify the 1252 letters
+ * above 0x7F, and step over DBCS lead/trail pairs when asked about a
+ * double-byte code page through CharNextExA / CharPrevExA. The W forms
+ * treat a surrogate pair as one character.
+ *
+ * The W forms case-map and classify with the generated Unicode table
+ * shared with the PE32+ DLL (../user32/user32_casemap.h, built by
+ * tools/build/gen-user32-casemap.py): every simple mapping of the BMP
+ * and, through surrogate pairs, of the supplementary planes. One-to-
+ * many mappings (sharp s -> "SS") are not expanded, as on Windows.
  * ------------------------------------------------------------------ */
 
 static int user32_is_char_ptr(const void* p)
@@ -198,94 +241,80 @@ static int user32_is_char_ptr(const void* p)
     return (unsigned)(unsigned long)p >= 0x10000u;
 }
 
-static char user32_upper_a(char c)
+__declspec(dllexport) char* __stdcall CharNextExA(USHORT code_page, const char* s, DWORD flags)
 {
-    return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
-}
-
-static char user32_lower_a(char c)
-{
-    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
-}
-
-__declspec(dllexport) char* __stdcall CharNextA(const char* s)
-{
+    (void)flags; /* reserved, must be zero */
     if (!s)
         return (char*)0;
-    /* GAP: no DBCS lead-byte handling — the code page is single-byte
-     * (kernel32_32's GetACP reports one), so "next" is one byte. */
-    return (char*)(*s ? s + 1 : s);
+    return (char*)user32_32_char_next_a(code_page, s);
+}
+
+__declspec(dllexport) char* __stdcall CharPrevExA(USHORT code_page, const char* start, const char* cur, DWORD flags)
+{
+    (void)flags; /* reserved, must be zero */
+    if (!start || !cur || cur <= start)
+        return (char*)start;
+    return (char*)user32_32_char_prev_a(code_page, start, cur);
+}
+
+/* CharNextA / CharPrevA step in the ANSI code page. That is 1252 --
+ * single-byte, no lead bytes -- so each step is one byte; the DBCS
+ * walk is the same code, reached through the Ex forms above. */
+__declspec(dllexport) char* __stdcall CharNextA(const char* s)
+{
+    return CharNextExA((USHORT)USER32_32_CP_ACP, s, 0);
 }
 
 __declspec(dllexport) char* __stdcall CharPrevA(const char* start, const char* cur)
 {
-    if (!start || !cur || cur <= start)
-        return (char*)start;
-    return (char*)(cur - 1);
+    return CharPrevExA((USHORT)USER32_32_CP_ACP, start, cur, 0);
 }
 
 __declspec(dllexport) wchar_t16* __stdcall CharNextW(const wchar_t16* s)
 {
     if (!s)
         return (wchar_t16*)0;
-    /* GAP: surrogate pairs advance one code unit, not one code point.
-     * The rest of this DLL flattens non-ASCII to '?' anyway, so a
-     * caller that reaches a surrogate has already lost the character. */
-    return (wchar_t16*)(*s ? s + 1 : s);
+    return (wchar_t16*)user32_32_char_next_w(s);
 }
 
 __declspec(dllexport) wchar_t16* __stdcall CharPrevW(const wchar_t16* start, const wchar_t16* cur)
 {
     if (!start || !cur || cur <= start)
         return (wchar_t16*)start;
-    return (wchar_t16*)(cur - 1);
+    return (wchar_t16*)user32_32_char_prev_w(start, cur);
 }
 
 __declspec(dllexport) char* __stdcall CharUpperA(char* s)
 {
     if (!user32_is_char_ptr(s))
-        return (char*)(unsigned long)(unsigned char)user32_upper_a((char)(unsigned long)s);
+        return (char*)(unsigned long)(unsigned char)user32_32_acp_upper((char)(unsigned long)s);
     for (char* p = s; *p; ++p)
-        *p = user32_upper_a(*p);
+        *p = user32_32_acp_upper(*p);
     return s;
 }
 
 __declspec(dllexport) char* __stdcall CharLowerA(char* s)
 {
     if (!user32_is_char_ptr(s))
-        return (char*)(unsigned long)(unsigned char)user32_lower_a((char)(unsigned long)s);
+        return (char*)(unsigned long)(unsigned char)user32_32_acp_lower((char)(unsigned long)s);
     for (char* p = s; *p; ++p)
-        *p = user32_lower_a(*p);
+        *p = user32_32_acp_lower(*p);
     return s;
 }
 
 __declspec(dllexport) wchar_t16* __stdcall CharUpperW(wchar_t16* s)
 {
     if (!user32_is_char_ptr(s))
-    {
-        const wchar_t16 c = (wchar_t16)(unsigned long)s;
-        return (wchar_t16*)(unsigned long)(unsigned)((c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c);
-    }
-    for (wchar_t16* p = s; *p; ++p)
-    {
-        if (*p >= 'a' && *p <= 'z')
-            *p = (wchar_t16)(*p - ('a' - 'A'));
-    }
+        return (wchar_t16*)(unsigned long)(unsigned)user32_case_upper_unit((wchar_t16)(unsigned long)s);
+    user32_case_map_string(s, 1);
     return s;
 }
 
 __declspec(dllexport) wchar_t16* __stdcall CharLowerW(wchar_t16* s)
 {
     if (!user32_is_char_ptr(s))
-    {
-        const wchar_t16 c = (wchar_t16)(unsigned long)s;
-        return (wchar_t16*)(unsigned long)(unsigned)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
-    }
-    for (wchar_t16* p = s; *p; ++p)
-    {
-        if (*p >= 'A' && *p <= 'Z')
-            *p = (wchar_t16)(*p + ('a' - 'A'));
-    }
+        return (wchar_t16*)(unsigned long)(unsigned)user32_case_lower_unit((wchar_t16)(unsigned long)s);
+    user32_case_map_string(s, 0);
     return s;
 }
 
@@ -293,11 +322,7 @@ __declspec(dllexport) DWORD __stdcall CharUpperBuffW(wchar_t16* s, DWORD len)
 {
     if (!s)
         return 0;
-    for (DWORD i = 0; i < len; ++i)
-    {
-        if (s[i] >= 'a' && s[i] <= 'z')
-            s[i] = (wchar_t16)(s[i] - ('a' - 'A'));
-    }
+    user32_case_map_buffer(s, len, 1);
     return len;
 }
 
@@ -305,22 +330,56 @@ __declspec(dllexport) DWORD __stdcall CharLowerBuffW(wchar_t16* s, DWORD len)
 {
     if (!s)
         return 0;
-    for (DWORD i = 0; i < len; ++i)
-    {
-        if (s[i] >= 'A' && s[i] <= 'Z')
-            s[i] = (wchar_t16)(s[i] + ('a' - 'A'));
-    }
+    user32_case_map_buffer(s, len, 0);
     return len;
+}
+
+__declspec(dllexport) DWORD __stdcall CharUpperBuffA(char* s, DWORD len)
+{
+    if (!s)
+        return 0;
+    for (DWORD i = 0; i < len; ++i)
+        s[i] = user32_32_acp_upper(s[i]);
+    return len;
+}
+
+__declspec(dllexport) DWORD __stdcall CharLowerBuffA(char* s, DWORD len)
+{
+    if (!s)
+        return 0;
+    for (DWORD i = 0; i < len; ++i)
+        s[i] = user32_32_acp_lower(s[i]);
+    return len;
+}
+
+__declspec(dllexport) BOOL __stdcall IsCharUpperW(wchar_t16 c)
+{
+    return user32_case_is_upper_unit(c) ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall IsCharLowerW(wchar_t16 c)
+{
+    return user32_case_is_lower_unit(c) ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall IsCharUpperA(char c)
+{
+    return user32_case_is_upper_unit(user32_32_cp1252_to_wide((unsigned char)c)) ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall IsCharLowerA(char c)
+{
+    return user32_case_is_lower_unit(user32_32_cp1252_to_wide((unsigned char)c)) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall IsCharAlphaA(char c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return user32_32_wide_is_alpha(user32_32_cp1252_to_wide((unsigned char)c)) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall IsCharAlphaW(wchar_t16 c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return user32_case_is_alpha_unit(c) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL __stdcall IsCharAlphaNumericA(char c)
@@ -543,27 +602,59 @@ __declspec(dllexport) HWND __stdcall SetParent(HWND child, HWND parent)
                                                         (unsigned)(unsigned long)parent);
 }
 
-/* GAP: the compositor does not record which process owns a foreign
- * HWND, so this reports the CALLER's ids. For the overwhelmingly
- * common case — a process asking about its own window — that is the
- * right answer, and it agrees with what kernel32_32's
- * GetCurrentProcessId / GetCurrentThreadId told the same caller. A
- * cross-process query silently gets the caller's pid instead of the
- * owner's. */
+/* GetWindowThreadProcessId -- SYS_WIN32_EXT_OP op 4 (WinOwner) reads
+ * the window's immutable {owner pid, owner tid} from the compositor.
+ * The kernel answers for the caller's own windows, and for a foreign
+ * window when the caller holds kCapDebug or shares the owner's
+ * ResourceDomain; any other HWND reads as invalid (ERROR_INVALID_
+ * WINDOW_HANDLE), which is also what a dead HWND reports. The pid is
+ * the process id GetCurrentProcessId returns and the tid the task id
+ * GetCurrentThreadId returns. */
+#define SYS_SETLASTERROR 10
+
 __declspec(dllexport) DWORD __stdcall GetWindowThreadProcessId(HWND h, DWORD* pid)
 {
-    (void)h;
-    const DWORD id = (DWORD)duet_syscall0(SYS_GETPID);
+    unsigned long long owner[2] = {0, 0};
+    if (!h || duet_syscall3(SYS_WIN32_EXT_OP, USER32_EXT_WIN_OWNER, (unsigned)(unsigned long)h,
+                            (unsigned)(unsigned long)owner) != 0)
+    {
+        (void)duet_syscall1(SYS_SETLASTERROR, 1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return 0;
+    }
     if (pid)
-        *pid = id;
-    return id;
+        *pid = (DWORD)owner[0];
+    return (DWORD)owner[1];
+}
+
+/* Window title: the compositor's copy (SYS_WIN32_EXT_OP op 5,
+ * WinGetText) is authoritative -- it reflects a title set by another
+ * process or by the kernel's default-label path, and it is readable for
+ * any window GetWindowThreadProcessId may attribute. The kernel stores
+ * kWindowTitleStorage - 1 = 63 bytes, the same cap as WIN_TITLE_MAX. A
+ * window the kernel will not answer for falls back to this process's
+ * own record (empty for anything it did not create). */
+static unsigned user32_window_title(HWND h, char* out, unsigned cap)
+{
+    char flat[WIN_TITLE_MAX];
+    if (!out || cap == 0)
+        return 0;
+    const int n = h ? duet_syscall4(SYS_WIN32_EXT_OP, USER32_EXT_WIN_GET_TEXT, (unsigned)(unsigned long)h,
+                                    (unsigned)(unsigned long)flat, WIN_TITLE_MAX)
+                    : -1;
+    if (n < 0)
+        return user32_record_title(h, out, cap);
+    unsigned i = 0;
+    for (; i + 1 < cap && flat[i]; ++i)
+        out[i] = flat[i];
+    out[i] = '\0';
+    return i;
 }
 
 __declspec(dllexport) int __stdcall GetWindowTextA(HWND h, char* buf, int len)
 {
     if (!buf || len <= 0)
         return 0;
-    return (int)user32_record_title(h, buf, (unsigned)len);
+    return (int)user32_window_title(h, buf, (unsigned)len);
 }
 
 __declspec(dllexport) int __stdcall GetWindowTextW(HWND h, wchar_t16* buf, int len)
@@ -571,7 +662,7 @@ __declspec(dllexport) int __stdcall GetWindowTextW(HWND h, wchar_t16* buf, int l
     if (!buf || len <= 0)
         return 0;
     char flat[WIN_TITLE_MAX];
-    const unsigned n = user32_record_title(h, flat, WIN_TITLE_MAX);
+    const unsigned n = user32_window_title(h, flat, WIN_TITLE_MAX);
     unsigned i = 0;
     for (; i < n && (int)i + 1 < len; ++i)
         buf[i] = (wchar_t16)(unsigned char)flat[i];
@@ -582,7 +673,7 @@ __declspec(dllexport) int __stdcall GetWindowTextW(HWND h, wchar_t16* buf, int l
 __declspec(dllexport) int __stdcall GetWindowTextLengthA(HWND h)
 {
     char flat[WIN_TITLE_MAX];
-    return (int)user32_record_title(h, flat, WIN_TITLE_MAX);
+    return (int)user32_window_title(h, flat, WIN_TITLE_MAX);
 }
 
 __declspec(dllexport) int __stdcall GetWindowTextLengthW(HWND h)
@@ -649,6 +740,67 @@ __declspec(dllexport) int __stdcall MapWindowPoints(HWND from, HWND to, struct u
         }
     }
     return (int)(((unsigned)(dy & 0xFFFF) << 16) | ((unsigned)dx & 0xFFFF));
+}
+
+/* ------------------------------------------------------------------
+ * Disabled-window input filter
+ *
+ * Win32 never delivers mouse or keyboard input to a disabled window:
+ * hit-testing looks through it to the first enabled ancestor, and it
+ * cannot hold the keyboard. The compositor routes input by geometry
+ * and focus alone, so the pump applies the rule as each message is
+ * dequeued (GetMessage / PeekMessage call this before returning one).
+ *
+ * Returns 1 to deliver `msg` -- possibly re-addressed to an enabled
+ * ancestor, with a client-relative point translated into that
+ * window's client space -- and 0 to discard it.
+ *
+ * Cost: one SYS_WIN_GET_LONG per mouse / keyboard message, plus the
+ * parent walk and two rect reads only on the disabled path. Every
+ * other message returns after two integer compares.
+ * ------------------------------------------------------------------ */
+
+#define USER32_INPUT_PARENT_DEPTH 16
+#define USER32_THREAD_MESSAGE_TAG 0x80000000u
+
+int user32_input_route(struct user32_msg32* msg)
+{
+    HWND target;
+    int depth;
+
+    if (!msg || !msg->hwnd)
+        return 1;
+    if (!user32_32_is_mouse_msg(msg->message) && !user32_32_is_keyboard_msg(msg->message))
+        return 1;
+    /* A thread-queue transport tag is not a window. */
+    if (((unsigned)(unsigned long)msg->hwnd & USER32_THREAD_MESSAGE_TAG) != 0u)
+        return 1;
+    if (user32_record_enabled(msg->hwnd))
+        return 1;
+    if (user32_32_is_keyboard_msg(msg->message))
+        return 0;
+
+    target = msg->hwnd;
+    for (depth = 0; depth < USER32_INPUT_PARENT_DEPTH; ++depth)
+    {
+        target = (HWND)(unsigned long)(unsigned)duet_syscall1(SYS_WIN_GET_PARENT, (unsigned)(unsigned long)target);
+        if (!target)
+            return 0; /* a disabled top-level window swallows the click */
+        if (user32_record_enabled(target))
+            break;
+    }
+    if (depth == USER32_INPUT_PARENT_DEPTH)
+        return 0;
+
+    if (user32_32_mouse_msg_has_client_point(msg->message))
+    {
+        INT fx = 0, fy = 0, tx = 0, ty = 0;
+        user32_client_origin(msg->hwnd, &fx, &fy);
+        user32_client_origin(target, &tx, &ty);
+        msg->lParam = (LPARAM)user32_32_lparam_offset_point((unsigned)msg->lParam, fx - tx, fy - ty);
+    }
+    msg->hwnd = target;
+    return 1;
 }
 
 __declspec(dllexport) int __cdecl wsprintfA(char* out, const char* fmt, ...)

@@ -22,6 +22,7 @@
 #include "sync/spinlock.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>

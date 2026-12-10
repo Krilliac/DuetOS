@@ -11,6 +11,12 @@
  * DuetGamepadWire (xinput_wire.h). The DLL never hands the kernel raw
  * report data — the kernel is the only writer of gamepad state.
  *
+ * Vibration is real too: XInputSetState issues SYS_GAMEPAD_RUMBLE (234)
+ * with the slot and the two XINPUT_VIBRATION motor speeds; the kernel
+ * encodes the output report and writes it to the pad (xHCI Interrupt-OUT
+ * or HID SET_REPORT). XInputEnable(FALSE) mutes state AND silences any
+ * active rumble; XInputEnable(TRUE) restores it.
+ *
  * Exports:
  *   XInputGetState, XInputSetState, XInputGetCapabilities,
  *   XInputGetBatteryInformation, XInputGetKeystroke, XInputEnable
@@ -23,10 +29,6 @@
 
 #define ERROR_SUCCESS_ 0u
 #define ERROR_DEVICE_NOT_CONNECTED_ 1167u
-
-/* XINPUT_BATTERY_INFORMATION values. */
-#define BATTERY_TYPE_WIRED_ 0x01u
-#define BATTERY_LEVEL_FULL_ 0x03u
 
 /* Process-wide XInput state: mute latch (0 = enabled by default in BSS)
  * plus per-slot previous digital state and bounded VK_PAD_* keystroke rings. */
@@ -42,6 +44,18 @@ static inline long long xi_gamepad_wire(DWORD user_index, DuetGamepadWire* wire)
                      : "=a"(rv)
                      : "a"((long long)230) /* SYS_GAMEPAD_STATE */, "D"((long long)user_index),
                        "S"((long long)(unsigned long long)wire), "d"((long long)sizeof(DuetGamepadWire))
+                     : "memory");
+    return rv;
+}
+
+/* SYS_GAMEPAD_STATE = 230 — v2 (48-byte) query including battery info. */
+static inline long long xi_gamepad_wire_v2(DWORD user_index, DuetGamepadWireV2* wire)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)230) /* SYS_GAMEPAD_STATE */, "D"((long long)user_index),
+                       "S"((long long)(unsigned long long)wire), "d"((long long)sizeof(DuetGamepadWireV2))
                      : "memory");
     return rv;
 }
@@ -65,6 +79,26 @@ static int xi_query_cb(uint32_t user_index, DuetGamepadWire* wire, void* fn_ctx)
     return xi_query((DWORD)user_index, wire);
 }
 
+/* SYS_GAMEPAD_RUMBLE = 234 — rdi = slot, rsi = left motor (0..65535),
+ * rdx = right motor (0..65535). Returns 0 on success, -1 on bad slot /
+ * disconnected slot / missing kCapInput / transport failure. */
+static inline long long xi_gamepad_rumble(DWORD user_index, DWORD left, DWORD right)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)234) /* SYS_GAMEPAD_RUMBLE */, "D"((long long)user_index), "S"((long long)left),
+                       "d"((long long)right)
+                     : "memory");
+    return rv;
+}
+
+static int xi_rumble_cb(uint32_t slot, uint32_t left, uint32_t right, void* fn_ctx)
+{
+    (void)fn_ctx;
+    return xi_gamepad_rumble((DWORD)slot, (DWORD)left, (DWORD)right) == 0 ? 0 : 1;
+}
+
 __declspec(dllexport) DWORD XInputGetState(DWORD user_index, void* state)
 {
     dx_gfx_trace(6);
@@ -81,34 +115,37 @@ __declspec(dllexport) DWORD XInputGetCapabilities(DWORD user_index, DWORD flags,
     return duet_xinput_wire_to_capabilities(&wire, (DuetXInputCapabilities*)caps);
 }
 
+/* XINPUT_VIBRATION = { WORD wLeftMotorSpeed; WORD wRightMotorSpeed; }.
+ * NULL / out-of-range index -> ERROR_BAD_ARGUMENTS, unconnected pad ->
+ * ERROR_DEVICE_NOT_CONNECTED, otherwise the motors are driven through
+ * SYS_GAMEPAD_RUMBLE (muted to (0, 0) while XInputEnable(FALSE)). */
 __declspec(dllexport) DWORD XInputSetState(DWORD user_index, void* vibration)
 {
-    (void)vibration;
-    DuetGamepadWire wire;
-    if (!xi_query(user_index, &wire))
-        return ERROR_DEVICE_NOT_CONNECTED_;
-    // STUB: no rumble output path — the HID driver has no interrupt-OUT
-    // report writer yet, so the vibration request is accepted and dropped.
-    return ERROR_SUCCESS_;
+    return (DWORD)duet_xinput_set_state(&g_xinput, (uint32_t)user_index, (const DuetXInputVibration*)vibration,
+                                        xi_query_cb, xi_rumble_cb, NULL);
 }
 
-/* XINPUT_BATTERY_INFORMATION = { BYTE BatteryType; BYTE BatteryLevel; } */
+/* XINPUT_BATTERY_INFORMATION = { BYTE BatteryType; BYTE BatteryLevel; }
+ * Queries SYS_GAMEPAD_STATE v2 (48 bytes) for live HID battery type & level,
+ * falling back cleanly to legacy v1 (44 bytes) if needed. */
 __declspec(dllexport) DWORD XInputGetBatteryInformation(DWORD user_index, BYTE dev_type, void* battery)
 {
     (void)dev_type;
-    if (battery)
-        dx_memzero(battery, 2);
-    DuetGamepadWire wire;
-    if (!xi_query(user_index, &wire))
+    DuetXInputBatteryInformation* out = (DuetXInputBatteryInformation*)battery;
+    if (out)
+        dx_memzero(out, sizeof(*out));
+    if (user_index >= DUET_XINPUT_MAX_SLOTS)
         return ERROR_DEVICE_NOT_CONNECTED_;
-    // GAP: USB HID gamepads are reported as wired/full — no battery
-    // level plumbing in the HID driver. Revisit with wireless receivers.
-    if (battery)
-    {
-        ((BYTE*)battery)[0] = (BYTE)BATTERY_TYPE_WIRED_;
-        ((BYTE*)battery)[1] = (BYTE)BATTERY_LEVEL_FULL_;
-    }
-    return ERROR_SUCCESS_;
+
+    DuetGamepadWireV2 wire2;
+    dx_memzero(&wire2, sizeof(wire2));
+    if (xi_gamepad_wire_v2(user_index, &wire2) == 0)
+        return (DWORD)duet_xinput_wire_to_battery(&wire2, out);
+
+    DuetGamepadWire wire1;
+    if (!xi_query(user_index, &wire1))
+        return ERROR_DEVICE_NOT_CONNECTED_;
+    return (DWORD)duet_xinput_wire_v1_to_battery(&wire1, out);
 }
 
 /* XINPUT_KEYSTROKE = 8 bytes. Edge-detects buttons, triggers, and
@@ -122,8 +159,9 @@ __declspec(dllexport) DWORD XInputGetKeystroke(DWORD user_index, DWORD reserved,
 
 /* XInputEnable returns void; toggles XInput's mute latch so unfocused
  * apps receive neutral (zeroed) Gamepad data while connection status
- * and dwPacketNumber remain intact. */
+ * and dwPacketNumber remain intact. Also silences active rumble on
+ * mute and restores the last requested vibration on unmute. */
 __declspec(dllexport) void XInputEnable(BOOL enable)
 {
-    duet_xinput_enable(&g_xinput, enable != 0 ? 1 : 0);
+    duet_xinput_enable_ex(&g_xinput, enable != 0 ? 1 : 0, xi_query_cb, xi_rumble_cb, NULL);
 }

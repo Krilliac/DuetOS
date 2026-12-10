@@ -26,6 +26,7 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
@@ -183,7 +184,11 @@ i64 DoPidfdOpen(u64 pid, u64 flags)
 i64 DoPidfdSendSignal(u64 pidfd, u64 sig, u64 user_info, u64 flags)
 {
     (void)user_info; // siginfo_t payload not honoured (v0 carries only signum)
-    (void)flags;
+    // pidfd_send_signal(2): flags is reserved and must be zero.
+    if (flags != 0ULL)
+    {
+        return kEINVAL;
+    }
     core::Process* caller = core::CurrentProcess();
     if (caller == nullptr || pidfd >= kLinuxFdCap)
         return kEBADF;
@@ -328,10 +333,11 @@ struct ScopedLinuxFdAcquired
 
 i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, u64 flags)
 {
-    (void)flags;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd_in >= kLinuxFdCap || fd_out >= kLinuxFdCap)
+    {
         return kEBADF;
+    }
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd_in = util::MaskedIndex(fd_in, kLinuxFdCap);
     fd_out = util::MaskedIndex(fd_out, kLinuxFdCap);
@@ -340,112 +346,192 @@ i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, 
     // the blocking PipeSpliceFromPipe call.
     core::LinuxFdAcquired in_acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_in), 0, &in_acquired))
+    {
         return kEBADF;
+    }
     ScopedLinuxFdAcquired in_guard{&in_acquired};
 
     core::LinuxFdAcquired out_acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_out), 0, &out_acquired))
+    {
         return kEBADF;
+    }
     ScopedLinuxFdAcquired out_guard{&out_acquired};
 
-    if (len == 0)
-        return 0;
-    // pipe→pipe fast path: source is a pipe-read end (state 3),
-    // destination is a pipe-write end (state 4). Linux requires
-    // pipes don't take an offset — non-null user_off_* with a pipe
-    // is -ESPIPE.
     const u32 in_state = in_acquired.snapshot.state;
     const u32 out_state = out_acquired.snapshot.state;
-    if (in_state == 3 && out_state == 4)
+    const u32 src_idx = in_acquired.snapshot.first_cluster;
+    const u32 dst_idx = out_acquired.snapshot.first_cluster;
+    const bool src_ready = (in_state == kLinuxFdStatePipeRead) ? ::duetos::ipc::PipeReadReady(src_idx) : false;
+    const bool dst_ready = (out_state == kLinuxFdStatePipeWrite) ? ::duetos::ipc::PipeWriteReady(dst_idx) : false;
+
+    const LinuxSpliceValidationInput val_in{
+        .op = LinuxSpliceOp::Splice,
+        .in_state = in_state,
+        .out_state = out_state,
+        .src_pipe_idx = src_idx,
+        .dst_pipe_idx = dst_idx,
+        .user_off_in = user_off_in,
+        .user_off_out = user_off_out,
+        .len = len,
+        .flags = flags,
+        .in_status_flags = core::LinuxFdGetStatusFlags(p, static_cast<u32>(fd_in)),
+        .out_status_flags = core::LinuxFdGetStatusFlags(p, static_cast<u32>(fd_out)),
+        .src_read_ready = src_ready,
+        .dst_write_ready = dst_ready,
+    };
+    const LinuxSplicePlan plan = LinuxValidateSpliceTransfer(val_in);
+    if (plan.error_code != 0)
     {
-        if (user_off_in != 0 || user_off_out != 0)
-            return kESPIPE; // -ESPIPE
-        const u32 src_idx = in_acquired.snapshot.first_cluster;
-        const u32 dst_idx = out_acquired.snapshot.first_cluster;
-        return ::duetos::ipc::PipeSpliceFromPipe(dst_idx, src_idx, len);
+        return plan.error_code;
     }
-    // file ↔ pipe paths — sub-GAP. Library fallbacks catch
-    // -EINVAL and retry through read+write.
-    return kEINVAL;
+    if (plan.zero_length_noop)
+    {
+        return 0;
+    }
+    return ::duetos::ipc::PipeSpliceFromPipe(dst_idx, src_idx, plan.bounded_len);
 }
 
 i64 DoTee(u64 fd_in, u64 fd_out, u64 len, u64 flags)
 {
-    (void)flags;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd_in >= kLinuxFdCap || fd_out >= kLinuxFdCap)
+    {
         return kEBADF;
+    }
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd_in = util::MaskedIndex(fd_in, kLinuxFdCap);
     fd_out = util::MaskedIndex(fd_out, kLinuxFdCap);
     core::LinuxFdAcquired in_acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_in), 0, &in_acquired))
+    {
         return kEBADF;
+    }
     ScopedLinuxFdAcquired in_guard{&in_acquired};
 
     core::LinuxFdAcquired out_acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_out), 0, &out_acquired))
+    {
         return kEBADF;
+    }
     ScopedLinuxFdAcquired out_guard{&out_acquired};
 
-    // tee requires both ends to be pipes per Linux. Source is the
-    // read end (state 3), destination is the write end (state 4).
-    if (in_acquired.snapshot.state != 3 || out_acquired.snapshot.state != 4)
-        return kEINVAL;
-    if (len == 0)
-        return 0;
+    const u32 in_state = in_acquired.snapshot.state;
+    const u32 out_state = out_acquired.snapshot.state;
     const u32 src_idx = in_acquired.snapshot.first_cluster;
     const u32 dst_idx = out_acquired.snapshot.first_cluster;
-    return ::duetos::ipc::PipeTeeFromPipe(dst_idx, src_idx, len);
+    const bool src_ready = (in_state == kLinuxFdStatePipeRead) ? ::duetos::ipc::PipeReadReady(src_idx) : false;
+    const bool dst_ready = (out_state == kLinuxFdStatePipeWrite) ? ::duetos::ipc::PipeWriteReady(dst_idx) : false;
+
+    const LinuxSpliceValidationInput val_in{
+        .op = LinuxSpliceOp::Tee,
+        .in_state = in_state,
+        .out_state = out_state,
+        .src_pipe_idx = src_idx,
+        .dst_pipe_idx = dst_idx,
+        .user_off_in = 0ULL,
+        .user_off_out = 0ULL,
+        .len = len,
+        .flags = flags,
+        .in_status_flags = core::LinuxFdGetStatusFlags(p, static_cast<u32>(fd_in)),
+        .out_status_flags = core::LinuxFdGetStatusFlags(p, static_cast<u32>(fd_out)),
+        .src_read_ready = src_ready,
+        .dst_write_ready = dst_ready,
+    };
+    const LinuxSplicePlan plan = LinuxValidateSpliceTransfer(val_in);
+    if (plan.error_code != 0)
+    {
+        return plan.error_code;
+    }
+    if (plan.zero_length_noop)
+    {
+        return 0;
+    }
+    return ::duetos::ipc::PipeTeeFromPipe(dst_idx, src_idx, plan.bounded_len);
 }
 
 i64 DoVmsplice(u64 fd, u64 user_iov, u64 nr_segs, u64 flags)
 {
-    (void)flags;
-    if (nr_segs > kLinuxVmspliceMaxSegs)
+    if ((flags & ~kLinuxSpliceValidFlagsMask) != 0ULL || nr_segs > kLinuxVmspliceMaxSegs)
+    {
         return kEINVAL;
+    }
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= kLinuxFdCap)
+    {
         return kEBADF;
+    }
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd = util::MaskedIndex(fd, kLinuxFdCap);
-    // vmsplice writes iovec → pipe. Retain the descriptor generation across
-    // every segment copy + PipeWrite so concurrent close(2) cannot recycle
-    // the underlying pipe pool index mid-transfer.
+    // vmsplice supports both pipe-write ends (state 4: user iovec -> pipe) and
+    // pipe-read ends (state 3: pipe -> user iovec). Retain the descriptor
+    // generation across every segment copy so concurrent close(2) cannot
+    // recycle the underlying pipe pool index mid-transfer.
     core::LinuxFdAcquired acquired{};
-    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 4, &acquired))
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
+    {
         return kEBADF;
+    }
     ScopedLinuxFdAcquired guard{&acquired};
+    const u32 fd_state = acquired.snapshot.state;
+    if (fd_state != kLinuxFdStatePipeRead && fd_state != kLinuxFdStatePipeWrite)
+    {
+        return kEBADF;
+    }
+    const bool is_write = (fd_state == kLinuxFdStatePipeWrite);
     const u32 pidx = acquired.snapshot.first_cluster;
+    const u32 status_flags = core::LinuxFdGetStatusFlags(p, static_cast<u32>(fd));
+    const bool nonblock =
+        ((flags & kLinuxSpliceFlagNonblock) != 0ULL) || ((status_flags & kLinuxFdStatusNonblock) != 0u);
     u64 total = 0;
     for (u64 i = 0; i < nr_segs; ++i)
     {
         u64 iov_va = 0;
         if (!LinuxVmspliceIovAddress(user_iov, i, nr_segs, &iov_va))
+        {
             return (total > 0) ? static_cast<i64>(total) : kEFAULT;
+        }
         u64 iov[2];
         if (!mm::CopyFromUser(iov, reinterpret_cast<const void*>(iov_va), sizeof(iov)))
+        {
             return (total > 0) ? static_cast<i64>(total) : kEFAULT;
+        }
         const u64 base = iov[0];
         u64 segment_len = iov[1];
         if (segment_len > 0 && (!LinuxIsCanonicalUserVa(base) || segment_len > kLinuxUserHalfLimit - base))
+        {
             return (total > 0) ? static_cast<i64>(total) : kEFAULT;
+        }
         u64 seg_off = 0;
         while (segment_len > 0)
         {
             const u64 chunk = LinuxVmspliceClampChunk(total, segment_len);
             if (chunk == 0)
+            {
                 return static_cast<i64>(total);
-            const i64 wrote = ::duetos::ipc::PipeWrite(pidx, base + seg_off, chunk);
-            if (wrote < 0)
-                return (total > 0) ? static_cast<i64>(total) : wrote;
-            if (wrote == 0)
+            }
+            const bool ready = is_write ? ::duetos::ipc::PipeWriteReady(pidx) : ::duetos::ipc::PipeReadReady(pidx);
+            if (nonblock && !ready)
+            {
+                return (total > 0) ? static_cast<i64>(total) : kEAGAIN;
+            }
+            const i64 xfer = is_write ? ::duetos::ipc::PipeWrite(pidx, base + seg_off, chunk)
+                                      : ::duetos::ipc::PipeRead(pidx, base + seg_off, chunk);
+            if (xfer < 0)
+            {
+                return (total > 0) ? static_cast<i64>(total) : xfer;
+            }
+            if (xfer == 0)
+            {
                 return static_cast<i64>(total);
-            total += static_cast<u64>(wrote);
-            seg_off += static_cast<u64>(wrote);
-            segment_len -= static_cast<u64>(wrote);
+            }
+            total += static_cast<u64>(xfer);
+            seg_off += static_cast<u64>(xfer);
+            segment_len -= static_cast<u64>(xfer);
             if (total >= kLinuxVmspliceMaxBytes)
+            {
                 return static_cast<i64>(total);
+            }
         }
     }
     return static_cast<i64>(total);

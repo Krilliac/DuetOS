@@ -2,7 +2,8 @@
  * fiber_smoke -- exercise real Win32 Fiber + FLS APIs.
  *
  * Test plan:
- *   1. ConvertThreadToFiber -> creates fiber A (slot 0).
+ *   0. IsThreadAFiber       -> FALSE on a plain thread.
+ *   1. ConvertThreadToFiber -> creates fiber A (slot 0); IsThreadAFiber TRUE.
  *   2. CreateFiber          -> creates fiber B with its own stack.
  *   3. FlsAlloc             -> allocate one FLS slot.
  *   4. FlsSetValue in A     -> store 0xAAAA in A's FLS.
@@ -10,10 +11,16 @@
  *   6. FlsGetValue in A     -> must still be 0xAAAA (per-fiber isolation).
  *   7. DeleteFiber(B)       -> free B's resources.
  *   8. FlsFree              -> release the FLS slot.
+ *   9. ConvertFiberToThread -> TRUE; IsThreadAFiber FALSE afterwards.
+ *  10. ConvertFiberToThread -> FALSE + ERROR_ALREADY_THREAD on a plain thread.
+ *  11. ConvertThreadToFiber -> converts again (IsThreadAFiber TRUE) and
+ *                              ConvertFiberToThread reverts it cleanly.
  *
  * Expected serial output:
  *   [fiber_smoke] starting
+ *   [fiber_smoke] IsThreadAFiber(pre)  = PASS (FALSE)
  *   [fiber_smoke] ConvertThreadToFiber = PASS
+ *   [fiber_smoke] IsThreadAFiber(post) = PASS (TRUE)
  *   [fiber_smoke] CreateFiber          = PASS
  *   [fiber_smoke] FlsAlloc             = PASS
  *   [fiber_smoke] FlsSetValue(A)       = PASS
@@ -24,10 +31,21 @@
  *   [fiber_smoke] FlsGetValue(A)       = PASS (0xAAAA preserved)
  *   [fiber_smoke] DeleteFiber(B)       = PASS
  *   [fiber_smoke] FlsFree              = PASS
+ *   [fiber_smoke] ConvertFiberToThread = PASS
+ *   [fiber_smoke] IsThreadAFiber(rev)  = PASS (FALSE)
+ *   [fiber_smoke] ConvertFiberToThread(again) = PASS (ERROR_ALREADY_THREAD)
+ *   [fiber_smoke] ConvertThreadToFiber(re) = PASS
+ *   [fiber_smoke] ConvertFiberToThread(re) = PASS
  *   [fiber_smoke] done
  *   [ring3-fiber-smoke] PASS
  */
 #include <windows.h>
+
+/* mingw's winbase.h does not declare IsThreadAFiber (it lives in the
+ * Vista+ fibersapi surface); a compatible redeclaration is harmless. */
+WINBASEAPI BOOL WINAPI IsThreadAFiber(void);
+
+#define FIBER_SMOKE_ERROR_ALREADY_THREAD 1281u
 
 static void Out(const char* s)
 {
@@ -74,12 +92,35 @@ void __cdecl mainCRTStartup(void)
     int all_pass = 1;
     Out("[fiber_smoke] starting\r\n");
 
+    /* 0. A plain thread is not a fiber yet. */
+    Out("[fiber_smoke] IsThreadAFiber(pre)  = ");
+    if (!IsThreadAFiber())
+    {
+        Out("PASS (FALSE)\r\n");
+    }
+    else
+    {
+        Out("FAIL\r\n");
+        all_pass = 0;
+    }
+
     /* 1. Convert this thread into fiber A. */
     g_fiberA = ConvertThreadToFiber((void*)0xA0A0);
     Out("[fiber_smoke] ConvertThreadToFiber = ");
     if (g_fiberA != (void*)0)
     {
         Out("PASS\r\n");
+    }
+    else
+    {
+        Out("FAIL\r\n");
+        all_pass = 0;
+    }
+
+    Out("[fiber_smoke] IsThreadAFiber(post) = ");
+    if (IsThreadAFiber())
+    {
+        Out("PASS (TRUE)\r\n");
     }
     else
     {
@@ -156,6 +197,71 @@ void __cdecl mainCRTStartup(void)
         Out(free_ok ? "PASS\r\n" : "FAIL\r\n");
         if (!free_ok)
             all_pass = 0;
+    }
+
+    if (g_fiberA)
+    {
+        /* 9. Revert fiber A to a plain thread (B is already deleted). */
+        Out("[fiber_smoke] ConvertFiberToThread = ");
+        if (ConvertFiberToThread())
+        {
+            Out("PASS\r\n");
+        }
+        else
+        {
+            Out("FAIL\r\n");
+            all_pass = 0;
+        }
+
+        Out("[fiber_smoke] IsThreadAFiber(rev)  = ");
+        if (!IsThreadAFiber())
+        {
+            Out("PASS (FALSE)\r\n");
+        }
+        else
+        {
+            Out("FAIL\r\n");
+            all_pass = 0;
+        }
+
+        /* 10. Reverting a plain thread fails with ERROR_ALREADY_THREAD. */
+        SetLastError(0);
+        const BOOL again = ConvertFiberToThread();
+        const DWORD again_err = GetLastError();
+        Out("[fiber_smoke] ConvertFiberToThread(again) = ");
+        if (!again && again_err == FIBER_SMOKE_ERROR_ALREADY_THREAD)
+        {
+            Out("PASS (ERROR_ALREADY_THREAD)\r\n");
+        }
+        else
+        {
+            Out("FAIL\r\n");
+            all_pass = 0;
+        }
+
+        /* 11. The reverted thread converts cleanly again, and reverts again. */
+        void* fiberA2 = ConvertThreadToFiber((void*)0xA2A2);
+        Out("[fiber_smoke] ConvertThreadToFiber(re) = ");
+        if (fiberA2 != (void*)0 && IsThreadAFiber())
+        {
+            Out("PASS\r\n");
+        }
+        else
+        {
+            Out("FAIL\r\n");
+            all_pass = 0;
+        }
+
+        Out("[fiber_smoke] ConvertFiberToThread(re) = ");
+        if (fiberA2 != (void*)0 && ConvertFiberToThread() && !IsThreadAFiber())
+        {
+            Out("PASS\r\n");
+        }
+        else
+        {
+            Out("FAIL\r\n");
+            all_pass = 0;
+        }
     }
 
     Out("[fiber_smoke] done\r\n");

@@ -49,9 +49,14 @@
  * (see PngArena below); when it runs dry the decode fails cleanly
  * rather than overrunning.
  *
+ * APNG (animated PNG): PngIsApng / PngDecodeApng walk acTL / fcTL / fdAT and
+ * render every frame onto a canvas honouring each frame's offset, dispose op
+ * (none / background / previous) and blend op (source / over). PngDecode of an
+ * APNG still returns the default image (the IDAT data), so single-frame
+ * consumers keep working.
+ *
  * GAP — deliberately unimplemented (web targets don't need them
  * in v0; revisit when a real page demands one):
- *   - APNG (animation).
  *   - gAMA / sRGB / iCCP gamma & colour-profile correction.
  *   - Ancillary chunks beyond tRNS (all walked past tolerantly).
  */
@@ -101,6 +106,39 @@ struct PngImage
     u32 height = 0;
     u8* pixels = nullptr; // width * height * 4 bytes, R,G,B,A order
 };
+
+/// Hard cap on APNG frames decoded (a hostile acTL cannot ask for more).
+inline constexpr u32 kApngMaxFrames = 64;
+
+/// One rendered animation frame: the whole canvas (width * height * 4 bytes,
+/// R,G,B,A) as displayed while this frame is current, plus its delay.
+struct ApngFrame
+{
+    const u8* pixels = nullptr; // arena-owned
+    u32 delayMs = 0;            // delay_num / delay_den in ms (den 0 -> 100)
+};
+
+struct ApngAnimation
+{
+    u32 width = 0;
+    u32 height = 0;
+    u32 frameCount = 0;
+    u32 loopCount = 0;           // acTL num_plays; 0 = loop forever
+    bool defaultIsFrame = false; // the IDAT default image is frame 0
+    ApngFrame frames[kApngMaxFrames];
+};
+
+/// True iff `data` is a PNG whose chunk list has an acTL before the first IDAT.
+bool PngIsApng(const u8* data, u32 len);
+
+/// Decode every frame of an APNG into `out` (canvases allocated from `arena`).
+/// Rejects out-of-order sequence numbers, frame regions outside the canvas,
+/// a frame count that disagrees with acTL, and any corrupt chunk/stream.
+bool PngDecodeApng(const u8* data, u32 len, PngArena& arena, ApngAnimation* out);
+
+/// Upper bound on the PngArena bytes PngDecodeApng needs for an animation of
+/// the given canvas size, frame count and input length (0 on invalid input).
+u64 PngEstimateApngArenaBytes(u32 width, u32 height, u32 frames, u32 inputLen);
 
 /// Decode a PNG file in `data` (`len` bytes) to RGBA8888. On
 /// success fills `out` (width, height, and `pixels` allocated from

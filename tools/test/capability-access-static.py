@@ -17,29 +17,37 @@ SPAWN_ROWS = {"SYS_SPAWN", "SYS_PROCESS_SPAWN", "SYS_PROCESS_SPAWN_EX"}
 ALLOWED_DIRECT = {
     "kernel/proc/process.cpp": (
         re.compile(
-            r"(?:process|mutable_process)->"
+            r"\b(?:process|mutable_process)->"
             r"(?:caps|cap_ceiling|cap_leases|cap_lease_deadline_ns|cap_lease_generation)\b"
         ),
-        re.compile(r"p->(?:caps|cap_ceiling|cap_leases)\b"),
+        re.compile(r"\bp->(?:caps|cap_ceiling|cap_leases)\b"),
     ),
     "kernel/syscall/cap_gate.cpp": (
-        re.compile(r"(?:empty|trusted|promoted|renewed|expiring|clockless)\.(?:caps|cap_ceiling)\s*="),
+        re.compile(r"\b(?:empty|trusted|promoted|renewed|expiring|clockless)\.(?:caps|cap_ceiling)\s*="),
     ),
     "kernel/security/broker.cpp": (
-        re.compile(r"synth\.(?:caps|cap_ceiling)\s*="),
+        re.compile(r"\bsynth\.(?:caps|cap_ceiling)\s*="),
     ),
     "kernel/security/grace.cpp": (
-        re.compile(r"process\.(?:caps|cap_ceiling)\s*="),
+        re.compile(r"\bprocess\.(?:caps|cap_ceiling)\s*="),
     ),
     "kernel/shell/shell_security.cpp": (
-        re.compile(r"g_shell_proc\.cap_ceiling\s*=\s*duetos::core::CapSetTrusted\(\)"),
+        re.compile(r"\bg_shell_proc\.cap_ceiling\s*=\s*duetos::core::CapSetTrusted\(\)"),
     ),
     "kernel/subsystems/win32/token_syscall.cpp": (
-        re.compile(r"(?:disable_all|remove|disable|shell_off)\.cap_ceiling\s*="),
+        re.compile(r"\b(?:disable_all|remove|disable|shell_off)\.cap_ceiling\s*="),
     ),
     # Keyboard-state Caps Lock flag, unrelated to core::CapSet.
     "kernel/drivers/virtio/virtio_input.cpp": (
-        re.compile(r"g_input\.caps\b"),
+        re.compile(r"\bg_input\.caps\b"),
+    ),
+    # HdaWidget::caps (Audio Widget Capabilities word, HDA parameter 0x09),
+    # unrelated to core::CapSet.
+    "kernel/drivers/audio/hda.cpp": (
+        re.compile(r"\bw\.caps\b"),
+    ),
+    "kernel/drivers/audio/hda_codec_graph.h": (
+        re.compile(r"\b(?:w|s|sink|dac|pin)(?:\.|->)caps\b"),
     ),
 }
 
@@ -74,6 +82,19 @@ def strip_comments(text: str) -> str:
     return "".join(out)
 
 
+def line_has_disallowed_access(rel: str, line: str) -> bool:
+    """True if any direct capability access on `line` is not covered by an
+    allowlist match. Each access is checked on its own, so an allowlisted
+    token (e.g. HdaWidget `w.caps`) cannot hide a real `proc->caps` that
+    shares its line."""
+    allowed_spans = [match.span() for pattern in ALLOWED_DIRECT.get(rel, ()) for match in pattern.finditer(line)]
+    for access in DIRECT_CAPS.finditer(line):
+        start, end = access.span()
+        if not any(a_start <= start and end <= a_end for a_start, a_end in allowed_spans):
+            return True
+    return False
+
+
 def scan_direct_access(repo: Path) -> list[str]:
     violations: list[str] = []
     for path in sorted((repo / "kernel").rglob("*")):
@@ -82,12 +103,34 @@ def scan_direct_access(repo: Path) -> list[str]:
         rel = path.relative_to(repo).as_posix()
         stripped = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         for line_no, line in enumerate(stripped.splitlines(), start=1):
-            if not DIRECT_CAPS.search(line):
-                continue
-            if any(pattern.search(line) for pattern in ALLOWED_DIRECT.get(rel, ())):
-                continue
-            violations.append(f"{rel}:{line_no}: direct Process capability access: {line.strip()}")
+            if line_has_disallowed_access(rel, line):
+                violations.append(f"{rel}:{line_no}: direct Process capability access: {line.strip()}")
     return violations
+
+
+# (path, line, expected_violation). Checked before every scan, so the
+# matcher itself is exercised each time this static test runs.
+SELF_TEST_CASES = (
+    ("kernel/drivers/audio/hda.cpp", "const u32 c = w.caps;", False),
+    ("kernel/drivers/audio/hda.cpp", "const u64 c = w.caps | proc->caps;", True),
+    ("kernel/drivers/audio/hda.cpp", "x = neww.caps;", True),
+    ("kernel/drivers/virtio/virtio_input.cpp", "if (g_input.caps & 1) proc->cap_ceiling = 0;", True),
+    ("kernel/proc/process.cpp", "p->caps = next;", False),
+    ("kernel/proc/process.cpp", "mp->caps = next;", True),
+    ("kernel/security/broker.cpp", "synth.caps = proc->caps;", True),
+    ("kernel/security/broker.cpp", "synth.caps = mask;", False),
+    ("kernel/mm/other.cpp", "w.caps = 0;", True),
+    ("kernel/mm/other.cpp", "bits.caps[3] = 0;", False),
+)
+
+
+def self_test() -> list[str]:
+    failures = []
+    for rel, line, expected in SELF_TEST_CASES:
+        got = line_has_disallowed_access(rel, line)
+        if got != expected:
+            failures.append(f"self-test: {rel}: {line!r}: expected violation={expected}, got {got}")
+    return failures
 
 
 def scan_spawn_rows(repo: Path) -> list[str]:
@@ -118,6 +161,12 @@ def main() -> int:
     )
     args = parser.parse_args()
     repo = args.root.resolve()
+
+    failures = self_test()
+    if failures:
+        print("\n".join(failures))
+        print(f"capability static scan: FAIL (matcher self-test, {len(failures)} case(s))")
+        return 1
 
     violations = scan_direct_access(repo) + scan_spawn_rows(repo)
     if violations:

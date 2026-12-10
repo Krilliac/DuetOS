@@ -1050,11 +1050,83 @@ void CssSelfTest()
         arena.Rewind(flexMark);
     }
 
+    // --- Check 28: Wave 12 CSS properties (order, align-content, baseline,
+    //     position/z-index, overflow, float/clear, grid, per-edge borders) ---
+    {
+        const u32 w12Mark = arena.BytesUsed();
+        const char* w12Html = "<html><body>"
+                              "<div id=\"g\"><div id=\"p\"></div><div id=\"b\"></div></div>"
+                              "</body></html>";
+        const char* w12Css = "#g { display: grid; grid-template-columns: 50px repeat(2, 1fr); "
+                             "align-content: space-between; align-items: baseline; overflow: hidden; }"
+                             "#p { position: absolute; top: 10px; left: 20px; z-index: 5; order: -2; "
+                             "float: left; clear: both; }"
+                             "#b { border-top: 2px solid red; border-left-width: 4px; border-left-color: blue; }";
+        Node* w12Doc = ParseHtml(w12Html, static_cast<u32>(duetos::core::StrLen(w12Html)), arena);
+        StyleSheet w12Sheet{};
+        ParseStyleSheet(w12Sheet, w12Css, static_cast<u32>(duetos::core::StrLen(w12Css)), /*userAgent=*/false, arena);
+        StyleMap w12Map = ComputeStyles(w12Doc, w12Sheet, arena);
+        const Node* gEl = nullptr;
+        const Node* pEl = nullptr;
+        const Node* bEl = nullptr;
+        for (u32 i = 0; i < w12Map.count; ++i)
+        {
+            const char* id = w12Map.keys[i]->GetAttr("id");
+            if (id == nullptr)
+            {
+                continue;
+            }
+            if (duetos::core::StrEqual(id, "g"))
+            {
+                gEl = w12Map.keys[i];
+            }
+            else if (duetos::core::StrEqual(id, "p"))
+            {
+                pEl = w12Map.keys[i];
+            }
+            else if (duetos::core::StrEqual(id, "b"))
+            {
+                bEl = w12Map.keys[i];
+            }
+        }
+        const ComputedStyle* gs = w12Map.Get(gEl);
+        const ComputedStyle* ps = w12Map.Get(pEl);
+        const ComputedStyle* bs = w12Map.Get(bEl);
+        if (gs == nullptr || ps == nullptr || bs == nullptr)
+        {
+            Fail(127);
+            return;
+        }
+        GridTrack tr[8]{};
+        u32 nTr = 0;
+        if (gs->display != Display::Grid || !ParseGridTrackList(gs->gridTemplateColumns, tr, 8, nTr) || nTr != 3 ||
+            tr[0].kind != GridTrackKind::Px || tr[0].value != 50 || tr[1].kind != GridTrackKind::Fr ||
+            tr[2].kind != GridTrackKind::Fr || gs->alignContent != AlignContent::SpaceBetween ||
+            gs->alignItems != AlignItems::Baseline || gs->overflowX != Overflow::Hidden)
+        {
+            Fail(28);
+            return;
+        }
+        if (ps->position != Position::Absolute || ps->top.value != 10 || ps->left.value != 20 || !ps->hasZIndex ||
+            ps->zIndex != 5 || ps->order != -2 || ps->floatKind != FloatKind::Left || ps->clearKind != ClearKind::Both)
+        {
+            Fail(29);
+            return;
+        }
+        if (!bs->hasPerEdgeBorder || bs->borderTop.width != 2 || !ColorEq(bs->borderTop.color, 255, 0, 0) ||
+            bs->borderLeft.width != 4 || !ColorEq(bs->borderLeft.color, 0, 0, 255) || bs->borderRight.width != 0)
+        {
+            Fail(30);
+            return;
+        }
+        arena.Rewind(w12Mark);
+    }
+
     arch::SerialWrite("[css-selftest] PASS (cascade specificity inline inherit UA display-none color "
                       "first-child last-child nth-child attr-selectors child-combinator "
                       "sibling-combinators not nth-formula of-type nth-of-type "
                       "first/last-of-type only-child only-of-type nth-last-child nth-last-of-type "
-                      "combinator-backtracking deep-not-bound flexbox)\n");
+                      "combinator-backtracking deep-not-bound flexbox wave12-layout-props)\n");
 }
 
 } // namespace duetos::web

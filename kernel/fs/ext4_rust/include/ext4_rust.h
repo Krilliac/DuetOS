@@ -110,6 +110,36 @@ struct DuetosExt4DirEntry
     u8 _pad[3];
 };
 
+struct DuetosExt4DxRoot
+{
+    u8 hash_version;
+    u8 info_length;
+    u8 indirect_levels;
+    u8 unused_flags;
+    u16 limit;
+    u16 count;
+    u32 entries_offset;
+    u8 ok;
+    u8 _pad[3];
+};
+
+struct DuetosExt4DxNode
+{
+    u16 limit;
+    u16 count;
+    u32 entries_offset;
+    u8 ok;
+    u8 _pad[7];
+};
+
+struct DuetosExt4DxEntry
+{
+    u32 hash;
+    u32 block;
+    u8 ok;
+    u8 _pad[7];
+};
+
 extern "C"
 {
     bool duetos_ext4_parse_superblock(const u8* buf, usize len, DuetosExt4Superblock* out);
@@ -123,6 +153,10 @@ extern "C"
     /// (rec_len) on success, 0 on a hard error. `out->ok == 1` for
     /// a real entry; `out->ok == 0` for a placeholder slot.
     u32 duetos_ext4_parse_dirent(const u8* block, usize block_len, u32 byte_off, DuetosExt4DirEntry* out);
+
+    bool duetos_ext4_parse_dx_root(const u8* buf, usize len, u32 block_size, DuetosExt4DxRoot* out);
+    bool duetos_ext4_parse_dx_node(const u8* buf, usize len, u32 block_size, DuetosExt4DxNode* out);
+    bool duetos_ext4_parse_dx_entry(const u8* buf, usize len, u32 entries_offset, u16 idx, DuetosExt4DxEntry* out);
 }
 
 } // namespace duetos::fs::ext4_rust

@@ -35,7 +35,11 @@ struct DuetosAmlRegion
     char path[64];
     u8 space;
     u8 source_table_idx;
-    u8 _pad[2];
+    u8 computed;
+    u8 _pad;
+    u32 expr_offset;
+    u32 expr_limit;
+    u32 _pad2;
     u64 base;
     u64 length;
 };

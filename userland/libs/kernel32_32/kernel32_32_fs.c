@@ -30,6 +30,7 @@
  */
 
 #include "kernel32_32_internal.h"
+#include "kernel32_32_fileio.h"
 #include "kernel32_32_paths.h"
 
 /* Win32 constants used below. Declared locally — the DLL is
@@ -68,10 +69,21 @@ void __stdcall SetLastError(DWORD err);
  * and whose non-zero generation occupies bits 12..30, or (HANDLE)-1.
  * The syscall's u64(-1) failure value arrives in eax as 0xFFFFFFFF,
  * which is already INVALID_HANDLE_VALUE, so failure is a pass-through. */
-static HANDLE Duet32FileOpen(const char* path, int len)
+/* rsi bit 31 tells the kernel edx carries dwDesiredAccess, which it
+ * stores as the handle's granted-access mask and checks on every read /
+ * write / truncate / SetFileTime (kernel/fs/win32_file_access.h).
+ * rsi bit 30 tells it r10 (esi here, the fourth argument) carries
+ * dwShareMode: a FAT32 file opened without FILE_SHARE_DELETE refuses
+ * DeleteFile / MoveFile from anyone with a sharing violation until the
+ * handle closes. */
+#define DUET32_FILE_OPEN_ACCESS_PRESENT 0x80000000u
+#define DUET32_FILE_OPEN_SHARE_MODE_PRESENT 0x40000000u
+
+static HANDLE Duet32FileOpen(const char* path, int len, DWORD access, DWORD share_mode)
 {
-    return (HANDLE)(unsigned long)(unsigned)duet_syscall2(20 /* SYS_FILE_OPEN */, (unsigned)(unsigned long)path,
-                                                          (unsigned)len);
+    return (HANDLE)(unsigned long)(unsigned)duet_syscall4(
+        20 /* SYS_FILE_OPEN */, (unsigned)(unsigned long)path,
+        (unsigned)len | DUET32_FILE_OPEN_ACCESS_PRESENT | DUET32_FILE_OPEN_SHARE_MODE_PRESENT, access, share_mode);
 }
 
 /* Create the file at `path` with zero initial bytes. `path_cap` is
@@ -83,40 +95,56 @@ static HANDLE Duet32FileCreate(const char* path, int len)
                                                           (unsigned)len, 0u /* no initial bytes */, 0u);
 }
 
+/* Zero the length of an open file through SYS_FILE_TRUNCATE. On failure
+ * the handle is closed (so no slot leaks), last-error is
+ * ERROR_ACCESS_DENIED and 0 is returned. */
+static int Duet32TruncateToZero(HANDLE h)
+{
+    const unsigned raw = (unsigned)(unsigned long)h;
+    if (duet_syscall2(232 /* SYS_FILE_TRUNCATE */, raw, 0u) == 0)
+        return 1;
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, raw);
+    SetLastError(5 /* ERROR_ACCESS_DENIED */);
+    return 0;
+}
+
 /*
  * CreateFileA — the disposition is honoured against the two
  * primitives the kernel actually provides (SYS_FILE_OPEN and
  * SYS_FILE_CREATE):
  *
  *   CREATE_NEW        create; fails if the file exists (exact Win32).
- *   CREATE_ALWAYS     create; falls back to open when the name is
- *                     taken.
+ *   CREATE_ALWAYS     create; when the name is taken, open it and
+ *                     truncate to zero bytes through SYS_FILE_TRUNCATE
+ *                     (232), setting last-error ERROR_ALREADY_EXISTS
+ *                     on success as Win32 does.
  *   OPEN_EXISTING     open (exact Win32).
- *   OPEN_ALWAYS       open, then create on miss (exact Win32).
- *   TRUNCATE_EXISTING open.
+ *   OPEN_ALWAYS       open, then create on miss (exact Win32);
+ *                     ERROR_ALREADY_EXISTS when it opened.
+ *   TRUNCATE_EXISTING open, then truncate to zero bytes.
  *   anything else     open — Win32 rejects an out-of-range
  *                     disposition, but failing closed here would turn
  *                     a caller's sloppy constant into an unexplained
  *                     open failure.
  *
- * GAP: no truncation primitive — CREATE_ALWAYS and TRUNCATE_EXISTING
- * leave existing content in place instead of zeroing the file, so a
- * caller that rewrites a shorter payload sees the old tail. Revisit
- * when the kernel grows SYS_FILE_TRUNCATE / an O_TRUNC flag on
- * SYS_FILE_OPEN.
+ * A truncation the kernel refuses (read-only backing, no kCapFsWrite)
+ * closes the fresh handle and fails with ERROR_ACCESS_DENIED, matching
+ * Win32's requirement that these dispositions need write access.
  *
- * dwDesiredAccess / dwShareMode / lpSecurityAttributes /
- * dwFlagsAndAttributes / hTemplateFile are not consulted: the kernel
- * decides access from the process's caps (kCapFsRead / kCapFsWrite)
- * at each read/write, which is the authority. Advisory share modes and
- * ACLs have no kernel-side backing to honour.
+ * dwDesiredAccess travels to SYS_FILE_OPEN, which stores it as the
+ * handle's granted-access mask: a GENERIC_READ handle cannot write,
+ * truncate or set times (the process's caps still gate each transfer
+ * too). Handles made by SYS_FILE_CREATE (the create dispositions) keep
+ * full access. dwShareMode travels to SYS_FILE_OPEN too; the kernel
+ * enforces FILE_SHARE_DELETE (DeleteFile / MoveFile of a FAT32 file held
+ * without it fail with ERROR_SHARING_VIOLATION). SYS_FILE_CREATE handles
+ * share everything. lpSecurityAttributes / dwFlagsAndAttributes /
+ * hTemplateFile are not consulted: ACLs have no kernel-side backing.
  */
 __declspec(dllexport) HANDLE __stdcall CreateFileA(const char* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                                    void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                                    DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
-    (void)dwDesiredAccess;
-    (void)dwShareMode;
     (void)lpSecurityAttributes;
     (void)dwFlagsAndAttributes;
     (void)hTemplateFile;
@@ -139,17 +167,33 @@ __declspec(dllexport) HANDLE __stdcall CreateFileA(const char* lpFileName, DWORD
         h = Duet32FileCreate(path, len);
         if (Duet32IsFileHandle(h))
             return h;
-        return Duet32FileOpen(path, len);
+        h = Duet32FileOpen(path, len, dwDesiredAccess, dwShareMode);
+        if (!Duet32IsFileHandle(h))
+            return h;
+        if (!Duet32TruncateToZero(h))
+            return DUET32_INVALID_HANDLE_VALUE;
+        SetLastError(183 /* ERROR_ALREADY_EXISTS */);
+        return h;
 
     case DUET32_OPEN_ALWAYS:
-        h = Duet32FileOpen(path, len);
+        h = Duet32FileOpen(path, len, dwDesiredAccess, dwShareMode);
         if (Duet32IsFileHandle(h))
+        {
+            SetLastError(183 /* ERROR_ALREADY_EXISTS */);
             return h;
+        }
         return Duet32FileCreate(path, len);
 
     case DUET32_OPEN_EXISTING:
+        return Duet32FileOpen(path, len, dwDesiredAccess, dwShareMode);
+
     case DUET32_TRUNCATE_EXISTING:
-        return Duet32FileOpen(path, len);
+        h = Duet32FileOpen(path, len, dwDesiredAccess, dwShareMode);
+        if (!Duet32IsFileHandle(h))
+            return h;
+        if (!Duet32TruncateToZero(h))
+            return DUET32_INVALID_HANDLE_VALUE;
+        return h;
 
     default:
         SetLastError(DUET32_ERROR_INVALID_PARAMETER);
@@ -176,6 +220,91 @@ __declspec(dllexport) HANDLE __stdcall CreateFileW(const wchar_t16* lpFileName, 
  * ReadFile
  * ------------------------------------------------------------------ */
 
+/* i386 OVERLAPPED: Internal +0, InternalHigh +4, Offset +8,
+ * OffsetHigh +12, hEvent +16. Shared with WriteFile in kernel32_32.c
+ * (same DLL, not exported). */
+#define DUET32_OV_INTERNAL 0u
+#define DUET32_OV_INTERNAL_HIGH 4u
+#define DUET32_OV_OFFSET 8u
+#define DUET32_OV_OFFSET_HIGH 12u
+#define DUET32_OV_HEVENT 16u
+
+static unsigned Duet32OvRead(const void* ov, unsigned off)
+{
+    unsigned v;
+    __builtin_memcpy(&v, (const unsigned char*)ov + off, sizeof(v));
+    return v;
+}
+
+static void Duet32OvWrite(void* ov, unsigned off, unsigned v)
+{
+    __builtin_memcpy((unsigned char*)ov + off, &v, sizeof(v));
+}
+
+/* Per-handle transfer locks (kernel32_32_fileio.h). Every cursor-based
+ * transfer or cursor move on a kernel file handle runs under its
+ * handle's lock. Overlapped transfers do not: they use the positional
+ * SYS_FILE_READ_AT / SYS_FILE_WRITE_AT, which neither use nor move the
+ * cursor. Shared with kernel32_32.c (WriteFile) and kernel32_32_misc.c;
+ * not exported. */
+static volatile int s_file_io_locks[DUET32_FILE_IO_STRIPES];
+
+void Duet32FileIoLock(unsigned h)
+{
+    Duet32FileIoAcquire(&s_file_io_locks[Duet32FileIoStripe(h)]);
+}
+
+void Duet32FileIoUnlock(unsigned h)
+{
+    Duet32FileIoRelease(&s_file_io_locks[Duet32FileIoStripe(h)]);
+}
+
+/* Start an overlapped transfer: copy OVERLAPPED.Offset / OffsetHigh
+ * out of the caller's structure into `*off_lo` / `*off_hi` (read once,
+ * before any syscall, so a caller rewriting its OVERLAPPED mid-call
+ * cannot split the offset) and clear hEvent (Win32 resets it when the
+ * operation begins). The transfer then runs through the positional
+ * SYS_FILE_READ_AT / SYS_FILE_WRITE_AT, which take the full 64-bit
+ * offset as two 32-bit halves and never touch the handle cursor, so no
+ * per-handle lock is needed. Returns 1. */
+int Duet32OverlappedBegin(void* ov, unsigned* off_lo, unsigned* off_hi)
+{
+    *off_lo = Duet32OvRead(ov, DUET32_OV_OFFSET);
+    *off_hi = Duet32OvRead(ov, DUET32_OV_OFFSET_HIGH);
+    const unsigned ev = Duet32OvRead(ov, DUET32_OV_HEVENT) & ~1u;
+    if (ev != 0u)
+        duet_syscall1(32 /* SYS_EVENT_RESET */, ev);
+    return 1;
+}
+
+/* Finish a synchronously-completed overlapped transfer: stamp status
+ * and byte count, then signal hEvent (low bit is the IOCP-suppress
+ * flag, not part of the handle). */
+void Duet32OverlappedComplete(void* ov, unsigned status, unsigned bytes)
+{
+    Duet32OvWrite(ov, DUET32_OV_INTERNAL, status);
+    Duet32OvWrite(ov, DUET32_OV_INTERNAL_HIGH, bytes);
+    const unsigned ev = Duet32OvRead(ov, DUET32_OV_HEVENT) & ~1u;
+    if (ev != 0u)
+        duet_syscall1(31 /* SYS_EVENT_SET */, ev);
+}
+
+/* Queue the IOCP completion packet of an overlapped transfer that just
+ * finished successfully on kernel file handle `h` (SYS_WIN32_EXT_OP op 14,
+ * FileIocpComplete). Win32 queues a packet for every overlapped success on
+ * a handle bound to a port unless hEvent carries the low "skip port" bit;
+ * an unbound handle (rv 1) needs nothing. A full port ring is reported to
+ * the caller only through the missing packet -- the transfer itself
+ * succeeded, so ReadFile / WriteFile still return TRUE (Win32 does the
+ * same: the I/O result and the queueing are separate). */
+void Duet32OverlappedPostFile(unsigned h, void* ov, unsigned bytes)
+{
+    if ((Duet32OvRead(ov, DUET32_OV_HEVENT) & 1u) != 0u)
+        return;
+    (void)duet_syscall5(240 /* SYS_WIN32_EXT_OP */, 14u /* kWin32ExtFileIocpComplete */, h, (unsigned)(unsigned long)ov,
+                        bytes, 0u /* STATUS_SUCCESS */);
+}
+
 /*
  * ReadFile — kernel file handles go to SYS_FILE_READ, which advances
  * the per-handle cursor and returns the byte count (0 at EOF).
@@ -185,11 +314,23 @@ __declspec(dllexport) HANDLE __stdcall CreateFileW(const wchar_t16* lpFileName, 
  * write-only, both reported as TRUE with *lpRead = 0 rather than a
  * failure — that is what a Win32 caller's EOF check expects.
  *
- * GAP: lpOverlapped is not honoured. The 64-bit path seeks to
- * OVERLAPPED.Offset and posts an IOCP completion; the 32-bit set has
- * no IOCP surface, so an overlapped read here would silently behave
- * synchronously at the current cursor. Rejecting it is the honest
- * answer until the PE32 IOCP slice lands.
+ * lpOverlapped on a kernel file handle is honoured with synchronous
+ * completion, which Win32 permits: the read runs at OVERLAPPED.Offset
+ * (full 64-bit) through the positional SYS_FILE_READ_AT, which neither
+ * uses nor moves the handle cursor, so concurrent overlapped transfers
+ * on one handle never use each other's offset and need no lock; then
+ * Internal / InternalHigh are stamped, hEvent (low bit masked) is
+ * signalled, and the call returns TRUE with *lpRead valid. A read that
+ * starts at or past EOF returns FALSE with ERROR_HANDLE_EOF and
+ * STATUS_END_OF_FILE in Internal. Non-overlapped reads use the cursor
+ * (SYS_FILE_READ) under the handle's transfer lock
+ * (kernel32_32_fileio.h).
+ *
+ * A successful overlapped transfer on a handle bound to an I/O
+ * completion port (CreateIoCompletionPort(hFile, ...)) also queues a
+ * completion packet {lpOverlapped, key, bytes, STATUS_SUCCESS} there
+ * (Duet32OverlappedPostFile); failures and EOF complete synchronously
+ * with FALSE and queue nothing, as on Windows.
  */
 __declspec(dllexport) BOOL __stdcall ReadFile(HANDLE hFile, void* lpBuffer, DWORD nNumberOfBytesToRead, DWORD* lpRead,
                                               void* lpOverlapped)
@@ -208,32 +349,46 @@ __declspec(dllexport) BOOL __stdcall ReadFile(HANDLE hFile, void* lpBuffer, DWOR
         SetLastError(DUET32_ERROR_INVALID_HANDLE);
         return 0;
     }
+    int rv;
     if (lpOverlapped != (void*)0)
     {
-        SetLastError(DUET32_ERROR_INVALID_PARAMETER);
+        unsigned off_lo = 0u;
+        unsigned off_hi = 0u;
+        (void)Duet32OverlappedBegin(lpOverlapped, &off_lo, &off_hi);
+        rv = duet_syscall5(242 /* SYS_FILE_READ_AT */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead,
+                           off_lo, off_hi);
+    }
+    else
+    {
+        Duet32FileIoLock(h);
+        rv = duet_syscall3(21 /* SYS_FILE_READ */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead);
+        Duet32FileIoUnlock(h);
+    }
+    if (rv < 0)
+    {
+        if (lpOverlapped != (void*)0)
+            Duet32OverlappedComplete(lpOverlapped, 0xC0000001u /* STATUS_UNSUCCESSFUL */, 0u);
         return 0;
     }
-
-    const int rv = duet_syscall3(21 /* SYS_FILE_READ */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead);
-    if (rv < 0)
-        return 0;
     if (lpRead != (DWORD*)0)
         *lpRead = (DWORD)rv;
+    if (lpOverlapped != (void*)0)
+    {
+        if (rv == 0 && nNumberOfBytesToRead != 0)
+        {
+            Duet32OverlappedComplete(lpOverlapped, 0xC0000011u /* STATUS_END_OF_FILE */, 0u);
+            SetLastError(38 /* ERROR_HANDLE_EOF */);
+            return 0;
+        }
+        Duet32OverlappedComplete(lpOverlapped, 0u, (unsigned)rv);
+        Duet32OverlappedPostFile(h, lpOverlapped, (unsigned)rv);
+    }
     return 1;
 }
 
 /* ------------------------------------------------------------------
  * Seek / size
  * ------------------------------------------------------------------ */
-
-/* Raw seek. `offset` must be non-negative — see the ABI note in
- * kernel32_32_internal.h: a negative 32-bit argument reaches the
- * kernel zero-extended, not sign-extended. Returns the new cursor
- * position, or -1 on failure. */
-static int Duet32FileSeek(unsigned h, unsigned offset, unsigned whence)
-{
-    return duet_syscall3(23 /* SYS_FILE_SEEK */, h, offset, whence);
-}
 
 /* Fetch the file size via SYS_FILE_FSTAT. The kernel writes a full
  * u64 into the caller's slot, so the high dword survives even though
@@ -244,76 +399,148 @@ static int Duet32FileSize(unsigned h, unsigned long long* out)
     return duet_syscall2(24 /* SYS_FILE_FSTAT */, h, (unsigned)(unsigned long)out) == 0;
 }
 
-/*
- * SetFilePointer — resolves every move to a non-negative absolute
- * offset before issuing SYS_FILE_SEEK, because the 32-bit syscall ABI
- * zero-extends its arguments (kernel32_32_internal.h). Relative
- * FILE_CURRENT / FILE_END moves therefore query their live anchor,
- * apply the signed delta, reject a negative result, and seek FILE_BEGIN.
- *
- * GAP: offsets are limited to 0..INT_MAX. The i386 syscall wrapper
- * returns an `int`, so a successful cursor with bit 31 set is
- * indistinguishable from negative errno. lpDistanceToMoveHigh is
- * accepted only when it is NULL or points at 0 — a genuinely 64-bit
- * distance cannot be expressed through the i386 `int $0x80` argument
- * registers, so it fails with ERROR_INVALID_PARAMETER rather than
- * silently seeking somewhere else. The returned high dword is written
- * as 0 for the same reason: the kernel's new-cursor value comes back
- * in eax, truncated to 32 bits. Revisit alongside the multi-GB
- * bundled-data rung, which is what will first need it.
- */
-__declspec(dllexport) DWORD __stdcall SetFilePointer(HANDLE hFile, int lDistanceToMove, int* lpDistanceToMoveHigh,
-                                                     DWORD dwMoveMethod)
+/* SYS_WIN32_EXT_OP (240) op 1, FileSeek64: rsi = handle, rdx = i64*
+ * in/out (signed distance in, new absolute position out), r10 =
+ * whence. The distance travels through memory, so the full 64-bit
+ * Win32 range survives the zero-extending `int $0x80` remap and the
+ * position comes back without being squeezed through eax. Returns 1
+ * and the new position on success. */
+#define DUET32_SYS_WIN32_EXT_OP 240
+#define DUET32_EXT_FILE_SEEK64 1u
+#define DUET32_EXT_FILE_GET_TIMES 2u
+#define DUET32_EXT_FILE_SET_TIMES 3u
+#define DUET32_ERROR_NEGATIVE_SEEK 131u
+
+static int Duet32FileSeek64(unsigned h, long long distance, unsigned whence, unsigned long long* out_pos)
+{
+    long long io = distance;
+    Duet32FileIoLock(h);
+    const int rc = duet_syscall4(DUET32_SYS_WIN32_EXT_OP /* SYS_WIN32_EXT_OP */, DUET32_EXT_FILE_SEEK64, h,
+                                 (unsigned)(unsigned long)&io, whence);
+    Duet32FileIoUnlock(h);
+    if (rc != 0)
+        return 0;
+    *out_pos = (unsigned long long)io;
+    return 1;
+}
+
+/* Shared tail of SetFilePointer / SetFilePointerEx: validate, seek,
+ * and set the Win32 error on failure (ERROR_NEGATIVE_SEEK for a
+ * backwards move the kernel refused, else ERROR_INVALID_PARAMETER). */
+static int Duet32SetFilePointer64(HANDLE hFile, long long distance, DWORD dwMoveMethod, unsigned long long* out_pos)
 {
     if (!Duet32IsFileHandle(hFile))
     {
         SetLastError(DUET32_ERROR_INVALID_HANDLE);
-        return DUET32_INVALID_SET_FILE_POINTER;
+        return 0;
     }
-    if (lpDistanceToMoveHigh != (int*)0 && *lpDistanceToMoveHigh != 0)
+    if (dwMoveMethod != DUET32_FILE_BEGIN && dwMoveMethod != DUET32_FILE_CURRENT && dwMoveMethod != DUET32_FILE_END)
+    {
+        SetLastError(DUET32_ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!Duet32FileSeek64((unsigned)(unsigned long)hFile, distance, dwMoveMethod, out_pos))
+    {
+        SetLastError(distance < 0 ? DUET32_ERROR_NEGATIVE_SEEK : DUET32_ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * SetFilePointer - full 64-bit Win32 semantics through FileSeek64.
+ * With lpDistanceToMoveHigh the (low, high) pair is one signed 64-bit
+ * distance and the new position is split across the return value and
+ * *lpDistanceToMoveHigh; without it the low dword is a signed 32-bit
+ * move and a resulting position above 4 GiB fails (Win32 contract).
+ * A successful position whose low dword is 0xFFFFFFFF sets
+ * GetLastError to NO_ERROR so callers can tell it from failure.
+ */
+__declspec(dllexport) DWORD __stdcall SetFilePointer(HANDLE hFile, int lDistanceToMove, int* lpDistanceToMoveHigh,
+                                                     DWORD dwMoveMethod)
+{
+    const long long distance = Duet32ComposeMoveDistance(lDistanceToMove, lpDistanceToMoveHigh);
+    unsigned long long pos = 0;
+    if (!Duet32SetFilePointer64(hFile, distance, dwMoveMethod, &pos))
+        return DUET32_INVALID_SET_FILE_POINTER;
+    unsigned low = 0;
+    int high = 0;
+    if (!Duet32SplitSeekResult(pos, lpDistanceToMoveHigh != (int*)0, &low, &high))
     {
         SetLastError(DUET32_ERROR_INVALID_PARAMETER);
         return DUET32_INVALID_SET_FILE_POINTER;
     }
-    const unsigned h = (unsigned)(unsigned long)hFile;
-
-    /* Every relative move needs a live anchor so it can be issued as
-     * an absolute seek whose result is bounded below INT_MAX. */
-    long long anchor = 0;
-    if (dwMoveMethod == DUET32_FILE_CURRENT)
-    {
-        const int cur = Duet32FileSeek(h, 0u, DUET32_FILE_CURRENT);
-        if (cur < 0)
-            return DUET32_INVALID_SET_FILE_POINTER;
-        anchor = (long long)(unsigned)cur;
-    }
-    else if (dwMoveMethod == DUET32_FILE_END)
-    {
-        unsigned long long size;
-        if (!Duet32FileSize(h, &size))
-            return DUET32_INVALID_SET_FILE_POINTER;
-        if (size > 0xFFFFFFFFULL)
-        {
-            SetLastError(DUET32_ERROR_INVALID_PARAMETER);
-            return DUET32_INVALID_SET_FILE_POINTER;
-        }
-        anchor = (long long)size;
-    }
-
-    unsigned long long target = 0;
-    unsigned target_whence = 0;
-    if (!Duet32ResolveSeekTarget(anchor, lDistanceToMove, dwMoveMethod, &target, &target_whence))
-    {
-        SetLastError(DUET32_ERROR_INVALID_PARAMETER);
-        return DUET32_INVALID_SET_FILE_POINTER;
-    }
-
-    const int rv = Duet32FileSeek(h, (unsigned)target, target_whence);
-    if (rv < 0)
-        return DUET32_INVALID_SET_FILE_POINTER;
     if (lpDistanceToMoveHigh != (int*)0)
-        *lpDistanceToMoveHigh = 0;
-    return (DWORD)rv;
+        *lpDistanceToMoveHigh = high;
+    if (low == DUET32_INVALID_SET_FILE_POINTER)
+        SetLastError(0u /* NO_ERROR */);
+    return (DWORD)low;
+}
+
+/* SetFilePointerEx - LARGE_INTEGER in, optional LARGE_INTEGER out. */
+__declspec(dllexport) BOOL __stdcall SetFilePointerEx(HANDLE hFile, long long liDistanceToMove,
+                                                      long long* lpNewFilePointer, DWORD dwMoveMethod)
+{
+    unsigned long long pos = 0;
+    if (!Duet32SetFilePointer64(hFile, liDistanceToMove, dwMoveMethod, &pos))
+        return 0;
+    if (lpNewFilePointer != (long long*)0)
+        *lpNewFilePointer = (long long)pos;
+    return 1;
+}
+
+/* GetFileTime / SetFileTime - SYS_WIN32_EXT_OP ops 2 / 3 against the
+ * kernel's per-file timestamp overlay (kernel/fs/file_times.h). The
+ * kernel exchanges three u64 FILETIMEs {creation, access, write}; a
+ * NULL FILETIME pointer on Set travels as 0, which the kernel treats as
+ * "leave unchanged" (as does 0xFFFFFFFF'FFFFFFFF). Set requires
+ * kCapFsWrite kernel-side. */
+__declspec(dllexport) BOOL __stdcall GetFileTime(HANDLE hFile, DWORD* lpCreation, DWORD* lpAccess, DWORD* lpWrite)
+{
+    unsigned long long t[3] = {0, 0, 0};
+    if (!Duet32IsFileHandle(hFile) ||
+        duet_syscall3(DUET32_SYS_WIN32_EXT_OP /* SYS_WIN32_EXT_OP */, DUET32_EXT_FILE_GET_TIMES,
+                      (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)t) != 0)
+    {
+        SetLastError(DUET32_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    DWORD* outs[3] = {lpCreation, lpAccess, lpWrite};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (outs[i] != (DWORD*)0)
+        {
+            outs[i][0] = (DWORD)(t[i] & 0xFFFFFFFFu);
+            outs[i][1] = (DWORD)(t[i] >> 32);
+        }
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall SetFileTime(HANDLE hFile, const void* c, const void* a, const void* w)
+{
+    if (!Duet32IsFileHandle(hFile))
+    {
+        SetLastError(DUET32_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    const void* ins[3] = {c, a, w};
+    unsigned long long t[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i)
+    {
+        if (ins[i] != (const void*)0)
+        {
+            const DWORD* ft = (const DWORD*)ins[i];
+            t[i] = (unsigned long long)ft[0] | ((unsigned long long)ft[1] << 32);
+        }
+    }
+    if (duet_syscall3(DUET32_SYS_WIN32_EXT_OP /* SYS_WIN32_EXT_OP */, DUET32_EXT_FILE_SET_TIMES,
+                      (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)t) != 0)
+    {
+        SetLastError(5u /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) DWORD __stdcall GetFileSize(HANDLE hFile, DWORD* lpFileSizeHigh)
@@ -355,11 +582,12 @@ __declspec(dllexport) BOOL __stdcall GetFileSizeEx(HANDLE hFile, long long* lpFi
  * 48 (0x10 directory / 0x80 normal). Same shape the 64-bit kernel32
  * uses.
  *
- * GAP: the kernel routes this through fs::routing::StatPathForProcess,
- * which is FAT32-only in v0 — a query against a ramfs path returns
- * INVALID_FILE_ATTRIBUTES even though SYS_FILE_OPEN would succeed on
- * it. Identical to the 64-bit behaviour; fixed kernel-side when
- * StatPathForProcess grows a ramfs backend.
+ * The kernel routes this through fs::routing::StatPathForProcess,
+ * which resolves through the VFS (ramvol and mounted volumes) and
+ * falls back to the legacy /disk/<idx> FAT32 path, so any path
+ * SYS_FILE_OPEN can open is also queryable here. Only the
+ * directory / normal bits are reported (no read-only, hidden or
+ * system attributes), which matches the 64-bit kernel32.
  */
 __declspec(dllexport) DWORD __stdcall GetFileAttributesA(const char* lpFileName)
 {

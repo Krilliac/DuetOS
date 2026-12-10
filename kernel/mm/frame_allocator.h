@@ -32,9 +32,28 @@ inline constexpr u64 kPageSizeLog2 = 12;
 
 inline constexpr PhysAddr kNullFrame = 0; // The zero frame is always reserved.
 
+/// Optional physical-layout descriptor supplied by the direct UEFI loader
+/// when the kernel image has been physically relocated by a KASLR slide and
+/// loader-owned page tables / boot info live outside the linked image span.
+struct FrameAllocatorBootLayout
+{
+    PhysAddr kaslr_slide = 0;
+    PhysAddr kernel_phys_base = 0;
+    PhysAddr kernel_phys_end = 0;
+    PhysAddr kernel_blob_phys_base = 0;
+    PhysAddr kernel_blob_phys_end = 0;
+    PhysAddr kernel_linked_end_phys = 0;
+    PhysAddr uefi_reserved_base = 0;
+    PhysAddr uefi_reserved_end = 0;
+};
+
 /// Parse the Multiboot2 memory map, place the bitmap, mark reserved regions
 /// (kernel image, bitmap itself, Multiboot2 info page, everything below 1 MiB).
 void FrameAllocatorInit(uptr multiboot_info_phys);
+
+/// Extended overload that additionally accounts for a physically-slid kernel
+/// image and UEFI loader persistent reservations (page tables + boot info).
+void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout* layout);
 
 /// Return the kernel-VA of the kernel-owned snapshot of the Multiboot2 info
 /// structure, or nullptr if FrameAllocatorInit has not yet captured one (or

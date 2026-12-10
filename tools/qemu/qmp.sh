@@ -20,8 +20,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${REPO_ROOT}/tools/qemu/qmp-env.sh"
+duetos_resolve_qmp_sock "${REPO_ROOT}"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
-SOCK="${DUETOS_QMP_SOCK:-${REPO_ROOT}/build/${PRESET}/qmp.sock}"
+SOCK="${DUETOS_QMP_RESOLVED_SOCK}"
 
 if [[ $# -lt 1 ]]; then
     echo "usage: $0 status | screenshot <out.ppm> | powerdown | wakeup | quit" >&2

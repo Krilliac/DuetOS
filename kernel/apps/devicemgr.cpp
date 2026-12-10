@@ -1,3 +1,11 @@
+#include "util/types.h"
+
+#if !defined(DUETOS_DEVICEMGR_PURE_ONLY) || defined(DUETOS_DEVICEMGR_L10N_HELPERS)
+#include "accessibility/a11y_compositor.h"
+#include "i18n/locale_table.h"
+#endif
+
+#ifndef DUETOS_DEVICEMGR_PURE_ONLY
 #include "apps/devicemgr.h"
 
 #include "apps/files_filter.h"
@@ -6,6 +14,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/pci/pci.h"
+#include "drivers/storage/block.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/app_widgets/app_button.h"
@@ -18,6 +27,403 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
+#include "drivers/virtio/virtio.h"
+#include "fs/mount.h"
+#include "fs/vfs.h"
+#include "log/klog.h"
+#include "security/auth.h"
+#endif
+
+namespace duetos::apps::devicemgr::detail
+{
+
+// ---------------------------------------------------------------
+// VirtIO PCI classification & Eject gating contract (Wave 15)
+//
+// Pure freestanding helpers shared between the live kernel Device
+// Manager UI (`devicemgr.cpp`), `DeviceMgrSelfTest()`, and the
+// hosted unit test (`tests/host/test_apps_ux_wave15.cpp`).
+// Device IDs align with VirtIO 1.0/1.2 §4.1.2.1 / §5 and
+// `kernel/drivers/virtio/virtio_pci.h`.
+// ---------------------------------------------------------------
+
+inline constexpr u16 kVendorRedHatVirtio = 0x1AF4u;
+inline constexpr u16 kVendorVirtioAlt = 0x6900u;
+
+inline constexpr u16 kVirtioModernBase = 0x1040u;
+
+// Modern VirtIO 1.0+ PCI device IDs (0x1040 + subsystem_id).
+inline constexpr u16 kVirtioDevNet = 0x1041u;
+inline constexpr u16 kVirtioDevBlk = 0x1042u;
+inline constexpr u16 kVirtioDevConsole = 0x1043u;
+inline constexpr u16 kVirtioDevRng = 0x1044u;
+inline constexpr u16 kVirtioDevBalloon = 0x1045u;
+inline constexpr u16 kVirtioDevScsi = 0x1048u;
+inline constexpr u16 kVirtioDevGpu = 0x1050u;
+inline constexpr u16 kVirtioDevInput = 0x1052u;
+inline constexpr u16 kVirtioDevVsock = 0x1053u;
+inline constexpr u16 kVirtioDevSnd = 0x1059u;
+
+// Transitional VirtIO 0.9x/1.0 PCI device IDs (0x1000..0x103F).
+inline constexpr u16 kVirtioLegacyNet = 0x1000u;
+inline constexpr u16 kVirtioLegacyBlk = 0x1001u;
+inline constexpr u16 kVirtioLegacyBalloon = 0x1002u;
+inline constexpr u16 kVirtioLegacyConsole = 0x1003u;
+inline constexpr u16 kVirtioLegacyScsi = 0x1004u;
+inline constexpr u16 kVirtioLegacyRng = 0x1005u;
+
+struct VirtioClassEntry
+{
+    u16 modern_device_id;
+    u16 legacy_device_id; // 0 if modern-only
+    u8 subsystem_id;
+    bool supports_detach; // true iff VirtioPciDetachDevice handles this class
+    const char* driver_name;
+};
+
+inline constexpr VirtioClassEntry kVirtioClassTable[] = {
+    {kVirtioDevNet, kVirtioLegacyNet, 1u, true, "virtio-net"},
+    {kVirtioDevBlk, kVirtioLegacyBlk, 2u, true, "virtio-blk"},
+    {kVirtioDevConsole, kVirtioLegacyConsole, 3u, true, "virtio-console"},
+    {kVirtioDevRng, kVirtioLegacyRng, 4u, true, "virtio-rng"},
+    {kVirtioDevBalloon, kVirtioLegacyBalloon, 5u, true, "virtio-balloon"},
+    {kVirtioDevScsi, kVirtioLegacyScsi, 8u, true, "virtio-scsi"},
+    {kVirtioDevGpu, 0u, 16u, false, "virtio-gpu"},
+    {kVirtioDevInput, 0u, 18u, true, "virtio-input"},
+    {kVirtioDevVsock, 0u, 19u, true, "virtio-vsock"},
+    {kVirtioDevSnd, 0u, 25u, false, "virtio-snd"},
+};
+
+inline constexpr u32 kVirtioClassCount = static_cast<u32>(sizeof(kVirtioClassTable) / sizeof(kVirtioClassTable[0]));
+
+constexpr bool IsVirtioVendor(u16 vendor)
+{
+    return vendor == kVendorRedHatVirtio || vendor == kVendorVirtioAlt;
+}
+
+constexpr const VirtioClassEntry* LookupVirtioClass(u16 vendor, u16 device_id, u8 cls, u8 sub)
+{
+    if (!IsVirtioVendor(vendor))
+        return nullptr;
+
+    if (device_id != 0u)
+    {
+        for (u32 i = 0u; i < kVirtioClassCount; ++i)
+        {
+            const auto& e = kVirtioClassTable[i];
+            if (device_id == e.modern_device_id || (e.legacy_device_id != 0u && device_id == e.legacy_device_id))
+                return &e;
+        }
+    }
+
+    // Subclass fallback when device_id is omitted (0) or uses an
+    // alternate VirtIO vendor presentation.
+    switch (cls)
+    {
+    case 0x01u:
+        if (sub == 0x07u)
+            return &kVirtioClassTable[5]; // virtio-scsi (SAS/SCSI)
+        if (sub == 0x00u || sub == 0x80u)
+            return &kVirtioClassTable[1]; // virtio-blk
+        break;
+    case 0x02u:
+        if (sub == 0x00u)
+            return &kVirtioClassTable[0]; // virtio-net
+        break;
+    case 0x03u:
+        return &kVirtioClassTable[6]; // virtio-gpu
+    case 0x04u:
+        if (sub == 0x01u || sub == 0x03u)
+            return &kVirtioClassTable[9]; // virtio-snd
+        break;
+    case 0x07u:
+        if (sub == 0x80u)
+            return &kVirtioClassTable[2]; // virtio-console
+        break;
+    case 0x09u:
+        return &kVirtioClassTable[7]; // virtio-input
+    default:
+        break;
+    }
+    return nullptr;
+}
+
+constexpr const char* VirtioDriverName(u16 vendor, u16 device_id, u8 cls, u8 sub)
+{
+    const VirtioClassEntry* e = LookupVirtioClass(vendor, device_id, cls, sub);
+    return (e != nullptr) ? e->driver_name : "no driver";
+}
+
+constexpr bool VirtioSupportsDetach(u16 vendor, u16 device_id, u8 cls, u8 sub)
+{
+    const VirtioClassEntry* e = LookupVirtioClass(vendor, device_id, cls, sub);
+    return (e != nullptr) && e->supports_detach;
+}
+
+// Which DuetOS in-tree driver/class handles this PCI function?
+// Returns a short driver name or "no driver" if none is registered.
+constexpr const char* PciDriverName(u8 cls, u8 sub, u8 prog_if, u16 vendor, u16 device_id = 0u)
+{
+    if (IsVirtioVendor(vendor))
+    {
+        const VirtioClassEntry* ve = LookupVirtioClass(vendor, device_id, cls, sub);
+        if (ve != nullptr)
+            return ve->driver_name;
+    }
+
+    switch (cls)
+    {
+    case 0x01u: // mass storage
+        switch (sub)
+        {
+        case 0x06u: // SATA; prog_if 0x01 = AHCI
+            return (prog_if == 0x01u) ? "ahci" : "no driver";
+        case 0x08u: // NVM; prog_if 0x02 = NVMe
+            return (prog_if == 0x02u) ? "nvme" : "no driver";
+        default:
+            break;
+        }
+        break;
+    case 0x02u: // network
+        if (sub == 0x00u && vendor == 0x8086u)
+            return "e1000";
+        if (sub == 0x00u && vendor == 0x10ECu && device_id == 0x8125u)
+            return "rtl8125";
+        if (sub == 0x00u && vendor == 0x1022u)
+            return "pcnet";
+        break;
+    case 0x03u: // display — GPU driver present for Intel/AMD/NVIDIA
+        if (vendor == 0x8086u)
+            return "intel-gpu";
+        if (vendor == 0x1002u)
+            return "amdgpu";
+        if (vendor == 0x10DEu)
+            return "nvidia";
+        break;
+    case 0x04u: // multimedia
+        if (sub == 0x03u && vendor == 0x8086u)
+            return "intel-hda";
+        break;
+    case 0x0Cu: // serial bus
+        if (sub == 0x03u && prog_if == 0x30u)
+            return "xhci";
+        break;
+    default:
+        break;
+    }
+    return "no driver";
+}
+
+constexpr bool HasBoundDriver(const char* drv)
+{
+    if (drv == nullptr || drv[0] == '\0')
+        return false;
+    return !(drv[0] == 'n' && drv[1] == 'o' && drv[2] == ' ');
+}
+
+enum class EjectDecision : u8
+{
+    Allow = 0,
+    DenyNoSelection = 1,
+    DenyCapability = 2,
+    DenyAlreadyDetached = 3,
+    DenySystemCritical = 4,
+    DenyRootOrMounted = 5,
+    DenyBusy = 6,
+    DenyUnsupportedDriver = 7,
+};
+
+struct EjectTarget
+{
+    u16 vendor_id;
+    u16 device_id;
+    u8 class_code;
+    u8 subclass;
+    u8 prog_if;
+    bool caller_is_admin;
+    bool already_detached;
+    bool has_mounted_volume;
+    bool is_root_volume;
+    bool is_busy;
+    bool driver_supports_detach;
+};
+
+// PCI base classes that cannot be safely hot-ejected on a live desktop:
+//   0x03 Display (active compositor framebuffer)
+//   0x05 Memory controller
+//   0x06 Bridge (host / ISA / PCI-to-PCI)
+//   0x08 Base system peripheral (PIC / DMA / timer / RTC / IOMMU)
+//   0x0B Processor
+constexpr bool IsSystemCriticalPciClass(u8 class_code)
+{
+    return class_code == 0x03u || class_code == 0x05u || class_code == 0x06u || class_code == 0x08u ||
+           class_code == 0x0Bu;
+}
+
+// Fail-closed Eject gate:
+//   1. Admin capability gate first (prevents unauthorized detach or probing)
+//   2. Already-detached guard
+//   3. System-critical PCI classes (bridge/memory/sys/display/processor)
+//   4. Root volume or active VFS mount guard
+//   5. Busy / active transport guard (e.g. USB host with connected HID)
+//   6. Driver detach-path support guard (honest refusal when driver lacks detach)
+constexpr EjectDecision EvaluateEjectRequest(const EjectTarget& t)
+{
+    if (!t.caller_is_admin)
+        return EjectDecision::DenyCapability;
+    if (t.already_detached)
+        return EjectDecision::DenyAlreadyDetached;
+    if (IsSystemCriticalPciClass(t.class_code))
+        return EjectDecision::DenySystemCritical;
+    if (t.is_root_volume || t.has_mounted_volume)
+        return EjectDecision::DenyRootOrMounted;
+    if (t.is_busy)
+        return EjectDecision::DenyBusy;
+    if (!t.driver_supports_detach)
+        return EjectDecision::DenyUnsupportedDriver;
+    return EjectDecision::Allow;
+}
+
+constexpr const char* EjectDecisionLabel(EjectDecision d)
+{
+    switch (d)
+    {
+    case EjectDecision::Allow:
+        return "ALLOWED";
+    case EjectDecision::DenyNoSelection:
+        return "SELECT A DEVICE ROW";
+    case EjectDecision::DenyCapability:
+        return "ADMIN CAPABILITY REQUIRED";
+    case EjectDecision::DenyAlreadyDetached:
+        return "ALREADY EJECTED";
+    case EjectDecision::DenySystemCritical:
+        return "SYSTEM-CRITICAL DEVICE";
+    case EjectDecision::DenyRootOrMounted:
+        return "ROOT OR MOUNTED VOLUME";
+    case EjectDecision::DenyBusy:
+        return "DEVICE BUSY";
+    case EjectDecision::DenyUnsupportedDriver:
+        return "DRIVER HAS NO DETACH";
+    default:
+        return "REFUSED";
+    }
+}
+
+constexpr bool StrEqLit(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    u32 i = 0u;
+    while (a[i] != '\0' && b[i] != '\0')
+    {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+constexpr bool StrStartsWith(const char* s, const char* prefix)
+{
+    if (s == nullptr || prefix == nullptr)
+        return false;
+    for (u32 i = 0u; prefix[i] != '\0'; ++i)
+    {
+        if (s[i] != prefix[i])
+            return false;
+    }
+    return true;
+}
+
+// Match a registered block device name (e.g. "vblk0", "vblk0p1", "nvme0p1",
+// "sata0p1", "vscsi0") against a PCI storage driver name.
+constexpr bool BlockNameMatchesController(const char* block_name, const char* drv_name)
+{
+    if (block_name == nullptr || drv_name == nullptr)
+        return false;
+    if (StrEqLit(drv_name, "virtio-blk"))
+        return StrStartsWith(block_name, "vblk");
+    if (StrEqLit(drv_name, "virtio-scsi"))
+        return StrStartsWith(block_name, "vscsi") || StrStartsWith(block_name, "scsi");
+    if (StrEqLit(drv_name, "nvme"))
+        return StrStartsWith(block_name, "nvme");
+    if (StrEqLit(drv_name, "ahci"))
+        return StrStartsWith(block_name, "sata") || StrStartsWith(block_name, "ahci");
+    return false;
+}
+
+constexpr bool IsRootOrSystemMountPoint(const char* mount_point)
+{
+    if (mount_point == nullptr)
+        return false;
+    return StrEqLit(mount_point, "/") || StrEqLit(mount_point, "/system") || StrEqLit(mount_point, "/esp");
+}
+
+#if !defined(DUETOS_DEVICEMGR_PURE_ONLY) || defined(DUETOS_DEVICEMGR_L10N_HELPERS)
+inline constexpr u32 kDmA11yWidgetHeader = 1u;
+inline constexpr u32 kDmA11yWidgetStatus = 2u;
+
+inline void FormatDeviceMgrHeader(char* out, u32 cap, u32 locale_session_id = 0u)
+{
+    if (out == nullptr || cap == 0u)
+        return;
+    const i18n::LocaleId loc = i18n::GetSessionLocale(locale_session_id);
+    const char* title = i18n::LookupString(loc, i18n::MsgId::DeviceManager);
+    if (title == nullptr || title[0] == '\0')
+        title = "Device Manager";
+    u32 i = 0u;
+    for (; title[i] != '\0' && i + 1u < cap; ++i)
+        out[i] = title[i];
+    out[i] = '\0';
+}
+
+inline const char* DeviceMgrOkStatusLabel(u32 locale_session_id = 0u)
+{
+    const i18n::LocaleId loc = i18n::GetSessionLocale(locale_session_id);
+    const char* label = i18n::LookupString(loc, i18n::MsgId::Ok);
+    return (label != nullptr && label[0] != '\0') ? label : "OK";
+}
+
+inline bool RegisterDeviceMgrA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
+{
+    if (a11y_win_id == accessibility::kInvalidWindowId || locale_session_id >= i18n::kMaxLocaleSessions)
+        return false;
+    auto& a11y = accessibility::GlobalA11yCompositor();
+    bool win_ready = false;
+    if (a11y.ResolveNode(a11y_win_id) != accessibility::kInvalidNodeId)
+    {
+        win_ready = a11y.BindLocalizedLabel(a11y_win_id, accessibility::kInvalidWidgetId, locale_session_id,
+                                            i18n::MsgId::DeviceManager);
+    }
+    else
+    {
+        win_ready = a11y.RegisterWindowLocalized(a11y_win_id, locale_session_id, i18n::MsgId::DeviceManager) !=
+                    accessibility::kInvalidNodeId;
+    }
+    if (!win_ready)
+        return false;
+    const i18n::LocaleId loc = i18n::GetSessionLocale(locale_session_id);
+    const char* hdr = i18n::LookupString(loc, i18n::MsgId::DeviceManager);
+    if (a11y.ResolveNode(a11y_win_id, kDmA11yWidgetHeader) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kDmA11yWidgetHeader, accessibility::A11yRole::Label, hdr) !=
+            accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kDmA11yWidgetHeader, locale_session_id, i18n::MsgId::DeviceManager);
+    }
+    const char* ok_lbl = i18n::LookupString(loc, i18n::MsgId::Ok);
+    if (a11y.ResolveNode(a11y_win_id, kDmA11yWidgetStatus) != accessibility::kInvalidNodeId ||
+        a11y.RegisterWidget(a11y_win_id, kDmA11yWidgetStatus, accessibility::A11yRole::Label, ok_lbl) !=
+            accessibility::kInvalidNodeId)
+    {
+        (void)a11y.BindLocalizedLabel(a11y_win_id, kDmA11yWidgetStatus, locale_session_id, i18n::MsgId::Ok);
+    }
+    return true;
+}
+#endif
+
+} // namespace duetos::apps::devicemgr::detail
+
+#ifndef DUETOS_DEVICEMGR_PURE_ONLY
 
 namespace duetos::apps::devicemgr
 {
@@ -71,6 +477,35 @@ constinit bool g_group_collapsed[kMaxGroups] = {};
 constinit i32 g_cursor = -1;     // visible-row cursor; -1 = no selection
 constinit u32 g_pci_scroll = 0;  // first visible tree row when scrolling
 constinit u32 g_hover_row_1 = 0; // 1-based hovered tree row (0 = none)
+
+// BDF ledger of user-ejected PCI functions so the list keeps showing
+// EJECTED even across rescans (PCI config space stays visible on QEMU
+// after a software driver detach).
+constinit duetos::drivers::pci::DeviceAddress g_detached_bdfs[duetos::drivers::pci::kMaxDevices] = {};
+constinit u32 g_detached_count = 0;
+
+bool SamePciBdf(const duetos::drivers::pci::DeviceAddress& a, const duetos::drivers::pci::DeviceAddress& b)
+{
+    return a.bus == b.bus && a.device == b.device && a.function == b.function;
+}
+
+bool IsDeviceDetached(const duetos::drivers::pci::DeviceAddress& addr)
+{
+    for (u32 i = 0; i < g_detached_count; ++i)
+    {
+        if (SamePciBdf(g_detached_bdfs[i], addr))
+            return true;
+    }
+    return false;
+}
+
+void MarkDeviceDetached(const duetos::drivers::pci::DeviceAddress& addr)
+{
+    if (IsDeviceDetached(addr))
+        return;
+    if (g_detached_count < duetos::drivers::pci::kMaxDevices)
+        g_detached_bdfs[g_detached_count++] = addr;
+}
 
 duetos::drivers::video::app_widgets::AppPalette Pal()
 {
@@ -245,44 +680,11 @@ const char* ClassLabel(u8 base, u8 sub)
     }
 }
 
-// Which DuetOS in-tree driver handles this (class, subclass, prog_if, vendor)?
-// Returns a short driver name or "no driver" if none is registered.
-// This is a static lookup against the known driver set — not a live
-// driver-binding registry (the Device struct carries no bound-driver
-// field). Devices shown as "no driver" are enumerated but unclaimed.
-const char* PciDriverName(u8 cls, u8 sub, u8 prog_if, u16 vendor)
+// Static lookup against the known driver set (including all VirtIO
+// PCI device IDs / subclasses) — delegates to detail::PciDriverName.
+const char* PciDriverName(u8 cls, u8 sub, u8 prog_if, u16 vendor, u16 device_id = 0u)
 {
-    switch (cls)
-    {
-    case 0x01: // mass storage
-        switch (sub)
-        {
-        case 0x06: // SATA; prog_if 0x01 = AHCI
-            return (prog_if == 0x01) ? "ahci" : "no driver";
-        case 0x08: // NVM; prog_if 0x02 = NVMe
-            return (prog_if == 0x02) ? "nvme" : "no driver";
-        }
-        break;
-    case 0x02: // network
-        if (sub == 0x00 && vendor == 0x8086)
-            return "e1000";
-        if (sub == 0x00 && (vendor == 0x1AF4 || vendor == 0x6900))
-            return "virtio-net";
-        break;
-    case 0x03: // display — GPU driver present for Intel/AMD/NVIDIA
-        if (vendor == 0x8086)
-            return "intel-gpu";
-        if (vendor == 0x1002)
-            return "amdgpu";
-        if (vendor == 0x10DE)
-            return "nvidia";
-        break;
-    case 0x0C: // serial bus
-        if (sub == 0x03 && prog_if == 0x30)
-            return "xhci";
-        break;
-    }
-    return "no driver";
+    return detail::PciDriverName(cls, sub, prog_if, vendor, device_id);
 }
 
 // Translate a USB device class byte to a short label. Codes
@@ -441,12 +843,13 @@ void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool h
     BuildDeviceName(name, sizeof(name), d.vendor_id, d.class_code, d.subclass, d.prog_if);
     FramebufferDrawString(rx + kColName, y, name, c.fg, row_bg);
 
-    // Col 3: status — "OK" if a known driver covers this device, else "no driver"
-    const char* drv = PciDriverName(d.class_code, d.subclass, d.prog_if, d.vendor_id);
-    // "no driver" is the only value with a space at [2].
-    const bool has_driver = (drv[2] != ' ');
-    const char* status = has_driver ? "OK" : "no driver";
-    const u32 status_fg = has_driver ? c.ok_fg : c.dim;
+    // Col 3: status — "EJECTED" if user-detached, localized "OK" if a known
+    // driver covers this device, else "no driver"
+    const char* drv = PciDriverName(d.class_code, d.subclass, d.prog_if, d.vendor_id, d.device_id);
+    const bool has_driver = detail::HasBoundDriver(drv);
+    const bool detached = IsDeviceDetached(d.addr);
+    const char* status = detached ? "EJECTED" : (has_driver ? detail::DeviceMgrOkStatusLabel(0u) : "no driver");
+    const u32 status_fg = detached ? c.section : (has_driver ? c.ok_fg : c.dim);
     FramebufferDrawString(rx + kColStatus, y, status, status_fg, row_bg);
 
     // Col 4: bound driver name
@@ -701,7 +1104,9 @@ constexpr u32 kDmToolbarBtnH = 18U;
 constexpr u32 kDmToolbarBtnGap = 4U;
 constexpr u32 kDmToolbarPadX = 4U;
 constexpr u32 kDmToolbarPadY = 2U;
+constexpr u32 kDmActionBtnCount = 2U;
 constexpr u32 kDmHeaderH = kRowH + 6U; // matches legacy header drop
+constexpr u32 kDmStatusH = kRowH;
 constexpr u32 kDmFooterH = kRowH;
 
 using duetos::drivers::video::ChromeTextRole;
@@ -718,41 +1123,62 @@ using duetos::drivers::video::app_widgets::Rect;
 
 // AppLabel stores text by pointer so the buffers must outlive
 // every Paint. DrawFn re-renders them each frame.
-constinit char g_header_text[40] = {};
+constinit char g_header_text[64] = {};
+constinit char g_status_text[96] = "READY";
 constinit char g_footer_text[64] = {};
+constinit u32 g_dm_a11y_window_id = duetos::accessibility::kInvalidWindowId;
 
-// Forward decl for the toolbar click trampoline (defined below;
-// it has to live above the constinit g_devicemgr that captures it
-// by function-pointer value).
+// Forward decls for the toolbar click trampolines (defined below;
+// they live above the constinit g_devicemgr that captures them by
+// function-pointer value).
 void ClickRescan();
+void ClickEject();
 
-// Toolbar (back), then 1 action AppButton, then 2 AppLabels
-// (header, footer). Reverse declaration order is dispatch order
+// Toolbar (back), then 2 action AppButtons (RSCN, EJECT), then 3 AppLabels
+// (header, status, footer). Reverse declaration order is dispatch order
 // — buttons get first refusal on clicks.
-constinit auto g_devicemgr = MakeWidgetGroup(AppToolbar{}, AppButton{}, AppLabel{}, AppLabel{});
+constinit auto g_devicemgr =
+    MakeWidgetGroup(AppToolbar{}, AppButton{}, AppButton{}, AppLabel{}, AppLabel{}, AppLabel{});
 
 constinit bool g_devicemgr_bound = false;
 constinit bool g_devicemgr_prev_left_down = false;
 constinit bool g_devicemgr_self_test_passed = false;
 
 // Walk the recursive WidgetChain by hand to grab a stable
-// pointer to the action button. Chain order mirrors the
-// MakeWidgetGroup argument list (toolbar -> 1 button -> 2
-// labels).
-AppButton* DmActionButton()
+// pointer to each action button. Chain order mirrors the
+// MakeWidgetGroup argument list (toolbar -> 2 buttons -> 3 labels).
+AppButton* DmActionButton(u32 i)
 {
-    return &g_devicemgr.chain.tail.head; // toolbar -> btn[0]
+    auto& a = g_devicemgr.chain.tail; // toolbar -> btn[0] (RSCN)
+    auto& b = a.tail;                 // btn[0]  -> btn[1] (EJECT)
+    AppButton* btns[kDmActionBtnCount] = {&a.head, &b.head};
+    return btns[i];
 }
 
-// AppLabel accessors — header / footer sit at chain positions
-// 2, 3 (zero-indexed) after the 1 toolbar + 1 button.
+// AppLabel accessors — header / status / footer sit at chain positions
+// 3, 4, 5 (zero-indexed) after the 1 toolbar + 2 buttons.
 AppLabel& DmHeaderLabel()
 {
-    return g_devicemgr.chain.tail.tail.head;
+    return g_devicemgr.chain.tail.tail.tail.head;
+}
+AppLabel& DmStatusLabel()
+{
+    return g_devicemgr.chain.tail.tail.tail.tail.head;
 }
 AppLabel& DmFooterLabel()
 {
-    return g_devicemgr.chain.tail.tail.tail.head;
+    return g_devicemgr.chain.tail.tail.tail.tail.tail.head;
+}
+
+void SetStatusText(const char* text)
+{
+    u32 i = 0;
+    if (text != nullptr)
+    {
+        for (; text[i] != '\0' && i + 1 < sizeof(g_status_text); ++i)
+            g_status_text[i] = text[i];
+    }
+    g_status_text[i] = '\0';
 }
 
 void ApplyDevicemgrPalette()
@@ -766,13 +1192,20 @@ void ApplyDevicemgrPalette()
     auto& toolbar = g_devicemgr.chain.head;
     toolbar.bg_rgb = p.aurora ? p.wash : 0U;
 
-    AppButton* btn = DmActionButton();
-    btn->bg_rgb = p.aurora ? p.recess : 0U;
-    btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101828U;
+    for (u32 i = 0; i < kDmActionBtnCount; ++i)
+    {
+        AppButton* btn = DmActionButton(i);
+        btn->bg_rgb = p.aurora ? p.recess : 0U;
+        btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101828U;
+    }
 
     auto& header = DmHeaderLabel();
     header.fg_rgb = fg;
     header.bg_rgb = bg;
+
+    auto& status = DmStatusLabel();
+    status.fg_rgb = fg;
+    status.bg_rgb = bg;
 
     auto& footer = DmFooterLabel();
     footer.fg_rgb = dim;
@@ -785,10 +1218,16 @@ void BindDevicemgrOnce()
         return;
     g_devicemgr_bound = true;
 
-    AppButton* btn = DmActionButton();
-    btn->label = "RSCN";
-    btn->on_click = ClickRescan;
-    btn->weight = ChromeTextWeight::Regular;
+    static const char* const kLabels[kDmActionBtnCount] = {"RSCN", "EJECT"};
+    using ClickFn = void (*)();
+    static constexpr ClickFn kClicks[kDmActionBtnCount] = {ClickRescan, ClickEject};
+    for (u32 i = 0; i < kDmActionBtnCount; ++i)
+    {
+        AppButton* btn = DmActionButton(i);
+        btn->label = kLabels[i];
+        btn->on_click = kClicks[i];
+        btn->weight = ChromeTextWeight::Regular;
+    }
 
     auto& header = DmHeaderLabel();
     header.text = g_header_text;
@@ -796,16 +1235,25 @@ void BindDevicemgrOnce()
     header.weight = ChromeTextWeight::Bold;
     header.align_left = true;
 
+    auto& status = DmStatusLabel();
+    status.text = g_status_text;
+    status.role = ChromeTextRole::Caption;
+    status.weight = ChromeTextWeight::Regular;
+    status.align_left = true;
+
     auto& footer = DmFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
     footer.align_left = true;
 
+    if (g_status_text[0] == '\0')
+        SetStatusText("READY");
+
     ApplyDevicemgrPalette();
 }
 
-// Re-anchor the toolbar + button + labels to the live client
+// Re-anchor the toolbar + buttons + labels to the live client
 // rect. Called from DrawFn before PaintAll and from
 // DeviceMgrMouseInput before DispatchEvent so hit-tests + visuals
 // stay consistent across window moves / resizes.
@@ -814,10 +1262,10 @@ void RebindDevicemgrBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     auto& toolbar = g_devicemgr.chain.head;
     toolbar.bounds = Rect{cx, cy, cw, kDmToolbarH};
 
+    for (u32 i = 0U; i < kDmActionBtnCount; ++i)
     {
-        constexpr u32 i = 0U;
         const u32 bx = cx + kDmToolbarPadX + i * (kDmToolbarBtnW + kDmToolbarBtnGap);
-        DmActionButton()->bounds = Rect{bx, cy + kDmToolbarPadY, kDmToolbarBtnW, kDmToolbarBtnH};
+        DmActionButton(i)->bounds = Rect{bx, cy + kDmToolbarPadY, kDmToolbarBtnW, kDmToolbarBtnH};
     }
 
     // Header sits directly below the toolbar. Spans the client
@@ -828,31 +1276,29 @@ void RebindDevicemgrBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     DmHeaderLabel().bounds =
         Rect{cx + header_x_pad, header_y, (cw > header_x_pad) ? cw - header_x_pad : cw, kDmHeaderH};
 
-    // Footer hint band along the bottom of the client area.
-    const u32 fy = (ch > kDmFooterH) ? cy + ch - kDmFooterH : cy;
+    // Status + footer hint bands along the bottom of the client area.
     const u32 fw = (cw > kPad) ? cw - kPad : cw;
+    const u32 fy = (ch > kDmFooterH) ? cy + ch - kDmFooterH : cy;
+    const u32 sy = (ch > kDmFooterH + kDmStatusH) ? (fy - kDmStatusH) : cy;
+    DmStatusLabel().bounds = Rect{cx + kPad, sy, fw, kDmStatusH};
     DmFooterLabel().bounds = Rect{cx + kPad, fy, fw, kDmFooterH};
 }
 
 void RefreshDevicemgrHeader()
 {
-    static const char kHeader[] = "DEVICE MANAGER";
-    u32 i = 0;
-    for (; kHeader[i] != '\0' && i + 1 < sizeof(g_header_text); ++i)
-        g_header_text[i] = kHeader[i];
-    g_header_text[i] = '\0';
+    detail::FormatDeviceMgrHeader(g_header_text, sizeof(g_header_text), 0u);
 }
 
 void RefreshDevicemgrFooter()
 {
-    static const char kHint[] = "UP/DOWN=NAVIGATE  ENTER/SPC=TOGGLE  RSCN=RESCAN";
+    static const char kHint[] = "UP/DOWN=NAV  ENTER=TOGGLE  E=EJECT  RSCN=RESCAN";
     u32 i = 0;
     for (; kHint[i] != '\0' && i + 1 < sizeof(g_footer_text); ++i)
         g_footer_text[i] = kHint[i];
     g_footer_text[i] = '\0';
 }
 
-// ----- Pass D click trampoline ---------------------------------
+// ----- Pass D click trampolines --------------------------------
 // AppButton::on_click is a plain `void (*)()` so the constinit
 // g_devicemgr above captures it by function-pointer value. RSCN
 // tears down the cached PCI device list + ECAM aperture, then
@@ -872,7 +1318,174 @@ void ClickRescan()
     g_cursor = -1;
     g_pci_scroll = 0;
     g_hover_row_1 = 0;
+    SetStatusText("RESCANNED PCI/USB BUS");
     duetos::drivers::video::NotifyShow("devicemgr: rescanned");
+}
+
+struct MountCheckCookie
+{
+    const char* drv_name;
+    bool has_mounted;
+    bool is_root;
+};
+
+bool CheckMountedVolumeCb(const duetos::fs::MountEntry& entry, duetos::fs::MountId /*id*/, void* cookie)
+{
+    auto* st = static_cast<MountCheckCookie*>(cookie);
+    if (!entry.in_use || entry.block_handle == 0u)
+        return true;
+    const char* bname = duetos::drivers::storage::BlockDeviceName(entry.block_handle);
+    if (detail::BlockNameMatchesController(bname, st->drv_name))
+    {
+        st->has_mounted = true;
+        if (detail::IsRootOrSystemMountPoint(entry.mount_point))
+            st->is_root = true;
+    }
+    return true;
+}
+
+void FormatBdf(char out[9], const duetos::drivers::pci::DeviceAddress& addr)
+{
+    HexN(out, addr.bus, 2);
+    out[2] = ':';
+    HexN(out + 3, addr.device, 2);
+    out[5] = '.';
+    out[6] = static_cast<char>('0' + (addr.function & 0x7));
+    out[7] = '\0';
+}
+
+void ClickEject()
+{
+    if (g_group_count == 0)
+        RebuildTreeGroups();
+    if (g_cursor < 0)
+    {
+        SetStatusText("EJECT: SELECT A DEVICE ROW");
+        duetos::drivers::video::NotifyShow("devicemgr: select a device to eject");
+        return;
+    }
+
+    u32 grp = 0;
+    i32 leaf = -1;
+    if (!TreeDecodeRow(static_cast<u32>(g_cursor), &grp, &leaf) || leaf < 0 ||
+        static_cast<u32>(leaf) >= g_groups[grp].count)
+    {
+        SetStatusText("EJECT: SELECT A DEVICE ROW");
+        duetos::drivers::video::NotifyShow("devicemgr: select a device leaf row");
+        return;
+    }
+
+    const u32 dev_idx = g_groups[grp].device_indices[static_cast<u32>(leaf)];
+    if (dev_idx >= duetos::drivers::pci::PciDeviceCount())
+    {
+        SetStatusText("EJECT: STALE DEVICE ENTRY");
+        return;
+    }
+
+    const auto& d = duetos::drivers::pci::PciDevice(dev_idx);
+    const char* drv = PciDriverName(d.class_code, d.subclass, d.prog_if, d.vendor_id, d.device_id);
+
+    detail::EjectTarget target{};
+    target.vendor_id = d.vendor_id;
+    target.device_id = d.device_id;
+    target.class_code = d.class_code;
+    target.subclass = d.subclass;
+    target.prog_if = d.prog_if;
+    target.caller_is_admin = duetos::core::AuthIsAdmin();
+    target.already_detached = IsDeviceDetached(d.addr);
+    target.driver_supports_detach = detail::VirtioSupportsDetach(d.vendor_id, d.device_id, d.class_code, d.subclass);
+
+    // Storage root-volume & active-mount precheck.
+    if (d.class_code == 0x01u)
+    {
+        MountCheckCookie ck{drv, false, false};
+        duetos::fs::VfsMountEnumerate(CheckMountedVolumeCb, &ck);
+        target.has_mounted_volume = ck.has_mounted;
+        target.is_root_volume = ck.is_root;
+
+        duetos::fs::VfsNode root_override{};
+        if (duetos::fs::VfsGetGlobalRootOverride(&root_override) &&
+            root_override.backend == duetos::fs::VfsBackend::DuetFs && root_override.duetfs_block_handle != 0u)
+        {
+            const char* rname = duetos::drivers::storage::BlockDeviceName(root_override.duetfs_block_handle);
+            if (detail::BlockNameMatchesController(rname, drv))
+            {
+                target.is_root_volume = true;
+                target.has_mounted_volume = true;
+            }
+        }
+    }
+
+    // USB xHCI active-port precheck: refuse eject if any device is attached.
+    if (d.class_code == 0x0Cu && d.subclass == 0x03u)
+    {
+        const u32 hc = duetos::drivers::usb::xhci::XhciCount();
+        for (u32 c = 0; c < hc; ++c)
+        {
+            const auto* ci = duetos::drivers::usb::xhci::XhciControllerAt(c);
+            if (ci == nullptr)
+                continue;
+            if (ci->bus == d.addr.bus && ci->device == d.addr.device && ci->function == d.addr.function)
+            {
+                for (u32 p = 0; p < duetos::drivers::usb::xhci::kMaxXhciPortsPerController; ++p)
+                {
+                    if (ci->ports[p].connected)
+                    {
+                        target.is_busy = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    char bdf[9];
+    FormatBdf(bdf, d.addr);
+
+    const detail::EjectDecision decision = detail::EvaluateEjectRequest(target);
+    if (decision != detail::EjectDecision::Allow)
+    {
+        char msg[96];
+        u32 o = 0;
+        o = AppendStr(msg, o, sizeof(msg), "EJECT REFUSED ");
+        o = AppendStr(msg, o, sizeof(msg), bdf);
+        o = AppendStr(msg, o, sizeof(msg), ": ");
+        o = AppendStr(msg, o, sizeof(msg), detail::EjectDecisionLabel(decision));
+        msg[o] = '\0';
+        SetStatusText(msg);
+        KLOG_WARN_2V("apps/devicemgr", "eject refused", "decision", static_cast<u64>(decision), "device-id",
+                     static_cast<u64>(d.device_id));
+        duetos::drivers::video::NotifyShow(msg);
+        return;
+    }
+
+    if (!duetos::drivers::virtio::VirtioPciDetachDevice(d.addr))
+    {
+        char msg[96];
+        u32 o = 0;
+        o = AppendStr(msg, o, sizeof(msg), "EJECT SKIPPED ");
+        o = AppendStr(msg, o, sizeof(msg), bdf);
+        o = AppendStr(msg, o, sizeof(msg), ": NOT ATTACHED");
+        msg[o] = '\0';
+        SetStatusText(msg);
+        KLOG_WARN_V("apps/devicemgr", "eject skipped: driver not attached", static_cast<u64>(d.device_id));
+        duetos::drivers::video::NotifyShow(msg);
+        return;
+    }
+
+    MarkDeviceDetached(d.addr);
+    char msg[96];
+    u32 o = 0;
+    o = AppendStr(msg, o, sizeof(msg), "EJECTED ");
+    o = AppendStr(msg, o, sizeof(msg), bdf);
+    o = AppendStr(msg, o, sizeof(msg), " (");
+    o = AppendStr(msg, o, sizeof(msg), drv);
+    o = AppendStr(msg, o, sizeof(msg), ")");
+    msg[o] = '\0';
+    SetStatusText(msg);
+    KLOG_INFO_2V("apps/devicemgr", "device ejected cleanly", "vendor", static_cast<u64>(d.vendor_id), "device-id",
+                 static_cast<u64>(d.device_id));
+    duetos::drivers::video::NotifyShow(msg);
 }
 
 // Paint the raw PCI + USB section list inside the band DrawFn
@@ -910,9 +1523,9 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     g_devicemgr.PaintAll(compose_ctx);
 
     // List band — between (toolbar + header) at the top and the
-    // AppLabel footer at the bottom.
+    // status + footer AppLabels at the bottom.
     const u32 top_band = kDmToolbarH + kDmHeaderH;
-    const u32 bot_band = kDmFooterH + kPad;
+    const u32 bot_band = kDmStatusH + kDmFooterH + kPad;
     const u32 list_x = cx;
     const u32 list_y = cy + top_band;
     const u32 list_w = cw;
@@ -928,6 +1541,20 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 void DeviceMgrInit(WindowHandle handle)
 {
     g_handle = handle;
+    RefreshDevicemgrHeader();
+    const u32 pub_hwnd = duetos::drivers::video::WindowPublicHandle(handle);
+    const u32 a11y_win_id =
+        (pub_hwnd != 0u) ? pub_hwnd
+                         : ((handle != kWindowInvalid) ? (handle + 1u) : duetos::accessibility::kInvalidWindowId);
+    if (g_dm_a11y_window_id != duetos::accessibility::kInvalidWindowId && g_dm_a11y_window_id != a11y_win_id)
+    {
+        (void)duetos::accessibility::GlobalA11yCompositor().CloseWindow(g_dm_a11y_window_id);
+        g_dm_a11y_window_id = duetos::accessibility::kInvalidWindowId;
+    }
+    if (a11y_win_id != duetos::accessibility::kInvalidWindowId && detail::RegisterDeviceMgrA11y(a11y_win_id, 0u))
+    {
+        g_dm_a11y_window_id = a11y_win_id;
+    }
     WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, DeviceMgrOnWheel);
 }
@@ -958,6 +1585,63 @@ void DeviceMgrSelfTest()
     ok = ok && ClassLabel(0x0C, 0x03)[0] == 'U'; // USB
     ok = ok && UsbSpeedLabel(3)[0] == 'H';       // HS
     ok = ok && UsbClassLabel(0x03)[0] == 'H';    // HID
+
+    // Wave 15: VirtIO PCI classification table coverage (modern + legacy + alt vendor).
+    ok = ok && detail::StrEqLit(PciDriverName(0x02u, 0x00u, 0x00u, 0x1AF4u, 0x1041u), "virtio-net");
+    ok = ok && detail::StrEqLit(PciDriverName(0x01u, 0x00u, 0x00u, 0x1AF4u, 0x1042u), "virtio-blk");
+    ok = ok && detail::StrEqLit(PciDriverName(0x07u, 0x80u, 0x00u, 0x1AF4u, 0x1043u), "virtio-console");
+    ok = ok && detail::StrEqLit(PciDriverName(0x00u, 0xFFu, 0x00u, 0x1AF4u, 0x1044u), "virtio-rng");
+    ok = ok && detail::StrEqLit(PciDriverName(0x00u, 0xFFu, 0x00u, 0x1AF4u, 0x1045u), "virtio-balloon");
+    ok = ok && detail::StrEqLit(PciDriverName(0x01u, 0x00u, 0x00u, 0x1AF4u, 0x1048u), "virtio-scsi");
+    ok = ok && detail::StrEqLit(PciDriverName(0x03u, 0x00u, 0x00u, 0x1AF4u, 0x1050u), "virtio-gpu");
+    ok = ok && detail::StrEqLit(PciDriverName(0x09u, 0x80u, 0x00u, 0x1AF4u, 0x1052u), "virtio-input");
+    ok = ok && detail::StrEqLit(PciDriverName(0x02u, 0x80u, 0x00u, 0x1AF4u, 0x1053u), "virtio-vsock");
+    ok = ok && detail::StrEqLit(PciDriverName(0x04u, 0x01u, 0x00u, 0x1AF4u, 0x1059u), "virtio-snd");
+    ok = ok && detail::StrEqLit(PciDriverName(0x02u, 0x00u, 0x00u, 0x6900u, 0x1000u), "virtio-net");
+    ok = ok && detail::StrEqLit(PciDriverName(0x01u, 0x00u, 0x00u, 0x6900u, 0x1001u), "virtio-blk");
+
+    // Wave 15: Eject capability & safety-precheck gating matrix.
+    {
+        detail::EjectTarget base{};
+        base.vendor_id = 0x1AF4u;
+        base.device_id = 0x1044u;
+        base.class_code = 0x00u;
+        base.subclass = 0xFFu;
+        base.caller_is_admin = true;
+        base.driver_supports_detach = true;
+
+        ok = ok && detail::EvaluateEjectRequest(base) == detail::EjectDecision::Allow;
+
+        detail::EjectTarget non_admin = base;
+        non_admin.caller_is_admin = false;
+        ok = ok && detail::EvaluateEjectRequest(non_admin) == detail::EjectDecision::DenyCapability;
+
+        detail::EjectTarget already = base;
+        already.already_detached = true;
+        ok = ok && detail::EvaluateEjectRequest(already) == detail::EjectDecision::DenyAlreadyDetached;
+
+        detail::EjectTarget bridge = base;
+        bridge.class_code = 0x06u;
+        ok = ok && detail::EvaluateEjectRequest(bridge) == detail::EjectDecision::DenySystemCritical;
+
+        detail::EjectTarget gpu = base;
+        gpu.class_code = 0x03u;
+        ok = ok && detail::EvaluateEjectRequest(gpu) == detail::EjectDecision::DenySystemCritical;
+
+        detail::EjectTarget root_blk = base;
+        root_blk.device_id = 0x1042u;
+        root_blk.class_code = 0x01u;
+        root_blk.is_root_volume = true;
+        ok = ok && detail::EvaluateEjectRequest(root_blk) == detail::EjectDecision::DenyRootOrMounted;
+
+        detail::EjectTarget busy_dev = base;
+        busy_dev.is_busy = true;
+        ok = ok && detail::EvaluateEjectRequest(busy_dev) == detail::EjectDecision::DenyBusy;
+
+        detail::EjectTarget no_detach = base;
+        no_detach.driver_supports_detach = false;
+        ok = ok && detail::EvaluateEjectRequest(no_detach) == detail::EjectDecision::DenyUnsupportedDriver;
+    }
 
     // PCI device-count walk: every cached PciDevice(idx) is
     // dereferenceable up to PciDeviceCount(). This mirrors the
@@ -1067,6 +1751,28 @@ void DeviceMgrSelfTest()
         g_cursor = -1; // leave cursor neutral
     }
 
+    // Drive a synthetic click on the EJECT toolbar button (index 1) with
+    // neutral cursor (-1) to verify WidgetGroup wiring without detaching
+    // live boot hardware.
+    {
+        g_cursor = -1;
+        constexpr u32 kEjectIdx = 1U;
+        const u32 ex = kDmToolbarPadX + kEjectIdx * (kDmToolbarBtnW + kDmToolbarBtnGap) + kDmToolbarBtnW / 2U;
+        const u32 ey = 22U + kDmToolbarPadY + kDmToolbarBtnH / 2U;
+        const Event e_move{EventKind::MouseMove, ex, ey, 0U, 0U};
+        const Event e_down{EventKind::MouseDown, ex, ey, 0U, 0U};
+        const Event e_up{EventKind::MouseUp, ex, ey, 0U, 0U};
+        if (g_devicemgr.DispatchEvent(e_move) != EventResult::Consumed)
+            ok = false;
+        if (g_devicemgr.DispatchEvent(e_down) != EventResult::Consumed)
+            ok = false;
+        if (g_devicemgr.DispatchEvent(e_up) != EventResult::Consumed)
+            ok = false;
+        if (g_status_text[0] == '\0')
+            ok = false;
+        SetStatusText("READY");
+    }
+
     // Header / footer composers must produce non-empty text
     // after a refresh.
     RefreshDevicemgrHeader();
@@ -1131,7 +1837,7 @@ void DeviceMgrMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     const bool inside_window =
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     const u32 top_band = kDmToolbarH + kDmHeaderH;
-    const u32 bot_band = kDmFooterH + kPad;
+    const u32 bot_band = kDmStatusH + kDmFooterH + kPad;
     const u32 list_y = client_y + top_band;
     const u32 list_h = (client_h > top_band + bot_band) ? (client_h - top_band - bot_band) : 0;
     const u32 pci_rows_y = list_y + (kRowH + 4U) + kRowH;
@@ -1269,7 +1975,15 @@ bool DeviceMgrKeyInput(duetos::u16 key_code)
         }
         return false;
     }
+    // 'e' / 'E': trigger capability-gated Eject on the selected device row.
+    if (key_code == static_cast<duetos::u16>('e') || key_code == static_cast<duetos::u16>('E'))
+    {
+        ClickEject();
+        return true;
+    }
     return false;
 }
 
 } // namespace duetos::apps::devicemgr
+
+#endif // DUETOS_DEVICEMGR_PURE_ONLY

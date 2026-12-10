@@ -116,6 +116,16 @@ struct FakeManifestFile
 std::vector<FakeManifestFile> g_fake_apps_files;
 duetos::fs::fat32::Volume g_fake_fat_vol{};
 
+void CopyBoundedString(char* dst, usize cap, const std::string& src)
+{
+    if (dst == nullptr || cap == 0)
+        return;
+    const usize copy_len = src.size() < cap - 1 ? src.size() : cap - 1;
+    if (copy_len > 0)
+        std::memcpy(dst, src.data(), copy_len);
+    dst[copy_len] = '\0';
+}
+
 } // namespace
 
 // Linker symbols referenced by dbg_core.cpp.
@@ -315,6 +325,11 @@ bool AddressSpaceWriteUserMemory(AddressSpace*, u64, const void*, u64)
 PhysAddr AddressSpaceLookupUserFrame(const AddressSpace*, u64)
 {
     return kNullFrame;
+}
+
+AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace*, u16, u64*, void*)
+{
+    return AddressSpaceRegionCopyStatus::EndOfTable;
 }
 
 void* PhysToVirt(PhysAddr)
@@ -551,7 +566,7 @@ u32 Fat32ListDirByCluster(const Volume*, u32 first_cluster, DirEntry* out, u32 c
     for (u32 i = 0; i < g_fake_apps_files.size() && n < cap; ++i)
     {
         out[n] = DirEntry{};
-        std::strncpy(out[n].name, g_fake_apps_files[i].name.c_str(), sizeof(out[n].name) - 1);
+        CopyBoundedString(out[n].name, sizeof(out[n].name), g_fake_apps_files[i].name);
         out[n].first_cluster = 100u + i;
         out[n].size_bytes = static_cast<u32>(g_fake_apps_files[i].body.size());
         ++n;

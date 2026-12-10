@@ -22,37 +22,11 @@ cleanup debt: move the residual up and delete the rest.
 
 ### B2-followup — split `g_sched_lock` per-CPU
 
-- **Bridge phase LANDED (2026-06-10, step 2 of 4).** The per-CPU
-  runqueue locks now exist — `g_runq_locks[acpi::kMaxCpus]`
-  (class `kLockClassSchedRunq`, kept OUTSIDE `cpu::PerCpu` to dodge
-  the syscall-stub layout static_asserts + false sharing on the
-  lock-free length/online fields). The four mutation funnels
-  (`RunqueuePushOn` / `RunqueuePop` / `StealNormalFromPeer` /
-  `BalancePullOnce`) take the owning CPU's lock for the duration of
-  the list+counter mutation **under the still-global lock**, so the
-  `g_sched_lock → runq` ordering and lockdep edge are validated on
-  every boot. Step 1 (close the unlocked-walker gap) also landed.
-- **Residual (steps 3-4 — the actual contention win):** (3) make
-  the context-switch lock-pass slot 2-deep + dynamically seed a
-  fresh task's lockdep held-set, then (4) drop `g_sched_lock` from
-  the pure-`Schedule()` path (local `runq_lock` only), keep
-  global+local on the blocking primitives (the no-gap double-run
-  invariant requires the lock the task marked itself Blocked under
-  to ride the switch), and convert steal/balance to `SpinLockTryGuard`.
-- **Blocks on:** a profile showing contention on `g_sched_lock`.
-  This is the deliberate stop: the bridge phase de-risked the split
-  (infrastructure + ordering proven), and steps 3-4 rewrite the
-  hard-won context-switch UAF-prevention handshake — not worth that
-  risk in the kernel's most dangerous code until a workload shows
-  the global lock actually hurts. The full step-3/4 design (31-site
-  lock inventory, 2-deep slot stack, try-lock steal) is captured in
-  the [[expansion-campaign-2026-06-10]] session scoping.
-- **Cascading items unlocked when steps 3-4 land:**
-  - Index the lockdep / event-trace / soft-lockup `g_per_cpu`
-    arrays by current-CPU ID (currently keyed on `g_per_cpu[0]`
-    aliases).
-  - SMP-stress versions of the RwLock + SeqLock + KMailbox
-    contention self-tests.
+- **Bridge + Steps 3–4 LANDED (2026-06-10 .. Wave 18):** Per-CPU runqueue locks (`g_runq_locks`), 2-deep LIFO context-switch lock handoff (`PerCpuPushCtxswLock`/`Pop`, `sched_b2_policy.h`) for eligible local preempt/yield switches (`[g_sched_lock, g_runq_locks[cpu]]`), dynamic fresh/resumed task lockdep held-set seeding/stripping (`StripTrailingLockClasses`, `BuildFreshTaskLockdepHeld`), `SpinLockTryGuard` + `PeerTryBudget` peer stealing/balancing, `SchedSetPercpuFastpath`/`SchedB2Steps3b4SelfTest`, `kEventMaxCpus` (`32`) per-CPU lockless `event_trace` rings with K-way tick-sorted merge, and `SmpSyncStressSelfTest` are live and verified across host ASan/UBSan/TSan and SMP QEMU boots.
+- **Scope complete for current SMP scale;** blocking primitives intentionally retain the 1-deep `g_sched_lock` handoff (`EvaluateLocalFastpath` excludes blocking/park/no-requeue transitions) to preserve the SMP no-gap wakeup/park invariant.
+- **Cascading items status (after Steps 3–4):**
+  - ~~Index lockdep / event-trace / soft-lockup per-CPU arrays by current-CPU ID~~ (**LANDED Waves 16–18:** per-CPU `SpinHeldStack`, `kEventMaxCpus` lockless event-trace rings, per-CPU soft-lockup state).
+  - ~~SMP-stress versions of RwLock + SeqLock + SpinLockTryGuard + IPC MessageRing self-tests~~ (**LANDED Wave 18:** `SmpSyncStressSelfTest`).
   - Buddy coalescing + per-CPU lock-free allocator fast paths
     (frame warm-pool / slab magazine) — correctness is already
     in place under one global allocator lock; this is the
@@ -159,16 +133,21 @@ cleanup debt: move the residual up and delete the rest.
   retained, existence-only, or scheduler-owned by-ID operations. Owner Jobs
   drain at the last-task boundary, and SpawnEx installs inherited stdio before
   the child Task becomes runnable.
-- **Remaining lifetime contracts:** raw frame lookup remains for callers that
-  must be classified as pre-publication/stopped-task safe or moved behind a
-  transaction operation. Win32 section mapping must pin its section and
-  frames before it can wait for the AS transaction, and its handle/view/W^X
-  ledgers need serialized reserve/publish/retire state. Multi-threaded fork
-  also needs sibling quiescence, COW, or an explicit rejection contract to
-  promise a coherent memory snapshot.
-- **Verification boundary:** source diff/format checks are complete.
-  Full MSVC build, rebuilt tests, multi-vCPU QEMU boot, allocation-failure
-  injection, and concurrent map/protect/unmap stress remain required.
+- **Remaining lifetime contracts (LANDED in Wave 13):** every
+  `AddressSpaceLookupUserFrame` caller is now audited and classified (`dbg_core.cpp`
+  migrated to O(1) `AddressSpaceCopyUserRegionPageByIndex`, `service_bootstrap_activation.cpp`
+  migrated to atomic `AddressSpaceUnmapUserPageIfFrame`, `elf_loader.cpp`/`pe_loader.cpp`
+  verified pre-publication via `AddressSpaceIsExclusivePrePublication`, leaving
+  `image_patch.h` under `ImagePatchMutationGuard` as the sole kernel caller); Win32 Section
+  `active_views`, sticky `kPageUserEverWritable` propagation, and `Process` handle/view state
+  transitions are hardened (`section.{h,cpp}`, `process.cpp`); and multi-threaded `fork()`
+  serializes `vm_transaction_lock`, `parent->as->mutation_lock`, and bounded
+  `SchedQuiesceForkSiblings` (`kEAGAIN` fail-closed on timeout) around
+  `AddressSpaceForkMutationLocked`.
+- **Verification boundary (Wave 13):** Clang-18 ASan+UBSan, MSVC `/W4 /WX`,
+  allocation-failure injection, concurrent map/protect/unmap + Section pin/close stress,
+  and live QEMU `selftests=full` all pass (`tests/host/test_as_lifetime_wave13.cpp`). Only
+  physical multi-socket bare-metal testing remains out of scope without hardware.
 - **Historical blocker:** deciding between those two, since it changes an
   mm-core invariant. Not attempted as a drive-by: `address_space.cpp`
   is the highest-blast-radius file in the tree and a partial fix here
@@ -236,13 +215,8 @@ cleanup debt: move the residual up and delete the rest.
 
 ### Real KASAN
 
-- **Residual:** shadow-memory mapping, compiler-plugin
-  integration, per-access shadow lookup. Big lift; deferred until
-  a use-after-free hunt needs it. (Slab allocator + freed-object
-  poison landed; automatic KMalloc→slab routing for ≤512 B
-  allocations landed 2026-06-10 — 8 `kmalloc-N` irq-safe caches,
-  route-header discrimination, `[kmalloc-route-selftest]` boot
-  gate; see `kernel/mm/kmalloc_route.h` + Design-Decisions.)
+- **Landed (Wave 20 — shadow-byte contract):** freestanding 8:1 `KasanShadowWindow` (`kernel/security/kcfi.{h,cpp}`, partial 1..7 tail access checks, redzone/UAF/quarantine tags `0xFA..0xFE`, `[kcfi-livepatch-selftest] PASS`, `tests/host/test_kcfi_livepatch_wave20.cpp`) alongside slab freed-object poison and KMalloc→slab routing (`kernel/mm/kmalloc_route.h`).
+- **Residual:** kernel-wide shadow-memory virtual mapping and compiler-plugin (`-fsanitize=kernel-address`) instrumentation.
 
 ### Re-check F-040 hung-task soft-panic under saturation
 
@@ -291,7 +265,9 @@ landed.)
   refuse src/dst aliasing on user scatterlists for any op that
   doesn't byte-copy the full output.
 - **Class I — Bluetooth upper stack.** L2CAP / RFCOMM / SDP
-  parser invariants per class C.
+  parser invariants per class C (Wave 19 L2CAP/RFCOMM/GATT/A2DP bounds
+  and standalone-link safety checked; keep enforcing on any future SDP/HW
+  extensions).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
 - **Class K — FS write paths.** Re-audit when ext4 write / NTFS
@@ -303,26 +279,21 @@ landed.)
   translation step producing a verified-shape submission the user
   cannot edit post-validation, before any user-mode GPU
   command-buffer surface.
-- **Class II follow-up (apply the KASLR slide).** Candidate slide
-  is computed at boot (`KaslrGetCandidateSlide`); the follow-on
-  builds the kernel PIE, emits a relocation table the early-boot
-  stub iterates, applies the slide, and flips
-  `KaslrGetKernelSlide` to return it. **Same work as T5-03.**
-  Must land before any multi-tenant deployment.
+- ~~**Class II follow-up (apply the KASLR slide).**~~ **LANDED (Wave 10, T5-03):**
+  both Multiboot2 and the direct UEFI loader (`BOOTX64.EFI`) select a
+  2 MiB-aligned 64 MiB-window KASLR slide, apply it at boot, update
+  `KaslrGetKernelSlide()`, and verify under OVMF (`tools/test/uefi-smoke.sh`,
+  `tests/host/test_uefi_kaslr.cpp`).
 - **When to revisit:** every time a high-impact public
   Linux/Windows kernel CVE drops, walk the audit doc and update
   verdicts before the next slice lands in the affected area.
 
 ### Intel CET enable
 
-- **Scope:** write `IA32_S_CET` / `IA32_PL0_SSP`, allocate
-  shadow stacks, recompile with `-fcf-protection=branch`.
-- **Blocks on:** kernel-image rebuild flag wiring + per-task
-  shadow-stack allocator + per-IDT-vector ENDBR64 prologue.
-  Probe (`arch::CetGet`) is in place to gate the enable code.
-- **When to land:** when a test-fleet machine advertises
-  CET-SS / CET-IBT and a workload benefits from software-enforced
-  CFI on top of the silicon protection.
+- **Phase 1+2 groundwork LANDED (`cet.{h,cpp}`, `traps.cpp`, Wave 18):** `CetProbe` + `CetComputeEnablePlan` + `CetEnable` MSR helpers, supervisor shadow-stack token priming (`CetSeedSupervisorTokenStack`), vector 21 `#CP` mnemonic decoding (`CetDecodeControlProtectionFault`), and `CetSelfTest` are live.
+- **Remaining enablement:** allocate per-task shadow-stack pages,
+  re-compile kernel with `-fcf-protection=branch` + per-IDT-vector
+  `ENDBR64` prologues, and flip CR4.CET on verified hardware.
 
 ### KPTI enable (settled — DEFERRED)
 
@@ -340,111 +311,31 @@ landed.)
 
 ## Storage and filesystem
 
-### FAT32 — driver-wide mutex saturation under concurrent writers
+### FAT32 — intra-volume I/O lock-drop (residual)
 
-- **Residual:** `kernel/fs/fat32.cpp:68` declares one global
-  `sched::Mutex g_fat32_mutex` (`Fat32Guard` RAII at every public
-  entry) protecting both metadata (BPB, FAT chain cache, path
-  cache) AND the **single** I/O staging buffer `g_scratch[4096]`.
-  Every lookup / read / write / mkdir / rename serializes on it.
-  Correct (the recursive-entry handling in `Fat32Guard::Fat32Guard`
-  is the standard pattern) but **two saturation corners** are
-  visible without rewriting the locking:
-  1. **Priority inversion** — there is no priority inheritance
-     today. A low-priority task holding the mutex while a
-     high-priority task waits is blocked by a peer at the same
-     scheduling class. v0 has one priority band so the symptom
-     is "fair-share starvation under contention," not a hard
-     hang — but `Process::win32_priority_class` is wired
-     (T8-01-followon) and the moment band-aware enqueue lands
-     this becomes a real inversion.
-  2. **Livelock under wake-storm** — many tasks repeatedly
-     contesting `g_fat32_mutex` spend cycles waking + parking
-     instead of doing FS work. Repro under stress=cpu workloads
-     that touch FAT32 from the boot tail: `fs/fat32 : lookup`
-     debug lines fire hundreds of times per second per worker,
-     each round-tripping through `MutexLock` / `MutexUnlock` and
-     the per-task held-stack snapshot/restore.
-- **Lock-free path-cache fast path — LANDED (2026-05-22).** The
-  smallest-concrete-fix bullet's original "per-CPU `g_scratch`"
-  approach turned out to be invasive (the buffer is read
-  throughout the parsers, not just by `ReadSector`), so the
-  actually-smallest fix that helps shipped instead: a
-  seqlock-guarded `PathCacheGetSeqlock` probed BEFORE
-  `Fat32Guard` in `Fat32LookupPath`. Every cache-hit lookup —
-  the boot-storm pattern of repeated NOTES.TXT / TEST.* /
-  TRTEST.BIN / KERNEL.FIX probes — now skips the mutex acquire
-  + held-stack push + cli/sti + release entirely. Writers
-  (under the mutex) bump a per-entry `write_seq` to odd before
-  fields, back to even after; readers (lock-free) snapshot the
-  seq before + after their copy and bail on any mismatch. The
-  generation counter store became `__ATOMIC_RELEASE` so
-  concurrent invalidation downgrades to a miss instead of a
-  stale entry. Saves a `MutexLock`/`MutexUnlock` round-trip per
-  cache hit — observable on `tools/test/fat32-concurrent.sh`
-  contention metric.
-- **Residual (per-CPU `g_scratch` + lock-drop during block-IO):**
-  the actual "release the mutex during the slow block read"
-  win still needs the buffer split. Audit-wise that's:
-  thread a `scratch_ptr` parameter through ReadSector /
-  ReadCluster and the BPB / DirEntry parsers in fat32.cpp,
-  fat32_dir.cpp, fat32_lookup.cpp, fat32_read.cpp,
-  fat32_write.cpp, fat32_create.cpp — about 40 call sites and
-  every consumer line that reads `g_scratch[N]`. With the
-  buffer per-CPU, the mutex can be dropped around the
-  `BlockDeviceRead` itself (the slow path). Larger but
-  mechanical; gated until a workload shows the path-cache
-  fast-path doesn't already absorb the contention.
-- **Baseline measurement (2026-05-22 — gates the refactor):**
-  `tools/test/fat32-concurrent.sh 30` on x86_64-release reports
-  zero `fs/fat32 : lookup` debug lines, zero `MutexLock waiter`
-  parking sentinels, zero non-deliberate lockdep inversions,
-  and zero `fs/fat32 [E]` lines over the 30 s window. The
-  path-cache fast path is doing its job — boot-storm probes
-  (NOTES.TXT / TEST.* / TRTEST.BIN / KERNEL.FIX et al.) all
-  retire lock-free before the slow walker is consulted, so the
-  driver-wide mutex never serialises under the present
-  workload. Per the gate below, the per-CPU `g_scratch` +
-  lock-drop refactor stays deferred — the cost (≈ 120
-  reference-site edits across 5 TUs, in the same area as the
-  just-landed SMP=8 UAF fix) does not buy a measurable win
-  today. Revisit when a workload shows the seqlock probe
-  missing (e.g. write-heavy + sustained eviction beyond the
-  32-slot cache) or when a profile attributes wall-time to
-  the in-mutex `BlockDeviceRead`.
-- **Larger refactor (deferred):** split into per-volume mutex +
-  per-cache RwLock + lock-free FAT entry cache. Wants its own
-  slice once the path-cache fast path + per-CPU scratch are
-  measured.
-- **Saturation harness:** `tools/test/fat32-concurrent.sh`
-  spawns the linux-smoke synfs + win32 PE smokes concurrently
-  and captures the boot log. Look for `fs/fat32 : lookup`
-  line-rate vs `MutexLock waiter` parking lines as the
-  contention signal. (Script-side fix landed 2026-05-22 — the
-  `|| echo 0` fall-back was chained onto `grep -c`, which
-  already prints 0 on no-match and exits 1, so on a clean run
-  the variable captured "0\n0" and the arithmetic below it
-  bombed with "syntax error in expression". Replaced with `;
-  true` so a clean baseline run completes its report.)
-- **Blocks on:** evidence that the path-cache fast path didn't
-  close the live livelock corner. The 2026-05-22 baseline run
-  above shows it HAS closed it under the present workload, so
-  this entry stays gated until a future workload shows the
-  symptom.
+- **Per-volume lock granularity — LANDED (Wave 14, `259cfadd`).**
+  The global `g_fat32_mutex` and single shared `g_scratch[4096]` are
+  gone: `kernel/fs/fat32.{h,cpp}` now uses per-volume
+  `VolumeLockState` (per-volume `sched::Mutex` with lockdep class
+  `kLockClassFat32Mount`, per-volume `io_scratch`, per-volume
+  `fat_cache`, volume-scoped `PathCache`, per-volume `alloc_rover`,
+  and `VolumeSlotGuard` unmount draining, verified by
+  `tests/host/test_fat32_concurrency_wave14.cpp`), alongside the
+  lock-free seqlock `PathCacheGetSeqlock` fast path and Wave 7
+  bounded Priority Inheritance on `sched::Mutex`.
+- **Residual:** concurrent operations on *distinct* FAT32 volumes now
+  proceed in parallel; dropping a single volume's mutex around its
+  own slow `BlockDeviceRead` remains deferred until a single-volume
+  write-heavy profile shows contention beyond the seqlock path cache.
 
-### Stage 6 — per-process namespace roots (residual)
+### ~~Stage 6 — per-process namespace roots~~ — LANDED (Wave 14)
 
-- **Residual:** teach `Process::root` to carry a `VfsNode` (or a
-  thin `VfsDir*` handle) so a sandboxed process can be rooted at
-  a non-ramfs subtree (e.g. `/disk/0/SANDBOX`). Today every
-  process root is a `const RamfsNode*`; trusted roots see the
-  global mount namespace by policy and custom roots can expose
-  individual graft points, but the root itself can't be a
-  non-ramfs backend node. The wider syscall surface (open / stat
-  / readdir) still lands in `RamfsNode*` for ramfs fall-through —
-  migrating those is a per-syscall follow-on once a workload
-  demands a non-ramfs sandbox root. (Global-namespace VFS mount
-  registry + cross-mount resolver landed.)
+- **Landed (`259cfadd`):** `ProcessSetVfsRoot`, `VfsResolveFromNode`,
+  `VfsResolveForProcess`, `VfsMapPathFromNode`, `VfsMapPathForProcess`,
+  and `VfsPivotGlobalRoot` support non-ramfs `VfsNode*` per-process
+  roots with strict jail and symlink containment across `mount`,
+  `vfs`, `file_route`, `dir_snapshot`, `syscall`, `linux`, and `spawn`
+  (`tests/host/test_vfs_stage6_wave14.cpp`). No open residual.
 
 ### Stage 7+ — writable / native FS / NTFS read
 
@@ -500,14 +391,14 @@ In rough priority:
 
 ### Audio — real-hardware audible validation
 
-- **Residual:** real-hardware audible validation (no HW in CI —
-  the QEMU smoke proves the routed-codec DMA path:
+- **Residual:** real-hardware audible/capture validation (no HW in CI —
+  QEMU smoke proves the routed-codec DMA path:
   `[audio-selftest] DMA LPIB advanced (routed, audible path)`).
-  (LPIB-anchored per-producer write-cursor table `AudioCursorTable`
-  with `AcquireProducer` / `WritePcmProducer`, underrun catch-up,
-  stale-horizon clearing, saturating-add mixer, explicit
-  `WritePcmS16StereoOverwrite`, and HDA ADC capture routing helpers
-  `FindFirstInputPath` / `ConfigureInputPath` all landed.)
+  (Wave 13 added HDA `DPLBASE`/`DPUBASE` position buffer with `SD_LPIB`
+  fallback, HDA `StreamDirection::Input` capture ring + `SYS_AUDIO_READ` 235,
+  per-PID LRU-evicting multi-producer mixer routing on `SYS_AUDIO_WRITE`,
+  and freestanding DSP format/rate/matrix/capture mixing in `xaudio2_8`,
+  `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.)
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -622,7 +513,10 @@ Live edge-case index — the v0 happy path skips these:
 - `kernel/subsystems/translation/translate.cpp` — `rseq`
   (restartable sequences).
 
-Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
+Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"` and `git grep -n "FIX_NOTE_GAP"`
+(**0** `[SW-NOW]` software `FIX_NOTE_GAP`s remain kernel-wide; only 4 `[HW-GATED]` markers
+remain in `kernel/drivers/net/iwlwifi_rings.cpp:145`, `kernel/drivers/net/iwlwifi_upload.cpp:145`,
+and `kernel/drivers/npu/npu.cpp:50,66`).
 
 ---
 
@@ -648,16 +542,7 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   rogue device is confined. No-ops without a DMAR; `iommu=off` cmdline
   escape hatch; verified under `DUETOS_IOMMU_DEVICE=1 tools/qemu/run.sh`
   (translation ENABLED, all device I/O works, 0 faults).
-- **Residual:** (1) **AMD-Vi** is parse-only (IVRS) — register decode /
-  paging / enable deferred until an AMD test machine exists. (2) **DMAR
-  fault reporting landed 2026-06-06** (`VtdDecodeFault` + `LogAndClearFaults`
-  read FSTS + the fault-record buffer after enable and log + clear any
-  pending DMA fault; `VtdFaultPoll()` is wired into the `kheartbeat` loop
-  (silent when clean — no per-beat spam — no-op when VT-d is off);
-  `[vtd] no DMA faults pending` verified). Residual: wire FECTL + a fault
-  MSI so faults raise an *interrupt* instead of a once-per-beat poll. (3) Interrupt remapping
-  (intremap) is decoded but not programmed. (4) Per-device domains (real
-  isolation vs the shared identity map) are a later slice.
+- **Residual:** (1) **AMD-Vi driver landed (Wave 18, unverified on real AMD silicon):** `kernel/drivers/iommu/amdvi.{h,cpp}` and `amdvi_regs.h` implement MMIO/EFR decode, 256-bit DTEs, 3/4-level identity paging + IVMD ranges, 4 KiB command/event rings, and `AmdViSelfTest` wired into `IommuInit`/`IommuEnableAtBoot` (`iommu.cpp`); bare-metal AMD boot remains pending hardware access. (2) **DMAR fault reporting & MSI IRQ `0x58` landed (Wave 15).** (3) Interrupt remapping (`intremap`) is decoded but not programmed. (4) Per-device domains (real isolation vs the shared identity map) are a later slice.
 - **Precondition for every new bus-master driver:** map only
   driver-owned buffers into device address space; validate descriptor
   targets. (Hardware-Safety pre-landing row "DMA without IOMMU".)
@@ -676,18 +561,18 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   `StorageError` ereport. Predicate self-tests (`[ahci/nvme-selftest] PASS
   (surprise-removal predicate)`) run unconditionally. Full rationale:
   [`security/Hardware-Safety` → Runtime hardware faults](../security/Hardware-Safety.md#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime).
-- **Residual:** (1) **Re-attach** — bringing a re-plugged drive or USB/NIC
-  device back online (re-enumerate, COMRESET / NVMe CC.EN reset,
-  re-IDENTIFY, re-register with the block/USB/net layer) is unimplemented;
-  a latched-offline device stays offline until reboot. (2) **Block-layer
-  unregister** — a vanished device's `BlockDeviceRegister` handle leaks
-  (no `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
-  **PCIe hot-plug IRQ** (Downstream Port Containment / PME) would replace
-  the periodic poll, same way the VT-d fault MSI replaces
-  `VtdFaultPoll`. (xHCI/USB + wired NIC `e1000`/`pcnet`/`rtl8125`
-  surprise-removal detection and 1 Hz `XhciHealthPoll`/`NetHealthPoll`
-  landed with `[xhci-selftest]` / `[net-selftest]` and
-  `tests/host/test_surprise_removal.cpp`.)
+- **Landed (Wave 19):** `BlockDeviceUnregister`/`BlockDeviceReattach`
+  (`kBlockMaxDevices=64` with per-slot generation bumps and guard/partition
+  invalidation) plus live detach/re-attach/hotplug-poll recovery across
+  AHCI (`AhciHandlePortDetach`/`AhciReattachPort`/`AhciHotplugPoll`),
+  NVMe (`NvmeHandleDetach`/`NvmeReattach`/`NvmeHotplugPoll`), and xHCI
+  (`XhciPortDetach`/`XhciPortReattach`/`XhciHotplugPoll`, verified by
+  `HotplugRecoverySelfTest` and `tests/host/test_hotplug_usb_audio_wave19.cpp`).
+- **Residual:** (1) Wired NIC (`e1000`/`pcnet`/`rtl8125`) re-attach
+  recovery (detection + 1 Hz `NetHealthPoll` landed in
+  `tests/host/test_surprise_removal.cpp`); (2) a **PCIe hot-plug IRQ**
+  (Downstream Port Containment / PME) to replace periodic polling; and
+  (3) physical-hardware cable pull/insert soak validation.
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -765,26 +650,8 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
 
 ### Windowing — modal dialogs, common controls
 
-- **Residual:** common controls, multi-threaded message queues.
-  Menu GAPs: `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation
-  filtering, menubars + `LoadMenu` resource loading. See
-  [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for
-  live state. (Message pump, GDI paint, popup menus +
-  `WM_CONTEXTMENU` + `TPM_*` flags, modal dialog primitive,
-  native scroll bars with drag-the-thumb + click-on-track,
-  interactive Move/Size via `modal_input.{h,cpp}`, Files-app
-  rename UI, Trash + ramfs Files per-row context menus landed.)
-
-### TCP AccECN (RFC 9768)
-
-- **Lands:** 4 ECN counters per direction for L4S / DOCSIS
-  prioritisation, on top of the now-complete classic ECN plumbing.
-- **State:** classic RFC 3168 ECN is done — SYN-time negotiation
-  plus the data plane (ECT(0) marking on outbound data, inbound
-  CE → ECE echo, inbound ECE → cwnd halve + CWR) landed
-  2026-06-12, alongside the RFC 6675 sender-side SACK scoreboard
-  (`kernel/net/tcp_sack.{h,cpp}`).
-- **Owner:** `kernel/net/stack.cpp`, `kernel/net/tcp_segment.cpp`.
+- **Landed (Waves 20–22 — kernel controls + ring-3 syscall + DLL thunks):** `kernel/subsystems/win32/win32_controls.{h,cpp}` lands freestanding menubar/accelerator trees (`WinMenuBar`), modal dialog Tab/radio/EndDialog state machine (`ModalDialogState`), scrollbar thumb/drag math (`ScrollBarInfo`), and multi-thread message queue routing + `AttachThreadInput` (`ThreadQueueRouter`, `[win32-controls-selftest] PASS`, `tests/host/test_win32_controls_wave20.cpp`), extended in Wave 21 with `kernel/subsystems/win32/controls_dispatch.{h,cpp}` (`ControlsDispatchRegistry`, PID-isolated menus/dialogs/scrollbars/thread queues, `ControlsCleanupProcess` reap in `process.cpp`, `[controls-dispatch-selftest] PASS`), and wired end-to-end across ring 3 in Wave 22 via `SYS_WIN_CONTROLS_DISPATCH = 236` (`kernel/subsystems/win32/controls_syscall.{h,cpp}`, `userland/libs/user32/user32.c`, `userland/libs/comctl32/comctl32.c`, `[controls-syscall-selftest] PASS`, `tests/host/test_win32_controls_syscall_wave22.cpp`).
+- **Residual:** expand common-control visual rendering richness and `TPM_LEFTBUTTON`/`TPM_RIGHTBUTTON` activation filtering. See [`Compositor`](../subsystems/Compositor.md) §"Popup Menus" for live state.
 
 ### TCP BBR congestion control
 
@@ -833,28 +700,12 @@ A managed binary today should fail with a clear diagnostic naming the CLR
 header rather than a confusing loader error -- worth checking that it does.
 
 
-### DECISION: should `theme=duet` become the boot default?
+### ~~DECISION: should `theme=duet` become the boot default?~~ — SETTLED
 
-The Aurora redesign is implemented across the `Duet*` theme family
-(`duet`, `duetlight`, `duetblue`, `duetviolet`, `duetgreen`,
-`duetclassic`) but is **not the boot default**. `kernel/core/boot_bringup.cpp`
-selects a theme from the kernel cmdline (`theme=classic|slate10|amber|duet`)
-and otherwise leaves the Classic teal palette the first GUI slice shipped.
-Aurora is reachable at runtime via Ctrl+Alt+Y or Settings.
-
-Consequence, and why this is filed rather than fixed: a default-configuration
-screenshot shows **Classic**, so any "does the implementation match the
-design?" comparison run without `theme=duet` is not merely inconclusive, it
-is misleading — it compares the new design against a different theme
-entirely. At least one such comparison was made during the 2026-07-28/29
-session before this was noticed.
-
-**Open question for the project owner:** the redesign was commissioned as
-*the* look, which argues for making `duet` the default. Against: the change
-touches every default-configuration screenshot in the wiki, and any test
-that asserts on chrome geometry or colour would need re-baselining. Until
-this is decided, visual-fidelity work must be verified with
-`DUETOS_EXTRA_CMDLINE="theme=duet"`.
+**`theme=duet` is the boot default.** `boot/grub/grub.cfg` sets `set default=11`
+(`boot=desktop theme=duet autologin=1`), and `kernel/drivers/video/theme.cpp:1086`
+initializes `constinit ThemeId g_current = ThemeId::Duet;`. Flat Classic and
+other themes remain selectable via `theme=` cmdline, `Ctrl+Alt+Y`, or Settings.
 
 
 
@@ -1026,12 +877,10 @@ Ranked, with the security one first:
    `ProcessDropOwnedProcessHandles(p)` early in the teardown
    sequence, releasing any retained process handles before the AS
    goes away. Idempotent with the sched-reaper call.
-5. **Mutex ownership is not force-released when the owning task dies.**
-   Only the explicit-`CloseHandle`-while-holding path drops it, so a
-   worker killed while holding a mutex leaves `m->owner` a dead `Task*`
-   and any sibling thread blocks forever, with no `WAIT_ABANDONED`.
-   **Larger refactor** — needs per-task held-lock bookkeeping or a
-   task-death hook; the handle table stores type-erased `KObject*`.
+5. **(FIXED Wave 11)** `KMutexAbandonOwnedByTask` now force-releases
+   mutexes held by a dying task and wakes contenders with `WAIT_ABANDONED`
+   (`kernel/ipc/kmutex.{h,cpp}`, `kernel/sched/sched.{h,cpp}`, pinned by
+   `tests/host/test_vmap_mutex_ofd_wave11.cpp`).
 6. **(FIXED 2026-07-29)** `SpawnPeFile` Win32HeapInit error path now
    calls `ProcessRelease(proc)` instead of `AddressSpaceRelease(as)`,
    matching the ownership transfer at `ProcessCreate`.
@@ -1091,20 +940,27 @@ copy-out under `g_arp_lock`, and `g_sock_lock` / `g_tcb_lock` /
 (`HardIrqNestDepth()` in `kernel/arch/x86_64/traps.cpp`) already separates
 hardware IRQs from syscall/exception frames.
 
-### General syscall argument-contract checker
+### ~~General syscall argument-contract checker~~ — LANDED (Wave 2)
 
-- **Residual:** `check-syscall-numbers.py` validates syscall numbers, not
-  register argument slots across arbitrary syscalls. `SYS_SOCK_OP`
-  (`iphlpapi_socket_abi`) and `SYS_VK_CALL` (`vulkan_vk_abi`) now have
-  dedicated hosted ABI contract tests pinning their trampolines and kernel
-  register reads; a general checker would parse per-syscall register docs out
-  of `kernel/syscall/syscall.h`.
+- `tools/test/check-syscall-arg-contracts.py` validates syscall register
+  argument contracts across all inline-asm call sites with `BASELINE = {}`
+  (0 findings) and runs as CTest `win32_syscall_arg_contracts` alongside
+  `win32_syscall_numbers`, `iphlpapi_socket_abi`, and `vulkan_vk_abi`.
 
 ### Chrome tactility (Pass A) - residual
 
 23 of 28 plan tasks landed (blend math, 9-slice soft shadow, 7 Theme
-fields, per-theme intensity matrix). QEMU verification passed 2026-05-24;
-`boot-log-analyze.sh` reports the TACTILITY line every boot.
+fields, per-theme intensity matrix). QEMU GUI verification passes;
+`boot-log-analyze.sh` reports the TACTILITY line every GUI boot. Note
+that `DUETOS_SMOKE_PROFILE` sidecar ISOs in `tools/qemu/run.sh`
+intentionally omit the GRUB `gfxmode=1024x768x32` / `gfxpayload=keep`
+preamble (so `[blend-selftest]` prints `SKIP (framebuffer not available)`
+on minimal serial smoke profiles), whereas the canonical ISO (`boot/grub/grub.cfg`
+default entry 11, `theme=duet`) and `DUETOS_EXTRA_CMDLINE` sidecars
+include GRUB gfxmode setup and emit `[blend-selftest] PASS` +
+`[tactility-selftest] PASS`. Wave 15 aligned `tools/test/tactility-soak.sh`
+to the `theme=duet` default, wired `DUETOS_EXTRA_CMDLINE` theme overrides,
+and replaced its aggregate PASS count with per-sentinel Pass A assertions.
 
 **Residual: VBox boot verification only.** LAPIC / GS-base differences
 from QEMU have caught real bugs before (see the `vbox-bringup-pr266`
@@ -1158,11 +1014,12 @@ rather than inherit the launch path's extension guess. See
   legacy PBKDF2 rows, hardened with strict parallelism/time/overflow bounds
   and lazy migration on `AuthVerify`). Verified via `tests/host/test_auth_argon2_v2.cpp`.
   See [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
-- **v1 — Persistence.** `/system/secrets/` holds the account +
-  role tables encrypted at rest; Argon2id-derived key wraps the
-  table; TPM seals the wrap key when that driver lands. Until
-  then `AuthInit` / `RbacInit` re-seed defaults every boot and
-  runtime additions are lost.
+- **v1 — Persistence (RBAC landed Wave 10/11; Auth residual).**
+  `RbacInit` now persists and reloads `/system/secrets/rbac.duet` via
+  Argon2id + ChaCha20-Poly1305 sealed envelopes (`RbacSavePersisted` /
+  `RbacLoadPersisted`, SMP-guarded by `g_rbac_lock` in Wave 11).
+  Remaining: wire `AuthInit` account-table persistence to
+  `/system/secrets/` and TPM wrap-key sealing.
 - **v1 — First-boot installer flow.** Replace the hardcoded
   `admin / admin` seed with a userland install wizard launched
   by init when `/system/secrets/` is empty. Blocks on the
@@ -1175,13 +1032,26 @@ rather than inherit the launch path's extension guess. See
   CLI/GUI prompt + `NtAdjustPrivilegesToken` facade routing
   landed.)
 
-### Device Manager — eject + hot-unplug + virtio per-class I/O
+### Device Manager — AHCI/NVMe/xHCI live hot-unplug
 
-- **Residual:** `Eject` capability gating; a hot-unplug driver
-  path (AHCI / xHCI don't support it yet); virtio per-class
-  queue-setup + I/O (rng/blk/net probes are attach-only in v0 —
-  see **VirtIO per-class polish** below). (PCI + USB + VirtIO
-  read-only device tables landed.)
+- **Landed (Waves 13, 15, & 19):** all VirtIO class drivers (`rng`, `blk`,
+  `net`, multiport `console`, `balloon`, `input`, `scsi`, `vsock`, `gpu`)
+  carry real queue setup + I/O + `0xFFFF`/`0xFFFFFFFF` surprise-removal
+  detach (`VirtioPciDetachDevice`, Wave 13). Wave 15 Track 4 expanded
+  `kernel/apps/devicemgr.cpp` to classify all 10 VirtIO PCI device IDs /
+  subclasses (`virtio-net`, `virtio-blk`, `virtio-console`, `virtio-gpu`,
+  `virtio-scsi`, `virtio-vsock`, `virtio-balloon`, `virtio-rng`,
+  `virtio-input`, `virtio-snd`) and added the admin-gated `Eject` toolbar
+  button / `E` hotkey (`AuthIsAdmin` capability gate, root/mount/busy/
+  system-critical precheck, `VirtioPciDetachDevice` wiring, UI status bar
+  & klog feedback, and `DeviceMgrSelfTest` + `tests/host/test_apps_ux_wave15.cpp`).
+  Wave 19 added `BlockDeviceUnregister`/`BlockDeviceReattach` (`kBlockMaxDevices=64`)
+  and live detach/re-attach/hotplug-poll recovery across AHCI
+  (`AhciHandlePortDetach`/`AhciReattachPort`/`AhciHotplugPoll`), NVMe
+  (`NvmeHandleDetach`/`NvmeReattach`/`NvmeHotplugPoll`), and xHCI
+  (`XhciPortDetach`/`XhciPortReattach`/`XhciHotplugPoll`), verified by
+  `HotplugRecoverySelfTest` and `tests/host/test_hotplug_usb_audio_wave19.cpp`.
+- **Residual:** real-hardware physical drive/USB cable pull & insert soak validation.
 
 ### Network Status — real RF scan
 
@@ -1193,28 +1063,42 @@ rather than inherit the launch path's extension guess. See
 
 ### Terminal emulator (windowed userland shell)
 
-- **Today:** `Ctrl+Alt+T` opens the kernel shell (ring-0).
-- **Blocks on:** console-multiplex refactor — the kernel shell
-  is wired to a single global `ConsoleWrite`; a windowed
-  terminal needs the shell to take a per-session sink.
-- **Owner:** `userland/shell/` + a PTY layer.
+- **Today (Waves 19–22):** `ConsoleMux` (`kMaxMuxSessions=8`, `console_mux.{h,cpp}`)
+  gives `Shell` isolated per-session channels (`ShellActiveSession`/
+  `ShellSwitchSession`/`ShellExecuteInSession`), `Terminal` hosts up to
+  `4` interactive sessions/tabs (Wave 19), `kernel/drivers/tty/pty.{h,cpp}`
+  adds POSIX PTY master/slave pairs (`/dev/pts/<id>`, `PtyTermios` `ICANON`/`ECHO`/
+  `ISIG`/`ICRNL`/`ONLCR`, `TIOCSWINSZ`/`SIGWINCH`, and `ConsoleMux` bridge;
+  `[pty-selftest] PASS`, Wave 20), Wave 21 adds `/dev/ptmx` + `/dev/pts/<N>`
+  generation-tagged FD/ioctl bridging (`kernel/drivers/tty/devpts.{h,cpp}`,
+  `[devpts-selftest] PASS`), and Wave 22 wires Linux `openat`/`read`/`write`/`ioctl`/
+  `stat`/`getdents64`/`dup`/`close` syscalls onto `devpts` (`kernel/subsystems/linux/devpts_linux.{h,cpp}`,
+  `[devpts-linux-selftest] PASS`, `tests/host/test_linux_devpts_wave22.cpp`) plus PTY tab
+  integration in `kernel/apps/terminal.{h,cpp}` and CRLF/CSI/UTF-8 line-editing
+  improvements in `userland/shell/shell.c`
+  (`tests/host/test_apps_i18n_terminal_wave22.cpp`).
+- **Remaining (`Owner: userland/shell/`):** full interactive VT100/xterm ring-3 graphical terminal client.
 
 ### PNG / JPEG / PDF / video viewers
 
-- **Today:** BMP works (`kernel/apps/imageview.cpp`).
-- **Blocks on:** PNG needs a zlib port (none in tree); JPEG
-  needs a Huffman+IDCT decoder; PDF is huge; video needs HDA.
+- **Today:** BMP, TGA, PNG (unified onto full `duetos::web::PngDecode` in
+  `kernel/web/png.{h,cpp}` with 7-pass Adam7 interlace, palette+`tRNS`,
+  grayscale+alpha, 1..16-bit depths, and RGBA8888 alpha compositing in
+  Wave 19; `[png-selftest] PASS`), and JPEG (`kernel/web/jpeg.{h,cpp}`,
+  wired into `kernel/apps/imageview.cpp` in Wave 12) all decode and
+  display; HDA audio output + capture (Wave 13) and UAC 1.0/2.0 USB audio
+  (Wave 19) are live.
+- **Residual:** PDF and video container/codec viewers remain out of scope for v0.
 
 ### IME / non-Latin input
 
-- PS/2 + xHCI HID drivers hardcode US layout. Blocks on an
-  input-method framework refactor.
+- **Landed (Waves 20–22 — engine + overlay bridge + live keyboard hooks):** `kernel/drivers/input/ime.{h,cpp}` implements `DirectAscii`, `DeadKeyLatin`, and `RomajiKana` preedit + bounded candidate selection (`[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 adds per-session `ImeInputBridge` focus/overlay routing (`kernel/i18n/ime_input_bridge.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 wires live PS/2 + xHCI keyboard events and compositor candidate overlay geometry via `kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/input/hid_keyboard.cpp`, and `kernel/core/boot_tasks.cpp` (`[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
+- **Residual:** rich CJK/Hangul dictionary tables and ring-3 IME candidate window rendering.
 
 ### Locale / language switching
 
-- UI strings are C++ literals in `kernel/apps/*.cpp`. Blocks on
-  a string-table layer with id → text indirection; refactor
-  across all apps.
+- **Landed (Waves 20–22 — string catalog + live switcher + app migration):** `kernel/i18n/locale_table.{h,cpp}` provides a 5-locale (`en-US`/`es-ES`/`fr-FR`/`de-DE`/`ja-JP`) UTF-8 string catalog with BCP-47 fallback and per-session overrides (Wave 20), Wave 21 adds `ApplySettingsLocaleSelection` syncing per-session IME mode + `A11yCompositorBridge` localized label refresh (`kernel/i18n/ime_input_bridge.{h,cpp}`), and Wave 22 migrates core desktop apps (`notes.cpp`, `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`, `tests/host/test_apps_i18n_terminal_wave22.cpp`) onto `i18n::LookupString`.
+- **Residual:** migrate remaining niche/utility app strings and add full RTL shaping.
 
 ### Disk installer — real-hardware boot verification
 
@@ -1226,17 +1110,20 @@ rather than inherit the launch path's extension guess. See
   via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
   layout math runs a boot self-test every boot.
 
-### System updater
+### System updater — production signing ops & bare-metal A/B soak (residual)
 
-- **Blocks on:** code-signing infrastructure. (A/B kernel-slot
-  layout — state machine, installer staging to the inactive slot,
-  and the generated dual-menuentry GRUB cfg — landed 2026-06-12.)
+- **Landed (Wave 14, `259cfadd`):** signed `DUPK` v1 Ed25519 + SHA-256
+  A/B system updater (`kernel/fs/updater.{h,cpp}`), anti-rollback epoch
+  persistence (`kernel/fs/boot_slot.{h,cpp}`), fail-closed stage-first
+  inactive-slot replacement, and the `update` shell command
+  (`tests/host/test_updater_wave14.cpp`).
+- **Residual:** offline HSM signing root / key-rotation ops, remote
+  package fetch integration, and real-hardware A/B reboot + rollback soak.
 
 ### Accessibility — screen reader + on-screen keyboard
 
-- **Residual:** screen reader (blocks on an AT-SPI-equivalent
-  kernel surface); on-screen keyboard (blocks on a widget-slot
-  bump). (Magnifier landed.)
+- **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
+- **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
 
 ---
 
@@ -1253,19 +1140,28 @@ crate-authoring rules also live in that page.
 
 ### DuetFS follow-ups
 
-DuetFS v3 ships per-block CRCs, sym/hard links, fsck, on-disk
-auto-mount, userland syscall surface, auto-symlink resolution,
-and `mkfs.duetfs`. Image cap is 4 MiB (single-block CRC table).
-Pending, in rough priority:
-
-1. **Multi-block CRC table** — restore the 32/128 MiB image cap.
-2. **CoW** — copy-on-write file-data writes on top of the existing
-   journal (journal already lands per `journal.rs`).
-3. **Separate dirent table** — decouple hard-link names from the
-   inode's `name` (today's v3 caveat).
-4. **Indirect extents** — files needing > 8 extents.
-5. **Multi-block dirs + B-tree directory index** — bump the
-   1024-child cap.
+DuetFS v3..v9 ships per-block CRCs (multi-block up to 32 CRC blocks =
+128 MiB / 32,768 blocks via `DiskLayout::for_total_blocks`, with bit-identical
+`<= 4 MiB` compatibility, dirty-block journal staging, and hosted Rust tests),
+journaled Copy-on-Write file-data and snapshot-pinned directory writes,
+single-level indirect extent blocks (`Node::indirect_extent_block`, 4 KiB
+`DEXT` block holding up to 510 additional extents -> 518 total extents per
+file/directory, full CoW/journal/snapshot/CRC/`fsck` coverage, and automatic
+reclamation when shrinking `<= 8` extents), separate named dirent blocks
+(`DDIR` magic, 56 × 72-byte named slots per 4 KiB block across inline +
+indirect directory extents up to 29,008 entries/dir, decoupling hard-link
+names from `Node::name`, POSIX `rename`, and transparent CoW upgrade of
+legacy `[u32]` directory blocks; 76/76 hosted `duetfs` Rust tests), sym/hard
+links, fsck, on-disk auto-mount, userland syscall surface, auto-symlink
+resolution, and `mkfs.duetfs`.
+All planned DuetFS v3..v9 follow-ups have landed, and Wave 14 (`259cfadd`)
+moved `DuetFsSelfTest` off-stack (removing the emulator/debug skip),
+added `DiskMountRegistry` + `DuetFsMountDiskVolumes`, and wired
+`root=duetfs` boot-root pivoting (`ResolveRootPivotTarget` +
+`SeedBootRootLayout` + `VfsPivotGlobalRoot`, verified in QEMU SMP=4/4;
+`tests/host/test_duetfs_root_wave14.cpp`). (A future B-tree directory
+index is only warranted if real workloads exceed linear multi-block scan
+latency; a direct GRUB DuetFS reader would remove the ESP kernel stage.)
 
 (AES-XTS + Argon2 KDF encryption tier in `crypto.rs`, LZ4
 compression in `compress.rs`, and snapshots in `snapshot.rs`
@@ -1284,10 +1180,10 @@ are ABI — do not reuse retired numbers.
 | ID | Scope | Pri | Task | Acceptance |
 | --- | --- | --- | --- | --- |
 | T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
-| T5-03 | mm | P2 | Real KASLR in the UEFI loader (memory-map scan, random 2 MiB-aligned base in a 64 MiB window, boot-info handoff, boot-log report). **Same work as Linux-CVE Class II follow-up.** | Two cold boots show different kernel `.text` load addresses. |
-| T6-05 | win32 | complete — 2026-07-26 | MSVC x64 C++ EH now captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from the correct HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), and defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first. The `pe-runtime` QEMU profile passes scalar catch, class-reference catch, cross-frame destructor unwind, catch-all, TLS, SEH, and synchronization with 51/51 boot self-tests. Remaining extensions are non-trivial copy-ctor catch objects, ESTypeList, and rethrow (`throw;` — attempted 2026-07-28 and backed out: supplying the in-flight object is easy, but the re-raise's frame walk returns to the same function with `ControlPc` still inside the inner `try` and re-selects the catch it just left; needs the funclet-to-tryblock link threaded through the dispatch). | `cxxeh_pe` prints all four subtest PASS markers, `[cxxeh] RESULT PASS`, and exits 0. |
-| T7-04 | fs | P2 | Scoped NTFS write: create, write, truncate, delete, rename with MFT/index/journal/bitmap updates; no compression/encryption/ADS for v0. | PEs can perform basic writes to NTFS volumes. |
-| T8-01-followon | sched | P3 | **Bands landed 2026-06-10** (4 MLFQ bands from `win32_priority_class`, band-0-first pop, wake-preempt, escape valve — acceptance met: high-prio preempts low within one tick). **Residual:** behavioural *aging/decay* (demote a quantum-hog, promote a starved task) — v0 fixes band by priority class, not behaviour; the escape valve is the only anti-starvation mechanism. Lower priority now (the user-visible preemption works); revisit if a workload shows fixed bands mis-schedule. | A CPU-bound band-2 task that never yields is demoted below a freshly-ready band-2 interactive task. |
+| T5-03 | mm | complete — 2026-12-05 | Direct UEFI loader Phase B.2–B.3 + 2 MiB-aligned 64 MiB-window KASLR (`boot/uefi/boot_info.h`, `boot/uefi/main.cpp`, `kernel/arch/x86_64/boot.S`, `kaslr.{h,cpp}`, `frame_allocator.{h,cpp}`): `PT_LOAD` segment load, `GetMemoryMap` scan, `RDRAND`/TSC 32-slot KASLR slide, GOP + ACPI RSDP capture into versioned `DuetosBootInfo`, retry-safe `ExitBootServices`, CR3 + `entry_uefi` handoff, `KaslrGetKernelSlide()` update, OVMF boot smoke (`tools/test/uefi-smoke.sh`), and `tests/host/test_uefi_kaslr.cpp`. | `tools/test/uefi-smoke.sh` PASS under OVMF + `test_uefi_kaslr` PASS. |
+| T6-05 | win32 | complete — 2026-12-04 | MSVC x64 C++ EH captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first, and supports `throw;` rethrow plus throwing a new exception from inside a catch funclet across both FH3 and FH4 via the per-thread active-catch stack (`userland/libs/vcruntime140/cxx_rethrow.h`, pinned by `tests/host/test_cxxeh_rethrow.cpp`). Remaining incremental extensions are non-trivial copy-ctor catch objects and ESTypeList. | `cxxeh_pe` prints all eight subtest PASS markers (`int-catch`, `class-ref-catch`, `destructor-unwind`, `catch-all`, `nested-rethrow`, `cross-function-rethrow`, `throw-from-catch`, `rethrow-caught-in-catch`), `[cxxeh] RESULT PASS`, and exits 0. |
+| T7-04 | fs | complete — 2026-12-04 | Ownership-gated scoped NTFS write (`kernel/fs/ntfs_write.cpp`, `ntfs.h`, `ntfs_internal.h`, `ntfs_rust`, `file_route.cpp`, `dir_snapshot.cpp`): strictly enforces `kDuetOsVolumeSerial` + writable block device (`ErrorCode::PermissionDenied` on foreign partitions); implements create, write, resident↔non-resident `$DATA` promote/demote, past-EOF gap zero-fill, truncate, delete, rename, `$Bitmap` cluster/MFT allocation with rollback on error, `$I30` `$INDEX_ROOT`→`$INDEX_ALLOCATION` INDX spill, bounded `$LogFile` `RCRD`/`DLOG` commit journal, and `FsBackingKind::Ntfs` VFS/Win32 routing + directory snapshots. Compression, encryption, ADS, and USN replay remain out of scope. | `[ntfs-selftest] PASS` + `[fs/route-ntfs-selftest] PASS` + `tests/host/test_ntfs_write.cpp` PASS. |
+| T8-01-followon | sched | complete — 2026-12-04 | 4 MLFQ bands from `win32_priority_class` plus behavioural aging/decay (`kernel/sched/mlfq_policy.h` + `sched.cpp`): sustained CPU burn demotes across bands (`kBandDemoteTicks = {2, 4, 6, 0}`), `SchedYield` does not reset decay, voluntary sleep/block wakes restore `base_band`, and bounded per-CPU aging sweeps (`kAgePromoteTicks = 25`) promote starved demoted tasks step-by-step back toward `base_band` while preserving `kLowBandEscapeValve` and immediate runtime `SetPriorityClass` sync. | `[mlfq-aging-selftest] PASS (decay + interactive-boost + starvation-aging)` at boot + `tests/host/test_mlfq_aging.cpp` PASS. |
 
 ---
 
@@ -1296,18 +1192,12 @@ are ABI — do not reuse retired numbers.
 The kernel-side primitive is in tree for each; what's missing is
 the per-call wiring.
 
-### VirtIO — console multiport (residual)
+### ~~VirtIO — console multiport (residual)~~ — LANDED (Wave 13)
 
-- **Residual:** virtio-console multiport (`VIRTIO_CONSOLE_F_MULTIPORT` +
-  control-queue protocol) if a multi-channel host pipe workload
-  appears. (Per-class MSI-X IRQ wiring across `blk`, `net`, `rng`,
-  `console`, `input`, and `balloon` via shared `VirtioBindQueuesMsix`
-  with polling fallback and self-healing chunk-wakeup used-ring
-  drain; `virtio-input` `statusq` LED delivery for Num/Caps/Scroll
-  Lock plus `EV_REL` + `EV_ABS` tablet delta translation;
-  `virtio-balloon` reserve-floor inflate/deflate policy and PFN
-  dispatch; and `VirtioPciParkUnclaimed` `FAILED` + BME-off parking
-  for unclaimed classes all landed.)
+- `virtio-console` multiport (`VIRTIO_CONSOLE_F_MULTIPORT`, controlq queues 2/3,
+  8-port table), `virtio-scsi` (`VirtioClass::kScsi`), `virtio-vsock`
+  (`VirtioClass::kSocket`), and `0xFFFF`/`0xFFFFFFFF` surprise-removal PCI/MMIO
+  detach safety across all VirtIO classes all landed in Wave 13.
 
 ---
 
@@ -1418,13 +1308,13 @@ done, it is merely written.
 
 ### Tier 1 — Win32 compatibility (the first pillar)
 
-1. ~~**SEH + C++ exception handling.**~~ **LANDED 2026-07-26 (T6-05).**
-   Acceptance met: `pe-runtime` QEMU profile passes scalar catch,
-   class-reference catch, cross-frame destructor unwind, catch-all, TLS,
-   SEH, and synchronization with 51/51 boot self-tests. Remaining
-   extensions (copy-ctor catch objects, ESTypeList, rethrow) are
-   incremental — the core contract is delivered (`__CxxFrameHandler4`
-   compressed FH4 metadata decoder landed 2026-12-01).
+1. ~~**SEH + C++ exception handling.**~~ **LANDED (T6-05, Waves 3/7/9).**
+   Acceptance met: `cxxeh_pe` passes 8/8 subtests across FH3 + compressed FH4
+   (including nested/cross-function `throw;` rethrow, Wave 3) and prints
+   `[cxxeh] RESULT PASS` in `smoke=pe-hello`; PE32 i386 SEH3/SEH4 passes
+   `pe32_seh` in `smoke=ring3` (Wave 7); x87 `#MF`/SSE `#XM` decode exact
+   `STATUS_FLOAT_*` (Wave 9). Remaining incremental extensions: non-trivial
+   copy-ctor catch objects and `ESTypeList`.
 2. ~~**`.rsrc` (PE resource) parser.**~~ **LANDED 2026-07-28.** The
    walker, `FindResource*` / `LoadResource` / `LockResource` /
    `SizeofResource` / `FreeResource` / `EnumResource*` and a real
@@ -1515,18 +1405,20 @@ done, it is merely written.
     `StrokeAndFillPath` scan-convert the recorded path and emit
     horizontal spans, with ALTERNATE (even-odd) and WINDING
     (nonzero) rules, in `userland/libs/gdi32/gdi32_fill.h`
-    (host-tested by `tests/host/test_gdi32_fill.cpp`). Residue:
-    - Window-DC ROP2 honours only `R2_BLACK` / `R2_WHITE`, applied
-      as a colour transform — the compositor display list carries
-      a colour but no raster-op channel.
+    (host-tested by `tests/host/test_gdi32_fill.cpp`). Curve path
+    recording (`PolyBezier`/`PolyBezierTo`/`Arc`/`ArcTo` recording
+    `PT_BEZIERTO`), adaptive de Casteljau `FlattenPath`, and
+    pen-width-tracked stroke-ribbon `WidenPath` landed in
+    `userland/libs/gdi32/gdi32_path_geom.h` (host-tested by
+    `tests/host/test_gdi32_path_geom.cpp`, live in `gdi_smoke`).
+    Residue:
+    - Window-DC ROP2 now supports all 16 `R2_*` codes on `PatBlt`/`Ellipse`
+      (Wave 11, `test_pe_loader_pe32_gdi_wave11.cpp`); other display-list
+      window-DC primitives still carry colour without a general ROP2 channel.
     - Clip enforcement for outlines, lines and text is whole-shape
       / whole-run bounding-box reject rather than per-pixel; a
       partially clipped segment draws in full. `FillRect` is the
       exception and does clip per-piece.
-    - No curve recording: `PolyBezier` / `Arc` / `ArcTo` are not
-      path-aware, so `FlattenPath` has nothing to flatten and
-      succeeds trivially on a closed path. `WidenPath` remains a
-      STUB — no pen-width tracking, no outline offsetting.
     - Fixed pools bound the surface: `GDI_PATH_SLOTS` open paths,
       `GDI_PATH_MAX_PTS` points, `GDI_RGN_SLOTS` regions and
       `GDI_RGN_MAX_RECTS` rects each, with exhaustion surfacing as
@@ -1534,12 +1426,20 @@ done, it is merely written.
       bounding box.
 15. **D3D9.** Large back catalogue; simpler than 11/12.
 16. **D3D11 completeness** and **D3D12** beyond the current thunk layer.
-17. **DirectWrite / Direct2D.** [dep: 13]
-18. **Vulkan ICD completeness** — real pipelines, render passes, swapchain.
+17. **DirectWrite / Direct2D** — freestanding fixed-point 2D Bezier/polygon/gradient/clip software rasterizer + DirectWrite shaping/line-break/hit-testing core landed (`kernel/subsystems/graphics/d2d_dwrite.{h,cpp}`, `[d2d-dwrite-selftest] PASS`, Wave 20), extended in Wave 21 with `D2dCommandList` + blit bridge and per-RT Vulkan depth pool / multi-format conversion (`kernel/subsystems/graphics/{d2d_bridge,vk_depth_rt}.{h,cpp}`, `[d2d-vk-depth-selftest] PASS`), and wired across ring 3 in Wave 22 via `SYS_D2D_CALL = 237` (`kernel/subsystems/graphics/d2d_syscall.{h,cpp}`, `userland/libs/d2d1/d2d1.c`, `userland/libs/dwrite/dwrite.c`, `[d2d-syscall-selftest] PASS`, `tests/host/test_d2d_dwrite_syscall_wave22.cpp`); outline TrueType glyph rasterization and GPU-accelerated D2D layers remain follow-on. [dep: 13]
+18. **Vulkan ICD completeness (HW/real-GPU gap)** — per-RT 16-bit depth,
+    multi-format 0..7 raster/clear/copy/blit, SPIR-V compute workgroup
+    barriers/atomics, and 2×2-quad derivatives landed in Wave 13; real GPU
+    command-ring submission remains hardware-gated.
 19. **Hardware video decode.**
-20. **XAudio2 / WASAPI real mixing.** [dep: 21]
-21. **Audio depth** — USB audio class, HDMI/DP audio, per-stream volume,
-    resampling.
+20. ~~**XAudio2 / WASAPI real mixing.**~~ **LANDED (Wave 13):** freestanding
+    `duet_audio_mix.h` DSP mixing/resampling/gain/matrix + capture wired
+    across `xaudio2_8`, `mmdevapi`, `winmm`/`winmm_32`, and `dsound`.
+21. **Audio depth (HW/USB/HDMI)** — HDA capture, DMA posbuf, and per-PID
+    multi-producer software mixing landed in Wave 13; UAC 1.0/2.0
+    descriptor/PCM ring (`usb_audio.{h,cpp}`) and `AudioOutputBackend::UsbAudio`
+    with HDA fallback landed in Wave 19 (`[usb-audio-selftest] PASS`);
+    HDMI/DP audio and physical USB-audio validation remain pending.
 22. **DirectInput / XInput** bound to real HID devices. **The
     XInput half is REAL end-to-end as of 2026-08-05.** The
     `hid_gamepad` driver is wired through xHCI — descriptor parse
@@ -1553,24 +1453,31 @@ done, it is merely written.
     `tests/host/test_hid_gamepad.cpp`, the gamepad arm of
     `XhciDescriptorSelfTest` at boot, and the `xinput_smoke` PE
     fixture in the ring-3 battery. Remaining:
-    - **Rumble.** `XInputSetState` accepts and drops vibration
-      requests; the HID driver needs an interrupt-OUT report
-      writer before it can do otherwise.
-    - **Battery plumbing.** Every pad reports wired/full because
-      no battery level reaches the slot table.
+    - ~~**Rumble.**~~ **LANDED (Wave 5):** xHCI Interrupt-OUT (`kEpTypeInterruptOut = 3`)
+      plus EP0 HID `SET_REPORT` fallback (`XhciSendHidOutputReport`),
+      `hid_gamepad` descriptor-driven/Xbox360 rumble report encoder and
+      lock-free-dispatch rumble sinks (`GamepadBindRumbleSink` /
+      `GamepadSetRumble`), cap-gated `SYS_GAMEPAD_RUMBLE` (`234`, `kCapInput`),
+      and real `XInputSetState` in `xinput1_4.dll` and `xinput1_3.dll` (with
+      `XInputEnable` mute-latch zeroing). Covered by `tests/host/test_hid_rumble_ffb.cpp`,
+      `GamepadSelfTest`, and `xinput_smoke`.
+    - ~~**Battery plumbing.**~~ **LANDED (Wave 19):** `hid_gamepad`
+      extracts HID `0x06`/`0x20` Battery Strength (`GamepadUpdateBattery`/
+      `GamepadGetBattery`), plumbed via `GamepadStateWireV2` (`48` B, keeping
+      the `44` B `GamepadStateWire` ABI intact) into `xinput1_4.dll` and
+      `xinput1_3.dll` (`XInputGetBatteryInformation`, `tests/host/test_hotplug_usb_audio_wave19.cpp`).
     - ~~**`XInputGetKeystroke` and `XInputEnable`**~~ **LANDED:**
-      real `XInputEnable` mute latch (zeroes gamepad state while
-      preserving connection/`dwPacketNumber`) and `VK_PAD_*`
+      real `XInputEnable` mute latch (zeroes gamepad state and active rumble
+      while preserving connection/`dwPacketNumber`) and `VK_PAD_*`
       edge-detected ring queue (incl. `XUSER_INDEX_ANY`) in
       `userland/libs/common/duet_xinput.h` + `xinput1_4.c`, verified
-      by `test_win32_srw_and_xinput` and `xinput_smoke`.
-    - **DirectInput8 force-feedback effects.** Joystick/gamepad
-      enumeration, capabilities, polling, `DIPROP_RANGE`, and
-      `GetDeviceState` in `dinput8.dll` are now wired to
-      `SYS_GAMEPAD_STATE` (230) (covered by
-      `tests/host/test_dinput8_gamepad.cpp`); only force-feedback
-      effects remain `// GAP:` until an HID interrupt-OUT writer
-      exists.
+      by `test_win32_srw_and_xinput`, `test_hid_rumble_ffb`, and `xinput_smoke`.
+    - ~~**DirectInput8 force-feedback effects.**~~ **LANDED (Wave 5):**
+      `dinput8.dll` implements `CreateEffect`, `EnumEffects`, `GetEffectInfo`,
+      `GetForceFeedbackState`, `SendForceFeedbackCommand`, and a 13-slot
+      `IDirectInputEffect` COM object backed by a 16-slot per-device effect
+      pool dispatching constant/ramp/periodic force scaling through
+      `SYS_GAMEPAD_RUMBLE` (`234`). Covered by `tests/host/test_hid_rumble_ffb.cpp`.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1584,11 +1491,18 @@ done, it is merely written.
     re-programs LAPIC / IOAPIC / HPET via `LapicResume` / `IoApicResume` /
     `HpetResume` without re-calling `mm::MapMmio` (pinned by
     `tests/host/test_s3_resume_mmio.cpp`). What remains:
-    - NVMe / AHCI / e1000 register `PowerSuspendVeto` at attach, so a
-      machine that probed them declines S3. Each needs a quiesce +
-      controller re-init pair to become a participant.
-    - SMP: `PowerSuspendCheck` refuses with more than one CPU online —
-      no AP park/resume path exists.
+    - ~~NVMe / AHCI / NIC S3 quiesce + re-init~~ **LANDED (Wave 13):**
+      `NvmeSuspendPrepare/Resume` (with BAR0 restore on PCI reset in Wave 15),
+      `AhciSuspendPrepare/Resume`, and `NetSuspendPrepare/Resume` registered
+      via `PowerSuspendRegister` with zero-`MapMmio` re-init and reverse-order
+      rollback on busy I/O refusal.
+    - ~~SMP AP park/resume~~ **LANDED (Wave 15):** `SmpPrepareApsForSuspend` /
+      `SmpApEnterS3ParkLoop` / `SmpResumeApsAfterS3` park and rejoin all APs
+      over INIT-SIPI-SIPI (`ReprimeIdleTaskForS3Resume`), `ResumePlatform`
+      restores BSP `XCR0` via `FpuInitAp()`, and `AcpiWakeResume64` switches
+      to `CTX_CR3`/`CTX_SS`/`CTX_RSP` before CS reload; proven live under
+      QEMU + SeaBIOS (`tools/test/s3-cycle-smoke.sh`, `s3test=smp`, 3/3 APs
+      resumed, 4/4 CPUs online).
     - OVMF never re-enters the waking vector (SeaBIOS does), so UEFI S3
       resume is unproven.
     - S0ix is untouched.
@@ -1630,8 +1544,8 @@ done, it is merely written.
     seal syscall lands it must be cap-gated and derive key material
     per-application, salted per install, so two applications cannot
     correlate on a shared identifier even locally.
-28. **Full-disk encryption.** [dep: 27's seal/unseal — kernel tier landed]
-    Key sealed to PCR state, so no passphrase on every boot.
+28. **Full-disk encryption.** [dep: 27's seal/unseal — kernel + CRB policy tier landed]
+    Key sealed to PCR state (`kernel/drivers/tpm/tpm_crb_fde.{h,cpp}` AES-256-GCM + anti-rollback epoch + ACPI `TPM2` CRB auto-probe, `[tpm-crb-fde-selftest] PASS`, `test_tpm_crb_fde_wave21`, Wave 21); block-layer FDE volume integration remains follow-on.
 29. ~~**Measured boot as a LOCAL tripwire.**~~ LANDED. PCR 10/11 carry
     the kernel identity and command line; the composite over PCR 0-7,
     10 and 11 is read back from the chip and compared against a
@@ -1642,13 +1556,11 @@ done, it is merely written.
     `// GAP:` — the baseline shares storage with the thing it measures,
     which needs the writable persistent store to fix properly.
 30. **Secure Boot chain verification.**
-31. **Bluetooth.** HCI, L2CAP, then HID and A2DP.
-32. **Precision touchpad HID** — gestures, palm rejection.
-33. **UVC camera.**
+31. ~~**Bluetooth (HCI + L2CAP/RFCOMM/GATT/A2DP + UART H4/H5).**~~ **LANDED (Waves 19 & 23):** HCI parser + `btusb` ACL/LE scan+connect transport + L2CAP B/K-frame mux + TS 07.10 RFCOMM + ATT/GATT Battery (`0x180F`) / HOGP (`0x1812` LE HID binding) + AVDTP v1.3 / SBC A2DP (`kernel/net/bluetooth/`, `[bt-upper-selftest] PASS`, `test_bt_l2cap_gatt_a2dp_wave19`), plus Wave 23 HCI UART H4 / Three-Wire H5 framing + vendor baud negotiation (`btuart.{h,cpp}`, `BtUartSelfTest`, `test_usb_storage_bt_wave23`); physical HW radio pairing remains HW-gated.
+32. **Precision touchpad HID & PTP transport** — freestanding HID Usage Page `0x0D` PTP 5-contact decoder, palm rejection, 1F/2F/3F/4F gestures (`kernel/drivers/input/touchpad.{h,cpp}`, `[touchpad-selftest] PASS`, Wave 20), Wave 21 dynamic PTP descriptor parser, bit-aligned report decoder, compositor gesture translator, multi-device manager, and `fuzz_touchpad` (`touchpad_hid.{h,cpp}`), plus Wave 23 `touchpad_ptp.{h,cpp}` (`TouchpadPtpSelfTest` wired in `boot_bringup.cpp`) and `smbus_i2c.{h,cpp}` controller probing landed; physical I2C/USB PTP hardware binding remains HW-gated.
+33. **UVC camera & USB Printer / IPP** — UVC 1.1/1.5 VC/VS + probe/commit + payload parser (`uvc.{h,cpp}`), USB Printer Class `0x07` IEEE 1284 (`usb_printer.{h,cpp}`), RFC 8010/8011 IPP codec (`ipp.{h,cpp}`, `[uvc-printer-ipp-selftest] PASS`, Wave 20), and Wave 21 16-job IPP/USB print spooler + 4-slot UVC frame ring + `fuzz_ipp` (`kernel/net/print_spooler.{h,cpp}`, `[print-spooler-selftest] PASS`) landed; live USB isochronous/bulk hardware transfer remains HW-gated.
 34. **Multi-monitor + hotplug**, per-head modeset.
-35. **SD/MMC**, **Thunderbolt/USB4**, **more NICs** (broader Realtek 2.5G
-    variants beyond the exact RTL8125 target, Intel I225), **fingerprint /
-    sensors**.
+35. **SD/MMC, Thunderbolt/USB4 & Intel/Realtek Wired NICs** — SDHCI v3/v4 state machine + ADMA2 (`sdhci.{h,cpp}`) and USB4 Connection Manager route-string/DROM/HopID tunnel planner (`usb4.{h,cpp}`, `[sdhci-usb4-selftest] PASS`, Wave 20), Wave 21 `SdhciBlockDevice` `BlockOps` adapter (`sdhci_blk.{h,cpp}`) and PCIe `0x0C/0x03/0x40` USB4 NHI discovery/telemetry bridge (`usb4_pci.{h,cpp}`, `[sdhci-usb4-bus-selftest] PASS`), plus Wave 23 Intel `i219`/`igb`/`igc` (I210/I211/I350/I225/I226) wired NIC contracts & driver (`kernel/drivers/net/intel_wired.{h,cpp}`, `test_nic_hw_wave23`), USB Attached SCSI (`uas.h`), AMD/Intel/Infineon/Nuvoton/STM TPM quirks, and Intel/AMD NPU read-only PCI discovery (`npu.{h,cpp}`) landed host-verified; bare-metal silicon bring-up and fingerprint/sensors remain HW-gated.
 36. **Real GPU engine-busy sampling.** AMD `mmGRBM_STATUS` bit 31 is already
     mapped but read ONCE at probe — a single read of a level-triggered bit
     is not a duty cycle; it needs a periodic sampler. Intel: RC6 residency
@@ -1658,39 +1570,58 @@ done, it is merely written.
 
 ### Tier 4 — storage and filesystems
 
-37. **Native journaling FS** with checksums; **COW snapshots**.
-38. **NTFS write** (read-only today), **ext4 write**.
-39. **exFAT cluster-chain growth** — writes are bounded today.
-40. **TRIM/discard**, **NVMe namespace management**, **software RAID**.
-41. **File-change notification** (`ReadDirectoryChangesW` / inotify).
+37. ~~**Native journaling FS** with checksums; **COW snapshots**.~~ **LANDED (DuetFS Waves 3–14):** multi-block CRC table (128 MiB), journaled CoW writes, `DEXT` indirect extents, `DDIR` multi-block dirs, AES-XTS + Argon2id, LZ4, snapshots, and `root=duetfs` boot pivot.
+38. ~~**ext4 write**~~ **LANDED (Wave 10):** HTree (`DX_ROOT`/`dx_node`) lookup completion + VFS parity (`mount.cpp`) and ownership-gated scoped ext4 write (`Ext4CreateFile`, `Ext4WriteFile`, `Ext4Mkdir`, `Ext4TruncateFile` in `ext4.{h,cpp}`, `ext4_rust/`) for DuetOS-owned journal-free volumes; foreign/journaled/64-bit ext4 partitions remain strictly read-only (`ErrorCode::PermissionDenied`), matching Wave 7's T7-04 NTFS policy.
+39. ~~**exFAT subdirectory recursion, Up-case Table & foreign RO mount**~~ **LANDED (Waves 8–11):** multi-cluster file & root-directory cluster-chain growth, multi-sector/cross-cluster dirent sets up to 255-char names, recursive nested subdirectories (`ExfatFindByPath`/`ExfatListDir`/`ExfatMkdir`/`Exfat{Create,Append,Truncate}AtPath`), multi-component VFS `ExfatLookup`, compressed on-disk Up-case Table (`0x82`) Unicode collation, and `ExfatMountForeignReadOnly` / `VfsMountForeignExfatReadOnly` (Wave 11).
+40. ~~**TRIM/discard**, **NVMe namespace management**, **software RAID**.~~ **LANDED (Waves 11–18):** AHCI/NVMe/BlockOps TRIM/discard (`BlkDiscard`, NVMe Dataset Management), active multi-namespace NVMe enumeration (`CNS=0x02`, `nvme0n1..n8`, `nvme_ns.h`), and software RAID-0/1/Linear (`md0..md3`, CRC32 `DuetRaidSuperblock`, failover & rebuild, `raid.{h,cpp}`, `test_storage_nvme_raid_wave18.cpp`) live.
+41. ~~**File-change notification** (`ReadDirectoryChangesW` / inotify).~~ **LANDED (Wave 3):** kernel-owned `kernel/fs/fs_watch.{h,cpp}` pub/sub bus wired to `file_route.cpp`, Linux `inotify`/`fanotify`, and Win32 `ReadDirectoryChangesW` (`test_fs_watch.cpp`).
 42. **Memory-mapped file completeness.**
-43. **SMB client** — the biggest single interop win on a home network.
-44. **Disk quotas**, **NFS client**.
+43. ~~**SMB client**~~ **LANDED (Wave 19):** SMB2/SMB3 VFS client (`smb2.{h,cpp}`, `smb2_auth.{h,cpp}`, RFC 1320 MD4 / HMAC-MD5 / NTLMv2 + SPNEGO, dialects `0x0202`–`0x0311` w/ SHA-512 preauth hash, `FsType::Smb2` / `VfsBackend::Smb2` mount/CRUD/readdir, loopback verification in `[smb2-selftest] PASS` and `tests/host/test_smb2_client_wave19.cpp`).
+44. ~~**Disk quotas**, **NFS client**.~~ **LANDED (Waves 20–21):** per-volume/per-UID soft+hard block/inode quotas (`kernel/fs/quota.{h,cpp}`, `[quota-selftest] PASS`) + Wave 21 two-phase VFS write chokepoints (`kernel/fs/quota_bridge.{h,cpp}`, `VfsWriteNode` in `vfs.cpp`, `[quota-bridge-selftest] PASS`) and ONC-RPC v2 / XDR + MOUNT v3 + NFSv3 client + `FsType::Nfs3`/`VfsBackend::Nfs3` VFS mount/CRUD/readdir integration (`kernel/net/nfs.{h,cpp}`, `kernel/fs/{mount,vfs}.{h,cpp}`, `[nfs-selftest] PASS`) + Wave 21 live UDP/TCP socket transport, Portmapper v2 & RFC 5531 TCP Record Marking (`kernel/net/nfs_transport.{h,cpp}`, `[nfs-transport-selftest] PASS`, `fuzz_nfs`); physical server integration tests remain network-lab follow-ons.
 
 ### Tier 5 — networking
 
-45. **TLS 1.3** — a branch exists (X25519 + RSA-PSS done, protocol layer
-    remaining); finish and merge it.
-46. **IPv6 dual-stack.**
+45. ~~**TLS 1.3**~~ **LANDED (Wave 5):** RFC 8446 client protocol in
+    `kernel/net/tls13.{h,cpp}` (`TLS_AES_128_GCM_SHA256`, X25519 key share,
+    HKDF-SHA-256 key schedule, encrypted record layer, RSA-PSS-SHA256 +
+    ECDSA-P256-SHA256 `CertificateVerify`, RFC 8446 §4.1.3 downgrade sentinel
+    abort, and automatic TLS 1.2 RSA fallback in `TlsSocketHandshake`) backed
+    by `no_std` Rust parsers in `kernel/net/tls_rust/` (`duetos_tls13_*`,
+    80/80 Rust tests, extended `fuzz_tls` selectors 5–9). Verified via
+    `tests/host/test_tls13.cpp` (RFC 8448 vectors + loopback handshake) and
+    `[net/tls-selftest] PASS (rfc8446 tls13)` + `[tls-socket-selftest] PASS`.
+    Wave 7 added HelloRetryRequest (RFC 8446 §4.1.4/§4.4.1 transcript
+    replacement, cookie echo, duplicate-HRR rejection) and PSK session
+    resumption (`NewSessionTicket` §4.6.1, `pre_shared_key` + binder +
+    full-handshake fallback). Wave 12 (`cf212fa6`) added TLS 1.3 client
+    certificate auth (`CertificateRequest` / mTLS), RFC 8446 §7.1 PSK/0-RTT
+    early-data key schedule & anti-replay filter, freestanding CRL + OCSP
+    BasicResponse revocation & TLS 1.3 OCSP stapling, and NIST P-521
+    (`secp521r1`) ECDSA-SHA512 (`tests/host/test_crypto_tls_wave12.cpp`).
+46. ~~**IPv6 dual-stack & HTTP/1.1 connection pooling.**~~ **LANDED (Waves 10, 22 & 23 — sockets, extension headers, wire NDP, SLAAC/TCP & HTTP pool/cache):** Real `AF_INET6` sockets (Linux `10`, Win32 `23`, `sockaddr_in6`), `::1` loopback UDP/TCP, dual-stack `::ffff:a.b.c.d` + `IPV6_V6ONLY`, wire IPv6 UDP TX/RX, bounded RFC 8200 extension header parsing (`Ipv6ParseExtensionHeaders`), Wave 22 link-local EUI-64 + RFC 4861 NS/NA Neighbor Cache + wire IPv6 TCP/UDP demux + HTTP/1.1 chunked trailer/redirect hardening, plus Wave 23 IPv6 SLAAC/TCP self-test wiring (`kernel/net/ipv6.h`, `Ipv6TcpSelfTest`) and `HttpConnectionPool` keep-alive + RFC 7234 response cache (`kernel/net/http_pool.{h,cpp}`, `HttpPoolSelfTest`, `tests/host/test_net_ipv6_http_wave23.cpp`) landed; MLD multicast and IPv6 fragment reassembly remain deferred.
 47. **Firewall / packet filter**, **NAT + bridging**.
-48. **WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.
+48. ~~**WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.~~ **LANDED (Waves 16–18):** WireGuard (`Noise_IKpsk2`, ChaCha20-Poly1305/BLAKE2s/X25519, `wireguard.{h,cpp}`), QUIC v1 + HTTP/3 + QPACK static table (`quic.{h,cpp}`), mDNS `.local` responder + pointer-loop guard (`mdns.{h,cpp}`), and DoH RFC 8484 GET/POST (`doh.{h,cpp}`, `NetAdvSelfTest`, `test_net_quic_doh_mdns_wave18.cpp`) live.
 49. **Wi-Fi depth** — WPA3, roaming, iwlwifi.
 
 ### Tier 6 — kernel hardening and quality
 
-50. **WaitQueue detach primitive.** One missing scheduler ABI
-    (`WaitQueueBlockLocked`) blocks three filed findings (R1-14
-    `regions_lock`, R1-15 PS/2 ring, C4 unkillable blocked threads).
-    Building it once retires all three.
-51. **Root-cause the intermittent `sync/spinlock` self-deadlock** seen ~1
-    boot in 5 during the userland elf-loader OOM self-tests.
-52. **CET / shadow stacks**, **per-entry IBRS**, **KCFI**.
-53. **NUMA awareness**, **huge pages**, **memory compression**.
-54. **io_uring-style async I/O.**
-55. **Real-time scheduling class**, **cgroup-style resource limits**.
-56. **Checkpoint / restore** of a running process.
-57. **Kernel live patching.**
-58. **Crash reporting with symbolisation**; **sampling profiler**.
+50. ~~**WaitQueue detach primitive.**~~ **LANDED:** cancellable `WaitQueue`/
+    mutex/condvar detach, `AddressSpace` transaction/spinlock hardening
+    (Wave 13), and PS/2 ring SPSC invariant all landed.
+51. ~~**Root-cause the intermittent `sync/spinlock` self-deadlock.**~~
+    **LANDED (Waves 7 & 14):** Wave 7 masked local IRQs around
+    `g_serial_in_progress_per_cpu` + `g_serial_lock` (`serial.cpp`), and
+    Wave 14 serialized kernel page-table walks/allocs under `g_paging_lock`
+    (`kLockClassPaging`, `paging.cpp`).
+52. **CET / shadow stacks** (Wave 18 supervisor token priming + `#CP` decoder + per-image Exploit Guard Matrix landed; CR4.CET enable awaits `-fcf-protection=branch`), **per-entry IBRS**, **KCFI** (Wave 20 freestanding `KcfiRegistry` + `KasanShadowWindow` in `kernel/security/kcfi.{h,cpp}`, `[kcfi-livepatch-selftest] PASS`; compiler `-fsanitize=kcfi` build flag awaits clang toolchain enablement).
+53. **NUMA awareness** (SRAT frame allocator + Wave 15 ACPI `SLIT` distance
+    matrix & distance-weighted scheduler load balancer landed; huge pages and
+    memory compression remain).
+54. ~~**io_uring-style async I/O.**~~ **LANDED (Wave 16):** SQ/CQ ring engine (`kernel/fs/io_uring.{h,cpp}`, `test_iouring_b2_wave16.cpp`).
+55. **Real-time scheduling class & cgroup-style resource limits** — Wave 20 freestanding `SCHED_FIFO`/`SCHED_RR` (`1..99`) O(1) bitmap + RT bandwidth throttle (`kernel/sched/rt_policy.{h,cpp}`) and hierarchical cgroup v2 controller (`kernel/proc/cgroup.{h,cpp}`, `[rt-cgroup-selftest] PASS`), Wave 21 `/sys/fs/cgroup` v2 control-file engine (`kernel/proc/cgroup_fs.{h,cpp}`, `[cgroup-fs-selftest] PASS`), and Wave 22 Linux `/sys/fs/cgroup` syscall bridge + `sched_setscheduler`/`sched_getscheduler`/`sched_setparam`/`sched_getparam`/`sched_get_priority_{min,max}`/`sched_rr_get_interval` (`kernel/subsystems/linux/{cgroup_linux.{h,cpp},syscall_sched.cpp}`, `[cgroup-linux-selftest] PASS`, `tests/host/test_linux_cgroup_rt_wave22.cpp`) landed; full RT runqueue preemption inside `sched.cpp` remains follow-on.
+56. **Checkpoint / restore** — Wave 20 deterministic CRC32 binary image codec (`kernel/proc/checkpoint.{h,cpp}`), Wave 21 A/B-slot CRC32-verified VFS stream controller (`kernel/proc/checkpoint_io.{h,cpp}`), and Wave 22 `SYS_CHECKPOINT_OP = 238` syscall & `CheckpointSessionRegistry` (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `[chkpt-livepatch-sys-selftest] PASS`, `tests/host/test_checkpoint_livepatch_syscall_wave22.cpp`) landed; live multi-thread process freeze/rehydrate remains follow-on.
+57. **Kernel live patching** — Wave 20 atomic staging/quiescence/rel32/KCFI + rollback ledger (`kernel/core/livepatch.{h,cpp}`), Wave 21 signed Ed25519+SHA-256 ELF64 `.kpatch` relocator (`kernel/core/livepatch_elf.{h,cpp}`), and Wave 22 `SYS_LIVEPATCH_OP = 239` cap-gated syscall + `live-update` shell integration (`kernel/core/sys_checkpoint_livepatch.{h,cpp}`, `kernel/shell/shell_live_update.cpp`, `[chkpt-livepatch-sys-selftest] PASS`, `fuzz_kpatch`) landed.
+58. **Crash reporting with symbolisation; sampling profiler** — Wave 20 multi-frame callstack sampling profiler + hotspot fold/report formatter (`kernel/diag/profiler.{h,cpp}`, `[checkpoint-profiler-selftest] PASS`) + Wave 21 folded flamegraph/top-K/heartbeat perf reporter (`kernel/diag/perf_report.{h,cpp}`, `heartbeat.cpp`, `[checkpoint-perf-selftest] PASS`) landed alongside `perf_profile.{h,cpp}`; live PMU NMI hook remains follow-on.
 
 ### Tier 7 — the differentiator
 
@@ -1707,10 +1638,8 @@ done, it is merely written.
     cross-ABI ring, 0 leaked handles/fds) via `userland/apps/interop_elf_pe/`,
     `smoke=linux`, and `test_pe_elf_interop_contract` (including 3-stage
     concurrent `ELF->PE->ELF` / `PE->ELF->PE` and `EPIPE` cascade).
-60. **Hypervisor.** [dep: 23] Run Linux/Windows guests; `tools/vmm` already
-    drives WHP on the host side.
-61. **Package manager / installer**, **multi-user + fast switching**,
-    **remote desktop**, **accessibility** (screen reader), **i18n**.
+60. **Hypervisor & AArch64 core** — Waves 20–21 land freestanding Intel VT-x VMCS + AMD-V VMCB validation/exit decoding + 4-level EPT/NPT mapper (`kernel/virt/{vmx_svm,ept_npt}.{h,cpp}`, `[hypervisor-selftest] PASS`), `/dev/kvm`-style `VmmManager` + flat x86-64 guest execution (`kernel/virt/vmm_device.{h,cpp}`, `[vmm-device-selftest] PASS`), AArch64 GICv3/VMSAv8-64 MMU/Generic Timer (`kernel/arch/aarch64/{gicv3,mmu_arm64,timer_arm64}.{h,cpp}`, `[aarch64-core-selftest] PASS`), and Wave 21 PL011 UART, PSCI v1.0 / SMCCC virt SMP & exception/IRQ dispatch (`kernel/arch/aarch64/{pl011_uart,psci_virt,exc_dispatch}.{h,cpp}`, `[aarch64-platform-selftest] PASS`); live `VMXON`/`VMRUN` ring-0 execution and ARM64 boot bring-up remain follow-ons. [dep: 23]
+61. **Package manager / multi-user / remote desktop / accessibility / i18n** — Waves 20–22 land multi-user session switching (`session_switch.{h,cpp}`), `duet-pkg` HMAC-verified index + transactional SHA-256 package DB + RamVol-backed `PkgVfsStore` + CRC-32 `/var/pkg/installed.db` + `pkg`/`rdp` shell commands (`pkg_index.{h,cpp}`, `pkg_manager.{h,cpp}`, `pkg_vfs_store.{h,cpp}`, `shell_pkg_rdp.{h,cpp}`, `[pkg-rdp-ops-selftest] PASS`), authenticated fail-closed RDP server (`rdp_proto.{h,cpp}`, `rdp_server.{h,cpp}`, `fuzz_rdp`), AT-SPI screen reader + compositor bridge + live widget/keyboard hooks (`screen_reader.{h,cpp}`, `a11y_compositor.{h,cpp}`, `live_ui_hooks.{h,cpp}`, `[ime-a11y-hooks-selftest] PASS`), IME + overlay router, and 5-locale catalog + localized desktop apps; live network RDP transport and external package repo fetch remain follow-on.
 
 ### Standing rules for this backlog
 

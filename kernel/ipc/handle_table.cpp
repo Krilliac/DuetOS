@@ -291,45 +291,60 @@ u64 HandleRightsForProcess(KObjectType type, const ::duetos::core::CapSet& caps)
     if (KObjectRefcount(obj) == 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 
-    sync::SpinLockGuard guard(table.lock);
-    if (table.state != HandleTableState::Open)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    if (table.next_free_hint >= kHandleTableCapacity)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    // Track the live handle-table reference outside table.lock so KObject's
+    // lock never nests beneath table.lock and a concurrent detach immediately
+    // after publication cannot observe handle_count == 0. Roll back on failure.
+    KObjectAcquireHandle(obj);
 
-    const u32 start = (table.next_free_hint + 1u) % kHandleTableCapacity;
-    for (u32 step = 0; step < kHandleTableCapacity; ++step)
+    Handle allocated = kHandleInvalid;
+    ::duetos::core::ErrorCode err = ::duetos::core::ErrorCode::OutOfMemory;
     {
-        u32 index = start + step;
-        if (index >= kHandleTableCapacity)
-            index -= kHandleTableCapacity;
-        if (index == 0)
-            continue;
-
-        HandleSlot& slot = table.slots[index];
-        if (slot.state != HandleSlotState::Free)
-            continue;
-        KASSERT(slot.obj == nullptr && slot.rights == 0 && slot.reservation_nonce == 0 && slot.acquisition_pins == 0 &&
-                    slot.reserved_type == KObjectType::Invalid,
-                "ipc/handle_table", "free slot retained live metadata");
-        if (slot.generation == kHandleGenerationMax)
+        sync::SpinLockGuard guard(table.lock);
+        if (table.state != HandleTableState::Open || table.next_free_hint >= kHandleTableCapacity)
         {
-            slot.state = HandleSlotState::Retired;
-            continue;
+            err = ::duetos::core::ErrorCode::BadState;
         }
+        else
+        {
+            const u32 start = (table.next_free_hint + 1u) % kHandleTableCapacity;
+            for (u32 step = 0; step < kHandleTableCapacity; ++step)
+            {
+                u32 index = start + step;
+                if (index >= kHandleTableCapacity)
+                    index -= kHandleTableCapacity;
+                if (index == 0)
+                    continue;
 
-        ++slot.generation;
-        const Handle handle = HandleEncode(index, slot.generation);
-        KASSERT(handle != kHandleInvalid, "ipc/handle_table", "failed to encode allocated slot");
-        slot.obj = obj;
-        slot.rights = requested_rights;
-        slot.reservation_nonce = 0;
-        slot.reserved_type = KObjectType::Invalid;
-        slot.state = HandleSlotState::Live;
-        table.next_free_hint = index;
-        return handle;
+                HandleSlot& slot = table.slots[index];
+                if (slot.state != HandleSlotState::Free)
+                    continue;
+                KASSERT(slot.obj == nullptr && slot.rights == 0 && slot.reservation_nonce == 0 &&
+                            slot.acquisition_pins == 0 && slot.reserved_type == KObjectType::Invalid,
+                        "ipc/handle_table", "free slot retained live metadata");
+                if (slot.generation == kHandleGenerationMax)
+                {
+                    slot.state = HandleSlotState::Retired;
+                    continue;
+                }
+
+                ++slot.generation;
+                const Handle handle = HandleEncode(index, slot.generation);
+                KASSERT(handle != kHandleInvalid, "ipc/handle_table", "failed to encode allocated slot");
+                slot.obj = obj;
+                slot.rights = requested_rights;
+                slot.reservation_nonce = 0;
+                slot.reserved_type = KObjectType::Invalid;
+                slot.state = HandleSlotState::Live;
+                table.next_free_hint = index;
+                allocated = handle;
+                break;
+            }
+        }
     }
-    return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    if (allocated != kHandleInvalid)
+        return allocated;
+    (void)KObjectReleaseHandle(obj);
+    return ::duetos::core::Err{err};
 }
 
 ::duetos::core::Result<HandleTableReservation> HandleTableReserve(HandleTable& table, KObjectType object_type,
@@ -399,22 +414,40 @@ u64 HandleRightsForProcess(KObjectType type, const ::duetos::core::CapSet& caps)
     if (KObjectRefcount(obj) == 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 
-    sync::SpinLockGuard guard(table.lock);
-    if (table.state != HandleTableState::Open)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    HandleSlot& slot = table.slots[decoded.slot];
-    if (!ReservationMatches(slot, decoded, reservation))
-        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    if (slot.reserved_type != obj->type)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-    if ((slot.rights & ~TypeAllowedRights(obj->type)) != 0)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
-
-    slot.obj = obj;
-    slot.reservation_nonce = 0;
-    slot.reserved_type = KObjectType::Invalid;
-    slot.state = HandleSlotState::Live;
-    return reservation.handle;
+    KObjectAcquireHandle(obj);
+    bool published = false;
+    ::duetos::core::ErrorCode err = ::duetos::core::ErrorCode::InvalidArgument;
+    {
+        sync::SpinLockGuard guard(table.lock);
+        if (table.state != HandleTableState::Open)
+        {
+            err = ::duetos::core::ErrorCode::BadState;
+        }
+        else
+        {
+            HandleSlot& slot = table.slots[decoded.slot];
+            if (!ReservationMatches(slot, decoded, reservation) || slot.reserved_type != obj->type)
+            {
+                err = ::duetos::core::ErrorCode::InvalidArgument;
+            }
+            else if ((slot.rights & ~TypeAllowedRights(obj->type)) != 0)
+            {
+                err = ::duetos::core::ErrorCode::PermissionDenied;
+            }
+            else
+            {
+                slot.obj = obj;
+                slot.reservation_nonce = 0;
+                slot.reserved_type = KObjectType::Invalid;
+                slot.state = HandleSlotState::Live;
+                published = true;
+            }
+        }
+    }
+    if (published)
+        return reservation.handle;
+    (void)KObjectReleaseHandle(obj);
+    return ::duetos::core::Err{err};
 }
 
 ::duetos::core::Result<void> HandleTableAbort(HandleTable& table, HandleTableReservation reservation)
@@ -517,7 +550,10 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
             }
         }
         if (detached != nullptr)
+        {
+            (void)KObjectReleaseHandle(detached);
             return detached;
+        }
         PauseWhileClosing();
     }
 }
@@ -617,23 +653,42 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
     if (KObjectRefcount(replacement) == 0)
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
 
+    KObjectAcquireHandle(replacement);
+    bool began_replace = false;
+    ::duetos::core::ErrorCode err = ::duetos::core::ErrorCode::InvalidArgument;
     {
         sync::SpinLockGuard guard(table.lock);
         if (table.state != HandleTableState::Open)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-        HandleSlot& slot = table.slots[decoded.slot];
-        if (!SlotMatches(slot, decoded.generation))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-        if (expected_type != KObjectType::Invalid && slot.obj->type != expected_type)
-            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-        if (slot.generation == kHandleGenerationMax || table.active_operations == static_cast<u32>(-1))
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
-
-        // Replacement's linearization begins here. New exact-token lookups
-        // reject Closing; already-pinned lookups finish before the object is
-        // displaced, just as on HandleTableDetach.
-        slot.state = HandleSlotState::Closing;
-        ++table.active_operations;
+        {
+            err = ::duetos::core::ErrorCode::BadState;
+        }
+        else
+        {
+            HandleSlot& slot = table.slots[decoded.slot];
+            if (!SlotMatches(slot, decoded.generation) ||
+                (expected_type != KObjectType::Invalid && slot.obj->type != expected_type))
+            {
+                err = ::duetos::core::ErrorCode::InvalidArgument;
+            }
+            else if (slot.generation == kHandleGenerationMax || table.active_operations == static_cast<u32>(-1))
+            {
+                err = ::duetos::core::ErrorCode::Overflow;
+            }
+            else
+            {
+                // Replacement's linearization begins here. New exact-token lookups
+                // reject Closing; already-pinned lookups finish before the object is
+                // displaced, just as on HandleTableDetach.
+                slot.state = HandleSlotState::Closing;
+                ++table.active_operations;
+                began_replace = true;
+            }
+        }
+    }
+    if (!began_replace)
+    {
+        (void)KObjectReleaseHandle(replacement);
+        return ::duetos::core::Err{err};
     }
 
     for (;;)
@@ -660,7 +715,10 @@ bool HandleCheckRight(HandleTable& table, Handle h, u64 required_rights)
             }
         }
         if (displaced != nullptr)
+        {
+            (void)KObjectReleaseHandle(displaced);
             return HandleAdoptReplaceResult{replacement_handle, displaced};
+        }
         PauseWhileClosing();
     }
 }
@@ -777,7 +835,10 @@ void HandleTableDrain(HandleTable& table)
     // callback is still running could let its caller tear down state that the
     // callback is entitled to use.
     for (u32 i = 0; i < victim_count; ++i)
+    {
+        (void)KObjectReleaseHandle(victims[i]);
         KObjectRelease(victims[i]);
+    }
 
     {
         sync::SpinLockGuard guard(table.lock);

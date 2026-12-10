@@ -19,6 +19,7 @@
  * messages. Bounded by KMalloc on first use.
  */
 
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/cpu.h"
@@ -52,7 +53,14 @@ constexpr u64 kIpcNowait = 0x800;
 constexpr u64 kIpcRmid = 0;
 constexpr u64 kIpcSet = 1;
 constexpr u64 kIpcStat = 2;
+constexpr u64 kIpc64 = 0x100;
+constexpr u64 kSysvMqHardMaxQbytes = static_cast<u64>(kMqMsgsPerQueue) * static_cast<u64>(kMqMaxMsgBytes);
 constexpr i64 kSysvMqAllocBusy = -2;
+
+i64 CurrentUnixSeconds()
+{
+    return static_cast<i64>(NowNs() / 1'000'000'000ULL);
+}
 
 // SysV message: long mtype prefix + payload bytes.
 struct SysvMsg
@@ -80,7 +88,18 @@ struct SysvMq
     u32 head;
     u32 tail;
     u32 count;
-    u32 _pad2;
+    u32 uid;
+    u32 gid;
+    u32 cuid;
+    u32 cgid;
+    u32 mode;
+    i32 lspid;
+    i32 lrpid;
+    u64 max_qbytes;
+    u64 cur_bytes;
+    i64 stime;
+    i64 rtime;
+    i64 ctime;
     SysvMsg* ring; // KMalloc'd kMqMsgsPerQueue entries
     sched::WaitQueue read_wq;
     sched::WaitQueue write_wq;
@@ -92,6 +111,21 @@ struct PosixMsg
     u32 prio;
     u32 len;
     u8 body[kMqMaxMsgBytes];
+};
+
+// Per-queue POSIX mq_notify(2) registration (at most one active registration
+// per queue, owned by a specific (owner_pid, owner_mqd, owner_fd_generation)
+// descriptor incarnation).
+struct PosixMqNotifyReg
+{
+    bool registered;
+    u8 _pad[3];
+    u32 sigev_notify; // SIGEV_SIGNAL (0), SIGEV_NONE (1), SIGEV_THREAD (2)
+    i32 sigev_signo;
+    u32 owner_mqd;
+    u32 owner_fd_generation;
+    u32 _pad2;
+    u64 owner_pid;
 };
 
 struct PosixMq
@@ -110,7 +144,8 @@ struct PosixMq
     u32 max_msgs; // current ring cap
     u32 max_msg_bytes;
     u32 count;
-    u32 _pad2;
+    u32 blocked_readers;
+    PosixMqNotifyReg notify;
     PosixMsg* ring; // KMalloc'd
     sched::WaitQueue read_wq;
     sched::WaitQueue write_wq;
@@ -188,6 +223,8 @@ struct PosixMqPin
             q.ring = nullptr;
             q.closing = false;
             q.count = 0;
+            q.blocked_readers = 0;
+            q.notify = PosixMqNotifyReg{};
         }
         sync::SpinLockRelease(g_posix_lock, flags);
         if (ring != nullptr)
@@ -294,6 +331,18 @@ i64 SysvMqAlloc(i32 key, u64 owner_pid)
         q.head = 0;
         q.tail = 0;
         q.count = 0;
+        q.uid = 0;
+        q.gid = 0;
+        q.cuid = 0;
+        q.cgid = 0;
+        q.mode = 0600u;
+        q.lspid = 0;
+        q.lrpid = 0;
+        q.max_qbytes = kSysvMqHardMaxQbytes;
+        q.cur_bytes = 0;
+        q.stime = 0;
+        q.rtime = 0;
+        q.ctime = 0;
         // The embedded wait queues are static-slot state, just like the
         // nonwrapping sequence. Do not reset their intrusive links on reuse:
         // at sequence saturation, an old-incarnation waiter may still be in
@@ -407,6 +456,21 @@ i64 DoMsgget(u64 key, u64 msgflg)
         }
         if (id < 0)
             return -28; // -ENOSPC
+        {
+            SysvIpcDecodedId created{};
+            if (SysvIpcDecodeId(static_cast<u64>(id), SysvIpcIdFamily::MessageQueue, &created))
+            {
+                const i64 now_sec = CurrentUnixSeconds();
+                auto stamp_flags = sync::SpinLockAcquire(g_sysv_lock);
+                SysvMq& q = g_sysv_pool[created.index];
+                if (q.in_use && q.incarnation == created.generation)
+                {
+                    q.mode = static_cast<u32>(msgflg & kLinuxIpcModeMask);
+                    q.ctime = now_sec;
+                }
+                sync::SpinLockRelease(g_sysv_lock, stamp_flags);
+            }
+        }
         arch::SerialWrite("[linux/sysvmq] alloc id=");
         arch::SerialWriteHex(static_cast<u64>(id));
         arch::SerialWrite(" key=");
@@ -466,17 +530,28 @@ i64 DoMsgsnd(u64 msqid, u64 user_msg, u64 msgsz, u64 msgflg)
 
     while (true)
     {
+        const i64 now_sec = CurrentUnixSeconds();
         auto lock_flags = sync::SpinLockAcquire(g_sysv_lock);
         if (!q.in_use || q.marked_destroy || q.closing || q.incarnation != expected_incarnation)
         {
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return kEIDRM;
         }
-        if (q.count != kMqMsgsPerQueue)
+        // A message larger than the whole queue budget can never fit; refuse
+        // it instead of parking the sender on write_wq indefinitely.
+        if (LinuxValidateMsgsndSize(stage.len, kMqMaxMsgBytes, q.max_qbytes) != 0)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return -22; // -EINVAL
+        }
+        if (q.count != kMqMsgsPerQueue && q.cur_bytes <= q.max_qbytes - stage.len)
         {
             q.ring[q.head] = stage;
             q.head = (q.head + 1) % kMqMsgsPerQueue;
             ++q.count;
+            q.cur_bytes += stage.len;
+            q.stime = now_sec;
+            q.lspid = static_cast<i32>(p->pid);
             WaitSequencePublishLocked(&q.wait_sequence);
             // Receivers have heterogeneous mtype predicates. Waking only the
             // FIFO head can strand the matching receiver indefinitely now
@@ -538,6 +613,7 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
     SysvMsg out;
     while (true)
     {
+        const i64 now_sec = CurrentUnixSeconds();
         auto lock_flags = sync::SpinLockAcquire(g_sysv_lock);
         if (!q.in_use || q.marked_destroy || q.closing || q.incarnation != expected_incarnation)
         {
@@ -549,8 +625,14 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
         {
             out = q.ring[hit];
             SysvDrainAt(q, static_cast<u32>(hit));
+            q.cur_bytes = (q.cur_bytes >= out.len) ? (q.cur_bytes - out.len) : 0;
+            q.rtime = now_sec;
+            q.lrpid = static_cast<i32>(p->pid);
             WaitSequencePublishLocked(&q.wait_sequence);
-            sched::WaitQueueWakeOne(&q.write_wq);
+            // Wake every sender (Linux ss_wakeup): senders wait for different
+            // byte counts, so a single woken sender whose message still does
+            // not fit would re-park and strand one that now fits.
+            sched::WaitQueueWakeAll(&q.write_wq);
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             break;
         }
@@ -583,13 +665,13 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
 
 i64 DoMsgctl(u64 msqid, u64 cmd, u64 user_buf)
 {
-    (void)user_buf;
     SysvIpcDecodedId decoded{};
     if (!SysvIpcDecodeId(msqid, SysvIpcIdFamily::MessageQueue, &decoded))
         return -22;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return -22;
+    const u64 base_cmd = cmd & ~kIpc64;
     const u32 idx = decoded.index;
     const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
     auto lock_flags = sync::SpinLockAcquire(g_sysv_lock);
@@ -603,18 +685,19 @@ i64 DoMsgctl(u64 msqid, u64 cmd, u64 user_buf)
     // ELF must not destroy or alter another process's message queue merely
     // by discovering its msqid. IPC_PRIVATE stats are likewise owner-scoped.
     const bool is_owner = (q.owner_pid == p->pid) || has_debug;
-    if ((cmd == kIpcRmid || cmd == kIpcSet) && !is_owner)
+    if ((base_cmd == kIpcRmid || base_cmd == kIpcSet) && !is_owner)
     {
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
         return kEPERM;
     }
-    if (cmd == kIpcRmid)
+    if (base_cmd == kIpcRmid)
     {
         q.marked_destroy = true;
         SysvMsg* ring = q.ring;
         q.closing = true;
         q.in_use = false;
         q.count = 0;
+        q.cur_bytes = 0;
         WaitSequencePublishLocked(&q.wait_sequence);
         sched::WaitQueueWakeAll(&q.read_wq);
         sched::WaitQueueWakeAll(&q.write_wq);
@@ -632,20 +715,59 @@ i64 DoMsgctl(u64 msqid, u64 cmd, u64 user_buf)
             mm::KFree(ring);
         return 0;
     }
-    if (cmd == kIpcStat)
+    if (base_cmd == kIpcStat)
     {
         if (q.key == 0 && !is_owner)
         {
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return kEACCES;
         }
+        if (user_buf == 0)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return kEFAULT;
+        }
+        LinuxMsqid64Ds ds{};
+        LinuxFillMsqid64Ds(&ds, q.key, q.uid, q.gid, q.cuid, q.cgid, q.mode, static_cast<u16>(q.incarnation & 0xFFFFu),
+                           q.stime, q.rtime, q.ctime, q.cur_bytes, q.count, q.max_qbytes, q.lspid, q.lrpid);
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
-        return 0; // msqid_ds copy-out deferred (sub-GAP)
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &ds, sizeof(ds)))
+            return kEFAULT;
+        return 0;
     }
-    if (cmd == kIpcSet)
+    if (base_cmd == kIpcSet)
     {
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
-        return 0; // msqid_ds copy-in deferred (sub-GAP)
+        if (user_buf == 0)
+            return kEFAULT;
+        LinuxMsqid64Ds in_ds{};
+        if (!mm::CopyFromUser(&in_ds, reinterpret_cast<const void*>(user_buf), sizeof(in_ds)))
+            return kEFAULT;
+        const i64 val_rc = LinuxValidateMsqidSet(in_ds.msg_qbytes, kSysvMqHardMaxQbytes, has_debug);
+        if (val_rc < 0)
+            return val_rc;
+        const i64 now_sec = CurrentUnixSeconds();
+        lock_flags = sync::SpinLockAcquire(g_sysv_lock);
+        if (!q.in_use || q.initializing || q.marked_destroy || q.incarnation != decoded.generation)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return kEIDRM;
+        }
+        if (!((q.owner_pid == p->pid) || has_debug))
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return kEPERM;
+        }
+        const bool qbytes_grew = in_ds.msg_qbytes > q.max_qbytes;
+        LinuxApplyIpcPermSet(&q.uid, &q.gid, &q.mode, in_ds.msg_perm);
+        q.max_qbytes = in_ds.msg_qbytes;
+        q.ctime = now_sec;
+        if (qbytes_grew)
+            WaitSequencePublishLocked(&q.wait_sequence);
+        sync::SpinLockRelease(g_sysv_lock, lock_flags);
+        if (qbytes_grew)
+            sched::WaitQueueWakeAll(&q.write_wq);
+        return 0;
     }
     sync::SpinLockRelease(g_sysv_lock, lock_flags);
     return -22;
@@ -808,6 +930,8 @@ i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 o
         q.max_msgs = max_msgs;
         q.max_msg_bytes = max_bytes;
         q.count = 0;
+        q.blocked_readers = 0;
+        q.notify = PosixMqNotifyReg{};
         for (u32 j = 0; j < kPosixMqNameCap; ++j)
             q.name[j] = 0;
         for (u32 j = 0; j < kPosixMqNameCap - 1 && name[j] != '\0'; ++j)
@@ -870,6 +994,7 @@ void PosixMqRelease(u32 idx)
     {
         q.closing = true;
         q.in_use = false;
+        q.notify = PosixMqNotifyReg{};
         WaitSequencePublishLocked(&q.wait_sequence);
         wake = true;
         if (q.pins == 0)
@@ -878,6 +1003,7 @@ void PosixMqRelease(u32 idx)
             q.ring = nullptr;
             q.closing = false;
             q.count = 0;
+            q.blocked_readers = 0;
         }
     }
     sync::SpinLockRelease(g_posix_lock, flags);
@@ -995,6 +1121,7 @@ i64 DoMqUnlink(u64 user_name)
         PosixMsg* ring = q.ring;
         q.closing = true;
         q.in_use = false;
+        q.notify = PosixMqNotifyReg{};
         if (q.pins != 0)
         {
             sync::SpinLockRelease(g_posix_lock, lock_flags);
@@ -1002,6 +1129,7 @@ i64 DoMqUnlink(u64 user_name)
         }
         q.ring = nullptr;
         q.count = 0;
+        q.blocked_readers = 0;
         WaitSequencePublishLocked(&q.wait_sequence);
         sync::SpinLockRelease(g_posix_lock, lock_flags);
         sched::WaitQueueWakeAll(&q.read_wq);
@@ -1032,6 +1160,17 @@ i64 DoMqTimedsend(u64 mqdes, u64 user_msg, u64 msg_len, u64 prio, u64 user_timeo
     const u32 idx = acquired.snapshot.first_cluster;
     if (idx >= kPosixMqPoolCap)
         return -22;
+    u32 ofd_status_flags = 0;
+    if (acquired.snapshot.ofd != 0)
+    {
+        core::LinuxFdIoGuard io_guard{};
+        if (core::LinuxFdIoGuardEnter(&acquired, &io_guard))
+        {
+            (void)core::LinuxFdIoGuardGetStatusFlags(&io_guard, &ofd_status_flags);
+            core::LinuxFdIoGuardExit(&io_guard);
+        }
+    }
+    const bool nonblock = (ofd_status_flags & kLinuxONonblock) != 0;
     PosixMq& q = g_posix_pool[idx];
     {
         auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
@@ -1067,12 +1206,48 @@ i64 DoMqTimedsend(u64 mqdes, u64 user_msg, u64 msg_len, u64 prio, u64 user_timeo
         }
         if (q.count != q.max_msgs)
         {
+            const bool was_empty = (q.count == 0);
             q.ring[q.count] = stage;
             ++q.count;
+            PosixMqNotifyReg fire_notify{};
+            if (was_empty && q.notify.registered && q.blocked_readers == 0)
+            {
+                // POSIX mq_notify(2): one-shot notification on empty ->
+                // non-empty transition when no receiver is blocked.
+                fire_notify = q.notify;
+                q.notify = PosixMqNotifyReg{};
+            }
             WaitSequencePublishLocked(&q.wait_sequence);
             sync::SpinLockRelease(g_posix_lock, lock_flags);
             sched::WaitQueueWakeOne(&q.read_wq);
+            if (fire_notify.registered && fire_notify.sigev_notify == 0 && fire_notify.sigev_signo > 0 &&
+                fire_notify.sigev_signo <= 64)
+            {
+                core::ScopedProcessRef target(sched::SchedFindProcessByPidRetained(fire_notify.owner_pid));
+                if (target)
+                {
+                    core::ScopedProcessRuntimeAccess target_runtime(target.Get());
+                    if (target_runtime && sched::SchedProcessAlive(target->pid))
+                    {
+                        core::LinuxFdAcquired owner_fd{};
+                        bool gen_matches = false;
+                        if (core::LinuxFdAcquire(target.Get(), fire_notify.owner_mqd, 13, &owner_fd))
+                        {
+                            gen_matches = (owner_fd.snapshot.first_cluster == idx &&
+                                           owner_fd.snapshot.generation == fire_notify.owner_fd_generation);
+                            core::LinuxFdAcquiredRelease(&owner_fd);
+                        }
+                        if (gen_matches)
+                            (void)LinuxSignalDeliver(target.Get(), static_cast<u32>(fire_notify.sigev_signo));
+                    }
+                }
+            }
             return 0;
+        }
+        if (nonblock)
+        {
+            sync::SpinLockRelease(g_posix_lock, lock_flags);
+            return kEAGAIN;
         }
         sched::WaitQueue* wq = &q.write_wq;
         const u64 observed_sequence = WaitSequenceSnapshotLocked(&q.wait_sequence);
@@ -1098,6 +1273,17 @@ i64 DoMqTimedreceive(u64 mqdes, u64 user_msg, u64 msg_cap, u64 user_prio, u64 us
     const u32 idx = acquired.snapshot.first_cluster;
     if (idx >= kPosixMqPoolCap)
         return -22;
+    u32 ofd_status_flags = 0;
+    if (acquired.snapshot.ofd != 0)
+    {
+        core::LinuxFdIoGuard io_guard{};
+        if (core::LinuxFdIoGuardEnter(&acquired, &io_guard))
+        {
+            (void)core::LinuxFdIoGuardGetStatusFlags(&io_guard, &ofd_status_flags);
+            core::LinuxFdIoGuardExit(&io_guard);
+        }
+    }
+    const bool nonblock = (ofd_status_flags & kLinuxONonblock) != 0;
     PosixMq& q = g_posix_pool[idx];
     {
         auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
@@ -1145,10 +1331,22 @@ i64 DoMqTimedreceive(u64 mqdes, u64 user_msg, u64 msg_cap, u64 user_prio, u64 us
             sched::WaitQueueWakeOne(&q.write_wq);
             break;
         }
+        if (nonblock)
+        {
+            sync::SpinLockRelease(g_posix_lock, lock_flags);
+            return kEAGAIN;
+        }
+        ++q.blocked_readers;
         sched::WaitQueue* wq = &q.read_wq;
         const u64 observed_sequence = WaitSequenceSnapshotLocked(&q.wait_sequence);
         sync::SpinLockRelease(g_posix_lock, lock_flags);
         const i64 wait_rv = WaitWithDeadline(wq, &q.wait_sequence, observed_sequence, deadline_ticks, no_deadline);
+        {
+            auto dec_flags = sync::SpinLockAcquire(g_posix_lock);
+            if (q.blocked_readers > 0)
+                --q.blocked_readers;
+            sync::SpinLockRelease(g_posix_lock, dec_flags);
+        }
         if (wait_rv != 0)
             return wait_rv;
     }
@@ -1168,28 +1366,108 @@ i64 DoMqTimedreceive(u64 mqdes, u64 user_msg, u64 msg_cap, u64 user_prio, u64 us
     return static_cast<i64>(out.len);
 }
 
-// mq_notify(mqdes, sevp) — request asynchronous notification
-// when the queue transitions empty -> non-empty. NULL sevp =
-// deregister. v0 accepts the request (validates the fd
-// references a real mqd) but does NOT actually fire the
-// signal on the next mq_send; that delivery path is a sub-
-// GAP because the per-mqd notification record isn't tracked
-// across processes. Real Linux behaviour for "register" is
-// success; deregister is also success. Bad fd is -EBADF.
+void PosixMqClearNotifyForFd(u64 owner_pid, u32 mqd, u32 pool_idx)
+{
+    if (owner_pid == 0 || pool_idx >= kPosixMqPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_posix_lock);
+    PosixMq& q = g_posix_pool[pool_idx];
+    if (q.notify.registered && q.notify.owner_pid == owner_pid && q.notify.owner_mqd == mqd)
+        q.notify = PosixMqNotifyReg{};
+}
+
+void PosixMqClearNotifyForProcess(u64 owner_pid)
+{
+    if (owner_pid == 0)
+        return;
+    sync::SpinLockGuard guard(g_posix_lock);
+    for (u32 i = 0; i < kPosixMqPoolCap; ++i)
+    {
+        PosixMq& q = g_posix_pool[i];
+        if (q.notify.registered && q.notify.owner_pid == owner_pid)
+            q.notify = PosixMqNotifyReg{};
+    }
+}
+
+// mq_notify(mqdes, sevp) — register or deregister per-(pid, mqd) asynchronous
+// notification when the queue transitions empty -> non-empty with no blocked
+// receiver. NULL sevp deregisters if the calling process holds the active
+// registration; non-NULL registers (or fails with -EBUSY if another
+// registration is already active). Closing the registered mqd or exiting the
+// owning process clears the record via PosixMqClearNotifyForFd /
+// PosixMqClearNotifyForProcess so no stale registration remains.
 i64 DoMqNotify(u64 mqdes, u64 user_notification)
 {
-    (void)user_notification;
+    constexpr i64 kEBUSY = -16;
+    constexpr i32 kSigevSignal = 0;
+    constexpr i32 kSigevNone = 1;
+    constexpr i32 kSigevThread = 2;
+
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || mqdes >= 16)
         return kEBADF;
     // Spectre v1 nospec — mask before dereference (see DoMqTimedsend).
     mqdes = ::duetos::util::MaskedIndex(mqdes, 16);
     // mqd_t is an fd-table index. Retain and validate state 13 so a
-    // concurrent close/reuse cannot redirect the check.
+    // concurrent close/reuse cannot redirect the check or free the queue.
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(mqdes), 13, &acquired))
         return kEBADF;
-    core::LinuxFdAcquiredRelease(&acquired);
+    LinuxFdAcquiredGuard acquired_guard{&acquired};
+    const u32 idx = acquired.snapshot.first_cluster;
+    if (idx >= kPosixMqPoolCap)
+        return kEINVAL;
+
+    if (user_notification == 0)
+    {
+        auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
+        PosixMq& q = g_posix_pool[idx];
+        if (!q.in_use || q.initializing || q.closing)
+        {
+            sync::SpinLockRelease(g_posix_lock, lock_flags);
+            return kEBADF;
+        }
+        if (q.notify.registered && q.notify.owner_pid == p->pid && q.notify.owner_mqd == static_cast<u32>(mqdes) &&
+            q.notify.owner_fd_generation == acquired.snapshot.generation)
+            q.notify = PosixMqNotifyReg{};
+        sync::SpinLockRelease(g_posix_lock, lock_flags);
+        return 0;
+    }
+
+    // Linux x86_64 struct sigevent prefix: { sigval (8B), sigev_signo (4B), sigev_notify (4B) }.
+    struct LinuxSigeventHeader
+    {
+        u64 sigev_value;
+        i32 sigev_signo;
+        i32 sigev_notify;
+    };
+    LinuxSigeventHeader sev{};
+    if (!mm::CopyFromUser(&sev, reinterpret_cast<const void*>(user_notification), sizeof(sev)))
+        return kEFAULT;
+    if (sev.sigev_notify != kSigevSignal && sev.sigev_notify != kSigevNone && sev.sigev_notify != kSigevThread)
+        return kEINVAL;
+    if (sev.sigev_notify == kSigevSignal && (sev.sigev_signo <= 0 || sev.sigev_signo > 64))
+        return kEINVAL;
+
+    auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
+    PosixMq& q = g_posix_pool[idx];
+    if (!q.in_use || q.initializing || q.closing)
+    {
+        sync::SpinLockRelease(g_posix_lock, lock_flags);
+        return kEBADF;
+    }
+    if (q.notify.registered)
+    {
+        sync::SpinLockRelease(g_posix_lock, lock_flags);
+        return kEBUSY;
+    }
+    q.notify.registered = true;
+    q.notify.sigev_notify = static_cast<u32>(sev.sigev_notify);
+    q.notify.sigev_signo = sev.sigev_signo;
+    q.notify.owner_mqd = static_cast<u32>(mqdes);
+    q.notify.owner_fd_generation = acquired.snapshot.generation;
+    q.notify.owner_pid = p->pid;
+    sync::SpinLockRelease(g_posix_lock, lock_flags);
     return 0;
 }
 
@@ -1198,6 +1476,14 @@ i64 DoMqGetsetattr(u64 mqdes, u64 user_new, u64 user_old)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || mqdes >= 16)
         return -9;
+    LinuxMqAttr new_attr{};
+    if (user_new != 0)
+    {
+        if (!mm::CopyFromUser(&new_attr, reinterpret_cast<const void*>(user_new), sizeof(new_attr)))
+            return kEFAULT;
+        if (!LinuxMqValidateSetAttrFlags(new_attr.mq_flags))
+            return kEINVAL;
+    }
     // Spectre v1 nospec — mask before dereference (see DoMqTimedsend).
     mqdes = ::duetos::util::MaskedIndex(mqdes, 16);
     core::LinuxFdAcquired acquired{};
@@ -1210,33 +1496,83 @@ i64 DoMqGetsetattr(u64 mqdes, u64 user_new, u64 user_old)
         return -22;
     }
     PosixMqPin pin(idx);
-    core::LinuxFdAcquiredRelease(&acquired);
     if (!pin)
-        return -9;
-    auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
-    PosixMq& q = *pin.queue;
-    if (!q.in_use || q.closing)
     {
-        sync::SpinLockRelease(g_posix_lock, lock_flags);
+        core::LinuxFdAcquiredRelease(&acquired);
         return -9;
     }
+
+    u32 old_ofd_flags = 0;
+    if (acquired.snapshot.ofd != 0)
+    {
+        core::LinuxFdIoGuard io_guard{};
+        if (!core::LinuxFdIoGuardEnter(&acquired, &io_guard))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return -9;
+        }
+        const bool got = core::LinuxFdIoGuardGetStatusFlags(&io_guard, &old_ofd_flags);
+        core::LinuxFdIoGuardExit(&io_guard);
+        if (!got)
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return -9;
+        }
+    }
+
+    u32 max_msgs = 0;
+    u32 max_msg_bytes = 0;
+    u32 cur_msgs = 0;
+    {
+        auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
+        PosixMq& q = *pin.queue;
+        if (!q.in_use || q.closing)
+        {
+            sync::SpinLockRelease(g_posix_lock, lock_flags);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return -9;
+        }
+        max_msgs = q.max_msgs;
+        max_msg_bytes = q.max_msg_bytes;
+        cur_msgs = q.count;
+        sync::SpinLockRelease(g_posix_lock, lock_flags);
+    }
+
     if (user_old != 0)
     {
-        // struct mq_attr: { mq_flags; mq_maxmsg; mq_msgsize; mq_curmsgs; }
-        u64 attr[4];
-        attr[0] = 0;
-        attr[1] = q.max_msgs;
-        attr[2] = q.max_msg_bytes;
-        attr[3] = q.count;
-        sync::SpinLockRelease(g_posix_lock, lock_flags);
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), attr, sizeof(attr)))
-            return -14;
+        LinuxMqAttr old_attr{};
+        LinuxFillMqAttr(&old_attr, old_ofd_flags, max_msgs, max_msg_bytes, cur_msgs);
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &old_attr, sizeof(old_attr)))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEFAULT;
+        }
     }
-    else
+
+    if (user_new != 0 && acquired.snapshot.ofd != 0)
     {
-        sync::SpinLockRelease(g_posix_lock, lock_flags);
+        core::LinuxFdIoGuard io_guard{};
+        if (!core::LinuxFdIoGuardEnter(&acquired, &io_guard))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return -9;
+        }
+        u32 cur_flags = 0;
+        bool updated = core::LinuxFdIoGuardGetStatusFlags(&io_guard, &cur_flags);
+        if (updated)
+        {
+            const u32 next_flags = LinuxMqApplyNonblockFlag(cur_flags, new_attr.mq_flags);
+            updated = core::LinuxFdIoGuardSetStatusFlags(&io_guard, next_flags);
+        }
+        core::LinuxFdIoGuardExit(&io_guard);
+        if (!updated)
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return -9;
+        }
     }
-    (void)user_new; // mq_flags writes (O_NONBLOCK toggle) — sub-GAP
+
+    core::LinuxFdAcquiredRelease(&acquired);
     return 0;
 }
 

@@ -5,6 +5,8 @@
  * surface is pretend-success.
  */
 
+#include "../common/duet_audio_mix.h"
+
 typedef unsigned int UINT;
 typedef unsigned int MMRESULT;
 typedef unsigned int DWORD;
@@ -309,6 +311,23 @@ __declspec(dllexport) MMRESULT mciSendStringA(const char* cmd, char* ret, UINT r
 #define WHDR_PREPARED 0x00000002u
 
 #define MM_AUDIO_HDA_HANDLE_SENTINEL ((HANDLE)0xA1A0001ULL)
+#define MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL ((HANDLE)0xA1A0002ULL)
+
+#define TIME_MS 0x0001u
+#define TIME_SAMPLES 0x0002u
+#define TIME_BYTES 0x0004u
+
+static DWORD g_waveout_volume = 0xFFFFFFFFu; /* low 16 = L, high 16 = R */
+static UINT g_waveout_fmt = DUET_AUDIO_FMT_S16;
+static UINT g_waveout_ch = 2u;
+static UINT g_waveout_rate = 48000u;
+static UINT g_waveout_align = 4u;
+static DWORD g_waveout_bytes_written = 0u;
+
+static UINT g_wavein_fmt = DUET_AUDIO_FMT_S16;
+static UINT g_wavein_ch = 2u;
+static int g_wavein_open = 0;
+static int g_wavein_started = 0;
 
 static long long winmm_audio_device_info(long long op)
 {
@@ -336,6 +355,19 @@ static long long winmm_audio_write(const void* pcm, unsigned long bytes)
     return rv;
 }
 
+/* SYS_AUDIO_READ: read captured S16LE-stereo 48 kHz frames from the kernel
+ * HDA capture ring. Returns frames read (0 if no capture device / empty). */
+static long long winmm_audio_read(void* dst, unsigned long bytes)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)235), /* SYS_AUDIO_READ */
+                       "D"(dst), "S"((long long)bytes)
+                     : "memory");
+    return rv;
+}
+
 __declspec(dllexport) UINT waveOutGetNumDevs(void)
 {
     long long n = winmm_audio_device_info(0);
@@ -348,7 +380,6 @@ __declspec(dllexport) MMRESULT waveOutOpen(HANDLE* h, UINT id, const void* fmt, 
                                            DWORD flags)
 {
     (void)id;
-    (void)fmt;
     (void)cb;
     (void)user;
     (void)flags;
@@ -358,6 +389,9 @@ __declspec(dllexport) MMRESULT waveOutOpen(HANDLE* h, UINT id, const void* fmt, 
             *h = (HANDLE)0;
         return 0x6; /* MMSYSERR_NODRIVER — caller falls back. */
     }
+    UINT bits = 16u;
+    duet_audio_parse_waveformat(fmt, &g_waveout_fmt, &g_waveout_ch, &g_waveout_rate, &bits, &g_waveout_align);
+    g_waveout_bytes_written = 0u;
     if (h)
         *h = MM_AUDIO_HDA_HANDLE_SENTINEL;
     return MMSYSERR_NOERROR;
@@ -404,21 +438,69 @@ __declspec(dllexport) MMRESULT waveOutWrite(HANDLE h, void* hdr, UINT cb)
 {
     (void)h;
     (void)cb;
-    /* Route the WAVEHDR's PCM to the kernel HDA backend, then stamp
-     * WHDR_DONE so a poll-for-completion loop terminates. WAVEHDR
-     * (Win64): lpData @0 (8-byte ptr), dwBufferLength @8 (4 bytes),
-     * dwFlags @24. The kernel DMA's the bytes (audible only when a
-     * codec path is routed; always consumed on the byte path). */
+    /* Convert/resample/scale WAVEHDR PCM to 48 kHz S16LE stereo honoring
+     * waveOutSetVolume, submit to kernel HDA mixer, then stamp WHDR_DONE. */
     if (hdr != (void*)0)
     {
         unsigned char* p = (unsigned char*)hdr;
-        void* lp_data;
+        unsigned char* lp_data;
         DWORD buf_len;
         DWORD f;
         __builtin_memcpy(&lp_data, p + 0, sizeof(lp_data));
         __builtin_memcpy(&buf_len, p + 8, sizeof(buf_len));
-        if (lp_data != (void*)0 && buf_len != 0)
-            (void)winmm_audio_write(lp_data, (unsigned long)buf_len);
+        if (lp_data != (unsigned char*)0 && buf_len != 0u)
+        {
+            UINT align = g_waveout_align ? g_waveout_align : 4u;
+            UINT src_frames = buf_len / align;
+            int vol_l = duet_audio_u16vol_to_q15(g_waveout_volume & 0xFFFFu);
+            int vol_r = duet_audio_u16vol_to_q15((g_waveout_volume >> 16) & 0xFFFFu);
+            if (g_waveout_fmt == DUET_AUDIO_FMT_S16 && g_waveout_ch == 2u && g_waveout_rate == 48000u &&
+                vol_l == DUET_AUDIO_Q15_UNITY && vol_r == DUET_AUDIO_Q15_UNITY)
+            {
+                (void)winmm_audio_write(lp_data, (unsigned long)buf_len);
+            }
+            else if (src_frames > 0u)
+            {
+                DuetAudioMixParams mp;
+                duet_audio_params_init_default(&mp);
+                mp.src_format = g_waveout_fmt;
+                mp.src_channels = g_waveout_ch ? g_waveout_ch : 2u;
+                mp.src_sample_rate = g_waveout_rate ? g_waveout_rate : 48000u;
+                mp.dst_sample_rate = 48000u;
+                mp.use_matrix = 1;
+                if (mp.src_channels == 1u)
+                {
+                    mp.matrix_q15[0] = vol_l;
+                    mp.matrix_q15[1] = vol_r;
+                }
+                else
+                {
+                    mp.matrix_q15[0] = vol_l;
+                    mp.matrix_q15[mp.src_channels + 1u] = vol_r;
+                }
+
+                UINT step = 128u;
+                if (mp.src_sample_rate < 48000u)
+                {
+                    step = (128u * mp.src_sample_rate) / 48000u;
+                    if (step == 0u)
+                        step = 1u;
+                }
+                short out_buf[256u * 2u];
+                UINT off = 0u;
+                while (off < src_frames)
+                {
+                    UINT chunk = src_frames - off;
+                    if (chunk > step)
+                        chunk = step;
+                    UINT got = duet_audio_mix_to_s16_stereo(lp_data + off * align, chunk, &mp, out_buf, 256u, 0);
+                    if (got > 0u)
+                        (void)winmm_audio_write(out_buf, (unsigned long)(got * 4u));
+                    off += chunk;
+                }
+            }
+            g_waveout_bytes_written += buf_len;
+        }
         __builtin_memcpy(&f, p + 24, sizeof(f));
         f |= WHDR_DONE;
         __builtin_memcpy(p + 24, &f, sizeof(f));
@@ -429,13 +511,14 @@ __declspec(dllexport) MMRESULT waveOutWrite(HANDLE h, void* hdr, UINT cb)
 __declspec(dllexport) MMRESULT waveOutReset(HANDLE h)
 {
     (void)h;
+    g_waveout_bytes_written = 0u;
     return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveOutSetVolume(HANDLE h, DWORD vol)
 {
     (void)h;
-    (void)vol;
+    g_waveout_volume = vol;
     return MMSYSERR_NOERROR;
 }
 
@@ -443,7 +526,7 @@ __declspec(dllexport) MMRESULT waveOutGetVolume(HANDLE h, DWORD* vol)
 {
     (void)h;
     if (vol)
-        *vol = 0xFFFFFFFFu; /* max volume */
+        *vol = g_waveout_volume;
     return MMSYSERR_NOERROR;
 }
 
@@ -461,6 +544,7 @@ __declspec(dllexport) MMRESULT waveOutGetDevCapsA(unsigned long long uDeviceID, 
         for (int i = 0; kName[i]; ++i)
             b[8 + i] = (unsigned char)kName[i];
         *(unsigned short*)(b + 44) = 2u; /* wChannels = stereo */
+        *(DWORD*)(b + 48) = 0x0004u;     /* WAVECAPS_VOLUME */
     }
     return MMSYSERR_NOERROR;
 }
@@ -480,6 +564,7 @@ __declspec(dllexport) MMRESULT waveOutGetDevCapsW(unsigned long long uDeviceID, 
         for (int i = 0; kName[i]; ++i)
             w[i] = (unsigned short)(unsigned char)kName[i];
         *(unsigned short*)(b + 76) = 2u; /* wChannels = stereo */
+        *(DWORD*)(b + 80) = 0x0004u;     /* WAVECAPS_VOLUME */
     }
     return MMSYSERR_NOERROR;
 }
@@ -488,83 +573,204 @@ __declspec(dllexport) MMRESULT waveOutGetPosition(HANDLE hwo, void* pmmt, UINT c
 {
     (void)hwo;
     if (pmmt && cbmmt >= 8u)
-        *(DWORD*)((unsigned char*)pmmt + 4) = 0u;
+    {
+        unsigned char* b = (unsigned char*)pmmt;
+        DWORD req_type = 0u;
+        __builtin_memcpy(&req_type, b + 0, sizeof(req_type));
+        long long hw_pos = winmm_audio_device_info(8);
+        DWORD bytes_pos = (hw_pos > 0) ? (DWORD)hw_pos : g_waveout_bytes_written;
+        DWORD out_val = bytes_pos;
+        if (req_type == TIME_SAMPLES)
+        {
+            out_val = bytes_pos / 4u;
+        }
+        else if (req_type == TIME_MS)
+        {
+            out_val = (DWORD)(((unsigned long long)(bytes_pos / 4u) * 1000ULL) / 48000ULL);
+        }
+        else
+        {
+            req_type = TIME_BYTES;
+            __builtin_memcpy(b + 0, &req_type, sizeof(req_type));
+        }
+        __builtin_memcpy(b + 4, &out_val, sizeof(out_val));
+    }
     return MMSYSERR_NOERROR;
 }
 
-/* waveIn* — fail-closed (0 capture devices). */
+/* waveIn* — backed by HDA capture stream (SYS_AUDIO_DEVICE_INFO(4..7) +
+ * SYS_AUDIO_READ = 235); fail-closed MMSYSERR_NODRIVER when no capture device. */
 __declspec(dllexport) UINT waveInGetNumDevs(void)
 {
-    return 0u;
+    long long n = winmm_audio_device_info(4);
+    if (n <= 0)
+        return 0u;
+    return (UINT)n;
 }
 
 __declspec(dllexport) MMRESULT waveInGetDevCapsA(unsigned long long uDeviceID, void* pwic, UINT cbwic)
 {
-    (void)uDeviceID;
-    (void)pwic;
-    (void)cbwic;
-    return 0x2; /* MMSYSERR_BADDEVICEID */
+    UINT devs = waveInGetNumDevs();
+    if (devs == 0u || (uDeviceID != 0xFFFFFFFFULL && uDeviceID >= (unsigned long long)devs))
+        return 0x2; /* MMSYSERR_BADDEVICEID */
+    if (!pwic || cbwic == 0u)
+        return 0xB; /* MMSYSERR_INVALPARAM */
+    unsigned char* b = (unsigned char*)pwic;
+    for (UINT i = 0u; i < cbwic; ++i)
+        b[i] = 0u;
+    if (cbwic >= 48u)
+    {
+        static const char kName[] = "DuetOS Audio Capture";
+        for (int i = 0; kName[i]; ++i)
+            b[8 + i] = (unsigned char)kName[i];
+        *(unsigned short*)(b + 44) = 2u; /* wChannels = stereo */
+    }
+    return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInGetDevCapsW(unsigned long long uDeviceID, void* pwic, UINT cbwic)
 {
-    (void)uDeviceID;
-    (void)pwic;
-    (void)cbwic;
-    return 0x2; /* MMSYSERR_BADDEVICEID */
+    UINT devs = waveInGetNumDevs();
+    if (devs == 0u || (uDeviceID != 0xFFFFFFFFULL && uDeviceID >= (unsigned long long)devs))
+        return 0x2; /* MMSYSERR_BADDEVICEID */
+    if (!pwic || cbwic == 0u)
+        return 0xB; /* MMSYSERR_INVALPARAM */
+    unsigned char* b = (unsigned char*)pwic;
+    for (UINT i = 0u; i < cbwic; ++i)
+        b[i] = 0u;
+    if (cbwic >= 80u)
+    {
+        static const char kName[] = "DuetOS Audio Capture";
+        unsigned short* w = (unsigned short*)(b + 8);
+        for (int i = 0; kName[i]; ++i)
+            w[i] = (unsigned short)(unsigned char)kName[i];
+        *(unsigned short*)(b + 76) = 2u; /* wChannels = stereo */
+    }
+    return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInOpen(HANDLE* phwi, UINT uDeviceID, const void* pwfx, unsigned long long dwCallback,
                                           unsigned long long dwInstance, DWORD fdwOpen)
 {
     (void)uDeviceID;
-    (void)pwfx;
     (void)dwCallback;
     (void)dwInstance;
     (void)fdwOpen;
+    if (winmm_audio_device_info(4) <= 0)
+    {
+        if (phwi)
+            *phwi = (HANDLE)0;
+        return 0x6; /* MMSYSERR_NODRIVER */
+    }
+    UINT rate = 48000u;
+    UINT bits = 16u;
+    duet_audio_parse_waveformat(pwfx, &g_wavein_fmt, &g_wavein_ch, &rate, &bits, (UINT*)0);
+    g_wavein_open = 1;
+    g_wavein_started = 0;
     if (phwi)
-        *phwi = (HANDLE)0;
-    return 0x6; /* MMSYSERR_NODRIVER */
+        *phwi = MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL;
+    return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInClose(HANDLE hwi)
 {
     (void)hwi;
+    g_wavein_open = 0;
+    g_wavein_started = 0;
     return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInPrepareHeader(HANDLE hwi, void* pwh, UINT cbwh)
 {
     (void)hwi;
-    (void)pwh;
     (void)cbwh;
+    if (pwh != (void*)0)
+    {
+        unsigned char* p = (unsigned char*)pwh;
+        DWORD f;
+        __builtin_memcpy(&f, p + 24, sizeof(f));
+        f |= WHDR_PREPARED;
+        __builtin_memcpy(p + 24, &f, sizeof(f));
+    }
     return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInUnprepareHeader(HANDLE hwi, void* pwh, UINT cbwh)
 {
     (void)hwi;
-    (void)pwh;
     (void)cbwh;
+    if (pwh != (void*)0)
+    {
+        unsigned char* p = (unsigned char*)pwh;
+        DWORD f;
+        __builtin_memcpy(&f, p + 24, sizeof(f));
+        f &= ~WHDR_PREPARED;
+        __builtin_memcpy(p + 24, &f, sizeof(f));
+    }
     return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInAddBuffer(HANDLE hwi, void* pwh, UINT cbwh)
 {
-    (void)hwi;
-    (void)pwh;
     (void)cbwh;
-    return 0x6; /* MMSYSERR_NODRIVER */
+    if (hwi != MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL || !g_wavein_open || winmm_audio_device_info(4) <= 0)
+        return 0x6; /* MMSYSERR_NODRIVER */
+    if (pwh != (void*)0)
+    {
+        unsigned char* p = (unsigned char*)pwh;
+        unsigned char* lp_data;
+        DWORD buf_len;
+        DWORD f;
+        __builtin_memcpy(&lp_data, p + 0, sizeof(lp_data));
+        __builtin_memcpy(&buf_len, p + 8, sizeof(buf_len));
+        DWORD recorded = 0u;
+        if (lp_data != (unsigned char*)0 && buf_len >= 4u)
+        {
+            if (g_wavein_fmt == DUET_AUDIO_FMT_S16 && g_wavein_ch == 2u)
+            {
+                long long got_frames = winmm_audio_read(lp_data, (unsigned long)buf_len);
+                if (got_frames > 0)
+                    recorded = (DWORD)got_frames * 4u;
+            }
+            else
+            {
+                UINT ch = (g_wavein_ch >= 1u && g_wavein_ch <= DUET_AUDIO_MAX_CHANNELS) ? g_wavein_ch : 2u;
+                UINT tight_align = ch * duet_audio_bytes_per_sample(g_wavein_fmt);
+                UINT want = buf_len / tight_align;
+                if (want > 256u)
+                    want = 256u;
+                if (want > 0u)
+                {
+                    short tmp[256u * 2u];
+                    long long got_frames = winmm_audio_read(tmp, (unsigned long)(want * 4u));
+                    if (got_frames > 0)
+                    {
+                        UINT n = (got_frames > (long long)want) ? want : (UINT)got_frames;
+                        (void)duet_audio_convert_from_s16_stereo(tmp, n, lp_data, g_wavein_fmt, ch);
+                        recorded = n * tight_align;
+                    }
+                }
+            }
+        }
+        __builtin_memcpy(p + 12, &recorded, sizeof(recorded));
+        __builtin_memcpy(&f, p + 24, sizeof(f));
+        f |= WHDR_DONE;
+        __builtin_memcpy(p + 24, &f, sizeof(f));
+    }
+    return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInStart(HANDLE hwi)
 {
-    (void)hwi;
-    return 0x6; /* MMSYSERR_NODRIVER */
+    if (hwi != MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL || !g_wavein_open || winmm_audio_device_info(4) <= 0)
+        return 0x6; /* MMSYSERR_NODRIVER */
+    g_wavein_started = 1;
+    return MMSYSERR_NOERROR;
 }
 
 __declspec(dllexport) MMRESULT waveInReset(HANDLE hwi)
 {
     (void)hwi;
+    g_wavein_started = 0;
     return MMSYSERR_NOERROR;
 }

@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # tools/build/build-linux-vdso.sh
 #
-# Assembles kernel/subsystems/linux/vdso/vdso.S, links it with
-# the per-blob linker script, strips down to the raw .vdso.text
-# bytes, and embeds the result as a constexpr u8 array for the
-# kernel to map into every Linux ELF process.
+# Assembles kernel/subsystems/linux/vdso/vdso.S (with
+# -DDUETOS_VDSO_BUILD), links it with vdso.lds into an ELF shared
+# object (linux-vdso.so.1: one R+X PT_LOAD at offset/vaddr 0,
+# PT_DYNAMIC, DT_HASH + DT_GNU_HASH, symbol version LINUX_2.6),
+# strips it, verifies it has no dynamic relocations and fits in one
+# 4 KiB page, and embeds the WHOLE stripped ELF as a constexpr u8
+# array. The kernel maps those bytes at the vDSO base and reports the
+# base as AT_SYSINFO_EHDR.
 #
-# Output: a C++ header containing kBinLinuxVdsoBytes (the raw
-# page contents) plus kOffLinuxVdso* constants for each export.
-# Today the only export is __kernel_rt_sigreturn at offset 0; the
-# slot reservation in vdso.S leaves room for __vdso_clock_gettime
-# etc. without reflowing.
+# Output: a C++ header containing kBinLinuxVdsoBytes (the image) plus
+# kOffLinuxVdso* constants: each export's offset from the image base
+# (== its st_value, because the image is linked at 0).
 #
 # Usage:
 #     build-linux-vdso.sh <repo_root> <out_header>
@@ -53,26 +55,52 @@ fi
 
 # Assemble for the Linux x86_64 ABI (System V) — this code runs
 # in Linux-ELF user processes, NOT in the Windows PE userland.
+# DUETOS_VDSO_BUILD enables the body (the kernel's own CMake glob
+# compiles the same file to an empty object).
 "${CLANG}" --target=x86_64-linux-gnu -ffreestanding -nostdinc \
-    -c "${SRC}" -o "${OBJ}"
+    -DDUETOS_VDSO_BUILD -fno-pic -c "${SRC}" -o "${OBJ}"
 
-# Link with our minimal script: places .vdso.text at offset 0,
-# drops the .note / .comment noise. -e suppresses the missing-
-# _start warning — no startup needed on a code blob.
-"${LD}" -nostdlib -e __kernel_rt_sigreturn -T "${LDS}" -o "${ELF}" "${OBJ}"
+# Link as a shared object with the one-segment script. -Bsymbolic +
+# local internal labels mean no dynamic relocations; --hash-style=both
+# gives glibc (DT_GNU_HASH) and musl/older loaders (DT_HASH) a table.
+"${LD}" -shared -nostdlib -Bsymbolic --no-undefined --build-id=none \
+    --hash-style=both -z max-page-size=4096 -z noexecstack \
+    -soname=linux-vdso.so.1 -T "${LDS}" -o "${ELF}" "${OBJ}"
 
-# Strip to raw bytes — what the kernel will paint into the user
-# process's vDSO page verbatim.
-"${OBJCOPY}" -O binary --only-section=.vdso.text "${ELF}" "${BIN}"
+# Strip the static symbol table / section noise; .dynsym stays.
+"${OBJCOPY}" --strip-all "${ELF}" "${BIN}"
 
-# Sanity: the blob must be non-empty and fit in one 4 KiB page.
+# Sanity: non-empty, fits in one 4 KiB page, no dynamic relocations,
+# exactly one PT_LOAD starting at offset 0 / vaddr 0.
 SIZE="$(stat -c%s "${BIN}")"
 if [[ "${SIZE}" -eq 0 ]]; then
-    echo "build-linux-vdso.sh: produced 0-byte blob — linker dropped .vdso.text" >&2
+    echo "build-linux-vdso.sh: produced 0-byte image" >&2
     exit 1
 fi
 if [[ "${SIZE}" -gt 4096 ]]; then
-    echo "build-linux-vdso.sh: blob ${SIZE} bytes exceeds one page (4096)" >&2
+    echo "build-linux-vdso.sh: image ${SIZE} bytes exceeds one page (4096)" >&2
+    exit 1
+fi
+if [[ -z "${READELF:-}" ]]; then
+    if command -v llvm-readelf >/dev/null 2>&1; then
+        READELF="llvm-readelf"
+    elif command -v readelf >/dev/null 2>&1; then
+        READELF="readelf"
+    else
+        echo "build-linux-vdso.sh: neither llvm-readelf nor readelf found on PATH" >&2
+        exit 1
+    fi
+fi
+if "${READELF}" -r "${BIN}" | grep -Eq 'R_X86_64_'; then
+    echo "build-linux-vdso.sh: vDSO has dynamic relocations; it must be position-independent without them" >&2
+    "${READELF}" -r "${BIN}" >&2
+    exit 1
+fi
+LOAD_COUNT="$("${READELF}" -lW "${BIN}" | awk '$1=="LOAD"' | wc -l)"
+LOAD_AT_ZERO="$("${READELF}" -lW "${BIN}" | awk '$1=="LOAD" && $2 ~ /^0x0+$/ && $3 ~ /^0x0+$/' | wc -l)"
+if [[ "${LOAD_COUNT}" -ne 1 || "${LOAD_AT_ZERO}" -ne 1 ]]; then
+    echo "build-linux-vdso.sh: expected exactly one PT_LOAD at offset 0 / vaddr 0" >&2
+    "${READELF}" -lW "${BIN}" >&2
     exit 1
 fi
 
@@ -125,9 +153,9 @@ HEADER_BODY="$(head -n -5 "${OUT_HEADER}")"
     echo "// ELF, so a reordering of vdso.S can't silently desync."
     for sym in "${!WANTED_OFFSETS[@]}"; do
         # Address is the 1st column of nm output for defined
-        # symbols; the .vdso.text section sits at 0 in the
-        # linked ELF (per vdso.lds), so the symbol address IS
-        # the offset within the bytes blob.
+        # symbols; the image is linked at 0 with its single
+        # PT_LOAD at file offset 0 (checked above), so the symbol
+        # address IS the offset from the mapping base.
         addr="$(${NM} --defined-only "${ELF}" \
             | awk -v s="${sym}" '$3==s {print $1; exit}')"
         if [[ -z "${addr}" ]]; then
@@ -142,4 +170,4 @@ HEADER_BODY="$(head -n -5 "${OUT_HEADER}")"
 } > "${OUT_HEADER}.tmp"
 mv "${OUT_HEADER}.tmp" "${OUT_HEADER}"
 
-echo "build-linux-vdso.sh: wrote ${OUT_HEADER} (blob ${SIZE} bytes, ${#WANTED_OFFSETS[@]} export offsets)"
+echo "build-linux-vdso.sh: wrote ${OUT_HEADER} (ELF image ${SIZE} bytes, ${#WANTED_OFFSETS[@]} export offsets)"

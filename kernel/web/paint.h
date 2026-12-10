@@ -17,8 +17,8 @@
  *
  * Capabilities (REAL):
  *   - FillRect: solid fill, alpha-blended over the canvas when a < 255.
- *   - Border:   uniform stroke on all four edges (per-edge is a layout
- *               GAP, mirrored here).
+ *   - Border:   per-edge stroke widths + colors when the item carries
+ *               them, else a uniform stroke on all four edges.
  *   - TextRun:  monospace glyphs rendered with the SAME 8x8 bitmap font
  *               (drivers/video/font8x8) the framebuffer DrawString uses,
  *               cells scaled to the run's font-size, bold = a 1px

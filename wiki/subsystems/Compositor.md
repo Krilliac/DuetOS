@@ -1217,9 +1217,18 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   OLE/IDataObject COM marshalling for Win32 PE source apps
   (`userland/libs/ole32/ole32.c` ships the loader-resolvable
   surface but `DoDragDrop` is a stub).
-- **Audio feedback / system sounds**: gated on HDA codec
-  programming (Roadmap.md). PC speaker exists but is not
-  wired to any UI event.
+- **Audio feedback / system sounds**: PC-speaker tone cues (`SoundCue*`)
+  are wired into UI error/click events and Wave 22's screen-reader
+  narration drainer (`kernel/i18n/live_ui_hooks.{h,cpp}`,
+  `[ime-a11y-hooks-selftest] PASS`, gated off during pre-HPET boot
+  self-tests); full spoken TTS and HDA PCM system chimes remain pending.
+- **IME / Accessibility / App i18n (Wave 22)**: live PS/2 + xHCI
+  keyboard events feed `ImeInputBridge`, widget/window focus updates
+  `A11yCompositorBridge` (`live_ui_hooks.{h,cpp}`, `hid_keyboard.cpp`,
+  `widget.cpp`, `boot_tasks.cpp`), core desktop apps (`notes.cpp`,
+  `settings_display.cpp`, `devicemgr.cpp`, `terminal.cpp`) consume
+  `i18n::LookupString`, and `Files` (`files.cpp`) enforces protected-root
+  and canary/suspicious-extension delete blocking on writable ramfs.
 - **Settings GUI**: shipped as a unified windowed app
   (`kernel/apps/settings.{h,cpp}`) with sub-panels for General
   (theme + active-window opacity + clock + version banner), Display,
@@ -1286,6 +1295,21 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
   to `WindowGetClientRect` rather than `WindowGetBounds` + a hardcoded
   22-px titlebar height, keeping click targets aligned across 22-px
   flat and 30-px Duet/Aurora titlebars.
+- **Duet Aero Studio (Wave 17)**: appends `ThemeId::DuetAero` (`duetaero`,
+  `10`) and `ThemeId::DuetAeroLight` (`duetaerolight`, `11`) cleanly at the end
+  of `ThemeId` (`kCount = 12`, keeping `ThemeId::Duet = 3` as boot default).
+  Adds runtime `ShellStyleConfig` toggles, O(1) pre-blurred Aurora wallpaper
+  backdrop caching (`AuroraWallpaperBlitPreblurredGlass`), 2px top triple-ABI
+  accent strips (`DUET`/`PE64`/`ELF`), Hover Snap 6-Grid on Maximize hover,
+  Cross-ABI Titlebar Tab-Stacking (`window_tabs.{h,cpp}`), `Win+T` dynamic BSP
+  auto-tiling across 4 virtual workspaces (`Win+1..4`, `bsp_tiling.h`), the
+  Concept D 36px circular Aero Start Orb + grounded 44px taskbar (`Left`/
+  `Centered` toggle + live hover thumbnails) + two-column Aero-Fluent Start Menu
+  (`aero_start_menu.{h,cpp}`), the toggleable 26px Cobalt Top Utility & Global
+  Menu Strip (`top_strip.{h,cpp}`), the `Alt+Space` Universal Command Palette
+  with zero-UB inline 64-bit integer arithmetic, the unified Control Center with
+  per-PID HDA audio mixer + S3 trigger, `Win+\`` Quake Shell (`quake_shell.{h,cpp}`),
+  and `Space` Quick Look preview in Files.
 
 ## Related Pages
 

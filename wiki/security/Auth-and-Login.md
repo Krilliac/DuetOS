@@ -251,7 +251,11 @@ The auth subsystem's boot self-test:
   verifies, fails-on-wrong-password, asserts the failure counter
   increments.
 - Asserts the lockout triggers after the configured fail count.
-- Asserts the persistence envelope round-trips the table cleanly.
+- Asserts the persistence envelope round-trips the table cleanly, and
+  (Wave 22) `AuthPersistSelfTest` (`[auth-persist-selftest] PASS`,
+  `tests/host/test_auth_persist_wave22.cpp`) verifies live sealed
+  `/system/secrets/auth.duet` boot reload plus wrong-key and tampered
+  ciphertext fail-closed rejection.
 
 A failure fires `kBootSelftestFail`.
 

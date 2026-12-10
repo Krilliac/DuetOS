@@ -21,6 +21,7 @@
  *     destroyed generation never resolves after its slot is reused.
  */
 
+#ifndef DUETOS_USER32_BMP_DECODE_ONLY
 typedef int BOOL;
 typedef unsigned int UINT;
 typedef unsigned int DWORD;
@@ -53,6 +54,7 @@ typedef void* HANDLE;
 #define SYS_WIN_GET_CURSOR 78
 #define SYS_WIN_SET_CURSOR 79
 #define SYS_GDI_CREATE_COMPAT_BITMAP 107
+#define SYS_GDI_DELETE_OBJECT 112
 #define SYS_GDI_SET_CURSOR 174
 #define SYS_GDI_CREATE_CURSOR 175
 #define SYS_GDI_SET_DIBITS 214
@@ -101,6 +103,135 @@ typedef void* HANDLE;
 #define SYS_WIN_CARET 99
 #define SYS_WIN_BEEP 100
 #define SYS_WIN_TRACK_POPUP 173
+#define SYS_WIN_CONTROLS_DISPATCH 236
+
+/* WinControlsOp opcodes for SYS_WIN_CONTROLS_DISPATCH (236) — must match
+ * kernel/subsystems/win32/controls_syscall.h. */
+#define WIN_CTRL_OP_CREATE_MENU 1u
+#define WIN_CTRL_OP_CREATE_POPUP_MENU 2u
+#define WIN_CTRL_OP_APPEND_MENU_ITEM 3u
+#define WIN_CTRL_OP_SET_MENU 4u
+#define WIN_CTRL_OP_DRAW_MENU_BAR 5u
+#define WIN_CTRL_OP_ENABLE_MENU_ITEM 6u
+#define WIN_CTRL_OP_CHECK_MENU_ITEM 7u
+#define WIN_CTRL_OP_TRACK_POPUP_MENU 8u
+#define WIN_CTRL_OP_QUERY_MENU_ITEM 9u
+#define WIN_CTRL_OP_BEGIN_MODAL_DIALOG 10u
+#define WIN_CTRL_OP_DIALOG_SEND_MSG 11u
+#define WIN_CTRL_OP_DIALOG_INPUT 12u
+#define WIN_CTRL_OP_END_DIALOG 13u
+#define WIN_CTRL_OP_QUERY_DIALOG 14u
+#define WIN_CTRL_OP_SET_SCROLL_INFO 15u
+#define WIN_CTRL_OP_GET_SCROLL_INFO 16u
+#define WIN_CTRL_OP_SCROLL_ACTION 17u
+#define WIN_CTRL_OP_REGISTER_GUI_THREAD 18u
+#define WIN_CTRL_OP_POST_THREAD_MSG 19u
+#define WIN_CTRL_OP_PEEK_THREAD_MSG 20u
+#define WIN_CTRL_OP_ATTACH_THREAD_INPUT 21u
+#define WIN_CTRL_OP_QUERY_STATS 22u
+#define WIN_CTRL_OP_DESTROY_MENU 23u
+
+#define WIN_CTRL_ABI_VERSION 1u
+#define WIN_CTRL_POPUP_MODE_CANCEL 0u
+#define WIN_CTRL_POPUP_MODE_CMD_ID 3u
+#define WIN_CTRL_BM_SETCHECK 0x00F1u
+#define WIN_CTRL_DLG_KIND_BUTTON 0u
+#define WIN_CTRL_DLG_KIND_CHECKBOX 1u
+#define WIN_CTRL_DLG_KIND_RADIO 2u
+#define WIN_CTRL_DLG_KIND_EDIT 3u
+#define WIN_CTRL_DLG_KIND_LABEL 4u
+#define WIN_CTRL_DLG_KIND_LISTBOX 5u
+#define WIN_CTRL_DLG_FLAG_VISIBLE 0x0001u
+#define WIN_CTRL_DLG_FLAG_ENABLED 0x0002u
+#define WIN_CTRL_DLG_FLAG_TABSTOP 0x0004u
+#define WIN_CTRL_DLG_FLAG_GROUP 0x0008u
+#define WIN_CTRL_DLG_FLAG_DEFAULT 0x0010u
+
+struct user32_win_controls_dlg_ctrl
+{
+    unsigned int ctrl_id;
+    unsigned char kind;
+    unsigned char _pad0[3];
+    int x;
+    int y;
+    int w;
+    int h;
+    unsigned int flags;
+    unsigned int list_item_count;
+    int list_selected;
+    unsigned int _pad1;
+    char text[24];
+};
+
+struct user32_win_controls_req
+{
+    unsigned int abi_version;
+    unsigned int flags;
+    unsigned long long handle;
+    unsigned long long hwnd;
+    unsigned long long aux_handle;
+    unsigned long long lparam;
+    unsigned int tid;
+    unsigned int tid2;
+    unsigned int item_id;
+    unsigned int msg;
+    unsigned int msg_max;
+    unsigned int sub_op;
+    unsigned char mouse_button;
+    unsigned char modifiers;
+    unsigned short vkey;
+    int x;
+    int y;
+    int w;
+    int h;
+    int param_a;
+    int param_b;
+    int param_c;
+    int param_d;
+    unsigned int _pad0;
+    char label[48];
+    unsigned short popup_keys[8];
+    unsigned char popup_mods[8];
+
+    unsigned long long out_handle;
+    unsigned long long out_wparam;
+    unsigned long long out_lparam;
+    unsigned int out_u32_0;
+    unsigned int out_u32_1;
+    unsigned int out_u32_2;
+    unsigned int out_u32_3;
+    int out_rect_x;
+    int out_rect_y;
+    int out_rect_w;
+    int out_rect_h;
+    int out_i32_0;
+    int out_i32_1;
+    int out_i32_2;
+    int out_i32_3;
+    unsigned long long _reserved_out;
+};
+
+typedef char user32_win_controls_dlg_ctrl_sz[(sizeof(struct user32_win_controls_dlg_ctrl) == 64) ? 1 : -1];
+typedef char user32_win_controls_req_sz[(sizeof(struct user32_win_controls_req) == 256) ? 1 : -1];
+
+static void user32_zero_mem(void* dst, unsigned int len)
+{
+    volatile unsigned char* p = (volatile unsigned char*)dst;
+    for (unsigned int i = 0; i < len; ++i)
+        p[i] = 0;
+}
+
+static long long user32_controls_syscall(unsigned int op, struct user32_win_controls_req* req)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_CONTROLS_DISPATCH), /* SYS_WIN_CONTROLS_DISPATCH */
+                       "D"((long long)(unsigned long long)op), "S"((long long)(unsigned long long)req),
+                       "d"((long long)sizeof(*req))
+                     : "rcx", "r11", "memory");
+    return rv;
+}
 
 /* WNDCLASS storage indices for SYS_WIN_SET/GET_LONG. */
 #define GWLP_WNDPROC 0
@@ -160,6 +291,9 @@ __declspec(dllexport) BOOL ValidateRect(HANDLE h, const void* r);
 static int user32_child_slot(HANDLE h);
 static int user32_has_visible_children(HANDLE top_hwnd);
 static void user32_paint_window_chrome(HANDLE top_hwnd, int fill_bg);
+/* Child-control focus model (user32_dlg_focus_impl.h). */
+static void user32_route_input(void* msg_any);
+static void user32_child_focus_forget(HANDLE h);
 __declspec(dllexport) LRESULT DefWindowProcA(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
     (void)w;
@@ -236,6 +370,7 @@ __declspec(dllexport) BOOL GetMessageA(void* msg, HANDLE h, UINT min, UINT max)
     if (rv >= 0)
     {
         user32_zero_msg_tail(msg);
+        user32_route_input(msg);
         return (BOOL)rv;
     }
     return (BOOL)rv;
@@ -264,6 +399,7 @@ __declspec(dllexport) BOOL PeekMessageA(void* msg, HANDLE h, UINT min, UINT max,
     if (rv == 1)
     {
         user32_zero_msg_tail(msg);
+        user32_route_input(msg);
         return 1;
     }
     return 0;
@@ -420,18 +556,29 @@ static WNDPROC user32_class_lookup(const char* name)
 /* DispatchMessage pulls the WNDPROC from the window's
  * GWLP_WNDPROC long slot and invokes it. If no WNDPROC is
  * registered, fall through to DefWindowProcA (returns 0). */
+static WNDPROC user32_wndproc_for_window(HANDLE h);
+static void* user32_timerproc_get(HANDLE h, unsigned long long id);
+static DWORD user32_tick_ms(void);
 static LRESULT user32_dispatch_core(const void* msg_any)
 {
     if (!msg_any)
         return 0;
     const struct user32_msg_wire* m = (const struct user32_msg_wire*)msg_any;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)SYS_WIN_GET_LONG), "D"((long long)(unsigned long long)m->hwnd),
-                       "S"((long long)GWLP_WNDPROC)
-                     : "memory");
-    WNDPROC proc = (WNDPROC)(unsigned long long)rv;
+    if (m->message == 0x0113u /* WM_TIMER */)
+    {
+        /* A timer armed with a TIMERPROC calls it INSTEAD of the window
+         * procedure; this is also the only way a thread timer
+         * (hwnd NULL) is delivered. */
+        typedef void(__stdcall * user32_timerproc_t)(HANDLE, UINT, unsigned long long, DWORD);
+        user32_timerproc_t cb = (user32_timerproc_t)user32_timerproc_get(m->hwnd, (unsigned long long)m->wParam);
+        if (cb)
+        {
+            cb(m->hwnd, 0x0113u, (unsigned long long)m->wParam, user32_tick_ms());
+            return 0;
+        }
+    }
+    /* Child controls keep their WNDPROC in the userland table. */
+    WNDPROC proc = user32_wndproc_for_window(m->hwnd);
     if (!proc)
         return 0;
     return proc(m->hwnd, m->message, m->wParam, m->lParam);
@@ -650,6 +797,9 @@ struct user32_child_ctrl
     WNDPROC wndproc;
     char text[512];
     char cls_name[32];
+    unsigned edit_caret; /* EDIT: caret index into text */
+    unsigned edit_limit; /* EDIT: EM_LIMITTEXT (0 = the buffer size) */
+    HANDLE hfont;        /* WM_SETFONT / WM_GETFONT */
 };
 
 static struct user32_child_ctrl s_child_ctrls[USER32_CHILD_MAX];
@@ -707,6 +857,33 @@ static int user32_child_slot(HANDLE h)
     return s_child_ctrls[slot].in_use ? slot : -1;
 }
 
+/* Child HWNDs are userland-only values outside the compositor handle
+ * namespace, so the kernel controls dispatcher (which fails closed on
+ * any HWND that does not resolve to a compositor window) denies them.
+ * Callers use this to keep child state local instead of asking the
+ * kernel. True for the whole child range, live slot or not: a stale
+ * child handle can never resolve in the kernel either. */
+static int user32_is_child_handle(HANDLE h)
+{
+    unsigned long long raw = (unsigned long long)h;
+    return raw >= USER32_CHILD_HANDLE_BASE && raw < USER32_CHILD_HANDLE_BASE + USER32_CHILD_MAX;
+}
+
+/* Walk a child handle up to the top-level (compositor) window that owns
+ * it. A non-child handle is returned unchanged; a stale child handle,
+ * or a chain that never leaves the child table, yields 0. */
+static HANDLE user32_toplevel_owner(HANDLE h)
+{
+    for (int hop = 0; hop < USER32_CHILD_MAX && user32_is_child_handle(h); ++hop)
+    {
+        int slot = user32_child_slot(h);
+        if (slot < 0)
+            return (HANDLE)0;
+        h = s_child_ctrls[slot].parent;
+    }
+    return user32_is_child_handle(h) ? (HANDLE)0 : h;
+}
+
 static HANDLE user32_child_create(DWORD ex, const char* cls, const char* name, DWORD style, int x, int y, int w, int h,
                                   HANDLE parent, HANDLE menu, HANDLE hInst, const void* name_raw, const void* cls_raw,
                                   void* param)
@@ -734,6 +911,9 @@ static HANDLE user32_child_create(DWORD ex, const char* cls, const char* name, D
     c->style = style;
     c->exstyle = ex;
     c->userdata = 0;
+    c->edit_caret = 0u;
+    c->edit_limit = 0u;
+    c->hfont = (HANDLE)0;
     c->parent = parent;
     c->wndproc = cls ? user32_class_lookup(cls) : (WNDPROC)0;
     user32_strcpy_ascii(c->cls_name, (unsigned)sizeof(c->cls_name), cls ? cls : "");
@@ -783,7 +963,10 @@ static void user32_children_destroy_for_parent(HANDLE parent)
     for (int i = 0; i < USER32_CHILD_MAX; ++i)
     {
         if (s_child_ctrls[i].in_use && s_child_ctrls[i].parent == parent)
+        {
+            user32_child_focus_forget((HANDLE)(unsigned long long)(USER32_CHILD_HANDLE_BASE + (unsigned long long)i));
             s_child_ctrls[i].in_use = 0;
+        }
     }
 }
 
@@ -1107,6 +1290,8 @@ __declspec(dllexport) BOOL ShowWindow(HANDLE h, int cmd)
     if (cslot >= 0)
     {
         int prev = s_child_ctrls[cslot].visible;
+        if (cmd == 0)
+            user32_child_focus_forget(h);
         s_child_ctrls[cslot].visible = (cmd != 0) ? 1 : 0;
         if (cmd != 0)
             s_child_ctrls[cslot].style |= 0x10000000u /* WS_VISIBLE */;
@@ -1139,6 +1324,7 @@ static BOOL user32_destroy_child_ctrl(HANDLE h, int cslot)
     WNDPROC proc = s_child_ctrls[cslot].wndproc;
     if (proc)
         (void)proc(h, WM_DESTROY, 0, 0);
+    user32_child_focus_forget(h);
     s_child_ctrls[cslot].in_use = 0;
     if (proc)
         (void)proc(h, WM_NCDESTROY, 0, 0);
@@ -1539,6 +1725,35 @@ __declspec(dllexport) BOOL SetWindowTextW(HANDLE h, const wchar_t16* text)
     return SetWindowTextA(h, ascii);
 }
 
+/* Title of a top-level window: the compositor's copy, read with
+ * SYS_WIN32_EXT_OP op 5 (rsi = HWND, rdx = buffer, r10 = capacity;
+ * rax = length or -1). `out` holds WIN_TITLE_MAX bytes and is always
+ * NUL-terminated; returns the length (0 for a window the kernel will
+ * not answer for). */
+static int user32_window_title(HANDLE h, char* out)
+{
+    long long rv = -1;
+    out[0] = '\0';
+    if (h)
+    {
+        register long long r10 __asm__("r10") = (long long)WIN_TITLE_MAX;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)240 /* SYS_WIN32_EXT_OP */), "D"((long long)5 /* WinGetText */),
+                           "S"((long long)(unsigned long long)h), "d"((long long)(unsigned long long)out), "r"(r10)
+                         : "memory");
+    }
+    if (rv < 0)
+    {
+        out[0] = '\0';
+        return 0;
+    }
+    if (rv >= WIN_TITLE_MAX)
+        rv = WIN_TITLE_MAX - 1;
+    out[rv] = '\0';
+    return (int)rv;
+}
+
 __declspec(dllexport) int GetWindowTextA(HANDLE h, char* buf, int len)
 {
     int cslot = user32_child_slot(h);
@@ -1555,9 +1770,18 @@ __declspec(dllexport) int GetWindowTextA(HANDLE h, char* buf, int len)
         buf[i] = '\0';
         return i;
     }
-    if (buf && len > 0)
-        buf[0] = 0;
-    return 0;
+    if (!buf || len <= 0)
+        return 0;
+    {
+        /* Top-level window: the compositor's title. */
+        char flat[WIN_TITLE_MAX];
+        const int n = user32_window_title(h, flat);
+        int i = 0;
+        for (; i < n && i < len - 1; ++i)
+            buf[i] = flat[i];
+        buf[i] = '\0';
+        return i;
+    }
 }
 __declspec(dllexport) int GetWindowTextW(HANDLE h, wchar_t16* buf, int len)
 {
@@ -1575,9 +1799,17 @@ __declspec(dllexport) int GetWindowTextW(HANDLE h, wchar_t16* buf, int len)
         buf[i] = 0;
         return i;
     }
-    if (buf && len > 0)
-        buf[0] = 0;
-    return 0;
+    if (!buf || len <= 0)
+        return 0;
+    {
+        char flat[WIN_TITLE_MAX];
+        const int n = user32_window_title(h, flat);
+        int i = 0;
+        for (; i < n && i < len - 1; ++i)
+            buf[i] = (wchar_t16)(unsigned char)flat[i];
+        buf[i] = 0;
+        return i;
+    }
 }
 __declspec(dllexport) HANDLE GetProcessWindowStation(void)
 {
@@ -1891,6 +2123,10 @@ static unsigned user32_strip_mnemonic(const char* src, char* dst, unsigned cap)
     return n;
 }
 
+static void user32_paint_button_ctrl(HANDLE top, const struct user32_child_ctrl* c, int x, int y, int w, int h,
+                                     const char* label, unsigned llen);
+static void user32_paint_edit_ctrl(HANDLE top, const struct user32_child_ctrl* c, int x, int y, int w, int h);
+
 static void user32_paint_one_child(HANDLE top_hwnd, const struct user32_child_ctrl* c, int x, int y, int cw, int ch)
 {
     int w = c->w;
@@ -1967,26 +2203,13 @@ static void user32_paint_one_child(HANDLE top_hwnd, const struct user32_child_ct
     }
     else if (c->kind == USER32_CHILD_KIND_BUTTON)
     {
-        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0x88, 0x90, 0x9E));
-        if (w > 2 && h > 2)
-            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xE2, 0xE6, 0xEC));
-        if (llen > 0)
-        {
-            int tx = x + (w - (int)llen * 8) / 2;
-            int ty = y + (h - 8) / 2;
-            if (tx < x + 3)
-                tx = x + 3;
-            user32_gdi_text_out(top_hwnd, tx, ty, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
-        }
+        /* Push button / check box / radio button / group box, with the
+         * focus cue, default-button border and check state. */
+        user32_paint_button_ctrl(top_hwnd, c, x, y, w, h, clean, llen);
     }
     else if (c->kind == USER32_CHILD_KIND_EDIT)
     {
-        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0x68, 0x72, 0x82));
-        if (w > 2 && h > 2)
-            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xFF, 0xFF, 0xFF));
-        if (llen > 0)
-            user32_gdi_text_out(top_hwnd, x + 4, y + (h > 10 ? (h - 8) / 2 : 2), clean, llen,
-                                USER32_RGB(0x18, 0x1A, 0x20));
+        user32_paint_edit_ctrl(top_hwnd, c, x, y, w, h);
     }
     else if (c->kind == USER32_CHILD_KIND_PROGRESS)
     {
@@ -2334,10 +2557,29 @@ __declspec(dllexport) int MessageBoxExW(HANDLE h, const wchar_t16* text, const w
  * on first use. EDIT gets a minimal text-echo proc. The rest are
  * stubs that create a window but don't paint.
  *
- * GAP: dialog units are approximated as du_x*2, du_y*2 (no font
- * metrics available). DS_SETFONT is accepted but the font data is
- * skipped. Tab navigation via IsDialogMessage handles WM_KEYDOWN
- * VK_TAB only; full keyboard mnemonics are not wired. */
+ * Dialog units convert through the system-font base units (8 x 16,
+ * what GetDialogBaseUnits reports): px_x = du_x * 8 / 4 and
+ * px_y = du_y * 16 / 8. MapDialogRect uses the same conversion.
+ * Alt+mnemonic ('&' in a label) activates the matching BUTTON-class
+ * control, both in IsDialogMessage and in the modal loop.
+ *
+ * DS_SETFONT: the template's font block (point size, face, and for
+ * DIALOGEX weight / italic / charset) is decoded, a logical font is
+ * created for it and handed to every control with WM_SETFONT, and the
+ * dialog gets its own base units (user32_dlg_font_core.h), which the
+ * layout and MapDialogRect(hDlg) use instead of the system-font ones.
+ * Text is still rasterized in the kernel's 8 x 8 window-text cell; the
+ * base units are floored to that cell so labels fit their controls.
+ * GAP: glyphs are not drawn in the requested face / size. Missing: a
+ * kernel text-out that honours the font selected into a window DC
+ * (sized glyph realization in the GDI font registry).
+ *
+ * Focus: child controls are userland-only handles, so user32 keeps the
+ * control focus itself (user32_dlg_focus_impl.h): SetFocus / GetFocus,
+ * WM_SETFOCUS / WM_KILLFOCUS, Tab / Shift+Tab over WS_TABSTOP, arrow
+ * keys inside a WS_GROUP group, the default push button (Enter,
+ * DM_GETDEFID / DM_SETDEFID), and mnemonics on buttons, STATIC labels
+ * and group boxes. */
 
 typedef long long INT_PTR;
 typedef INT_PTR(__stdcall* DLGPROC)(HANDLE, UINT, WPARAM, LPARAM);
@@ -2382,6 +2624,11 @@ struct dlg_state
     int ended;   /* set by EndDialog */
     UINT def_id; /* DM_SETDEFID / DM_GETDEFID */
     int in_use;
+    unsigned long long k_dlg_handle; /* kernel controls_dispatch modal dialog handle */
+    HANDLE hfont;                    /* DS_SETFONT font, owned by the dialog (0 = none) */
+    int base_x;                      /* per-dialog base units (0 = system font) */
+    int base_y;
+    int modal; /* the modal loop owns (and frees) this state */
 };
 static struct dlg_state s_dlg_states[4];
 
@@ -2395,6 +2642,11 @@ static struct dlg_state* dlg_state_alloc(void)
             s_dlg_states[i].ended = 0;
             s_dlg_states[i].result = 0;
             s_dlg_states[i].def_id = 0;
+            s_dlg_states[i].k_dlg_handle = 0ULL;
+            s_dlg_states[i].hfont = (HANDLE)0;
+            s_dlg_states[i].base_x = 0;
+            s_dlg_states[i].base_y = 0;
+            s_dlg_states[i].modal = 0;
             return &s_dlg_states[i];
         }
     }
@@ -2408,6 +2660,7 @@ static void dlg_state_free(struct dlg_state* s)
         s->in_use = 0;
         s->hwnd = (HANDLE)0;
         s->dlgproc = 0;
+        s->k_dlg_handle = 0ULL;
     }
 }
 
@@ -2488,6 +2741,8 @@ __declspec(dllexport) HANDLE BeginPaint(HANDLE hwnd, void* ps);
 __declspec(dllexport) BOOL EndPaint(HANDLE hwnd, const void* ps);
 __declspec(dllexport) HANDLE GetParent(HANDLE h);
 static int dlg_child_id_of(HANDLE hwnd);
+static int user32_button_hook(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l, LRESULT* out);
+static int user32_edit_hook(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l, LRESULT* out);
 
 /* SYS_GDI_TEXT_OUT = 66 — for painting control labels directly.
  * Same syscall TextOutA uses. */
@@ -2495,6 +2750,9 @@ static int dlg_child_id_of(HANDLE hwnd);
 
 static LRESULT __stdcall ButtonWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l)
 {
+    LRESULT hooked = 0;
+    if (user32_button_hook(hwnd, msg, w, l, &hooked))
+        return hooked;
     switch (msg)
     {
     case WM_SETTEXT:
@@ -2751,6 +3009,9 @@ static void edit_sync_store(HANDLE hwnd, const char* plain)
 
 static LRESULT __stdcall EditWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l)
 {
+    LRESULT hooked = 0;
+    if (user32_edit_hook(hwnd, msg, w, l, &hooked))
+        return hooked;
     switch (msg)
     {
     case WM_SETTEXT:
@@ -3080,16 +3341,23 @@ static const char* dlg_ordinal_to_class(unsigned short ord)
     }
 }
 
-/* Convert dialog units to pixels. Real Win32 uses the dialog font's
- * average character width/height; we approximate with a fixed 2x
- * multiplier (matches an 8px-wide, 16px-tall system font). */
-static int dlg_du_to_px_x(int du)
+#include "user32_dlg_core.h"
+
+/* The child-control focus model, the dialog manager's keyboard half
+ * and the DS_SETFONT helpers. Needs everything above (control table,
+ * dialog state, control window procedures). */
+#include "user32_dlg_focus_impl.h"
+
+/* Convert dialog units to pixels with the Win32 formula over the
+ * dialog's base units (the system-font ones unless the template has
+ * DS_SETFONT; see user32_dlg_core.h / user32_dlg_font_core.h). */
+static int dlg_du_to_px_x(int du, int base_x)
 {
-    return du * 2;
+    return user32_dlg_font_du_x(du, base_x);
 }
-static int dlg_du_to_px_y(int du)
+static int dlg_du_to_px_y(int du, int base_y)
 {
-    return du * 2;
+    return user32_dlg_font_du_y(du, base_y);
 }
 
 /* --- Core: create dialog from in-memory template ---
@@ -3167,20 +3435,22 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     char title[WIN_TITLE_MAX];
     off = dlg_read_wstr(tmpl, off, title, WIN_TITLE_MAX);
 
-    /* If DS_SETFONT (0x40) or DS_SHELLFONT (0x48), skip font header + face name. */
+    /* DS_SETFONT (0x40) / DS_SHELLFONT (0x48): decode the font block.
+     * The template arrives without a length, so the walk is bounded by
+     * its own terminator like every other field here. */
+    User32DlgFont dlg_font;
+    int base_x = USER32_DLG_BASE_UNIT_X;
+    int base_y = USER32_DLG_BASE_UNIT_Y;
+    dlg_font.present = 0;
     if (style & DS_SETFONT)
-    {
-        off += is_ex ? 6u : 2u; /* pointsize(2) [+ weight(2) + italic(1) + charset(1) for EX] */
-        while (dlg_read_word(tmpl, off) != 0)
-            off += 2;
-        off += 2; /* skip NUL terminator */
-    }
+        (void)user32_dlg_font_parse(tmpl, 0u, &off, is_ex, &dlg_font);
+    user32_dlg_font_units(&dlg_font, &base_x, &base_y);
 
     /* Convert dialog-unit geometry to pixels. */
-    int px_x = dlg_du_to_px_x(dlg_x);
-    int px_y = dlg_du_to_px_y(dlg_y);
-    int px_w = dlg_du_to_px_x(dlg_cx);
-    int px_h = dlg_du_to_px_y(dlg_cy);
+    int px_x = dlg_du_to_px_x(dlg_x, base_x);
+    int px_y = dlg_du_to_px_y(dlg_y, base_y);
+    int px_w = dlg_du_to_px_x(dlg_cx, base_x);
+    int px_h = dlg_du_to_px_y(dlg_cy, base_y);
 
     /* Reserve titlebar + border height so client controls fit inside the
      * compositor window without clipping at the bottom edge. */
@@ -3216,15 +3486,25 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     ds->hwnd = dlg_hwnd;
     ds->dlgproc = proc;
     ds->def_id = IDOK;
+    ds->modal = modal;
+    ds->base_x = base_x;
+    ds->base_y = base_y;
+    ds->hfont = user32_dlg_make_font(&dlg_font);
 
-    /* Store the DLGPROC as the WNDPROC so DispatchMessage routes
-     * to it. We wrap through DefDlgProc which calls the DLGPROC. */
-    /* Actually, store a pointer to DefDlgProcA as the wndproc, and
-     * keep the dlgproc in our side table. The DLGPROC has a
-     * different return convention (INT_PTR, nonzero = handled). */
-    /* For simplicity, install the DLGPROC directly as the WNDPROC.
-     * The dialog message dispatch in the modal loop and in
-     * IsDialogMessage calls the DLGPROC explicitly. */
+    /* The dialog window's WNDPROC calls the DLGPROC and falls back to
+     * DefDlgProc, so DispatchMessage / SendMessage on a dialog (a
+     * modeless one in the application's own pump, DM_GETDEFID, ...)
+     * reach it. The modal loop below still calls the DLGPROC directly
+     * for messages addressed to the dialog. */
+    {
+        long long wrv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(wrv)
+                         : "a"((long long)SYS_WIN_SET_LONG), "D"((long long)(unsigned long long)dlg_hwnd),
+                           "S"((long long)GWLP_WNDPROC), "d"((long long)(unsigned long long)user32_dialog_wndproc)
+                         : "memory");
+        (void)wrv;
+    }
 
     /* Parse and create child controls. */
     unsigned item_count = (cdit > DLG_CHILD_MAX) ? DLG_CHILD_MAX : cdit;
@@ -3304,10 +3584,10 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
         off += extra; /* skip extra data */
 
         /* Convert to pixels. */
-        int ipx = dlg_du_to_px_x(item_x);
-        int ipy = dlg_du_to_px_y(item_y);
-        int ipw = dlg_du_to_px_x(item_cx);
-        int iph = dlg_du_to_px_y(item_cy);
+        int ipx = dlg_du_to_px_x(item_x, base_x);
+        int ipy = dlg_du_to_px_y(item_y, base_y);
+        int ipw = dlg_du_to_px_x(item_cx, base_x);
+        int iph = dlg_du_to_px_y(item_cy, base_y);
 
         /* Create the child control. */
         DWORD child_style = item_style | WS_CHILD | WS_VISIBLE;
@@ -3325,124 +3605,115 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
         }
     }
 
-    /* Show the dialog. */
-    ShowWindow(dlg_hwnd, 1 /* SW_SHOW */);
+    /* The template's BS_DEFPUSHBUTTON is the initial default button
+     * (IDOK when it has none); every control gets the dialog font. */
+    ds->def_id = user32_dlg_initial_def_id(dlg_hwnd);
+    user32_dlg_apply_font(dlg_hwnd, ds->hfont);
 
-    /* Send WM_INITDIALOG to the DLGPROC. */
-    if (proc)
+    /* Sync modal dialog control model into kernel controls_dispatch (best-effort). */
+    if (modal)
     {
-        HANDLE first_child = dlg_child_find(dlg_hwnd, (int)IDOK);
-        if (!first_child)
-            first_child = dlg_hwnd;
-        proc(dlg_hwnd, WM_INITDIALOG, (WPARAM)(unsigned long long)first_child, initParam);
-    }
-
-    /* Paint dialog client surface + child controls directly onto dlg_hwnd so
-     * dialogs render crisply with STATIC labels, EDIT boxes, checkboxes, and
-     * BUTTONs. */
-    {
-        user32_gdi_fill_rect(dlg_hwnd, 0, 0, px_w, px_h, USER32_RGB(0xF0, 0xF2, 0xF5));
-        for (int ci = 0; ci < USER32_CHILD_MAX; ++ci)
+        struct user32_win_controls_dlg_ctrl wctrls[DLG_CHILD_MAX];
+        unsigned int wcount = 0u;
+        for (int ci = 0; ci < USER32_CHILD_MAX && wcount < DLG_CHILD_MAX; ++ci)
         {
             const struct user32_child_ctrl* c = &s_child_ctrls[ci];
-            if (!c->in_use || !c->visible || c->parent != dlg_hwnd)
+            if (!c->in_use || c->parent != dlg_hwnd)
                 continue;
-            /* Strip single Win32 '&' accelerator mnemonics (preserve '&&'). */
-            char clean[DLG_TEXT_MAX];
-            unsigned llen = 0;
-            for (unsigned si = 0; c->text[si] && llen + 1 < DLG_TEXT_MAX; ++si)
-            {
-                if (c->text[si] == '&' && c->text[si + 1] != '\0')
-                {
-                    if (c->text[si + 1] == '&')
-                    {
-                        clean[llen++] = '&';
-                        ++si;
-                    }
-                    continue;
-                }
-                clean[llen++] = c->text[si];
-            }
-            clean[llen] = '\0';
+            struct user32_win_controls_dlg_ctrl* wc = &wctrls[wcount];
+            user32_zero_mem(wc, (unsigned int)sizeof(*wc));
+            wc->ctrl_id = (unsigned int)c->ctrl_id;
+            wc->x = c->x;
+            wc->y = c->y;
+            wc->w = c->w;
+            wc->h = c->h;
+            wc->list_selected = -1;
+            wc->flags = WIN_CTRL_DLG_FLAG_VISIBLE | WIN_CTRL_DLG_FLAG_ENABLED;
+            if (c->style & 0x00010000u /* WS_TABSTOP */)
+                wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+            if (c->style & 0x00020000u /* WS_GROUP */)
+                wc->flags |= WIN_CTRL_DLG_FLAG_GROUP;
             if (c->kind == USER32_CHILD_KIND_BUTTON)
             {
-                DWORD btn_type = c->style & 0x0Fu;
-                if (btn_type == 2u || btn_type == 3u) /* BS_CHECKBOX / BS_AUTOCHECKBOX */
+                DWORD btype = c->style & 0x0Fu;
+                if (btype == 2u || btype == 3u)
                 {
-                    int box_y = c->y + (c->h > 14 ? (c->h - 12) / 2 : 0);
-                    user32_gdi_fill_rect(dlg_hwnd, c->x, box_y, 12, 12, USER32_RGB(0x68, 0x72, 0x82));
-                    user32_gdi_fill_rect(dlg_hwnd, c->x + 1, box_y + 1, 10, 10, USER32_RGB(0xFF, 0xFF, 0xFF));
-                    if (llen > 0)
-                        user32_gdi_text_out(dlg_hwnd, c->x + 18, c->y + (c->h > 10 ? (c->h - 8) / 2 : 2), clean, llen,
-                                            USER32_RGB(0x18, 0x1A, 0x20));
+                    wc->kind = WIN_CTRL_DLG_KIND_CHECKBOX;
+                    wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+                }
+                else if (btype == 4u || btype == 9u)
+                {
+                    wc->kind = WIN_CTRL_DLG_KIND_RADIO;
+                    wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
                 }
                 else
                 {
-                    int is_def = (c->ctrl_id == IDOK) ? 1 : 0;
-                    unsigned fill = is_def ? USER32_RGB(0x20, 0x56, 0xC8) : USER32_RGB(0xE2, 0xE6, 0xEC);
-                    unsigned fg = is_def ? USER32_RGB(0xFF, 0xFF, 0xFF) : USER32_RGB(0x18, 0x1A, 0x20);
-                    user32_gdi_fill_rect(dlg_hwnd, c->x - 1, c->y - 1, c->w + 2, c->h + 2,
-                                         USER32_RGB(0x88, 0x90, 0x9E));
-                    user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, fill);
-                    if (llen > 0)
-                    {
-                        int tx = c->x + (c->w - (int)llen * 8) / 2;
-                        int ty = c->y + (c->h - 8) / 2;
-                        if (tx < c->x + 3)
-                            tx = c->x + 3;
-                        user32_gdi_text_out(dlg_hwnd, tx, ty, clean, llen, fg);
-                    }
+                    wc->kind = WIN_CTRL_DLG_KIND_BUTTON;
+                    wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
+                    if (btype == 1u /* BS_DEFPUSHBUTTON */ || c->ctrl_id == IDOK)
+                        wc->flags |= WIN_CTRL_DLG_FLAG_DEFAULT;
                 }
             }
             else if (c->kind == USER32_CHILD_KIND_EDIT)
             {
-                user32_gdi_fill_rect(dlg_hwnd, c->x - 1, c->y - 1, c->w + 2, c->h + 2, USER32_RGB(0x68, 0x72, 0x82));
-                user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, USER32_RGB(0xFF, 0xFF, 0xFF));
-                if (llen > 0)
-                {
-                    if (c->h > 28)
-                    {
-                        int cols = (c->w - 8) / 8;
-                        if (cols < 8)
-                            cols = 8;
-                        unsigned start = 0;
-                        int ry = c->y + 4;
-                        while (start < llen && ry + 10 <= c->y + c->h)
-                        {
-                            while (start < llen && clean[start] == '\n')
-                            {
-                                ++start;
-                                ry += 12;
-                            }
-                            if (start >= llen || ry + 10 > c->y + c->h)
-                                break;
-                            unsigned end = start;
-                            while (end < llen && clean[end] != '\n' && (int)(end - start) < cols)
-                                ++end;
-                            user32_gdi_text_out(dlg_hwnd, c->x + 4, ry, clean + start, end - start,
-                                                USER32_RGB(0x18, 0x1A, 0x20));
-                            ry += 12;
-                            start = (end < llen && clean[end] == '\n') ? (end + 1) : end;
-                        }
-                    }
-                    else
-                    {
-                        user32_gdi_text_out(dlg_hwnd, c->x + 4, c->y + (c->h > 10 ? (c->h - 8) / 2 : 2), clean, llen,
-                                            USER32_RGB(0x18, 0x1A, 0x20));
-                    }
-                }
+                wc->kind = WIN_CTRL_DLG_KIND_EDIT;
+                wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
             }
-            else if (c->kind == USER32_CHILD_KIND_PROGRESS)
+            else if (c->kind == USER32_CHILD_KIND_LISTVIEW || c->kind == USER32_CHILD_KIND_COMBO)
             {
-                user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, USER32_RGB(0xD8, 0xDC, 0xE2));
-                if (c->w > 8 && c->h > 4)
-                    user32_gdi_fill_rect(dlg_hwnd, c->x + 2, c->y + 2, c->w / 3, c->h - 4,
-                                         USER32_RGB(0x20, 0x56, 0xC8));
+                wc->kind = WIN_CTRL_DLG_KIND_LISTBOX;
+                wc->flags |= WIN_CTRL_DLG_FLAG_TABSTOP;
             }
-            else if (llen > 0)
+            else
             {
-                user32_gdi_text_out(dlg_hwnd, c->x, c->y + 2, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
+                wc->kind = WIN_CTRL_DLG_KIND_LABEL;
             }
+            unsigned int ti = 0u;
+            for (; ti + 1u < 24u && c->text[ti] != '\0'; ++ti)
+                wc->text[ti] = c->text[ti];
+            wc->text[ti] = '\0';
+            ++wcount;
+        }
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        /* The kernel only accepts compositor windows: a child-control
+         * parent is replaced by the top-level window that owns it. */
+        HANDLE k_parent = user32_toplevel_owner(hParent);
+        creq.hwnd = (unsigned long long)(k_parent ? k_parent : dlg_hwnd);
+        creq.handle = (unsigned long long)dlg_hwnd;
+        creq.aux_handle = (wcount > 0u) ? (unsigned long long)&wctrls[0] : 0ULL;
+        creq.msg_max = wcount;
+        creq.item_id = ds->def_id;
+        creq.lparam = (unsigned long long)initParam;
+        if (user32_controls_syscall(WIN_CTRL_OP_BEGIN_MODAL_DIALOG, &creq) == 0LL)
+            ds->k_dlg_handle = creq.out_handle;
+    }
+
+    /* Show the dialog. */
+    ShowWindow(dlg_hwnd, 1 /* SW_SHOW */);
+
+    /* Send WM_INITDIALOG to the DLGPROC. wParam is the control that
+     * will get the default focus: the first visible, enabled
+     * WS_TABSTOP control. The DLGPROC returns TRUE to accept that, or
+     * FALSE after setting the focus itself. */
+    {
+        HANDLE first_child = user32_dlg_initial_focus(dlg_hwnd);
+        INT_PTR want_default_focus = 1;
+        if (proc)
+            want_default_focus = proc(dlg_hwnd, WM_INITDIALOG, (WPARAM)(unsigned long long)first_child, initParam);
+
+        /* Paint the dialog surface and its controls (the DLGPROC may
+         * have changed texts, check states and visibility). */
+        user32_paint_window_chrome(dlg_hwnd, 1);
+
+        if (want_default_focus && first_child != (HANDLE)0 && !ds->ended)
+        {
+            const int fslot = user32_child_slot(first_child);
+            if (fslot >= 0 && s_child_ctrls[fslot].kind == USER32_CHILD_KIND_EDIT)
+                s_child_ctrls[fslot].edit_caret =
+                    user32_edit_len(s_child_ctrls[fslot].text, (unsigned)sizeof(s_child_ctrls[fslot].text));
+            (void)user32_set_focus_impl(first_child);
         }
     }
 
@@ -3469,7 +3740,12 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
 
         /* Route the message. If it targets the dialog, call the
          * DLGPROC. Otherwise dispatch normally. */
+        user32_route_input(&msg);
         HANDLE target = msg.hwnd;
+        /* Dialog keyboard interface: Tab / Shift+Tab, arrows within a
+         * group, Enter (default button), Escape, Alt+mnemonic. */
+        if (user32_dlg_owns(dlg_hwnd, target) && user32_dlg_handle_key(dlg_hwnd, ds, &msg))
+            continue;
         if (target == dlg_hwnd && proc)
         {
             INT_PTR handled = proc(dlg_hwnd, msg.message, msg.wParam, msg.lParam);
@@ -3495,8 +3771,20 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     }
 
     INT_PTR result = ds->result;
+    /* Clean up kernel dialog slot if loop exited without EndDialog. */
+    if (ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.x = (int)result;
+        (void)user32_controls_syscall(WIN_CTRL_OP_END_DIALOG, &creq);
+        ds->k_dlg_handle = 0ULL;
+    }
     /* Clean up. */
     dlg_children_cleanup(dlg_hwnd);
+    user32_dlg_release(ds);
     dlg_state_free(ds);
     DestroyWindow(dlg_hwnd);
 
@@ -3560,6 +3848,16 @@ __declspec(dllexport) BOOL EndDialog(HANDLE hDlg, INT_PTR nResult)
         return 0;
     ds->result = nResult;
     ds->ended = 1;
+    if (ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.x = (int)nResult;
+        (void)user32_controls_syscall(WIN_CTRL_OP_END_DIALOG, &creq);
+        ds->k_dlg_handle = 0ULL;
+    }
     /* Post WM_CLOSE to break the modal pump the next iteration. */
     PostMessageA(hDlg, WM_CLOSE, 0, 0);
     return 1;
@@ -3609,9 +3907,11 @@ __declspec(dllexport) HANDLE CreateDialogW(HANDLE hInst, const wchar_t16* lpTemp
 }
 
 /* --- IsDialogMessage ---
- * For modeless dialogs in the caller's message pump. Handles tab
- * navigation (VK_TAB) and Enter/Escape shortcuts. Returns TRUE
- * if the message was consumed (caller should NOT dispatch it). */
+ * For modeless dialogs in the caller's message pump: the dialog
+ * keyboard interface (Tab / Shift+Tab, arrow keys within a group,
+ * Enter = default push button, Escape = IDCANCEL, Alt+mnemonic) for a
+ * message addressed to hDlg or one of its controls. Returns TRUE if
+ * the message was consumed (the caller must NOT dispatch it). */
 __declspec(dllexport) BOOL IsDialogMessageA(HANDLE hDlg, void* lpMsg)
 {
     if (!hDlg || !lpMsg)
@@ -3620,29 +3920,9 @@ __declspec(dllexport) BOOL IsDialogMessageA(HANDLE hDlg, void* lpMsg)
     struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
     if (!ds || !ds->dlgproc)
         return 0;
-
-    if (m->message == WM_KEYDOWN)
-    {
-        if (m->wParam == VK_TAB)
-        {
-            /* Tab navigation — cycle focus among children. */
-            ds->dlgproc(hDlg, WM_NEXTDLGCTL, 0, 0);
-            return 1;
-        }
-        if (m->wParam == VK_RETURN)
-        {
-            /* Enter = click the default button (IDOK). */
-            ds->dlgproc(hDlg, WM_COMMAND, (WPARAM)ds->def_id, 0);
-            return 1;
-        }
-        if (m->wParam == VK_ESCAPE)
-        {
-            /* Escape = IDCANCEL. */
-            ds->dlgproc(hDlg, WM_COMMAND, (WPARAM)IDCANCEL, 0);
-            return 1;
-        }
-    }
-    return 0;
+    if (!user32_dlg_owns(hDlg, m->hwnd))
+        return 0;
+    return user32_dlg_handle_key(hDlg, ds, m) ? 1 : 0;
 }
 __declspec(dllexport) BOOL IsDialogMessageW(HANDLE hDlg, void* lpMsg)
 {
@@ -3780,11 +4060,22 @@ __declspec(dllexport) LRESULT DefDlgProcA(HANDLE hDlg, UINT msg, WPARAM w, LPARA
     {
     case DM_SETDEFID:
         if (ds)
+        {
             ds->def_id = (UINT)w;
+            user32_child_repaint_pushes(hDlg); /* the default border moves */
+        }
         return 1;
     case DM_GETDEFID:
-        if (ds)
-            return (LRESULT)(0x0001u << 16 | (ds->def_id & 0xFFFF)); /* DC_HASDEFID | id */
+        if (ds && ds->def_id != 0u)
+            return (LRESULT)((USER32_NAV_DC_HASDEFID << 16) | (ds->def_id & 0xFFFFu));
+        return 0;
+    case WM_NEXTDLGCTL:
+        /* lParam low word set: wParam is the control to focus;
+         * otherwise wParam != 0 means "previous tab stop". */
+        if (((unsigned long long)l & 0xFFFFu) != 0u)
+            (void)user32_set_focus_impl((HANDLE)(unsigned long long)w);
+        else
+            user32_dlg_next_tab(hDlg, w != 0);
         return 0;
     case WM_CLOSE:
         EndDialog(hDlg, 0);
@@ -3890,6 +4181,49 @@ static HANDLE user32_load_accel(HANDLE h, const DUET_RES_KEY* name);
 __declspec(dllexport) HANDLE LoadAcceleratorsA(HANDLE h, const char* name);
 __declspec(dllexport) HANDLE LoadAcceleratorsW(HANDLE h, const wchar_t16* name);
 
+static HANDLE user32_upload_bgra_bitmap(unsigned int bw, unsigned int bh, const unsigned char* bgra)
+{
+    long long bmp_handle;
+    asm volatile("syscall"
+                 : "=a"(bmp_handle)
+                 : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP), "D"((long long)0), /* hdc — 0 for screen-compat */
+                   "S"((long long)bw), "d"((long long)bh)
+                 : "memory", "rcx", "r11");
+    if (bmp_handle == 0)
+        return (HANDLE)0;
+    {
+        /* SYS_GDI_SET_DIBITS: r10 = height, NEGATIVE for the top-down
+         * rows every caller here decodes; r9 = byte count covering the
+         * whole image (a short claim makes the kernel read nothing).
+         * A refused upload releases the bitmap rather than handing
+         * back a blank one. Mirrors user32_32_upload_bgra. */
+        long long set_r;
+        register long long r10 asm("r10") = -(long long)bh;
+        register long long r8 asm("r8") = (long long)32;
+        register long long r9 asm("r9") = (long long)((unsigned long long)bw * (unsigned long long)bh * 4ull);
+        asm volatile("syscall"
+                     : "=a"(set_r)
+                     : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_handle),
+                       "S"((long long)(unsigned long long)bgra), "d"((long long)bw), "r"(r10), "r"(r8), "r"(r9)
+                     : "memory", "rcx", "r11");
+        if (set_r == 0)
+        {
+            long long del_r;
+            asm volatile("syscall"
+                         : "=a"(del_r)
+                         : "a"((long long)SYS_GDI_DELETE_OBJECT), "D"((long long)(unsigned long long)bmp_handle)
+                         : "memory", "rcx", "r11");
+            (void)del_r;
+            return (HANDLE)0;
+        }
+    }
+    return (HANDLE)(unsigned long long)bmp_handle;
+}
+
+/* Shared static BGRA scratch buffer for RT_BITMAP and .bmp file decodes
+ * (bounded to 256x256 = 256 KiB BSS). */
+static unsigned char g_user32_bmp_bgra[256 * 256 * 4];
+
 /* LoadBitmap — decode RT_BITMAP from the module's .rsrc into BGRA and
  * create a GDI bitmap. NULL on any failure: Win32 has no system-bitmap
  * fallback the way LoadIcon/LoadCursor have system shapes, so failing
@@ -3907,43 +4241,12 @@ static HANDLE user32_load_bitmap_impl(HANDLE h, const DUET_RES_KEY* name)
             return (HANDLE)0;
         if (!duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
             return (HANDLE)0;
-        /* GAP: bitmaps larger than 128x128 rejected (static decode
-         * buffer, 64 KiB) — revisit when a caller ships bigger art. */
-        if (bw == 0 || bh == 0 || bw > 128 || bh > 128)
+        if (bw == 0 || bh == 0 || bw > 256u || bh > 256u)
             return (HANDLE)0;
-        {
-            static unsigned char bgra[128 * 128 * 4];
-            if (!duet_res_decode_bitmap_key(&view, name, bgra, 128 * 128, (unsigned int*)0, (unsigned int*)0))
-                return (HANDLE)0;
-            /* Create a GDI bitmap and upload the decoded pixels — the
-             * same two syscalls user32_load_icon_impl uses. */
-            {
-                long long bmp_handle;
-                asm volatile("syscall"
-                             : "=a"(bmp_handle)
-                             : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP),
-                               "D"((long long)0), /* hdc — 0 for screen-compat */
-                               "S"((long long)bw), "d"((long long)bh)
-                             : "memory", "rcx", "r11");
-                if (bmp_handle == 0)
-                    return (HANDLE)0;
-                {
-                    long long set_r;
-                    unsigned long long stride = (unsigned long long)(bw * 4);
-                    register long long r10 asm("r10") = (long long)bh;
-                    register long long r8 asm("r8") = (long long)32;
-                    register long long r9 asm("r9") = (long long)stride;
-                    asm volatile("syscall"
-                                 : "=a"(set_r)
-                                 : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_handle),
-                                   "S"((long long)(unsigned long long)bgra), "d"((long long)bw), "r"(r10), "r"(r8),
-                                   "r"(r9)
-                                 : "memory", "rcx", "r11");
-                    (void)set_r;
-                }
-                return (HANDLE)(unsigned long long)bmp_handle;
-            }
-        }
+        if (!duet_res_decode_bitmap_key(&view, name, g_user32_bmp_bgra, 256u * 256u, (unsigned int*)0,
+                                        (unsigned int*)0))
+            return (HANDLE)0;
+        return user32_upload_bgra_bitmap(bw, bh, g_user32_bmp_bgra);
     }
 }
 
@@ -3962,7 +4265,8 @@ __declspec(dllexport) HANDLE LoadBitmapW(HANDLE h, const wchar_t16* name)
  * HCURSOR so a subsequent SetCursor can decode which shape was requested.
  * For a PE hInstance, decode RT_GROUP_CURSOR from .rsrc and register via
  * SYS_GDI_CREATE_CURSOR_RGBA. */
-static HANDLE user32_load_cursor_impl(HANDLE h, const DUET_RES_KEY* name)
+static HANDLE user32_load_cursor_impl_sized(HANDLE h, const DUET_RES_KEY* name, unsigned int want_w,
+                                            unsigned int want_h)
 {
     /* System cursor (hInstance == NULL) — return the IDC_* sentinel. A
      * string name has no system shape, so it falls back to IDC_ARROW. */
@@ -3981,14 +4285,13 @@ static HANDLE user32_load_cursor_impl(HANDLE h, const DUET_RES_KEY* name)
         unsigned int cw = 0, ch = 0;
         if (!user32_string_view(h, &view))
             return (HANDLE)(unsigned long long)IDC_ARROW;
-        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, want_w, want_h, &cursor_id, &cw, &ch))
             return (HANDLE)(unsigned long long)IDC_ARROW;
         if (cw == 0 || ch == 0 || cw > 256 || ch > 256)
             return (HANDLE)(unsigned long long)IDC_ARROW;
         {
-            /* Decode the RT_CURSOR body to BGRA pixels on the stack.
-             * Max 256*256*4 = 256KB — within PE stack limits. For large
-             * cursors, cap at 64x64 to keep stack usage sane. */
+            /* Decode the RT_CURSOR body to BGRA pixels. Cap at 64x64 to keep
+             * cursor upload bounded. */
             unsigned int use_w = cw > 64 ? 64 : cw;
             unsigned int use_h = ch > 64 ? 64 : ch;
             static unsigned char bgra[64 * 64 * 4];
@@ -4019,19 +4322,19 @@ __declspec(dllexport) HANDLE LoadCursorA(HANDLE h, const char* name)
 {
     wchar_t16 wide[USER32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_res_key_from_ansi(name, wide, USER32_RES_NAME_MAX + 1u);
-    return user32_load_cursor_impl(h, &key);
+    return user32_load_cursor_impl_sized(h, &key, 32u, 32u);
 }
 __declspec(dllexport) HANDLE LoadCursorW(HANDLE h, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_res_key_from_wide(name);
-    return user32_load_cursor_impl(h, &key);
+    return user32_load_cursor_impl_sized(h, &key, 32u, 32u);
 }
 
 /* LoadIcon — for NULL hInstance, return a non-NULL sentinel (system icon).
  * For a PE hInstance, decode RT_GROUP_ICON from .rsrc into a GDI bitmap
  * (SYS_GDI_CREATE_COMPAT_BITMAP + SYS_GDI_SET_DIBITS) and return that
  * as the HICON. */
-static HANDLE user32_load_icon_impl(HANDLE h, const DUET_RES_KEY* name)
+static HANDLE user32_load_icon_impl_sized(HANDLE h, const DUET_RES_KEY* name, unsigned int want_w, unsigned int want_h)
 {
     /* System icon (hInstance == NULL) — return sentinel. */
     if (h == (HANDLE)0)
@@ -4045,7 +4348,7 @@ static HANDLE user32_load_icon_impl(HANDLE h, const DUET_RES_KEY* name)
         unsigned int iw = 0, ih = 0;
         if (!user32_string_view(h, &view))
             return (HANDLE)1;
-        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, want_w, want_h, &icon_id, &iw, &ih))
             return (HANDLE)1;
         if (iw == 0 || ih == 0 || iw > 64 || ih > 64)
             return (HANDLE)1;
@@ -4054,36 +4357,8 @@ static HANDLE user32_load_icon_impl(HANDLE h, const DUET_RES_KEY* name)
             if (!duet_res_decode_icon(&view, DUET_RES_TYPE_ICON, icon_id, iw, ih, bgra, 64 * 64, (unsigned int*)0,
                                       (unsigned int*)0))
                 return (HANDLE)1;
-            /* Create a GDI bitmap and upload the decoded pixels. */
-            {
-                long long bmp_h;
-                asm volatile("syscall"
-                             : "=a"(bmp_h)
-                             : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP),
-                               "D"((long long)0), /* hdc — 0 for screen-compat */
-                               "S"((long long)iw), "d"((long long)ih)
-                             : "memory", "rcx", "r11");
-                if (bmp_h == 0)
-                    return (HANDLE)1;
-                /* Upload BGRA pixels via SYS_GDI_SET_DIBITS. The kernel
-                 * expects: rdi=bitmap_handle, rsi=pixels, rdx=width,
-                 * r10=height, r8=bpp(32), r9=stride. */
-                {
-                    long long set_r;
-                    unsigned long long stride = (unsigned long long)(iw * 4);
-                    register long long r10 asm("r10") = (long long)ih;
-                    register long long r8 asm("r8") = (long long)32;
-                    register long long r9 asm("r9") = (long long)stride;
-                    asm volatile("syscall"
-                                 : "=a"(set_r)
-                                 : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_h),
-                                   "S"((long long)(unsigned long long)bgra), "d"((long long)iw), "r"(r10), "r"(r8),
-                                   "r"(r9)
-                                 : "memory", "rcx", "r11");
-                    (void)set_r;
-                }
-                return (HANDLE)(unsigned long long)bmp_h;
-            }
+            HANDLE bmp_h = user32_upload_bgra_bitmap(iw, ih, bgra);
+            return bmp_h != (HANDLE)0 ? bmp_h : (HANDLE)1;
         }
     }
 }
@@ -4092,44 +4367,256 @@ __declspec(dllexport) HANDLE LoadIconA(HANDLE h, const char* name)
 {
     wchar_t16 wide[USER32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_res_key_from_ansi(name, wide, USER32_RES_NAME_MAX + 1u);
-    return user32_load_icon_impl(h, &key);
+    return user32_load_icon_impl_sized(h, &key, 32u, 32u);
 }
 __declspec(dllexport) HANDLE LoadIconW(HANDLE h, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_res_key_from_wide(name);
-    return user32_load_icon_impl(h, &key);
+    return user32_load_icon_impl_sized(h, &key, 32u, 32u);
 }
 
-/* LoadImage — unified loader. Dispatches by type. */
+/* LoadImage — unified loader supporting LR_DEFAULTSIZE, LR_SHARED cache,
+ * and bounded LR_LOADFROMFILE .bmp loading. */
 #define IMAGE_BITMAP 0
 #define IMAGE_ICON 1
 #define IMAGE_CURSOR 2
+#define LR_LOADFROMFILE 0x0010u
+#define LR_DEFAULTSIZE 0x0040u
+#define LR_SHARED 0x8000u
+
+static long long user32_file_open(const char* path, long long len);
+static long long user32_file_read(long long h, void* buf, long long len);
+static void user32_file_close(long long h);
+#endif /* !DUETOS_USER32_BMP_DECODE_ONLY */
+
+static unsigned short user32_rd_u16(const unsigned char* p)
+{
+    return (unsigned short)((unsigned short)p[0] | ((unsigned short)p[1] << 8));
+}
+
+static unsigned int user32_rd_u32(const unsigned char* p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* Pure bounded 24-bpp / 32-bpp BI_RGB .bmp buffer decoder (max 256x256).
+ * Guards bi_h against INT_MIN before negation and widens 14ULL + bi_size
+ * so crafted headers cannot trigger signed-overflow UB or u32 wraparound. */
+static int user32_decode_bmp_buffer(const unsigned char* bmp, unsigned long long total, unsigned char* out_bgra,
+                                    unsigned int* out_w, unsigned int* out_h)
+{
+    if (bmp == (const unsigned char*)0 || out_bgra == (unsigned char*)0 || out_w == (unsigned int*)0 ||
+        out_h == (unsigned int*)0)
+        return 0;
+    if (total < 54ULL || bmp[0] != 'B' || bmp[1] != 'M')
+        return 0;
+    const unsigned int off_bits = user32_rd_u32(bmp + 10);
+    const unsigned int bi_size = user32_rd_u32(bmp + 14);
+    const int bi_w = (int)user32_rd_u32(bmp + 18);
+    const int bi_h = (int)user32_rd_u32(bmp + 22);
+    const unsigned short bi_bpp = user32_rd_u16(bmp + 28);
+    const unsigned int bi_comp = user32_rd_u32(bmp + 30);
+
+    if (bi_size < 40u || bi_comp != 0u || (bi_bpp != 24u && bi_bpp != 32u))
+        return 0;
+    if (bi_w <= 0 || bi_w > 256 || bi_h == 0 || bi_h < -256 || bi_h > 256)
+        return 0;
+    const int top_down = (bi_h < 0) ? 1 : 0;
+    const unsigned int bw = (unsigned int)bi_w;
+    const unsigned int bh = (unsigned int)(top_down ? -bi_h : bi_h);
+
+    const unsigned int src_stride = ((bw * (unsigned int)bi_bpp + 31u) / 32u) * 4u;
+    const unsigned long long min_off = 14ULL + (unsigned long long)bi_size;
+    const unsigned long long need =
+        (unsigned long long)off_bits + (unsigned long long)src_stride * (unsigned long long)bh;
+    if ((unsigned long long)off_bits < min_off || need > total)
+        return 0;
+
+    for (unsigned int y = 0; y < bh; ++y)
+    {
+        const unsigned int src_y = top_down ? y : (bh - 1u - y);
+        const unsigned char* src_row = bmp + off_bits + (unsigned long long)src_y * src_stride;
+        unsigned char* dst_row = out_bgra + (unsigned long long)y * bw * 4u;
+        if (bi_bpp == 24u)
+        {
+            for (unsigned int x = 0; x < bw; ++x)
+            {
+                dst_row[x * 4u + 0u] = src_row[x * 3u + 0u];
+                dst_row[x * 4u + 1u] = src_row[x * 3u + 1u];
+                dst_row[x * 4u + 2u] = src_row[x * 3u + 2u];
+                dst_row[x * 4u + 3u] = 0xFFu;
+            }
+        }
+        else
+        {
+            for (unsigned int x = 0; x < bw * 4u; ++x)
+                dst_row[x] = src_row[x];
+        }
+    }
+    *out_w = bw;
+    *out_h = bh;
+    return 1;
+}
+
+#ifndef DUETOS_USER32_BMP_DECODE_ONLY
+/* Decode a bounded 24-bpp or 32-bpp BI_RGB Windows .bmp file into a GDI
+ * bitmap handle. Caps at 256 KiB file size and 256x256 dimensions. */
+static HANDLE user32_load_bitmap_file_a(const char* path)
+{
+    if (path == (const char*)0 || (unsigned long long)path <= 0xFFFFu)
+        return (HANDLE)0;
+    long long plen = 0;
+    while (plen < 260 && path[plen] != 0)
+        ++plen;
+    if (plen <= 0)
+        return (HANDLE)0;
+    long long fd = user32_file_open(path, plen);
+    if (fd < 0)
+        return (HANDLE)0;
+
+    static unsigned char s_bmp_file[262144];
+    long long total = 0;
+    while (total < (long long)sizeof(s_bmp_file))
+    {
+        long long got = user32_file_read(fd, s_bmp_file + total, (long long)sizeof(s_bmp_file) - total);
+        if (got <= 0)
+            break;
+        total += got;
+    }
+    user32_file_close(fd);
+
+    unsigned int bw = 0;
+    unsigned int bh = 0;
+    if (total <= 0 || !user32_decode_bmp_buffer(s_bmp_file, (unsigned long long)total, g_user32_bmp_bgra, &bw, &bh))
+        return (HANDLE)0;
+    return user32_upload_bgra_bitmap(bw, bh, g_user32_bmp_bgra);
+}
+
+#define USER32_LR_SHARED_CAP 16
+typedef struct
+{
+    int used;
+    HANDLE hinst;
+    UINT type;
+    unsigned int want_w;
+    unsigned int want_h;
+    int by_name;
+    unsigned int id;
+    wchar_t16 name[USER32_RES_NAME_MAX + 1u];
+    HANDLE handle;
+} USER32_LR_SHARED_ENTRY;
+
+static USER32_LR_SHARED_ENTRY g_lr_shared_cache[USER32_LR_SHARED_CAP];
+static unsigned int g_lr_shared_next = 0;
+
+static int user32_lr_key_eq(const USER32_LR_SHARED_ENTRY* e, HANDLE h, UINT t, unsigned int want_w, unsigned int want_h,
+                            const DUET_RES_KEY* key)
+{
+    if (!e->used || e->hinst != h || e->type != t || e->want_w != want_w || e->want_h != want_h ||
+        e->by_name != key->by_name)
+        return 0;
+    if (!key->by_name)
+        return e->id == key->id;
+    for (unsigned int i = 0; i <= USER32_RES_NAME_MAX; ++i)
+    {
+        wchar_t16 a = e->name[i];
+        wchar_t16 b = key->name[i];
+        if (a >= 'a' && a <= 'z')
+            a = (wchar_t16)(a - ('a' - 'A'));
+        if (b >= 'a' && b <= 'z')
+            b = (wchar_t16)(b - ('a' - 'A'));
+        if (a != b)
+            return 0;
+        if (a == 0)
+            return 1;
+    }
+    return 1;
+}
+
+static HANDLE user32_load_image_key(HANDLE h, const DUET_RES_KEY* key, UINT t, int w, int ht, UINT flags)
+{
+    /* When LR_DEFAULTSIZE is set or caller passes 0, default to SM_CXICON (32x32). */
+    const unsigned int want_w = (w > 0) ? (unsigned int)w : ((flags & LR_DEFAULTSIZE) ? 32u : 0u);
+    const unsigned int want_h = (ht > 0) ? (unsigned int)ht : ((flags & LR_DEFAULTSIZE) ? 32u : 0u);
+    const unsigned int pick_w = (want_w > 0u) ? want_w : 32u;
+    const unsigned int pick_h = (want_h > 0u) ? want_h : 32u;
+    if ((flags & LR_SHARED) != 0u)
+    {
+        for (unsigned int i = 0; i < USER32_LR_SHARED_CAP; ++i)
+        {
+            if (user32_lr_key_eq(&g_lr_shared_cache[i], h, t, pick_w, pick_h, key))
+                return g_lr_shared_cache[i].handle;
+        }
+    }
+
+    HANDLE res = (HANDLE)0;
+    if (t == IMAGE_ICON)
+        res = user32_load_icon_impl_sized(h, key, pick_w, pick_h);
+    else if (t == IMAGE_CURSOR)
+        res = user32_load_cursor_impl_sized(h, key, pick_w, pick_h);
+    else
+        res = user32_load_bitmap_impl(h, key);
+
+    if ((flags & LR_SHARED) != 0u && res != (HANDLE)0)
+    {
+        USER32_LR_SHARED_ENTRY* slot = &g_lr_shared_cache[g_lr_shared_next % USER32_LR_SHARED_CAP];
+        ++g_lr_shared_next;
+        slot->used = 1;
+        slot->hinst = h;
+        slot->type = t;
+        slot->want_w = pick_w;
+        slot->want_h = pick_h;
+        slot->by_name = key->by_name;
+        slot->id = key->id;
+        slot->handle = res;
+        if (key->by_name && key->name != (const wchar_t16*)0)
+        {
+            unsigned int i = 0;
+            for (; i < USER32_RES_NAME_MAX && key->name[i] != 0; ++i)
+                slot->name[i] = key->name[i];
+            slot->name[i] = 0;
+        }
+        else
+        {
+            slot->name[0] = 0;
+        }
+    }
+    return res;
+}
 
 __declspec(dllexport) HANDLE LoadImageA(HANDLE h, const char* name, UINT t, int w, int ht, UINT flags)
 {
-    (void)w;
-    (void)ht;
-    (void)flags;
-    /* GAP: LR_DEFAULTSIZE, LR_SHARED, LR_LOADFROMFILE not implemented — revisit when file-load is needed. */
-    if (t == IMAGE_ICON)
-        return LoadIconA(h, name);
-    if (t == IMAGE_CURSOR)
-        return LoadCursorA(h, name);
-    /* IMAGE_BITMAP dispatches to the real RT_BITMAP decoder. */
-    return LoadBitmapA(h, name);
+    if ((flags & LR_LOADFROMFILE) != 0u)
+    {
+        if (t == IMAGE_BITMAP)
+            return user32_load_bitmap_file_a(name);
+        return (HANDLE)0;
+    }
+    wchar_t16 wide[USER32_RES_NAME_MAX + 1u];
+    const DUET_RES_KEY key = user32_res_key_from_ansi(name, wide, USER32_RES_NAME_MAX + 1u);
+    return user32_load_image_key(h, &key, t, w, ht, flags);
 }
 
 __declspec(dllexport) HANDLE LoadImageW(HANDLE h, const wchar_t16* name, UINT t, int w, int ht, UINT flags)
 {
-    (void)w;
-    (void)ht;
-    (void)flags;
-    /* GAP: LR_DEFAULTSIZE, LR_SHARED, LR_LOADFROMFILE not implemented — revisit when file-load is needed. */
-    if (t == IMAGE_ICON)
-        return LoadIconW(h, (const wchar_t16*)name);
-    if (t == IMAGE_CURSOR)
-        return LoadCursorW(h, name);
-    return LoadBitmapW(h, (const wchar_t16*)name);
+    if ((flags & LR_LOADFROMFILE) != 0u)
+    {
+        if (t == IMAGE_BITMAP && name != (const wchar_t16*)0 && (unsigned long long)name > 0xFFFFu)
+        {
+            char narrow[260];
+            int i = 0;
+            while (i < 259 && name[i] != 0)
+            {
+                narrow[i] = (char)(name[i] & 0xFFu);
+                ++i;
+            }
+            narrow[i] = 0;
+            return user32_load_bitmap_file_a(narrow);
+        }
+        return (HANDLE)0;
+    }
+    const DUET_RES_KEY key = user32_res_key_from_wide(name);
+    return user32_load_image_key(h, &key, t, w, ht, flags);
 }
 static HANDLE user32_load_menu_a_impl(HANDLE h, const char* name);
 static HANDLE user32_load_menu_w_impl(HANDLE h, const wchar_t16* name);
@@ -4453,9 +4940,12 @@ __declspec(dllexport) int LoadStringW(HANDLE h, UINT id, wchar_t16* buf, int len
  * form is W-only on Win32 (there is no ANSI copy to point at), so a
  * zero-length buffer returns 0 here.
  *
- * GAP: narrowing is Latin-1 truncation, not a codepage conversion —
- * a code unit above 0xFF becomes '?'. Revisit when the NLS layer grows
- * a real WideCharToMultiByte the DLLs can share. */
+ * Narrowing goes through the process ANSI code page (Windows-1252,
+ * what GetACP reports): a code unit with a 1252 encoding becomes that
+ * byte (U+20AC -> 0x80, ...), anything else becomes the Win32 default
+ * character '?'. The table is the one user32_32 uses. */
+#include "../user32_32/user32_32_nls.h"
+
 __declspec(dllexport) int LoadStringA(HANDLE h, UINT id, char* buf, int len)
 {
     DUET_RES_VIEW view;
@@ -4472,7 +4962,7 @@ __declspec(dllexport) int LoadStringA(HANDLE h, UINT id, char* buf, int len)
         return 0;
 
     for (i = 0; i < len - 1 && (unsigned int)i < chars_len; ++i)
-        buf[i] = (chars[i] < 0x100u) ? (char)(unsigned char)chars[i] : '?';
+        buf[i] = user32_32_wide_to_acp_char(chars[i]);
     buf[i] = 0;
     return i;
 }
@@ -4810,36 +5300,122 @@ __declspec(dllexport) HANDLE GetCapture(void)
 /* --- Timers --- */
 /* UINT_PTR on x64 is 64-bit; v1 collapses to u32 in the kernel
  * table which is enough for any reasonable SetTimer caller. */
+/* TIMERPROC association. The kernel timer tables know nothing about
+ * callbacks, so (hwnd, id) -> TIMERPROC lives here and DispatchMessage
+ * consults it for every WM_TIMER. Timers armed without a callback take
+ * no slot. Per-process, owned by the message-loop thread. */
+#define USER32_TIMERPROC_CAP 16
+struct user32_timerproc
+{
+    HANDLE hwnd; /* 0 = thread timer */
+    unsigned id; /* the kernel keeps 32 bits of the id */
+    void* cb;    /* never 0 in a used slot */
+};
+static struct user32_timerproc s_timerprocs[USER32_TIMERPROC_CAP];
+
+static void* user32_timerproc_get(HANDLE h, unsigned long long id)
+{
+    for (int i = 0; i < USER32_TIMERPROC_CAP; ++i)
+    {
+        if (s_timerprocs[i].cb && s_timerprocs[i].hwnd == h && s_timerprocs[i].id == (unsigned)id)
+            return s_timerprocs[i].cb;
+    }
+    return (void*)0;
+}
+
+/* Record (cb != 0) or drop (cb == 0) the callback of timer (h, id).
+ * Returns 0 only when a callback could not be recorded (table full). */
+static int user32_timerproc_set(HANDLE h, unsigned long long id, void* cb)
+{
+    int empty = -1;
+    for (int i = 0; i < USER32_TIMERPROC_CAP; ++i)
+    {
+        if (s_timerprocs[i].cb && s_timerprocs[i].hwnd == h && s_timerprocs[i].id == (unsigned)id)
+        {
+            s_timerprocs[i].cb = cb;
+            return 1;
+        }
+        if (empty < 0 && !s_timerprocs[i].cb)
+            empty = i;
+    }
+    if (!cb)
+        return 1;
+    if (empty < 0)
+        return 0;
+    s_timerprocs[empty].hwnd = h;
+    s_timerprocs[empty].id = (unsigned)id;
+    s_timerprocs[empty].cb = cb;
+    return 1;
+}
+
+/* Milliseconds since boot, as GetTickCount reports them: the kernel
+ * tick counter (SYS_PERF_COUNTER, 100 Hz) times 10. */
+static DWORD user32_tick_ms(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13 /* SYS_PERF_COUNTER */) : "memory");
+    return (DWORD)((unsigned long long)rv * 10ULL);
+}
+
+/* SYS_WIN32_EXT_OP (240): rdi = op, then up to three arguments. */
+static long long user32_ext_op(unsigned op, long long a1, long long a2, long long a3)
+{
+    register long long r10 __asm__("r10") = a3;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240), "D"((long long)op), "S"(a1), "d"(a2), "r"(r10)
+                     : "memory");
+    return rv;
+}
+#define USER32_EXT_WIN_OWNER 4u
+#define USER32_EXT_WIN_GET_TEXT 5u
+#define USER32_EXT_THREAD_TIMER_SET 6u
+#define USER32_EXT_THREAD_TIMER_KILL 7u
+
 __declspec(dllexport) unsigned long long SetTimer(HANDLE h, unsigned long long id, UINT elapse, void* cb)
 {
-    (void)cb; /* no timer-callback dispatch; WM_TIMER only */
-    /* hwnd == NULL → "system timer" — return a synthetic cookie. */
+    long long rv;
     if (h == (HANDLE)0)
     {
-        static unsigned long long g_sys_timer_id = 0xA000;
-        return ++g_sys_timer_id;
+        /* Thread timer: the kernel posts WM_TIMER (hwnd NULL, wParam =
+         * id) to the calling thread's queue. id 0 allocates a fresh
+         * id; an existing id is re-armed. */
+        rv = user32_ext_op(USER32_EXT_THREAD_TIMER_SET, (long long)(unsigned)id, (long long)elapse, 0);
+        if (rv == 0)
+            return 0;
+        if (!user32_timerproc_set((HANDLE)0, (unsigned long long)rv, cb))
+        {
+            /* No room for the callback: do not leave a timer whose
+             * ticks nothing would run. */
+            (void)user32_ext_op(USER32_EXT_THREAD_TIMER_KILL, rv, 0, 0);
+            return 0;
+        }
+        return (unsigned long long)rv;
     }
-    long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_TIMER_SET), "D"((long long)(unsigned long long)h), "S"((long long)id),
                        "d"((long long)elapse)
                      : "memory");
+    if (rv != 0 && !user32_timerproc_set(h, id, cb))
+    {
+        long long krv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(krv)
+                         : "a"((long long)SYS_WIN_TIMER_KILL), "D"((long long)(unsigned long long)h), "S"((long long)id)
+                         : "memory");
+        (void)krv;
+        return 0;
+    }
     return (unsigned long long)rv;
 }
 __declspec(dllexport) BOOL KillTimer(HANDLE h, unsigned long long id)
 {
-    /* hwnd == NULL → "system timer" cookie produced by SetTimer's
-     * matching NULL-hwnd branch; we never registered it with the
-     * kernel-side timer table, so there's nothing to kill. Return
-     * TRUE — a timer that never fired and won't fire is, by Win32
-     * contract, indistinguishable from one that was just removed. */
-    if (h == (HANDLE)0)
-    {
-        (void)id;
-        return 1;
-    }
     long long rv;
+    (void)user32_timerproc_set(h, id, (void*)0);
+    if (h == (HANDLE)0)
+        return user32_ext_op(USER32_EXT_THREAD_TIMER_KILL, (long long)(unsigned)id, 0, 0) ? 1 : 0;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_TIMER_KILL), "D"((long long)(unsigned long long)h), "S"((long long)id)
@@ -4847,82 +5423,110 @@ __declspec(dllexport) BOOL KillTimer(HANDLE h, unsigned long long id)
     return rv ? 1 : 0;
 }
 
-/* --- Char helpers --- */
+/* --- Char helpers ---
+ * Unicode simple case mapping and letter classes from the generated
+ * table (user32_casemap.h, tools/build/gen-user32-casemap.py). The W
+ * entry points map UTF-16, pairing surrogates so supplementary-plane
+ * letters (Deseret, Osage, Adlam, ...) convert; the A entry points
+ * work on Windows-1252 bytes. Full (length-changing) mappings such as
+ * sharp s -> "SS" are not applied, as on Windows. */
+#include "user32_casemap.h"
+
 __declspec(dllexport) wchar_t16* CharLowerW(wchar_t16* s)
 {
     const unsigned long long raw = (unsigned long long)s;
-    if ((raw & ~0xFFFFULL) == 0ULL)
-    {
-        unsigned int c = (unsigned int)(raw & 0xFFFFu);
-        if (c >= 'A' && c <= 'Z')
-            c += ('a' - 'A');
-        return (wchar_t16*)(unsigned long long)c;
-    }
-    for (wchar_t16* p = s; *p; ++p)
-        if (*p >= 'A' && *p <= 'Z')
-            *p = (wchar_t16)(*p + ('a' - 'A'));
+    if ((raw & ~0xFFFFULL) == 0ULL) /* a single character in the low word */
+        return (wchar_t16*)(unsigned long long)user32_case_lower_unit((unsigned short)raw);
+    user32_case_map_string(s, 0);
     return s;
 }
 __declspec(dllexport) wchar_t16* CharUpperW(wchar_t16* s)
 {
     const unsigned long long raw = (unsigned long long)s;
     if ((raw & ~0xFFFFULL) == 0ULL)
-    {
-        unsigned int c = (unsigned int)(raw & 0xFFFFu);
-        if (c >= 'a' && c <= 'z')
-            c -= ('a' - 'A');
-        return (wchar_t16*)(unsigned long long)c;
-    }
-    for (wchar_t16* p = s; *p; ++p)
-        if (*p >= 'a' && *p <= 'z')
-            *p = (wchar_t16)(*p - ('a' - 'A'));
+        return (wchar_t16*)(unsigned long long)user32_case_upper_unit((unsigned short)raw);
+    user32_case_map_string(s, 1);
     return s;
 }
 __declspec(dllexport) char* CharLowerA(char* s)
 {
     const unsigned long long raw = (unsigned long long)s;
     if ((raw & ~0xFFFFULL) == 0ULL)
-    {
-        unsigned int c = (unsigned int)(raw & 0xFFu);
-        if (c >= 'A' && c <= 'Z')
-            c += ('a' - 'A');
-        return (char*)(unsigned long long)c;
-    }
+        return (char*)(unsigned long long)user32_case_ansi_lower((unsigned char)raw);
     for (char* p = s; *p; ++p)
-        if (*p >= 'A' && *p <= 'Z')
-            *p = (char)(*p + ('a' - 'A'));
+        *p = (char)user32_case_ansi_lower((unsigned char)*p);
     return s;
 }
 __declspec(dllexport) char* CharUpperA(char* s)
 {
     const unsigned long long raw = (unsigned long long)s;
     if ((raw & ~0xFFFFULL) == 0ULL)
-    {
-        unsigned int c = (unsigned int)(raw & 0xFFu);
-        if (c >= 'a' && c <= 'z')
-            c -= ('a' - 'A');
-        return (char*)(unsigned long long)c;
-    }
+        return (char*)(unsigned long long)user32_case_ansi_upper((unsigned char)raw);
     for (char* p = s; *p; ++p)
-        if (*p >= 'a' && *p <= 'z')
-            *p = (char)(*p - ('a' - 'A'));
+        *p = (char)user32_case_ansi_upper((unsigned char)*p);
     return s;
+}
+__declspec(dllexport) DWORD CharUpperBuffW(wchar_t16* lpsz, DWORD cchLength)
+{
+    if (!lpsz)
+        return 0;
+    user32_case_map_buffer(lpsz, cchLength, 1);
+    return cchLength;
+}
+__declspec(dllexport) DWORD CharLowerBuffW(wchar_t16* lpsz, DWORD cchLength)
+{
+    if (!lpsz)
+        return 0;
+    user32_case_map_buffer(lpsz, cchLength, 0);
+    return cchLength;
+}
+__declspec(dllexport) DWORD CharUpperBuffA(char* lpsz, DWORD cchLength)
+{
+    if (!lpsz)
+        return 0;
+    for (DWORD i = 0; i < cchLength; ++i)
+        lpsz[i] = (char)user32_case_ansi_upper((unsigned char)lpsz[i]);
+    return cchLength;
+}
+__declspec(dllexport) DWORD CharLowerBuffA(char* lpsz, DWORD cchLength)
+{
+    if (!lpsz)
+        return 0;
+    for (DWORD i = 0; i < cchLength; ++i)
+        lpsz[i] = (char)user32_case_ansi_lower((unsigned char)lpsz[i]);
+    return cchLength;
 }
 __declspec(dllexport) BOOL IsCharAlphaA(char c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return user32_case_ansi_is_alpha((unsigned char)c) ? 1 : 0;
 }
 __declspec(dllexport) BOOL IsCharAlphaW(wchar_t16 c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return user32_case_is_alpha_unit(c) ? 1 : 0;
 }
 __declspec(dllexport) BOOL IsCharAlphaNumericA(char c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    return ((c >= '0' && c <= '9') || user32_case_ansi_is_alpha((unsigned char)c)) ? 1 : 0;
 }
 __declspec(dllexport) BOOL IsCharAlphaNumericW(wchar_t16 c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    return ((c >= '0' && c <= '9') || user32_case_is_alpha_unit(c)) ? 1 : 0;
+}
+__declspec(dllexport) BOOL IsCharUpperA(char c)
+{
+    return user32_case_ansi_is_upper((unsigned char)c) ? 1 : 0;
+}
+__declspec(dllexport) BOOL IsCharUpperW(wchar_t16 c)
+{
+    return user32_case_is_upper_unit(c) ? 1 : 0;
+}
+__declspec(dllexport) BOOL IsCharLowerA(char c)
+{
+    return user32_case_ansi_is_lower((unsigned char)c) ? 1 : 0;
+}
+__declspec(dllexport) BOOL IsCharLowerW(wchar_t16 c)
+{
+    return user32_case_is_lower_unit(c) ? 1 : 0;
 }
 
 /* --- System metrics --- */
@@ -5245,22 +5849,17 @@ __declspec(dllexport) HANDLE GetWindow(HANDLE h, UINT cmd)
 /* --- Focus --- */
 __declspec(dllexport) HANDLE SetFocus(HANDLE h)
 {
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)SYS_WIN_SET_FOCUS), "D"((long long)(unsigned long long)h)
-                     : "memory");
-    return (HANDLE)(unsigned long long)rv;
+    /* Top-level windows are focused by the kernel; child controls by
+     * the userland focus model (user32_dlg_focus_impl.h). */
+    return user32_set_focus_impl(h);
 }
 __declspec(dllexport) HANDLE GetFocus(void)
 {
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)SYS_WIN_GET_FOCUS) : "memory");
-    return (HANDLE)(unsigned long long)rv;
+    return user32_get_focus_impl();
 }
 
 /* --- Caret --- */
-static BOOL user32_caret_op(unsigned op, long long arg1, long long arg2, long long arg3)
+static long long user32_caret_op_raw(unsigned op, long long arg1, long long arg2, long long arg3)
 {
     register long long r10_a3 asm("r10") = arg3;
     long long rv;
@@ -5268,7 +5867,11 @@ static BOOL user32_caret_op(unsigned op, long long arg1, long long arg2, long lo
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_CARET), "D"((long long)op), "S"(arg1), "d"(arg2), "r"(r10_a3)
                      : "memory");
-    return rv ? 1 : 0;
+    return rv;
+}
+static BOOL user32_caret_op(unsigned op, long long arg1, long long arg2, long long arg3)
+{
+    return user32_caret_op_raw(op, arg1, arg2, arg3) ? 1 : 0;
 }
 __declspec(dllexport) BOOL CreateCaret(HANDLE hwnd, HANDLE bitmap, int width, int height)
 {
@@ -5296,14 +5899,11 @@ __declspec(dllexport) BOOL HideCaret(HANDLE hwnd)
 }
 __declspec(dllexport) UINT GetCaretBlinkTime(void)
 {
-    /* Win32 returns the full period in ms. v1 caret blinks
-     * with the 1 Hz ui-ticker, so period = 1000 ms. */
-    return 1000;
+    return (UINT)user32_caret_op_raw(5, 0, 0, 0);
 }
 __declspec(dllexport) BOOL SetCaretBlinkTime(UINT period)
 {
-    (void)period;
-    return 1;
+    return user32_caret_op(6, (long long)(unsigned long long)period, 0, 0);
 }
 
 /* --- MessageBeep / Beep --- */
@@ -5345,8 +5945,9 @@ __declspec(dllexport) BOOL Beep(DWORD freq, DWORD dur)
  * SetMenu/GetMenu/GetSystemMenu keep the HWND->HMENU association in
  * a small userland-side table (s_window_menus below); the kernel
  * compositor owns the window chrome, so the HMENU here is purely the
- * client-side data model that a PE can round-trip. DrawMenuBar can
- * only trigger an invalidate/redraw — see its GAP marker.
+ * client-side data model that a PE can round-trip. DrawMenuBar
+ * notifies the kernel controls dispatcher (WIN_CTRL_OP_DRAW_MENU_BAR)
+ * and invalidates the window so the chrome repaints.
  * LoadMenu remains a stub because resource-loaded menus are out of
  * scope. */
 
@@ -5398,6 +5999,7 @@ struct user32_menu
     unsigned magic;    /* USER32_MENU_MAGIC when in use */
     unsigned is_popup; /* 1 if CreatePopupMenu, 0 if CreateMenu */
     unsigned count;
+    unsigned long long k_handle; /* kernel controls_dispatch menu handle */
     struct user32_menu_item items[USER32_MENU_ITEM_CAP];
 };
 
@@ -5416,6 +6018,39 @@ static struct user32_menu* user32_menu_resolve(HANDLE h)
     return m;
 }
 
+static void user32_menu_sync_append_kernel(struct user32_menu* m, UINT flags, unsigned long long item_id,
+                                           const char* text)
+{
+    if (!m || m->k_handle == 0ULL)
+        return;
+    struct user32_win_controls_req creq;
+    user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+    creq.abi_version = WIN_CTRL_ABI_VERSION;
+    creq.handle = m->k_handle;
+    creq.flags =
+        flags & (USER32_MF_GRAYED | USER32_MF_DISABLED | USER32_MF_CHECKED | USER32_MF_POPUP | USER32_MF_SEPARATOR);
+    if ((flags & USER32_MF_POPUP) != 0u)
+    {
+        struct user32_menu* sub = user32_menu_resolve((HANDLE)item_id);
+        if (!sub || sub->k_handle == 0ULL)
+            return;
+        creq.aux_handle = sub->k_handle;
+        if (text)
+            user32_strcpy_ascii(creq.label, 48u, text);
+        if (user32_controls_syscall(WIN_CTRL_OP_APPEND_MENU_ITEM, &creq) == 0LL && creq.out_handle != 0ULL)
+        {
+            /* Track the newly migrated kernel submenu handle so subsequent
+             * AppendMenu*(sub, ...) and TrackPopupMenu(sub, ...) target the submenu. */
+            sub->k_handle = creq.out_handle;
+        }
+        return;
+    }
+    creq.aux_handle = (unsigned long long)(item_id & 0xFFFFFFFFULL);
+    if (text && (flags & USER32_MF_SEPARATOR) == 0u)
+        user32_strcpy_ascii(creq.label, 48u, text);
+    (void)user32_controls_syscall(WIN_CTRL_OP_APPEND_MENU_ITEM, &creq);
+}
+
 static HANDLE user32_menu_alloc(unsigned is_popup)
 {
     for (unsigned i = 0; i < USER32_MENU_CAP; ++i)
@@ -5425,6 +6060,7 @@ static HANDLE user32_menu_alloc(unsigned is_popup)
             s_menus[i].magic = USER32_MENU_MAGIC;
             s_menus[i].is_popup = is_popup;
             s_menus[i].count = 0;
+            s_menus[i].k_handle = 0ULL;
             for (unsigned j = 0; j < USER32_MENU_ITEM_CAP; ++j)
             {
                 s_menus[i].items[j].action_id = 0;
@@ -5432,6 +6068,12 @@ static HANDLE user32_menu_alloc(unsigned is_popup)
                 s_menus[i].items[j].label[0] = '\0';
                 s_menus[i].items[j].submenu = (HANDLE)0;
             }
+            struct user32_win_controls_req creq;
+            user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+            creq.abi_version = WIN_CTRL_ABI_VERSION;
+            const unsigned int op = is_popup ? WIN_CTRL_OP_CREATE_POPUP_MENU : WIN_CTRL_OP_CREATE_MENU;
+            if (user32_controls_syscall(op, &creq) == 0LL)
+                s_menus[i].k_handle = creq.out_handle;
             return (HANDLE)(unsigned long long)(i + 1);
         }
     }
@@ -5701,12 +6343,20 @@ __declspec(dllexport) BOOL DestroyMenu(HANDLE menu)
         if (m->items[i].submenu)
             DestroyMenu(m->items[i].submenu);
     }
+    if (m->k_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = m->k_handle;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DESTROY_MENU, &creq);
+    }
     m->magic = 0;
     m->count = 0;
+    m->k_handle = 0ULL;
     return 1;
 }
-/* Menubar association — userland data-model round-trip. The kernel
- * compositor does not yet paint the menubar band (see DrawMenuBar). */
+/* Menubar association — userland data-model + kernel controls_dispatch sync. */
 __declspec(dllexport) HANDLE GetMenu(HANDLE hwnd)
 {
     struct user32_window_menu* slot = user32_window_menu_slot(hwnd, 0);
@@ -5716,12 +6366,29 @@ __declspec(dllexport) BOOL SetMenu(HANDLE hwnd, HANDLE menu)
 {
     if (!hwnd)
         return 0;
+    /* Win32: child windows cannot own a menu bar (SetMenu fails with
+     * ERROR_CHILD_WINDOW_MENU). Our child handles are userland-only and
+     * never resolve kernel-side either, so refuse before touching state. */
+    if (user32_is_child_handle(hwnd))
+        return 0;
     /* SetMenu(hwnd, NULL) clears the association. Only allocate a slot
      * when there is actually a menu to store. */
     struct user32_window_menu* slot = user32_window_menu_slot(hwnd, menu ? 1 : 0);
     if (!slot)
         return menu ? 0 : 1; /* table full only matters when storing */
     slot->menu = menu;
+    {
+        struct user32_menu* m = menu ? user32_menu_resolve(menu) : 0;
+        if (!menu || (m && m->k_handle != 0ULL))
+        {
+            struct user32_win_controls_req creq;
+            user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+            creq.abi_version = WIN_CTRL_ABI_VERSION;
+            creq.hwnd = (unsigned long long)hwnd;
+            creq.handle = m ? m->k_handle : 0ULL;
+            (void)user32_controls_syscall(WIN_CTRL_OP_SET_MENU, &creq);
+        }
+    }
     return 1;
 }
 __declspec(dllexport) HANDLE GetSubMenu(HANDLE menu, int pos)
@@ -5795,6 +6462,7 @@ __declspec(dllexport) BOOL AppendMenuA(HANDLE menu, UINT flags, unsigned long lo
             user32_strcpy_ascii(it->label, USER32_MENU_LABEL_CAP, text);
     }
     ++m->count;
+    user32_menu_sync_append_kernel(m, flags, item_id, text);
     return 1;
 }
 __declspec(dllexport) BOOL AppendMenuW(HANDLE menu, UINT flags, unsigned long long item_id, const wchar_t16* text)
@@ -5965,6 +6633,16 @@ __declspec(dllexport) BOOL EnableMenuItem(HANDLE menu, UINT id, UINT flags)
                 m->items[i].flags |= USER32_KMENU_FLAG_DISABLED;
             else
                 m->items[i].flags &= ~USER32_KMENU_FLAG_DISABLED;
+            if (m->k_handle != 0ULL && m->items[i].action_id != 0u)
+            {
+                struct user32_win_controls_req creq;
+                user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+                creq.abi_version = WIN_CTRL_ABI_VERSION;
+                creq.handle = m->k_handle;
+                creq.item_id = m->items[i].action_id;
+                creq.flags = want_disabled ? USER32_MF_GRAYED : 0u;
+                (void)user32_controls_syscall(WIN_CTRL_OP_ENABLE_MENU_ITEM, &creq);
+            }
             return prev;
         }
     }
@@ -5987,6 +6665,16 @@ __declspec(dllexport) DWORD CheckMenuItem(HANDLE menu, UINT id, UINT flags)
                 m->items[i].flags |= USER32_KMENU_FLAG_CHECKED;
             else
                 m->items[i].flags &= ~USER32_KMENU_FLAG_CHECKED;
+            if (m->k_handle != 0ULL && m->items[i].action_id != 0u)
+            {
+                struct user32_win_controls_req creq;
+                user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+                creq.abi_version = WIN_CTRL_ABI_VERSION;
+                creq.handle = m->k_handle;
+                creq.item_id = m->items[i].action_id;
+                creq.flags = want_checked ? USER32_MF_CHECKED : 0u;
+                (void)user32_controls_syscall(WIN_CTRL_OP_CHECK_MENU_ITEM, &creq);
+            }
             return prev;
         }
     }
@@ -6160,6 +6848,23 @@ __declspec(dllexport) BOOL TrackPopupMenu(HANDLE menu, UINT flags, int x, int y,
                      : "a"((long long)SYS_WIN_TRACK_POPUP), "D"((long long)(unsigned long long)&req),
                        "S"((long long)USER32_TP_MAX_ITEMS)
                      : "memory");
+    if (m->k_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = m->k_handle;
+        /* Kernel-side bookkeeping validates the HWND against the
+         * compositor (fail closed); a userland child handle never
+         * resolves, so report the owning top-level window instead. */
+        creq.hwnd = (unsigned long long)user32_toplevel_owner(hwnd);
+        creq.flags = (flags & 0x01FFu) | USER32_TPM_NONOTIFY;
+        creq.x = x;
+        creq.y = y;
+        creq.sub_op = (rv != 0LL) ? WIN_CTRL_POPUP_MODE_CMD_ID : WIN_CTRL_POPUP_MODE_CANCEL;
+        creq.item_id = (unsigned int)(unsigned long long)rv;
+        (void)user32_controls_syscall(WIN_CTRL_OP_TRACK_POPUP_MENU, &creq);
+    }
     return (BOOL)(unsigned long)rv;
 }
 __declspec(dllexport) BOOL TrackPopupMenuEx(HANDLE menu, UINT flags, int x, int y, HANDLE hwnd, void* params)
@@ -6170,15 +6875,14 @@ __declspec(dllexport) BOOL TrackPopupMenuEx(HANDLE menu, UINT flags, int x, int 
 }
 __declspec(dllexport) BOOL DrawMenuBar(HANDLE hwnd)
 {
-    /* GAP: the kernel compositor does not yet paint menu-bar item
-     * glyphs — only the HWND->HMENU data model (SetMenu/GetMenu) and
-     * this redraw trigger are wired. Revisit when the compositor
-     * grows a non-client menu band. For now, request a window
-     * invalidate so a PE that calls DrawMenuBar after mutating its
-     * menu still gets a WM_PAINT, matching the observable Win32
-     * contract that the bar is refreshed. */
     if (hwnd)
     {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)hwnd;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DRAW_MENU_BAR, &creq);
+
         long long rv;
         __asm__ volatile("int $0x80"
                          : "=a"(rv)
@@ -6194,10 +6898,9 @@ __declspec(dllexport) BOOL DrawMenuBar(HANDLE hwnd)
  *
  * MapVirtualKey converts between virtual-key codes (VK_*), PS/2
  * set-1 scan codes, and character codes. The mapping is keyboard-
- * layout-dependent on real Windows; v0 commits to US layout and
- * documents the rest as a GAP — every PE the smoke tests run
- * against assumes US, and the layout-table machinery (HKL ->
- * keyboard.dll preload, OEM key tables) isn't wired yet.
+ * layout-dependent on real Windows; MapVirtualKey commits to the US
+ * layout (see the marker below) and MapVirtualKeyEx adds only the
+ * letter swaps of the German and French layouts.
  *
  * Supported `type` selectors:
  *   MAPVK_VK_TO_VSC  (0): VK_* -> PS/2 set-1 scan code (or 0 if no
@@ -6211,8 +6914,16 @@ __declspec(dllexport) BOOL DrawMenuBar(HANDLE hwnd)
  *                            mapping as MAPVK_VSC_TO_VK in v0
  *                            (we don't carry extended-key state).
  *
- * GAP: layout-aware mapping (non-US, dead keys, AltGr-introduced
- *      characters) is not implemented. */
+ * Layout awareness: the kernel owns the keyboard layouts (PS/2 and HID
+ * translators share one active layout). MapVirtualKey asks it for the
+ * active layout's scancode -> ASCII tables through SYS_WIN32_EXT_OP op
+ * 8 (KbdLayout) and resolves letters, top-row digits and OEM
+ * punctuation through them (user32_kbd_layout.h); MapVirtualKeyEx does
+ * the same for the layout an explicit HKL names (US, UK, US-Dvorak,
+ * German, French, Colemak). Position-only keys keep the fixed tables
+ * below, as on every Windows layout. Dead keys and AltGr characters
+ * are outside what the kernel translators produce (their tables are
+ * the ASCII subset), so MapVirtualKey reports the base character. */
 
 #ifndef MAPVK_VK_TO_VSC
 #define MAPVK_VK_TO_VSC 0u
@@ -6501,39 +7212,146 @@ static UINT vsc_to_vk(UINT vsc)
     }
 }
 
-__declspec(dllexport) UINT MapVirtualKeyA(UINT code, UINT type)
+#include "user32_kbd_layout.h"
+
+/* SYS_WIN32_EXT_OP (240) op 8: copy the kernel's scancode tables for
+ * `selector` (USER32_KL_ACTIVE or a layout id) into *out. Returns 1 on
+ * success, 0 when the kernel does not know the layout. */
+static int user32_kbd_layout_fetch(unsigned selector, User32KbdLayout* out)
 {
+    register long long r10 __asm__("r10") = (long long)sizeof(User32KbdLayout);
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240), /* SYS_WIN32_EXT_OP */
+                       "D"((long long)8), "S"((long long)selector), "d"((long long)out), "r"(r10)
+                     : "memory");
+    return rv >= 0;
+}
+
+/* One mapping through a layout's tables, falling back to the fixed US
+ * position tables for every key the layout does not relocate. */
+static UINT user32_map_vk_layout(const User32KbdLayout* kl, UINT code, UINT type)
+{
+    UINT r;
     switch (type)
     {
     case MAPVK_VK_TO_VSC:
-        return vk_to_vsc(code);
+        r = kl ? user32_kl_vk_to_scan(kl, code) : 0u;
+        return r ? r : vk_to_vsc(code);
     case MAPVK_VSC_TO_VK:
-        return vsc_to_vk(code);
-    case MAPVK_VK_TO_CHAR:
-        return vk_to_char(code);
     case MAPVK_VSC_TO_VK_EX:
-        return vsc_to_vk(code);
+        r = kl ? user32_kl_scan_to_vk(kl, code) : 0u;
+        return r ? r : vsc_to_vk(code);
+    case MAPVK_VK_TO_CHAR:
+        r = kl ? user32_kl_vk_to_char(kl, code) : 0u;
+        return r ? r : vk_to_char(code);
     default:
         return 0;
     }
+}
+
+__declspec(dllexport) UINT MapVirtualKeyA(UINT code, UINT type)
+{
+    User32KbdLayout kl;
+    const int have = user32_kbd_layout_fetch(USER32_KL_ACTIVE, &kl);
+    return user32_map_vk_layout(have ? &kl : (const User32KbdLayout*)0, code, type);
 }
 __declspec(dllexport) UINT MapVirtualKeyW(UINT code, UINT type)
 {
     return MapVirtualKeyA(code, type);
 }
+/* Lightweight per-thread active HKL registry (defaults to en-US 0x04090409). */
+#define USER32_HKL_DEFAULT 0x04090409u
+#define USER32_HKL_SLOTS 16
+typedef struct
+{
+    DWORD tid;
+    UINT hkl;
+} USER32_THREAD_HKL;
+
+static USER32_THREAD_HKL g_thread_hkl[USER32_HKL_SLOTS];
+
+static UINT user32_get_thread_hkl(DWORD thread)
+{
+    const DWORD tid = (thread == 0u) ? user32_current_tid() : thread;
+    for (int i = 0; i < USER32_HKL_SLOTS; ++i)
+    {
+        if (g_thread_hkl[i].tid == tid && g_thread_hkl[i].hkl != 0u)
+            return g_thread_hkl[i].hkl;
+    }
+    return USER32_HKL_DEFAULT;
+}
+
+static UINT user32_set_thread_hkl(DWORD thread, UINT new_hkl)
+{
+    const DWORD tid = (thread == 0u) ? user32_current_tid() : thread;
+    int free_idx = -1;
+    for (int i = 0; i < USER32_HKL_SLOTS; ++i)
+    {
+        if (g_thread_hkl[i].tid == tid)
+        {
+            const UINT prev = g_thread_hkl[i].hkl ? g_thread_hkl[i].hkl : USER32_HKL_DEFAULT;
+            g_thread_hkl[i].hkl = new_hkl;
+            return prev;
+        }
+        if (free_idx < 0 && g_thread_hkl[i].tid == 0u)
+            free_idx = i;
+    }
+    const int idx = (free_idx >= 0) ? free_idx : (int)(tid % USER32_HKL_SLOTS);
+    g_thread_hkl[idx].tid = tid;
+    g_thread_hkl[idx].hkl = new_hkl;
+    return USER32_HKL_DEFAULT;
+}
+
+/* The HKL a thread explicitly activated, or 0 when it never called
+ * ActivateKeyboardLayout (so callers can defer to the kernel layout). */
+static UINT user32_thread_hkl_explicit(DWORD thread)
+{
+    const DWORD tid = (thread == 0u) ? user32_current_tid() : thread;
+    for (int i = 0; i < USER32_HKL_SLOTS; ++i)
+    {
+        if (g_thread_hkl[i].tid == tid)
+            return g_thread_hkl[i].hkl;
+    }
+    return 0u;
+}
+
+__declspec(dllexport) UINT GetKeyboardLayout(DWORD thread)
+{
+    return user32_get_thread_hkl(thread);
+}
+
+__declspec(dllexport) HANDLE ActivateKeyboardLayout(HANDLE hkl, UINT flags)
+{
+    (void)flags;
+    const UINT raw = (UINT)(unsigned long long)hkl;
+    if (raw <= 1u) /* HKL_PREV (0) / HKL_NEXT (1): stay on active layout */
+        return (HANDLE)(unsigned long long)user32_get_thread_hkl(0u);
+    const UINT prev = user32_set_thread_hkl(0u, raw);
+    return (HANDLE)(unsigned long long)prev;
+}
+
 __declspec(dllexport) UINT MapVirtualKeyExA(UINT code, UINT type, HANDLE layout)
 {
-    (void)layout; /* GAP: per-layout HKL not honored — v0 is US-only. */
-    return MapVirtualKeyA(code, type);
+    /* Explicit HKL -> that layout; NULL -> the thread's HKL when one was
+     * activated, else the kernel's active layout (what MapVirtualKey
+     * uses). An HKL naming a layout the kernel does not implement maps
+     * through the active layout rather than pretending to be US. */
+    UINT sel = USER32_KL_ACTIVE;
+    if (layout != (HANDLE)0)
+        sel = user32_kl_layout_for_hkl((UINT)(unsigned long long)layout);
+    else if (user32_thread_hkl_explicit(0u) != 0u)
+        sel = user32_kl_layout_for_hkl(user32_thread_hkl_explicit(0u));
+    User32KbdLayout kl;
+    int have = user32_kbd_layout_fetch(sel, &kl);
+    if (!have && sel != USER32_KL_ACTIVE)
+        have = user32_kbd_layout_fetch(USER32_KL_ACTIVE, &kl);
+    return user32_map_vk_layout(have ? &kl : (const User32KbdLayout*)0, code, type);
 }
 __declspec(dllexport) UINT MapVirtualKeyExW(UINT code, UINT type, HANDLE layout)
 {
     return MapVirtualKeyExA(code, type, layout);
-}
-__declspec(dllexport) UINT GetKeyboardLayout(DWORD thread)
-{
-    (void)thread;
-    return 0x04090409u; /* en-US, en-US */
 }
 
 /* --- Window state queries (only ones not already in user32) --- */
@@ -6553,12 +7371,19 @@ __declspec(dllexport) BOOL IsChild(HANDLE parent, HANDLE child)
     (void)child;
     return 0;
 }
+/* Owner of a window: SYS_WIN32_EXT_OP op 4 writes { pid, tid } for a
+ * window the caller may see. A child control belongs to whoever owns
+ * its top-level window. 0 (and *pid untouched) for an invalid HWND. */
 __declspec(dllexport) DWORD GetWindowThreadProcessId(HANDLE hwnd, DWORD* pid)
 {
-    (void)hwnd;
+    unsigned long long owner[2] = {0ULL, 0ULL};
+    const HANDLE top = user32_toplevel_owner(hwnd);
+    if (!top || user32_ext_op(USER32_EXT_WIN_OWNER, (long long)(unsigned long long)top,
+                              (long long)(unsigned long long)owner, 0) != 0)
+        return 0;
     if (pid)
-        *pid = 1;
-    return 1;
+        *pid = (DWORD)owner[0];
+    return (DWORD)owner[1];
 }
 
 /* Multi-monitor enumeration — single-monitor sentinel. */
@@ -6908,46 +7733,93 @@ __declspec(dllexport) int wsprintfW(wchar_t16* out, const wchar_t16* fmt, ...)
 
 __declspec(dllexport) int GetWindowTextLengthA(HANDLE h)
 {
-    (void)h;
-    return 0;
+    char flat[WIN_TITLE_MAX];
+    const int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        int n = 0;
+        while (s_child_ctrls[cslot].text[n] != '\0')
+            ++n;
+        return n;
+    }
+    return user32_window_title(h, flat);
 }
 
 __declspec(dllexport) int GetWindowTextLengthW(HANDLE h)
 {
-    (void)h;
-    return 0;
+    return GetWindowTextLengthA(h);
 }
 
 __declspec(dllexport) BOOL MapDialogRect(HANDLE hDlg, long* lpRect)
 {
-    (void)hDlg;
+    int base_x = 0;
+    int base_y = 0;
     if (!lpRect)
         return 0;
-    lpRect[0] = (lpRect[0] * 3) / 2;
-    lpRect[2] = (lpRect[2] * 3) / 2;
-    lpRect[1] = (lpRect[1] * 13) / 8;
-    lpRect[3] = (lpRect[3] * 13) / 8;
+    /* Same base units the dialog manager laid hDlg's controls out
+     * with: per-dialog for a DS_SETFONT template, else the system
+     * font's. */
+    user32_dlg_base_units_for(hDlg, &base_x, &base_y);
+    lpRect[0] = (long)user32_dlg_font_du_x((int)lpRect[0], base_x);
+    lpRect[2] = (long)user32_dlg_font_du_x((int)lpRect[2], base_x);
+    lpRect[1] = (long)user32_dlg_font_du_y((int)lpRect[1], base_y);
+    lpRect[3] = (long)user32_dlg_font_du_y((int)lpRect[3], base_y);
     return 1;
+}
+
+/* --- SystemParametersInfo ---
+ * The action set, structure layouts and the preference model are in
+ * user32_spi_core.h; the per-process store and its registry
+ * persistence in user32_spi_store.h. */
+#include "user32_spi_store.h"
+
+/* SYS_REGISTRY (130): rdi = op, then five arguments. */
+static int user32_spi_reg(unsigned op, user32_spi_word a1, user32_spi_word a2, user32_spi_word a3, user32_spi_word a4,
+                          user32_spi_word a5)
+{
+    register long long r10 __asm__("r10") = (long long)a3;
+    register long long r8 __asm__("r8") = (long long)a4;
+    register long long r9 __asm__("r9") = (long long)a5;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)130), "D"((long long)op), "S"((long long)a1), "d"((long long)a2), "r"(r10),
+                       "r"(r8), "r"(r9)
+                     : "memory");
+    return (int)rv;
+}
+
+/* Screen geometry for the SPI model. The compositor does not report
+ * its work area to user mode, so the work area is the whole screen. */
+static void user32_spi_env(User32SpiEnv* env)
+{
+    int w = GetSystemMetrics(0 /* SM_CXSCREEN */);
+    int h = GetSystemMetrics(1 /* SM_CYSCREEN */);
+    if (w <= 0)
+        w = 1024;
+    if (h <= 0)
+        h = 768;
+    env->screen_w = w;
+    env->screen_h = h;
+    env->work_left = 0;
+    env->work_top = 0;
+    env->work_right = w;
+    env->work_bottom = h;
+    env->ptr_size = (unsigned)sizeof(void*);
 }
 
 __declspec(dllexport) BOOL SystemParametersInfoA(UINT uiAction, UINT uiParam, void* pvParam, UINT fWinIni)
 {
-    (void)uiParam;
-    (void)fWinIni;
-    if (uiAction == 0x0030u /* SPI_GETWORKAREA */ && pvParam != (void*)0)
-    {
-        long* r = (long*)pvParam;
-        r[0] = 0;
-        r[1] = 0;
-        r[2] = 1024;
-        r[3] = 728;
-    }
-    return 1;
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, uiAction, uiParam, pvParam, 0, fWinIni) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, void* pvParam, UINT fWinIni)
 {
-    return SystemParametersInfoA(uiAction, uiParam, pvParam, fWinIni);
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, uiAction, uiParam, pvParam, 1, fWinIni) ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL GetMonitorInfoA(void* m, void* info)
@@ -6983,27 +7855,105 @@ __declspec(dllexport) BOOL GetMonitorInfoA(void* m, void* info)
     return 1;
 }
 
+#define USER32_DLG_BTN_CHECK_CAP 64
+struct user32_dlg_btn_check
+{
+    HANDLE hdlg;
+    int ctrl_id;
+    UINT state;
+    int in_use;
+};
+static struct user32_dlg_btn_check s_dlg_btn_checks[USER32_DLG_BTN_CHECK_CAP];
+
+static struct user32_dlg_btn_check* user32_dlg_btn_slot(HANDLE hdlg, int ctrl_id, int create)
+{
+    int empty = -1;
+    for (int i = 0; i < USER32_DLG_BTN_CHECK_CAP; ++i)
+    {
+        if (s_dlg_btn_checks[i].in_use && s_dlg_btn_checks[i].hdlg == hdlg && s_dlg_btn_checks[i].ctrl_id == ctrl_id)
+            return &s_dlg_btn_checks[i];
+        if (empty < 0 && !s_dlg_btn_checks[i].in_use)
+            empty = i;
+    }
+    if (!create || empty < 0)
+        return (struct user32_dlg_btn_check*)0;
+    s_dlg_btn_checks[empty].in_use = 1;
+    s_dlg_btn_checks[empty].hdlg = hdlg;
+    s_dlg_btn_checks[empty].ctrl_id = ctrl_id;
+    s_dlg_btn_checks[empty].state = 0u;
+    return &s_dlg_btn_checks[empty];
+}
+
 __declspec(dllexport) BOOL CheckDlgButton(HANDLE hDlg, int nIDButton, UINT uCheck)
 {
-    (void)hDlg;
-    (void)nIDButton;
-    (void)uCheck;
+    if (!hDlg)
+        return 0;
+    struct user32_dlg_btn_check* slot = user32_dlg_btn_slot(hDlg, nIDButton, 1);
+    if (slot)
+        slot->state = uCheck ? 1u : 0u;
+    struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
+    if (ds && ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.msg = WIN_CTRL_BM_SETCHECK;
+        creq.item_id = (unsigned int)nIDButton;
+        creq.aux_handle = uCheck ? 1ULL : 0ULL;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DIALOG_SEND_MSG, &creq);
+    }
     return 1;
 }
 
 __declspec(dllexport) UINT IsDlgButtonChecked(HANDLE hDlg, int nIDButton)
 {
-    (void)hDlg;
-    (void)nIDButton;
-    return 0;
+    if (!hDlg)
+        return 0;
+    struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
+    /* Only query kernel per-control state for positive IDs; item_id == 0
+     * queries dialog-level state (def_id_word) and must not alias button 0. */
+    if (ds && ds->k_dlg_handle != 0ULL && nIDButton > 0)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.item_id = (unsigned int)nIDButton;
+        if (user32_controls_syscall(WIN_CTRL_OP_QUERY_DIALOG, &creq) == 0LL && (creq.out_u32_2 & 0x200u) != 0u)
+            return (creq.out_u32_2 & 0x100u) ? 1u : 0u;
+    }
+    struct user32_dlg_btn_check* slot = user32_dlg_btn_slot(hDlg, nIDButton, 0);
+    return slot ? slot->state : 0u;
 }
 
 __declspec(dllexport) BOOL CheckRadioButton(HANDLE hDlg, int nIDFirstButton, int nIDLastButton, int nIDCheckButton)
 {
-    (void)hDlg;
-    (void)nIDFirstButton;
-    (void)nIDLastButton;
-    (void)nIDCheckButton;
+    if (!hDlg)
+        return 0;
+    for (int i = 0; i < USER32_DLG_BTN_CHECK_CAP; ++i)
+    {
+        if (s_dlg_btn_checks[i].in_use && s_dlg_btn_checks[i].hdlg == hDlg &&
+            s_dlg_btn_checks[i].ctrl_id >= nIDFirstButton && s_dlg_btn_checks[i].ctrl_id <= nIDLastButton)
+        {
+            s_dlg_btn_checks[i].state = (s_dlg_btn_checks[i].ctrl_id == nIDCheckButton) ? 1u : 0u;
+        }
+    }
+    struct user32_dlg_btn_check* sel = user32_dlg_btn_slot(hDlg, nIDCheckButton, 1);
+    if (sel)
+        sel->state = 1u;
+    struct dlg_state* ds = dlg_state_for_hwnd(hDlg);
+    if (ds && ds->k_dlg_handle != 0ULL)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.handle = ds->k_dlg_handle;
+        creq.msg = WIN_CTRL_BM_SETCHECK;
+        creq.item_id = (unsigned int)nIDCheckButton;
+        creq.aux_handle = 1ULL;
+        (void)user32_controls_syscall(WIN_CTRL_OP_DIALOG_SEND_MSG, &creq);
+    }
     return 1;
 }
 
@@ -7215,6 +8165,21 @@ __declspec(dllexport) BOOL InsertMenuItemW(HANDLE hmenu, UINT item, BOOL fByPosi
         m->items[j] = m->items[j - 1];
     ++m->count;
     user32_menu_apply_mii(hmenu, &m->items[pos], mii, 1);
+    {
+        const struct user32_menu_item* it = &m->items[pos];
+        UINT mf = 0u;
+        if (it->flags & USER32_KMENU_FLAG_SEPARATOR)
+            mf |= USER32_MF_SEPARATOR;
+        if (it->flags & USER32_KMENU_FLAG_DISABLED)
+            mf |= USER32_MF_GRAYED;
+        if (it->flags & USER32_KMENU_FLAG_CHECKED)
+            mf |= USER32_MF_CHECKED;
+        if (it->submenu)
+            mf |= USER32_MF_POPUP;
+        const unsigned long long id_or_sub =
+            it->submenu ? (unsigned long long)it->submenu : (unsigned long long)it->action_id;
+        user32_menu_sync_append_kernel(m, mf, id_or_sub, it->label);
+    }
     return 1;
 }
 
@@ -7455,7 +8420,7 @@ __declspec(dllexport) BOOL SetWindowPlacement(HANDLE hwnd, const void* lpwndpl)
 
 __declspec(dllexport) long GetDialogBaseUnits(void)
 {
-    return (long)((16 << 16) | 8);
+    return (long)((USER32_DLG_BASE_UNIT_Y << 16) | USER32_DLG_BASE_UNIT_X);
 }
 
 #define USER32_ATOM_STR_CAP 64
@@ -7634,7 +8599,20 @@ __declspec(dllexport) BOOL DrawFocusRect(HANDLE hdc, const int* lprc)
     return 1;
 }
 
-/* --- Scrollbar info --- */
+/* --- Scrollbar info ---
+ * Top-level (compositor) windows keep their scroll state in the kernel
+ * controls dispatcher, mirrored in s_scrolls. Child windows are
+ * userland-only handles the kernel denies, so their state lives in
+ * s_scrolls alone and thumb geometry comes from user32_scroll_core.h. */
+#include "user32_scroll_core.h"
+
+/* Default track / thumb metrics; the same values are sent to the
+ * kernel for top-level windows. SB_HORZ is 200 x 16, SB_VERT and
+ * SB_CTL are 16 x 200. */
+#define USER32_SCROLL_TRACK_LONG 200
+#define USER32_SCROLL_TRACK_THICK 16
+#define USER32_SCROLL_MIN_THUMB 16
+
 struct user32_scrollinfo
 {
     UINT cbSize;
@@ -7686,6 +8664,29 @@ __declspec(dllexport) BOOL GetScrollInfo(HANDLE hwnd, int nBar, void* lpsi)
     struct user32_scrollinfo* dst = (struct user32_scrollinfo*)lpsi;
     if (!hwnd || !dst || dst->cbSize < sizeof(*dst))
         return 0;
+    if (nBar >= 0 && nBar <= 2 && !user32_is_child_handle(hwnd))
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)hwnd;
+        creq.item_id = (unsigned int)nBar;
+        if (user32_controls_syscall(WIN_CTRL_OP_GET_SCROLL_INFO, &creq) == 0LL)
+        {
+            if (dst->fMask & 0x01u /* SIF_RANGE */)
+            {
+                dst->nMin = (int)creq.out_u32_2;
+                dst->nMax = (int)creq.out_u32_3;
+            }
+            if (dst->fMask & 0x02u /* SIF_PAGE */)
+                dst->nPage = creq.out_u32_1;
+            if (dst->fMask & 0x04u /* SIF_POS */)
+                dst->nPos = (int)creq.out_u32_0;
+            if (dst->fMask & 0x10u /* SIF_TRACKPOS */)
+                dst->nTrackPos = (int)creq.out_u32_0;
+            return 1;
+        }
+    }
     const struct user32_scroll_rec* rec = user32_scroll_slot(hwnd, nBar, 0);
     struct user32_scrollinfo fallback = {(UINT)sizeof(fallback), 0, 0, 100, 0, 0, 0};
     const struct user32_scrollinfo* src = rec ? &rec->si : &fallback;
@@ -7725,6 +8726,37 @@ __declspec(dllexport) int SetScrollInfo(HANDLE hwnd, int nBar, const void* lpsi,
     if (rec->si.nPos > rec->si.nMax)
         rec->si.nPos = rec->si.nMax;
     rec->si.nTrackPos = rec->si.nPos;
+    if (user32_is_child_handle(hwnd))
+    {
+        /* Child window: no kernel record. Apply the clamp the kernel
+         * applies for top-level windows, nPos in [nMin, nMax - max(nPage - 1, 0)]. */
+        struct user32_scroll_geom geom;
+        user32_scroll_thumb_compute(rec->si.nMin, rec->si.nMax, rec->si.nPage, rec->si.nPos, USER32_SCROLL_TRACK_LONG,
+                                    USER32_SCROLL_MIN_THUMB, &geom);
+        rec->si.nPos = geom.clamped_pos;
+        rec->si.nTrackPos = rec->si.nPos;
+    }
+    else if (nBar >= 0 && nBar <= 2)
+    {
+        struct user32_win_controls_req creq;
+        user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+        creq.abi_version = WIN_CTRL_ABI_VERSION;
+        creq.hwnd = (unsigned long long)hwnd;
+        creq.item_id = (unsigned int)nBar;
+        creq.x = rec->si.nMin;
+        creq.y = rec->si.nMax;
+        creq.w = (int)rec->si.nPage;
+        creq.h = rec->si.nPos;
+        creq.param_a = 1;
+        creq.param_b = USER32_SCROLL_MIN_THUMB;
+        creq.param_c = (nBar == 0) ? USER32_SCROLL_TRACK_LONG : USER32_SCROLL_TRACK_THICK;
+        creq.param_d = (nBar == 0) ? USER32_SCROLL_TRACK_THICK : USER32_SCROLL_TRACK_LONG;
+        if (user32_controls_syscall(WIN_CTRL_OP_SET_SCROLL_INFO, &creq) == 0LL)
+        {
+            rec->si.nPos = (int)creq.out_u32_0;
+            rec->si.nTrackPos = rec->si.nPos;
+        }
+    }
     if (redraw)
         (void)InvalidateRect(hwnd, 0, 0);
     return rec->si.nPos;
@@ -8083,13 +9115,44 @@ __declspec(dllexport) BOOL CopyRect(int* lprcDst, const int* lprcSrc)
 
 __declspec(dllexport) BOOL DestroyCursor(HANDLE hCursor)
 {
-    (void)hCursor;
-    return 1;
+    const unsigned long long raw = (unsigned long long)hCursor;
+    if (raw == 0ULL || raw > 0xFFFFFFFFULL)
+        return 0;
+    const unsigned int v = (unsigned int)raw;
+    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
+    {
+        long long rv = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_GDI_DELETE_OBJECT) /* SYS_GDI_DELETE_OBJECT */, "D"((long long)v)
+                         : "memory");
+        return rv ? 1 : 0;
+    }
+    if (v >= 32512u && v <= 0xFFFFu)
+        return 1;
+    if (v >= 256u && v < 32512u)
+    {
+        long long rv = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_GDI_CREATE_CURSOR_RGBA) /* SYS_GDI_CREATE_CURSOR_RGBA */, "D"(0LL),
+                           "S"(0LL), "d"((long long)v)
+                         : "memory");
+        return rv ? 1 : 0;
+    }
+    return 0;
 }
 
 __declspec(dllexport) UINT GetDoubleClickTime(void)
 {
-    return 500u;
+    return (UINT)user32_spi_store_double_click_time();
+}
+
+__declspec(dllexport) BOOL SetDoubleClickTime(UINT ms)
+{
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    return user32_spi_store_action(&env, 0x0020u /* SPI_SETDOUBLECLICKTIME */, ms, (void*)0, 0, 0u) ? 1 : 0;
 }
 
 __declspec(dllexport) LPARAM GetMessageExtraInfo(void)
@@ -8233,13 +9296,32 @@ __declspec(dllexport) int GetKeyNameTextW(long lParam, wchar_t16* lpString, int 
     return 0;
 }
 
+static void user32_format_klid_hex(UINT klid, char out[9])
+{
+    static const char kHex[16] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
+    for (int i = 0; i < 8; ++i)
+        out[i] = kHex[(klid >> ((7 - i) * 4)) & 0xFu];
+    out[8] = 0;
+}
+
+__declspec(dllexport) BOOL GetKeyboardLayoutNameA(char* pwszKLID)
+{
+    if (!pwszKLID)
+        return 0;
+    const UINT klid = user32_get_thread_hkl(0u) & 0xFFFFu;
+    user32_format_klid_hex(klid, pwszKLID);
+    return 1;
+}
+
 __declspec(dllexport) BOOL GetKeyboardLayoutNameW(wchar_t16* pwszKLID)
 {
     if (!pwszKLID)
         return 0;
-    static const wchar_t16 kUs[] = {'0', '0', '0', '0', '0', '4', '0', '9', 0};
+    char buf[9];
+    const UINT klid = user32_get_thread_hkl(0u) & 0xFFFFu;
+    user32_format_klid_hex(klid, buf);
     for (int i = 0; i < 9; ++i)
-        pwszKLID[i] = kUs[i];
+        pwszKLID[i] = (wchar_t16)(unsigned char)buf[i];
     return 1;
 }
 
@@ -8509,30 +9591,101 @@ __declspec(dllexport) HANDLE RemovePropW(HANDLE hwnd, const wchar_t16* lpString)
     return 0;
 }
 
+struct user32_scrollbarinfo
+{
+    DWORD cbSize;
+    int rcLeft;
+    int rcTop;
+    int rcRight;
+    int rcBottom;
+    int dxyLineButton;
+    int xyThumbTop;
+    int xyThumbBottom;
+    int reserved;
+    DWORD rgstate[6];
+};
+
 __declspec(dllexport) int SetScrollPos(HANDLE hWnd, int nBar, int nPos, BOOL bRedraw)
 {
-    (void)hWnd;
-    (void)nBar;
-    (void)bRedraw;
-    return nPos;
+    if (!hWnd)
+        return 0;
+    struct user32_scrollinfo cur;
+    user32_zero_mem(&cur, (unsigned int)sizeof(cur));
+    cur.cbSize = (UINT)sizeof(cur);
+    cur.fMask = 0x04u; /* SIF_POS */
+    int prev = 0;
+    if (GetScrollInfo(hWnd, nBar, &cur))
+        prev = cur.nPos;
+    cur.fMask = 0x04u; /* SIF_POS */
+    cur.nPos = nPos;
+    (void)SetScrollInfo(hWnd, nBar, &cur, bRedraw);
+    return prev;
 }
 
 __declspec(dllexport) BOOL SetScrollRange(HANDLE hWnd, int nBar, int nMinPos, int nMaxPos, BOOL bRedraw)
 {
-    (void)hWnd;
-    (void)nBar;
-    (void)nMinPos;
-    (void)nMaxPos;
-    (void)bRedraw;
+    if (!hWnd)
+        return 0;
+    struct user32_scrollinfo si;
+    user32_zero_mem(&si, (unsigned int)sizeof(si));
+    si.cbSize = (UINT)sizeof(si);
+    si.fMask = 0x01u; /* SIF_RANGE */
+    si.nMin = nMinPos;
+    si.nMax = nMaxPos;
+    (void)SetScrollInfo(hWnd, nBar, &si, bRedraw);
     return 1;
 }
 
 __declspec(dllexport) BOOL GetScrollBarInfo(HANDLE hwnd, long idObject, void* psbi)
 {
-    (void)hwnd;
-    (void)idObject;
-    if (!psbi)
+    if (!hwnd || !psbi)
         return 0;
+    struct user32_scrollbarinfo* sbi = (struct user32_scrollbarinfo*)psbi;
+    if (sbi->cbSize != 0u && sbi->cbSize < (DWORD)sizeof(*sbi))
+        return 0;
+    unsigned int bar = 1u; /* SB_VERT default */
+    if (idObject == -6L /* OBJID_HSCROLL */)
+        bar = 0u;
+    else if (idObject == -4L /* OBJID_CLIENT */)
+        bar = 2u;
+    struct user32_win_controls_req creq;
+    user32_zero_mem(&creq, (unsigned int)sizeof(creq));
+    creq.abi_version = WIN_CTRL_ABI_VERSION;
+    creq.hwnd = (unsigned long long)hwnd;
+    creq.item_id = bar;
+    sbi->dxyLineButton = 16;
+    sbi->reserved = 0;
+    for (int i = 0; i < 6; ++i)
+        sbi->rgstate[i] = 0u;
+    if (!user32_is_child_handle(hwnd) && user32_controls_syscall(WIN_CTRL_OP_GET_SCROLL_INFO, &creq) == 0LL)
+    {
+        /* out_rect_* holds the full scrollbar track bounds; out_i32_0..1 hold thumb offset & size. */
+        sbi->rcLeft = creq.out_rect_x;
+        sbi->rcTop = creq.out_rect_y;
+        sbi->rcRight = creq.out_rect_x + creq.out_rect_w;
+        sbi->rcBottom = creq.out_rect_y + creq.out_rect_h;
+        sbi->xyThumbTop = creq.out_i32_0;
+        sbi->xyThumbBottom = creq.out_i32_0 + creq.out_i32_1;
+        if (creq.out_i32_3 == 0)
+            sbi->rgstate[0] = 0x00000001u; /* STATE_SYSTEM_UNAVAILABLE */
+    }
+    else
+    {
+        /* Child window (userland-only handle) or no kernel record:
+         * derive the same geometry from the local scroll record. */
+        const struct user32_scroll_rec* rec = user32_scroll_slot(hwnd, (int)bar, 0);
+        struct user32_scroll_geom geom;
+        user32_scroll_thumb_compute(rec ? rec->si.nMin : 0, rec ? rec->si.nMax : 100, rec ? rec->si.nPage : 0u,
+                                    rec ? rec->si.nPos : 0, USER32_SCROLL_TRACK_LONG, USER32_SCROLL_MIN_THUMB, &geom);
+        sbi->rcLeft = 0;
+        sbi->rcTop = 0;
+        sbi->rcRight = (bar == 0u) ? USER32_SCROLL_TRACK_LONG : USER32_SCROLL_TRACK_THICK;
+        sbi->rcBottom = (bar == 0u) ? USER32_SCROLL_TRACK_THICK : USER32_SCROLL_TRACK_LONG;
+        sbi->xyThumbTop = geom.thumb_offset;
+        sbi->xyThumbBottom = geom.thumb_offset + geom.thumb_size;
+        if (!geom.enabled)
+            sbi->rgstate[0] = 0x00000001u; /* STATE_SYSTEM_UNAVAILABLE */
+    }
     return 1;
 }
 
@@ -8748,19 +9901,6 @@ __declspec(dllexport) HANDLE RemovePropA(HANDLE hwnd, const char* lpString)
     return RemovePropW(hwnd, w);
 }
 
-__declspec(dllexport) DWORD CharLowerBuffW(wchar_t16* lpsz, DWORD cchLength)
-{
-    if (!lpsz)
-        return 0;
-    for (DWORD i = 0; i < cchLength; ++i)
-    {
-        wchar_t16 c = lpsz[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 0x00C0 && c <= 0x00DE && c != 0x00D7))
-            lpsz[i] = (wchar_t16)(c + 32);
-    }
-    return cchLength;
-}
-
 __declspec(dllexport) int FillRect(HANDLE hdc, const int* lprc, HANDLE hbr)
 {
     if (!hdc || !lprc)
@@ -8851,3 +9991,4 @@ __declspec(dllexport) BOOL GetPointerPenInfoHistory(UINT pointerId, UINT* entrie
         *entriesCount = 0u;
     return 0;
 }
+#endif /* !DUETOS_USER32_BMP_DECODE_ONLY */

@@ -13,6 +13,7 @@ KLOG = (ROOT / "kernel/log/klog.cpp").read_text(encoding="utf-8")
 PERSIST = (ROOT / "kernel/log/klog_persist.cpp").read_text(encoding="utf-8")
 PERSIST_H = (ROOT / "kernel/log/klog_persist.h").read_text(encoding="utf-8")
 RING_PATH = ROOT / "kernel/log/klog_pending_ring.h"
+POLICY = (ROOT / "kernel/log/klog_persist_policy.h").read_text(encoding="utf-8")
 PROFILE = (ROOT / "tools/test/profile-boot-smoke.sh").read_text(encoding="utf-8")
 BOCHS = (ROOT / "tools/test/bochs-smoke.sh").read_text(encoding="utf-8")
 CTEST = (ROOT / "tools/test/ctest-boot-smoke.sh").read_text(encoding="utf-8")
@@ -37,11 +38,25 @@ def function_body(source: str, signature: str) -> str:
 class ProducerContract(unittest.TestCase):
     def test_line_sink_only_validates_and_enqueues(self) -> None:
         body = function_body(PERSIST, "void LineSink(")
-        self.assertIn("klog_pending::Enqueue", body)
+        self.assertIn("klog_pending::Submit", body)
         self.assertNotIn("FlushArea", body)
         self.assertNotIn("Fat32", body)
         self.assertNotIn("g_area_files", body)
         self.assertNotIn("CurrentCpu", body)
+        # Producers may run in IRQ context or under g_sched_lock: no scheduler
+        # wakeups or task creation from the logging path.
+        self.assertNotIn("sched::", body)
+        self.assertNotIn("WaitQueue", body)
+
+    def test_producer_policy_is_lock_free_and_scheduler_free(self) -> None:
+        submit = function_body(POLICY, "inline SubmitResult Submit(")
+        self.assertIn("EnqueueCounted", submit)
+        self.assertIn("kClaimAttempts", submit)
+        for forbidden in ("sched::", "WaitQueue", "Fat32", "for (;;)", "while (true)"):
+            self.assertNotIn(forbidden, POLICY)
+        doorbell = function_body(POLICY, "inline void RequestDrain(")
+        self.assertIn("drain_doorbell", doorbell)
+        self.assertIn("kDrainHighWater", POLICY)
 
     def test_shared_line_accumulator_is_retired(self) -> None:
         self.assertNotIn("g_current_log_level", KLOG)
@@ -61,7 +76,7 @@ class ConsumerContract(unittest.TestCase):
     def test_fixed_ring_uses_sequence_publication(self) -> None:
         self.assertTrue(RING_PATH.is_file())
         ring = RING_PATH.read_text(encoding="utf-8")
-        self.assertIn("kCapacity = 256", ring)
+        self.assertIn("kCapacity = 1024", ring)
         self.assertIn("kClaimAttempts = 8", ring)
         self.assertIn("__ATOMIC_RELEASE", ring)
         self.assertIn("__ATOMIC_ACQUIRE", ring)
@@ -76,6 +91,34 @@ class ConsumerContract(unittest.TestCase):
         self.assertRegex(owned, r"drained\s*<\s*klog_pending::kCapacity")
         self.assertIn("klog_pending::Dequeue", owned)
         self.assertNotIn("g_in_flush", PERSIST)
+
+    def test_drain_worker_polls_doorbell_in_process_context(self) -> None:
+        worker = function_body(PERSIST, "void DrainWorkerMain(")
+        self.assertIn("SchedSleepTicks", worker)
+        self.assertIn("TakeDrainRequest", worker)
+        self.assertIn("FlushAllAreas()", worker)
+        install = function_body(PERSIST, "bool KlogPersistInstall(")
+        self.assertIn('SchedCreate(DrainWorkerMain, nullptr, "klog-drain")', install)
+
+    def test_overflow_signature_only_for_genuine_loss(self) -> None:
+        report = function_body(PERSIST, "void ReportPendingDrops(")
+        take = report.index("TakeNewDrops")
+        take_contention = report.index("TakeNewContentionDrops")
+        guard = report.index("if (lost == 0)")
+        full_guard = report.index("if (full != 0)")
+        full_signature = report.index("pending queue full")
+        contention_guard = report.index("if (contended != 0)")
+        contention_signature = report.index("pending queue contention")
+        self.assertLess(take, guard)
+        self.assertLess(take_contention, guard)
+        self.assertLess(guard, full_guard)
+        self.assertLess(full_guard, full_signature)
+        self.assertLess(contention_guard, contention_signature)
+        # Each loss cause is counted on its own counter.
+        counted = function_body(POLICY, "inline void CountLoss(")
+        self.assertIn("EnqueueStatus::Contended", counted)
+        self.assertIn("contended_lines", counted)
+        self.assertIn("dropped_lines", counted)
 
     def test_public_flush_reports_gate_contention(self) -> None:
         self.assertIn("bool KlogPersistFlush();", PERSIST_H)
@@ -101,11 +144,12 @@ class ConsumerContract(unittest.TestCase):
 class GateContract(unittest.TestCase):
     def test_queue_has_native_concurrency_coverage(self) -> None:
         self.assertIn("add_host_test(klog_pending_ring)", HOST_CMAKE)
+        self.assertIn("add_host_test(klog_persist_flood)", HOST_CMAKE)
 
     def test_boot_gates_reject_queue_overflow(self) -> None:
-        marker = "[klog-persist] pending queue full"
-        for source in (PROFILE, BOCHS, CTEST):
-            self.assertIn(marker, source)
+        for marker in ("[klog-persist] pending queue full", "[klog-persist] pending queue contention"):
+            for source in (PROFILE, BOCHS, CTEST):
+                self.assertIn(marker, source)
 
     def test_contract_is_wired_into_hosted_ci(self) -> None:
         self.assertIn("python3 tools/test/test-klog-persist-smp-contract.py", WORKFLOW)

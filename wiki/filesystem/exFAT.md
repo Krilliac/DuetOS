@@ -5,9 +5,11 @@
 > **Execution context:** Kernel — process context, polling synchronous
 > at probe time
 >
-> **Maturity:** Read + bounded root-directory write (in-place / append /
-> create / truncate); subdirectory recursion deferred. VFS-mounted
-> read-only at `/disk/exfat<N>` for volumes the ownership gate admits.
+> **Maturity:** Read + DuetOS-owned directory & file write (root +
+> recursive subdirectories up to depth 32: `mkdir` / `create` /
+> `in-place` / `append` / `truncate`). VFS-mounted read-only at
+> `/disk/exfat<N>` with multi-component path resolution for volumes the
+> ownership gate admits.
 
 ## Overview
 
@@ -56,13 +58,20 @@ boot sector first and dispatch by signature.
 - **Boot sector record.** Captures `bytes_per_sector_shift`,
   `sectors_per_cluster_shift`, FAT offset/length, cluster heap
   offset/count, and `first_cluster_of_root` into a `Volume` struct.
-- **Root directory walk.** Reads the **first cluster** of the root
-  directory and decodes each entry triad into a `DirEntry` record
-  containing name, FAT-style attribute byte (0x10 = DIR,
-  0x20 = ARCH), first cluster, valid-data length, and size.
+- **Root directory walk.** Follows the full root-directory FAT chain
+  (up to `kMaxRootDirClusters = 1024`, with Brent cycle detection) via
+  `RootDirCursor` / `NextFileDirentSet` and decodes multi-sector and
+  cross-cluster dirent sets (up to 255-char names = 19 × 32-byte slots)
+  into `DirEntry` records containing name (256-byte buffer), FAT-style
+  attribute byte (0x10 = DIR, 0x20 = ARCH), first cluster, valid-data
+  length, and size.
 - **Per-volume registry.** Up to `kMaxVolumes = 8` exFAT volumes
-  tracked; each volume captures up to `kMaxDirEntries = 32` root
-  entries on probe. Look up by index via `ExfatVolumeByIndex`.
+  tracked; each volume caches up to `kMaxDirEntries = 32` root
+  entries on probe (`ExfatFindInRoot` searches this cached snapshot),
+  while on-disk create/append/truncate operations traverse the complete
+  multi-cluster root chain via `FindDirentSet` (`ExfatCreateInRoot`,
+  `ExfatAppendInRoot`, `ExfatTruncateInRoot`).
+  Look up by index via `ExfatVolumeByIndex`.
 
 ## API
 
@@ -79,6 +88,10 @@ boot sector first and dispatch by signature.
 | `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush.                 |
 | `ExfatCreateInRoot(...)`    | Create a new root file from a byte buffer, then flush.                      |
 | `ExfatTruncateInRoot(...)`  | Grow / shrink a root file's logical size (zero-fill on grow), then flush.   |
+| `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). Backed directly by VFS `ExfatLookup`. |
+| `ExfatListDir(v, path, out, max)` | Enumerate root (`""`/`"/"`) or nested subdirectory entries across full multi-cluster chains. |
+| `ExfatMkdir(v, path)`       | Create a subdirectory on a DuetOS-owned writable volume (allocates/zeros cluster, updates parent StreamExtension on growth, rolls back on failure). |
+| `Exfat{Create,Append,Truncate}AtPath(...)` | Path-addressed file create, append, and truncate inside root or nested subdirectories (with `NoFatChain=1` FAT materialization on growth). |
 
 All write paths refuse a read-only device (`BlockDeviceIsWritable`)
 and route a `BlockDeviceFlush` through to non-volatile media on
@@ -107,26 +120,30 @@ clear.
 
 ## Known Limits / GAPs
 
-- **First cluster of root only (enumeration).** Probe enumerates
-  only the root's first cluster into the registry; a multi-cluster
-  root's later entries aren't cached. The FAT chain walker exists
-  (used by the read/write paths) but the probe-time enumeration is
-  still first-cluster. Practically the first cluster (≥ 32 KiB on
-  default-formatted media) carries the first ~100 root entries —
-  adequate for test images, inadequate for a fully-populated camera
-  SD card.
-- **No subdirectory recursion.** Only the root is walked / written;
-  opening a subdirectory is a future slice. All write APIs are
-  `…InRoot`. The VFS lookup (`ExfatLookup` in `fs/mount.cpp`) inherits
-  the same limit: a path with more than one component past the mount
-  point is a miss, not a mis-resolve.
-- **Dirent-set GAPs.** `exfat.cpp:772` — a dirent set that straddles
-  a sector boundary is not produced by the walker (the read path
-  assumes the set lives within one buffered sector). `exfat.cpp:826`
-  — a dirent set larger than one sector is unsupported and rejected.
-- **No upcase-table awareness.** Case-insensitive matching uses
-  raw ASCII; correct exFAT behaviour requires consulting the
-  on-disk upcase table for non-ASCII collation.
+- **Root-directory listing snapshot cap (`kMaxDirEntries = 32`).**
+  Multi-cluster root directory walking, slot-granular RMW across sector
+  and cluster boundaries (up to 255-char / 19-slot dirent sets), and
+  automatic root-directory chain growth with rollback on allocation
+  failure are all live (`exfat_selftest.cpp` Phases 8–9 and
+  `tests/host/test_exfat_multisector.cpp`). The in-memory `Volume`
+  registry still caches the first `kMaxDirEntries = 32` entries for
+  quick inspection, while on-disk lookup and write operations traverse
+  the full root FAT chain (capped at `kMaxRootDirClusters = 1024`).
+- **Subdirectory recursion & multi-component VFS landed (Wave 9).**
+  `ExfatFindByPath`, `ExfatListDir`, `ExfatMkdir`, and
+  `Exfat{Create,Append,Truncate}AtPath` walk and mutate arbitrary nested
+  subdirectories up to `kMaxSubdirDepth = 32` (handling both FAT-chained
+  and `NoFatChain=1` directories and updating parent Stream-Extension
+  sizes/checksums on growth), wired into VFS `ExfatLookup`
+  (`exfat_selftest.cpp` Phase 10, `tests/host/test_exfat_subdirs.cpp`).
+- **Foreign read-only interop & on-disk Up-case Table collation landed (Wave 11).**
+  `ExfatMountForeignReadOnly` / `VfsMountForeignExfatReadOnly` mount non-DuetOS
+  exFAT volumes strictly read-only (`read_only = true`, zero `BlockOwnedRegionAdd`,
+  all mutating APIs fail closed). The Rust + kernel parser decodes uncompressed
+  and `0xFFFF` run-length compressed Up-case Tables (entry type `0x82`) with
+  32-bit checksum verification for non-ASCII BMP case-insensitive lookup and
+  name hashing, falling back cleanly to ASCII folding when absent or corrupt
+  (`exfat_selftest.cpp`, `tests/host/test_exfat_subdirs.cpp`, `tests/host/test_fs_wave11.cpp`).
 
 ## Threading & Locking Model
 

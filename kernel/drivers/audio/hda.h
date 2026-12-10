@@ -1,6 +1,9 @@
 #pragma once
 
 #include "drivers/audio/audio.h"
+#include "drivers/audio/hda_codec_graph.h"
+#include "drivers/audio/hda_codec_quirks.h"
+#include "drivers/audio/hda_hdmi.h"
 #include "drivers/audio/hda_jack.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -39,12 +42,20 @@
  *   - `Teardown()` — frees the CORB / RIRB DMA region and
  *     clears the bring-up flag.
  *
- * Out of scope (v0):
- *   - IRQ wiring (we poll RIRBWP for verb responses; same
- *     applies to stream-position sync).
- *   - Codec configuration (SET_PIN_WIDGET_CONTROL,
- *     SET_AMP_GAIN_MUTE, SET_CONVERTER_FORMAT) — needs a real
- *     audio routing graph.
+ * Interrupts: BringUp binds a single MSI vector when the function
+ * exposes the MSI capability; StreamSetInterrupts() then enables
+ * per-stream IOC interrupts. Verb responses stay polled (RIRBWP /
+ * Immediate Command). Legacy INTx is not wired: the kernel has no
+ * _PRT resolution for PCI INTx yet, so a controller without MSI is
+ * driven by DMA-position polling.
+ *
+ * Codec configuration: the bring-up walker records a full widget
+ * graph per codec (hda_codec_graph.h); FindFirstOutputPath /
+ * FindFirstInputPath pick pins that have a real DAC/ADC route and
+ * ConfigureOutputPath / ConfigureInputPath program that route
+ * (connection selects, mixer input amps, EAPD, pin control).
+ *
+ * Out of scope:
  *   - Multi-controller support — the static state is single-
  *     controller. A multi-HDA box logs the gap and skips bring
  *     up of the second controller.
@@ -91,6 +102,52 @@ inline constexpr u32 kHdaRirbBytes = kHdaRirbEntries * 8;
 inline constexpr u32 kHdaBdlEntries = 256;
 inline constexpr u32 kHdaBdlBytes = kHdaBdlEntries * 16;
 
+// DMA Position Buffer (HDA spec §3.3.26-27 / §3.6.4).
+// Each stream descriptor has an 8-byte slot in a 128-byte-aligned host
+// buffer: low 32 bits = DMA Position in Buffer (DPIB), high 32 bits = 0.
+inline constexpr u64 kHdaRegDplbaseOffset = 0x70;
+inline constexpr u64 kHdaRegDpubaseOffset = 0x74;
+inline constexpr u32 kHdaDplbaseEnableBit = 1u << 0;
+inline constexpr u32 kHdaDplbaseAddrMask = 0xFFFFFF80u;
+inline constexpr u32 kHdaPosBufEntryBytes = 8;
+inline constexpr u32 kHdaPosBufMaxStreams = 32;
+inline constexpr u32 kHdaPosBufBytes = kHdaPosBufMaxStreams * kHdaPosBufEntryBytes;
+
+/// Encode DPLBASE (0x70): 128-byte-aligned low 32 bits of the DMA Position
+/// Buffer physical address plus optional bit 0 enable.
+inline constexpr u32 EncodeDplbase(u64 phys_addr, bool enable)
+{
+    const u32 lo = static_cast<u32>(phys_addr & 0xFFFFFFFFu) & kHdaDplbaseAddrMask;
+    return enable ? (lo | kHdaDplbaseEnableBit) : lo;
+}
+
+/// Encode DPUBASE (0x74): upper 32 bits of the DMA Position Buffer physical
+/// address.
+inline constexpr u32 EncodeDpubase(u64 phys_addr)
+{
+    return static_cast<u32>(phys_addr >> 32);
+}
+
+/// Read the 32-bit DPIB word for stream descriptor `sd_idx` from a DMA
+/// Position Buffer array of 32-bit words (2 DWORDs per stream descriptor).
+inline constexpr u32 DecodePosBufEntry(const u32* posbuf_dwords, u8 sd_idx, u8 total_streams)
+{
+    if (posbuf_dwords == nullptr || sd_idx >= total_streams || sd_idx >= kHdaPosBufMaxStreams)
+        return 0;
+    return posbuf_dwords[static_cast<u32>(sd_idx) * 2u];
+}
+
+/// Choose between a DMA Position Buffer reading and SD_LPIB. Uses the posbuf
+/// value when enabled, non-zero, and strictly within `cbl_bytes` (when
+/// `cbl_bytes != 0`); otherwise falls back cleanly to `lpib_val` (handling
+/// emulators/controllers that do not update the position buffer or at wrap).
+inline constexpr u32 SelectStreamPosition(u32 posbuf_val, bool posbuf_enabled, u32 lpib_val, u32 cbl_bytes = 0)
+{
+    if (posbuf_enabled && posbuf_val != 0 && (cbl_bytes == 0 || posbuf_val < cbl_bytes))
+        return posbuf_val;
+    return lpib_val;
+}
+
 inline constexpr bool HdaTeardownQuiesced(bool streams_halted, bool corb_rirb_halted, bool bus_master_disabled)
 {
     return streams_halted && corb_rirb_halted && bus_master_disabled;
@@ -121,6 +178,11 @@ void Teardown();
 
 /// Diagnostic accessors — used by audio shell logging.
 bool IsBroughtUp();
+bool IsPosBufEnabled();
+/// Returns the active brought-up HDA controller (which may differ from PCI
+/// index 0 when onboard analog PCH/FCH HDA was preferred over a discrete GPU
+/// HDMI/DP controller), or nullptr before BringUp / after Teardown.
+const AudioControllerInfo* ActiveController();
 u32 CodecVendorId(u8 slot);
 u32 CodecDacCount(u8 slot);
 u32 CodecAdcCount(u8 slot);
@@ -144,6 +206,11 @@ u32 ArmedStreamCount();
 /// whatever's in the un-initialised buffer). Returns Ok on
 /// success.
 ::duetos::core::Result<void> StreamRun(const AudioControllerInfo& a, u8 sd_idx, bool run);
+
+/// Halt stream descriptor `sd_idx` (clear RUN) and release its slot in the
+/// controller's armed-stream bitmap so subsequent `StreamArm` calls can reuse
+/// the descriptor cleanly (idempotent).
+::duetos::core::Result<void> StreamDisarm(const AudioControllerInfo& a, u8 sd_idx);
 
 /// Read stream descriptor `sd_idx`'s Link Position In Buffer
 /// (SD_LPIB) — the byte offset the DMA engine has consumed within
@@ -191,9 +258,176 @@ struct BdlEntry
                                                      u8 channel);
 
 /// SET_PIN_WIDGET_CONTROL — verb 0x707. payload bits: 6 = output
-/// enabled, 5 = input enabled, 7 = headphone amp enabled. For
-/// "drive the speaker pin" pass 0x40.
+/// enabled, 5 = input enabled, 7 = headphone amp enabled, 2:0 = VREF.
 ::duetos::core::Result<void> CodecSetPinWidgetControl(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+
+/// SET_EAPD_BTLENABLE — verb 0x70C. Bit 1 (0x02) enables the external
+/// amplifier (EAPD) required by Realtek ALC887/892/897/1150/1200/1220,
+/// Conexant, and Cirrus speaker/headphone pins.
+::duetos::core::Result<void> CodecSetEapdBtlEnable(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+
+/// SET_POWER_STATE — verb 0x705. Payload 0x00 brings an AFG or widget to D0.
+::duetos::core::Result<void> CodecSetPowerState(const AudioControllerInfo& a, u8 codec, u8 node, u8 power_state);
+
+/// GET_PIN_SENSE — verb 0xF09. Bit 31 (0x80000000) reports jack presence;
+/// bit 30 (0x40000000) reports ELD Valid (ELDV) on HDMI/DP digital pins.
+u32 CodecGetPinSense(const AudioControllerInfo& a, u8 codec, u8 node);
+
+/// HDMI/DP Digital Converter & DIP InfoFrame verb wrappers (HDA 1.0a + ECN).
+::duetos::core::Result<void> CodecSetDigiConvert1(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+::duetos::core::Result<void> CodecSetDigiConvert2(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+::duetos::core::Result<void> CodecSetDigiConvert3(const AudioControllerInfo& a, u8 codec, u8 node, u8 payload);
+::duetos::core::Result<void> CodecSetConverterChanCount(const AudioControllerInfo& a, u8 codec, u8 node, u8 channels);
+::duetos::core::Result<void> CodecSetHdmiChanSlot(const AudioControllerInfo& a, u8 codec, u8 pin_node, u8 payload);
+::duetos::core::Result<void> CodecSetUnsolEnable(const AudioControllerInfo& a, u8 codec, u8 pin_node, bool enable,
+                                                 u8 tag);
+
+/// Read the raw ELD v2 buffer from an HDMI/DP pin widget via
+/// `GET_HDMI_DIP_SIZE` (`0xF2E`, selector `0x08`) and `GET_HDMI_ELD_DATA`
+/// (`0xF2F`). Fails closed on zero-length or truncated buffers.
+::duetos::core::Result<void> CodecReadEld(const AudioControllerInfo& a, u8 codec, u8 pin_node, u8* out_buf, u32 max_len,
+                                          u32* out_len);
+
+/// Program an HDMI CEA-861 Audio InfoFrame into a pin widget's DIP buffer
+/// (`SET_HDMI_DIP_XMIT` disable -> `DIP_INDEX=0` -> `DIP_DATA` -> `DIP_XMIT`
+/// best-effort). Validates header and checksum before writing.
+::duetos::core::Result<void> CodecWriteAudioInfoFrame(const AudioControllerInfo& a, u8 codec, u8 pin_node,
+                                                      const u8* frame, u32 len);
+
+/// Optional codec verb transport hook for host testing / software simulation.
+/// Receives the full 32-bit encoded HDA verb (`codec[31:28] | node[27:20] |
+/// verb/payload[19:0]`) and returns the 32-bit codec response (setting
+/// `*out_timed_out = true` on timeout). When non-null, verb dispatch routes
+/// through this hook without touching CORB/RIRB or ICI MMIO registers.
+/// Every verb (CORB/RIRB, ICI, or this hook) is issued under one driver-wide
+/// verb-transport mutex, so the hook is never entered concurrently. Task
+/// context only; the hook must not issue verbs itself.
+using HdaVerbTransportFn = u32 (*)(void* ctx, u32 encoded_verb, bool* out_timed_out);
+void HdaSetVerbTransport(HdaVerbTransportFn fn, void* ctx);
+
+/// Codec route arbitration. Two clients program the codec converter route
+/// and bind it to their own stream descriptor + stream tag:
+/// subsystems/audio/audio_backend (the system mixer path) and the HdaPcm*
+/// layer (hda_pcm.h: boot tone, PCM sink). Each must hold the claim for the
+/// direction it routes before arming a stream for it, and release it after
+/// the stream is disarmed, so the two never re-point the same DAC / ADC at
+/// different stream descriptors underneath each other. A claim is exclusive
+/// and idempotent for the current owner; it fails (false) while the other
+/// client owns that direction. Task context only.
+enum class HdaRouteOwner : u8
+{
+    None = 0,
+    AudioBackend = 1,
+    PcmLayer = 2,
+};
+[[nodiscard]] bool HdaClaimRoute(StreamDirection dir, HdaRouteOwner who);
+/// Releases only when `who` is the current owner (a stale release by the
+/// other client is a no-op).
+void HdaReleaseRoute(StreamDirection dir, HdaRouteOwner who);
+HdaRouteOwner HdaRouteOwnerOf(StreamDirection dir);
+
+inline constexpr u32 kHdaMaxHdmiPins = 16u;
+
+/// Cached live state and parsed ELD v2 sink capabilities for one HDMI/DP pin.
+struct HdaHdmiEndpointInfo
+{
+    bool live;
+    u8 codec_slot;
+    u8 pin_node;
+    u8 dac_node;
+    u8 unsol_tag;
+    bool presence_detect; // GET_PIN_SENSE bit 31 (PD)
+    bool eld_valid;       // GET_PIN_SENSE bit 30 (ELDV)
+    bool eld_parsed;      // true iff ELD v2 read & validated via HdaParseEld
+    HdaDefaultDevice device;
+    u8 max_lpcm_channels;          // cached HdaEldMaxLpcmChannels(eld)
+    u32 best_lpcm_rate_hz;         // cached HdaEldBestLpcmRate(eld, 48000u)
+    u32 configured_rate_hz;        // last successfully configured LPCM rate
+    u8 configured_channels;        // last successfully configured channel count
+    u8 configured_bits_per_sample; // last successfully configured bit depth
+    u8 configured_stream_tag;      // last successfully bound HDA stream tag
+    HdaEldInfo eld;
+};
+
+/// Number of discovered/registered HDMI/DP pins in the live pin table.
+u32 HdaHdmiPinCount();
+
+/// Copy cached HDMI/DP pin state and ELD capabilities for `hdmi_idx`.
+bool HdaGetHdmiPinInfo(u32 hdmi_idx, HdaHdmiEndpointInfo* out);
+
+/// Index of the best connected HDMI/DP pin with valid PD+ELDV, or -1 if none.
+i32 HdaFindActiveHdmiPinIndex();
+
+/// True iff at least one HDMI/DP pin has valid PD+ELDV.
+bool HdaHasActiveHdmiOutput();
+
+/// Register or update an HDMI/DP pin entry in the live pin table.
+/// Returns its index in `[0, kHdaMaxHdmiPins)`, or -1 on invalid args / full.
+i32 HdaRegisterHdmiPin(u8 codec_slot, u8 pin_node, u8 dac_node,
+                       HdaDefaultDevice device = HdaDefaultDevice::DigitalOtherOut, u8 unsol_tag = 0u);
+
+/// Clear cached HDMI/DP pin table state (idempotent).
+void HdaResetHdmiState();
+
+/// Poll `GET_PIN_SENSE` (`0xF09`) on HDMI/DP pin `hdmi_idx`, decode PD+ELDV,
+/// and when both are asserted read and parse ELD v2 via `CodecReadEld` +
+/// `HdaParseEld`, caching monitor name, max LPCM channels, and best LPCM rate.
+/// Clears cached ELD cleanly when PD or ELDV drops.
+::duetos::core::Result<void> HdaRefreshHdmiPinEld(u32 hdmi_idx);
+
+/// Handle a 64-bit RIRB unsolicited response (`resp`, `resp_ex`). Decodes
+/// PD+ELDV hot-plug events for registered HDMI/DP pins and triggers
+/// `HdaRefreshHdmiPinEld()` to refresh or clear cached ELD v2 capabilities.
+/// Returns true iff the entry matched a registered HDMI/DP pin and refreshed.
+bool HdaHandleUnsolicitedResponse(u32 resp, u32 resp_ex);
+
+/// Validate sink ELD LPCM support via `HdaEldSupportsLpcm` and dispatch
+/// converter format, `SET_CONVERTER_CHAN_COUNT`, `SET_DIGI_CONVERT_1/2/3`,
+/// ASP channel-slot mapping (`SET_HDMI_CHAN_SLOT`), CEA-861 Audio InfoFrame
+/// DIP verbs, pin unmute/`OUT_EN`, stream tag, and unsolicited enable through
+/// the codec verb seam.
+::duetos::core::Result<void> HdaConfigureHdmiOutput(u32 hdmi_idx, u32 sample_rate_hz, u8 channels, u8 bits_per_sample,
+                                                    u8 stream_tag = 1u);
+
+#if defined(DUETOS_HOST_TEST)
+/// Reset host-test HDA state, verb transport, HDMI pin table, and mock jack
+/// inventory cleanly between test cases.
+void HdaHostTestReset();
+
+/// Seed a codec and pin widget into the host-test HDA inventory so
+/// `FindFirstOutputPath()` / `FindFirstHdmiOutputPath()` can be exercised
+/// without real PCI/MMIO hardware.
+void HdaHostTestSeedCodecAndJack(u8 codec_slot, u32 vendor_id, u8 first_dac_node, u8 pin_node, u32 config_default_raw,
+                                 bool presence_known, bool present, u32 pin_caps = 0u);
+#endif
+
+/// Discovered connected HDMI/DisplayPort output path (PD=1, optional ELDV=1).
+struct HdmiOutputPath
+{
+    u8 codec;
+    u8 dac_node;
+    u8 pin_node;
+    bool eld_valid;
+    HdaDefaultDevice target;
+};
+
+/// Discover the best connected HDMI/DisplayPort digital output path without
+/// altering analog Speaker/HpOut selection in `FindFirstOutputPath()`.
+::duetos::core::Result<HdmiOutputPath> FindFirstHdmiOutputPath();
+
+/// Bring up an HDMI/DP digital output path: D0 power state, converter format,
+/// converter channel count, Digital Converter Control (DIG1/DIG2/DIG3),
+/// `SET_HDMI_CHAN_SLOT` channel map, CEA-861 Audio InfoFrame DIP, pin unmute
+/// and `OUT_EN`, stream tag binding, and unsolicited PD/ELDV notification.
+::duetos::core::Result<void> ConfigureHdmiOutputPath(const AudioControllerInfo& a, u8 codec, u8 dac_node, u8 pin_node,
+                                                     u8 stream_tag, u16 format,
+                                                     HdaChannelLayout layout = HdaChannelLayout::Stereo2_0,
+                                                     bool keep_alive = true);
+
+/// Re-poll GET_PIN_SENSE across all wired analog jacks in the jack inventory
+/// and refresh their cached presence bits. Safe to call after hot-plugging
+/// headphones or speakers to drive headphone-vs-speaker auto-selection.
+void RefreshJackSense(const AudioControllerInfo& a);
 
 /// Best-effort output routing tuple selected from the codec
 /// inventory. `codec`/`dac_node`/`pin_node` are suitable inputs
@@ -279,6 +513,37 @@ struct InputPath
 /// `stream_tag` channel 0.
 ::duetos::core::Result<void> ConfigureInputPath(const AudioControllerInfo& a, u8 codec, u8 adc_node, u8 pin_node,
                                                 u8 stream_tag, u16 format);
+
+/// Encoded SD_FORMAT / SET_CONVERTER_FORMAT word for `fmt` (HDA 1.0a
+/// section 3.7.1). Unsupported rates fall back to 48 kHz.
+u16 StreamFormatWord(const StreamFormat& fmt);
+
+/// Stream tag StreamArm assigned to stream descriptor `sd_idx` (sd_idx + 1).
+inline constexpr u8 StreamTagForSd(u8 sd_idx)
+{
+    return static_cast<u8>((sd_idx + 1u) & 0xFu);
+}
+
+/// Codec widget graph recorded by the bring-up walker for codec `slot`, or
+/// nullptr when the codec has no Audio Function Group / was not walked.
+/// Pointer is valid until Teardown().
+const HdaCodecGraph* CodecGraph(u8 slot);
+
+/// Enable / disable Interrupt-On-Completion (plus FIFO/descriptor error)
+/// interrupts for stream descriptor `sd_idx` (SD_CTL IOCE|FEIE|DEIE and
+/// INTCTL SIE + GIE). Returns Unsupported when no interrupt vector is bound
+/// (the controller lacks MSI); callers then keep polling the DMA position.
+::duetos::core::Result<void> StreamSetInterrupts(const AudioControllerInfo& a, u8 sd_idx, bool enable);
+
+/// True iff an MSI vector is bound to the controller.
+bool IrqActive();
+/// Total HDA interrupts serviced / IOC events seen on `sd_idx`.
+u64 IrqCount();
+u64 StreamIocCount(u8 sd_idx);
+
+/// Process unsolicited responses queued by the RIRB reader (HDMI/DP
+/// hot-plug, jack sense). Task context only. Returns the number processed.
+u32 HdaDrainUnsolicited();
 
 /// Verb-encoder self-test — exercises EncodeVerb (12+8 form) and
 /// EncodeVerb16 (4+16 form) against canonical inputs and asserts

@@ -1,11 +1,23 @@
 #include "security/auth.h"
 
+#include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "fs/ramfs.h"
+#include "fs/tmpfs.h"
+#include "fs/vfs.h"
+#include "sync/adaptive_mutex.h"
+#else
+#include <mutex>
+#endif
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/event_ring.h"
 #include "security/password_hash.h"
 #include "security/persistence.h"
+#include "sync/lockdep.h"
+#include "sync/spinlock.h"
 #include "time/timekeeper.h"
 #include "util/string.h"
 
@@ -31,7 +43,19 @@ struct Account
     u64 locked_until_ns;
     u32 failed_attempts;
     u32 total_logins;
+    u32 password_gen;
 };
+
+// All accesses to `g_accounts`, `g_session`, `g_decoy_record`, `g_initialized`,
+// `g_persist_suspended`, `g_custom_backend`, `g_has_custom_backend`, and
+// `g_fallback_sealed_*` are serialized by `g_auth_lock`.
+//
+// LOCKING CONTRACT: NEVER log (`KLOG_*`, `SerialWrite`), NEVER call
+// `KMalloc`/`KFree`, NEVER invoke `Panic`/`KASSERT`, NEVER publish events,
+// and NEVER perform Argon2id/PBKDF2/AEAD crypto or VFS/backend I/O while
+// holding `g_auth_lock`.
+constinit duetos::sync::SpinLock g_auth_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = duetos::sync::kLockClassUnclassified};
 
 constinit Account g_accounts[kAuthMaxAccounts] = {};
 
@@ -43,6 +67,60 @@ struct Session
 };
 
 constinit Session g_session = {};
+
+bool g_initialized = false;
+bool g_persist_suspended = false;
+u32 g_next_password_gen = 1u;
+
+// Serializes snapshot-capture + Argon2id/AEAD sealing + storage I/O strictly
+// OUTSIDE g_auth_lock so older snapshots can never overwrite newer ones and
+// concurrent RamVol temp-write/rename operations never interleave.
+// Lock ordering: g_auth_persist_mutex -> g_auth_lock (never reversed).
+#if !defined(DUETOS_HOST_TEST)
+duetos::sync::AdaptiveMutex g_auth_persist_mutex = {};
+
+struct AuthPersistMutexGuard
+{
+    AuthPersistMutexGuard() { duetos::sync::AdaptiveMutexLock(g_auth_persist_mutex); }
+    ~AuthPersistMutexGuard() { duetos::sync::AdaptiveMutexUnlock(g_auth_persist_mutex); }
+
+    AuthPersistMutexGuard(const AuthPersistMutexGuard&) = delete;
+    AuthPersistMutexGuard& operator=(const AuthPersistMutexGuard&) = delete;
+};
+#else
+std::mutex g_auth_persist_mutex;
+
+struct AuthPersistMutexGuard
+{
+    AuthPersistMutexGuard() { g_auth_persist_mutex.lock(); }
+    ~AuthPersistMutexGuard() { g_auth_persist_mutex.unlock(); }
+
+    AuthPersistMutexGuard(const AuthPersistMutexGuard&) = delete;
+    AuthPersistMutexGuard& operator=(const AuthPersistMutexGuard&) = delete;
+};
+#endif
+
+u32 NextPasswordGenLocked()
+{
+    const u32 gen = g_next_password_gen;
+    ++g_next_password_gen;
+    if (g_next_password_gen == 0u)
+    {
+        g_next_password_gen = 1u;
+    }
+    return gen;
+}
+
+constexpr u32 kAuthPersistedEnvelopeCap = 4096;
+constexpr const char* kAuthDefaultBootSealKey = "duetos-auth-boot-seal-v1";
+
+AuthPersistenceBackend g_custom_backend{};
+bool g_has_custom_backend = false;
+
+// In-kernel sealed snapshot fallback store (used when RamVol is unavailable
+// or in host tests without a custom backend).
+u8 g_fallback_sealed_blob[kAuthPersistedEnvelopeCap] = {};
+u32 g_fallback_sealed_len = 0;
 
 // A "decoy" V2 record kept for constant-time verifies against
 // inputs that have no real account behind them. PasswordHashVerifyV2
@@ -66,7 +144,38 @@ constinit duetos::security::PasswordHashRecordV2 g_decoy_record = {
     {{duetos::security::kPasswordDefaultIterations, {0, 0, 0}}},
 };
 
-// StrLen / StrEqual moved to util/string.h.
+void SecureZero(void* ptr, usize len)
+{
+    if (ptr == nullptr || len == 0u)
+    {
+        return;
+    }
+    volatile u8* p = static_cast<volatile u8*>(ptr);
+    for (usize i = 0u; i < len; ++i)
+    {
+        p[i] = 0u;
+    }
+}
+
+struct ScopedZeroFree
+{
+    void* ptr = nullptr;
+    usize bytes = 0u;
+
+    ScopedZeroFree(void* p, usize b) : ptr(p), bytes(b) {}
+
+    ~ScopedZeroFree()
+    {
+        if (ptr != nullptr)
+        {
+            SecureZero(ptr, bytes);
+            duetos::mm::KFree(ptr);
+        }
+    }
+
+    ScopedZeroFree(const ScopedZeroFree&) = delete;
+    ScopedZeroFree& operator=(const ScopedZeroFree&) = delete;
+};
 
 void StrCopy(char* dst, const char* src, u32 cap)
 {
@@ -82,6 +191,13 @@ void StrCopy(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
+u32 BoundedStrLenU32(const char* s)
+{
+    const usize len = StrLen(s);
+    constexpr usize kMaxU32 = static_cast<usize>(~u32{0});
+    return len > kMaxU32 ? ~u32{0} : static_cast<u32>(len);
+}
+
 // Validate a username / password: printable ASCII, no spaces,
 // length within cap. Returns false on any violation.
 bool IsValidAuthString(const char* s, u32 cap, bool allow_empty)
@@ -90,15 +206,16 @@ bool IsValidAuthString(const char* s, u32 cap, bool allow_empty)
     {
         return false;
     }
-    const u32 n = StrLen(s);
-    if (n == 0)
+    const usize raw_len = StrLen(s);
+    if (raw_len == 0)
     {
         return allow_empty;
     }
-    if (n + 1 > cap)
+    if (raw_len >= static_cast<usize>(cap))
     {
         return false;
     }
+    const u32 n = static_cast<u32>(raw_len);
     for (u32 i = 0; i < n; ++i)
     {
         const char c = s[i];
@@ -115,39 +232,19 @@ u64 NowNs()
     return duetos::time::MonotonicNs();
 }
 
-// True iff `a->locked_until_ns` is in the future relative to the
-// supplied wall clock. Side effect: if the lockout has expired,
-// clear it (and the failed-attempt counter) and publish an
-// AuthAccountUnlocked event. The expiry path is intentionally
-// inline here so every entry into AuthVerify / AuthIsLocked
-// auto-thaws an expired lockout without needing a separate sweep.
-bool AccountIsLocked(Account* a, u64 now_ns)
-{
-    if (a->locked_until_ns == 0)
-    {
-        return false;
-    }
-    if (now_ns < a->locked_until_ns)
-    {
-        return true;
-    }
-    a->locked_until_ns = 0;
-    a->failed_attempts = 0;
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0, 0,
-                                           static_cast<u64>(a->role), a->name);
-    return false;
-}
-
 // Set the (possibly empty) password on an account slot. Empty
-// password ⇒ has_password = false and the record is zeroed; the
+// password => has_password = false and the record is zeroed; the
 // account can be logged into by supplying an empty password (the
-// guest seed relies on this). Non-empty password ⇒ a fresh
+// guest seed relies on this). Non-empty password => a fresh
 // Argon2id record is derived (V2 default; see password_hash.cpp's
 // PasswordHashCreateV2). PBKDF2 fallback fires only when Argon2id
 // can't run (KMalloc exhaustion under heavy heap pressure).
+//
+// Must be called OUTSIDE g_auth_lock (PasswordHashCreateV2 allocates
+// Argon2id scratch via KMalloc).
 void SetAccountPassword(Account* a, const char* password)
 {
-    const u32 pw_len = StrLen(password);
+    const u32 pw_len = BoundedStrLenU32(password);
     if (pw_len == 0)
     {
         a->has_password = false;
@@ -158,21 +255,19 @@ void SetAccountPassword(Account* a, const char* password)
     a->has_password = true;
 }
 
-// Verify a supplied password against an existing account in
+// Verify a supplied password against an account snapshot in
 // constant-ish time. Always performs a full KDF derivation
 // (against the account record if one exists, against the decoy
 // otherwise) so "wrong password" and "no password set, caller
 // supplied a non-empty password" take the same wall-clock.
 //
-// The decoy is PBKDF2-tagged. A no-password account also routes to
-// the decoy on a non-empty supplied password, again to keep the
-// wall-clock indistinguishable.
-bool VerifyPasswordOnAccount(const Account* a, const char* password)
+// Must be called OUTSIDE g_auth_lock.
+bool VerifyPasswordOnAccount(const Account* a, const char* password,
+                             const duetos::security::PasswordHashRecordV2& decoy)
 {
     const char* pw = password != nullptr ? password : "";
-    const u32 pw_len = StrLen(pw);
-    const bool kdf_match =
-        duetos::security::PasswordHashVerifyV2(pw, pw_len, a->has_password ? a->record : g_decoy_record);
+    const u32 pw_len = BoundedStrLenU32(pw);
+    const bool kdf_match = duetos::security::PasswordHashVerifyV2(pw, pw_len, a->has_password ? a->record : decoy);
     if (a->has_password)
     {
         return kdf_match;
@@ -183,34 +278,7 @@ bool VerifyPasswordOnAccount(const Account* a, const char* password)
     return pw_len == 0;
 }
 
-// Lazy-migration: if the account's stored record is the older
-// PBKDF2 algorithm tag, re-hash with the current default
-// (Argon2id) and overwrite. Called on a successful verify when
-// we still hold the plaintext password. Skipped silently if the
-// record is already Argon2id.
-//
-// "Lazy" because the upgrade only happens on a successful
-// authenticated touch — never on a wrong-password path (which
-// has nothing to hash with) and never proactively without a
-// plaintext password (which would require holding the user's
-// password in memory between logins).
-void MaybeUpgradeHash(Account* a, const char* password)
-{
-    if (!a->has_password)
-        return;
-    if (a->record.algorithm == duetos::security::PasswordAlgorithm::Argon2id)
-        return;
-    const u32 pw_len = StrLen(password);
-    if (pw_len == 0)
-        return;
-    duetos::security::PasswordHashCreateV2(password, pw_len, &a->record);
-    // PasswordHashCreateV2 sets algorithm = Argon2id on success
-    // (or back to PBKDF2 on a KMalloc-failure fallback). We
-    // accept either outcome silently — the record is still
-    // valid; a future successful verify will retry the upgrade.
-}
-
-Account* FindAccount(const char* username)
+Account* FindAccountLocked(const char* username)
 {
     if (username == nullptr)
     {
@@ -226,7 +294,7 @@ Account* FindAccount(const char* username)
     return nullptr;
 }
 
-Account* AllocAccount()
+Account* AllocAccountLocked()
 {
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
     {
@@ -238,18 +306,7 @@ Account* AllocAccount()
     return nullptr;
 }
 
-bool StoreAccount(Account* a, const char* username, const char* password, AuthRole role)
-{
-    *a = Account{};
-    a->in_use = true;
-    a->role = role;
-    SetAccountPassword(a, password);
-    StrCopy(a->name, username, kAuthNameMax);
-    a->created_ns = NowNs();
-    return true;
-}
-
-u32 CountAdmins()
+u32 CountAdminsLocked()
 {
     u32 n = 0;
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
@@ -262,7 +319,20 @@ u32 CountAdmins()
     return n;
 }
 
-void PopulateView(const Account* a, u64 now_ns, AccountView* view)
+u32 CountActiveAccountsLocked()
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+    {
+        if (g_accounts[i].in_use)
+        {
+            ++n;
+        }
+    }
+    return n;
+}
+
+void PopulateViewLocked(const Account* a, u64 now_ns, AccountView* view)
 {
     view->username = a->name;
     view->role = a->role;
@@ -276,6 +346,166 @@ void PopulateView(const Account* a, u64 now_ns, AccountView* view)
     view->total_logins = a->total_logins;
 }
 
+void SnapshotBackend(bool* out_has_custom, AuthPersistenceBackend* out_backend)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    *out_has_custom = g_has_custom_backend;
+    *out_backend = g_custom_backend;
+}
+
+const char* ResolveSealKey(bool has_custom, const AuthPersistenceBackend& backend)
+{
+    if (has_custom && backend.seal_key != nullptr)
+    {
+        const char* k = backend.seal_key(backend.ctx);
+        if (k != nullptr && k[0] != '\0')
+        {
+            return k;
+        }
+    }
+    return kAuthDefaultBootSealKey;
+}
+
+bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || cap == 0)
+    {
+        return false;
+    }
+#if !defined(DUETOS_HOST_TEST)
+    if (path != nullptr)
+    {
+        u64 sz = 0;
+        bool is_dir = false;
+        if (duetos::fs::RamVolStat(path, &sz, &is_dir, nullptr))
+        {
+            // Persisted file exists on RamVol: fail closed on empty, directory,
+            // oversized, or unreadable state — never fall back to an older mirror.
+            if (is_dir || sz == 0 || sz > cap)
+            {
+                return false;
+            }
+            const i64 got = duetos::fs::RamVolRead(path, 0, out, sz);
+            if (got != static_cast<i64>(sz))
+            {
+                return false;
+            }
+            *out_len = static_cast<u32>(sz);
+            return true;
+        }
+        const duetos::fs::RamfsNode* node = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), path, 64);
+        if (node != nullptr)
+        {
+            if (node->type != duetos::fs::RamfsNodeType::kFile)
+            {
+                return false;
+            }
+            const u64 fsz = duetos::fs::RamfsFileSize(node);
+            if (fsz == 0 || fsz > cap)
+            {
+                return false;
+            }
+            const u64 copied = duetos::fs::RamfsCopyFileBytes(node, 0, out, fsz);
+            if (copied != fsz)
+            {
+                return false;
+            }
+            *out_len = static_cast<u32>(fsz);
+            return true;
+        }
+    }
+#else
+    (void)path;
+#endif
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < g_fallback_sealed_len; ++i)
+    {
+        out[i] = g_fallback_sealed_blob[i];
+    }
+    *out_len = g_fallback_sealed_len;
+    return true;
+}
+
+bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
+{
+    if (data == nullptr || len == 0 || len > kAuthPersistedEnvelopeCap)
+    {
+        return false;
+    }
+#if !defined(DUETOS_HOST_TEST)
+    if (path == nullptr)
+    {
+        return false;
+    }
+    const usize raw_path_len = StrLen(path);
+    char tmp_path[128] = {};
+    if (raw_path_len == 0u || raw_path_len + 5u > sizeof(tmp_path))
+    {
+        return false;
+    }
+    const u32 path_len = static_cast<u32>(raw_path_len);
+    for (u32 i = 0u; i < path_len; ++i)
+    {
+        tmp_path[i] = path[i];
+    }
+    tmp_path[path_len + 0u] = '.';
+    tmp_path[path_len + 1u] = 't';
+    tmp_path[path_len + 2u] = 'm';
+    tmp_path[path_len + 3u] = 'p';
+    tmp_path[path_len + 4u] = '\0';
+
+    // During early boot (`BootBringupDesktop`), `AuthInit` and `AuthPersistSelfTest`
+    // run before `BootBringupKernelServices` initializes RamVol (`g_ram_root == nullptr`).
+    // Once RamVol is online, enforce strict atomic temp-file + `RamVolRename` writes
+    // and fail closed on any error; prior to `RamVolInit`, persist into the in-kernel
+    // sealed mirror (`g_fallback_sealed_blob`) which `boot_bringup.cpp` flushes onto
+    // RamVol as soon as `RamVolInit` completes.
+    u64 root_sz = 0;
+    bool root_dir = false;
+    bool root_sealed = false;
+    if (duetos::fs::RamVolStat("/", &root_sz, &root_dir, &root_sealed) && root_dir)
+    {
+        // Ensure /system and /system/secrets exist on writable RamVol, then write
+        // into a sibling temp file and atomically swap via RamVolRename so the
+        // live persisted file is never truncated or half-written on OOM/quota error.
+        (void)duetos::fs::RamVolMkdir("/system");
+        (void)duetos::fs::RamVolMkdir("/system/secrets");
+        (void)duetos::fs::RamVolUnlink(tmp_path);
+        if (!duetos::fs::RamVolCreate(tmp_path))
+        {
+            return false;
+        }
+        const i64 wrote = duetos::fs::RamVolWrite(tmp_path, 0, data, len);
+        if (wrote != static_cast<i64>(len))
+        {
+            (void)duetos::fs::RamVolUnlink(tmp_path);
+            return false;
+        }
+        if (!duetos::fs::RamVolRename(tmp_path, path))
+        {
+            (void)duetos::fs::RamVolUnlink(tmp_path);
+            return false;
+        }
+    }
+#else
+    (void)path;
+#endif
+    // Keep the in-kernel sealed mirror in sync only after durable write succeeds.
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        for (u32 i = 0; i < len; ++i)
+        {
+            g_fallback_sealed_blob[i] = data[i];
+        }
+        g_fallback_sealed_len = len;
+    }
+    return true;
+}
+
 } // namespace
 
 void AuthInit()
@@ -284,40 +514,84 @@ void AuthInit()
     // value of PasswordDefaultIterations(). The constinit
     // initialiser hard-codes the production count because constinit
     // needs a compile-time constant; the runtime function returns
-    // the cheaper emulator count under any VMM. Without this
-    // re-anchor every "unknown account" or "no-password account"
-    // verify burns the production budget even on emulators.
-    g_decoy_record.params.pbkdf2.iterations = duetos::security::PasswordDefaultIterations();
+    // the cheaper emulator count under any VMM.
+    const u32 decoy_iters = duetos::security::PasswordDefaultIterations();
 
-    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+    // Prepare the built-in admin/guest seeds OUTSIDE g_auth_lock because
+    // PasswordHashCreateV2 allocates Argon2id scratch via KMalloc.
+    Account default_admin{};
+    default_admin.in_use = true;
+    default_admin.role = AuthRole::Admin;
+    SetAccountPassword(&default_admin, "admin");
+    StrCopy(default_admin.name, "admin", kAuthNameMax);
+    default_admin.created_ns = NowNs();
+
+    Account default_guest{};
+    default_guest.in_use = true;
+    default_guest.role = AuthRole::Guest;
+    SetAccountPassword(&default_guest, "");
+    StrCopy(default_guest.name, "guest", kAuthNameMax);
+    default_guest.created_ns = NowNs();
+
+    // Seed default admin/guest FIRST so the live table always starts from a
+    // clean fail-closed baseline before probing persisted sealed storage.
     {
-        g_accounts[i] = {};
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_decoy_record.params.pbkdf2.iterations = decoy_iters;
+        for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+        {
+            SecureZero(&g_accounts[i], sizeof(Account));
+        }
+        SecureZero(&g_session, sizeof(Session));
+        g_accounts[0] = default_admin;
+        g_accounts[0].password_gen = NextPasswordGenLocked();
+        g_accounts[1] = default_guest;
+        g_accounts[1].password_gen = NextPasswordGenLocked();
+        g_initialized = true;
+        g_persist_suspended = true;
     }
-    g_session = {};
-    Account* a = AllocAccount();
-    StoreAccount(a, "admin", "admin", AuthRole::Admin);
-    a = AllocAccount();
-    StoreAccount(a, "guest", "", AuthRole::Guest);
+    SecureZero(&default_admin, sizeof(Account));
+    SecureZero(&default_guest, sizeof(Account));
+
+    // Attempt to load and authenticate any persisted sealed account snapshot
+    // (/system/secrets/auth.duet or an installed custom backend). If valid and
+    // non-empty, adopt it cleanly; otherwise persist and keep the seeded defaults.
+    const bool restored = AuthLoadPersisted();
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_persist_suspended = false;
+    }
+    if (restored)
+    {
+        KLOG_INFO("auth", "restored persisted sealed account snapshot");
+        return;
+    }
+
+    (void)AuthSavePersisted();
     KLOG_INFO("auth", "seeded default accounts (admin, guest) — V2 records, Argon2id default");
 }
 
 bool AuthIsAuthenticated()
 {
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
     return g_session.active;
 }
 
 const char* AuthCurrentUserName()
 {
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
     return g_session.active ? g_session.name : "";
 }
 
 AuthRole AuthCurrentRole()
 {
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
     return g_session.active ? g_session.role : AuthRole::Guest;
 }
 
 bool AuthIsAdmin()
 {
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
     return g_session.active && g_session.role == AuthRole::Admin;
 }
 
@@ -325,65 +599,160 @@ bool AuthVerify(const char* username, const char* password)
 {
     namespace sec = duetos::security;
     const u64 now_ns = NowNs();
-    Account* a = FindAccount(username);
-    if (a == nullptr)
+    const char* pw = password != nullptr ? password : "";
+    const u32 pw_len = BoundedStrLenU32(pw);
+
+    Account snap{};
+    bool found = false;
+    bool locked = false;
+    bool auto_unlocked = false;
+    AuthRole auto_unlock_role = AuthRole::Guest;
+    u32 snapshot_gen = 0u;
+    char name_buf[kAuthNameMax] = {};
+    sec::PasswordHashRecordV2 decoy_copy{};
+
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        decoy_copy = g_decoy_record;
+        Account* a = FindAccountLocked(username);
+        if (a != nullptr)
+        {
+            found = true;
+            a->last_attempt_ns = now_ns;
+            if (a->locked_until_ns != 0)
+            {
+                if (now_ns < a->locked_until_ns)
+                {
+                    locked = true;
+                }
+                else
+                {
+                    a->locked_until_ns = 0;
+                    a->failed_attempts = 0;
+                    auto_unlocked = true;
+                    auto_unlock_role = a->role;
+                }
+            }
+            snap = *a;
+            snapshot_gen = a->password_gen;
+            StrCopy(name_buf, a->name, kAuthNameMax);
+        }
+    }
+
+    if (auto_unlocked)
+    {
+        sec::EventRingPublishKind(sec::EventKind::AuthAccountUnlocked, 0u, 0ULL, static_cast<u64>(auto_unlock_role),
+                                  name_buf);
+    }
+
+    if (!found)
     {
         // Burn an equivalent KDF cycle against the decoy record so
         // an unknown user doesn't respond faster than a bad password
-        // against a real user. The decoy is PBKDF2 (no Argon2id heap
-        // allocation per probe), which gives a stable wall-clock for
-        // the brute-force probe without serialising on the kheap.
-        const char* pw = password != nullptr ? password : "";
-        (void)sec::PasswordHashVerifyV2(pw, StrLen(pw), g_decoy_record);
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0, 0, 0, username != nullptr ? username : "");
+        // against a real user.
+        (void)sec::PasswordHashVerifyV2(pw, pw_len, decoy_copy);
+        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, 0ULL,
+                                  username != nullptr ? username : "");
         return false;
     }
-
-    a->last_attempt_ns = now_ns;
 
     // Locked-out account: still burn a KDF cycle so the wall clock
     // doesn't betray the lock state, then refuse.
-    if (AccountIsLocked(a, now_ns))
+    if (locked)
     {
-        const char* pw = password != nullptr ? password : "";
-        (void)sec::PasswordHashVerifyV2(pw, StrLen(pw), g_decoy_record);
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0, 1 /*locked*/, 0, a->name);
+        (void)sec::PasswordHashVerifyV2(pw, pw_len, decoy_copy);
+        SecureZero(&snap, sizeof(Account));
+        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 1ULL /*locked*/, 0ULL, name_buf);
         return false;
     }
 
-    if (!VerifyPasswordOnAccount(a, password))
+    if (!VerifyPasswordOnAccount(&snap, pw, decoy_copy))
     {
-        if (a->failed_attempts < 0xFFFFFFFFu)
+        SecureZero(&snap, sizeof(Account));
+        bool just_locked = false;
+        u32 fails = 0;
         {
-            ++a->failed_attempts;
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            Account* a = FindAccountLocked(name_buf);
+            if (a != nullptr)
+            {
+                if (a->failed_attempts < 0xFFFFFFFFu)
+                {
+                    ++a->failed_attempts;
+                }
+                fails = a->failed_attempts;
+                if (a->failed_attempts >= kAuthLockoutThreshold && a->locked_until_ns == 0)
+                {
+                    a->locked_until_ns = now_ns + kAuthLockoutDurationNs;
+                    just_locked = true;
+                }
+            }
         }
-        if (a->failed_attempts >= kAuthLockoutThreshold && a->locked_until_ns == 0)
+        if (just_locked)
         {
-            a->locked_until_ns = now_ns + kAuthLockoutDurationNs;
-            sec::EventRingPublishKind(sec::EventKind::AuthAccountLocked, 0, a->failed_attempts, kAuthLockoutDurationNs,
-                                      a->name);
+            sec::EventRingPublishKind(sec::EventKind::AuthAccountLocked, 0u, static_cast<u64>(fails),
+                                      kAuthLockoutDurationNs, name_buf);
             KLOG_WARN("auth", "account locked (consecutive failures)");
         }
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0, 0, a->failed_attempts, a->name);
+        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, static_cast<u64>(fails), name_buf);
         return false;
     }
 
-    // Successful verify. Pull the lazy-migration trigger: if the
-    // stored record is the older PBKDF2 algorithm tag (legacy from
-    // an imported snapshot or a previous kernel's seed), re-hash
-    // with the current default (Argon2id) and overwrite. We have
-    // the plaintext password here — the only place in the kernel
-    // where we do — so this is the only safe spot to do the
-    // upgrade. See wiki/security/Persistence.md "Lazy migration".
-    MaybeUpgradeHash(a, password);
-
-    a->failed_attempts = 0;
-    a->last_login_ns = now_ns;
-    if (a->total_logins < 0xFFFFFFFFu)
+    // Successful verify. Lazy-migration outside g_auth_lock: if the stored
+    // record is the older PBKDF2 algorithm tag, re-hash with the current
+    // default (Argon2id) and install under lock.
+    bool upgraded = false;
+    sec::PasswordHashRecordV2 upgraded_rec{};
+    if (snap.has_password && snap.record.algorithm != sec::PasswordAlgorithm::Argon2id && pw_len > 0)
     {
-        ++a->total_logins;
+        sec::PasswordHashCreateV2(pw, pw_len, &upgraded_rec);
+        upgraded = true;
     }
-    sec::EventRingPublishKind(sec::EventKind::AuthLoginSuccess, 0, static_cast<u64>(a->role), a->total_logins, a->name);
+    SecureZero(&snap, sizeof(Account));
+
+    AuthRole success_role = AuthRole::Guest;
+    u32 total_logins = 0;
+    bool still_exists = false;
+    bool should_persist_upgrade = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(name_buf);
+        if (a != nullptr && a->in_use && StrEqual(a->name, name_buf))
+        {
+            still_exists = true;
+            // Only install the lazily upgraded Argon2id hash if the account's
+            // password_gen still matches the pre-KDF snapshot. A concurrent
+            // AuthChangePassword increments password_gen so we never revert a
+            // newly rotated password back to the old password.
+            if (upgraded && a->has_password && a->password_gen == snapshot_gen)
+            {
+                a->record = upgraded_rec;
+                a->password_gen = NextPasswordGenLocked();
+                should_persist_upgrade = g_initialized && !g_persist_suspended;
+            }
+            a->failed_attempts = 0;
+            a->last_login_ns = now_ns;
+            if (a->total_logins < 0xFFFFFFFFu)
+            {
+                ++a->total_logins;
+            }
+            success_role = a->role;
+            total_logins = a->total_logins;
+        }
+    }
+    SecureZero(&upgraded_rec, sizeof(upgraded_rec));
+    if (!still_exists)
+    {
+        return false;
+    }
+
+    if (should_persist_upgrade)
+    {
+        (void)AuthSavePersisted();
+    }
+
+    sec::EventRingPublishKind(sec::EventKind::AuthLoginSuccess, 0u, static_cast<u64>(success_role),
+                              static_cast<u64>(total_logins), name_buf);
     return true;
 }
 
@@ -393,28 +762,50 @@ bool AuthLogin(const char* username, const char* password)
     {
         return false;
     }
-    const Account* a = FindAccount(username);
-    g_session.active = true;
-    g_session.role = a->role;
-    StrCopy(g_session.name, a->name, kAuthNameMax);
+    bool ok = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        const Account* a = FindAccountLocked(username);
+        if (a != nullptr)
+        {
+            g_session.active = true;
+            g_session.role = a->role;
+            StrCopy(g_session.name, a->name, kAuthNameMax);
+            ok = true;
+        }
+    }
+    if (!ok)
+    {
+        return false;
+    }
     KLOG_INFO("auth", "session begin");
     return true;
 }
 
 void AuthLogout()
 {
-    if (!g_session.active)
+    bool was_active = false;
     {
-        return;
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        was_active = g_session.active;
+        if (was_active)
+        {
+            SecureZero(&g_session, sizeof(Session));
+            g_session.role = AuthRole::Guest;
+        }
     }
-    g_session.active = false;
-    g_session.name[0] = '\0';
-    g_session.role = AuthRole::Guest;
-    KLOG_INFO("auth", "session end");
+    if (was_active)
+    {
+        KLOG_INFO("auth", "session end");
+    }
 }
 
 bool AuthAddUser(const char* username, const char* password, AuthRole role)
 {
+    if (static_cast<u8>(role) > static_cast<u8>(AuthRole::Admin))
+    {
+        return false;
+    }
     if (!IsValidAuthString(username, kAuthNameMax, false))
     {
         return false;
@@ -423,42 +814,101 @@ bool AuthAddUser(const char* username, const char* password, AuthRole role)
     {
         return false;
     }
-    if (FindAccount(username) != nullptr)
+
+    // Quick pre-check before spending Argon2id CPU/heap on a duplicate or full table.
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (FindAccountLocked(username) != nullptr || AllocAccountLocked() == nullptr)
+        {
+            return false;
+        }
+    }
+
+    // Derive password hash OUTSIDE g_auth_lock.
+    Account staged{};
+    staged.in_use = true;
+    staged.role = role;
+    SetAccountPassword(&staged, password);
+    StrCopy(staged.name, username, kAuthNameMax);
+    staged.created_ns = NowNs();
+
+    bool inserted = false;
+    bool has_password = staged.has_password;
+    bool should_persist = false;
+    char name_copy[kAuthNameMax] = {};
+    StrCopy(name_copy, staged.name, kAuthNameMax);
+
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (FindAccountLocked(username) == nullptr)
+        {
+            Account* a = AllocAccountLocked();
+            if (a != nullptr)
+            {
+                *a = staged;
+                a->password_gen = NextPasswordGenLocked();
+                inserted = true;
+                should_persist = g_initialized && !g_persist_suspended;
+            }
+        }
+    }
+    SecureZero(&staged, sizeof(Account));
+
+    if (!inserted)
     {
         return false;
     }
-    Account* a = AllocAccount();
-    if (a == nullptr)
+
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountCreated, 0u, static_cast<u64>(role),
+                                           has_password ? 1ULL : 0ULL, name_copy);
+    if (should_persist)
     {
-        return false;
+        (void)AuthSavePersisted();
     }
-    StoreAccount(a, username, password, role);
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountCreated, 0, static_cast<u64>(role),
-                                           a->has_password ? 1 : 0, a->name);
     return true;
 }
 
 bool AuthDeleteUser(const char* username)
 {
-    Account* a = FindAccount(username);
-    if (a == nullptr)
+    bool deleted = false;
+    bool was_session_user = false;
+    bool should_persist = false;
+    AuthRole role = AuthRole::Guest;
+    char name_copy[kAuthNameMax] = {};
+
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(username);
+        if (a == nullptr)
+        {
+            return false;
+        }
+        if (a->role == AuthRole::Admin && CountAdminsLocked() <= 1)
+        {
+            return false;
+        }
+        was_session_user = g_session.active && StrEqual(g_session.name, a->name);
+        StrCopy(name_copy, a->name, kAuthNameMax);
+        role = a->role;
+        SecureZero(a, sizeof(Account));
+        deleted = true;
+        should_persist = g_initialized && !g_persist_suspended;
+    }
+
+    if (!deleted)
     {
         return false;
     }
-    if (a->role == AuthRole::Admin && CountAdmins() <= 1)
-    {
-        return false;
-    }
-    const bool was_session_user = g_session.active && StrEqual(g_session.name, a->name);
-    char name_copy[kAuthNameMax];
-    StrCopy(name_copy, a->name, kAuthNameMax);
-    const AuthRole role = a->role;
-    *a = Account{};
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountDeleted, 0, static_cast<u64>(role),
-                                           0, name_copy);
+
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountDeleted, 0u, static_cast<u64>(role),
+                                           0ULL, name_copy);
     if (was_session_user)
     {
         AuthLogout();
+    }
+    if (should_persist)
+    {
+        (void)AuthSavePersisted();
     }
     return true;
 }
@@ -469,70 +919,189 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
     {
         return false;
     }
-    Account* a = FindAccount(username);
-    if (a == nullptr)
+
+    Account snap{};
+    duetos::security::PasswordHashRecordV2 decoy_copy{};
+    bool found = false;
+    u32 snapshot_gen = 0u;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        decoy_copy = g_decoy_record;
+        const Account* a = FindAccountLocked(username);
+        if (a != nullptr)
+        {
+            snap = *a;
+            snapshot_gen = a->password_gen;
+            found = true;
+        }
+    }
+    if (!found)
     {
         return false;
     }
+
     if (old_password != nullptr)
     {
-        if (!VerifyPasswordOnAccount(a, old_password))
+        const bool old_ok = VerifyPasswordOnAccount(&snap, old_password, decoy_copy);
+        if (!old_ok)
         {
+            SecureZero(&snap, sizeof(Account));
             return false;
         }
     }
-    SetAccountPassword(a, new_password);
-    // Password change is a clean slate: zero the failure counter
-    // and lift any standing lockout. A user who just demonstrated
-    // they hold the old password (self-service) or an admin who
-    // just force-reset deserves a working account.
-    a->failed_attempts = 0;
-    a->locked_until_ns = 0;
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthPasswordChanged, 0,
-                                           old_password != nullptr ? 0 : 1 /*forced*/, a->has_password ? 1 : 0,
-                                           a->name);
+    SecureZero(&snap, sizeof(Account));
+
+    // Derive the new password hash OUTSIDE g_auth_lock.
+    Account staged{};
+    SetAccountPassword(&staged, new_password);
+    const bool new_has_pw = staged.has_password;
+
+    bool updated = false;
+    bool should_persist = false;
+    char name_copy[kAuthNameMax] = {};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(username);
+        if (a != nullptr && (old_password == nullptr || a->password_gen == snapshot_gen))
+        {
+            a->has_password = staged.has_password;
+            a->record = staged.record;
+            a->password_gen = NextPasswordGenLocked();
+            // Password change is a clean slate: zero the failure counter
+            // and lift any standing lockout.
+            a->failed_attempts = 0;
+            a->locked_until_ns = 0;
+            StrCopy(name_copy, a->name, kAuthNameMax);
+            updated = true;
+            should_persist = g_initialized && !g_persist_suspended;
+        }
+    }
+    SecureZero(&staged, sizeof(Account));
+
+    if (!updated)
+    {
+        return false;
+    }
+
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthPasswordChanged, 0u,
+                                           old_password != nullptr ? 0ULL : 1ULL /*forced*/, new_has_pw ? 1ULL : 0ULL,
+                                           name_copy);
+    if (should_persist)
+    {
+        (void)AuthSavePersisted();
+    }
+    return true;
+}
+
+bool AuthSetRole(const char* username, AuthRole role)
+{
+    if (username == nullptr || static_cast<u8>(role) > static_cast<u8>(AuthRole::Admin))
+    {
+        return false;
+    }
+
+    bool should_persist = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(username);
+        if (a == nullptr)
+        {
+            return false;
+        }
+        if (a->role == AuthRole::Admin && role != AuthRole::Admin && CountAdminsLocked() <= 1)
+        {
+            return false;
+        }
+        const bool changed = (a->role != role);
+        a->role = role;
+        if (g_session.active && StrEqual(g_session.name, a->name))
+        {
+            g_session.role = role;
+        }
+        should_persist = changed && g_initialized && !g_persist_suspended;
+    }
+
+    if (should_persist)
+    {
+        (void)AuthSavePersisted();
+    }
     return true;
 }
 
 bool AuthUnlockUser(const char* username)
 {
-    Account* a = FindAccount(username);
-    if (a == nullptr)
+    bool found = false;
+    bool was_locked = false;
+    AuthRole role = AuthRole::Guest;
+    char name_copy[kAuthNameMax] = {};
+
     {
-        return false;
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(username);
+        if (a == nullptr)
+        {
+            return false;
+        }
+        found = true;
+        was_locked = a->locked_until_ns != 0;
+        role = a->role;
+        StrCopy(name_copy, a->name, kAuthNameMax);
+        a->failed_attempts = 0;
+        a->locked_until_ns = 0;
     }
-    const bool was_locked = a->locked_until_ns != 0;
-    a->failed_attempts = 0;
-    a->locked_until_ns = 0;
-    if (was_locked)
+
+    if (found && was_locked)
     {
-        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0, 1 /*manual*/,
-                                               static_cast<u64>(a->role), a->name);
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0u, 1ULL /*manual*/,
+                                               static_cast<u64>(role), name_copy);
     }
-    return true;
+    return found;
 }
 
 bool AuthIsLocked(const char* username)
 {
-    Account* a = FindAccount(username);
-    if (a == nullptr)
+    const u64 now_ns = NowNs();
+    bool locked = false;
+    bool auto_unlocked = false;
+    AuthRole role = AuthRole::Guest;
+    char name_copy[kAuthNameMax] = {};
+
     {
-        return false;
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(username);
+        if (a == nullptr)
+        {
+            return false;
+        }
+        if (a->locked_until_ns != 0)
+        {
+            if (now_ns < a->locked_until_ns)
+            {
+                locked = true;
+            }
+            else
+            {
+                a->locked_until_ns = 0;
+                a->failed_attempts = 0;
+                auto_unlocked = true;
+                role = a->role;
+                StrCopy(name_copy, a->name, kAuthNameMax);
+            }
+        }
     }
-    return AccountIsLocked(a, NowNs());
+
+    if (auto_unlocked)
+    {
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountUnlocked, 0u, 0ULL,
+                                               static_cast<u64>(role), name_copy);
+    }
+    return locked;
 }
 
 u32 AuthAccountCount()
 {
-    u32 n = 0;
-    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
-    {
-        if (g_accounts[i].in_use)
-        {
-            ++n;
-        }
-    }
-    return n;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return CountActiveAccountsLocked();
 }
 
 bool AuthAccountAt(u32 idx, AccountView* view)
@@ -542,6 +1111,7 @@ bool AuthAccountAt(u32 idx, AccountView* view)
         return false;
     }
     const u64 now_ns = NowNs();
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
     u32 seen = 0;
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
     {
@@ -551,7 +1121,7 @@ bool AuthAccountAt(u32 idx, AccountView* view)
         }
         if (seen == idx)
         {
-            PopulateView(&g_accounts[i], now_ns, view);
+            PopulateViewLocked(&g_accounts[i], now_ns, view);
             return true;
         }
         ++seen;
@@ -561,12 +1131,18 @@ bool AuthAccountAt(u32 idx, AccountView* view)
 
 bool AuthAccountByName(const char* username, AccountView* view)
 {
-    const Account* a = FindAccount(username);
-    if (a == nullptr || view == nullptr)
+    if (view == nullptr)
     {
         return false;
     }
-    PopulateView(a, NowNs(), view);
+    const u64 now_ns = NowNs();
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    const Account* a = FindAccountLocked(username);
+    if (a == nullptr)
+    {
+        return false;
+    }
+    PopulateViewLocked(a, now_ns, view);
     return true;
 }
 
@@ -574,7 +1150,17 @@ bool AuthAccountByName(const char* username, AccountView* view)
 // Persistence bridge — see auth.h header comments and
 // wiki/security/Persistence.md.
 //
-// On-disk record format (snapshot v1):
+// On-disk plaintext payload (encoded as 1 logical record inside the
+// DuetSecretsFile Argon2id + ChaCha20-Poly1305 envelope):
+//
+//   struct AuthSnapshotPayload {
+//     u8  magic[4];                   // 'D','A','U','T'
+//     u32 format_version;             // = 1
+//     u32 account_count;              // 1..kAuthMaxAccounts
+//     u32 record_size;                // = kAccountSnapshotRecordBytes (148)
+//     u32 reserved[2];                // zero
+//     AccountSnapshotRecord accounts[account_count];
+//   };
 //
 //   struct AccountSnapshotRecord {
 //     u8  name[kAuthNameMax];        // 32, NUL-padded
@@ -590,22 +1176,28 @@ bool AuthAccountByName(const char* username, AccountView* view)
 //     u32 total_logins;               //  4
 //   };  // 32 + 1 + 1 + 2 + 72 + 8*4 + 4*2 = 148 bytes
 //
-// Records with `name[0] == '\0'` are not encoded (the table is
-// sparse — empty slots are skipped on write, allocated freshly on
-// read). `record_count` in the envelope reflects the number of
-// in-use slots at write time.
-//
-// The persistence-envelope record_size field carries the 148-byte
-// stamp so a future format bump can be detected on read.
+// All plaintext and scratch buffers are heap-allocated via KMalloc
+// outside g_auth_lock and zero-wiped via ScopedZeroFree on every exit
+// path so kernel task stack frames stay well below 2 KiB and no
+// plaintext material lingers in freed heap memory.
 // ---------------------------------------------------------------------
 
 namespace
 {
 
+constexpr u8 kAuthSnapshotMagic[4] = {'D', 'A', 'U', 'T'};
+constexpr u32 kAuthSnapshotFormatVersion = 1;
+constexpr u32 kAuthSubHeaderBytes = 24; // magic(4) + ver(4) + count(4) + rec_size(4) + reserved(8)
 constexpr u32 kAccountSnapshotRecordBytes = 148;
+constexpr u32 kAuthMaxPayloadBytes = kAuthSubHeaderBytes + kAuthMaxAccounts * kAccountSnapshotRecordBytes;
+
 static_assert(kAuthNameMax == 32, "AccountSnapshotRecord layout assumes name=32");
 static_assert(sizeof(duetos::security::PasswordHashRecordV2) == 72,
               "AccountSnapshotRecord layout assumes V2 record=72");
+static_assert(kAuthMaxPayloadBytes + duetos::security::kPersistenceHeaderBytes +
+                      duetos::security::kPersistenceMacBytes <=
+                  kAuthPersistedEnvelopeCap,
+              "kAuthPersistedEnvelopeCap too small for max account table");
 
 void StoreU32LE(u8* p, u32 v)
 {
@@ -618,7 +1210,9 @@ void StoreU32LE(u8* p, u32 v)
 void StoreU64LE(u8* p, u64 v)
 {
     for (u32 i = 0; i < 8; ++i)
+    {
         p[i] = static_cast<u8>(v >> (8u * i));
+    }
 }
 
 u32 LoadU32LE(const u8* p)
@@ -631,19 +1225,30 @@ u64 LoadU64LE(const u8* p)
 {
     u64 v = 0;
     for (u32 i = 0; i < 8; ++i)
+    {
         v |= static_cast<u64>(p[i]) << (8u * i);
+    }
     return v;
 }
 
-void EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
+u32 ComputePayloadBytes(u32 account_count)
+{
+    return kAuthSubHeaderBytes + account_count * kAccountSnapshotRecordBytes;
+}
+
+bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
 {
     for (u32 i = 0; i < kAccountSnapshotRecordBytes; ++i)
+    {
         out[i] = 0;
+    }
     for (u32 i = 0; i < kAuthNameMax; ++i)
+    {
         out[i] = static_cast<u8>(a.name[i]);
+    }
     out[kAuthNameMax + 0] = static_cast<u8>(a.role);
     out[kAuthNameMax + 1] = a.has_password ? 1u : 0u;
-    // [+2..+3] reserved.
+    // [+2..+3] reserved (already zero).
     u32 off = kAuthNameMax + 4;
     // PasswordHashRecordV2: version(4) + algorithm(4) + salt(16) + hash(32) + params(16) = 72.
     StoreU32LE(out + off, a.record.version);
@@ -651,10 +1256,14 @@ void EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     StoreU32LE(out + off, static_cast<u32>(a.record.algorithm));
     off += 4;
     for (u32 i = 0; i < duetos::security::kPasswordSaltBytes; ++i)
+    {
         out[off + i] = a.record.salt[i];
+    }
     off += duetos::security::kPasswordSaltBytes;
     for (u32 i = 0; i < duetos::security::kPasswordHashBytes; ++i)
+    {
         out[off + i] = a.record.hash[i];
+    }
     off += duetos::security::kPasswordHashBytes;
     // Union: 16 bytes serialized as 4 explicit little-endian u32 words so
     // the on-disk format does not depend on host struct layout/endianness.
@@ -686,7 +1295,7 @@ void EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     off += 4;
     StoreU32LE(out + off, a.total_logins);
     off += 4;
-    KASSERT(off == kAccountSnapshotRecordBytes, "auth/persist", "record encoder size drift");
+    return off == kAccountSnapshotRecordBytes;
 }
 
 bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
@@ -694,25 +1303,41 @@ bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
     a = Account{};
     a.in_use = true;
     for (u32 i = 0; i < kAuthNameMax; ++i)
+    {
         a.name[i] = static_cast<char>(in[i]);
+    }
     a.name[kAuthNameMax - 1] = '\0';
-    if (a.name[0] == '\0')
+    if (!IsValidAuthString(a.name, kAuthNameMax, false))
+    {
         return false;
+    }
     const u8 raw_role = in[kAuthNameMax + 0];
     if (raw_role > static_cast<u8>(AuthRole::Admin))
+    {
         return false;
+    }
     a.role = static_cast<AuthRole>(raw_role);
-    a.has_password = (in[kAuthNameMax + 1] != 0);
+    const u8 raw_has_pw = in[kAuthNameMax + 1];
+    if (raw_has_pw > 1u)
+    {
+        return false;
+    }
+    a.has_password = (raw_has_pw != 0u);
     u32 off = kAuthNameMax + 4;
     a.record.version = LoadU32LE(in + off);
     off += 4;
-    a.record.algorithm = static_cast<duetos::security::PasswordAlgorithm>(LoadU32LE(in + off));
+    const u32 raw_alg = LoadU32LE(in + off);
+    a.record.algorithm = static_cast<duetos::security::PasswordAlgorithm>(raw_alg);
     off += 4;
     for (u32 i = 0; i < duetos::security::kPasswordSaltBytes; ++i)
+    {
         a.record.salt[i] = in[off + i];
+    }
     off += duetos::security::kPasswordSaltBytes;
     for (u32 i = 0; i < duetos::security::kPasswordHashBytes; ++i)
+    {
         a.record.hash[i] = in[off + i];
+    }
     off += duetos::security::kPasswordHashBytes;
     if (a.record.algorithm == duetos::security::PasswordAlgorithm::Argon2id)
     {
@@ -729,8 +1354,22 @@ bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
         a.record.params.pbkdf2.reserved[2] = LoadU32LE(in + off + 12);
     }
     off += 16;
-    if (a.has_password && a.record.version != duetos::security::kPasswordRecordV2Version)
-        return false;
+    if (a.has_password)
+    {
+        if (a.record.version != duetos::security::kPasswordRecordV2Version)
+        {
+            return false;
+        }
+        if (a.record.algorithm != duetos::security::PasswordAlgorithm::Pbkdf2HmacSha256 &&
+            a.record.algorithm != duetos::security::PasswordAlgorithm::Argon2id)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        a.record = duetos::security::PasswordHashRecordV2{};
+    }
     a.created_ns = LoadU64LE(in + off);
     off += 8;
     a.last_login_ns = LoadU64LE(in + off);
@@ -743,87 +1382,534 @@ bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
     off += 4;
     a.total_logins = LoadU32LE(in + off);
     off += 4;
-    KASSERT(off == kAccountSnapshotRecordBytes, "auth/persist", "record decoder size drift");
+    return off == kAccountSnapshotRecordBytes;
+}
+
+void EmitAuthPersistPass(const char* detail)
+{
+    duetos::arch::SerialWrite("[auth-persist-selftest] PASS (");
+    duetos::arch::SerialWrite(detail);
+    duetos::arch::SerialWrite(")\n");
+}
+
+void EmitAuthPersistFail(const char* detail)
+{
+    duetos::arch::SerialWrite("[auth-persist-selftest] FAIL (");
+    duetos::arch::SerialWrite(detail);
+    duetos::arch::SerialWrite(")\n");
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2209u);
+}
+
+struct SelfTestBackendStore
+{
+    u8 blob[kAuthPersistedEnvelopeCap];
+    u32 len;
+    u32 writes;
+    u32 reads;
+    const char* key;
+};
+
+bool SelfTestBackendRead(const char*, u8* out, u32 cap, u32* out_len, void* ctx)
+{
+    auto* s = static_cast<SelfTestBackendStore*>(ctx);
+    ++s->reads;
+    if (s->len == 0 || s->len > cap)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < s->len; ++i)
+    {
+        out[i] = s->blob[i];
+    }
+    *out_len = s->len;
     return true;
 }
 
-u32 CountActiveAccounts()
+bool SelfTestBackendWrite(const char*, const u8* data, u32 len, void* ctx)
 {
-    u32 n = 0;
-    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
-        if (g_accounts[i].in_use)
-            ++n;
-    return n;
+    auto* s = static_cast<SelfTestBackendStore*>(ctx);
+    if (len == 0 || len > kAuthPersistedEnvelopeCap)
+    {
+        return false;
+    }
+    ++s->writes;
+    for (u32 i = 0; i < len; ++i)
+    {
+        s->blob[i] = data[i];
+    }
+    s->len = len;
+    return true;
+}
+
+const char* SelfTestBackendKey(void* ctx)
+{
+    return static_cast<SelfTestBackendStore*>(ctx)->key;
 }
 
 } // namespace
 
 u32 AuthSnapshotEncodedSize()
 {
-    const u32 n = CountActiveAccounts();
+    u32 n = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        n = CountActiveAccountsLocked();
+    }
     if (n == 0)
+    {
         return 0;
-    return duetos::security::PersistenceEncodedSize(n, kAccountSnapshotRecordBytes);
+    }
+    const u32 payload = ComputePayloadBytes(n);
+    return duetos::security::PersistenceEncodedSize(1, payload);
 }
 
 bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, u8* out, u32 out_capacity, u32* out_len)
 {
     if (password == nullptr || out == nullptr)
-        return false;
-    const u32 pw_len = StrLen(password);
-    if (pw_len == 0)
-        return false;
-    const u32 n = CountActiveAccounts();
-    if (n == 0)
-        return false;
-    // Pack each in-use slot.
-    u8 plain[kAuthMaxAccounts * kAccountSnapshotRecordBytes];
-    u32 idx = 0;
-    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
     {
-        if (!g_accounts[i].in_use)
-            continue;
-        EncodeAccount(g_accounts[i], plain + idx * kAccountSnapshotRecordBytes);
-        ++idx;
+        return false;
     }
+    const usize raw_pw_len = StrLen(password);
+    if (raw_pw_len == 0 || raw_pw_len > static_cast<usize>(~u32{0}))
+    {
+        return false;
+    }
+    const u32 pw_len = static_cast<u32>(raw_pw_len);
+
+    // Heap-allocate plaintext staging buffer outside g_auth_lock so stack
+    // frames stay well below 2 KiB and Argon2id scratch never crowds the stack.
+    u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+    if (plain == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+
+    u32 n = 0;
+    u32 payload_bytes = 0;
+    u32 off = 0;
+    bool encode_ok = true;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        n = CountActiveAccountsLocked();
+        if (n == 0)
+        {
+            return false;
+        }
+        payload_bytes = ComputePayloadBytes(n);
+        if (payload_bytes > kAuthMaxPayloadBytes || payload_bytes > 0xFFFFu)
+        {
+            return false;
+        }
+
+        for (u32 i = 0; i < 4; ++i)
+        {
+            plain[off++] = kAuthSnapshotMagic[i];
+        }
+        StoreU32LE(plain + off, kAuthSnapshotFormatVersion);
+        off += 4;
+        StoreU32LE(plain + off, n);
+        off += 4;
+        StoreU32LE(plain + off, kAccountSnapshotRecordBytes);
+        off += 4;
+        StoreU32LE(plain + off, 0);
+        off += 4;
+        StoreU32LE(plain + off, 0);
+        off += 4;
+
+        for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+        {
+            if (!g_accounts[i].in_use)
+            {
+                continue;
+            }
+            if (!EncodeAccount(g_accounts[i], plain + off))
+            {
+                encode_ok = false;
+                break;
+            }
+            off += kAccountSnapshotRecordBytes;
+        }
+    }
+    KASSERT(encode_ok && off == payload_bytes, "auth/persist", "payload encoder size drift");
+
     duetos::security::PersistenceParams pp{};
     pp.memory_kib = params.memory_kib;
     pp.time_cost = params.time_cost;
     pp.parallelism = params.parallelism;
-    return duetos::security::PersistenceEncode(plain, n, kAccountSnapshotRecordBytes, password, pw_len, pp, out,
-                                               out_capacity, out_len);
+    return duetos::security::PersistenceEncode(plain, 1, payload_bytes, password, pw_len, pp, out, out_capacity,
+                                               out_len);
 }
 
 bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
 {
     if (password == nullptr || in == nullptr)
+    {
         return false;
-    const u32 pw_len = StrLen(password);
-    if (pw_len == 0)
+    }
+    const usize raw_pw_len = StrLen(password);
+    if (raw_pw_len == 0 || raw_pw_len > static_cast<usize>(~u32{0}))
+    {
         return false;
-    u8 plain[kAuthMaxAccounts * kAccountSnapshotRecordBytes];
+    }
+    const u32 pw_len = static_cast<u32>(raw_pw_len);
+
+    // Heap-allocate both plaintext payload and scratch account table outside
+    // g_auth_lock, with automatic SecureZero + KFree on every exit path.
+    u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+    if (plain == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+
     u32 record_count = 0;
     u32 record_size = 0;
-    if (!duetos::security::PersistenceDecode(in, in_len, password, pw_len, plain, sizeof(plain), &record_count,
+    if (!duetos::security::PersistenceDecode(in, in_len, password, pw_len, plain, kAuthMaxPayloadBytes, &record_count,
                                              &record_size))
-        return false;
-    if (record_size != kAccountSnapshotRecordBytes)
-        return false;
-    if (record_count == 0 || record_count > kAuthMaxAccounts)
-        return false;
-    // Atomic replace: decode into a scratch table first; only swap
-    // in on success of every record.
-    Account scratch[kAuthMaxAccounts] = {};
-    for (u32 i = 0; i < record_count; ++i)
     {
-        if (!DecodeAccount(plain + i * kAccountSnapshotRecordBytes, scratch[i]))
-            return false;
+        return false;
     }
-    // Commit.
-    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
-        g_accounts[i] = scratch[i];
-    g_session = {};
+    if (record_count != 1)
+    {
+        return false;
+    }
+    if (record_size < kAuthSubHeaderBytes || record_size > kAuthMaxPayloadBytes)
+    {
+        return false;
+    }
+
+    for (u32 i = 0; i < 4; ++i)
+    {
+        if (plain[i] != kAuthSnapshotMagic[i])
+        {
+            return false;
+        }
+    }
+    const u32 ver = LoadU32LE(plain + 4);
+    if (ver != kAuthSnapshotFormatVersion)
+    {
+        return false;
+    }
+    const u32 account_count = LoadU32LE(plain + 8);
+    const u32 rec_size = LoadU32LE(plain + 12);
+    if (account_count == 0 || account_count > kAuthMaxAccounts)
+    {
+        return false;
+    }
+    if (rec_size != kAccountSnapshotRecordBytes)
+    {
+        return false;
+    }
+    if (ComputePayloadBytes(account_count) != record_size)
+    {
+        return false;
+    }
+
+    const usize scratch_bytes = sizeof(Account) * kAuthMaxAccounts;
+    Account* scratch = static_cast<Account*>(duetos::mm::KMalloc(scratch_bytes));
+    if (scratch == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree scratch_guard{scratch, scratch_bytes};
+    SecureZero(scratch, scratch_bytes);
+
+    u32 admin_count = 0;
+    u32 off = kAuthSubHeaderBytes;
+    for (u32 i = 0; i < account_count; ++i)
+    {
+        if (!DecodeAccount(plain + off, scratch[i]))
+        {
+            return false;
+        }
+        // Reject duplicate usernames inside a crafted snapshot.
+        for (u32 prev = 0; prev < i; ++prev)
+        {
+            if (StrEqual(scratch[prev].name, scratch[i].name))
+            {
+                return false;
+            }
+        }
+        if (scratch[i].role == AuthRole::Admin)
+        {
+            ++admin_count;
+        }
+        off += kAccountSnapshotRecordBytes;
+    }
+    if (admin_count == 0)
+    {
+        return false;
+    }
+
+    // Atomic commit under g_auth_lock after full authentication & validation.
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+        {
+            g_accounts[i] = scratch[i];
+            if (g_accounts[i].in_use)
+            {
+                g_accounts[i].password_gen = NextPasswordGenLocked();
+            }
+        }
+        SecureZero(&g_session, sizeof(Session));
+    }
     return true;
+}
+
+void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (backend == nullptr)
+    {
+        g_has_custom_backend = false;
+        g_custom_backend = AuthPersistenceBackend{};
+        return;
+    }
+    g_custom_backend = *backend;
+    g_has_custom_backend = true;
+}
+
+bool AuthSavePersisted()
+{
+    AuthPersistMutexGuard persist_guard;
+
+    const u32 needed = AuthSnapshotEncodedSize();
+    if (needed == 0 || needed > kAuthPersistedEnvelopeCap)
+    {
+        return false;
+    }
+
+    bool has_custom = false;
+    AuthPersistenceBackend backend{};
+    SnapshotBackend(&has_custom, &backend);
+    const char* seal_key = ResolveSealKey(has_custom, backend);
+
+    // Heap-allocate the envelope buffer outside g_auth_lock so Argon2id's
+    // scratch chain never crowds the kernel task stack.
+    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
+    if (envelope == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
+
+    AuthSnapshotParams params{};
+    params.memory_kib = 16;
+    params.time_cost = 1;
+    params.parallelism = 1;
+    u32 written = 0;
+    bool ok = AuthExportSnapshot(seal_key, params, envelope, kAuthPersistedEnvelopeCap, &written);
+    if (ok && written > 0 && written <= kAuthPersistedEnvelopeCap)
+    {
+        if (has_custom)
+        {
+            ok = (backend.write != nullptr) && backend.write(kAuthPersistedPath, envelope, written, backend.ctx);
+        }
+        else
+        {
+            ok = DefaultBackendWrite(kAuthPersistedPath, envelope, written);
+        }
+    }
+    else
+    {
+        ok = false;
+    }
+    return ok;
+}
+
+bool AuthSyncPersisted()
+{
+    return AuthSavePersisted();
+}
+
+bool AuthLoadPersisted()
+{
+    AuthPersistMutexGuard persist_guard;
+
+    bool has_custom = false;
+    AuthPersistenceBackend backend{};
+    SnapshotBackend(&has_custom, &backend);
+    const char* seal_key = ResolveSealKey(has_custom, backend);
+
+    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
+    if (envelope == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
+
+    u32 read_len = 0;
+    bool got = false;
+    if (has_custom)
+    {
+        got = (backend.read != nullptr) &&
+              backend.read(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len, backend.ctx);
+    }
+    else
+    {
+        got = DefaultBackendRead(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len);
+    }
+    if (!got || read_len == 0 || read_len > kAuthPersistedEnvelopeCap)
+    {
+        return false;
+    }
+    return AuthImportSnapshot(seal_key, envelope, read_len);
+}
+
+void AuthClearPersistedForTest()
+{
+    AuthPersistMutexGuard persist_guard;
+
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_fallback_sealed_len = 0;
+        SecureZero(g_fallback_sealed_blob, kAuthPersistedEnvelopeCap);
+    }
+#if !defined(DUETOS_HOST_TEST)
+    (void)duetos::fs::RamVolUnlink(kAuthPersistedPath);
+    (void)duetos::fs::RamVolUnlink("/system/secrets/auth.duet.tmp");
+#endif
+}
+
+void AuthPersistSelfTest()
+{
+    auto cleanup_default = []()
+    {
+        AuthSetPersistenceBackend(nullptr);
+        AccountView tmp{};
+        if (AuthAccountByName("w22probe", &tmp))
+        {
+            (void)AuthDeleteUser("w22probe");
+        }
+        if (AuthAccountByName("w22cust", &tmp))
+        {
+            (void)AuthDeleteUser("w22cust");
+        }
+        (void)AuthUnlockUser("admin");
+    };
+
+    // Part A: Real default persistence path (/system/secrets/auth.duet).
+    // Add user -> mutate role + password -> simulated reboot (AuthInit) ->
+    // verify survival -> delete probe user cleanly.
+    if (!AuthAddUser("w22probe", "w22-init-pw", AuthRole::User))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("add-probe");
+        return;
+    }
+    if (!AuthSetRole("w22probe", AuthRole::Admin))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("set-role");
+        return;
+    }
+    if (!AuthChangePassword("w22probe", "w22-init-pw", "w22-rot-pw"))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("change-pw");
+        return;
+    }
+
+    // Simulated reboot: AuthInit wipes in-memory state, seeds defaults, and
+    // reloads the sealed snapshot from /system/secrets/auth.duet.
+    AuthInit();
+
+    AccountView v{};
+    if (!AuthAccountByName("w22probe", &v) || v.role != AuthRole::Admin || !v.has_password)
+    {
+        cleanup_default();
+        EmitAuthPersistFail("reload-account");
+        return;
+    }
+    if (AuthVerify("w22probe", "w22-init-pw"))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("old-pw-accepted");
+        return;
+    }
+    if (!AuthVerify("w22probe", "w22-rot-pw"))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("rotated-pw-rejected");
+        return;
+    }
+    if (!AuthVerify("admin", "admin"))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("admin-reload-verify");
+        return;
+    }
+    if (!AuthDeleteUser("w22probe"))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("cleanup-delete");
+        return;
+    }
+
+    // Part B: Custom backend wrong-key & tampered-ciphertext fail-closed check
+    // (heap-allocated so stack frame remains tiny).
+    auto* store = static_cast<SelfTestBackendStore*>(duetos::mm::KMalloc(sizeof(SelfTestBackendStore)));
+    if (store == nullptr)
+    {
+        cleanup_default();
+        EmitAuthPersistFail("store-alloc");
+        return;
+    }
+    ScopedZeroFree store_guard{store, sizeof(SelfTestBackendStore)};
+    SecureZero(store, sizeof(SelfTestBackendStore));
+    store->key = "w22-auth-selftest-key-A";
+
+    AuthPersistenceBackend backend{&SelfTestBackendRead, &SelfTestBackendWrite, &SelfTestBackendKey, store};
+    AuthSetPersistenceBackend(&backend);
+
+    if (!AuthAddUser("w22cust", "w22-cust-pw", AuthRole::User) || store->len < 64u || store->writes == 0u)
+    {
+        cleanup_default();
+        EmitAuthPersistFail("custom-persist");
+        return;
+    }
+
+    // Wrong key MUST fail closed without disturbing live table.
+    store->key = "w22-auth-selftest-key-B";
+    if (AuthLoadPersisted() || !AuthAccountByName("w22cust", &v))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("wrong-key");
+        return;
+    }
+
+    // Tampered ciphertext MUST fail closed without disturbing live table.
+    store->key = "w22-auth-selftest-key-A";
+    store->blob[store->len - 20u] = static_cast<u8>(store->blob[store->len - 20u] ^ 0x80u);
+    if (AuthLoadPersisted() || !AuthAccountByName("w22cust", &v))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("tamper-load");
+        return;
+    }
+
+    // Simulated reboot against tampered blob MUST fail closed to clean defaults.
+    AuthInit();
+    if (AuthAccountByName("w22cust", &v) || AuthAccountCount() != 2u || !AuthVerify("admin", "admin"))
+    {
+        cleanup_default();
+        EmitAuthPersistFail("tamper-reboot-fallback");
+        return;
+    }
+
+    // Restore default backend and reload clean default persisted store.
+    AuthSetPersistenceBackend(nullptr);
+    AuthInit();
+    (void)AuthUnlockUser("admin");
+    if (AuthAccountByName("w22probe", &v) || !AuthAccountByName("admin", &v) || !AuthAccountByName("guest", &v))
+    {
+        EmitAuthPersistFail("post-restore");
+        return;
+    }
+
+    EmitAuthPersistPass("seal-reload-tamper-failclosed");
 }
 
 void AuthSnapshotSelfTest()
@@ -839,17 +1925,10 @@ void AuthSnapshotSelfTest()
     params.memory_kib = 32;
     params.time_cost = 2;
     params.parallelism = 1;
-    // Heap-allocated, not `u8 envelope[4096]` on the stack: this
-    // self-test calls AuthImport/ExportSnapshot, which run
-    // Argon2idDerive — a deep chain (IdxState + NextAddresses +
-    // Compress ≈ 7 KiB of Block scratch). A 4 KiB stack envelope
-    // (plus the `bad` twin below) under that chain intermittently
-    // overflowed the 64 KiB kernel task stack (guard-page panic in
-    // ComputeH0). Heaping the two buffers removes 8 KiB from the
-    // overflowing frame.
     constexpr u32 kEnvelopeBytes = 4096;
     u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kEnvelopeBytes));
     KASSERT(envelope != nullptr, "auth/snapshot", "self-test: envelope alloc failed");
+    ScopedZeroFree env_guard{envelope, kEnvelopeBytes};
     u32 written = 0;
     KASSERT(AuthExportSnapshot("snap-password", params, envelope, kEnvelopeBytes, &written), "auth/snapshot",
             "self-test: export failed");
@@ -881,19 +1960,20 @@ void AuthSnapshotSelfTest()
     {
         u8* bad = static_cast<u8*>(duetos::mm::KMalloc(kEnvelopeBytes));
         KASSERT(bad != nullptr, "auth/snapshot", "self-test: bad-buf alloc failed");
+        ScopedZeroFree bad_guard{bad, kEnvelopeBytes};
         for (u32 i = 0; i < written; ++i)
+        {
             bad[i] = envelope[i];
-        bad[written - 1] ^= 0x01;
+        }
+        bad[written - 1u] = static_cast<u8>(bad[written - 1u] ^ 0x01u);
         KASSERT(!AuthImportSnapshot("snap-password", bad, written), "auth/snapshot",
                 "self-test: tampered envelope accepted on import");
-        duetos::mm::KFree(bad);
     }
 
     // Cleanup — restore the canonical seed state so subsequent
     // tests see what AuthInit produced.
     KASSERT(AuthDeleteUser("snapseed"), "auth/snapshot", "self-test: cleanup delete failed");
 
-    duetos::mm::KFree(envelope);
     KLOG_INFO("auth", "snapshot self-test OK");
 }
 
@@ -906,59 +1986,72 @@ void AuthLazyMigrationSelfTest()
     // password. This simulates a record imported from a legacy
     // V1 / V2-PBKDF2 snapshot.
     const char* pw = "lazy-up-pw";
-    const u32 pw_len = StrLen(pw);
+    const u32 pw_len = BoundedStrLenU32(pw);
     KASSERT(AuthAddUser("lazyprobe", pw, AuthRole::User), "auth/lazy-migrate", "self-test: failed to add lazyprobe");
 
-    Account* a = FindAccount("lazyprobe");
-    KASSERT(a != nullptr, "auth/lazy-migrate", "self-test: probe missing post-add");
-
-    // Overwrite with a PBKDF2 V2 record. PasswordHashCreateExplicit
-    // / Pbkdf2HmacSha256 isn't directly exposed for V2 records, so
-    // we construct it manually: same plaintext + a fresh salt,
-    // PBKDF2 with the runtime default iteration count.
+    // Construct a PBKDF2 V2 record outside g_auth_lock.
+    sec::PasswordHashRecordV2 legacy{};
+    legacy.version = sec::kPasswordRecordV2Version;
+    legacy.algorithm = sec::PasswordAlgorithm::Pbkdf2HmacSha256;
+    for (u32 i = 0; i < sec::kPasswordSaltBytes; ++i)
     {
-        sec::PasswordHashRecordV2 legacy{};
-        legacy.version = sec::kPasswordRecordV2Version;
-        legacy.algorithm = sec::PasswordAlgorithm::Pbkdf2HmacSha256;
-        // Use a deterministic salt for reproducibility in case the
-        // self-test ever diffs on output.
-        for (u32 i = 0; i < sec::kPasswordSaltBytes; ++i)
-            legacy.salt[i] = static_cast<u8>(0xC0 ^ i);
-        legacy.params.pbkdf2.iterations = sec::PasswordDefaultIterations();
-        for (u32 i = 0; i < 3; ++i)
-            legacy.params.pbkdf2.reserved[i] = 0;
-        // Re-derive the hash so the record verifies against `pw`.
-        // We have access to the V1 PBKDF2 helper via password_hash.h
-        // semantics: the V2 PBKDF2 arm of PasswordHashVerifyV2 calls
-        // crypto::Pbkdf2HmacSha256 with the same shape. To keep this
-        // self-test free of crypto/pbkdf2.h includes we re-use the
-        // V2 create path with a temporary record:
-        sec::PasswordHashRecord v1{};
-        v1.algorithm = sec::PasswordAlgorithm::Pbkdf2HmacSha256;
-        v1.iterations = legacy.params.pbkdf2.iterations;
-        for (u32 i = 0; i < sec::kPasswordSaltBytes; ++i)
-            v1.salt[i] = legacy.salt[i];
-        // PasswordHashCreateExplicit derives v1.hash from password +
-        // salt + iterations. We then mirror it into the V2 record.
-        sec::PasswordHashCreateExplicit(pw, pw_len, legacy.salt, legacy.params.pbkdf2.iterations, &v1);
-        for (u32 i = 0; i < sec::kPasswordHashBytes; ++i)
-            legacy.hash[i] = v1.hash[i];
-        a->record = legacy;
+        legacy.salt[i] = static_cast<u8>(0xC0u ^ i);
     }
-    KASSERT(a->record.algorithm == sec::PasswordAlgorithm::Pbkdf2HmacSha256, "auth/lazy-migrate",
+    legacy.params.pbkdf2.iterations = sec::PasswordDefaultIterations();
+    for (u32 i = 0; i < 3; ++i)
+    {
+        legacy.params.pbkdf2.reserved[i] = 0;
+    }
+    sec::PasswordHashRecord v1{};
+    v1.algorithm = sec::PasswordAlgorithm::Pbkdf2HmacSha256;
+    v1.iterations = legacy.params.pbkdf2.iterations;
+    for (u32 i = 0; i < sec::kPasswordSaltBytes; ++i)
+    {
+        v1.salt[i] = legacy.salt[i];
+    }
+    sec::PasswordHashCreateExplicit(pw, pw_len, legacy.salt, legacy.params.pbkdf2.iterations, &v1);
+    for (u32 i = 0; i < sec::kPasswordHashBytes; ++i)
+    {
+        legacy.hash[i] = v1.hash[i];
+    }
+
+    Account snap{};
+    sec::PasswordHashRecordV2 decoy_copy{};
+    bool injected = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        decoy_copy = g_decoy_record;
+        Account* a = FindAccountLocked("lazyprobe");
+        if (a != nullptr)
+        {
+            a->record = legacy;
+            a->password_gen = NextPasswordGenLocked();
+            snap = *a;
+            injected = true;
+        }
+    }
+    KASSERT(injected, "auth/lazy-migrate", "self-test: probe missing post-add");
+    KASSERT(snap.record.algorithm == sec::PasswordAlgorithm::Pbkdf2HmacSha256, "auth/lazy-migrate",
             "self-test: failed to inject PBKDF2 record");
 
     // Sanity: the injected PBKDF2 record actually verifies against
-    // the correct password (so the upgrade trigger fires for the
-    // right reason).
-    KASSERT(VerifyPasswordOnAccount(a, pw), "auth/lazy-migrate",
+    // the correct password.
+    KASSERT(VerifyPasswordOnAccount(&snap, pw, decoy_copy), "auth/lazy-migrate",
             "self-test: injected PBKDF2 record failed direct verify");
+    SecureZero(&snap, sizeof(Account));
 
-    // Drive the upgrade through AuthVerify. AuthVerify on the
-    // success branch calls MaybeUpgradeHash, which re-hashes with
-    // Argon2id and overwrites a->record.
+    // Drive the upgrade through AuthVerify.
     KASSERT(AuthVerify("lazyprobe", pw), "auth/lazy-migrate", "self-test: AuthVerify rejected pre-upgrade record");
-    KASSERT(a->record.algorithm == sec::PasswordAlgorithm::Argon2id, "auth/lazy-migrate",
+    sec::PasswordAlgorithm post_alg = sec::PasswordAlgorithm::Pbkdf2HmacSha256;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        const Account* a = FindAccountLocked("lazyprobe");
+        if (a != nullptr)
+        {
+            post_alg = a->record.algorithm;
+        }
+    }
+    KASSERT(post_alg == sec::PasswordAlgorithm::Argon2id, "auth/lazy-migrate",
             "self-test: record algorithm did NOT flip to Argon2id after successful verify");
 
     // After the flip, the same password should still verify (now

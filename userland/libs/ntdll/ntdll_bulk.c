@@ -665,9 +665,47 @@ __declspec(dllexport) NTSTATUS NtNotifyChangeDirectoryFileEx(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtNotifyChangeKey(void)
+typedef struct _NTDLL_NOTIFY_IO_STATUS_BLOCK
 {
-    return (NTSTATUS)0xC0000002;
+    NTSTATUS Status;
+    ULONG _pad;
+    unsigned long long Information;
+} NTDLL_NOTIFY_IO_STATUS_BLOCK;
+
+__declspec(dllexport) NTSTATUS NtNotifyChangeKey(HANDLE KeyHandle, HANDLE Event, void* ApcRoutine, void* ApcContext,
+                                                 void* IoStatusBlock, ULONG CompletionFilter, unsigned char WatchTree,
+                                                 void* Buffer, ULONG BufferSize, unsigned char Asynchronous)
+{
+    (void)ApcRoutine;
+    (void)ApcContext;
+    (void)Buffer;
+    (void)BufferSize;
+    if (KeyHandle == (HANDLE)0)
+        return NTSTATUS_INVALID_HANDLE;
+    if (Asynchronous && Event == (HANDLE)0)
+        return NTSTATUS_INVALID_PARAMETER;
+
+    const long long flags = (WatchTree ? 1LL : 0LL) | (Asynchronous ? 2LL : 0LL);
+    long long status;
+    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)CompletionFilter;
+    register long long r8_reg __asm__("r8") = (long long)(unsigned long long)Event;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"((long long)12),  /* kOpNotifyChangeKey */
+                       "S"((long long)(unsigned long long)KeyHandle), "d"(flags), "r"(r10_reg), "r"(r8_reg)
+                     : "memory");
+
+    NTSTATUS nt = (NTSTATUS)(unsigned int)status;
+    if (nt == NTSTATUS_SUCCESS && Asynchronous)
+        nt = (NTSTATUS)0x00000103UL; /* STATUS_PENDING */
+    if (IoStatusBlock != (void*)0)
+    {
+        NTDLL_NOTIFY_IO_STATUS_BLOCK* iosb = (NTDLL_NOTIFY_IO_STATUS_BLOCK*)IoStatusBlock;
+        iosb->Status = nt;
+        iosb->Information = 0ULL;
+    }
+    return nt;
 }
 __declspec(dllexport) NTSTATUS NtNotifyChangeMultipleKeys(void)
 {
@@ -815,6 +853,62 @@ struct Win32DirEntryReport_t
     unsigned char _reserved[16];
 };
 
+/* Per-directory-handle name filter. Windows takes FileName (a
+ * UNICODE_STRING pattern) on the first call of a scan and applies it to
+ * every later call on that handle, which pass NULL; the kernel's
+ * SYS_DIR_NEXT has no filter, so the pattern is kept here, one slot per
+ * directory handle (0xA00..0xA07), ASCII-narrowed. Supported wildcards
+ * are '*' and '?' (case-insensitive); "*.*" matches every name as
+ * FindFirstFile does. A non-NULL FileName always replaces the slot, a
+ * restart with NULL clears it, and reaching STATUS_NO_MORE_FILES clears
+ * it so a recycled handle does not inherit a stale pattern. */
+#define NTBULK_DIRPAT_LEN 64
+static char g_dir_pattern[8][NTBULK_DIRPAT_LEN];
+static unsigned char g_dir_pattern_set[8];
+
+static char ntbulk_fold(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static int ntbulk_glob(const char* pat, const char* name)
+{
+    while (*pat != '\0')
+    {
+        if (*pat == '*')
+        {
+            while (*pat == '*')
+                ++pat;
+            if (*pat == '\0')
+                return 1;
+            for (const char* n = name;; ++n)
+            {
+                if (ntbulk_glob(pat, n))
+                    return 1;
+                if (*n == '\0')
+                    return 0;
+            }
+        }
+        if (*name == '\0')
+            return 0;
+        if (*pat != '?' && ntbulk_fold(*pat) != ntbulk_fold(*name))
+            return 0;
+        ++pat;
+        ++name;
+    }
+    return *name == '\0';
+}
+
+static int ntbulk_dir_name_matches(unsigned slot, const char* name)
+{
+    if (!g_dir_pattern_set[slot])
+        return 1;
+    const char* pat = g_dir_pattern[slot];
+    if (pat[0] == '*' && pat[1] == '.' && pat[2] == '*' && pat[3] == '\0')
+        return 1;
+    return ntbulk_glob(pat, name);
+}
+
 __declspec(dllexport) NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Event, void* ApcRoutine, void* ApcContext,
                                                     void* IoStatusBlock, void* FileInformation, ULONG Length,
                                                     ULONG FileInformationClass, BOOL ReturnSingleEntry, void* FileName,
@@ -824,7 +918,6 @@ __declspec(dllexport) NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Ev
     (void)ApcRoutine;
     (void)ApcContext;
     (void)ReturnSingleEntry;
-    (void)FileName; /* glob filter not honoured; sub-GAP */
     if (FileInformation == (void*)0 || Length == 0)
         return NTSTATUS_INVALID_PARAMETER;
     /* Accept only the directory-handle range. Other handles
@@ -833,6 +926,24 @@ __declspec(dllexport) NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Ev
     unsigned long long h = (unsigned long long)(long long)FileHandle;
     if (h < 0xA00 || h > 0xA07)
         return (NTSTATUS)0xC0000008ULL; /* STATUS_INVALID_HANDLE */
+    const unsigned pat_slot = (unsigned)(h - 0xA00);
+    if (FileName != (void*)0)
+    {
+        /* UNICODE_STRING { USHORT Length; USHORT MaximumLength; PWSTR Buffer; }. */
+        const unsigned short pat_bytes = *(const unsigned short*)FileName;
+        const unsigned short* pat_w = *(const unsigned short* const*)((const unsigned char*)FileName + 8);
+        unsigned pat_chars = pat_bytes / 2u;
+        if (pat_w == (const unsigned short*)0 || pat_chars == 0 || pat_chars >= NTBULK_DIRPAT_LEN)
+            return NTSTATUS_INVALID_PARAMETER;
+        for (unsigned i = 0; i < pat_chars; ++i)
+            g_dir_pattern[pat_slot][i] = (char)(pat_w[i] > 0x7Fu ? '?' : pat_w[i]);
+        g_dir_pattern[pat_slot][pat_chars] = '\0';
+        g_dir_pattern_set[pat_slot] = 1;
+    }
+    else if (RestartScan)
+    {
+        g_dir_pattern_set[pat_slot] = 0;
+    }
     if (RestartScan)
     {
         long long rv;
@@ -842,11 +953,25 @@ __declspec(dllexport) NTSTATUS NtQueryDirectoryFile(HANDLE FileHandle, HANDLE Ev
     }
     struct Win32DirEntryReport_t r;
     long long got;
-    __asm__ volatile("int $0x80" : "=a"(got) : "a"((long long)155), "D"((long long)h), "S"((long long)&r) : "memory");
+    for (;;)
+    {
+        __asm__ volatile("int $0x80"
+                         : "=a"(got)
+                         : "a"((long long)155), "D"((long long)h), "S"((long long)&r)
+                         : "memory");
+        if (got <= 0)
+            break;
+        r.name[sizeof(r.name) - 1] = '\0';
+        if (ntbulk_dir_name_matches(pat_slot, r.name))
+            break;
+    }
     if (got < 0)
         return (NTSTATUS)0xC0000008ULL;
     if (got == 0)
+    {
+        g_dir_pattern_set[pat_slot] = 0;
         return (NTSTATUS)0x80000006ULL; /* STATUS_NO_MORE_FILES */
+    }
 
     /* Compute the byte length of the wide-char name we'll emit
      * (NUL is NOT counted in FileNameLength on Windows). */

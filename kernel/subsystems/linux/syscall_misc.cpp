@@ -14,8 +14,12 @@
  * file doesn't depend on syscall.cpp's anon-namespace WriteMsr.
  */
 
+#include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/linux_caps.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_exit_work.h"
 
 #include "proc/process.h"
 #include "util/nospec.h"
@@ -31,6 +35,16 @@
 namespace duetos::subsystems::linux::internal
 {
 
+static_assert(kLinuxCapEperm == kEPERM, "linux_caps.h EPERM must match syscall_internal.h");
+static_assert(kLinuxCapEinval == kEINVAL, "linux_caps.h EINVAL must match syscall_internal.h");
+static_assert(kDuetCapFsReadBit == static_cast<u32>(core::kCapFsRead), "kDuetCapFsReadBit drift");
+static_assert(kDuetCapDebugBit == static_cast<u32>(core::kCapDebug), "kDuetCapDebugBit drift");
+static_assert(kDuetCapFsWriteBit == static_cast<u32>(core::kCapFsWrite), "kDuetCapFsWriteBit drift");
+static_assert(kDuetCapNetBit == static_cast<u32>(core::kCapNet), "kDuetCapNetBit drift");
+static_assert(kDuetCapNetAdminBit == static_cast<u32>(core::kCapNetAdmin), "kDuetCapNetAdminBit drift");
+static_assert(kDuetCapDiagBit == static_cast<u32>(core::kCapDiag), "kDuetCapDiagBit drift");
+static_assert(kDuetCapSchedPriorityBit == static_cast<u32>(core::kCapSchedPriority), "kDuetCapSchedPriorityBit drift");
+
 // Defined in pidfd_splice.cpp / syscall_file.cpp — forward-declared here so
 // this TU doesn't need to edit shared syscall_internal.h.
 u64 LinuxPollEventSequenceSnapshot();
@@ -39,6 +53,9 @@ sched::WaitQueue* LinuxPollEventWq();
 i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap);
 
 i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset = 0xFFFFFFFFu);
+
+// Defined in signal_deliver.cpp (declared in signal_deliver.h).
+void LinuxSignalReleaseThread(u64 pid, u64 tid);
 
 namespace
 {
@@ -245,6 +262,11 @@ void LinuxOnThreadExitClearTid()
         }
     }
     sync::SpinLockRelease(g_clear_tid_lock, flags);
+
+    // The exiting thread's own sigaltstack slot dies with it; the process's
+    // fork-inherited entry and sibling slots are untouched.
+    if (proc != nullptr)
+        LinuxSignalReleaseThread(proc->pid, tid);
 
     if (ctid_va != 0 && proc != nullptr && ctid_va < kMiscUserHalfMaxExclusive && (ctid_va & 3u) == 0)
     {
@@ -760,16 +782,28 @@ i64 DoGetrusage(u64 who, u64 user_buf)
     ru.ru_stime_usec = 0;
     for (u64 i = 0; i < 14; ++i)
         ru.ru_pad[i] = 0;
-    if (who_signed == kRusageSelf || who_signed == kRusageThread)
+    // CPU ticks (100 Hz scheduler tick) from the per-task / per-process
+    // utime-stime accounting: SELF = whole process, THREAD = calling task,
+    // CHILDREN = reaped descendants (Linux cutime / cstime).
+    u64 utime_ticks = 0;
+    u64 stime_ticks = 0;
+    if (who_signed == kRusageThread)
     {
-        const core::Process* p = core::CurrentProcess();
-        if (p != nullptr)
-        {
-            const u64 ticks = core::ProcessTicksUsedSnapshot(p);
-            ru.ru_utime_sec = static_cast<i64>(ticks / 100ull);
-            ru.ru_utime_usec = static_cast<i64>((ticks % 100ull) * 10'000ull);
-        }
+        sched::SchedCurrentTaskCpuTicks(&utime_ticks, &stime_ticks);
     }
+    else
+    {
+        core::LinuxCpuTimes cpu{};
+        core::ProcessLinuxCpuTimes(core::CurrentProcess(), &cpu);
+        utime_ticks = who_signed == kRusageChildren ? cpu.cutime_ticks : cpu.utime_ticks;
+        stime_ticks = who_signed == kRusageChildren ? cpu.cstime_ticks : cpu.stime_ticks;
+    }
+    const u64 utime_us = utime_ticks * (sched::kSchedTickNs / 1000ull);
+    const u64 stime_us = stime_ticks * (sched::kSchedTickNs / 1000ull);
+    ru.ru_utime_sec = static_cast<i64>(utime_us / 1'000'000ull);
+    ru.ru_utime_usec = static_cast<i64>(utime_us % 1'000'000ull);
+    ru.ru_stime_sec = static_cast<i64>(stime_us / 1'000'000ull);
+    ru.ru_stime_usec = static_cast<i64>(stime_us % 1'000'000ull);
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &ru, sizeof(ru)))
         return kEFAULT;
     return 0;
@@ -799,8 +833,14 @@ i64 SleepPollTimeoutMs(i64 timeout_ms)
         if (cur >= deadline)
             return 0;
         const u64 rem = deadline - cur;
-        const u64 step = rem < 20 ? rem : 20;
+        u64 step = rem < 20 ? rem : 20;
         const u64 observed = LinuxPollEventSequenceSnapshot();
+        if (core::Process* p = core::CurrentProcess(); p != nullptr)
+        {
+            if (LinuxWaitInterrupted(p))
+                return kEINTR;
+            step = LinuxWaitClampTicks(p, deadline, step);
+        }
         const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
         if (wr == sched::WaitQueueBlockResult::Cancelled)
@@ -927,6 +967,12 @@ i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 ti
             const u64 remaining = deadline_tick - now;
             step = remaining < 10 ? remaining : 10;
         }
+        if (core::Process* sp = core::CurrentProcess(); sp != nullptr)
+        {
+            if (LinuxWaitInterrupted(sp))
+                return kEINTR;
+            step = LinuxWaitClampTicks(sp, infinite ? ~u64{0} : deadline_tick, step);
+        }
 
         const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
@@ -1032,6 +1078,15 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
             step = remaining < 10 ? remaining : 10;
         }
 
+        // Nothing ready: a handled signal (or an expiring timer's) ends the
+        // wait with -EINTR; otherwise block no later than the next real-time
+        // timer deadline.
+        if (p != nullptr)
+        {
+            if (LinuxWaitInterrupted(p))
+                return kEINTR;
+            step = LinuxWaitClampTicks(p, infinite ? ~u64{0} : deadline_tick, step);
+        }
         const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
             LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
         if (wr == sched::WaitQueueBlockResult::Cancelled)
@@ -1096,6 +1151,40 @@ i64 DoGetdents64(u64 fd, u64 user_buf, u64 count)
     // Linux distinguishes "bad fd" from "fd is valid but not a
     // directory": getdents64 on a regular file / pipe / socket
     // returns -ENOTDIR, not -EBADF.
+    if (acquired.snapshot.state == 2 && (LinuxDevPtsIsFd(acquired.snapshot) || LinuxCgroupIsFd(acquired.snapshot)))
+    {
+        core::LinuxFdIoGuard guard{};
+        if (!core::LinuxFdIoGuardEnter(&acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        core::Process::LinuxFd snap{};
+        if (!core::LinuxFdRefreshAcquired(p, static_cast<u32>(fd), &acquired, &guard, &snap))
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        u64 cursor = 0;
+        if (!core::LinuxFdIoGuardGetOffset(&guard, &cursor))
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 got = LinuxDevPtsIsFd(snap) ? LinuxDevPtsGetdents64(snap, user_buf, count, &cursor)
+                                              : LinuxCgroupGetdents64(snap, user_buf, count, &cursor);
+        if (got > 0 && !core::LinuxFdIoGuardSetOffset(&guard, cursor))
+        {
+            core::LinuxFdIoGuardExit(&guard);
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        core::LinuxFdIoGuardExit(&guard);
+        core::LinuxFdAcquiredRelease(&acquired);
+        return got;
+    }
     if (acquired.snapshot.state != 11)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -1263,17 +1352,17 @@ i64 DoUname(u64 user_buf)
     return 0;
 }
 
-// pause(): suspend until a signal arrives. v0 has no signal
-// delivery, so this would block forever. Sleep in big chunks
-// instead of a tight yield loop.
+// pause(): suspend until a signal with a handler is pending (it is then
+// delivered on this syscall's return and pause reports -EINTR, Linux
+// -ERESTARTNOHAND). ITIMER_REAL / POSIX real-time expiries raise their
+// signal while the caller sleeps (LinuxInterruptibleWait).
 i64 DoPause()
 {
-    constexpr u64 kHugeTicks = 1ull << 30; // ~3.4 yrs at 100 Hz
-    for (;;)
-    {
-        sched::SchedSleepTicks(kHugeTicks);
-    }
-    return 0;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEINTR;
+    (void)LinuxInterruptibleWait(p, ~u64{0});
+    return kEINTR;
 }
 
 // flock(fd, op): advisory file lock. Real per-fd flag tracking via
@@ -1420,9 +1509,6 @@ i64 DoPselect6(u64 nfds, u64 r, u64 w, u64 e, u64 user_ts, u64 user_sigmask)
 //   PR_SET_SECCOMP (22) — refuse with -EINVAL (no filter engine).
 i64 DoPrctl(u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5)
 {
-    (void)arg3;
-    (void)arg4;
-    (void)arg5;
     constexpr u64 kPrSetPdeathsig = 1;
     constexpr u64 kPrGetPdeathsig = 2;
     constexpr u64 kPrGetDumpable = 3;
@@ -1510,39 +1596,47 @@ i64 DoPrctl(u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5)
         return 0;
     case 19:      // PR_GET_SECCOMP — companion to kPrSetSeccomp
         return 0; // SECCOMP_MODE_DISABLED
-    // --- Security-affecting options: FACADES, by design ---------------
+    // --- Security-affecting options: kernel-authoritative ---------------
     //
-    // These report success while enforcing nothing. That is deliberate
-    // and safe here for one specific reason: in DuetOS the Linux
-    // credential surface is not the authority. `Process::caps` (kCap*)
-    // is, and the kernel's cap gates never consult a Linux bounding
-    // set, securebits word, or no-new-privs bit. Even `setuid` itself
-    // is a no-op (syscall_cred.cpp), so there is no uid-based
-    // escalation for these to guard against.
-    //
-    // They are marked STUB rather than left bare because a caller
-    // CANNOT tell from the return value that it did not get what it
-    // asked for, and CLAUDE.md's greppable inventory is the only place
-    // that fact is recorded. If a real uid/capability model ever lands,
-    // every marker below becomes a required implementation.
-    case 23: // PR_CAPBSET_READ — bounding-set introspection
-        // STUB: always claims the capability is present. A caller
-        // probing which caps survive exec gets a uniformly permissive
-        // answer that reflects nothing about the real cap set.
-        return 1;
-    case 24: // PR_CAPBSET_DROP
-        // STUB: reports success; drops nothing. A caller that trims its
-        // bounding set to harden a child does not actually restrict it.
-        return 0;
+    // Backed by kernel-owned `core::Process::no_new_privs` (enforced by
+    // `security::BrokerRequestElevation` and monotonic `cap_ceiling` lowering)
+    // and per-process `LinuxCapState` (`subsystems/linux/linux_caps.h`),
+    // synchronized under `Process::security_state_lock`, inherited on
+    // fork/clone, and preserved across execve. Linux capability operations
+    // never widen DuetOS `core::Cap` authority; bounding-set drops lower
+    // `cap_ceiling` via `core::ProcessCapsDropMask` on group exhaustion.
+    case kPrCapbsetRead: // 23: PR_CAPBSET_READ — bounding-set introspection
+    {
+        const core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        return core::ProcessLinuxPrctlCapBsetRead(p, arg2);
+    }
+    case kPrCapbsetDrop: // 24: PR_CAPBSET_DROP — monotonic bounding-set drop
+    {
+        core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        return core::ProcessLinuxPrctlCapBsetDrop(p, arg2);
+    }
     case 25:      // PR_GET_TSC — process TSC access
         return 0; // PR_TSC_ENABLE
     case 26:      // PR_SET_TSC
         return 0;
-    case 27: // PR_GET_SECUREBITS
-        return 0;
-    case 28: // PR_SET_SECUREBITS
-        // STUB: reports success; no securebit is recorded or honoured.
-        return 0;
+    case kPrGetSecurebits: // 27: PR_GET_SECUREBITS
+    {
+        const core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        return static_cast<i64>(core::ProcessLinuxPrctlGetSecurebits(p));
+    }
+    case kPrSetSecurebits: // 28: PR_SET_SECUREBITS
+    {
+        core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        return core::ProcessLinuxPrctlSetSecurebits(p, arg2);
+    }
     case 29: // PR_SET_TIMERSLACK
         return 0;
     case 30:          // PR_GET_TIMERSLACK
@@ -1553,30 +1647,37 @@ i64 DoPrctl(u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5)
         return 0;
     case 37: // PR_SET_CHILD_SUBREAPER
         return 0;
-    case 38: // PR_SET_NO_NEW_PRIVS
-        // STUB: reports success; the bit is not recorded or enforced.
-        // Harmless in DuetOS today because the setuid path it exists to
-        // block is itself a no-op, but a caller relying on it to harden
-        // an exec gets nothing.
+    case kPrSetNoNewPrivs: // 38: PR_SET_NO_NEW_PRIVS
+    {
+        const i64 valid = PrctlValidateSetNoNewPrivs(arg2, arg3, arg4, arg5);
+        if (valid != 0)
+            return valid;
+        core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        core::ProcessSetNoNewPrivs(p);
         return 0;
-    case 39: // PR_GET_NO_NEW_PRIVS
-        // Deliberately NOT made to round-trip with case 38. Reporting 0
-        // ("not set") after a successful set is inconsistent, but it is
-        // inconsistent in the SAFE direction: a caller that sets the bit
-        // and then verifies it can detect that the guarantee is absent.
-        // Making GET echo SET would erase the only signal a careful
-        // program has.
-        return 0;
+    }
+    case kPrGetNoNewPrivs: // 39: PR_GET_NO_NEW_PRIVS
+    {
+        const core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        return PrctlGetNoNewPrivs(core::ProcessGetNoNewPrivs(p), arg2, arg3, arg4, arg5);
+    }
     case 40: // PR_GET_TID_ADDRESS
         return 0;
     case 41: // PR_SET_THP_DISABLE
         return 0;
     case 42: // PR_GET_THP_DISABLE
         return 0;
-    case 47: // PR_CAP_AMBIENT — ambient capability set
-        // STUB: reports success for raise/lower/clear alike; no ambient
-        // set exists.
-        return 0;
+    case kPrCapAmbient: // 47: PR_CAP_AMBIENT — ambient capability set
+    {
+        core::Process* p = core::CurrentProcess();
+        if (p == nullptr)
+            return kEINVAL;
+        return core::ProcessLinuxPrctlCapAmbient(p, arg2, arg3, arg4, arg5);
+    }
     case 53: // PR_SET_VMA — name a VMA. Accepted no-op.
         return 0;
     case 55: // PR_GET_SPECULATION_CTRL — Spectre / Meltdown

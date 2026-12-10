@@ -187,11 +187,14 @@ class ServiceBootstrapLiveContract(unittest.TestCase):
 
     def test_boot_call_is_unique_and_precedes_compatibility_manager(self) -> None:
         self.assertEqual(BRINGUP.count("ServiceBootstrapLiveInitializeV1()"), 1)
+        early = function_body(BRINGUP, "BootBringupEarly")
+        mem_paging = function_body(BRINGUP, "BootBringupMemPaging")
         devices = function_body(BRINGUP, "BootBringupDevices")
         self.assertLess(devices.index("ServiceBootstrapLiveInitializeV1()"), devices.index("ServiceManagerInit()"))
-        self.assertIn("FrameAllocatorInit(multiboot_info)", BRINGUP)
-        self.assertIn("RunInitArray()", BRINGUP)
-        self.assertIn("PagingInit()", BRINGUP)
+        self.assertIn("duetos::uptr mb_info_phys = multiboot_info;", early)
+        self.assertIn("FrameAllocatorInit(mb_info_phys, &boot_layout);", early)
+        self.assertIn("FrameAllocatorInit(mb_info_phys);", early)
+        self.assertLess(mem_paging.index("RunInitArray()"), mem_paging.index("PagingInit()"))
         main_order = ("BootBringupEarly(", "BootBringupMemPaging(", "BootBringupDevices(")
         cursor = 0
         for token in main_order:

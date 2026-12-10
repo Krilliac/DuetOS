@@ -26,6 +26,9 @@ namespace duetos::subsystems::win32::section
 namespace
 {
 
+static_assert(kSectionMaxBytes / mm::kPageSize <= mm::kMaxBorrowedRangePages,
+              "Section page ceiling must fit AddressSpaceMapBorrowedRange cap");
+
 enum class SectionState : u8
 {
     Free,
@@ -42,6 +45,7 @@ struct Section
     u32 num_pages;
     util::SatU32 refcount;
     u32 max_page_protect;
+    u32 active_views;
     mm::PhysAddr* frames;
     core::ResourceSectionChargeKey resource_charge;
     bool has_writable_view;
@@ -153,6 +157,7 @@ bool ReserveSlot(core::ResourceSectionPoolClass pool_class, SectionKey* key_out)
             section.num_pages = 0;
             section.refcount = 0;
             section.max_page_protect = 0;
+            section.active_views = 0;
             section.frames = nullptr;
             section.resource_charge = core::kInvalidResourceSectionChargeKey;
             section.has_writable_view = false;
@@ -193,6 +198,7 @@ bool PublishConstruction(SectionKey key, mm::PhysAddr* frames, u32 num_pages, u3
     section.frames = frames;
     section.num_pages = num_pages;
     section.max_page_protect = max_page_protect;
+    section.active_views = 0;
     section.resource_charge = resource_charge;
     section.refcount = 1;
     section.has_writable_view = false;
@@ -226,7 +232,7 @@ void RollbackResourceCharge(core::ResourceSectionChargeKey& charge, const char* 
 }
 
 bool SnapshotLiveSection(SectionKey key, mm::PhysAddr** frames_out, u32* num_pages_out, u32* max_page_protect_out,
-                         bool* writable_out, bool* executable_out)
+                         bool* writable_out, bool* executable_out, u32* active_views_out = nullptr)
 {
     sync::SpinLockGuard guard(g_section_lock);
     const Section& section = g_pool[key.slot];
@@ -248,6 +254,10 @@ bool SnapshotLiveSection(SectionKey key, mm::PhysAddr** frames_out, u32* num_pag
     if (executable_out != nullptr)
     {
         *executable_out = section.has_executable_view;
+    }
+    if (active_views_out != nullptr)
+    {
+        *active_views_out = section.active_views;
     }
     return true;
 }
@@ -276,29 +286,40 @@ bool MapSection(SectionKey key, mm::AddressSpace* target_as, u64 base_va, u32 vi
         u32 max_page_protect = 0;
         bool has_writable_view = false;
         bool has_executable_view = false;
+        u32 active_views = 0;
         DecodedProtection maximum{};
-        if (SnapshotLiveSection(key, &frames, &num_pages, &max_page_protect, &has_writable_view,
-                                &has_executable_view) &&
-            DecodeProtection(max_page_protect, &maximum) && ProtectionIsSubset(view, maximum))
+        if (SnapshotLiveSection(key, &frames, &num_pages, &max_page_protect, &has_writable_view, &has_executable_view,
+                                &active_views) &&
+            active_views != static_cast<u32>(~0U) && DecodeProtection(max_page_protect, &maximum) &&
+            ProtectionIsSubset(view, maximum))
         {
             constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
             const u64 last_page_offset = static_cast<u64>(num_pages - 1) * mm::kPageSize;
-            const u64 flags = view.pte_flags;
+            u64 flags = view.pte_flags;
             const bool grants_write = (flags & mm::kPageWritable) != 0;
             const bool grants_exec = (flags & mm::kPageNoExecute) == 0;
             if (base_va <= kUserLastPage && last_page_offset <= kUserLastPage - base_va &&
                 !(grants_exec && has_writable_view) && !(grants_write && has_executable_view))
             {
+                // Propagate the section generation's sticky ever-writable
+                // history onto subsequent read-only views so leaf PTE metadata
+                // stays coherent with section-level sticky W^X state.
+                if (has_writable_view)
+                {
+                    flags |= mm::kPageUserEverWritable;
+                }
                 mapped = mm::AddressSpaceMapBorrowedRange(target_as, base_va, frames, num_pages, flags);
                 if (mapped)
                 {
                     sync::SpinLockGuard guard(g_section_lock);
                     Section& live = g_pool[key.slot];
-                    if (live.state == SectionState::Live && live.generation == key.generation)
-                    {
-                        live.has_writable_view = live.has_writable_view || grants_write;
-                        live.has_executable_view = live.has_executable_view || grants_exec;
-                    }
+                    KASSERT(live.state == SectionState::Live && live.generation == key.generation,
+                            "subsystems/win32/section", "pinned section vanished during map commit");
+                    KASSERT(live.active_views != static_cast<u32>(~0U), "subsystems/win32/section",
+                            "section active view counter saturated");
+                    live.has_writable_view = live.has_writable_view || grants_write;
+                    live.has_executable_view = live.has_executable_view || grants_exec;
+                    ++live.active_views;
                 }
             }
             else if ((grants_exec && has_writable_view) || (grants_write && has_executable_view))
@@ -335,9 +356,25 @@ bool UnmapSection(SectionKey key, mm::AddressSpace* target_as, u64 base_va)
         SectionMapGuard map_guard(section.map_mutex);
         mm::PhysAddr* frames = nullptr;
         u32 num_pages = 0;
-        if (SnapshotLiveSection(key, &frames, &num_pages, nullptr, nullptr, nullptr))
+        u32 active_views = 0;
+        if (SnapshotLiveSection(key, &frames, &num_pages, nullptr, nullptr, nullptr, &active_views) &&
+            active_views != 0)
         {
-            unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(target_as, base_va, frames, num_pages);
+            constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+            const u64 last_page_offset = static_cast<u64>(num_pages - 1) * mm::kPageSize;
+            if (base_va <= kUserLastPage && last_page_offset <= kUserLastPage - base_va)
+            {
+                unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(target_as, base_va, frames, num_pages);
+                if (unmapped)
+                {
+                    sync::SpinLockGuard guard(g_section_lock);
+                    Section& live = g_pool[key.slot];
+                    KASSERT(live.state == SectionState::Live && live.generation == key.generation &&
+                                live.active_views != 0,
+                            "subsystems/win32/section", "section active view counter underflow during unmap");
+                    --live.active_views;
+                }
+            }
         }
     }
 
@@ -465,6 +502,7 @@ void SectionRelease(SectionKey key)
         section.frames = nullptr;
         section.num_pages = 0;
         section.max_page_protect = 0;
+        section.active_views = 0;
         section.resource_charge = core::kInvalidResourceSectionChargeKey;
         section.has_writable_view = false;
         section.has_executable_view = false;
@@ -496,11 +534,14 @@ bool SectionViewProtectionIsCompatible(SectionKey key, u32 view_protect)
     {
         return false;
     }
+    const bool grants_write = (view.pte_flags & mm::kPageWritable) != 0;
+    const bool grants_exec = (view.pte_flags & mm::kPageNoExecute) == 0;
     sync::SpinLockGuard guard(g_section_lock);
     const Section& section = g_pool[key.slot];
     DecodedProtection maximum{};
     return section.state == SectionState::Live && section.generation == key.generation && section.refcount != 0 &&
-           DecodeProtection(section.max_page_protect, &maximum) && ProtectionIsSubset(view, maximum);
+           DecodeProtection(section.max_page_protect, &maximum) && ProtectionIsSubset(view, maximum) &&
+           !(grants_exec && section.has_writable_view) && !(grants_write && section.has_executable_view);
 }
 
 bool SectionMapAndRetainView(SectionKey key, mm::AddressSpace* target_as, u64 base_va, u32 view_protect)
@@ -593,9 +634,21 @@ void SectionLifetimeSelfTest()
     expect(static_cast<bool>(as_result), "address-space create failed");
     mm::AddressSpace* as = as_result.value();
     constexpr u64 kViewBase = 0x000000009FFFF000ULL;
+    constexpr u64 kSecondViewBase = 0x00000000A0010000ULL;
+    expect(!SectionUnmapAndReleaseView(first, as, kViewBase), "unmap succeeded before any active view existed");
+    expect(!SectionUnmapAndReleaseView(first, as, 0xFFFF800000000000ULL),
+           "kernel-half Section unmap was not rejected cleanly");
     expect(!SectionMapAndRetainView(first, as, kViewBase + 1, 0x04), "unaligned Section view was accepted");
     expect(!SectionMapAndRetainView(first, as, kViewBase, 0x20), "view exceeded Section maximum access");
     expect(SectionMapAndRetainView(first, as, kViewBase, 0x04), "transactional view map failed");
+    // A subsequent read-only view of an ever-writable section must inherit
+    // kPageUserEverWritable on its leaf PTEs.
+    expect(SectionMapAndRetainView(first, as, kSecondViewBase, 0x02), "secondary RO view map failed");
+    expect((mm::AddressSpaceProbePteRaw(as, kSecondViewBase) & mm::kPageUserEverWritable) != 0,
+           "RO view of ever-writable Section lost sticky ever-writable bit");
+    expect(SectionUnmapAndReleaseView(first, as, kSecondViewBase), "secondary RO view unmap failed");
+    expect(!SectionUnmapAndReleaseView(first, as, 0xFFFF800000000000ULL),
+           "kernel-half Section unmap with active view was not rejected cleanly");
 
     // A different live Section key must not be able to clear this view merely
     // because it names the same VA. Exact expected-frame comparison keeps the

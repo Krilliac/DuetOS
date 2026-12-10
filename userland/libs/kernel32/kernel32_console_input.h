@@ -9,9 +9,9 @@
  * the KEY_EVENT_RECORD fields (virtual-key code, character, control
  * key state) a Win32 caller expects, assuming a US layout.
  *
- * // GAP: wVirtualScanCode is not derivable from a cooked byte — the
- * consumer stamps 0. Revisit if the kernel ever forwards raw
- * make/break codes to ring 3.
+ * wVirtualScanCode is derived by the consumer (kernel32_console.c,
+ * VkToScanCode) from the vk this header produces, using the US-104
+ * set-1 make-code table, so it is not part of the stroke struct.
  *
  * Hosted unit test: tests/host/test_kernel32_console_input.cpp.
  */

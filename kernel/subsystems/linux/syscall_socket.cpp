@@ -10,6 +10,7 @@
  * Supported:
  *   - AF_INET + SOCK_DGRAM (UDP + 127.x.x.x loopback short-circuit)
  *   - AF_INET + SOCK_STREAM (wire TCP + 127.x.x.x loopback short-circuit)
+ *   - AF_INET6 + SOCK_DGRAM / SOCK_STREAM (dual-stack ::1 / ::ffff:a.b.c.d / wire UDP)
  *   - AF_UNIX + SOCK_STREAM / SOCK_DGRAM (bind/listen/accept/connect,
  *     socketpair, filesystem & abstract namespace paths, SCM_RIGHTS FD passing)
  */
@@ -48,9 +49,11 @@ constexpr u64 kMsgCmsgCloexec = 0x40000000;
 
 constexpr u16 kAfUnix = 1;
 constexpr u16 kAfInet = 2;
+constexpr u16 kAfInet6 = 10;
 
 constexpr u64 kSolSocket = 1;
 constexpr u64 kIpprotoTcp = 6;
+constexpr u64 kIpprotoIpv6 = 41;
 constexpr u64 kSoReuseAddr = 2;
 constexpr u64 kSoType = 3;
 constexpr u64 kSoError = 4;
@@ -58,6 +61,7 @@ constexpr u64 kSoSndbuf = 7;
 constexpr u64 kSoRcvbuf = 8;
 constexpr u64 kSoRcvtimeo = 20;
 constexpr u64 kTcpNodelay = 1;
+constexpr u64 kIpv6V6Only = 26;
 
 constexpr i32 kScmRights = 1;
 constexpr u32 kScmMaxFdsPerMsg = 4;
@@ -69,6 +73,16 @@ struct LinuxSockaddrIn
     u8 sin_addr[4];
     u8 sin_zero[8];
 };
+
+struct LinuxSockaddrIn6
+{
+    u16 sin6_family;
+    u16 sin6_port_be;
+    u32 sin6_flowinfo;
+    u8 sin6_addr[16];
+    u32 sin6_scope_id;
+};
+static_assert(sizeof(LinuxSockaddrIn6) == 28, "Linux sockaddr_in6 must be 28 bytes");
 
 struct LinuxSockaddrUn
 {
@@ -236,6 +250,43 @@ bool WriteSockaddrIn(u64 user_addr, u64 user_addrlen_ptr, ::duetos::net::Ipv4Add
     return true;
 }
 
+bool ReadSockaddrIn6(u64 user_addr, u64 addrlen, ::duetos::net::Ipv6Address& out_ip6, u16& out_port)
+{
+    if (addrlen < sizeof(LinuxSockaddrIn6))
+        return false;
+    LinuxSockaddrIn6 sa{};
+    if (!mm::CopyFromUser(&sa, reinterpret_cast<const void*>(user_addr), sizeof(sa)))
+        return false;
+    if (sa.sin6_family != kAfInet6)
+        return false;
+    out_port =
+        static_cast<u16>((static_cast<u16>(sa.sin6_port_be & 0xFFu) << 8) | static_cast<u16>(sa.sin6_port_be >> 8));
+    for (u32 i = 0; i < 16; ++i)
+        out_ip6.octets[i] = sa.sin6_addr[i];
+    return true;
+}
+
+bool WriteSockaddrIn6(u64 user_addr, u64 user_addrlen_ptr, const ::duetos::net::Ipv6Address& ip6, u16 port)
+{
+    if (user_addr == 0)
+        return true;
+    u32 cap = 0;
+    if (!mm::CopyFromUser(&cap, reinterpret_cast<const void*>(user_addrlen_ptr), sizeof(cap)))
+        return false;
+    LinuxSockaddrIn6 sa{};
+    sa.sin6_family = kAfInet6;
+    sa.sin6_port_be = static_cast<u16>((static_cast<u16>(port & 0xFFu) << 8) | static_cast<u16>(port >> 8));
+    for (u32 i = 0; i < 16; ++i)
+        sa.sin6_addr[i] = ip6.octets[i];
+    const u32 to_write = (cap < sizeof(sa)) ? cap : static_cast<u32>(sizeof(sa));
+    if (to_write > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_addr), &sa, to_write))
+        return false;
+    const u32 truth = static_cast<u32>(sizeof(sa));
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_addrlen_ptr), &truth, sizeof(truth)))
+        return false;
+    return true;
+}
+
 bool ReadSockaddrUn(u64 user_addr, u64 addrlen, char* out_path, u32* out_len)
 {
     if (user_addr == 0 || addrlen <= 2 || out_path == nullptr || out_len == nullptr)
@@ -349,7 +400,7 @@ i64 DoSocket(u64 domain, u64 type, u64 protocol)
 {
     (void)protocol;
     EnsureSocketPollWakeRegistered();
-    if (domain != kAfInet && domain != kAfUnix)
+    if (domain != kAfInet && domain != kAfInet6 && domain != kAfUnix)
         return kEAfNoSupport;
     const u64 base_type = type & kSockTypeMask;
     if (base_type != ::duetos::net::kSocketTypeStream && base_type != ::duetos::net::kSocketTypeDgram)
@@ -393,6 +444,13 @@ i64 DoBind(u64 fd, u64 user_addr, u64 addrlen)
         u32 ulen = 0;
         if (ReadSockaddrUn(user_addr, addrlen, upath, &ulen))
             result = ::duetos::net::SocketBindUnix(idx, upath, ulen) ? 0 : kEAddrInUse;
+    }
+    else if (family == kAfInet6)
+    {
+        ::duetos::net::Ipv6Address ip6{};
+        u16 port = 0;
+        if (ReadSockaddrIn6(user_addr, addrlen, ip6, port))
+            result = ::duetos::net::SocketBindV6(idx, ip6, port) ? 0 : kEAddrInUse;
     }
     else
     {
@@ -443,9 +501,19 @@ i64 DoAccept4(u64 fd, u64 user_addr, u64 user_addrlen, u64 flags)
     const u16 family = ::duetos::net::SocketFamilyOf(listen_idx);
     const bool nonblocking = SnapshotSocketNonblocking(listener);
     ::duetos::net::Ipv4Address peer_ip = {};
+    ::duetos::net::Ipv6Address peer_ip6 = {};
     u16 peer_port = 0;
-    const i32 new_sock = nonblocking ? ::duetos::net::SocketAcceptNonblocking(listen_idx, &peer_ip, &peer_port)
-                                     : ::duetos::net::SocketAccept(listen_idx, &peer_ip, &peer_port);
+    i32 new_sock = -1;
+    if (family == kAfInet6)
+    {
+        new_sock = nonblocking ? ::duetos::net::SocketAcceptNonblockingV6(listen_idx, &peer_ip6, &peer_port)
+                               : ::duetos::net::SocketAcceptV6(listen_idx, &peer_ip6, &peer_port);
+    }
+    else
+    {
+        new_sock = nonblocking ? ::duetos::net::SocketAcceptNonblocking(listen_idx, &peer_ip, &peer_port)
+                               : ::duetos::net::SocketAccept(listen_idx, &peer_ip, &peer_port);
+    }
     ::duetos::core::LinuxFdAcquiredRelease(&listener);
     if (new_sock == -11)
         return kEAGAIN;
@@ -465,6 +533,10 @@ i64 DoAccept4(u64 fd, u64 user_addr, u64 user_addrlen, u64 flags)
             u32 ulen = 0;
             ::duetos::net::SocketGetUnixPeer(static_cast<u32>(new_sock), upath, sizeof(upath), &ulen);
             copy_ok = WriteSockaddrUn(user_addr, user_addrlen, upath, ulen);
+        }
+        else if (family == kAfInet6)
+        {
+            copy_ok = WriteSockaddrIn6(user_addr, user_addrlen, peer_ip6, peer_port);
         }
         else
         {
@@ -501,6 +573,18 @@ i64 DoConnect(u64 fd, u64 user_addr, u64 addrlen)
         if (ReadSockaddrUn(user_addr, addrlen, upath, &ulen))
             result = ::duetos::net::SocketConnectUnix(idx, upath, ulen) ? 0 : kECONNREFUSED;
     }
+    else if (family == kAfInet6)
+    {
+        ::duetos::net::Ipv6Address ip6{};
+        u16 port = 0;
+        if (ReadSockaddrIn6(user_addr, addrlen, ip6, port))
+        {
+            const bool is_lb = ::duetos::net::Ipv6AddressIsLoopback(ip6) ||
+                               (::duetos::net::Ipv6AddressIsV4Mapped(ip6) &&
+                                ::duetos::net::Ipv6AddressExtractV4Mapped(ip6).octets[0] == 127);
+            result = ::duetos::net::SocketConnectV6(idx, ip6, port) ? 0 : (is_lb ? kECONNREFUSED : kENetDown);
+        }
+    }
     else
     {
         ::duetos::net::Ipv4Address ip;
@@ -534,6 +618,17 @@ static i64 SendBufferToSocket(u32 idx, const u8* stage, u32 len, u64 flags, u64 
     }
     if (socket_type == ::duetos::net::kSocketTypeDgram)
     {
+        if (family == kAfInet6)
+        {
+            ::duetos::net::Ipv6Address dst_ip6{};
+            u16 dst_port = 0;
+            if (user_dest_addr != 0)
+            {
+                if (!ReadSockaddrIn6(user_dest_addr, addrlen, dst_ip6, dst_port))
+                    return kEINVAL;
+            }
+            return ::duetos::net::SocketSendtoV6(idx, dst_ip6, dst_port, stage, len);
+        }
         ::duetos::net::Ipv4Address dst_ip = {};
         u16 dst_port = 0;
         if (user_dest_addr != 0)
@@ -587,6 +682,24 @@ static i64 RecvFromSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_sr
     u8 stage[kStageCap];
     if (socket_type == ::duetos::net::kSocketTypeDgram)
     {
+        if (family == kAfInet6)
+        {
+            ::duetos::net::Ipv6Address src_ip6{};
+            u16 src_port = 0;
+            u32 truth = 0;
+            const i64 got = ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(len), &truth, &src_ip6,
+                                                               &src_port, nonblocking);
+            if (got < 0)
+                return got;
+            if (got > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), stage, static_cast<u64>(got)))
+                return kEFAULT;
+            if (user_src_addr != 0 && user_addrlen != 0)
+            {
+                if (!WriteSockaddrIn6(user_src_addr, user_addrlen, src_ip6, src_port))
+                    return kEFAULT;
+            }
+            return got;
+        }
         ::duetos::net::Ipv4Address src_ip = {};
         u16 src_port = 0;
         u32 truth = 0;
@@ -759,6 +872,7 @@ static i64 RecvMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
 
     i64 got = 0;
     ::duetos::net::Ipv4Address src_ip = {};
+    ::duetos::net::Ipv6Address src_ip6 = {};
     u16 src_port = 0;
     char src_unix[::duetos::net::kSocketUnixPathCap];
     u32 src_unix_len = 0;
@@ -766,8 +880,12 @@ static i64 RecvMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
     if (socket_type == ::duetos::net::kSocketTypeDgram)
     {
         u32 truth = 0;
-        got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(total_cap), &truth, &src_ip, &src_port,
-                                               src_unix, &src_unix_len, nonblocking);
+        if (family == kAfInet6)
+            got = ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(total_cap), &truth, &src_ip6,
+                                                     &src_port, nonblocking);
+        else
+            got = ::duetos::net::SocketRecvDgramEx(idx, stage, static_cast<u32>(total_cap), &truth, &src_ip, &src_port,
+                                                   src_unix, &src_unix_len, nonblocking);
     }
     else
     {
@@ -796,8 +914,13 @@ static i64 RecvMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
         if (user_msg > (~u64(0) - 8))
             return kEFAULT;
         const u64 addrlen_user = user_msg + 8;
-        const bool addr_ok = (family == kAfUnix) ? WriteSockaddrUn(mh.msg_name, addrlen_user, src_unix, src_unix_len)
-                                                 : WriteSockaddrIn(mh.msg_name, addrlen_user, src_ip, src_port);
+        bool addr_ok = false;
+        if (family == kAfUnix)
+            addr_ok = WriteSockaddrUn(mh.msg_name, addrlen_user, src_unix, src_unix_len);
+        else if (family == kAfInet6)
+            addr_ok = WriteSockaddrIn6(mh.msg_name, addrlen_user, src_ip6, src_port);
+        else
+            addr_ok = WriteSockaddrIn(mh.msg_name, addrlen_user, src_ip, src_port);
         if (!addr_ok)
             return kEFAULT;
     }
@@ -915,12 +1038,20 @@ i64 DoGetsockname(u64 fd, u64 user_addr, u64 user_addrlen)
     if (!FdAcquireSocket(p, fd, &acquired, idx))
         return kEBADF;
     bool ok = false;
-    if (::duetos::net::SocketFamilyOf(idx) == kAfUnix)
+    const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+    if (fam == kAfUnix)
     {
         char upath[::duetos::net::kSocketUnixPathCap];
         u32 ulen = 0;
         ::duetos::net::SocketGetUnixLocal(idx, upath, sizeof(upath), &ulen);
         ok = WriteSockaddrUn(user_addr, user_addrlen, upath, ulen);
+    }
+    else if (fam == kAfInet6)
+    {
+        ::duetos::net::Ipv6Address ip6{};
+        u16 port = 0;
+        ::duetos::net::SocketGetSockNameV6(idx, &ip6, &port);
+        ok = WriteSockaddrIn6(user_addr, user_addrlen, ip6, port);
     }
     else
     {
@@ -953,12 +1084,20 @@ i64 DoGetpeername(u64 fd, u64 user_addr, u64 user_addrlen)
         return kENotConn;
     }
     bool ok = false;
-    if (::duetos::net::SocketFamilyOf(idx) == kAfUnix)
+    const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+    if (fam == kAfUnix)
     {
         char upath[::duetos::net::kSocketUnixPathCap];
         u32 ulen = 0;
         ::duetos::net::SocketGetUnixPeer(idx, upath, sizeof(upath), &ulen);
         ok = WriteSockaddrUn(user_addr, user_addrlen, upath, ulen);
+    }
+    else if (fam == kAfInet6)
+    {
+        ::duetos::net::Ipv6Address ip6{};
+        u16 port = 0;
+        ::duetos::net::SocketGetPeerNameV6(idx, &ip6, &port);
+        ok = WriteSockaddrIn6(user_addr, user_addrlen, ip6, port);
     }
     else
     {
@@ -1025,6 +1164,14 @@ i64 DoSetsockopt(u64 fd, u64 level, u64 optname, u64 user_optval, u64 optlen)
         else
             ::duetos::net::SocketSetTcpNodelay(idx, val != 0);
     }
+    else if (level == kIpprotoIpv6 && optname == kIpv6V6Only && user_optval != 0 && optlen >= sizeof(i32))
+    {
+        i32 val = 0;
+        if (!mm::CopyFromUser(&val, reinterpret_cast<const void*>(user_optval), sizeof(val)))
+            rc = kEFAULT;
+        else
+            ::duetos::net::SocketSetIpv6V6Only(idx, val != 0);
+    }
     ::duetos::core::LinuxFdAcquiredRelease(&acquired);
     return rc;
 }
@@ -1056,6 +1203,10 @@ i64 DoGetsockopt(u64 fd, u64 level, u64 optname, u64 user_optval, u64 user_optle
     else if (level == kIpprotoTcp && optname == kTcpNodelay)
     {
         val = ::duetos::net::SocketGetTcpNodelay(idx) ? 1 : 0;
+    }
+    else if (level == kIpprotoIpv6 && optname == kIpv6V6Only)
+    {
+        val = ::duetos::net::SocketGetIpv6V6Only(idx) ? 1 : 0;
     }
 
     i64 rc = 0;
@@ -1221,6 +1372,8 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
         return kEFAULT;
     if (family == kAfUnix && socket_type == ::duetos::net::kSocketTypeDgram)
         return ::duetos::net::SocketSendUnixDgram(idx, nullptr, 0, stage, static_cast<u32>(len));
+    if (family == kAfInet6 && socket_type == ::duetos::net::kSocketTypeDgram)
+        return ::duetos::net::SocketSendtoV6(idx, {}, 0, stage, static_cast<u32>(len));
     if (socket_type == ::duetos::net::kSocketTypeDgram)
         return ::duetos::net::SocketSendDgram(idx, {}, 0, stage, static_cast<u32>(len));
     return nonblocking ? ::duetos::net::SocketSendStreamNonblocking(idx, stage, static_cast<u32>(len))

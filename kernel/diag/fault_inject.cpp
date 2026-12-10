@@ -19,8 +19,10 @@
  *     from real panics.
  *   - NullDeref reads from a kernel VA the paging layout reserves
  *     for future use (0xFFFFFFFFE0000000 .. 0xFFFFFFFFFFFFFFFF, see
- *     kernel/mm/paging.h). The volatile load defeats DCE so the
- *     compiler doesn't elide the access.
+ *     kernel/mm/paging.h), after a live page walk confirms the VA
+ *     is not present (refuses with BadState if the whole zone is
+ *     mapped). The volatile load defeats DCE so the compiler
+ *     doesn't elide the access.
  *   - OomSlab drains a private 64 B-slab cache via an intrusive
  *     freelist (each freshly-allocated object is reused as a list
  *     node). No KMalloc for tracking — the test exhausts the kheap
@@ -35,6 +37,7 @@
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "mm/paging.h"
 #include "mm/slab.h"
 #include "util/types.h"
 
@@ -48,17 +51,59 @@ using ::duetos::core::Err;
 using ::duetos::core::ErrorCode;
 using ::duetos::core::Result;
 
-// Kernel VA the linker layout guarantees unmapped: anything at or
-// above 0xFFFFFFFFE0000000 falls in the "reserved for future use"
-// zone documented in kernel/mm/paging.h alongside the higher-half
-// direct map and the MMIO arena. Page-aligned so the #PF the load
-// raises tags the whole guard-page as the offending frame rather
-// than a sub-page edge.
+// Preferred fault VA: inside the 0xFFFFFFFFE0000000.. "reserved for
+// future use" zone documented in kernel/mm/paging.h alongside the
+// higher-half direct map and the MMIO arena. Page-aligned so the #PF
+// the load raises tags the whole guard-page as the offending frame
+// rather than a sub-page edge.
 //
-// GAP: assumes the reserved zone above the MMIO arena stays
-// unmapped — revisit if a future slice (e.g. an upper-half NUMA
-// arena) carves the region up.
+// The layout is a convention, not a guarantee: a later slice may carve
+// the zone up. So the VA is never ASSUMED unmapped -- PickUnmappedVa()
+// walks the live page tables first and, if the preferred VA turned out
+// to be mapped, scans the rest of the reserved zone for a page whose
+// walk stops at a not-present entry. Loading through a mapped VA would
+// silently "succeed" and the harness would then hlt forever instead of
+// exercising the #PF handler.
 constexpr ::duetos::u64 kUnmappedKernelVa = 0xFFFFFFFFEDEAD000ULL;
+constexpr ::duetos::u64 kReservedZoneBase = 0xFFFFFFFFE0000000ULL;
+constexpr ::duetos::u64 kReservedZoneLastPage = 0xFFFFFFFFFFFFF000ULL;
+// 2 MiB stride: every probe lands in a different PD entry, so one
+// mapped large page cannot shadow the whole scan.
+constexpr ::duetos::u64 kReservedZoneScanStride = 2ULL * 1024 * 1024;
+
+// True iff the active CR3's walk for `va` ends at a not-present entry
+// (i.e. a load from it is guaranteed to raise #PF). A present leaf at
+// any level, a non-canonical VA, or a walk that left the direct map
+// (cannot be proven unmapped) are all "not usable".
+bool VaWalksNotPresent(::duetos::u64 va)
+{
+    using ::duetos::mm::PageWalkStop;
+    const PageWalkStop stop = ::duetos::mm::SnapshotPageWalk(va).stop;
+    return stop == PageWalkStop::NotPresentPml4 || stop == PageWalkStop::NotPresentPdpt ||
+           stop == PageWalkStop::NotPresentPd || stop == PageWalkStop::NotPresentPt;
+}
+
+// Returns a verified-unmapped kernel VA, or 0 if every probe in the
+// reserved zone is mapped (the caller then refuses instead of loading).
+::duetos::u64 PickUnmappedVa()
+{
+    if (VaWalksNotPresent(kUnmappedKernelVa))
+    {
+        return kUnmappedKernelVa;
+    }
+    for (::duetos::u64 va = kReservedZoneBase;; va += kReservedZoneScanStride)
+    {
+        if (VaWalksNotPresent(va))
+        {
+            return va;
+        }
+        if (va > kReservedZoneLastPage - kReservedZoneScanStride)
+        {
+            break; // next step would wrap past the top of the VA space
+        }
+    }
+    return 0;
+}
 
 // Width of one slab object. 64 B is the smallest size that still
 // holds a void* freelist link with room for the slab's per-object
@@ -133,13 +178,13 @@ Result<void, ErrorCode> TriggerOomSlab()
     return {};
 }
 
-[[noreturn]] void TriggerNullDeref()
+[[noreturn]] void TriggerNullDeref(::duetos::u64 va)
 {
     // Volatile load defeats DCE and prevents the compiler from
-    // proving the load unreachable. The #PF handler in
-    // arch/x86_64/traps.cpp will dump state and halt; the harness
-    // never returns from here.
-    volatile ::duetos::u32* p = reinterpret_cast<volatile ::duetos::u32*>(kUnmappedKernelVa);
+    // proving the load unreachable. `va` was verified not-present by
+    // PickUnmappedVa, so the #PF handler in arch/x86_64/traps.cpp
+    // will dump state and halt; the harness never returns from here.
+    volatile ::duetos::u32* p = reinterpret_cast<volatile ::duetos::u32*>(va);
     volatile ::duetos::u32 sink = *p;
     (void)sink;
     // The load is non-returning, but the compiler can't know that
@@ -189,8 +234,18 @@ Result<void, ErrorCode> Trigger(FaultClass fc)
     switch (fc)
     {
     case FaultClass::NullDeref:
-        KLOG_DEBUG_V("diag/fault_inject", "NullDeref unmapped VA", kUnmappedKernelVa);
-        TriggerNullDeref();
+    {
+        const ::duetos::u64 va = PickUnmappedVa();
+        if (va == 0)
+        {
+            // Every probe in the reserved zone is mapped: a load would
+            // not fault, so refuse rather than hang in the hlt loop.
+            KLOG_WARN("diag/fault_inject", "NullDeref: no unmapped VA in the reserved zone; refusing");
+            return Err{ErrorCode::BadState};
+        }
+        KLOG_DEBUG_V("diag/fault_inject", "NullDeref unmapped VA", va);
+        TriggerNullDeref(va);
+    }
 
     case FaultClass::Panic:
         KLOG_DEBUG_S("diag/fault_inject", "Panic message prefix", "msg", "[fault-inject]");

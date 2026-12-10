@@ -238,4 +238,79 @@ inline void FormatTaskbarTooltipText(const char* title, TaskbarTabState state, c
 /// buffer valid until the next call to `TaskbarHoverTooltipText`.
 const char* TaskbarHoverTooltipText(u32 x, u32 y);
 
+// ---------------------------------------------------------------------------
+// Wave 17: Duet Aero Studio taskbar helpers & Coordinator hooks.
+// ---------------------------------------------------------------------------
+
+/// Classify a window's ABI (`0 = DUET`, `1 = PE64`, `2 = ELF`, matching
+/// `ShellAbiKind`) from its title and owning PID. Pure constexpr for host tests.
+[[nodiscard]] constexpr u8 TaskbarClassifyTitleAbi(const char* title, u64 owner_pid = 0u) noexcept
+{
+    auto to_lower = [](char c) constexpr noexcept -> char
+    { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    auto contains_ci = [&](const char* hay, const char* needle) constexpr noexcept -> bool
+    {
+        if (hay == nullptr || needle == nullptr || needle[0] == '\0')
+        {
+            return false;
+        }
+        for (u32 i = 0u; hay[i] != '\0'; ++i)
+        {
+            u32 j = 0u;
+            while (needle[j] != '\0' && hay[i + j] != '\0' && to_lower(hay[i + j]) == to_lower(needle[j]))
+            {
+                ++j;
+            }
+            if (needle[j] == '\0')
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (title != nullptr)
+    {
+        if (contains_ci(title, ".exe") || contains_ci(title, "win32") || contains_ci(title, "pe64") ||
+            contains_ci(title, "pe32") || contains_ci(title, "d3d11") || contains_ci(title, "studio3d"))
+        {
+            return 1u; // ShellAbiKind::Pe64
+        }
+        if (contains_ci(title, "elf") || contains_ci(title, "linux") || contains_ci(title, "bash") ||
+            contains_ci(title, "io_uring") || contains_ci(title, "/usr/") || contains_ci(title, "quake"))
+        {
+            return 2u; // ShellAbiKind::Elf
+        }
+    }
+    if (owner_pid != 0u)
+    {
+        return 1u; // Default ring-3 PE64 owner unless tagged ELF
+    }
+    return 0u; // ShellAbiKind::Duet
+}
+
+/// Optional Coordinator hook to explicitly tag a window handle with its ABI
+/// (`0 = DUET`, `1 = PE64`, `2 = ELF`; pass `0xFF` to clear override).
+void TaskbarSetWindowAbi(u32 window_handle, u8 abi_kind);
+
+/// Bounds of the Aero Control Center trigger pill (Guard / Net / Audio).
+/// On non-Aero themes falls back to the chevron/tray bounds.
+void TaskbarControlCenterBounds(u32* x, u32* y, u32* w, u32* h);
+
+/// WindowHandle currently showing an Aero taskbar hover thumbnail preview,
+/// or `kWindowInvalid` (0xFFFFFFFF) when none is active.
+u32 TaskbarHoverPreviewWindow();
+
+/// True iff `(x, y)` lies inside the currently visible Aero hover preview card.
+bool TaskbarHoverPreviewContains(u32 x, u32 y);
+
+/// True iff `(x, y)` hits the close button (`x`) of the currently visible Aero
+/// hover thumbnail preview card; writes the target `WindowHandle` to `*out_window`.
+bool TaskbarHoverPreviewCloseHit(u32 x, u32 y, u32* out_window);
+
+/// Paint the Aero live hover thumbnail preview card if a taskbar pill is
+/// hovered. Automatically invoked at the end of `TaskbarRedraw` on Aero themes,
+/// and also callable directly by the compositor after overlays if needed.
+void TaskbarRedrawHoverPreview();
+
 } // namespace duetos::drivers::video

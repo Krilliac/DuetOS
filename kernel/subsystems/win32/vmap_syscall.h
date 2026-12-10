@@ -18,6 +18,11 @@ namespace duetos::arch
 struct TrapFrame;
 }
 
+namespace duetos::core
+{
+struct Process;
+}
+
 namespace duetos::subsystems::win32
 {
 
@@ -30,6 +35,11 @@ void DoVunmap(arch::TrapFrame* frame);
 void DoVirtualAlloc(arch::TrapFrame* frame);
 void DoVirtualFree(arch::TrapFrame* frame);
 void DoVirtualProtect(arch::TrapFrame* frame);
+
+/// Unmap every mapped user page in `[base_va, base_va + pages * 4096)` (with
+/// IF enabled for confirmed SMP TLB shootdown when safe) and return the VA
+/// range to `proc`'s coalescing vmap free-list.
+void Win32VmapUnmapAndFreePages(::duetos::core::Process* proc, u64 base_va, u64 pages);
 
 /// PAGE_GUARD one-shot fault recovery. Called by the ring-3 #PF
 /// handler in `kernel/arch/x86_64/traps.cpp` BEFORE the

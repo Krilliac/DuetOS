@@ -15001,3 +15001,451 @@ _2026-08-13_
   `check-syscall-arg-contracts.py` baselines.
 - **Revisit when:** Dynamic DLL loading expands to 32-bit `kernel32_32`
   userland `DllMain` dispatch or shell pipelines add job-control backgrounding.
+
+## 076 — FS-watch Rule-5 isolation, WoW64 PE32 parity, DuetFS 128 MiB multi-block CRC, and C++ EH rethrow / fiber revert
+
+- **Date:** 2026-12-04
+- **Scope:** `kernel/fs/fs_watch.{h,cpp}`, `kernel/fs/file_route.cpp`,
+  `kernel/subsystems/linux/{inotify.{h,cpp},syscall_file.cpp,syscall_fs_mut.cpp}`,
+  `kernel/subsystems/win32/{dir_syscall,fiber_syscall}.{h,cpp}`,
+  `kernel/core/boot_bringup.cpp`, `kernel/sched/sched.{h,cpp}`,
+  `kernel/syscall/syscall.h`, `userland/libs/kernel32/kernel32_{fs,fiber}.c`,
+  `userland/libs/kernelbase/kernelbase.def`,
+  `userland/libs/{advapi32_32/advapi32_32_reg.c,kernel32_32/*,ole32_32/*}`,
+  `kernel/fs/duetfs/{src/*,include/duetfs.h}`, `tools/dev/cargo-host-test.sh`,
+  `userland/libs/vcruntime140/{vcruntime140.c,cxx_rethrow.h}`,
+  `userland/apps/{pe32_smoke,cxxeh_pe,fiber_smoke}/*`
+- **Decision:**
+  1. **Kernel FS-watch pub/sub bus (`kernel/fs/fs_watch.{h,cpp}`):**
+     Decouple `kernel/fs/file_route.cpp` and `kernel/subsystems/linux/inotify.cpp`
+     from cross-subsystem calls (`Win32DirNotifyPublish`) by introducing a
+     fixed-capacity (8-sink), zero-allocation kernel pub/sub registry.
+     `FsWatchPublish` snapshots sinks under `sync::SpinLock` and releases the
+     lock before invoking sinks, preventing lock nesting with subsystem locks.
+     Linux (`InotifyFsWatchInit`) and Win32 (`Win32DirNotifyInit`) register
+     their own sinks at boot and explicitly translate `fs::FsWatchMask` to
+     `IN_*` / `FILE_ACTION_*`. Enforced by `tools/test/test-fs-watch-isolation.py`.
+     Alongside, `SetFileInformationByHandle` routes `FileAllocationInfo (5)`
+     and `FileEndOfFileInfo (6)` through `SYS_FILE_TRUNCATE (232)` (forwarded in
+     `kernelbase.def`) and `GetFileInformationByHandleEx` adds
+     `FileAttributeTagInfo (9)`.
+  2. **WoW64 PE32 parity:** Wire `advapi32_32` `RegCreateKey*`/`RegDeleteKey*`
+     onto `SYS_REGISTRY (130)` (`kOpCreateKey=10`, `kOpDeleteKey=11`), keeping
+     the i386 4-byte-aligned `u32`-pair staging rule for 6-arg syscalls; back
+     `kernel32_32` environment APIs on a spinlock-guarded process-local table
+     (`kernel32_32_envtable.h`) seeded with WoW64 defaults (`x86`/`AMD64`) plus
+     `kProcEnvVa` merge; and back `ole32_32` COM (`CoRegisterClassObject` /
+     `CoCreateInstance*`) on a 16-slot `__stdcall` class table plus
+     `HKCR\CLSID\{...}\InprocServer32` fallback over `SYS_REGISTRY (130)` (so
+     freestanding `ole32_32` avoids circular imports of `advapi32_32`).
+  3. **DuetFS multi-block CRC table (4 MiB → 128 MiB):** Keep `VERSION = 9` and
+     derive dynamic metadata LBAs via checked `DiskLayout::for_total_blocks`
+     (`1..=32` CRC blocks covering up to `32,768` bitmap blocks = `128 MiB`),
+     bit-identical to v9 when `total_blocks <= 1024`. Store `CrcTable` on the
+     heap (`try_reserve_exact`) with a `u32` dirty-block mask so journal
+     transactions stage only modified CRC blocks and never overflow
+     `MAX_JOURNAL_OPS (7)`. Preserve compatibility with legacy `> 1024`-block
+     images stamped with `crc_table_blocks == 1` by mounting at effective span
+     `1024`, and allow `snapshot::restore` to probe the `<= 32` candidate slot
+     positions if the live superblock is corrupt. Keep `FFI_MAX_IO_BYTES` at
+     `4 MiB`.
+  4. **MSVC x64 C++ EH `throw;` / throw-from-catch & real fiber revert:**
+     Keep catch funclets nested inside `TARGET_UNWIND` (no frame consolidation)
+     and push a fail-closed per-thread active-catch record (`64×16`,
+     `cxx_rethrow.h`) before invoking each FH3/FH4 catch funclet. Re-throws and
+     nested throws skip dead frames between invoke-SP and target frame, evaluate
+     the target frame at catch base state (`tryHigh + 1`) so only strictly
+     enclosing tries match, and restrict the running funclet frame to nested
+     inner tries. Wire `ConvertFiberToThread` onto `SYS_FIBER_DELETE (219)`
+     with `kFiberRevertSentinel = ~0ULL` (`sched::CurrentTaskFiberRevert()`)
+     instead of burning a new syscall number, fix `CurrentTaskFiberConvert`
+     to claim the lowest free slot rather than clobbering slot 0, and fix
+     two pre-existing kernel fiber bugs exposed by live `fiber_smoke.exe`
+     verification (`Task::active_fiber` initialized to `kFiberNone` at all
+     three `Task` allocation sites, and 32-byte Win64 shadow space reserved
+     in `CurrentTaskFiberCreate`'s initial `RSP`).
+- **Why:** Eliminates a live Rule-5 subsystem-isolation violation, retires 7
+  stale Win32/WoW64 `// STUB:` sites against already-landed kernel primitives,
+  lifts DuetFS's 4 MiB volume ceiling to its full 128 MiB bitmap capacity with
+  hosted Rust test coverage, and closes the long-standing `throw;` rethrow and
+  fiber-revert gaps without growing the syscall table.
+- **Rules out:** Direct `subsystems/linux` ↔ `subsystems/win32` calls or
+  `kernel/fs/` includes of `subsystems/linux/`, stack-allocating multi-block
+  DuetFS CRC tables in kernel space, burning a new syscall number for
+  `ConvertFiberToThread`, and re-selecting the active catch on x64 C++ `throw;`.
+- **Revisit when:** DuetFS lifts its 4 MiB per-call FFI offset cap or adds
+  multi-block free bitmaps (> 128 MiB), or MSVC C++ EH adds non-trivial
+  copy-ctor catch objects / `ESTypeList` / exception-object destructors.
+
+## 077 — DuetFS CoW writes, TCP AccECN (RFC 9768), GDI curve/widen paths, and DestroyCursor / msvcrt CRT
+
+- **Date:** 2026-12-04
+- **Scope:** `kernel/fs/duetfs/src/{ops,ops_dir,fs,alloc_bitmap,snapshot,lib,cow_tests}.rs`,
+  `kernel/net/{tcp_accecn.h,tcp.h,tcp_internal.h,tcp.cpp,tcp_segment.cpp,tcp_selftest.cpp,stack.cpp}`,
+  `kernel/net/parsers_rust/{src/lib.rs,include/parsers_rust.h}`,
+  `userland/libs/gdi32/{gdi32_path_geom.h,gdi32.c}`, `userland/apps/gdi_smoke/gdi_smoke.c`,
+  `kernel/drivers/video/cursor.{h,cpp}`, `kernel/syscall/syscall.{h,cpp}`,
+  `kernel/security/exploit_regression.cpp`, `userland/libs/user32/user32.c`,
+  `userland/libs/user32_32/user32_32_dlg.c`,
+  `userland/libs/msvcrt/{msvcrt_exc.h,msvcrt.c}`, `tools/build/build-msvcrt-dll.sh`,
+  `kernel/subsystems/win32/{thunks.cpp,thunks_table.inc}`,
+  `tests/host/{CMakeLists.txt,test_tcp_accecn.cpp,test_gdi32_path_geom.cpp,test_crt_cursor.cpp}`
+- **Decision:**
+  1. **DuetFS journaled Copy-on-Write (`ops.rs`, `ops_dir.rs`, `fs.rs`, `snapshot.rs`):**
+     Replace in-place file-block overwrites (`write_at`, `zero_file_range`,
+     `truncate`) and snapshot-pinned directory block writes with a 3-phase
+     journaled CoW pipeline (`mutate_file_cow` + `commit_node_and_bitmap`) that
+     never overwrites live or snapshot-pinned LBAs, escalates from minimal CoW
+     to extent-aligned / tight-space compaction to stay within
+     `MAX_INLINE_EXTENTS = 8`, splits multi-CRC-block pre-commits to stay
+     strictly within `MAX_JOURNAL_OPS = 7`, rolls back cleanly on allocation or
+     I/O errors, and fixes `snapshot::create`'s CRC-table entry 0 sync for
+     `SUPERBLOCK_LBA`.
+  2. **TCP Accurate ECN (RFC 9768, `tcp_accecn.h`, `tcp_segment.cpp`, `parsers_rust`):**
+     Thread the 2-bit IPv4 ECN codepoint from `stack.cpp` into `tcp::OnSegment`,
+     wire the 9th TCP header flag bit (`AE`, `tcp[12] & 0x01`), RFC 9768 §3.1.2
+     Table 2 handshake negotiation with seamless fallback to classic RFC 3168
+     ECN, 3-bit `ACE` counter packing/wrap-safe CE reaction, and Kind 172/174
+     AccECN TCP option parsing in `duetos_net_parsers` (`parsers_rust`) +
+     emission within the 40-byte TCP option cap.
+  3. **GDI curve path recording, `FlattenPath`, and `WidenPath` (`gdi32_path_geom.h`, `gdi32.c`):**
+     Add pure-integer/fixed-point (CORDIC + Q8 de Casteljau + Q16 `isqrt64`,
+     zero `libm`, zero `__chkstk`) elliptical-arc-to-Bezier, Bezier flattening,
+     and stroke-ribbon polygon offsetting (miter joins + miter-limit bevel
+     fallback, butt end-caps, opposite-winding hollow closed loops), wire
+     `PolyBezier`/`PolyBezierTo`/`Arc`/`ArcTo` + pen-width tracking into
+     `gdi32.c`, and retire the `WidenPath` `// STUB:`.
+  4. **Real `DestroyCursor` teardown & `msvcrt.dll` `_lock` / `std::exception`:**
+     Add `CursorUnregisterCustom(id, owner_pid)` enforcing owner-PID checks and
+     active-cursor reset to Arrow, exposed via `SYS_GDI_CREATE_CURSOR_RGBA (224)`
+     destroy mode (`rdi == 0 && rsi == 0 && rdx == id`, zero new syscall numbers)
+     and wired into both `user32` and `user32_32` (`user32_32_dlg.c` `// STUB:`
+     retired). Implement real 64-slot recursive atomic `_lock`/`_unlock` and
+     canonical 24-byte MSVC x64 `std::exception` (2-slot vtable, all 4 ctors,
+     `operator=`, dtor, never-NULL `what()`) in `msvcrt.dll` (`msvcrt_exc.h`),
+     retiring the 3 `// STUB:` fallback rows in `thunks_table.inc`.
+- **Why:** Closes snapshot data corruption in DuetFS, ships RFC 9768 AccECN
+  alongside classic ECN, finishes GDI path curve/widening semantics without
+  pulling in `libm` or `__chkstk`, and retires 5 more `// STUB:` markers
+  (36 → 31) without growing the syscall table.
+- **Rules out:** In-place overwrites of snapshot-pinned DuetFS blocks, C++
+  bypassing `parsers_rust` for TCP option ingress, `libm`/`__chkstk` usage in
+  freestanding `gdi32.dll`, cross-process custom cursor destruction, and
+  uninitialized `msvcrt` `std::exception` objects.
+- **Revisit when:** DuetFS adds separate dirent tables or indirect extents, TCP
+  adds L4S/Prague congestion control on top of AccECN feedback, or GDI adds
+  round/square geometric pen end-caps (`PS_ENDCAP_ROUND`/`SQUARE`).
+
+### Wave 5: DuetFS Indirect Extents, TLS 1.3, Linux `prctl` Security Controls, and USB HID Gamepad Rumble / FFB (2026-12-04)
+
+- **Decision:** Deliver four file-disjoint core slices (retiring 7 `// STUB:`
+  markers, 31 → 24, plus 3 `dinput8` FFB `// GAP:` markers):
+  1. **DuetFS single-level indirect extent blocks (`kernel/fs/duetfs/`):**
+     Carve `indirect_extent_block: u32` at offset 168 of `Node::pad` (bit-identical
+     compatibility with all v3..v9 images where `pad` is zero) pointing to a
+     4 KiB CRC-checked `IndirectExtentBlock` (`"DEXT"` magic, `count`, 510
+     `Extent` entries -> 518 total extents/file). Enforce canonical packing
+     (`indirect_extent_block != 0` iff `FILE` with `extent_count == 8` and
+     `1..=510` indirect entries), allocate fresh unpinned indirect blocks on
+     CoW mutation, retain unchanged indirect blocks read-only, reclaim back to
+     `0` on shrink/coalesce `<= 8`, plan via bounded fallible `Vec` (avoiding
+     large kernel-stack arrays), and validate every invariant in `fsck` (59/59
+     hosted Rust tests).
+  2. **TLS 1.3 (RFC 8446) client protocol (`kernel/net/tls13.{h,cpp}`, `tls_socket.*`, `tls_rust/`):**
+     Send a single combined ClientHello (`TLS_AES_128_GCM_SHA256` `0x1301` +
+     X25519 `key_share` + `supported_versions {1.3, 1.2}` + SNI + TLS 1.2 RSA
+     fallback `0x009C`) and negotiate version in `TlsSocketHandshake`. Keep all
+     untrusted TLS 1.3 ingress parsing (`duetos_tls13_*`) in `#![no_std]` Rust
+     (`tls_rust`, 80/80 tests, `fuzz_tls` selectors 5–9), verify `CertificateVerify`
+     via `RsaPssSha256Verify` or `ec::EcdsaVerify` (P-256), enforce RFC 8446
+     §4.1.3 downgrade sentinels and `seq == UINT64_MAX` fail-closed bounds, and
+     wipe keys on `TlsSocketClose` via `VolatileZero`.
+  3. **Kernel-authoritative Linux `prctl` security controls (`linux_caps.h`, `process.{h,cpp}`, `broker.cpp`, `syscall_{misc,clone}.cpp`):**
+     Retire all 5 `syscall_misc.cpp` `prctl` `// STUB:` markers by latching a
+     kernel-owned `Process::no_new_privs` (inherited monotonically across
+     spawn/fork, lowering `cap_ceiling` to durable caps, and causing
+     `BrokerRequestElevation` to return `CeilingDenied`), enforcing `SECBIT_*_LOCKED`
+     immutability and `PR_CAP_AMBIENT` invariants, and mapping `PR_CAPBSET_DROP`
+     to irreversible `ProcessCapsDropMask` calls upon capability-group
+     exhaustion (zero direct `Process::caps` mutation from subsystem code).
+  4. **USB xHCI Interrupt-OUT + `SYS_GAMEPAD_RUMBLE` (`234`) + XInput / DirectInput8 FFB:**
+     Add xHCI Interrupt-OUT (`kEpTypeInterruptOut = 3`) and EP0 HID `SET_REPORT`
+     fallback (with EP0 completion-cache recovery), dispatch rumble reports
+     outside the `hid_gamepad` slot spinlock via generation-guarded sink
+     snapshots, expose `SYS_GAMEPAD_RUMBLE = 234` (static + Layer-2 `kCapInput`
+     gate, keeping `SYS_GAMEPAD_STATE = 230` strictly read-only), wire real
+     `XInputSetState` (retiring 2 `// STUB:` markers) with `XInputEnable` mute
+     zeroing, and implement `dinput8.dll` `IDirectInputEffect` force-feedback
+     (retiring 3 `// GAP:` markers).
+- **Why:** Removes the 8-extent fragmentation cliff after Wave 4 CoW, brings
+  DuetOS HTTPS up to modern RFC 8446 TLS 1.3 without breaking TLS 1.2 servers,
+  replaces permissive Linux `prctl` facades with real kernel-enforced authority
+  narrowing, and finishes end-to-end gamepad haptic output across XInput and
+  DirectInput8.
+- **Rules out:** Breaking v3..v9 DuetFS images, C++ parsing untrusted TLS 1.3
+  wire frames outside `tls_rust`, Linux subsystem code mutating `Process::caps`
+  directly or allowing broker elevation after `no_new_privs`, and performing
+  blocking USB rumble transfers under an IRQ-off spinlock.
+- **Revisit when:** DuetFS adds separate dirent tables or multi-block dirs, TLS
+  1.3 adds PSK/0-RTT resumption or HRR round-trip, or gamepad drivers add
+  process-exit motor auto-stop and battery telemetry.
+
+### Wave 6: DuetFS Named Multi-Block Dirents, Compressed EC + TLS 1.2 ECDHE, MLFQ Behavioral Aging, and Win32 RegNotify / Caret / DIB 5-6-5 (2026-12-04)
+
+- **Decision:** Deliver four file-disjoint slices closing the remaining DuetFS
+  follow-ups, `T8-01-followon`, 2 `// STUB:` markers (24 → 22), and 3
+  `// GAP:` markers:
+  1. **DuetFS `DDIR` named dirent blocks & multi-block directories (`kernel/fs/duetfs/`):**
+     Store fixed 72-byte named dirent slots (56 per 4 KiB `DDIR`-magic block)
+     across inline and indirect directory extents (up to 518 blocks / 29,008
+     entries/dir), decoupling hard-link names from `Node::name` and enabling
+     distinct-name hard links + POSIX `rename` (`duetfs_rename`). Preserve full
+     backward compatibility with legacy `[u32]` directory blocks (detected
+     unambiguously because valid legacy `node_id < 64` never collides with
+     `"DDIR"`) and CoW-migrate legacy dirs on first mutation; validate all
+     cross-block duplicates, `child_count`, `link_count`, and indirect extents
+     in `fsck` (76/76 hosted Rust tests).
+  2. **Compressed EC points (`0x02`/`0x03`) & TLS 1.2 ECDHE (`0xC02B` / `0xC02F` over X25519):**
+     Decompress SEC1 `0x02`/`0x03` P-256 & P-384 points via
+     `y = (x^3 + ax + b)^((p+1)/4) mod p` with strict quadratic-residue and
+     parity verification (`ec.cpp:415` GAP retired). Parse TLS 1.2
+     `ServerKeyExchange` in `#![no_std]` Rust (`duetos_tls_parse_server_key_exchange`,
+     87/87 `tls_rust` tests, `fuzz_tls` selectors 10–11), verify cipher-bound
+     ECDSA/RSA signatures over `client_random || server_random || params`,
+     derive PMS via X25519 (rejecting all-zero shared secrets), scrub secrets
+     via `VolatileZero`, and advertise `{0x1301, 0xC02B, 0xC02F, 0x009C}` in
+     the unified ClientHello (`tls.cpp:615` GAP retired, `test_tls12_ecdhe.cpp`).
+  3. **MLFQ behavioral aging & decay (`T8-01-followon`, `kernel/sched/mlfq_policy.h`, `sched.cpp`):**
+     Embed `mlfq::MlfqState` on `Task` (`base_band`, `effective_band`,
+     `ticks_in_band`, `enqueued_at_tick`), demoting sustained CPU hogs
+     (`kBandDemoteTicks = {2, 4, 6, 0}`) without letting `SchedYield` reset
+     decay, restoring `base_band` on voluntary sleep/block wakes, and running
+     O(1) bounded per-CPU aging sweeps (`kAgePromoteTicks = 25`, capped at 6
+     head tasks per demotable band) while keeping `kLowBandEscapeValve = 8`
+     and immediate runtime `SetPriorityClass` sync (`[mlfq-aging-selftest] PASS`,
+     `tests/host/test_mlfq_aging.cpp`).
+  4. **Win32 `RegNotifyChangeKeyValue` / `NtNotifyChangeKey`, `SetCaretBlinkTime`, and GDI DIB 5-6-5:**
+     Add `SYS_REGISTRY` `kOpNotifyChangeKey = 12` with a 32-slot spinlock-guarded
+     watch table (ref-counted `KEvent` signalling and sync waiting strictly
+     outside locks, subtree/filter matcher `registry_watch.h`, and cancellation
+     on key close + `TeardownProcessRuntimeResources`), add `SYS_WIN_CARET` ops
+     5–6 backed by compositor `Caret` blink period across both `user32` and
+     `user32_32`, and encode 16bpp `BI_BITFIELDS` R5-G6-B5 via
+     `kDibFormatRgb565Flag = 0x10000u` on `SYS_GDI_{SET,GET}DIBITS`
+     (`tests/host/test_win32_wave6.cpp`).
+- **Why:** Closes every remaining DuetFS v3..v9 follow-up and `T8-01-followon`,
+  unblocks ECDSA-leaf TLS 1.2 servers with forward-secret X25519 key exchange,
+  and replaces high-visibility Win32 registry/caret/DIB stubs with single-source
+  kernel implementations.
+- **Rules out:** Breaking v3..v9 legacy DuetFS images, accepting invalid or
+  non-residue compressed EC points or cross-suite TLS 1.2 SKE signatures,
+  unbounded O(N) aging walks under `g_sched_lock`, or holding `g_watch_lock`
+  across `KEventSet`/`KEventWait`/`KObjectRelease`.
+- **Revisit when:** DuetFS workloads warrant a B-tree directory index, TLS 1.2
+  adds P-256/P-384 ECDHE curves beyond X25519, or GDI needs arbitrary non-555/565
+  `BI_BITFIELDS` masks.
+
+### Wave 7: TLS 1.3 HRR + PSK Resumption, PE32 i386 SEH3/SEH4 Dispatch, Scoped NTFS Write (T7-04), and Bounded Priority Inheritance (2026-12-04)
+
+- **Decision:** Land four file-disjoint subsystem advances closing `T7-04`, two
+  longstanding `// STUB:` markers in PE32 CRT runtime DLLs, the `sched.cpp:644`
+  `// GAP:` on priority inheritance, and two key TLS 1.3 gaps:
+  1. **TLS 1.3 HelloRetryRequest + PSK Session Resumption (`kernel/net/tls_rust`,
+     `tls13.{h,cpp}`, `tls_socket.{h,cpp}`):** Support RFC 8446 §4.1.4/§4.4.1
+     `HelloRetryRequest` (synthetic `message_hash` transcript replacement,
+     optional `cookie` echo, `ClientHello2` recomputed PSK binder, duplicate-HRR
+     fail-closed) and `NewSessionTicket` (§4.6.1) + 4-slot origin-keyed RAM ticket
+     cache (`pre_shared_key` + `psk_key_exchange_modes` + binder verification and
+     automatic full-handshake fallback when a ticket is ignored; `tls_rust`
+     93/93 tests, `fuzz_tls` selectors 5/12/13, `test_tls13.cpp`).
+  2. **PE32 (i386/WoW64) SEH3 + SEH4 + HW Fault Dispatch (`kernel/subsystems/win32/seh_dispatch.{h,cpp}`,
+     `userland/libs/common/duet_seh32.h`, `ntdll_32`, `vcruntime140_32`, `msvcrt_32`,
+     `kernel32_32`):** Deliver compat-mode (`CS=0x3B`) `#PF`/`#DE`/faults as
+     32-bit `ExceptionRecord32`/`Context32` frames to `ntdll_32!KiUserExceptionDispatcher`
+     (with `RtlRaiseException`, `NtRaiseException`, `NtContinue`/`ZwContinue`,
+     `RtlUnwind`, `RtlCaptureContext`), implement real `fs:[0]` SEH3 (`_except_handler3`)
+     + XOR-cookie SEH4 (`_except_handler4_common`) filter and `__finally` unwind
+     chains (retiring `msvcrt_32_crt.c` & `vcruntime140_32.c` `// STUB:` markers),
+     and verify software raises + live hardware `#PF`/`#DE` recovery end-to-end
+     in `userland/apps/pe32_seh` (`smoke=ring3`) and `tests/host/test_pe32_seh.cpp`.
+  3. **T7-04 Ownership-Gated Scoped NTFS Write (`kernel/fs/ntfs_write.cpp`, `ntfs.{h,cpp}`,
+     `ntfs_internal.h`, `ntfs_rust`, `file_route.cpp`, `dir_snapshot.cpp`):** Enforce
+     `volume_serial == kDuetOsVolumeSerial` paired with a writable block device
+     (foreign partitions stay strictly read-only with `ErrorCode::PermissionDenied`),
+     implement `NtfsCreateFile`, `NtfsWriteFile` (resident + multi-run non-resident
+     promotion + past-EOF gap zero-fill), `NtfsTruncateFile` (grow + shrink-to-resident
+     demotion), `NtfsDeleteFile`, `NtfsRename`, `$I30` `$INDEX_ALLOCATION` INDX
+     spill, `$Bitmap` rollback on I/O or space exhaustion, bounded `$LogFile`
+     `RCRD`/`DLOG` journal commits, and Win32/VFS routing via `FsBackingKind::Ntfs`
+     (`[ntfs-selftest] PASS`, `[fs/route-ntfs-selftest] PASS`, `test_ntfs_write.cpp`).
+  4. **Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`,
+     `sched.cpp`):** Propagate waiting tasks' `effective_band` up lock chains
+     bounded by `kPiMaxChainDepth = 8` with explicit cycle detection, track
+     per-mutex boost maxima (`held_mutex_head`), preserve sibling-mutex boosts on
+     partial unlock or cancellation, suppress MLFQ CPU-burn decay while PI-boosted,
+     and boost queued tasks via O(1) runqueue band promotion (`[sched-pi-selftest] PASS`,
+     `test_sched_pi.cpp`; retires `sched.cpp:644` `// GAP:`).
+- **Why:** Prevents foreign NTFS corruption while delivering full DuetOS-owned
+  NTFS persistence, unblocks real 32-bit MSVC SEH applications on WoW64, enables
+  modern TLS 1.3 HRR servers and fast PSK session resumption, and closes priority
+  inversion on sleeping kernel mutexes under 4-band MLFQ.
+- **Rules out:** Allowing writes on foreign NTFS serials, executing 0-RTT early data
+  or accepting replayable PSK without X25519 PFS (`psk_dhe_ke`), sharing x64 `.pdata`
+  unwind code with i386 `fs:[0]` frames, or performing unbounded recursion in
+  PI chain propagation under `g_sched_lock`.
+- **Revisit when:** NTFS adds alternate data streams/compressed writes or TLS 1.3
+  adds client certificate auth / 0-RTT early data.
+- **Serial IRQ-before-slot guard (Wave 7 SMP fix):** In `kernel/arch/x86_64/serial.cpp`,
+  `EnterSerialCritical()` saves `RFLAGS` and disables interrupts before reading or setting
+  the per-CPU `g_serial_in_progress_per_cpu` flag and acquiring `g_serial_lock`, preventing
+  cross-CPU migration between marking the slot and taking the spinlock.
+- **Revisit when:** Serial logging becomes lockless per-CPU ring-buffered without a shared
+  spinlock.
+
+### Wave 8: exFAT Multi-Sector Dirents & Multi-Cluster Root, SHA-512 + X.509 RSA-PSS/SHA-512, ACPI 64-bit FADT & >1 GiB AML MMIO, and JS RegExp `'u'`/`'y'` (2026-12-04)
+
+- **Decision:** Retire six longstanding `// GAP:` boundaries across four independent
+  subsystems without widening kernel heap or virtual-address ceilings:
+  1. **exFAT Multi-Sector Dirent Sets & Multi-Cluster Root (`kernel/fs/exfat.{h,cpp}`,
+     `exfat_selftest.cpp`, `tests/host/test_exfat_multisector.cpp`):** Traverse the full
+     root FAT chain with Brent cycle detection (bounded at `kMaxRootDirClusters = 1024`),
+     decode and mutate dirent sets up to spec-max 255 UTF-16 code units (19 slots = 608 B)
+     across arbitrary sector and non-contiguous cluster boundaries using slot-granular RMW
+     and atomic `GrowChain` rollback, retiring `exfat.cpp:892` and `exfat.cpp:946`.
+  2. **FIPS 180-4 SHA-512 & X.509 SHA-512 / RSA-PSS SHA-384/512 (`kernel/crypto/sha512.{h,cpp}`,
+     `rsa.{h,cpp}`, `x509.{h,cpp}`, `kernel/net/x509_verify.{h,cpp}`, `boot_bringup.cpp`,
+     `tests/host/test_sha512_x509.cpp`):** Add zero-allocation stack-wiped SHA-512
+     (`[sha512-selftest] PASS`), PKCS#1 v1.5 SHA-512 and RSASSA-PSS SHA-384/512 verification
+     with strict RFC 8017 matching hash/MGF1/saltLen triples and RSA public-key sanity checks
+     (odd modulus, odd `e >= 3`, `e < n`),
+     enforce RFC 5280 inner TBS == outer `signatureAlgorithm` equality in `x509::Parse`, and
+     wire `sha512WithRSAEncryption`, `ecdsa-with-SHA512` (P-256/P-384), and RSA-PSS
+     SHA-384/512 in `x509_verify.cpp` (retiring SHA-512 from the `x509_verify.cpp:1399` GAP).
+  3. **ACPI 64-bit FADT Resolution & `aml_eval` >1 GiB `SystemMemory` MMIO
+     (`kernel/acpi/acpi_fadt_resolve.h`, `acpi.{h,cpp}`, `aml_eval.{h,cpp}`,
+     `tests/host/test_acpi_wave7.cpp`):** Prefer 64-bit `X_FIRMWARE_CTRL` / `X_DSDT` on
+     FADT rev >= 2 per ACPI 6.5 §5.2.9 with 32-slot cached `AcpiTryMapPhys` for >=1 GiB
+     tables, and service >1 GiB `SystemMemory` OpRegions through a 16-slot LRU
+     `AmlMmioPageCache` (capping lifetime MMIO VA at 64 KiB, enforcing
+     `MePspGuardIsForbiddenMmio`, pinning page 0 during 2-page straddles, and preserving
+     `IF=1` under `cpu::CriticalGuard` for SMP TLB shootdown), retiring `acpi.cpp:924` and
+     `aml_eval.cpp:254`.
+  4. **JS RegExp `'y'` Sticky + `'u'` Unicode Flags (`kernel/web/js/regexp.{h,cpp}`,
+     `regexp_exec.cpp`, `builtins.cpp`, `selftest.cpp`, `tests/host/test_js_regexp_uy.cpp`):**
+     Add `'y'` strict `lastIndex` anchoring, `'u'` UTF-8 code-point matching
+     (`ReOp::CodePoint`, bounded 256-entry `ReUnicodeRange`, `kReMaxParseDepth = 64`,
+     strict RFC 3629 decoding, `\u{H...}` & surrogate-pair combining, strict identity-escape
+     validation), duplicate-flag rejection, `.sticky`/`.unicode`/`.dotAll`/canonical
+     `.flags`, and `String.{match,replace,split,search}` integration, retiring `regexp.cpp:887`.
+- **Why:** Eliminates real-world interoperability failures on >32 KiB / long-filename exFAT
+  media, SHA-512/RSA-PSS HTTPS certificate chains, UEFI systems placing FACS/DSDT or ACPI
+  MMIO OpRegions above 1 GiB/4 GiB, and modern web scripts relying on RegExp `'u'`/`'y'`.
+- **Rules out:** Unbounded MMIO VA leakage from AML OpRegions, mapping ME/PSP-guarded MMIO
+  ranges via AML, legacy SHA-1 certificate downgrade or mismatched inner/outer X.509
+  signatureAlgorithm OIDs, or unbounded Unicode class/backtracking DoS in the JS engine.
+- **Revisit when:** exFAT adds subdirectory traversal, X.509 adds Ed25519/P-521, or JS
+  RegExp adds Unicode property escapes (`\p{...}`) or lookaround assertions.
+
+### Wave 9: exFAT Subdirectories + VFS, RFC 8032 Ed25519 + X.509, RFC 6265bis Cookies / HTTP Trailers / `drsh` ResizeAck, and Linux `wait`/`mq`/`copy_file_range` + x87/SSE FP Decode (2026-12-05)
+
+- **Decision:** Land four file-disjoint subsystem upgrades retiring Roadmap #39,
+  12 `// GAP:` markers, and 1 live `FIX_NOTE_GAP`:
+  1. **exFAT Subdirectory Recursion & Multi-Component VFS (`kernel/fs/exfat.{h,cpp}`,
+     `exfat_selftest.cpp`, `mount.cpp`, `tests/host/test_exfat_subdirs.cpp`):**
+     Generalize `DirCursor`/`DirSpec` across root and nested subdirectories (both
+     FAT-chained with Brent cycle detection and contiguous `NoFatChain=1`), cap depth
+     at `kMaxSubdirDepth = 32`, update parent Stream-Extension sizes/checksums and
+     materialize FAT chains when growing subdirectories, and wire `ExfatFindByPath`
+     into VFS `ExfatLookup`.
+  2. **RFC 8032 PureEd25519 & X.509 `id-Ed25519` (`kernel/crypto/ed25519.{h,cpp}`,
+     `x509.{h,cpp}`, `kernel/net/x509_verify.{h,cpp}`, `boot_bringup.cpp`,
+     `tests/host/test_ed25519_x509.cpp`):** Implement portable 5×51-bit GF($2^{255}-19$)
+     twisted Edwards verification over Wave 8's SHA-512 with strict non-malleable
+     canonical checks (`S < L`, `y < p`, `[8]A != O`, un-cofactored equation),
+     enforce RFC 8410 absent parameters on OID `1.3.101.112` (rejecting explicit
+     `NULL`), and verify OpenSSL-generated Ed25519 + cross-family chains.
+  3. **RFC 6265bis Cookies, HTTP/1.1 Chunked Trailers & `drsh_desktop` ResizeAck
+     (`kernel/net/cookies.{h,cpp}`, `http.{h,cpp}`, `drsh_desktop.cpp`,
+     `tests/host/test_net_cookies_http_wave9.cpp`):** Enforce built-in PSL `eTLD+1`,
+     IP-literal `Domain=` rejection, `__Secure-`/`__Host-` prefixes, and
+     `SameSite=Strict/Lax/None` (preserving 6-arg `CookieBuildHeader`); surface up to 8
+     bounded RFC 9110 safe chunked trailers while filtering forbidden framing/cookie
+     headers; and implement validated `kSubResizeAck` viewport negotiation.
+  4. **Linux `wait4`/`waitid` + `mq_notify` + `copy_file_range` & x87/SSE FP Decode
+     (`kernel/proc/process.{h,cpp}`, `kernel/subsystems/linux/{syscall_stub,msg_queues,extra_syscalls}.cpp`,
+     `kernel/arch/x86_64/{fp_fault_decode.h,traps.cpp}`, `tests/host/test_linux_fp_wave9.cpp`):**
+     Hold child rows in `Reaping` across unlocked `CopyToUser` so `EFAULT` aborts back
+     to `Exited` (enabling `WNOWAIT` too); bind `mq_notify` to `(owner_pid, owner_mqd)`
+     with cleanup on `mq_close`/exit; unlock non-recursive single-OFD overlapping
+     `copy_file_range`; and decode guarded x87 FSW/FCW & SSE MXCSR flags into exact
+     Windows `STATUS_FLOAT_*` NTSTATUS codes on ring-3 `#MF`/`#XM`.
+- **Why:** Closes exFAT multi-directory VFS/write interoperability, completes modern
+  Ed25519 X.509 certificate trust, closes major browser cookie/HTTP security gaps, and
+  eliminates Linux child-reap data loss and generic FP exception status reporting.
+- **Rules out:** Accepting explicit ASN.1 `NULL` on `id-Ed25519`, malleable or small-order
+  Ed25519 signatures, cross-site/public-suffix cookie injection or smuggling trailers,
+  recursive OFD mutex deadlock, or executing `fnstsw`/`stmxcsr` when `CR0.EM`/`CR0.TS` is set.
+- **Revisit when:** exFAT adds on-disk upcase-table collation, X.509 adds P-521/Ed448, or
+  the browser adds full Public-Suffix-List updates from disk.
+
+### Wave 10: Direct UEFI + KASLR (T5-03), Win32 IOCP/FLS/APC, Ownership-Gated ext4 Write + HTree, & IPv6 Dual-Stack / RBAC Persistence (2026-12-05)
+
+- **Decision:** Land four file-disjoint Wave 10 slices closing `T5-03`, Roadmap #38 & #46,
+  6 `// GAP:` markers, and 2 live `FIX_NOTE_GAP`s:
+  1. **Direct UEFI Loader Phase B.2–B.3 + 2 MiB KASLR (`boot/uefi/*`, `boot.S`, `kaslr.{h,cpp}`,
+     `frame_allocator.{h,cpp}`, `boot_bringup.{h,cpp}`, `uefi-smoke.sh`, `tests/host/test_uefi_kaslr.cpp`):**
+     Load `PT_LOAD` segments into a random 2 MiB-aligned 64 MiB-window KASLR slot (`RDRAND`/TSC),
+     capture GOP + ACPI RSDP into versioned `DuetosBootInfo`, build 4-level page tables + synthesized
+     Multiboot2 tags, call retry-safe `ExitBootServices`, enter `entry_uefi`, update `KaslrGetKernelSlide()`,
+     and pass end-to-end OVMF verification in `tools/test/uefi-smoke.sh`.
+  2. **Win32 IOCP Handle Ref-Counting, FLS Callbacks & User-APC / `NtTestAlert` (`kobject.{h,cpp}`,
+     `handle_table.cpp`, `iocp_syscall.{h,cpp}`, `file_syscall.cpp`, `fiber_syscall.{h,cpp}`,
+     `apc_syscall.{h,cpp}`, `translate.cpp`, `sched.{h,cpp}`, `kernel32*`, `kernel32_32*`,
+     `ntdll_facades.c`, `tests/host/test_win32_iocp_fls_apc.cpp`):**
+     Separate `KObject::handle_count` from transient lookup pins so `IocpClose` fires only on the
+     last handle close; invoke `PFLS_CALLBACK_FUNCTION` in ring 3 on `FlsFree`, `DeleteFiber`,
+     `ConvertFiberToThread`, and `ExitThread`; retire `NtDoTestAlert` `FIX_NOTE_GAP`; and deliver
+     32-bit `QueueUserAPC` + alertable `WaitForSingleObjectEx` / `SleepEx` (`WAIT_IO_COMPLETION`).
+  3. **ext4 HTree Completion + Ownership-Gated Scoped Write (`ext4.{h,cpp}`, `ext4_bounds.h`,
+     `ext4_rust/*`, `mount.cpp`, `ext4_selftest.cpp`, `tests/host/test_ext4_write_htree.cpp`):**
+     Verify/fix collision-chain descent in `FindInHtreeDir` with Rust `duetos_ext4_parse_dx_*` decoders,
+     enforce strict DuetOS-ownership/journal-free gating (`ErrorCode::PermissionDenied` with zero writes
+     on foreign media), and implement rollback-safe `Ext4CreateFile`, `Ext4WriteFile`, `Ext4Mkdir`, and
+     `Ext4TruncateFile`.
+  4. **IPv6 Dual-Stack Sockets, RBAC Persistence & Wave 9 Polish (`stack.h`, `ipv6.cpp`, `socket.{h,cpp}`,
+     `syscall.cpp`, `syscall_socket.cpp`, `rbac.{h,cpp}`, `exfat.{h,cpp}`, `http.cpp`, `msg_queues.cpp`,
+     `linux/syscall.cpp`, `tests/host/test_ipv6_rbac_wave10.cpp`):**
+     Add bounded IPv6 extension-header validation (Hop-by-Hop, DestOpts, RH0/Segments-Left rejection,
+     Fragment drop), real `AF_INET6` sockets across Win32 & Linux (`::1` loopback, `::ffff:a.b.c.d`,
+     wire IPv6 UDP), sealed `/system/secrets/rbac.duet` boot persistence retiring `RbacInit` `FIX_NOTE_GAP`,
+     and Wave 9 polish (`GrowChain` `out_first_added`, root snapshot refresh on error, safe-ASCII exFAT
+     paths, HTTP mid-trailer EOF `BadChunk`, and `mq_notify` generation + `execve` clear).
+- **Why:** Completes the remaining software-implementable imported-TODO row (`T5-03`), upgrades
+  Win32 concurrency/fiber compatibility, adds safe DuetOS-owned ext4 writes, unlocks dual-stack
+  IPv6 sockets, and makes RBAC policies persistent across boots.
+- **Rules out:** Mutating foreign/journaled ext4 volumes, firing `IocpClose` while duplicate handles
+  remain open, upcalling ring-3 FLS callbacks inside ring-0 spinlocks, or accepting RH0 / mid-trailer
+  truncated HTTP chunks.
+- **Revisit when:** Virtual kernel KASLR relocation tables (`-fPIE`) land for Multiboot2, wire IPv6 TCP
+  demux lands, or TPM NV-sealed wrap keys replace the in-kernel RBAC seal secret.
+
+### Wave 22: Ring-3 Syscall Wiring, Auth/Pkg/IPv6 Depth, & SMP Reaper/xAPIC Hardening (2026-12-07)
+
+- **Decision:** Land 16 file-disjoint tracks wiring Wave 21's deep kernel engines across the ring-3 syscall boundary and closing two live SMP/xAPIC concurrency bugs:
+  1. **Atomic `SchedFinishTaskSwitch` dying-slot drain & IRQ-masked xAPIC `LapicSendIcr` (`kernel/sched/{sched_b2_policy.h,sched.cpp}`, `kernel/arch/x86_64/lapic.cpp`, `kernel/cpu/ipi_call.cpp`):** Drain `PerCpu::ctxsw_dying_task_to_zombie`, mark `Task::zombie_queued`, push onto `g_zombies`, and wake `g_reaper_wq` BEFORE releasing `g_sched_lock` (closing the `ReaperMain` `0xDEDEDEDE` double-push race); mask local IRQs (`ReadRflags`/`Cli` ... restore `IF`) across xAPIC MMIO `ICR_HIGH`/`ICR_LOW` writes so timer/resched IRQs cannot clobber `ICR_HIGH` and misroute `0xFA` TLB-shootdown IPIs from `FreeKernelStack`; and add periodic `SpinForCompletion` target re-nudge on soft-cap intervals.
+  2. **Four multiplexed cap-gated ring-3 syscalls (`236`–`239`):** Expose `SYS_WIN_CONTROLS_DISPATCH = 236` (`controls_syscall.{h,cpp}`, `user32.c`, `comctl32.c`), `SYS_D2D_CALL = 237` (`d2d_syscall.{h,cpp}`, `d2d1.c`, `dwrite.c`), `SYS_CHECKPOINT_OP = 238` and `SYS_LIVEPATCH_OP = 239` (`sys_checkpoint_livepatch.{h,cpp}`, `shell_live_update.cpp`) with strict struct-size validation, PID/capability gating (`kCapDiag` + `kCapServiceControl` for livepatch), and bounded kernel scratch.
+  3. **Linux `/dev/ptmx`+`/dev/pts/<N>` & `/sys/fs/cgroup` v2 + RT scheduling bridges (`devpts_linux.{h,cpp}`, `cgroup_linux.{h,cpp}`, `syscall_sched.cpp`):** Route Linux `openat`/`read`/`write`/`ioctl`/`stat`/`getdents64`/`mkdir`/`rmdir` and `sched_*` syscalls directly onto Wave 21's `devpts` and `cgroup_fs` kernel engines without cross-subsystem leakage.
+  4. **Sealed auth persistence, transactional `PkgVfsStore`, IPv6 wire NDP/TCP demux & pre-clock audio gating (`auth.{h,cpp}`, `pkg_vfs_store.{h,cpp}`, `ipv6_wire.{h,cpp}`, `http.{h,cpp}`, `live_ui_hooks.{h,cpp}`, `apps/files.cpp`):** Persist `/system/secrets/auth.duet` across boots fail-closed; back `PkgDatabase` with a RamVol `/var/pkg/*` atomic transactional store + CRC-32 `installed.db`; add IPv6 link-local EUI-64 + RFC 4861 NS/NA Neighbor Cache + wire TCP/UDP demux and HTTP/1.1 chunked trailer/redirect hardening; and suppress pre-HPET PC-speaker cues during early boot self-tests (`live_ui_hooks.cpp` and `ScopedMuteSoundCues` in `FilesSelfTest`) to prevent multi-minute TCG busy-wait stalls.
+- **Why:** Promotes Wave 21's freestanding engines to real userland-reachable OS surfaces, eliminates two root-caused SMP hangs/races (`ReaperMain` `0xDEDEDEDE` and xAPIC `ICR_HIGH` clobber), and keeps debug boot times deterministic inside CI timeouts.
+- **Rules out:** Draining `ctxsw_dying_task_to_zombie` after releasing `g_sched_lock`; writing xAPIC `ICR_HIGH`/`ICR_LOW` with `IF=1`; running `PkgRdpOpsSelfTest` before `RamVolInit` or `SchedReaperRaceSelfTest` before `SchedStartIdle`/`SchedStartReaper`/`SmpStartAps`; or firing synchronous `PcSpeakerBeep` in pre-clock boot self-tests.
+- **Revisit when:** Real-hardware TPM NV-sealed wrap keys replace the boot auth/RBAC seal secret, live multi-thread process checkpoint freeze/rehydrate lands, or hardware GPU/D2D acceleration replaces CPU fixed-point rendering.
+
+### Wave 23: Bare-Metal Hardware Readiness, Safety-Gated GPU/Storage Bringup, & Software Depth (2026-12-07)
+
+- **Decision:** Gate unverified bare-metal hardware paths fail-closed while landing 2016–2026 commodity PC hardware discovery, bootable USB probe profiles, FL-03/04/05 shell PTY/W^X fixes, IPv6 SLAAC/TCP + HTTP pooling, PE64/PE32 `GetQueuedCompletionStatusEx`, and Intel iGPU/UAS/BT-UART/HDA/NVMe/xHCI/IOMMU/NPU breadth:
+  1. **Fail-closed `amd::Bringup` safety gate (`kernel/drivers/gpu/{amd_gpu,amd_ip_discovery}.{h,cpp}`):** Permit legacy `mmCP_RB0_*` ring programming ONLY on verified `Gfx9`/`Gfx10`/`Gfx10_3` when not in `SafeMode`; fail-close (`ErrorCode::Unsupported`, zero `mmCP_RB0_*` writes, zero DMA allocations) on `Gfx11`, `Gfx12` (RDNA 4 / RX 9060 XT / RX 9070), `PreGfx9`, `Unknown`, and `hw-safe=1`/`nomodeset`. Read IP Discovery via a temporary single 4 KiB window map/unmap (`ProbeIpDiscovery`) so >4 GiB VRAM BARs never exhaust the MMIO arena.
+  2. **Boot-time safety policy & non-destructive USB probe images (`kernel/core/boot_safety_policy.h`, `tools/image/make-usb-profiles.sh`, `tools/hw-recon/duetos-baremetal-recon.sh`):** Centralize `hw-safe=1`, `nomodeset`, `no-disk-write=1`, `duetos-hw-probe=1`, and `iommu=off|passthrough|strict` in `BootSafetyPolicyParse`, register UEFI GOP framebuffer unity regions before IOMMU enforcement, and build regular-file `duetos-{node,main,generic,probe}.img` profiles with zero host block-device access.
+  3. **W^X stateless usershell `--pts` attachment & MSVC/Clang dual-toolchain parity (`userland/shell/shell.c`, `kernel/log/klog_pending_ring.h`, `userland/libs/common/duet32_gdi_abi.h`, `tests/fuzz/host_shim/*`):** Pass `const duet_shell_session_t*` explicitly through `shell.c` helpers so `usershell.elf` keeps its single `R+X` `PT_LOAD` segment with zero mutable static globals, and guard `__atomic_*` / `__builtin_*` / `uintptr_t` casts cleanly across Clang-18 ASan+UBSan and MSVC `/W4 /WX`.
+- **Why:** Prevents silent MMIO corruption on RDNA 3/4 silicon (Node1 RX 9060 XT), prevents >4 GiB BAR0/GOP IOMMU faults on modern UEFI hardware, provides non-destructive field diagnostics (`[hw-probe]` + `duetos-baremetal-recon.sh`), and keeps every C/userland invariant airtight.
+- **Rules out:** Writing `mmCP_RB0_*` on `Gfx11`/`Gfx12`/`Unknown` GPUs, mapping multi-gigabyte VRAM BAR0 windows wholesale into the MMIO arena, emitting block writes from NVMe/AHCI/klog_persist/screenshot when `no-disk-write=1` is active, adding mutable `static` state in `userland/shell/shell.c`, or claiming real-silicon functional validation before physical hardware boot.
+- **Revisit when:** First physical Node1 (`Ryzen 7 255` + `RX 9060 XT` + `RTL8125`) and Main (`Ryzen 9 9900X3D` + `RTX 5070 Ti`) USB boots produce `[hw-probe]` recon logs to calibrate GFX12/RDNA4 PSP/MEC bring-up, real Intel `igc`/`igb`/`i219` rings, and physical NVMe/xHCI/HDA/BT hardware behavior.

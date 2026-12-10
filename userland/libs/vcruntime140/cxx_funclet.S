@@ -9,7 +9,7 @@
  *
  * 1. The MSVC funclet ABI.  x64 funclets take the establisher frame
  *    in rdx (parameter 2), BUT also expect it spilled to the r8 home
- *    slot — `[rsp+0x10]` from the funclet's own view — because
+ *    slot - `[rsp+0x10]` from the funclet's own view - because
  *    MSVC-generated catch funclets reload it from there rather than
  *    trusting rdx across nested calls inside the funclet body.
  *    cxxeh_pe's catch funclets literally open with
@@ -20,7 +20,7 @@
  *    inside the funclet, and the unwinder then has to walk back out
  *    THROUGH this frame to reach the handler that will catch it.  A
  *    frame with no .pdata is treated as a leaf (RIP = [RSP],
- *    RSP += 8), which is wrong for anything with a prologue — the
+ *    RSP += 8), which is wrong for anything with a prologue - the
  *    walk desynchronizes and resumes at garbage.  So the frame is
  *    described: rbp is established as the frame register, which lets
  *    the unwinder recover RSP even though the body realigns the

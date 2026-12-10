@@ -158,13 +158,21 @@ bool VirtioNetTransmit(const void* frame, u32 len);
 /// Explicit task-context teardown. It closes driver admission, joins the RX
 /// worker, unbinds the exact stack receipt, resets the device, verifies PCI
 /// bus mastering is off, and only then frees queue/DMA frames. A failed proof
-/// leaves the stable context quarantined for a later retry.
-///
-/// GAP: the virtio PCI fabric has no detach callback yet, so surprise removal
-/// does not invoke this function automatically. Callers must quiesce before
-/// re-probing or removing a known-present device. Quiesce retains the staged
-/// transport so a same-epoch VirtioNetRestart can reactivate it without
-/// remapping PCI capabilities.
+/// leaves the stable context quarantined for a later retry. Quiesce retains
+/// the staged transport so a same-epoch VirtioNetRestart can reactivate it
+/// without remapping PCI capabilities.
 bool VirtioNetQuiesce();
+
+/// Surprise-removal / PCI detach entrypoint invoked by the VirtIO PCI fabric.
+/// Closes admission, marks the staged function detached, quiesces if active,
+/// and clears the staged transport so a removed BDF is never reused.
+bool VirtioNetDetach(pci::DeviceAddress addr);
+
+/// S3 suspend prepare/resume hooks. Prepare refuses cleanly if operations are
+/// pinned in flight; otherwise closes admission, stops BME + resets the device
+/// while retaining mapped MMIO and DMA rings. Resume re-initializes the device
+/// over existing mapped MMIO/DMA buffers without calling `mm::MapMmio`.
+bool VirtioNetSuspendPrepare();
+void VirtioNetSuspendResume();
 
 } // namespace duetos::drivers::virtio

@@ -1,7 +1,7 @@
 /*
  * kernel/arch/aarch64/context_switch.S
  *
- * AArch64 thread context switch — save the outgoing thread's
+ * AArch64 thread context switch - save the outgoing thread's
  * callee-saved registers + SP + return address into its
  * KernelContext block, load the incoming thread's, then branch
  * back into the kernel scheduler.
@@ -13,7 +13,7 @@
  *   registers (x19-x30 + d8-d15) since the caller's caller-saved
  *   registers are already volatile across this function call.
  *   d8-d15 (VFP/NEON callee-saved) are handled by the FPU-save-
- *   on-use scheme, NOT here — so a kernel-thread switch is GPR
+ *   on-use scheme, NOT here - so a kernel-thread switch is GPR
  *   only.
  *
  * KernelContext layout (matches the C++ struct in
@@ -33,18 +33,18 @@
  *   [+0x50] x29 (fp)
  *   [+0x58] x30 (lr)
  *   [+0x60] sp
- *   [+0x68] (reserved — alignment)
+ *   [+0x68] (reserved - alignment)
  *
  * 112 bytes total, 16-byte aligned. Adding TPIDR_EL0 / VFP
  * state pointers etc. is a later slice.
  *
  * GAP:
- *   - VFP/NEON state (d8-d15 are AAPCS64 callee-saved) — needs
+ *   - VFP/NEON state (d8-d15 are AAPCS64 callee-saved) - needs
  *     a save-on-use track separate from this fast path so
  *     non-FPU threads pay nothing.
- *   - TPIDR_EL0 / TPIDR_EL1 swap for TLS — when threads get
+ *   - TPIDR_EL0 / TPIDR_EL1 swap for TLS - when threads get
  *     thread-local storage.
- *   - SVE/SME state — Cortex-A510+ feature, deferred.
+ *   - SVE/SME state - Cortex-A510+ feature, deferred.
  */
 
     .section .text, "ax", %progbits
@@ -74,6 +74,6 @@ AArch64ContextSwitch:
 
     /* Resume on the loaded thread. x30 = the saved LR, so this
      * ret returns into whoever previously called us on that
-     * thread's stack — i.e. the kernel scheduler's call site. */
+     * thread's stack - i.e. the kernel scheduler's call site. */
     ret
     .size   AArch64ContextSwitch, . - AArch64ContextSwitch

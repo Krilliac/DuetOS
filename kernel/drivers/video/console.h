@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/video/console_mux.h"
 #include "util/types.h"
 
 /*
@@ -170,5 +171,28 @@ void ConsoleRegisterMirror(ConsoleMirrorFn fn);
 char ConsoleShellCharAt(u32 row, u32 col);
 u32 ConsoleShellCursorRow();
 u32 ConsoleShellCursorCol();
+
+// ---------------------------------------------------------------
+// Per-session multiplex routing (Wave 19).
+//
+// Session 0 (`kConsoleSessionDefault`) is the canonical framebuffer
+// shell console. Switching the active session via
+// `ConsoleSetActiveSession` diverts subsequent `ConsoleWrite*`
+// calls into that session's `ConsoleMux` ring + registered sink
+// without touching session 0's framebuffer grid. `ConsoleWriteKlog`,
+// `Ctrl+Alt+F1`/`F2`, and `ConsoleBeginCapture` pipes remain 100%
+// compatible across all sessions.
+// ---------------------------------------------------------------
+
+ConsoleSessionId ConsoleActiveSession();
+bool ConsoleSetActiveSession(ConsoleSessionId sid);
+void ConsoleWriteSessionChar(ConsoleSessionId sid, char c);
+void ConsoleWriteSession(ConsoleSessionId sid, const char* s);
+void ConsoleWriteSessionln(ConsoleSessionId sid, const char* s);
+
+/// Boot self-test exercising capture pipes, klog/shell toggle, and
+/// per-session console multiplex isolation without disturbing live state.
+void ConsoleSelfTest();
+bool ConsoleSelfTestPassed();
 
 } // namespace duetos::drivers::video

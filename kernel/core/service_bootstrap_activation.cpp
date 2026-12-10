@@ -666,8 +666,7 @@ bool ProductionMapImage(void*, mm::AddressSpace* address_space, u64 virtual_addr
 
 bool ProductionUnmapImageExact(void*, mm::AddressSpace* address_space, u64 virtual_address, mm::PhysAddr expected_frame)
 {
-    return mm::AddressSpaceLookupUserFrame(address_space, virtual_address) == expected_frame &&
-           mm::AddressSpaceUnmapUserPage(address_space, virtual_address);
+    return mm::AddressSpaceUnmapUserPageIfFrame(address_space, virtual_address, expected_frame);
 }
 
 const fs::RamfsNode* ProductionTrustedRoot(void*)

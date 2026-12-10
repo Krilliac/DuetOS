@@ -9,24 +9,22 @@
  * Scope (deliberately narrow — this exists ONLY to validate ECDSA
  * certificate chains on the HTTPS path):
  *
- *   - Two short-Weierstrass curves over a prime field, y^2 = x^3 + ax + b:
+ *   - Three short-Weierstrass curves over a prime field, y^2 = x^3 + ax + b:
  *       * NIST P-256 (secp256r1) — the dominant ECDSA leaf/intermediate
  *         curve on the public web.
  *       * NIST P-384 (secp384r1) — used by the ECDSA web ROOTS we embed
  *         (DigiCert Global Root G3, ISRG Root X2, the GTS R* ECC roots).
- *   - Prime-field arithmetic (add/sub/mul/inverse mod p) on the kernel
- *     bigint (`crypto::BigInt`). A 384-bit operand's product is 768 bits,
- *     well inside the 4096-bit bigint width — no overflow risk.
+ *       * NIST P-521 (secp521r1) — Mersenne prime field p = 2^521 - 1 with
+ *         dedicated constant-time-friendly radix-2^29 fast reduction.
+ *   - Prime-field arithmetic (add/sub/mul/inverse mod p): kernel bigint for
+ *     P-256/P-384, dedicated 18-limb radix-2^29 Mersenne prime field for P-521.
  *   - Point add / double in Jacobian projective coordinates, and
- *     double-and-add scalar multiplication.
+ *     double-and-add / Shamir scalar multiplication.
  *   - ECDSA-Verify(curve, Q, hash, r, s) per FIPS 186-4 / SEC1 §4.1.4.
  *
- * NOT constant-time: this path only ever touches PUBLIC data (the
- * server's certificate, its public key, the signature, the message
- * hash). There is no secret to leak via timing, so the simpler
- * variable-time double-and-add and Fermat inverse are correct here.
- * (A signing / ECDH-private path would need a constant-time rework —
- * that is out of scope.)
+ * NOT constant-time on P-256/P-384 verify: this path only ever touches PUBLIC
+ * data (the server's certificate, its public key, the signature, the message
+ * hash). The P-521 Mersenne field core uses branchless reduction/select.
  *
  * HOSTILE-INPUT SAFE: every public input is range-checked. r,s outside
  * [1, n-1] are rejected; a public-key point that is not on the curve is
@@ -35,20 +33,20 @@
  * "valid" when it should not is strictly worse than one that always
  * fails, so every ambiguous shape fails closed.
  *
- * GAP (out of scope — fail closed): P-521, brainpool, Ed25519/Ed448
- * (those are not short-Weierstrass), and compressed point encodings
- * (the SPKI parser in x509_verify only accepts the 0x04 uncompressed
- * form).
+ * GAP (out of scope — fail closed): brainpool, Ed448. Ed25519 lives in
+ * crypto/ed25519.{h,cpp}. Both uncompressed (0x04) and compressed (0x02/0x03)
+ * SEC1 point encodings are supported for P-256, P-384, and P-521.
  */
 
 namespace duetos::net::ec
 {
 
-/// The two curves this module supports.
+/// The curves this module supports.
 enum class CurveId : u8
 {
     P256 = 0,
     P384 = 1,
+    P521 = 2,
 };
 
 /// An affine point. `infinity == true` marks the identity element (the
@@ -62,15 +60,18 @@ struct Point
 
 /// Curve domain parameters, resolved from a CurveId. All values are
 /// big-integers over the kernel bigint. Field byte width is the number
-/// of bytes in the coordinate encoding (32 for P-256, 48 for P-384).
+/// of bytes in the coordinate encoding (32 for P-256, 48 for P-384,
+/// 66 for P-521).
 struct Curve
 {
     duetos::crypto::BigInt p; // field prime
-    duetos::crypto::BigInt a; // curve coefficient a (== p-3 for both)
+    duetos::crypto::BigInt a; // curve coefficient a (== p-3 for all three)
     duetos::crypto::BigInt b; // curve coefficient b
     duetos::crypto::BigInt n; // group order
     Point g;                  // base point G
-    u32 field_bytes;          // 32 (P-256) or 48 (P-384)
+    u32 field_bytes;          // 32 (P-256), 48 (P-384), or 66 (P-521)
+    u32 field_bits;           // 256 (P-256), 384 (P-384), or 521 (P-521)
+    CurveId id;               // CurveId for specialized fast-path dispatch
 };
 
 /// Resolve a CurveId to its domain parameters. Returns false for an
@@ -78,11 +79,13 @@ struct Curve
 /// caller honest).
 bool GetCurve(CurveId id, Curve* out);
 
-/// Parse an uncompressed EC point (SEC1 0x04 || X || Y) of the curve's
-/// field width into an affine Point AND verify it lies on the curve and
-/// is not the identity. Returns false on a bad length, a non-0x04
-/// prefix, an out-of-range coordinate, or a point not on the curve.
-/// `len` is the full length including the 0x04 prefix byte.
+/// Parse a SEC1 EC point — either uncompressed (0x04 || X || Y, length
+/// 1 + 2*field_bytes) or compressed (0x02/0x03 || X, length 1 +
+/// field_bytes) — of the curve's field width into an affine Point AND
+/// verify it lies on the curve and is not the identity. Returns false on
+/// a bad length, an unsupported prefix byte, an out-of-range coordinate,
+/// a quadratic non-residue X, or a point not on the curve.
+/// `len` is the full length including the leading form byte.
 bool ParsePublicKey(const Curve& curve, const u8* point, u32 len, Point* out);
 
 /// ECDSA signature verification (FIPS 186-4 §4.1.4 / SEC1 §4.1.4).

@@ -57,11 +57,16 @@ struct OwnedWriteRegistry
             return false;
 
         const u64 end = first_lba + count;
+        u64 free_slot = kMaxOwnedRegions;
         for (u64 i = 0; i < region_count; ++i)
         {
             const OwnedRegion& r = regions[i];
             if (!r.valid)
+            {
+                if (free_slot == kMaxOwnedRegions)
+                    free_slot = i;
                 continue;
+            }
             if (r.handle == handle)
             {
                 const u64 r_end = r.first_lba + r.count;
@@ -70,11 +75,34 @@ struct OwnedWriteRegistry
             }
         }
 
+        if (free_slot < region_count)
+        {
+            regions[free_slot] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true};
+            return true;
+        }
         if (region_count >= kMaxOwnedRegions)
             return false;
         regions[region_count] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true};
         ++region_count;
         return true;
+    }
+
+    /// Invalidate all regions bound specifically to `handle` (leaving wildcard
+    /// regions intact). Invalidated slots are reclaimed by subsequent `Add` calls.
+    u64 InvalidateHandle(u32 handle)
+    {
+        if (handle == kOwnedWildcardHandle)
+            return 0u;
+        u64 cleared = 0u;
+        for (u64 i = 0; i < region_count; ++i)
+        {
+            if (regions[i].valid && regions[i].handle == handle)
+            {
+                regions[i].valid = false;
+                ++cleared;
+            }
+        }
+        return cleared;
     }
 
     /// True iff `[lba, lba + count)` is non-empty, does not overflow u64,

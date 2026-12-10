@@ -3,6 +3,7 @@
 #include "util/types.h"
 #include "fs/exfat.h"
 #include "fs/fat32.h"
+#include "fs/path_limits.h"
 #include "fs/ramfs.h"
 
 /*
@@ -54,6 +55,11 @@
  * Context: kernel. Safe at any interrupt level — pure pointer walk
  * over constinit data.
  */
+
+namespace duetos::core
+{
+struct Process;
+}
 
 namespace duetos::fs
 {
@@ -120,6 +126,8 @@ enum class VfsBackend : u8
     Ext4 = 5,   ///< ext4 read-only tier (Linux data partitions); fs::ext4::*
     Ntfs = 6,   ///< NTFS read-only tier (Windows interop); fs::ntfs::*
     Exfat = 7,  ///< exFAT read-only tier (root dir only); fs::exfat::*
+    Smb2 = 8,   ///< SMB2/SMB3 network share; net::smb2::*
+    Nfs3 = 9,   ///< ONC-RPC v2 / NFSv3 network export; net::nfs::*
 };
 
 /// Resolved node — backend-tagged. Storage is by-value so the
@@ -167,15 +175,35 @@ struct VfsNode
     /// via `ntfs::NtfsResolveData`, then stream `ntfs::NtfsReadFile`.
     u32 ntfs_block_handle;
     u64 ntfs_mft_reference;
+    u16 ntfs_sequence; // MFT sequence number (incarnation) of ntfs_mft_reference
     u64 ntfs_size_bytes;
     bool ntfs_is_dir;
     /// exFAT-backed nodes — volume REGISTRY INDEX (mirrors
     /// `fat32_volume_idx`; indexes `fs::exfat::ExfatVolumeByIndex`) plus
-    /// a snapshotted root-directory `DirEntry`. Root directory only —
-    /// exFAT has no subdirectory recursion (see fs/exfat.h). Reads
+    /// a snapshotted root-directory `DirEntry`. Multi-component
+    /// subdirectories resolve via `exfat::ExfatFindByPath`. Reads
     /// re-walk the FAT chain via `exfat::ExfatReadAt`.
     u32 exfat_volume_idx;
     exfat::DirEntry exfat_entry;
+    /// SMB2/SMB3-backed nodes — mount registry handle (`1..kSmb2MaxMounts`)
+    /// plus snapshotted size and directory flag. Canonical share-relative path
+    /// lives in `backend_path`.
+    u32 smb2_mount_handle;
+    u64 smb2_size_bytes;
+    bool smb2_is_dir;
+    bool smb2_read_only;
+    /// NFSv3-backed nodes — mount registry handle (`1..kNfsMaxMounts`)
+    /// plus snapshotted size and directory flag. Canonical export-relative path
+    /// lives in `backend_path`.
+    u32 nfs_mount_handle;
+    u64 nfs_size_bytes;
+    bool nfs_is_dir;
+    bool nfs_read_only;
+    /// Canonical volume-relative absolute path within this node's backend
+    /// (e.g. "/", "/SANDBOX", "/sub/dir"; for RamVol mirrors `ramvol_path`).
+    /// Populated by mount/VFS lookups so subtree-rooted path mapping and
+    /// mutations stay strictly confined to this node's subtree.
+    char backend_path[256];
 };
 
 /// True when `n` is a real resolved node (backend != Invalid).
@@ -189,6 +217,114 @@ bool VfsNodeIsFile(const VfsNode& n);
 
 /// Size of a file-backed node, 0 for directories / invalid nodes.
 u64 VfsNodeSize(const VfsNode& n);
+
+/// Standard POSIX `NAME_MAX`: maximum length in bytes of a single VFS path
+/// component (excluding the terminating NUL).
+inline constexpr u32 kVfsNameMax = kVfsMaxComponentLen;
+
+/// Backend-neutral directory entry returned by `VfsListDir`.
+struct VfsDirEntry
+{
+    char name[kVfsNameMax + 1];
+    u64 size_bytes;
+    bool is_dir;
+};
+
+/// Enumerate directory entries from a resolved `VfsNode` directory.
+/// Currently dispatches `VfsBackend::Ramfs`, `VfsBackend::Smb2`, and
+/// `VfsBackend::Nfs3`. Returns entry count written (clamped to `max_entries`),
+/// or `-1` on error / non-directory / unsupported backend.
+i32 VfsListDir(const VfsNode& dir_node, VfsDirEntry* out_entries, u32 max_entries);
+
+/// Resolve `path` from `root` via `VfsResolve` and enumerate its directory entries.
+i32 VfsListDir(const RamfsNode* root, const char* path, u64 path_max, VfsDirEntry* out_entries, u32 max_entries);
+
+/// Read up to `max_bytes` from a resolved regular-file `VfsNode` starting at `offset`.
+/// Dispatches `VfsBackend::Ramfs`, `VfsBackend::Smb2`, and `VfsBackend::Nfs3`.
+/// Returns bytes read, or `-1` on error / non-file / unsupported backend.
+i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_bytes);
+
+/// Write `len` bytes to a resolved regular-file `VfsNode` starting at `offset`.
+/// Dispatches `VfsBackend::Smb2` and `VfsBackend::Nfs3`. Returns bytes
+/// written, or `-1` on error / read-only / unsupported backend.
+i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len);
+
+/// Extract the next `/`-delimited path component starting at `*cursor` into
+/// `out_comp[0..kVfsNameMax]` (always NUL-terminated). Skips redundant `/`
+/// separators. On end-of-string, writes `out_comp[0] = '\0'`, sets
+/// `*out_len = 0`, and returns true. Rejects null pointers or any component
+/// longer than `kVfsNameMax` (255) bytes by returning false without silently
+/// truncating.
+inline bool VfsExtractPathComponent(const char** cursor, char out_comp[kVfsNameMax + 1], u32* out_len)
+{
+    if (cursor == nullptr || *cursor == nullptr || out_comp == nullptr || out_len == nullptr)
+    {
+        return false;
+    }
+    const char* p = *cursor;
+    while (*p == '/')
+    {
+        ++p;
+    }
+    if (*p == '\0')
+    {
+        out_comp[0] = '\0';
+        *out_len = 0;
+        *cursor = p;
+        return true;
+    }
+    u32 ci = 0;
+    while (*p != '\0' && *p != '/')
+    {
+        if (ci >= kVfsNameMax)
+        {
+            out_comp[0] = '\0';
+            *out_len = 0;
+            return false;
+        }
+        out_comp[ci++] = *p++;
+    }
+    out_comp[ci] = '\0';
+    while (*p == '/')
+    {
+        ++p;
+    }
+    *cursor = p;
+    *out_len = ci;
+    return true;
+}
+
+/// True iff every `/`-delimited component in `path` (bounded by `path_max`)
+/// has length <= `kVfsNameMax` (255) bytes.
+inline bool VfsPathComponentsWithinMax(const char* path, u64 path_max)
+{
+    if (path == nullptr || path_max == 0)
+    {
+        return false;
+    }
+    u64 i = 0;
+    while (i < path_max && path[i] != '\0')
+    {
+        while (i < path_max && path[i] == '/')
+        {
+            ++i;
+        }
+        if (i >= path_max || path[i] == '\0')
+        {
+            break;
+        }
+        const u64 start = i;
+        while (i < path_max && path[i] != '\0' && path[i] != '/')
+        {
+            ++i;
+        }
+        if (i - start > kVfsNameMax)
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 /// True when `path` (bounded by `path_max`) contains any `".."` path
 /// component (leading `../`, middle `/../`, trailing `/..`, or bare `..`).
@@ -326,6 +462,186 @@ inline bool VfsCanonicalizePath(const char* cwd, const char* raw_path, char* out
     return true;
 }
 
+/// True when `path` (bounded by `path_max`) resolves to the root itself
+/// (empty, only `'/'`, or only `'.'` components). Returns false if null,
+/// zero `path_max`, contains `".."`, or has any non-dot component.
+inline bool VfsPathIsRootOrDotOnly(const char* path, u64 path_max)
+{
+    if (path == nullptr || path_max == 0)
+    {
+        return false;
+    }
+    u64 i = 0;
+    while (i < path_max && path[i] != '\0')
+    {
+        while (i < path_max && path[i] == '/')
+        {
+            ++i;
+        }
+        if (i >= path_max || path[i] == '\0')
+        {
+            break;
+        }
+        const u64 start = i;
+        while (i < path_max && path[i] != '\0' && path[i] != '/')
+        {
+            ++i;
+        }
+        const u64 len = i - start;
+        if (!(len == 1 && path[start] == '.'))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Strictly join a canonical subtree base `root_rel` (must start with `'/'`,
+/// e.g. `"/"` or `"/sandbox"`) with a caller-supplied path `rel_path` (bounded
+/// by `rel_path_max`), writing a canonical NUL-terminated path into `out`.
+///
+/// Jail invariants:
+///   - Paths starting with `'/'` resolve RELATIVE to `root_rel` (never jump
+///     back to the volume root).
+///   - ANY `".."` component in `root_rel` or `rel_path` is REJECTED (returns
+///     false) so resolution can never climb above `root_rel`.
+///   - `'.'` and redundant `'/'` separators are skipped.
+///   - Any component exceeding `kVfsNameMax` (255) bytes is REJECTED.
+///   - Buffer overflow returns false without truncating silently.
+inline bool VfsJoinSubtreePath(const char* root_rel, const char* rel_path, u64 rel_path_max, char* out, u64 out_cap)
+{
+    if (root_rel == nullptr || root_rel[0] != '/' || rel_path == nullptr || rel_path_max == 0 || out == nullptr ||
+        out_cap < 2)
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(root_rel, 4096u) || VfsPathHasTraversal(rel_path, rel_path_max))
+    {
+        return false;
+    }
+    if (!VfsPathComponentsWithinMax(root_rel, 4096u) || !VfsPathComponentsWithinMax(rel_path, rel_path_max))
+    {
+        return false;
+    }
+
+    u64 out_len = 0;
+    auto append_components = [&](const char* src, u64 max_len) -> bool
+    {
+        u64 i = 0;
+        while (i < max_len && src[i] != '\0')
+        {
+            while (i < max_len && src[i] == '/')
+            {
+                ++i;
+            }
+            if (i >= max_len || src[i] == '\0')
+            {
+                break;
+            }
+            const u64 start = i;
+            while (i < max_len && src[i] != '\0' && src[i] != '/')
+            {
+                ++i;
+            }
+            const u64 len = i - start;
+            if (len == 1 && src[start] == '.')
+            {
+                continue;
+            }
+            if (len == 2 && src[start] == '.' && src[start + 1] == '.')
+            {
+                return false;
+            }
+            if (len > kVfsNameMax)
+            {
+                return false;
+            }
+            if (out_len + 1 + len >= out_cap)
+            {
+                return false;
+            }
+            out[out_len++] = '/';
+            for (u64 k = 0; k < len; ++k)
+            {
+                out[out_len++] = src[start + k];
+            }
+        }
+        return true;
+    };
+
+    if (!append_components(root_rel, 4096u) || !append_components(rel_path, rel_path_max))
+    {
+        out[0] = '\0';
+        return false;
+    }
+
+    if (out_len == 0)
+    {
+        out[0] = '/';
+        out[1] = '\0';
+    }
+    else
+    {
+        out[out_len] = '\0';
+    }
+    return true;
+}
+
+/// True iff `path` (bounded by `path_max`) targets one of the kernel-embedded
+/// system prefixes (`/bin`, `/lib`, `/efi`, `/proc`, `/sys`) eligible for
+/// explicit ramfs fallback when a DuetFS global root pivot opts into embedded
+/// fallback.
+inline bool VfsIsEmbeddedFallbackPath(const char* path, u64 path_max)
+{
+    if (path == nullptr || path_max == 0 || path[0] != '/')
+    {
+        return false;
+    }
+    auto match_prefix = [&](const char* pfx) -> bool
+    {
+        u64 i = 0;
+        while (pfx[i] != '\0')
+        {
+            if (i >= path_max || path[i] != pfx[i])
+            {
+                return false;
+            }
+            ++i;
+        }
+        return i >= path_max || path[i] == '\0' || path[i] == '/';
+    };
+    return match_prefix("/bin") || match_prefix("/lib") || match_prefix("/efi") || match_prefix("/proc") ||
+           match_prefix("/sys");
+}
+
+/// Construct a `VfsNode` wrapping a `RamfsNode*` (Invalid if null).
+inline VfsNode VfsNodeFromRamfs(const RamfsNode* node)
+{
+    VfsNode out{};
+    if (node == nullptr)
+    {
+        out.backend = VfsBackend::Invalid;
+        return out;
+    }
+    out.backend = VfsBackend::Ramfs;
+    out.ramfs = node;
+    out.backend_path[0] = '/';
+    out.backend_path[1] = '\0';
+    return out;
+}
+
+/// Backend + volume-relative path target produced by `VfsMapPathFromNode` /
+/// `VfsMapPathForProcess` for open / stat / create / mkdir / unlink / rename
+/// operations where the leaf entry may not exist yet.
+struct VfsBackendTarget
+{
+    VfsBackend backend;
+    u32 handle;             ///< Fat32 vol idx, DuetFs/Ext4/Ntfs block_handle, Exfat vol idx
+    bool read_only;         ///< true when the matched mount or backend is read-only
+    bool custom_root;       ///< true when resolved under a custom per-process VfsNode jail
+    char backend_path[256]; ///< Canonical volume-relative path (or full RamVol path)
+};
+
 /// Canonicalize `raw_path` (against `cwd` when relative) and expand symlinks
 /// visible from `root` (RamVol + DuetFS) up to `max_depth` (clamped <= 8).
 /// Every symlink expansion is re-canonicalized root-jailed to `root`.
@@ -333,6 +649,14 @@ inline bool VfsCanonicalizePath(const char* cwd, const char* raw_path, char* out
 bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, const char* raw_path,
                                      char* resolved_path_out, u64 resolved_path_cap, bool follow_final = true,
                                      u32 max_depth = 8, bool* out_loop = nullptr);
+
+/// Process-root-aware twin of `VfsResolvePathFollowingSymlinks`. Expands
+/// RamVol and DuetFS symlinks strictly inside `proc`'s effective namespace
+/// root (custom `VfsNode` jail, pivoted global root, or legacy `Process::root`),
+/// clamping every expansion at `'/'` so a symlink can never escape the jail.
+bool VfsResolvePathFollowingSymlinksForProcess(const core::Process* proc, const char* cwd, const char* raw_path,
+                                               char* resolved_path_out, u64 resolved_path_cap, bool follow_final = true,
+                                               u32 max_depth = 8, bool* out_loop = nullptr);
 
 /// True when `mount_point` may be crossed from `root`. The trusted
 /// boot root owns the global mount namespace; sandbox/custom roots
@@ -378,6 +702,65 @@ const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path
 /// view (so sandbox roots stay sandbox roots even when any global
 /// mount is registered).
 VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max);
+
+/// Resolve `path` (bounded by `path_max`) strictly inside the directory subtree
+/// rooted at `root_node`. Supports all VFS backends (`Ramfs`, `RamVol`, `Fat32`,
+/// `DuetFs`, `Exfat`, `Ext4`, `Ntfs`).
+///
+/// Strict containment rules:
+///   - `root_node` must be a valid directory (`VfsNodeIsValid && VfsNodeIsDir`).
+///   - Leading `'/'` resolves relative to `root_node`.
+///   - Every `".."` component is rejected (never escapes to a parent directory).
+///   - Non-trusted custom roots NEVER traverse global mount table grafts; only
+///     `RamfsTrustedRoot()` consults the global mount table and global root
+///     pivot rules.
+VfsNode VfsResolveFromNode(const VfsNode& root_node, const char* path, u64 path_max);
+
+/// Snapshot `proc`'s effective VFS root. When `proc` has an explicit custom
+/// `VfsNode` root installed via `ProcessSetVfsRoot`, writes it to `*out_node`
+/// (and sets `*out_ramfs` to `root_node.ramfs` iff Ramfs, else nullptr).
+/// Otherwise wraps `proc->root` as a `VfsBackend::Ramfs` node.
+bool VfsRootForProcess(const core::Process* proc, VfsNode* out_node, const RamfsNode** out_ramfs = nullptr);
+
+/// Process-root-aware VFS resolver. Resolves `path` against `proc`'s custom
+/// `VfsNode` root when installed, or through `VfsResolve(proc->root, ...)`
+/// otherwise (honouring global root pivot for `RamfsTrustedRoot()`).
+VfsNode VfsResolveForProcess(const core::Process* proc, const char* path, u64 path_max);
+
+/// Map `path` relative to `root_node` into its owning backend + canonical
+/// volume-relative path without requiring the leaf entry to exist yet.
+/// Rejects invalid/non-directory roots, `".."` traversal, overlong components,
+/// and paths that overflow `VfsBackendTarget::backend_path`.
+bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max, VfsBackendTarget* out_target);
+
+/// Process-root-aware twin of `VfsMapPathFromNode`. Maps `path` strictly within
+/// `proc`'s custom `VfsNode` jail when set, or through visible global mounts +
+/// optional global root pivot for legacy ramfs-rooted processes.
+bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target);
+
+/// Pivot the global `/` root used by trusted processes (`RamfsTrustedRoot()`)
+/// to a valid directory `VfsNode` (e.g. a DuetFS root volume for root-boot).
+/// Explicit child mounts in the mount table (`/run`, `/tmp`, `/disk/0`,
+/// `/duetfs`, ...) remain reachable on top of the pivoted root, while non-mount
+/// paths (`/etc/version`, `/system`, `/bin/...`) resolve against `new_root`.
+///
+/// Sandboxed ramfs roots (`RamfsSandboxRoot()`) and processes with explicit
+/// custom `VfsNode` roots are NEVER affected by the global pivot.
+/// When `allow_embedded_fallback` is true, misses under kernel-embedded system
+/// prefixes (`/bin`, `/lib`, `/efi`, `/proc`, `/sys`) may fall back to the
+/// `.rodata` ramfs tree; default is `false` (strict fail-closed pivot).
+/// Returns false and leaves state unchanged if `new_root` is invalid or not a
+/// directory.
+bool VfsPivotGlobalRoot(const VfsNode& new_root, bool allow_embedded_fallback = false);
+
+/// Clear any active global root pivot, restoring default `RamfsTrustedRoot()`.
+void VfsResetGlobalRoot();
+
+/// True iff `VfsPivotGlobalRoot` installed an active non-default global root.
+bool VfsHasGlobalRootOverride();
+
+/// Snapshot the active global root override (returns false when none active).
+bool VfsGetGlobalRootOverride(VfsNode* out_root, bool* out_allow_embedded_fallback = nullptr);
 
 /// Cross-mount resolver self-test. Runs AFTER FAT32 auto-mount
 /// has registered each probed volume (`/disk/<idx>` mount points

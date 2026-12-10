@@ -7,8 +7,9 @@
 namespace duetos::subsystems::win32
 {
 
-// SYS_GAMEPAD_STATE — rdi = slot (0..3), rsi = user pointer to a
-// GamepadStateWire, rdx = sizeof(GamepadStateWire) exactly.
+// SYS_GAMEPAD_STATE — rdi = slot (0..3), rsi = user pointer to either
+// GamepadStateWire (44 bytes, legacy v1) or GamepadStateWireV2 (48 bytes,
+// v2 with battery_type / battery_level), rdx = exact struct size.
 //
 // The snapshot is assembled in a kernel-stack staging struct first
 // and copied out in one CopyToUser at the end — the compositor-style
@@ -23,14 +24,20 @@ void DoGamepadState(arch::TrapFrame* frame)
     const u64 user_ptr = frame->rsi;
     const u64 user_size = frame->rdx;
 
-    if (slot >= kGamepadMaxSlots || user_ptr == 0 || user_size != sizeof(GamepadStateWire))
+    const bool is_v1 = (user_size == sizeof(GamepadStateWire));
+    const bool is_v2 = (user_size == sizeof(GamepadStateWireV2));
+    if (slot >= kGamepadMaxSlots || user_ptr == 0 || (!is_v1 && !is_v2))
     {
         frame->rax = static_cast<u64>(-1);
         return;
     }
 
-    GamepadStateWire wire{};
+    GamepadStateWireV2 wire2{};
+    GamepadStateWire& wire = wire2.v1;
     wire.connected_mask = GamepadGetConnectedMask();
+    wire2.battery_type = static_cast<u8>(GamepadBatteryType::Disconnected);
+    wire2.battery_level = static_cast<u8>(GamepadBatteryLevel::Empty);
+    wire2.reserved2 = 0u;
 
     GamepadSlotState state{};
     GamepadCapabilities caps{};
@@ -59,9 +66,27 @@ void DoGamepadState(arch::TrapFrame* frame)
         wire.cap_thumb_ry = caps.gamepad.thumb_ry;
         wire.cap_left_motor = caps.left_motor;
         wire.cap_right_motor = caps.right_motor;
+
+        GamepadBatteryInfo batt{};
+        if (GamepadGetBattery(slot_index, &batt))
+        {
+            wire2.battery_type = static_cast<u8>(batt.type);
+            wire2.battery_level = static_cast<u8>(batt.level);
+        }
+        else
+        {
+            // Pad disconnected between capabilities and battery queries; report a
+            // coherent disconnected snapshot rather than fabricating Wired/Full.
+            wire2 = {};
+            wire.connected_mask = GamepadGetConnectedMask();
+            wire2.battery_type = static_cast<u8>(GamepadBatteryType::Disconnected);
+            wire2.battery_level = static_cast<u8>(GamepadBatteryLevel::Empty);
+        }
     }
 
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_ptr), &wire, sizeof(wire)))
+    const void* src = is_v2 ? static_cast<const void*>(&wire2) : static_cast<const void*>(&wire);
+    const u64 copy_bytes = is_v2 ? sizeof(GamepadStateWireV2) : sizeof(GamepadStateWire);
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_ptr), src, copy_bytes))
     {
         frame->rax = static_cast<u64>(-1);
         return;

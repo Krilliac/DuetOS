@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/net/nic_ids.h"
+#include "power/suspend.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -123,6 +124,13 @@ struct NicInfo
 /// Stable MMIO mappings remain owned by the bounded BDF/BAR cache.
 ::duetos::core::Result<void> NetShutdown();
 
+/// S3 suspend hooks across all live NIC backends (e1000, PCnet, virtio-net).
+/// Refuses cleanly if any NIC operation/TX is in flight or an online backend
+/// lacks an S3 restore path. Resume re-initializes controllers over existing
+/// mapped MMIO/DMA buffers without calling `mm::MapMmio`.
+::duetos::power::SuspendVerdict NetSuspendPrepare();
+void NetSuspendResume();
+
 /// Number of NICs discovered.
 u64 NicCount();
 
@@ -174,6 +182,7 @@ void NetRegistrySetLinkState(u32 iface_index, bool link_up);
 const char* IntelNicTag(u16 device_id);
 const char* RealtekNicTag(u16 device_id);
 const char* BroadcomNicTag(u16 device_id, u16 subsystem_vendor_id, u16 subsystem_device_id, bool subsystem_known);
+const char* AquantiaNicTag(u16 device_id);
 const char* VirtioNetTag(u16 device_id);
 const char* MediatekNicTag(u16 vendor_id, u16 device_id);
 

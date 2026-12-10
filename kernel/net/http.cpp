@@ -17,7 +17,9 @@
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#if !defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)
 #include "util/string.h"
+#endif
 
 namespace duetos::net::http
 {
@@ -25,8 +27,83 @@ namespace duetos::net::http
 namespace
 {
 
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+usize StrLen(const char* s)
+{
+    if (s == nullptr)
+    {
+        return 0u;
+    }
+    usize n = 0u;
+    while (s[n] != '\0')
+    {
+        ++n;
+    }
+    return n;
+}
+
+bool StrEqualCaseInsensitive(const char* a, const char* b)
+{
+    if (a == b)
+    {
+        return true;
+    }
+    if (a == nullptr || b == nullptr)
+    {
+        return false;
+    }
+    auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    while (*a != '\0' && *b != '\0')
+    {
+        if (lower(*a) != lower(*b))
+        {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+void AppendStrLocal(char* dst, u32* pos, u32 cap, const char* s)
+{
+    if (dst == nullptr || pos == nullptr || cap == 0u)
+    {
+        return;
+    }
+    if (s != nullptr)
+    {
+        for (u32 i = 0u; s[i] != '\0' && *pos + 1u < cap; ++i)
+        {
+            dst[(*pos)++] = s[i];
+        }
+    }
+    dst[(*pos < cap) ? *pos : (cap - 1u)] = '\0';
+}
+
+void CopyMem(void* dst, const void* src, usize n)
+{
+    auto* d = static_cast<u8*>(dst);
+    const auto* s = static_cast<const u8*>(src);
+    for (usize i = 0u; i < n; ++i)
+    {
+        d[i] = s[i];
+    }
+}
+#else
 using duetos::core::StrEqualCaseInsensitive;
 using duetos::core::StrLen;
+
+void AppendStrLocal(char* dst, u32* pos, u32 cap, const char* s)
+{
+    duetos::core::AppendStr(dst, pos, cap, s);
+}
+
+void CopyMem(void* dst, const void* src, usize n)
+{
+    duetos::core::MemcpyChecked(dst, src, n);
+}
+#endif
 
 // ---- small char helpers (no libc in kernel) ----
 
@@ -127,11 +204,19 @@ void AppendU32(char* dst, u32* pos, u32 cap, u32 v)
     {
         dst[(*pos)++] = tmp[--n];
     }
+    if (dst != nullptr && cap > 0u)
+    {
+        dst[(*pos < cap) ? *pos : (cap - 1u)] = '\0';
+    }
 }
 
 void Append(char* dst, u32* pos, u32 cap, const char* s)
 {
-    duetos::core::AppendStr(dst, pos, cap, s);
+    AppendStrLocal(dst, pos, cap, s);
+    if (dst != nullptr && pos != nullptr && cap > 0u)
+    {
+        dst[(*pos < cap) ? *pos : (cap - 1u)] = '\0';
+    }
 }
 
 // Strict Content-Length parser: optional leading/trailing spaces/tabs,
@@ -164,10 +249,14 @@ bool ParseContentLength(const char* s, u32* out_len)
 } // namespace
 
 // -----------------------------------------------------------------
-// HttpResult::FindHeader — case-insensitive lookup.
+// HttpResult::FindHeader / FindTrailer — case-insensitive lookup.
 // -----------------------------------------------------------------
 const char* HttpResult::FindHeader(const char* name) const
 {
+    if (name == nullptr)
+    {
+        return nullptr;
+    }
     for (u32 i = 0; i < header_count; ++i)
     {
         if (StrEqualCaseInsensitive(headers[i].name, name))
@@ -176,6 +265,77 @@ const char* HttpResult::FindHeader(const char* name) const
         }
     }
     return nullptr;
+}
+
+const char* HttpResult::FindTrailer(const char* name) const
+{
+    if (name == nullptr)
+    {
+        return nullptr;
+    }
+    for (u32 i = 0; i < trailer_count; ++i)
+    {
+        if (StrEqualCaseInsensitive(trailers[i].name, name))
+        {
+            return trailers[i].value;
+        }
+    }
+    return nullptr;
+}
+
+// RFC 9110 §6.5.1 forbidden trailer fields: message framing, routing,
+// connection control, authentication, cookies, caching, conditionals,
+// range, and content-representation headers MUST NOT be honored when
+// received in a chunked trailer section.
+bool IsForbiddenTrailerHeader(const char* name)
+{
+    if (name == nullptr || name[0] == '\0')
+    {
+        return false;
+    }
+    static constexpr const char* kForbidden[] = {
+        "Transfer-Encoding",
+        "Content-Length",
+        "Trailer",
+        "Host",
+        "Max-Forwards",
+        "TE",
+        "Connection",
+        "Keep-Alive",
+        "Upgrade",
+        "Proxy-Connection",
+        "Authorization",
+        "Proxy-Authorization",
+        "WWW-Authenticate",
+        "Proxy-Authenticate",
+        "Cookie",
+        "Set-Cookie",
+        "Cache-Control",
+        "Location",
+        "Content-Range",
+        "Content-Encoding",
+        "Content-Type",
+        "Range",
+        "If-Match",
+        "If-None-Match",
+        "If-Modified-Since",
+        "If-Unmodified-Since",
+        "If-Range",
+        "Age",
+        "Expires",
+        "Date",
+        "Vary",
+        "Warning",
+        "Retry-After",
+    };
+    for (const char* f : kForbidden)
+    {
+        if (StrEqualCaseInsensitive(name, f))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 namespace
@@ -241,21 +401,41 @@ bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16
         p = url + 7;
     }
 
-    // Host: up to ':' or '/' or end.
+    // Host: either bracketed IPv6 literal ("[...]") or hostname up to ':'/'/'/end.
     u32 hi = 0;
-    while (*p != '\0' && *p != ':' && *p != '/' && hi + 1 < host_cap)
+    if (*p == '[')
     {
+        while (*p != '\0' && *p != ']' && hi + 1 < host_cap)
+        {
+            host[hi++] = *p++;
+        }
+        if (*p != ']' || hi < 2 || hi + 1 >= host_cap)
+        {
+            return false;
+        }
         host[hi++] = *p++;
+        host[hi] = '\0';
+        if (*p != '\0' && *p != ':' && *p != '/')
+        {
+            return false;
+        }
     }
-    host[hi] = '\0';
-    if (hi == 0)
+    else
     {
-        return false;
-    }
-    // If host field overflowed (next char is still a host char), reject.
-    if (*p != '\0' && *p != ':' && *p != '/')
-    {
-        return false;
+        while (*p != '\0' && *p != ':' && *p != '/' && hi + 1 < host_cap)
+        {
+            host[hi++] = *p++;
+        }
+        host[hi] = '\0';
+        if (hi == 0)
+        {
+            return false;
+        }
+        // If host field overflowed (next char is still a host char), reject.
+        if (*p != '\0' && *p != ':' && *p != '/')
+        {
+            return false;
+        }
     }
 
     // Port (optional).
@@ -398,7 +578,7 @@ namespace
 u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path, char* buf, u32 cap)
 {
     if (HasBadUrlChar(host) || HasBadUrlChar(path) || HasHeaderCtl(spec.user_agent) || HasHeaderCtl(spec.accept) ||
-        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.content_type))
+        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.if_none_match) || HasHeaderCtl(spec.content_type))
     {
         return 0;
     }
@@ -418,6 +598,12 @@ u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path
     {
         Append(buf, &pos, cap, "\r\nCookie: ");
         Append(buf, &pos, cap, spec.cookie_header);
+    }
+
+    if (spec.if_none_match != nullptr && spec.if_none_match[0] != '\0')
+    {
+        Append(buf, &pos, cap, "\r\nIf-None-Match: ");
+        Append(buf, &pos, cap, spec.if_none_match);
     }
 
     if (spec.method == HttpMethod::Post)
@@ -470,6 +656,7 @@ struct Reader
     u8 buf[kRecvCap];
     u32 head = 0; // next unread byte
     u32 tail = 0; // one past last valid byte
+    u64 total_bytes_read = 0;
     bool eof = false;
     bool err = false;
 
@@ -493,6 +680,7 @@ struct Reader
             return;
         }
         tail = static_cast<u32>(n);
+        total_bytes_read += static_cast<u64>(n);
     }
 
     // -1 on EOF/error, else the next byte (0..255).
@@ -525,7 +713,7 @@ struct Reader
             }
             u32 avail = tail - head;
             u32 take = (len - got < avail) ? (len - got) : avail;
-            duetos::core::MemcpyChecked(dst + got, buf + head, take);
+            CopyMem(dst + got, buf + head, take);
             head += take;
             got += take;
         }
@@ -610,9 +798,14 @@ bool ParseStatusLine(const char* line, u32* code, char* reason, u32 reason_cap)
 }
 
 // Split "Name: value" into out. Fires the Set-Cookie hook here so we
-// don't have to retain duplicate headers. Returns false on malformed.
-bool ParseHeaderLine(const char* line, const HttpRequestSpec& spec, HttpResult* out)
+// don't have to retain duplicate headers. Returns false on malformed
+// (including embedded NUL bytes).
+bool ParseHeaderLine(const char* line, u32 line_len, const HttpRequestSpec& spec, HttpResult* out)
 {
+    if (line == nullptr || static_cast<u32>(StrLen(line)) != line_len)
+    {
+        return false; // reject embedded NUL bytes
+    }
     // Find the colon.
     u32 ci = 0;
     while (line[ci] != '\0' && line[ci] != ':')
@@ -625,7 +818,7 @@ bool ParseHeaderLine(const char* line, const HttpRequestSpec& spec, HttpResult* 
     }
 
     char name[kMaxHeaderNameLen];
-    duetos::core::MemcpyChecked(name, line, ci);
+    CopyMem(name, line, ci);
     name[ci] = '\0';
 
     const char* value = SkipWs(line + ci + 1);
@@ -670,7 +863,7 @@ bool SinkBody(const HttpRequestSpec& spec, HttpResult* out, const u8* data, u32 
     {
         u32 room = spec.body_cap - out->body_len;
         u32 take = (len < room) ? len : room;
-        duetos::core::MemcpyChecked(spec.body_buf + out->body_len, data, take);
+        CopyMem(spec.body_buf + out->body_len, data, take);
         out->body_len += take;
         data += take;
         len -= take;
@@ -724,20 +917,116 @@ HttpError ReadFixedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* out,
     }
 }
 
+// RFC 9110 §5.6.2 HTTP token character (`tchar`) predicate for field-names.
+bool IsTokenChar(u8 c)
+{
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+    {
+        return true;
+    }
+    switch (c)
+    {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '*':
+    case '+':
+    case '-':
+    case '.':
+    case '^':
+    case '_':
+    case '`':
+    case '|':
+    case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Parse one RFC 9110 §6.5.1 chunked trailer line ("Name: Value").
+// Trims leading/trailing OWS from the value, rejects malformed lines
+// (embedded NUL, missing ':', empty/overlong/non-token field-name, or control
+// characters), silently ignores forbidden trailer headers, and stores allowed
+// trailers up to kMaxTrailers.
+bool ParseTrailerLine(const char* line, u32 line_len, HttpResult* out)
+{
+    if (line == nullptr || out == nullptr)
+    {
+        return false;
+    }
+    // Reject embedded NUL bytes inside the line before scanning as a C-string.
+    if (static_cast<u32>(StrLen(line)) != line_len)
+    {
+        return false;
+    }
+    u32 ci = 0;
+    while (line[ci] != '\0' && line[ci] != ':')
+    {
+        const auto c = static_cast<u8>(line[ci]);
+        if (!IsTokenChar(c))
+        {
+            return false; // delimiter, whitespace, CTL, or non-ASCII in field-name
+        }
+        ++ci;
+    }
+    if (line[ci] != ':' || ci == 0 || ci >= kMaxTrailerNameLen)
+    {
+        return false;
+    }
+
+    char name[kMaxTrailerNameLen];
+    CopyMem(name, line, ci);
+    name[ci] = '\0';
+
+    const char* val_start = SkipWs(line + ci + 1);
+    if (HasHeaderCtl(val_start))
+    {
+        return false;
+    }
+    u32 val_len = static_cast<u32>(StrLen(val_start));
+    while (val_len > 0 && (val_start[val_len - 1] == ' ' || val_start[val_len - 1] == '\t'))
+    {
+        --val_len;
+    }
+
+    if (IsForbiddenTrailerHeader(name))
+    {
+        return true; // silently ignore forbidden trailer per RFC 9110 §6.5.1
+    }
+
+    if (out->trailer_count < kMaxTrailers)
+    {
+        HttpTrailer& tr = out->trailers[out->trailer_count++];
+        CopyStr(tr.name, sizeof(tr.name), name);
+        const u32 take = (val_len + 1 < sizeof(tr.value)) ? val_len : (static_cast<u32>(sizeof(tr.value)) - 1u);
+        if (take > 0)
+        {
+            CopyMem(tr.value, val_start, take);
+        }
+        tr.value[take] = '\0';
+    }
+    return true;
+}
+
 // Read a Transfer-Encoding: chunked body. Hostile-length-safe: chunk
 // sizes are hex-parsed with an overflow guard and a sane upper bound.
 inline constexpr u32 kMaxChunkSize = 16u * 1024u * 1024u; // 16 MiB/chunk ceiling
 
 HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* out)
 {
+    out->trailer_count = 0;
     for (;;)
     {
         // Chunk-size line: hex digits, optional ";ext", CRLF.
         char line[128];
         const int ll = ReadLine(r, line, sizeof(line));
-        if (ll < 0)
+        if (ll <= 0 || static_cast<u32>(StrLen(line)) != static_cast<u32>(ll))
         {
-            return HttpError::BadChunk;
+            return HttpError::BadChunk; // EOF/overflow/empty/embedded NUL
         }
         // Parse hex up to ';' or end.
         u64 size = 0;
@@ -761,9 +1050,9 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 
         if (size == 0)
         {
-            // Last chunk. Consume the trailing header block up to a strict
-            // line cap so a hostile server streaming endless trailers cannot
-            // hang the HTTP client indefinitely.
+            // Last chunk. Parse RFC 9110 §6.5.1 trailing header fields up to a
+            // strict line cap so a hostile server streaming endless trailers
+            // cannot hang the HTTP client indefinitely.
             constexpr u32 kMaxChunkTrailers = 64;
             for (u32 trailers = 0; trailers < kMaxChunkTrailers; ++trailers)
             {
@@ -771,14 +1060,28 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
                 const int tl = ReadLine(r, trailer, sizeof(trailer));
                 if (tl < 0)
                 {
-                    return HttpError::None; // EOF after last chunk: tolerate
+                    // Never expose partially parsed trailers from a truncated or
+                    // failed chunked trailer section.
+                    out->trailer_count = 0;
+                    if (r.err)
+                    {
+                        return HttpError::TransportRead;
+                    }
+                    // RFC 9112 §7.1: premature EOF before the terminating blank
+                    // CRLF line (tl == 0) is always a mid-trailer truncation.
+                    return HttpError::BadChunk;
                 }
                 if (tl == 0)
                 {
                     return HttpError::None; // blank line terminates
                 }
-                // GAP: trailers — drained, not surfaced.
+                if (!ParseTrailerLine(trailer, static_cast<u32>(tl), out))
+                {
+                    out->trailer_count = 0;
+                    return HttpError::BadChunk;
+                }
             }
+            out->trailer_count = 0;
             return HttpError::BadChunk;
         }
 
@@ -815,6 +1118,9 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path, HttpTransport* transport,
                 HttpResult* out)
 {
+    out->body_framing_complete = false;
+    out->stale_eof_before_status = false;
+
     char req[kRequestBufCap];
     const u32 req_len = BuildRequest(spec, host, path, req, sizeof(req));
     if (req_len == 0)
@@ -823,6 +1129,7 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     }
     if (!WriteAll(transport, reinterpret_cast<const u8*>(req), req_len))
     {
+        out->stale_eof_before_status = true;
         return HttpError::TransportWrite;
     }
     if (spec.method == HttpMethod::Post && spec.body != nullptr && spec.body_len > 0)
@@ -838,17 +1145,24 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
 
     // Status line.
     char line[kMaxHeaderValueLen];
-    if (ReadLine(r, line, sizeof(line)) < 0)
+    const int sl = ReadLine(r, line, sizeof(line));
+    if (sl < 0)
     {
+        if (r.total_bytes_read == 0u)
+        {
+            out->stale_eof_before_status = true;
+        }
         return r.err ? HttpError::TransportRead : HttpError::MalformedStatus;
     }
-    if (!ParseStatusLine(line, &out->status_code, out->reason, sizeof(out->reason)))
+    if (static_cast<u32>(StrLen(line)) != static_cast<u32>(sl) ||
+        !ParseStatusLine(line, &out->status_code, out->reason, sizeof(out->reason)))
     {
         return HttpError::MalformedStatus;
     }
 
     // Header block until a blank line.
     out->header_count = 0;
+    out->trailer_count = 0;
     u32 header_lines = 0;
     for (;;)
     {
@@ -865,10 +1179,19 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
         {
             return HttpError::HeadersTooLarge; // hostile flood
         }
-        if (!ParseHeaderLine(line, spec, out))
+        if (!ParseHeaderLine(line, static_cast<u32>(n), spec, out))
         {
             return HttpError::HeadersTooLarge; // malformed header
         }
+    }
+
+    // RFC 9112 §6.3 rule 1: 1xx, 204, and 304 responses MUST NOT contain a
+    // message body and are always terminated by the blank line after headers,
+    // even when representation metadata headers like Content-Length are present.
+    if (out->status_code == 204 || out->status_code == 304 || (out->status_code >= 100 && out->status_code < 200))
+    {
+        out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+        return HttpError::None;
     }
 
     // Determine body framing with RFC 9112 §6.3 smuggling guards:
@@ -911,19 +1234,26 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
     }
     if (te_chunked)
     {
-        return ReadChunkedBody(r, spec, out);
+        const HttpError ce = ReadChunkedBody(r, spec, out);
+        if (ce == HttpError::None)
+        {
+            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+        }
+        return ce;
     }
     if (saw_cl)
     {
-        return ReadFixedBody(r, spec, out, /*have_len=*/true, parsed_cl);
+        const HttpError fe = ReadFixedBody(r, spec, out, /*have_len=*/true, parsed_cl);
+        if (fe == HttpError::None)
+        {
+            out->body_framing_complete = (r.head == r.tail && !r.eof && !r.err);
+        }
+        return fe;
     }
 
     // No framing header. For a body-bearing status, read to EOF
-    // (Connection: close semantics). 1xx/204/304 carry no body.
-    if (out->status_code == 204 || out->status_code == 304 || (out->status_code >= 100 && out->status_code < 200))
-    {
-        return HttpError::None;
-    }
+    // (Connection: close semantics; never eligible for keep-alive reuse).
+    out->body_framing_complete = false;
     return ReadFixedBody(r, spec, out, /*have_len=*/false, 0);
 }
 
@@ -988,8 +1318,11 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         out->status_code = 0;
         out->reason[0] = '\0';
         out->header_count = 0;
+        out->trailer_count = 0;
         out->body_len = 0;
         out->body_truncated = false;
+        out->body_framing_complete = false;
+        out->stale_eof_before_status = false;
 
         // Record the URL this response corresponds to.
         out->final_url[0] = '\0';
@@ -1003,6 +1336,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             AppendU32(out->final_url, &fp, sizeof(out->final_url), port);
         }
         Append(out->final_url, &fp, sizeof(out->final_url), path);
+        out->final_url[(fp < sizeof(out->final_url)) ? fp : (sizeof(out->final_url) - 1u)] = '\0';
 
         const HttpError e = DoOne(hop_spec, host, path, cur, out);
         if (e != HttpError::None)
@@ -1142,7 +1476,7 @@ i64 CannedRead(void* ctx, u8* buf, u32 len)
     }
     u32 avail = c->len - c->pos;
     u32 take = (len < avail) ? len : avail;
-    duetos::core::MemcpyChecked(buf, c->data + c->pos, take);
+    CopyMem(buf, c->data + c->pos, take);
     c->pos += take;
     return static_cast<i64>(take);
 }
@@ -1394,6 +1728,95 @@ void HttpSelfTest()
             return;
         }
         EmitPass("body-overflow");
+    }
+
+    // --- Test 8: chunked trailers surfaced; RFC 9110 §6.5.1 forbidden headers filtered. ---
+    {
+        const char* resp = "HTTP/1.1 200 OK\r\n"
+                           "Transfer-Encoding: chunked\r\n"
+                           "Trailer: ETag, Server-Timing, X-Checksum\r\n"
+                           "\r\n"
+                           "4\r\nData\r\n"
+                           "0\r\n"
+                           "ETag:   \"v42\"  \r\n"
+                           "Content-Length: 999\r\n"
+                           "Set-Cookie: smuggled=1\r\n"
+                           "Transfer-Encoding: gzip\r\n"
+                           "Server-Timing: app;dur=12\r\n"
+                           "X-Checksum: sha256=deadbeef\t \r\n"
+                           "\r\n";
+        CannedTransport ct{resp, static_cast<u32>(StrLen(resp)), 0};
+        HttpTransport t{CannedRead, CannedWrite, &ct};
+
+        CookieCounter cc{};
+        HttpRequestSpec spec;
+        CopyStr(spec.host, sizeof(spec.host), "example.com");
+        spec.body_buf = body_buf;
+        spec.body_cap = sizeof(body_buf);
+        spec.on_set_cookie = CookieHook;
+        spec.cookie_ctx = &cc;
+
+        HttpResult res;
+        const char* etag = nullptr;
+        const char* timing = nullptr;
+        const char* cksum = nullptr;
+        if (!HttpRequest(spec, &t, &res) || res.status_code != 200 || res.body_len != 4 ||
+            MemCmp(body_buf, "Data", 4) != 0 || res.trailer_count != 3 || cc.count != 0 ||
+            (etag = res.FindTrailer("etag")) == nullptr || !StrEqualCaseInsensitive(etag, "\"v42\"") ||
+            (timing = res.FindTrailer("Server-Timing")) == nullptr || !StrEqualCaseInsensitive(timing, "app;dur=12") ||
+            (cksum = res.FindTrailer("x-checksum")) == nullptr || !StrEqualCaseInsensitive(cksum, "sha256=deadbeef") ||
+            res.FindTrailer("Content-Length") != nullptr || res.FindTrailer("Set-Cookie") != nullptr ||
+            res.FindTrailer("Transfer-Encoding") != nullptr)
+        {
+            EmitFail("chunked-trailers");
+            return;
+        }
+        EmitPass("chunked-trailers");
+    }
+
+    // --- Test 9: mid-trailer EOF before terminating blank CRLF -> BadChunk. ---
+    {
+        const char* truncated_cases[] = {
+            // EOF immediately after terminating 0-chunk (missing final CRLF)
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "4\r\nData\r\n"
+            "0\r\n",
+            // EOF after one complete trailer line (missing final blank CRLF)
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "4\r\nData\r\n"
+            "0\r\n"
+            "ETag: \"v42\"\r\n",
+            // EOF mid-trailer line (no CRLF)
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "4\r\nData\r\n"
+            "0\r\n"
+            "ETag: \"v42\"",
+        };
+        for (const char* resp : truncated_cases)
+        {
+            CannedTransport ct{resp, static_cast<u32>(StrLen(resp)), 0};
+            HttpTransport t{CannedRead, CannedWrite, &ct};
+
+            HttpRequestSpec spec;
+            CopyStr(spec.host, sizeof(spec.host), "example.com");
+            spec.body_buf = body_buf;
+            spec.body_cap = sizeof(body_buf);
+
+            HttpResult res;
+            if (HttpRequest(spec, &t, &res) || res.error != HttpError::BadChunk || res.trailer_count != 0 ||
+                res.FindTrailer("ETag") != nullptr)
+            {
+                EmitFail("chunked-trailer-eof");
+                return;
+            }
+        }
+        EmitPass("chunked-trailer-eof");
     }
 
     EmitPass("all");

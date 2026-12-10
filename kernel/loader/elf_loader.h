@@ -110,6 +110,7 @@ inline constexpr u64 kAtClktck = 17;
 inline constexpr u64 kAtSecure = 23;
 inline constexpr u64 kAtRandom = 25;
 inline constexpr u64 kAtExecfn = 31;
+inline constexpr u64 kAtSysinfoEhdr = 33;
 
 namespace detail
 {
@@ -263,6 +264,7 @@ struct ElfLinuxStackSpec
     u64 egid = 0;
     u64 clktck = 100;
     u64 secure = 0;
+    u64 sysinfo_ehdr = 0; // vDSO ELF base (AT_SYSINFO_EHDR); 0 = no vDSO mapped
     const char* execfn = nullptr;
     const char* const* argv = nullptr;
     u64 argc = 0;
@@ -352,8 +354,8 @@ inline bool ElfBuildLinuxInitialStack(const ElfLinuxStackSpec& spec, u8* out_buf
     if (!push_bytes(spec.random_bytes, 16, &random_va))
         return false;
 
-    // Assemble auxv pairs. Deliberately omit AT_SYSINFO_EHDR until the vDSO is
-    // a real ELF shared object (raw trampoline bytes would trip glibc/musl).
+    // Assemble auxv pairs. AT_SYSINFO_EHDR is emitted only when the caller
+    // mapped the vDSO (a real ELF shared object, see linux/vdso/vdso.S).
     struct AuxPair
     {
         u64 key;
@@ -384,6 +386,8 @@ inline bool ElfBuildLinuxInitialStack(const ElfLinuxStackSpec& spec, u8* out_buf
     push_aux(kAtClktck, spec.clktck);
     push_aux(kAtRandom, random_va);
     push_aux(kAtSecure, spec.secure);
+    if (spec.sysinfo_ehdr != 0)
+        push_aux(kAtSysinfoEhdr, spec.sysinfo_ehdr);
     if (execfn_va != 0)
         push_aux(kAtExecfn, execfn_va);
     push_aux(kAtNull, 0);

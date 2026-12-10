@@ -10,9 +10,11 @@
 //! FieldUnit reads with.
 //!
 //! This is NOT a full AML interpreter: methods are recorded (with
-//! their byte offset) but not evaluated, and computed (non-constant)
-//! OperationRegion bounds are recorded as base=0/len=0. Execution
-//! stays in C++ (`aml_eval.cpp`).
+//! their byte offset) but not evaluated. Computed (non-constant)
+//! OperationRegion bounds are recorded with `computed = 1` and the
+//! byte span `[expr_offset, expr_limit)` of their offset/length
+//! TermArgs inside the source table so `aml_eval.cpp` evaluates them
+//! lazily on region access. Execution stays in C++ (`aml_eval.cpp`).
 //!
 //! Behaviour is byte-for-byte identical to the C++ walker it
 //! replaces: same opcode subset, same "stop the current TermList on
@@ -86,7 +88,11 @@ pub struct DuetosAmlRegion {
     pub path: [u8; 64],
     pub space: u8,
     pub source_table_idx: u8,
-    pub _pad: [u8; 2],
+    pub computed: u8,
+    pub _pad: u8,
+    pub expr_offset: u32,
+    pub expr_limit: u32,
+    pub _pad2: u32,
     pub base: u64,
     pub length: u64,
 }
@@ -401,6 +407,103 @@ fn skip_data_ref_object(p: &[u8]) -> u32 {
     }
 }
 
+fn is_name_start(c: u8) -> bool {
+    c == b'\\' || c == b'^' || c == 0x2E || c == 0x2F || is_lead_name_char(c)
+}
+
+fn skip_target(p: &[u8]) -> u32 {
+    let Some(&op) = p.first() else {
+        return 0;
+    };
+    if op == 0x00 || (0x60..=0x6E).contains(&op) {
+        return 1;
+    }
+    if is_name_start(op) {
+        if let Some((_, c)) = read_name_string(p) {
+            return c;
+        }
+    }
+    0
+}
+
+// Bounded TermArg skipper used for computed OperationRegion offset /
+// length expressions so the walker can advance past the OpRegion and
+// still index subsequent Field(...) declarations in the same scope.
+// Returns bytes consumed, or 0 if the expression uses an opcode we
+// cannot skip safely (in which case the caller still records the
+// computed region with `expr_limit = end` and stops the TermList).
+fn skip_term_arg(p: &[u8], depth: u8) -> u32 {
+    if depth >= 16 || p.is_empty() {
+        return 0;
+    }
+    let dr = skip_data_ref_object(p);
+    if dr != 0 {
+        return dr;
+    }
+    let op = p[0];
+    if (0x60..=0x6E).contains(&op) {
+        return 1;
+    }
+    if is_name_start(op) {
+        return match read_name_string(p) {
+            Some((_, c)) => c,
+            None => 0,
+        };
+    }
+    match op {
+        // Binary arithmetic/bitwise/index: op TermArg TermArg Target
+        0x72 | 0x74 | 0x77 | 0x79..=0x7F | 0x85 | 0x88 => {
+            let c1 = skip_term_arg(&p[1..], depth + 1);
+            if c1 == 0 {
+                return 0;
+            }
+            let off2 = 1 + c1 as usize;
+            if off2 >= p.len() {
+                return 0;
+            }
+            let c2 = skip_term_arg(&p[off2..], depth + 1);
+            if c2 == 0 {
+                return 0;
+            }
+            let off3 = off2 + c2 as usize;
+            if off3 >= p.len() {
+                return 0;
+            }
+            let ct = skip_target(&p[off3..]);
+            if ct == 0 {
+                return 0;
+            }
+            (off3 + ct as usize) as u32
+        }
+        // Unary + Target: Not, FindSetLeftBit, FindSetRightBit
+        0x80..=0x82 => {
+            let c1 = skip_term_arg(&p[1..], depth + 1);
+            if c1 == 0 {
+                return 0;
+            }
+            let off2 = 1 + c1 as usize;
+            if off2 >= p.len() {
+                return 0;
+            }
+            let ct = skip_target(&p[off2..]);
+            if ct == 0 {
+                return 0;
+            }
+            (off2 + ct as usize) as u32
+        }
+        // DerefOf / SizeOf / RefOf: op SuperName / TermArg
+        0x71 | 0x83 | 0x87 => {
+            let c1 = skip_term_arg(&p[1..], depth + 1);
+            if c1 == 0 {
+                0
+            } else {
+                1 + c1
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn access_type_to_bytes(field_flags: u8) -> u8 {
     match field_flags & 0x0F {
         2 => 2, // WordAcc
@@ -448,7 +551,18 @@ impl<'a> Out<'a> {
         self.ecount += 1;
     }
 
-    fn record_region(&mut self, path: &[u8], space: u8, base: u64, length: u64, src: u8) {
+    #[allow(clippy::too_many_arguments)]
+    fn record_region(
+        &mut self,
+        path: &[u8],
+        space: u8,
+        base: u64,
+        length: u64,
+        computed: bool,
+        expr_offset: u32,
+        expr_limit: u32,
+        src: u8,
+    ) {
         let i = self.rcount as usize;
         if i >= self.regions.len() {
             return;
@@ -457,7 +571,11 @@ impl<'a> Out<'a> {
         copy_cstr(&mut r.path, path);
         r.space = space;
         r.source_table_idx = src;
-        r._pad = [0, 0];
+        r.computed = if computed { 1 } else { 0 };
+        r._pad = 0;
+        r.expr_offset = expr_offset;
+        r.expr_limit = expr_limit;
+        r._pad2 = 0;
         r.base = base;
         r.length = length;
         self.rcount += 1;
@@ -634,8 +752,11 @@ impl<'a, 'o> Walker<'a, 'o> {
     }
 
     // OpRegion: NameString RegionSpace(1) RegionOffset(TermArg)
-    // RegionLen(TermArg). Constant offset/length is indexed; a
-    // computed one is recorded base=0/len=0 and stops the TermList.
+    // RegionLen(TermArg). Constant offset/length is indexed directly;
+    // a computed one records `computed = 1` + `[expr_offset, expr_limit)`
+    // so `aml_eval.cpp` evaluates both TermArgs lazily on access, and
+    // skips past both expressions when possible so sibling Field()
+    // declarations in the same Scope/Device are still indexed.
     fn handle_op_region(&mut self, start: u32, after_op: u32, end: u32, scope: &[u8]) -> bool {
         let (ns, consumed) = match read_name_string(self.span(after_op, end)) {
             Some(v) => v,
@@ -656,12 +777,25 @@ impl<'a, 'o> Walker<'a, 'o> {
         let off = read_const_integer(self.span(q, end));
         if let Some((roff, c1)) = off {
             if let Some((rlen, c2)) = read_const_integer(self.span(q + c1, end)) {
-                self.out.record_region(&path, space, roff, rlen, self.source_idx);
+                self.out
+                    .record_region(&path, space, roff, rlen, false, 0, 0, self.source_idx);
                 self.next_pos = q + c1 + c2;
                 return true;
             }
         }
-        self.out.record_region(&path, space, 0, 0, self.source_idx);
+        let s1 = skip_term_arg(self.span(q, end), 0);
+        if s1 > 0 && q + s1 < end {
+            let s2 = skip_term_arg(self.span(q + s1, end), 0);
+            if s2 > 0 && q + s1 + s2 <= end {
+                let expr_end = q + s1 + s2;
+                self.out
+                    .record_region(&path, space, 0, 0, true, q, expr_end, self.source_idx);
+                self.next_pos = expr_end;
+                return true;
+            }
+        }
+        self.out
+            .record_region(&path, space, 0, 0, true, q, end, self.source_idx);
         false
     }
 
@@ -924,5 +1058,104 @@ pub unsafe extern "C" fn duetos_aml_walk_table(
         *entries_count = out.ecount;
         *regions_count = out.rcount;
         *fields_count = out.fcount;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_entry() -> DuetosAmlEntry {
+        DuetosAmlEntry {
+            path: [0; 64],
+            kind: 0,
+            method_args: 0,
+            source_table_idx: 0,
+            _pad: 0,
+            aml_offset: 0,
+        }
+    }
+
+    fn empty_region() -> DuetosAmlRegion {
+        DuetosAmlRegion {
+            path: [0; 64],
+            space: 0,
+            source_table_idx: 0,
+            computed: 0,
+            _pad: 0,
+            expr_offset: 0,
+            expr_limit: 0,
+            _pad2: 0,
+            base: 0,
+            length: 0,
+        }
+    }
+
+    fn empty_field() -> DuetosAmlField {
+        DuetosAmlField {
+            path: [0; 64],
+            region: [0; 64],
+            bit_offset: 0,
+            bit_width: 0,
+            access_bytes: 0,
+            source_table_idx: 0,
+            _pad: [0; 2],
+        }
+    }
+
+    #[test]
+    fn computed_opregion_records_expr_and_continues_to_field() {
+        // AML body:
+        //   Name(BAS0, 0x1000)                         -> 08 "BAS0" 0B 00 10
+        //   OperationRegion(REG0, SystemMemory,
+        //                   Add(BAS0, 0x20), 0x40)     -> 5B 80 "REG0" 00 72 "BAS0" 0A 20 00 0A 40
+        //   Field(REG0, ByteAcc, NoLock, Preserve) {
+        //       VAL0, 8
+        //   }                                          -> 5B 81 0B "REG0" 01 "VAL0" 08
+        let mut sdt = [0u8; 36 + 38];
+        let body: [u8; 38] = [
+            0x08, b'B', b'A', b'S', b'0', 0x0B, 0x00, 0x10, // Name(BAS0, 0x1000) [0..8)
+            0x5B, 0x80, b'R', b'E', b'G', b'0', 0x00, // OpRegion(REG0, SystemMemory, ...) [8..15)
+            0x72, b'B', b'A', b'S', b'0', 0x0A, 0x20, 0x00, // Add(BAS0, 0x20, NullName) [15..23)
+            0x0A, 0x40, // Length 0x40 [23..25)
+            0x5B, 0x81, 0x0B, b'R', b'E', b'G', b'0', 0x01, b'V', b'A', b'L', b'0', 0x08, // Field [25..38)
+        ];
+        sdt[36..36 + body.len()].copy_from_slice(&body);
+
+        let mut entries = [empty_entry(), empty_entry(), empty_entry(), empty_entry()];
+        let mut regions = [empty_region(), empty_region()];
+        let mut fields = [empty_field(), empty_field()];
+        let mut ec = 0u32;
+        let mut rc = 0u32;
+        let mut fc = 0u32;
+
+        unsafe {
+            duetos_aml_walk_table(
+                sdt.as_ptr(),
+                sdt.len() as u32,
+                0,
+                entries.as_mut_ptr(),
+                entries.len() as u32,
+                &mut ec,
+                regions.as_mut_ptr(),
+                regions.len() as u32,
+                &mut rc,
+                fields.as_mut_ptr(),
+                fields.len() as u32,
+                &mut fc,
+            );
+        }
+
+        assert_eq!(rc, 1);
+        assert_eq!(regions[0].computed, 1);
+        assert_eq!(regions[0].expr_offset, 15);
+        assert_eq!(regions[0].expr_limit, 25);
+        assert_eq!(regions[0].base, 0);
+        assert_eq!(regions[0].length, 0);
+        assert_eq!(fc, 1);
+        assert_eq!(&fields[0].path[..5], b"\\VAL0");
+        assert_eq!(&fields[0].region[..5], b"\\REG0");
+        assert_eq!(fields[0].bit_offset, 0);
+        assert_eq!(fields[0].bit_width, 8);
     }
 }

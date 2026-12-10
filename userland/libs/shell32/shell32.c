@@ -703,10 +703,12 @@ __declspec(dllexport) BOOL DragQueryPoint(HANDLE hDrop, void* ppt)
  *      WM_CLOSE / WM_DESTROY, or after a fixed number of ticks so a
  *      headless smoke can never wedge forever.
  *
- * GAP: not a true modal dialog (no DLGPROC, no OK button hit-testing) —
- * the window is informational and self-dismisses on a timeout. Good
- * enough for winver's "show the about box" contract; a real modal pump
- * is a windowing upgrade tracked in the Roadmap. */
+ * Dismissal: the OK button is hit-tested (WM_LBUTTONDOWN inside arms it,
+ * WM_LBUTTONUP inside fires it), Enter / Esc / Space dismiss from the
+ * keyboard, and WM_CLOSE / WM_DESTROY / WM_QUIT end it. ShellAbout has
+ * no caller-supplied DLGPROC, so this pump is the whole dialog. The
+ * ~30 s tick ceiling below is a deliberate watchdog so a headless
+ * smoke run with no input can never wedge forever. */
 
 #define SYS_SLEEP_MS 19
 #define SYS_WIN_CREATE 58
@@ -719,6 +721,12 @@ __declspec(dllexport) BOOL DragQueryPoint(HANDLE hDrop, void* ppt)
 #define WM_DESTROY 0x0002
 #define WM_CLOSE 0x0010
 #define WM_QUIT 0x0012
+#define WM_KEYDOWN 0x0100
+#define WM_LBUTTONDOWN 0x0201
+#define WM_LBUTTONUP 0x0202
+#define VK_RETURN 0x0D
+#define VK_ESCAPE 0x1B
+#define VK_SPACE 0x20
 #define SW_SHOW 5
 
 /* PM_REMOVE — dequeue the peeked message. */
@@ -726,6 +734,12 @@ __declspec(dllexport) BOOL DragQueryPoint(HANDLE hDrop, void* ppt)
 
 #define ABOUT_W 360
 #define ABOUT_H 200
+
+/* OK button rectangle, client coordinates. */
+#define ABOUT_BTN_W 80
+#define ABOUT_BTN_H 26
+#define ABOUT_BTN_X (ABOUT_W - ABOUT_BTN_W - 16)
+#define ABOUT_BTN_Y (ABOUT_H - ABOUT_BTN_H - 12)
 
 /* Build a Win32 COLORREF (0x00BBGGRR) from R/G/B. The GDI syscalls
  * convert this back to framebuffer RGB kernel-side via ColorRefToRgb. */
@@ -824,7 +838,7 @@ static void sa_sleep_ms(unsigned ms)
 
 /* Render the about box client area. Title bar + frame come from the WM;
  * we paint a light client + the version/app text lines. */
-static void sa_paint(HANDLE hwnd, const char* app, const char* extra)
+static void sa_paint(HANDLE hwnd, const char* app, const char* extra, int ok_pressed)
 {
     /* Light grey client, matching the classic dialog face colour. */
     sa_fill_rect(hwnd, 0, 0, ABOUT_W, ABOUT_H, SA_RGB(0xEC, 0xEC, 0xEC));
@@ -863,7 +877,20 @@ static void sa_paint(HANDLE hwnd, const char* app, const char* extra)
         y += 22;
     }
 
-    sa_text_out(hwnd, 16, ABOUT_H - 28, "OK", 2, SA_RGB(0x24, 0x5E, 0xDC));
+    /* OK button: 1 px dark border, face darkens while pressed. */
+    sa_fill_rect(hwnd, ABOUT_BTN_X, ABOUT_BTN_Y, ABOUT_BTN_W, ABOUT_BTN_H, SA_RGB(0x24, 0x5E, 0xDC));
+    sa_fill_rect(hwnd, ABOUT_BTN_X + 1, ABOUT_BTN_Y + 1, ABOUT_BTN_W - 2, ABOUT_BTN_H - 2,
+                 ok_pressed ? SA_RGB(0xB8, 0xC8, 0xF0) : SA_RGB(0xF8, 0xF8, 0xF8));
+    sa_text_out(hwnd, ABOUT_BTN_X + (ABOUT_BTN_W - 16) / 2, ABOUT_BTN_Y + 6, "OK", 2, SA_RGB(0x20, 0x20, 0x20));
+}
+
+/* Is the WM_LBUTTON* lparam (client-local x in the low word, y in the
+ * high word, both signed 16-bit) inside the OK button? */
+static int sa_hit_ok(unsigned long long lparam)
+{
+    const int x = (short)(lparam & 0xFFFFu);
+    const int y = (short)((lparam >> 16) & 0xFFFFu);
+    return x >= ABOUT_BTN_X && x < ABOUT_BTN_X + ABOUT_BTN_W && y >= ABOUT_BTN_Y && y < ABOUT_BTN_Y + ABOUT_BTN_H;
 }
 
 /* Down-convert a UTF-16 string into a fixed ASCII buffer (non-ASCII
@@ -906,7 +933,7 @@ static void shell_about_core(const char* app, const char* extra)
         return;
     }
     sa_win_show(hwnd, SW_SHOW);
-    sa_paint(hwnd, app, extra);
+    sa_paint(hwnd, app, extra, 0);
 
     /* Bounded modal-ish lifetime: keep the window (and the process)
      * alive for ~30s so a headless screendump (captured ~20-25s after
@@ -915,13 +942,12 @@ static void shell_about_core(const char* app, const char* extra)
      * rather than blocking forever in GetMessage. We non-blockingly
      * drain the queue each tick so an explicit WM_CLOSE / WM_DESTROY /
      * WM_QUIT dismisses early, and repaint on any delivered message so
-     * a compositor expose keeps the content fresh.
-     *
-     * GAP: no OK-button hit-test — the box self-dismisses on the
-     * timeout. A true modal dialog (DLGPROC + button) is a windowing
-     * upgrade tracked in the Roadmap. */
+     * a compositor expose keeps the content fresh. The OK button and
+     * Enter / Esc / Space dismiss it immediately; the tick ceiling is
+     * only the no-input watchdog. */
     struct SaMsg m;
     const int kTicks = 300; /* 300 * 100ms = ~30s */
+    int ok_pressed = 0;
     for (int t = 0; t < kTicks; ++t)
     {
         int repaint = 0;
@@ -929,10 +955,20 @@ static void shell_about_core(const char* app, const char* extra)
         {
             if (m.message == WM_QUIT || m.message == WM_CLOSE || m.message == WM_DESTROY)
                 return;
+            if (m.message == WM_KEYDOWN && (m.wparam == VK_RETURN || m.wparam == VK_ESCAPE || m.wparam == VK_SPACE))
+                return;
+            if (m.message == WM_LBUTTONDOWN)
+                ok_pressed = sa_hit_ok(m.lparam);
+            else if (m.message == WM_LBUTTONUP)
+            {
+                if (ok_pressed && sa_hit_ok(m.lparam))
+                    return;
+                ok_pressed = 0;
+            }
             repaint = 1;
         }
         if (repaint)
-            sa_paint(hwnd, app, extra);
+            sa_paint(hwnd, app, extra, ok_pressed);
         sa_sleep_ms(100);
     }
 }

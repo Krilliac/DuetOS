@@ -5,6 +5,7 @@
 #include "drivers/iommu/vtd.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/usb/xhci.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
@@ -21,6 +22,7 @@
 #include "diag/fma/ereport.h"
 #include "diag/hung_task.h"
 #include "diag/kstat.h"
+#include "diag/perf_report.h"
 #include "diag/runtime_checker.h"
 
 namespace duetos::core
@@ -427,6 +429,9 @@ void RegisterHeartbeatKstats()
         // as the VT-d fault poll above.
         ::duetos::drivers::storage::AhciHealthPoll();
         ::duetos::drivers::storage::NvmeHealthPoll();
+        ::duetos::drivers::storage::AhciHotplugPoll();
+        ::duetos::drivers::storage::NvmeHotplugPoll();
+        ::duetos::drivers::usb::xhci::XhciHotplugPoll();
 
         // FMA diagnosis pass. Runs AFTER FaultReactDrainPending +
         // FaultDomainTick so the engine sees the full picture of
@@ -461,6 +466,10 @@ void RegisterHeartbeatKstats()
         // Userland tooling reads /proc/kstat for typed metrics in
         // parallel with the human-readable klog emissions below.
         ::duetos::fs::RamfsKstatSnapshot();
+        if (::duetos::diag::profiler::ProfilerTotalSamples(::duetos::diag::profiler::ProfilerDefaultSession()) > 0ULL)
+        {
+            ::duetos::diag::profiler::PerfEmitHeartbeatSummary(::duetos::diag::profiler::ProfilerDefaultSession());
+        }
 
         prev_tick_sample = sched_stats.total_ticks;
         prev_sched_stats = sched_stats;

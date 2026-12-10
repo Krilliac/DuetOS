@@ -168,6 +168,12 @@ const char* KindTagLabel(QuickLaunchKind kind)
         return "APP";
     case QuickLaunchKind::Action:
         return "CMD";
+    case QuickLaunchKind::Path:
+        return "PATH";
+    case QuickLaunchKind::ShellCmd:
+        return "CMD";
+    case QuickLaunchKind::MathResult:
+        return "CALC";
     default:
         return "---";
     }
@@ -210,8 +216,18 @@ void QuickLauncherOpen()
         }
     }
 
+    g_launcher.AddCommandPaletteExtras();
     g_launcher.FinalizeOpen();
     SyncLauncherOpenAtomic();
+}
+
+void QuickLauncherOpenPalette(const char* initial_query)
+{
+    QuickLauncherOpen();
+    if (initial_query != nullptr && initial_query[0] != '\0')
+    {
+        g_launcher.SetQuery(initial_query);
+    }
 }
 
 void QuickLauncherClose()
@@ -266,8 +282,9 @@ bool QuickLauncherFeedMouse(u32 x, u32 y, bool press_edge)
         return false;
     }
     const FramebufferInfo fb = FramebufferGet();
+    const bool aero = IsDuetAeroTheme(ThemeCurrentId());
     const bool was_open = g_launcher.IsOpen();
-    const bool consumed = g_launcher.FeedMouse(x, y, press_edge, fb.width, fb.height);
+    const bool consumed = g_launcher.FeedMouse(x, y, press_edge, fb.width, fb.height, aero);
     SyncLauncherOpenAtomic();
     if (was_open && !g_launcher.IsOpen())
     {
@@ -288,8 +305,10 @@ void QuickLauncherRender()
         return;
     }
     const FramebufferInfo fb = FramebufferGet();
+    const ThemeId tid = ThemeCurrentId();
+    const bool aero = IsDuetAeroTheme(tid);
     const u32 vis_rows = g_launcher.VisibleRowCount();
-    const QuickLauncherLayout layout = ComputeQuickLauncherLayout(fb.width, fb.height, vis_rows);
+    const QuickLauncherLayout layout = ComputeCommandPaletteLayout(fb.width, fb.height, vis_rows, aero);
     if (layout.panel_w == 0 || layout.panel_h == 0)
     {
         return;
@@ -298,16 +317,19 @@ void QuickLauncherRender()
     const Theme& t = ThemeCurrent();
     const bool aurora = (t.surface_radius > 0U) && ThemeTactilityEffective();
     const bool light_mode = IsLightRgb(t.taskbar_bg);
-    const u32 panel_radius = (t.surface_radius > 0U) ? t.surface_radius : 0U;
+    const u32 panel_radius = aero ? 10U : ((t.surface_radius > 0U) ? t.surface_radius : 0U);
     const u32 accent = t.taskbar_accent;
     const u32 peer = (t.accent_peer != 0U) ? t.accent_peer : 0x00FFC046U;
 
-    // Resolve frosted Aurora glass surface vs classic crisp opaque panel.
-    const u32 glass_tint = aurora ? (light_mode ? 0x00EEF3F9U : 0x00131922U) : (t.taskbar_bg & 0x00FFFFFFU);
+    // Resolve frosted Aero Studio / Aurora glass surface vs classic crisp opaque panel.
+    const u32 glass_tint = aero ? (light_mode ? 0x00DCEAF8U : 0x000F1624U)
+                                : (aurora ? (light_mode ? 0x00EEF3F9U : 0x00131922U) : (t.taskbar_bg & 0x00FFFFFFU));
+    const u8 glass_a = aero ? (light_mode ? 228U : 236U) : 234U;
     const u32 resolved_bg = aurora ? BlendOver(t.desktop_bg, glass_tint, 232U) : glass_tint;
     const u32 ink = aurora ? (light_mode ? 0x00111A24U : 0x00EEF3F9U) : (t.taskbar_fg & 0x00FFFFFFU);
     const u32 muted_ink = aurora ? (light_mode ? 0x00526071U : 0x0093A1B3U) : BlendOver(resolved_bg, ink, 160U);
-    const u32 border = aurora ? BlendOver(resolved_bg, accent, 96U) : (t.taskbar_border & 0x00FFFFFFU);
+    const u32 border = aero ? (light_mode ? 0x00FFFFFFU : BlendOver(resolved_bg, accent, 118U))
+                            : (aurora ? BlendOver(resolved_bg, accent, 96U) : (t.taskbar_border & 0x00FFFFFFU));
     const u32 divider = aurora ? BlendOver(resolved_bg, ink, 38U) : border;
 
     // Subtle elevation shadow beneath panel.
@@ -316,7 +338,7 @@ void QuickLauncherRender()
     if (shadow_opacity > 0)
     {
         RenderSoftShadow(static_cast<i32>(layout.panel_x), static_cast<i32>(layout.panel_y), layout.panel_w,
-                         layout.panel_h, 24U, shadow_opacity, 0x00000000U);
+                         layout.panel_h, aero ? 28U : 24U, shadow_opacity, 0x00000000U);
     }
     else
     {
@@ -324,12 +346,12 @@ void QuickLauncherRender()
     }
 
     // Backdrop + panel outline + top specular hairline on glass themes.
-    // On Aurora glass themes use the bounded frosted-glass backdrop blur so
+    // On Aurora / Aero glass themes use the bounded frosted-glass backdrop blur so
     // windows/wallpaper behind the palette blur cleanly inside the compose shadow;
     // falls back to FramebufferBlendRoundRect when compose shadow is inactive.
     if (aurora)
     {
-        const u32 glass_argb = (234U << 24) | (glass_tint & 0x00FFFFFFU);
+        const u32 glass_argb = (static_cast<u32>(glass_a) << 24) | (glass_tint & 0x00FFFFFFU);
         FramebufferApplyBackdropBlur(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, 5U, 2U, glass_argb,
                                      panel_radius);
     }
@@ -338,11 +360,12 @@ void QuickLauncherRender()
         FillPanelShape(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, panel_radius, glass_tint, false,
                        255U);
     }
-    if (aurora && t.sheen_alpha > 0U && layout.panel_w > panel_radius * 2U + 4U)
+    if (aurora && (t.sheen_alpha > 0U || aero) && layout.panel_w > panel_radius * 2U + 4U)
     {
         const u32 sheen_x = layout.panel_x + panel_radius;
         const u32 sheen_w = layout.panel_w - panel_radius * 2U;
-        const u32 sheen_argb = (static_cast<u32>(t.sheen_alpha) << 24) | 0x00FFFFFFU;
+        const u8 sheen_a = aero ? (light_mode ? 0xF2U : 0x47U) : t.sheen_alpha;
+        const u32 sheen_argb = (static_cast<u32>(sheen_a) << 24) | 0x00FFFFFFU;
         FramebufferBlendRoundRect(sheen_x, layout.panel_y + 1U, sheen_w, 1U, 0U, sheen_argb);
     }
     DrawPanelOutline(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, panel_radius, border);
@@ -384,7 +407,7 @@ void QuickLauncherRender()
     if (query[0] == '\0')
     {
         DrawClippedText(ChromeTextRole::Body, text_x, text_y, avail_query_w,
-                        "Type to search apps, windows, or actions...", muted_ink, well_bg_resolved);
+                        "Type app, /duetfs path, >cmd, or math (e.g. 2+3*4)...", muted_ink, well_bg_resolved);
         if (text_x + 2U <= query_right)
         {
             FramebufferFillRect(text_x, layout.input_y + 7U, 2U, layout.input_h - 14U, accent);
@@ -464,15 +487,27 @@ void QuickLauncherRender()
                 row_bg = BlendOver(resolved_bg, ink, 0x1EU);
             }
 
-            // Category pill badge (`WIN` / `APP` / `CMD`).
+            // Category pill badge (`WIN` / `APP` / `PATH` / `CMD` / `CALC`).
             const u32 pill_x = layout.list_x + 10U;
             const u32 pill_y = ry + 8U;
-            const u32 pill_w = 34U;
+            const u32 pill_w = 38U;
             const u32 pill_h = layout.row_h - 16U;
             u32 pill_tint = accent;
             if (it->kind == QuickLaunchKind::Window)
             {
                 pill_tint = it->window_minimized ? peer : accent;
+            }
+            else if (it->kind == QuickLaunchKind::Path)
+            {
+                pill_tint = light_mode ? 0x000284C7U : 0x0038BDF8U;
+            }
+            else if (it->kind == QuickLaunchKind::ShellCmd)
+            {
+                pill_tint = ShellAbiAccentColor(ShellAbiKind::Elf, light_mode) & 0x00FFFFFFU;
+            }
+            else if (it->kind == QuickLaunchKind::MathResult)
+            {
+                pill_tint = ShellAbiAccentColor(ShellAbiKind::Pe64, light_mode) & 0x00FFFFFFU;
             }
             else if (it->kind == QuickLaunchKind::Action)
             {

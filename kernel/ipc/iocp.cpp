@@ -1,8 +1,10 @@
 #include "ipc/iocp.h"
 
 #include "core/panic.h"
+#include "ipc/handle_table.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "sync/spinlock.h"
 
 namespace duetos::ipc
 {
@@ -11,6 +13,27 @@ namespace
 {
 
 constexpr u64 kMaxRelativeWaitTicks = (~u64{0}) >> 1;
+
+// Global extended-ring budget (see iocp.h). Leaf spinlock: nothing else is
+// acquired while it is held.
+constinit IocpRingLedger g_ring_ledger = {};
+constinit sync::SpinLock g_ring_ledger_lock = {};
+
+bool RingBudgetTryCharge(u32 entries)
+{
+    if (entries == 0)
+        return true;
+    sync::SpinLockGuard guard(g_ring_ledger_lock);
+    return g_ring_ledger.TryCharge(entries, kIocpGlobalRingBudget);
+}
+
+void RingBudgetUncharge(u32 entries)
+{
+    if (entries == 0)
+        return;
+    sync::SpinLockGuard guard(g_ring_ledger_lock);
+    g_ring_ledger.Uncharge(entries);
+}
 
 u64 RelativeDeadlineFromNow(u64 now, u64 ticks)
 {
@@ -31,6 +54,13 @@ void Zero(IocpCompletion* c)
     c->ntstatus = 0;
     for (u32 i = 0; i < sizeof(c->_pad); ++i)
         c->_pad[i] = 0;
+}
+
+// Ring storage matching IocpEffectiveCapacity: the heap ring only when
+// the effective capacity actually exceeds the inline array.
+IocpCompletion* RingOf(IocpPort* port)
+{
+    return (IocpEffectiveCapacity(port) > IocpPort::kCapacity) ? port->ext_slots : port->slots;
 }
 
 } // namespace
@@ -57,6 +87,10 @@ void IocpInit(IocpPort* port)
     port->not_empty = sched::Condvar{};
     for (u32 i = 0; i < IocpPort::kCapacity; ++i)
         Zero(&port->slots[i]);
+    // A stack-local re-init never owns a heap ring.
+    port->ext_slots = nullptr;
+    port->capacity = IocpPort::kCapacity;
+    port->full_rejects = 0;
     port->head = 0;
     port->tail = 0;
     port->count = 0;
@@ -66,27 +100,39 @@ void IocpInit(IocpPort* port)
 
 bool IocpTryPost(IocpPort* port, const IocpCompletion& c)
 {
+    return IocpPost(port, c) == IocpPostResult::Posted;
+}
+
+IocpPostResult IocpPost(IocpPort* port, const IocpCompletion& c)
+{
     if (port == nullptr)
-        return false;
+        return IocpPostResult::Invalid;
     sched::MutexLock(&port->inner);
-    if (port->closed || port->count >= IocpPort::kCapacity)
+    const u32 cap = IocpEffectiveCapacity(port);
+    IocpCompletion* ring = RingOf(port);
+    if (port->closed)
     {
         sched::MutexUnlock(&port->inner);
-        return false;
+        return IocpPostResult::Closed;
+    }
+    if (port->count >= cap)
+    {
+        ++port->full_rejects;
+        sched::MutexUnlock(&port->inner);
+        return IocpPostResult::Full;
     }
     // Ring-buffer index invariant. `head < kCapacity` should hold by
     // the modulo-update below, but a wild store between cycles would
     // let `slots[head]` write past the slot array. KASSERT catches
     // the corruption at the source rather than letting a torn IOCP
     // completion poison every GetQueuedCompletionStatus caller after.
-    KASSERT_WITH_VALUE(port->head < IocpPort::kCapacity, "ipc/iocp", "try-post: head oob",
-                       static_cast<u64>(port->head));
-    port->slots[port->head] = c;
-    port->head = (port->head + 1) % IocpPort::kCapacity;
+    KASSERT_WITH_VALUE(port->head < cap, "ipc/iocp", "try-post: head oob", static_cast<u64>(port->head));
+    ring[port->head] = c;
+    port->head = (port->head + 1) % cap;
     ++port->count;
     sched::CondvarSignal(&port->not_empty);
     sched::MutexUnlock(&port->inner);
-    return true;
+    return IocpPostResult::Posted;
 }
 
 bool IocpTryPop(IocpPort* port, IocpCompletion* out)
@@ -94,20 +140,48 @@ bool IocpTryPop(IocpPort* port, IocpCompletion* out)
     if (port == nullptr || out == nullptr)
         return false;
     sched::MutexLock(&port->inner);
-    if (port->count == 0)
+    if (port->closed || port->count == 0)
     {
         sched::MutexUnlock(&port->inner);
         return false;
     }
-    KASSERT_WITH_VALUE(port->tail < IocpPort::kCapacity, "ipc/iocp", "try-pop: tail oob", static_cast<u64>(port->tail));
-    KASSERT_WITH_VALUE(port->count <= IocpPort::kCapacity, "ipc/iocp", "try-pop: count > capacity",
-                       static_cast<u64>(port->count));
-    *out = port->slots[port->tail];
-    Zero(&port->slots[port->tail]);
-    port->tail = (port->tail + 1) % IocpPort::kCapacity;
+    const u32 cap = IocpEffectiveCapacity(port);
+    IocpCompletion* ring = RingOf(port);
+    KASSERT_WITH_VALUE(port->tail < cap, "ipc/iocp", "try-pop: tail oob", static_cast<u64>(port->tail));
+    KASSERT_WITH_VALUE(port->count <= cap, "ipc/iocp", "try-pop: count > capacity", static_cast<u64>(port->count));
+    *out = ring[port->tail];
+    Zero(&ring[port->tail]);
+    port->tail = (port->tail + 1) % cap;
     --port->count;
     sched::MutexUnlock(&port->inner);
     return true;
+}
+
+u32 IocpTryDequeueBatch(IocpPort* port, IocpCompletion* out, u32 max_count)
+{
+    if (port == nullptr || out == nullptr || max_count == 0)
+        return 0;
+    sched::MutexLock(&port->inner);
+    if (port->closed || port->count == 0)
+    {
+        sched::MutexUnlock(&port->inner);
+        return 0;
+    }
+    const u32 to_pop = (max_count < port->count) ? max_count : port->count;
+    const u32 cap = IocpEffectiveCapacity(port);
+    IocpCompletion* ring = RingOf(port);
+    for (u32 i = 0; i < to_pop; ++i)
+    {
+        KASSERT_WITH_VALUE(port->tail < cap, "ipc/iocp", "try-dequeue-batch: tail oob", static_cast<u64>(port->tail));
+        KASSERT_WITH_VALUE(port->count <= cap, "ipc/iocp", "try-dequeue-batch: count > capacity",
+                           static_cast<u64>(port->count));
+        out[i] = ring[port->tail];
+        Zero(&ring[port->tail]);
+        port->tail = (port->tail + 1) % cap;
+        --port->count;
+    }
+    sched::MutexUnlock(&port->inner);
+    return to_pop;
 }
 
 IocpWaitResult IocpWait(IocpPort* port, IocpCompletion* out, u64 timeout_ticks)
@@ -171,10 +245,12 @@ IocpWaitResult IocpWait(IocpPort* port, IocpCompletion* out, u64 timeout_ticks)
         return IocpWaitResult::Closed;
     }
     KASSERT(port->count > 0, "ipc/iocp", "wait: missing completion after wake");
-    KASSERT_WITH_VALUE(port->tail < IocpPort::kCapacity, "ipc/iocp", "wait: tail oob", static_cast<u64>(port->tail));
-    *out = port->slots[port->tail];
-    Zero(&port->slots[port->tail]);
-    port->tail = (port->tail + 1) % IocpPort::kCapacity;
+    const u32 cap = IocpEffectiveCapacity(port);
+    IocpCompletion* ring = RingOf(port);
+    KASSERT_WITH_VALUE(port->tail < cap, "ipc/iocp", "wait: tail oob", static_cast<u64>(port->tail));
+    *out = ring[port->tail];
+    Zero(&ring[port->tail]);
+    port->tail = (port->tail + 1) % cap;
     --port->count;
     sched::MutexUnlock(&port->inner);
     return IocpWaitResult::Dequeued;
@@ -186,16 +262,19 @@ void IocpClose(IocpPort* port)
         return;
     sched::MutexLock(&port->inner);
     port->closed = true;
-    // Wake every blocked consumer so they observe `closed` and
-    // return false. Broadcast (not Signal) — multiple callers
-    // may be parked.
-    sched::CondvarBroadcast(&port->not_empty);
-    for (u32 i = 0; i < IocpPort::kCapacity; ++i)
-        Zero(&port->slots[i]);
+    {
+        const u32 cap = IocpEffectiveCapacity(port);
+        IocpCompletion* ring = RingOf(port);
+        for (u32 i = 0; i < cap; ++i)
+            Zero(&ring[i]);
+    }
     port->head = 0;
     port->tail = 0;
     port->count = 0;
     port->association_count = 0;
+    // Wake every blocked consumer AFTER draining state under the lock so
+    // multiple parked waiters all observe `closed == true` and `count == 0`.
+    sched::CondvarBroadcast(&port->not_empty);
     sched::MutexUnlock(&port->inner);
 }
 
@@ -209,9 +288,22 @@ void IocpDestroy(KObject* obj)
     // standard handle-table round-trip shape (see kobject.h).
     auto* port = reinterpret_cast<IocpPort*>(obj);
     IocpClose(port);
+    if (port->ext_slots != nullptr)
+    {
+        ::duetos::mm::KFree(port->ext_slots);
+        port->ext_slots = nullptr;
+        // Return exactly what IocpCreateWithCapacity charged.
+        RingBudgetUncharge(IocpRingChargeFor(port->capacity));
+    }
     ::duetos::mm::KFree(port);
 }
 } // namespace
+
+u64 IocpRingChargedTotal()
+{
+    sync::SpinLockGuard guard(g_ring_ledger_lock);
+    return g_ring_ledger.charged;
+}
 
 ::duetos::core::Result<IocpPort*> IocpCreate()
 {
@@ -224,6 +316,42 @@ void IocpDestroy(KObject* obj)
     // `IocpTryPost`.
     *port = IocpPort{};
     KObjectInit(&port->base, KObjectType::Iocp, &IocpDestroy);
+    return port;
+}
+
+::duetos::core::Result<IocpPort*> IocpCreateWithCapacity(u32 capacity)
+{
+    if (capacity > IocpPort::kMaxCapacity)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    IocpCompletion* ext = nullptr;
+    const u32 charge = IocpRingChargeFor(capacity);
+    if (capacity > IocpPort::kCapacity)
+    {
+        if (!RingBudgetTryCharge(charge))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        ext = static_cast<IocpCompletion*>(::duetos::mm::KMalloc(sizeof(IocpCompletion) * capacity));
+        if (ext == nullptr)
+        {
+            RingBudgetUncharge(charge);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        }
+        for (u32 i = 0; i < capacity; ++i)
+            Zero(&ext[i]);
+    }
+    auto port_r = IocpCreate();
+    if (!port_r.has_value())
+    {
+        if (ext != nullptr)
+        {
+            ::duetos::mm::KFree(ext);
+            RingBudgetUncharge(charge);
+        }
+        return port_r;
+    }
+    IocpPort* port = port_r.value();
+    // Not yet published to any handle table: no lock needed.
+    port->ext_slots = ext;
+    port->capacity = (capacity == 0) ? IocpPort::kCapacity : capacity;
     return port;
 }
 
@@ -263,6 +391,34 @@ void IocpSelfTest()
     }
     if (port.count != 0)
         ::duetos::core::Panic("ipc/iocp", "self-test: count != 0 after drain");
+
+    // Batch dequeue preserves FIFO order across partial and tail drains, and
+    // handles wrap-around + invalid args cleanly.
+    IocpCompletion batch_out[4] = {};
+    if (IocpTryDequeueBatch(nullptr, batch_out, 4) != 0 || IocpTryDequeueBatch(&port, nullptr, 4) != 0 ||
+        IocpTryDequeueBatch(&port, batch_out, 0) != 0 || IocpTryDequeueBatch(&port, batch_out, 4) != 0)
+    {
+        ::duetos::core::Panic("ipc/iocp", "self-test: batch dequeue empty/invalid returned non-zero");
+    }
+    for (u32 i = 0; i < 5; ++i)
+    {
+        IocpCompletion c = {};
+        c.overlapped_user_va = 0x5000ULL + i;
+        c.completion_key = 0x20 + i;
+        c.bytes_transferred = 200 + i;
+        if (!IocpTryPost(&port, c))
+            ::duetos::core::Panic("ipc/iocp", "self-test: try-post failed before batch dequeue");
+    }
+    if (IocpTryDequeueBatch(&port, batch_out, 3) != 3 || batch_out[0].completion_key != 0x20 ||
+        batch_out[1].completion_key != 0x21 || batch_out[2].completion_key != 0x22)
+    {
+        ::duetos::core::Panic("ipc/iocp", "self-test: batch dequeue first chunk mismatch");
+    }
+    if (IocpTryDequeueBatch(&port, batch_out, 4) != 2 || batch_out[0].completion_key != 0x23 ||
+        batch_out[1].completion_key != 0x24 || port.count != 0)
+    {
+        ::duetos::core::Panic("ipc/iocp", "self-test: batch dequeue tail chunk mismatch");
+    }
 
     // Fill to capacity, verify overflow returns false.
     for (u32 i = 0; i < IocpPort::kCapacity; ++i)
@@ -404,6 +560,78 @@ void IocpSelfTest()
         ::duetos::core::Panic("ipc/iocp", "self-test: heap port post/wait round-trip corrupted the completion");
     KObjectRelease(&heap->base);
     // heap is now freed — must not be touched again.
+
+    // Duplicated-handle close refcounting: closing alias #1 keeps the port
+    // open while alias #2 remains live; closing alias #2 drops handle_count
+    // to 0 even while a transient lookup pin (simulating a parked IocpWait
+    // consumer) holds refcount > 1, triggering IocpClose + waking waiters.
+    {
+        auto dup_port_r = IocpCreate();
+        if (!dup_port_r.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup IocpCreate failed");
+        IocpPort* dup_port = dup_port_r.value();
+
+        HandleTable table{};
+        const u64 iocp_rights =
+            kHandleRightRead | kHandleRightWrite | kHandleRightWait | kHandleRightDuplicate | kHandleRightDestroy;
+        auto h1_r = HandleTableInsert(table, &dup_port->base, iocp_rights);
+        if (!h1_r.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup HandleTableInsert failed");
+        if (KObjectHandleCount(&dup_port->base) != 1 || KObjectRefcount(&dup_port->base) != 1)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup initial handle/refcount mismatch");
+
+        auto h2_r = HandleTableDuplicate(table, table, h1_r.value());
+        if (!h2_r.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup HandleTableDuplicate failed");
+        if (KObjectHandleCount(&dup_port->base) != 2 || KObjectRefcount(&dup_port->base) != 2)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup handle/refcount != 2 after duplicate");
+
+        // Simulate a consumer parked in IocpWait holding a transient lookup pin.
+        KObject* wait_pin = HandleTableLookupRef(table, h2_r.value(), KObjectType::Iocp, kHandleRightRead);
+        if (wait_pin != &dup_port->base)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup lookup pin failed");
+        if (KObjectHandleCount(&dup_port->base) != 2 || KObjectRefcount(&dup_port->base) != 3)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup lookup pin mutated handle_count or missed refcount");
+
+        // Close alias #1: handle_count drops 2 -> 1, port MUST stay open.
+        auto d1 = HandleTableDetach(table, h1_r.value(), KObjectType::Iocp, kHandleRightDestroy);
+        if (!d1.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup first detach failed");
+        if (KObjectHandleCount(d1.value()) != 1)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup handle_count != 1 after first close");
+        if (KObjectHandleCount(d1.value()) == 0)
+            IocpClose(dup_port);
+        KObjectRelease(d1.value());
+        if (dup_port->closed)
+            ::duetos::core::Panic("ipc/iocp", "self-test: port closed prematurely while duplicate handle alive");
+
+        IocpCompletion after_first_close = {};
+        after_first_close.completion_key = 0xD00D;
+        if (!IocpTryPost(dup_port, after_first_close))
+            ::duetos::core::Panic("ipc/iocp", "self-test: port refused post while duplicate handle alive");
+        IocpCompletion drained_dup = {};
+        if (!IocpTryPop(dup_port, &drained_dup) || drained_dup.completion_key != 0xD00D)
+            ::duetos::core::Panic("ipc/iocp", "self-test: port pop failed while duplicate handle alive");
+
+        // Close alias #2 (last handle): handle_count drops 1 -> 0 while
+        // wait_pin still keeps refcount == 2 -> IocpClose runs and wakes wait.
+        auto d2 = HandleTableDetach(table, h2_r.value(), KObjectType::Iocp, kHandleRightDestroy);
+        if (!d2.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup second detach failed");
+        if (KObjectHandleCount(d2.value()) != 0 || KObjectRefcount(d2.value()) != 2)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup final handle_count/refcount mismatch");
+        if (KObjectHandleCount(d2.value()) == 0)
+            IocpClose(dup_port);
+        KObjectRelease(d2.value());
+        if (!dup_port->closed)
+            ::duetos::core::Panic("ipc/iocp", "self-test: port did not close when last handle detached");
+        if (IocpWait(dup_port, &drained_dup, /*timeout_ticks=*/0) != IocpWaitResult::Closed)
+            ::duetos::core::Panic("ipc/iocp", "self-test: waiter did not observe Closed on last handle close");
+
+        // Drop the parked waiter's transient lookup pin -> frees dup_port.
+        KObjectRelease(wait_pin);
+        HandleTableDrain(table);
+    }
 
     KLOG_INFO("ipc/iocp", "self-test PASS");
 }

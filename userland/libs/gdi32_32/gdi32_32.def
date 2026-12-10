@@ -68,3 +68,17 @@ EXPORTS
     FillRgn
     SetViewportOrgEx
     OffsetViewportOrgEx
+    SetDCBrushColor
+    GetDCBrushColor
+    SetROP2
+    GetROP2
+    StretchDIBits
+    SetDIBitsToDevice
+    SetWindowOrgEx
+    SetWindowExtEx
+    SetViewportExtEx
+    ScaleViewportExtEx
+    SetPolyFillMode
+    GetPolyFillMode
+    GetBkMode
+    GdiDuetResetDcClip

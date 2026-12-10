@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drivers/gpu/display_connector.h"
+#include "drivers/gpu/intel_display.h"
 #include "util/types.h"
 
 /*
@@ -65,5 +67,128 @@ bool DisplayModesetAvailable();
 /// live and on screen) if the backend can't modeset, the size is
 /// out of range, or the new backing can't be allocated.
 bool DisplaySetMode(u32 width, u32 height);
+
+// ---- Connector-aware multi-monitor mode queries -------------------
+
+inline constexpr DisplayMode kDisplayStandardModes[] = {
+    {800u, 600u, "800 x 600"},
+    {1024u, 768u, "1024 x 768"},
+    {1280u, 720u, "1280 x 720"},
+    {1280u, 1024u, "1280 x 1024"},
+};
+
+inline constexpr u32 kDisplayStandardModeCount =
+    static_cast<u32>(sizeof(kDisplayStandardModes) / sizeof(kDisplayStandardModes[0]));
+
+// Pure connector-aware mode-list builder. Places the connector's EDID/CVT
+// preferred mode first (when connected), followed by standard safe modes
+// without width x height duplicates. Returns true iff `connector_idx` is
+// registered and connected.
+inline bool DisplayBuildConnectorModeList(const DisplayTopologyManager& mgr, u32 connector_idx, DisplayMode* out_modes,
+                                          u32 cap, u32* out_count)
+{
+    if (out_count == nullptr)
+        return false;
+    *out_count = 0u;
+    const DisplayConnector* conn = DisplayTopologyGetConnector(mgr, connector_idx);
+    if (conn == nullptr || conn->state != DisplayConnectionState::Connected)
+        return false;
+    if (cap == 0u || out_modes == nullptr)
+        return true;
+
+    u32 n = 0u;
+    if (conn->preferred_mode.valid && conn->preferred_mode.width > 0u && conn->preferred_mode.height > 0u && n < cap)
+    {
+        out_modes[n++] = {conn->preferred_mode.width, conn->preferred_mode.height, "preferred"};
+    }
+    for (u32 i = 0u; i < kDisplayStandardModeCount && n < cap; ++i)
+    {
+        bool dup = false;
+        for (u32 j = 0u; j < n; ++j)
+        {
+            if (out_modes[j].width == kDisplayStandardModes[i].width &&
+                out_modes[j].height == kDisplayStandardModes[i].height)
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            out_modes[n++] = kDisplayStandardModes[i];
+    }
+    *out_count = n;
+    return true;
+}
+
+/// Snapshot of the kernel display connector topology (synchronising a live
+/// virtio-gpu / firmware virtual connector if no physical heads exist yet).
+DisplayTopologySnapshot DisplayGetTopologySnapshot();
+
+/// Number of registered and currently connected display connectors.
+u32 DisplayConnectorCount();
+u32 DisplayConnectedCount();
+
+/// Active primary connector index, or `kDisplayInvalidConnector` if none.
+u32 DisplayPrimaryConnectorIndex();
+
+/// Query active and preferred timings for a connected connector.
+bool DisplayConnectorModeInfo(u32 connector_idx, DisplayConnectorTiming* out_active,
+                              DisplayConnectorTiming* out_preferred);
+
+/// Query selectable modes for `connector_idx` from the global topology.
+bool DisplayQueryConnectorModes(u32 connector_idx, DisplayMode* out_modes, u32 cap, u32* out_count);
+
+// ---- Live multi-connector hotplug, EDID sync & signal planning ----
+
+enum class DisplaySignalKind : u8
+{
+    None = 0u,
+    DisplayPort, // eDP or external DisplayPort (DPCD CR+EQ link training + M/N)
+    Hdmi,        // HDMI (TMDS clock + CTA-861 AVI InfoFrame)
+    Virtual,     // Virtual / QEMU virtio-gpu / firmware scanout
+};
+
+struct DisplayConnectorSignalPlan
+{
+    bool valid = false;
+    u32 connector_idx = kDisplayInvalidConnector;
+    DisplayConnectorKind connector_kind = DisplayConnectorKind::None;
+    DisplaySignalKind signal_kind = DisplaySignalKind::None;
+    u8 ddi_port = 0u;
+    bool edid_valid = false;
+    u64 last_hpd_ms = 0ull;
+    DisplayConnectorTiming timing{};
+
+    // Populated when `signal_kind == DisplaySignalKind::DisplayPort` (eDP / DP).
+    intel::IntelDpLinkPlan dp_plan{};
+
+    // Populated when `signal_kind == DisplaySignalKind::Hdmi`.
+    intel::IntelHdmiTmdsPlan hdmi_tmds{};
+    intel::HdmiAviInfoFrameConfig hdmi_avi_cfg{};
+    intel::HdmiAviInfoFrame hdmi_avi{};
+};
+
+/// Register a physical (or virtual) connector in `DisplayTopologyGlobal()`.
+/// Returns its connector index (0..kDisplayMaxConnectors-1) or
+/// `kDisplayInvalidConnector` if full or invalid.
+u32 DisplayRegisterPhysicalConnector(DisplayConnectorKind kind, u8 ddi_port, const char* name);
+
+/// Handle a live hotplug (HPD) connect or disconnect event for `connector_idx`.
+/// Updates `DisplayTopologyGlobal()`, applies EDID preferred timing via
+/// `DisplaySelectModeFromEdidBytes` (or CVT-RBv1 fallback), runs deterministic
+/// primary-connector failover if the active primary disconnected, and populates
+/// HDMI AVI InfoFrame / DPCD link-training signal-plan metadata on the
+/// connector. Returns true iff `connector_idx` is registered and handled.
+bool DisplayHandleHotplugEvent(u32 connector_idx, bool connected, const u8* edid_bytes, u32 edid_len, u64 now_ms);
+
+/// Query the computed signal plan for connected connector `connector_idx`:
+/// HDMI TMDS + CTA-861 AVI InfoFrame for HDMI connectors, DPCD lane-count /
+/// link-rate CR+EQ training parameters for DP/eDP connectors, or virtual
+/// scanout timing for Virtual connectors. Returns false and clears `*out` if
+/// `out == nullptr`, unregistered, or disconnected.
+bool DisplayGetConnectorSignalPlan(u32 connector_idx, DisplayConnectorSignalPlan* out);
+
+/// Reset `DisplayTopologyGlobal()` and all cached connector signal plans.
+void DisplayResetTopology(u32 debounce_ms = kDisplayDefaultHpdDebounceMs);
 
 } // namespace duetos::drivers::gpu

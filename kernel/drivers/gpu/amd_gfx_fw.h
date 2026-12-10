@@ -4,124 +4,102 @@
 #include "util/types.h"
 
 /*
- * DuetOS — AMD GFX9+ microcode-image (gfx_firmware_header_v1_0) parser.
+ * DuetOS — AMD GFX9–GFX12 microcode, PSP TOC / firmware header,
+ * DMCUB, and SDMA v4–v7 binary header parsers.
  *
- * AMD's per-engine microcode files (`vega10_pfp.bin`, `vega10_me.bin`,
- * `vega10_ce.bin`, `vega10_mec.bin`, `vega10_rlc.bin`, `vega10_sdma.bin`,
- * etc., or their Navi / Renoir equivalents) share a common header
- * structure that the amdgpu driver's `amdgpu_ucode.h` defines:
+ * AMD's per-engine microcode files share a 32-byte little-endian
+ * `common_firmware_header` documented in Linux `amdgpu_ucode.h`:
  *
  *   common_firmware_header  (32 bytes)
- *     size_bytes              u32  total header + image
- *     header_size_bytes       u32  header size only
- *     header_version_major    u16
- *     header_version_minor    u16
- *     ip_version_major        u16
- *     ip_version_minor        u16
- *     ucode_version           u32  value written to *_UCODE_ADDR at end
- *     ucode_size_bytes        u32  microcode payload size
- *     ucode_array_offset_bytes u32 offset from start of file to payload
- *     crc32                   u32  payload checksum
+ *     size_bytes                u32  total header + image
+ *     header_size_bytes         u32  header size only
+ *     header_version_major      u16
+ *     header_version_minor      u16
+ *     ip_version_major          u16
+ *     ip_version_minor          u16
+ *     ucode_version             u32
+ *     ucode_size_bytes          u32
+ *     ucode_array_offset_bytes  u32
+ *     crc32                     u32
  *
- *   gfx_firmware_header_v1_0  (44 bytes)
- *     common_firmware_header  (32 bytes embedded)
- *     ucode_feature_version   u32
- *     jt_offset               u32  jump-table dword offset inside payload
- *     jt_size                 u32  jump-table size in dwords
+ * Specialized headers built on `common_firmware_header` (plus the
+ * standalone clean-room `psp_toc` v1/v2 table):
+ *   - `gfx_firmware_header_v1_0`  (44 B): GFX9 / GFX10 legacy CP
+ *   - `gfx_firmware_header_v2_0`  (60 B): GFX11 / GFX12 RS64 CP
+ *   - `psp_firmware_header_v1_0`..`v1_3` (44..92 B) & `v2_0` (36+16N B)
+ *   - `psp_toc` v1 / v2 (`$TOC`, 16 B header + 16 B / 24 B entries)
+ *   - `dmcub_firmware_header_v1_0` (40+ B, standard 56 B): DCN DMCUB
+ *   - `sdma_firmware_header_v1_0` (48 B), `v2_0` (64 B), `v3_0` (44 B):
+ *     SDMA v4–v7 spanning GFX10, GFX11, and GFX12 (RDNA 4).
  *
- * This parser is freestanding (no heap, no kernel-only deps beyond
- * `util/types.h`) and clean-room — only the publicly-documented
- * header layout is carried over from amdgpu_ucode.h. It validates the
- * header version, the ucode_array_offset_bytes bound, and the jump-
- * table bounds. The output `AmdGfxFwParsed` carries pointers back
- * into the caller's blob (no copying, no allocation).
+ * All parsers are freestanding, zero-heap, clean-room, and perform
+ * checked 64-bit bounds/overflow validation. Returned pointers alias
+ * back into the caller's blob.
  *
- * The parser is intentionally lenient on the IP version fields — those
- * vary per ASIC and per engine and aren't useful for validation. The
- * upload code (in a follow-on slice) is the place that asserts "this
- * payload matches the expected engine".
- *
- * Scope (v0):
- *   - Validate header size + total size are consistent.
- *   - Validate ucode_array_offset_bytes and ucode_size_bytes bound
- *     the payload inside the blob.
- *   - For v1 headers (44+ bytes), validate jt_offset + jt_size fit
- *     inside the ucode payload (jump-table is dwords, payload is
- *     bytes, so the bound is `(jt_offset + jt_size) * 4 <= ucode_size`).
- *   - Expose the (data, size) view back into the blob so a follow-on
- *     upload slice can stream `ucode_size_bytes / 4` dwords into the
- *     appropriate `mmCP_*_UCODE_DATA` register pair.
- *
- * Out of scope (deferred):
- *   - Actual MMIO push to the CP. The upload sequence is documented
- *     in the wiki's GPU-Implementation-Notes — this parser is its
- *     pre-flight gate.
- *   - PSP-mediated upload (mandatory on GFX11+ where microcode is
- *     signed). The PSP ring, KGD↔PSP RPC, and the matching signed-
- *     image format land in a separate slice.
- *   - RLC SAVE/RESTORE list. The RLC microcode payload covered by
- *     this parser is enough to satisfy the CP's "RLC alive" gate;
- *     the SRLC list is a separate side-band image (RLC SAVE) that
- *     needs its own parser.
- *
- * Threading: pure function. No global state. Safe from any context
- * where the caller already holds `blob` valid for the duration.
- *
- * Subsystem isolation: this parser is freestanding. It is invoked by
- * kernel-only callers (the AMD GPU probe, the boot self-test). No
- * subsystem (Win32 / Linux ABI) reaches it directly — the FwLoad
- * cap-gate stands between every guest process and the on-disk image.
+ * Threading: pure functions. No global state.
  */
 
 namespace duetos::drivers::gpu::amd
 {
 
-inline constexpr u32 kAmdCommonFwHeaderBytes = 32;
-inline constexpr u32 kAmdGfxFwHeaderV1Bytes = 44;
+inline constexpr u32 kAmdCommonFwHeaderBytes = 32u;
+inline constexpr u32 kAmdGfxFwHeaderV1Bytes = 44u;
+inline constexpr u32 kAmdGfxFwHeaderV2Bytes = 60u;
 inline constexpr u32 kAmdMaxFwSizeBytes = 4u * 1024u * 1024u; // 4 MiB sanity cap
 
-/// Per-image parsed view. Pointers reference back into the caller's
-/// blob — no allocation, no copy. `valid == false` means the image
-/// failed validation; the bookkeeping fields below indicate which
-/// check tripped.
+// PSP Table of Contents (`psp_toc` v1/v2) constants.
+inline constexpr u32 kAmdPspTocMagic = 0x434F5424u; // "$TOC" LE
+inline constexpr u32 kAmdPspTocHeaderBytes = 16u;
+inline constexpr u32 kAmdPspTocEntryV1Bytes = 16u;
+inline constexpr u32 kAmdPspTocEntryV2Bytes = 24u;
+inline constexpr u32 kAmdPspTocMaxEntries = 64u;
+
+// PSP Firmware Header (`psp_firmware_header_v1_0`..`v2_0`) constants.
+inline constexpr u32 kAmdPspFwHeaderV1Bytes = 44u;    // 32 common + 12 legacy SOS desc
+inline constexpr u32 kAmdPspFwHeaderV1_1Bytes = 68u;  // + TOC + KDB legacy descs
+inline constexpr u32 kAmdPspFwHeaderV1_3Bytes = 92u;  // + SPL + RL legacy descs
+inline constexpr u32 kAmdPspFwHeaderV2MinBytes = 36u; // 32 common + u32 bin_count
+inline constexpr u32 kAmdPspFwBinDescBytes = 16u;
+inline constexpr u32 kAmdPspMaxBinDescs = 32u;
+
+// DMCUB and SDMA v4-v7 header size floors.
+inline constexpr u32 kAmdDmcubFwHeaderV1MinBytes = 40u; // 32 common + inst_const + bss_data (std 56)
+inline constexpr u32 kAmdSdmaFwHeaderV1Bytes = 48u;     // SDMA v4 / v5
+inline constexpr u32 kAmdSdmaFwHeaderV2Bytes = 64u;     // SDMA v5.2 / v6.0 (ctx + ctl)
+inline constexpr u32 kAmdSdmaFwHeaderV3Bytes = 44u;     // SDMA v6.x / v7.0 (GFX11.5 / GFX12)
+
+// Well-known AMD `psp_fw_type` identifiers (amdgpu_ucode.h).
+inline constexpr u32 kAmdPspFwTypeSos = 1u;
+inline constexpr u32 kAmdPspFwTypeToc = 2u;
+inline constexpr u32 kAmdPspFwTypeKdb = 3u;
+inline constexpr u32 kAmdPspFwTypeSpl = 13u;
+inline constexpr u32 kAmdPspFwTypeRl = 14u;
+
+/// Per-image parsed view for `gfx_firmware_header_v1_0` / common header.
 struct AmdGfxFwParsed
 {
-    // True iff the header validated and bounds the payload inside
-    // the blob.
     bool valid;
-
-    // True iff the header is at least 44 bytes and the v1 gfx-
-    // header fields (feature_version + jt_offset + jt_size) were
-    // populated. Some side-band images (RLC SAVE) use the common
-    // header alone — those report `is_v1_gfx_header = false` and
-    // the jt fields stay at 0.
     bool is_v1_gfx_header;
 
-    // Common-header fields.
-    u32 size_bytes;        // total file size as the header declares
-    u32 header_size_bytes; // header length
+    u32 size_bytes;
+    u32 header_size_bytes;
     u16 header_version_major;
     u16 header_version_minor;
     u16 ip_version_major;
     u16 ip_version_minor;
-    u32 ucode_version;      // final write to *_UCODE_ADDR after streaming
-    u32 ucode_size_bytes;   // microcode payload size
-    u32 ucode_array_offset; // payload offset within the blob
-    u32 crc32;              // payload checksum (declared; not verified by v0)
+    u32 ucode_version;
+    u32 ucode_size_bytes;
+    u32 ucode_array_offset;
+    u32 crc32;
 
-    // v1-only gfx-header fields.
     u32 ucode_feature_version;
-    u32 jt_offset_dwords; // jump-table base, dword offset within payload
-    u32 jt_size_dwords;   // jump-table size in dwords
+    u32 jt_offset_dwords;
+    u32 jt_size_dwords;
 
-    // Convenience: pointer to the first dword of the ucode payload
-    // and dword count. The follow-on upload code walks this directly
-    // to feed `mmCP_*_UCODE_DATA`. nullptr / 0 when `valid` is false.
     const u32* ucode;
     u32 ucode_dword_count;
 
-    // Bookkeeping for diagnostic logs / triage.
-    u32 reject_reason; // 0 = ok; non-zero codes below for each check
+    u32 reject_reason;
 };
 
 // reject_reason codes — bit per failing check so multiple
@@ -132,30 +110,148 @@ inline constexpr u32 kAmdFwRejectHeaderInconsistent = 1u << 2; // size_bytes < h
 inline constexpr u32 kAmdFwRejectUcodeOverflow = 1u << 3;      // ucode_offset + size > blob
 inline constexpr u32 kAmdFwRejectJtOverflow = 1u << 4;         // jt_offset + jt_size > ucode payload dwords
 inline constexpr u32 kAmdFwRejectOversize = 1u << 5;           // size_bytes > kAmdMaxFwSizeBytes
+inline constexpr u32 kAmdFwRejectBadMagic = 1u << 6;           // e.g. missing "$TOC"
+inline constexpr u32 kAmdFwRejectBadVersion = 1u << 7;         // unsupported header/TOC version
+inline constexpr u32 kAmdFwRejectBadEntryCount = 1u << 8;      // 0 or > max entries
+inline constexpr u32 kAmdFwRejectEntryBounds = 1u << 9;        // sub-binary / TOC entry OOB
 
-/// Parse an AMD GFX microcode image. `parsed` is populated with views
-/// into `blob`, so `blob` MUST remain valid for the lifetime of
-/// `parsed`.
-///
-/// Returns:
-///   - Ok on a structurally valid image.
-///   - Err{InvalidArgument} for null/short input.
-///   - Err{Corrupt} when a structural check fails (reject_reason
-///     populated in the output struct for diagnosis).
+/// One parsed entry from a PSP Table of Contents (`psp_toc` v1/v2).
+struct AmdPspTocEntry
+{
+    u32 fw_type;
+    u32 fw_version;
+    u32 offset_bytes;
+    u32 size_bytes;
+    u32 flags;  // v2 only (0 on v1)
+    u32 sub_id; // v2 only (0 on v1)
+    const u8* data;
+};
+
+/// Parsed view of a clean-room `psp_toc` v1/v2 container.
+struct AmdPspTocParsed
+{
+    bool valid;
+    u32 version; // 1 or 2
+    u32 entry_count;
+    u32 total_bytes;
+    AmdPspTocEntry entries[kAmdPspTocMaxEntries];
+    u32 reject_reason;
+};
+
+/// One sub-binary descriptor from `psp_firmware_header_v1_*` / `v2_0`.
+struct AmdPspBinDesc
+{
+    u32 fw_type;
+    u32 fw_version;
+    u32 offset_bytes; // relative to ucode_array_offset
+    u32 size_bytes;
+    const u8* data; // blob + ucode_array_offset + offset_bytes
+};
+
+/// Parsed view of `psp_firmware_header_v1_0`..`v1_3` or `v2_0`.
+struct AmdPspFwParsed
+{
+    bool valid;
+    u16 header_version_major;
+    u16 header_version_minor;
+    u16 ip_version_major;
+    u16 ip_version_minor;
+    u32 ucode_version;
+    u32 ucode_array_offset;
+    u32 desc_count;
+    AmdPspBinDesc descs[kAmdPspMaxBinDescs];
+    u32 reject_reason;
+};
+
+/// Parsed view of `dmcub_firmware_header_v1_0` (DCN display controller).
+struct AmdDmcubFwParsed
+{
+    bool valid;
+    u16 header_version_major;
+    u16 header_version_minor;
+    u16 ip_version_major;
+    u16 ip_version_minor;
+    u32 ucode_version;
+    u32 inst_const_bytes;
+    u32 bss_data_bytes;
+    u32 ucode_array_offset;
+    u32 ucode_size_bytes;
+    const u8* inst_const_data;
+    const u8* bss_data; // nullptr when bss_data_bytes == 0
+    u32 reject_reason;
+};
+
+/// Parsed view of `sdma_firmware_header_v1_0` / `v2_0` / `v3_0`
+/// covering SDMA v4, v5, v6, and v7 (GFX10..GFX12).
+struct AmdSdmaFwParsed
+{
+    bool valid;
+    u16 header_version_major; // 1, 2, or 3
+    u16 header_version_minor;
+    u16 ip_version_major;
+    u16 ip_version_minor;
+    u32 ucode_version;
+    u32 ucode_feature_version;
+    u32 ucode_change_version; // v1 only
+
+    const u8* ctx_ucode; // primary (v1/v3) or context (v2) ucode stream
+    u32 ctx_ucode_bytes;
+    u32 ctx_jt_offset_dwords;
+    u32 ctx_jt_size_dwords;
+
+    const u8* ctl_ucode; // control ucode stream (v2 only; nullptr on v1/v3)
+    u32 ctl_ucode_bytes;
+    u32 ctl_jt_offset_dwords;
+    u32 ctl_jt_size_dwords;
+
+    u32 reject_reason;
+};
+
+/// Parsed view of `gfx_firmware_header_v2_0` (GFX11 / GFX12 RS64 CP).
+struct AmdGfxFwV2Parsed
+{
+    bool valid;
+    u16 header_version_major;
+    u16 header_version_minor;
+    u16 ip_version_major;
+    u16 ip_version_minor;
+    u32 ucode_version;
+    u32 ucode_feature_version;
+    u32 ucode_offset_bytes;
+    u32 ucode_size_bytes;
+    u32 data_offset_bytes;
+    u32 data_size_bytes;
+    u64 ucode_start_addr;
+    const u8* ucode_data;
+    const u8* data_section; // nullptr when data_size_bytes == 0
+    u32 reject_reason;
+};
+
+/// Parse an AMD GFX microcode image (`common_firmware_header` + optional
+/// `gfx_firmware_header_v1_0`). Existing caller contract unchanged.
 ::duetos::core::Result<void> AmdGfxFwParse(const u8* blob, u32 blob_size, AmdGfxFwParsed* parsed);
 
-/// Pretty-print a 1-line summary to the kernel serial log. Used by
-/// `amd::Probe` to record which images an operator has installed.
-/// No-op when `parsed.valid == false` (the caller logged the
-/// reject_reason via the Result path).
+/// Parse a clean-room AMD PSP Table of Contents (`psp_toc` v1/v2).
+::duetos::core::Result<void> AmdPspTocParse(const u8* blob, u32 blob_size, AmdPspTocParsed* parsed);
+
+/// Parse an AMD `psp_firmware_header_v1_0`..`v1_3` or `v2_0` container.
+::duetos::core::Result<void> AmdPspFwHeaderParse(const u8* blob, u32 blob_size, AmdPspFwParsed* parsed);
+
+/// Parse an AMD `dmcub_firmware_header_v1_0` DCN DMCUB firmware image.
+::duetos::core::Result<void> AmdDmcubFwParse(const u8* blob, u32 blob_size, AmdDmcubFwParsed* parsed);
+
+/// Parse an AMD `sdma_firmware_header_v1_0`, `v2_0`, or `v3_0` image
+/// (covering SDMA v4–v7 across GFX10, GFX11, and GFX12).
+::duetos::core::Result<void> AmdSdmaFwParse(const u8* blob, u32 blob_size, AmdSdmaFwParsed* parsed);
+
+/// Parse an AMD `gfx_firmware_header_v2_0` RS64 CP image (GFX11/GFX12).
+::duetos::core::Result<void> AmdGfxFwV2Parse(const u8* blob, u32 blob_size, AmdGfxFwV2Parsed* parsed);
+
+/// Pretty-print a 1-line summary to the kernel serial log.
 void AmdGfxFwLog(const char* basename, const AmdGfxFwParsed& parsed);
 
-/// Boot-time self-test. Constructs a synthetic image in a static
-/// buffer and asserts the parser pulls the expected fields out.
-/// Tests the happy path (valid v1 image), the short-blob path, the
-/// header-inconsistent path, the ucode-overflow path, and the
-/// jt-overflow path. Emits `[gpu/amd-fw] selftest PASS` on success
-/// and FAILs with a probe fire + KLOG_WARN sentinel on regression.
+/// Boot-time self-test covering legacy GFX v1 + PSP TOC + PSP header +
+/// DMCUB + SDMA v4–v7 + GFX12 RS64 v2 parsers and reject paths.
 void AmdGfxFwSelfTest();
 
 } // namespace duetos::drivers::gpu::amd

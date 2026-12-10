@@ -19,7 +19,15 @@ namespace duetos::apps::browser::priv
 // SHA-256 of the server-leaf SubjectPublicKeyInfo (the SPKI pin).
 struct SpkiPin
 {
-    duetos::u8 sha256[32];
+    duetos::u8 sha256[32] = {};
+};
+
+inline constexpr duetos::u32 kMaxSpkiPins = 4;
+
+struct SpkiPinSet
+{
+    SpkiPin pins[kMaxSpkiPins] = {};
+    duetos::u32 count = 0;
 };
 
 struct OriginCheck
@@ -29,12 +37,29 @@ struct OriginCheck
     const char* path;        // e.g. "/code/abc"
     bool reachedViaRedirect; // true if any 3xx / client redirect was observed
     const SpkiPin* leafPin;  // server-leaf SPKI hash (null => fail closed)
+    duetos::u16 port = 443;  // TCP port — must be 443 for canonical HTTPS origin
 };
 
-// Constant-time compare of `leaf` against the build-embedded claude.ai pin.
+// Constant-time checks rejecting all-zero or repeating placeholder pins.
+bool SpkiPinIsAllZero(const SpkiPin& pin);
+bool SpkiPinIsPlaceholder(const SpkiPin& pin);
+
+// Configure trusted SHA-256 SPKI pins (primary + rotation backup pins).
+// Rejects all-zero / placeholder pins and fails closed when no pin is set.
+bool SpkiPinConfigure(const SpkiPin& pin);
+bool SpkiPinConfigureHex(const char* hex64);
+void SpkiPinClearAll();
+duetos::u32 SpkiPinCount();
+
+// Constant-time compare of `leaf` against an explicit pin set or the active
+// configured pin set. Always fails closed if the set is empty or `leaf` is a
+// placeholder/all-zero pin.
+bool LeafPinMatchesSet(const SpkiPin& leaf, const SpkiPinSet& set);
 bool LeafPinMatches(const SpkiPin& leaf);
 
-// The full predicate (all conditions ANDed).
+// The full predicate (all conditions ANDed) against an explicit pin set or the
+// globally configured pin set.
+bool IsPrivilegedOriginWithPins(const OriginCheck& c, const SpkiPinSet& set);
 bool IsPrivilegedOrigin(const OriginCheck& c);
 
 void OriginPredicateSelfTest();

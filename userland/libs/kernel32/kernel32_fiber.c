@@ -14,6 +14,7 @@
  *   SYS_FIBER_CREATE  = 217  rdi=start, rsi=data, rdx=stack_size -> rax=addr
  *   SYS_FIBER_SWITCH  = 218  rdi=target_fiber_addr   -> void (trap frame swap)
  *   SYS_FIBER_DELETE  = 219  rdi=fiber_addr          -> rax=0 ok, -1 fail
+ *                            rdi=~0 (revert sentinel) = ConvertFiberToThread
  *   SYS_FLS_ALLOC     = 220  rdi=cleanup_cb          -> rax=slot (-1=fail)
  *   SYS_FLS_FREE      = 221  rdi=slot                -> rax=0 ok, -1 fail
  *   SYS_FLS_GET       = 222  rdi=slot                -> rax=value
@@ -70,6 +71,15 @@ static void k32_fiber_record_create(unsigned long long addr, void* lpParameter, 
         st->active_fiber = addr;
 }
 
+/* The user-mode mirror of the kernel's Task::active_fiber: non-zero
+ * (slot+1) exactly while the thread runs as a fiber. ConvertThreadTo-
+ * Fiber[Ex] sets it, SwitchToFiber moves it, ConvertFiberToThread
+ * clears it; DeleteFiber never touches the running fiber's entry. */
+static int k32_thread_is_fiber(const K32FiberThreadState* st)
+{
+    return st != (const K32FiberThreadState*)0 && st->active_fiber != 0;
+}
+
 /* ------------------------------------------------------------------
  * Fiber conversion
  * ------------------------------------------------------------------ */
@@ -110,13 +120,128 @@ __declspec(dllexport) void* ConvertThreadToFiberEx(void* lpParameter, DWORD dwFl
 
 /*
  * ConvertFiberToThread — revert a fiber back to a plain thread.
- * STUB: always returns TRUE. The kernel's fiber slot 0 stays
- * allocated (harmless — it just means IsThreadAFiber() keeps
- * returning TRUE after this call).
+ *
+ * Win32 contract: frees the CURRENT fiber's state (the one
+ * ConvertThreadToFiber / SwitchToFiber made active) and leaves the
+ * thread running as a plain thread. Other fibers created with
+ * CreateFiber stay valid until DeleteFiber. Calling it on a thread
+ * that is not a fiber fails with ERROR_ALREADY_THREAD.
+ *
+ * Kernel side rides SYS_FIBER_DELETE with the all-ones revert
+ * sentinel (kFiberRevertSentinel in fiber_syscall.h) — the 1-arg ABI
+ * is unchanged and DeleteFiber(NULL) still fails.
  */
+#define K32_ERROR_ALREADY_THREAD 1281u
+#define K32_FIBER_REVERT_SENTINEL (~0ULL)
+
+#define K32_FLS_DRAIN_FIBER_BASE 0x1000ULL
+#define K32_FLS_DRAIN_ACTIVE_FIBER (~1ULL)
+#define K32_FLS_DRAIN_CURRENT_THREAD (~0ULL)
+#define K32_FLS_MAX_DRAIN_PAIRS 64u
+
+typedef void (*PFLS_CALLBACK_FUNCTION)(void*);
+
+typedef struct
+{
+    unsigned long long callback_va;
+    unsigned long long value;
+} K32FlsCallbackPair;
+
+/* Drain (callback_va, value) pairs from the kernel via SYS_FLS_FREE (221) and
+ * invoke each non-null callback in ring 3 with its non-null lpFlsData.
+ * Loops for BOTH drain-only selectors (fiber/thread teardown) AND FlsFree(slot)
+ * while the kernel returns a full batch (`rv == K32_FLS_MAX_DRAIN_PAIRS`),
+ * because `DoFlsFree` keeps the FLS slot live until all tasks/fibers have been
+ * drained and frees it only on the final partial/zero batch (`rv < cap`).
+ * Bounded at 64 rounds (4096 callbacks) for safety. Returns total drained count
+ * (>= 0 on success, < 0 on failure). */
+static long long k32_fls_drain_and_invoke(unsigned long long selector)
+{
+    K32FlsCallbackPair pairs[K32_FLS_MAX_DRAIN_PAIRS];
+    long long total = 0;
+
+    for (unsigned int round = 0; round < 64u; ++round)
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)selector),
+                           "S"((long long)(UINT_PTR)pairs), "d"((long long)K32_FLS_MAX_DRAIN_PAIRS)
+                         : "memory");
+        if (rv < 0)
+            return (round == 0u) ? rv : total;
+        if (rv == 0)
+            return total;
+        unsigned long long count = (unsigned long long)rv;
+        if (count > K32_FLS_MAX_DRAIN_PAIRS)
+            count = K32_FLS_MAX_DRAIN_PAIRS;
+        for (unsigned long long i = 0; i < count; ++i)
+        {
+            if (pairs[i].callback_va != 0 && pairs[i].value != 0)
+            {
+                PFLS_CALLBACK_FUNCTION cb = (PFLS_CALLBACK_FUNCTION)(UINT_PTR)pairs[i].callback_va;
+                cb((void*)(UINT_PTR)pairs[i].value);
+            }
+        }
+        total += (long long)count;
+        if (rv < (long long)K32_FLS_MAX_DRAIN_PAIRS)
+            break;
+    }
+    return total;
+}
+
+/* Internal cross-TU hook called by kernel32_sync.c::ExitThread before issuing
+ * SYS_EXIT so plain-thread and fiber FLS callbacks execute on thread exit. */
+void kernel32_fls_drain_current_thread(void)
+{
+    (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_CURRENT_THREAD);
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    if (st != (K32FiberThreadState*)0)
+    {
+        st->active_fiber = 0;
+        st->live_mask = 0;
+        for (unsigned int i = 0; i < K32_FIBER_CAP; ++i)
+            st->fiber_data[i] = (void*)0;
+        __atomic_store_n(&st->tid, 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
 __declspec(dllexport) BOOL ConvertFiberToThread(void)
 {
-    // STUB: real implementation would clear fiber state
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    if (!k32_thread_is_fiber(st))
+    {
+        SetLastError(K32_ERROR_ALREADY_THREAD);
+        return 0;
+    }
+    /* Run FLS cleanup callbacks for the active fiber before reverting it. */
+    (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_ACTIVE_FIBER);
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)219) /* SYS_FIBER_DELETE */, "D"((long long)K32_FIBER_REVERT_SENTINEL)
+                     : "memory");
+    /* Clear live_mask / fiber_data ONLY when the kernel actually reverted
+     * the running fiber (rv == 0); on rv != 0 the kernel rejected the revert
+     * (thread was not a fiber), so drop only the stale active_fiber bit
+     * without erasing any surviving fiber slot. */
+    if (rv == 0)
+    {
+        const unsigned long long active = st->active_fiber;
+        if (active >= 1 && active <= K32_FIBER_CAP)
+        {
+            st->live_mask &= ~(1u << (active - 1u));
+            st->fiber_data[active - 1u] = (void*)0;
+        }
+    }
+    st->active_fiber = 0;
+    if (st->live_mask == 0)
+        __atomic_store_n(&st->tid, 0ULL, __ATOMIC_RELEASE); /* release the per-thread slot */
+    if (rv != 0)
+    {
+        SetLastError(K32_ERROR_ALREADY_THREAD);
+        return 0;
+    }
     return 1;
 }
 
@@ -172,7 +297,8 @@ __declspec(dllexport) void SwitchToFiber(void* lpFiber)
 {
     const unsigned long long target = (unsigned long long)lpFiber;
     K32FiberThreadState* st = k32_fiber_thread_state(0);
-    if (st && target >= 1 && target <= K32_FIBER_CAP && (st->live_mask & (1u << (target - 1u))) != 0)
+    if (k32_thread_is_fiber(st) && target >= 1 && target <= K32_FIBER_CAP &&
+        (st->live_mask & (1u << (target - 1u))) != 0)
         st->active_fiber = target;
     __asm__ volatile("int $0x80"
                      :
@@ -190,11 +316,33 @@ __declspec(dllexport) void SwitchToFiber(void* lpFiber)
 __declspec(dllexport) void DeleteFiber(void* lpFiber)
 {
     const unsigned long long target = (unsigned long long)lpFiber;
+    /* Never forward the ConvertFiberToThread revert sentinel from
+     * DeleteFiber (e.g. INVALID_HANDLE_VALUE / (void*)-1), or the kernel
+     * would silently revert a live fiber and desync the mirror. */
+    if (target == K32_FIBER_REVERT_SENTINEL)
+        return;
+    /* Invoke FLS cleanup callbacks before kernel teardown:
+     * - Deleting the currently active fiber exits the thread (same as
+     *   ExitThread), so drain K32_FLS_DRAIN_CURRENT_THREAD to fire callbacks
+     *   for both the active fiber AND all dormant fibers on the exiting thread
+     *   and release the per-thread fiber-state slot.
+     * - Deleting a non-active fiber drains only that fiber slot. */
     K32FiberThreadState* st = k32_fiber_thread_state(0);
-    if (st && target >= 1 && target <= K32_FIBER_CAP && target != st->active_fiber)
+    if (st != (K32FiberThreadState*)0 && target >= 1 && target <= K32_FIBER_CAP && target == st->active_fiber)
     {
-        st->live_mask &= ~(1u << (target - 1u));
-        st->fiber_data[target - 1u] = (void*)0;
+        kernel32_fls_drain_current_thread();
+    }
+    else
+    {
+        if (target >= 1 && target <= K32_FIBER_CAP)
+            (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_FIBER_BASE + (target - 1u));
+        if (st && target >= 1 && target <= K32_FIBER_CAP)
+        {
+            st->live_mask &= ~(1u << (target - 1u));
+            st->fiber_data[target - 1u] = (void*)0;
+            if (st->active_fiber == 0 && st->live_mask == 0)
+                __atomic_store_n(&st->tid, 0ULL, __ATOMIC_RELEASE);
+        }
     }
     __asm__ volatile("int $0x80" : : "a"((long long)219) /* SYS_FIBER_DELETE */, "D"((long long)target) : "memory");
 }
@@ -229,55 +377,23 @@ __declspec(dllexport) void* GetFiberData(void)
 }
 
 /*
- * IsThreadAFiber — returns TRUE if the calling thread has been
- * converted to a fiber (ConvertThreadToFiber was called).
+ * IsThreadAFiber — TRUE iff the calling thread is currently running
+ * as a fiber (ConvertThreadToFiber succeeded and ConvertFiberToThread
+ * has not reverted it since).
  *
- * We probe by attempting ConvertThreadToFiber(0). If it returns
- * non-zero, we were already a fiber (the kernel returns the
- * existing address without re-converting). If it returns 0 and
- * the thread wasn't a fiber, it would succeed — but that would
- * be a side effect. Instead, we need a read-only probe.
- *
- * For v0, we use a simple heuristic: attempt to read FLS slot 0
- * via the fiber path. If the kernel reports "not a fiber" by
- * falling back to TLS, we infer FALSE.
- *
- * Actually the cleanest approach: SYS_FIBER_CONVERT returns 0
- * on "already fiber or table full". If it returns non-zero, we
- * just accidentally converted. So this is wrong.
- *
- * Better: use SYS_FLS_GET for slot 0 — if FLS is per-fiber,
- * it works. But that doesn't tell us if we're a fiber.
- *
- * Simplest correct v0: always return FALSE before
- * ConvertThreadToFiber, TRUE after. The kernel's
- * CurrentTaskIsFiber() is the authority. We need a way to
- * query it. Let's reuse SYS_FIBER_DELETE with addr=0 as a
- * probe — it would fail with -1 for both cases. That's not
- * distinctive.
- *
- * We'll check if SYS_FIBER_SWITCH with target=0 (invalid)
- * exhibits different behavior... no, it just returns silently.
- *
- * For a clean solution without adding a new syscall:
- * SYS_FIBER_CONVERT converts if not already a fiber.
- * SYS_FIBER_CONVERT when already a fiber returns 0 (fail).
- * We can't distinguish "already fiber" from "table full."
- *
- * STUB: Return FALSE. The smoke test will use its own tracking.
- * Real Windows reads NtCurrentTeb()->SameTebFlags bit 2.
+ * Real Windows reads NtCurrentTeb()->SameTebFlags bit 2. DuetOS reads
+ * the per-thread user-mode mirror kept in lock-step with the kernel's
+ * Task::active_fiber by every fiber entry point in this file, so the
+ * query is read-only — no syscall, no conversion side effect.
  */
 __declspec(dllexport) BOOL IsThreadAFiber(void)
 {
-    // STUB: no read-only fiber-status query syscall in v0
-    return 0;
+    return k32_thread_is_fiber(k32_fiber_thread_state(0)) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------
  * Fiber-Local Storage (FLS)
  * ------------------------------------------------------------------ */
-
-typedef void (*PFLS_CALLBACK_FUNCTION)(void*);
 
 /*
  * FlsAlloc — allocate a FLS slot with an optional cleanup callback.
@@ -296,17 +412,14 @@ __declspec(dllexport) DWORD FlsAlloc(PFLS_CALLBACK_FUNCTION lpCallback)
 }
 
 /*
- * FlsFree — free a previously allocated FLS slot.
- * Returns TRUE on success, FALSE on failure.
+ * FlsFree — free a previously allocated FLS slot and invoke its
+ * PFLS_CALLBACK_FUNCTION for every non-null value drained across the
+ * process's fibers and threads. Returns TRUE on success, FALSE on failure.
  */
 __declspec(dllexport) BOOL FlsFree(DWORD dwFlsIndex)
 {
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)(unsigned long long)dwFlsIndex)
-                     : "memory");
-    return (rv == 0) ? 1 : 0;
+    const long long rv = k32_fls_drain_and_invoke((unsigned long long)dwFlsIndex);
+    return (rv >= 0) ? 1 : 0;
 }
 
 /*

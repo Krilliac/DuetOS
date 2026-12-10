@@ -82,8 +82,9 @@ struct GpuInfo
 };
 
 /// Discover every display-class PCI device, map each one's primary
-/// MMIO BAR, and log the result. Idempotent — early-returns until
-/// `GpuShutdown` clears the live flag.
+/// MMIO BAR (bounded against giant >4 GiB VRAM BARs), and log the
+/// result. Idempotent — early-returns until `GpuShutdown` clears the
+/// live flag.
 void GpuInit();
 
 /// Drop every GPU record + clear the live flag so the next
@@ -96,6 +97,143 @@ u64 GpuCount();
 
 /// Accessor for a discovered GPU record. Panics if `index >= GpuCount()`.
 const GpuInfo& Gpu(u64 index);
+
+/// Toggle hardware safe mode (`nomodeset` / `hw-safe=1` boot cmdline).
+/// When enabled, `GpuInit` still performs PCI discovery and family
+/// classification while disabling ALL vendor GPU Bringup calls
+/// (`intel::Bringup`, `amd::Bringup`, `VbeSelfTest`, and
+/// `VirtioGpuBringUp`), leaving UEFI GOP / framebuffer discovery intact.
+void SetSafeMode(bool enabled);
+
+/// True iff GPU hardware safe mode is active.
+bool IsSafeMode();
+
+// -------------------------------------------------------------------
+// BAR0 mapping safety bounds. Modern discrete GPUs (especially AMD
+// GFX9+ with Resizable BAR) expose 4 GiB–24 GiB VRAM on BAR0, not a
+// small register file. Eagerly mapping a multi-GiB BAR0 would exhaust
+// the 512 MiB kernel MMIO arena.
+// -------------------------------------------------------------------
+inline constexpr u64 kBar0GiantThreshold = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr u64 kAmdBar0ProbeCap = 256ULL * 1024ULL;
+inline constexpr u64 kDefaultBar0MmioCap = 16ULL * 1024ULL * 1024ULL;
+
+/// Compute the bounded BAR0 MMIO map window for `GpuInit`.
+/// Returns 0 to skip eager BAR0 mapping (zero size, or giant >4 GiB
+/// BAR0, or >=4 GiB AMD VRAM BAR0). For AMD BAR0 < 4 GiB, caps at
+/// 256 KiB because registers live at BAR5. Other vendors cap at 16 MiB.
+constexpr u64 BoundedBar0MapSize(u16 vendor_id, u64 bar0_size)
+{
+    if (bar0_size == 0u)
+        return 0u;
+    if (vendor_id == kVendorAmd)
+    {
+        if (bar0_size >= kBar0GiantThreshold)
+            return 0u;
+        return (bar0_size > kAmdBar0ProbeCap) ? kAmdBar0ProbeCap : bar0_size;
+    }
+    if (bar0_size > kBar0GiantThreshold)
+        return 0u;
+    return (bar0_size > kDefaultBar0MmioCap) ? kDefaultBar0MmioCap : bar0_size;
+}
+
+// -------------------------------------------------------------------
+// AMD fail-closed ASIC generation classification.
+//
+// ONLY verified `Gfx9`, `Gfx10`, and `Gfx10_3` silicon may ever touch
+// legacy SOC15 `mmCP_RB0_*` MMIO registers in `amd::Bringup`. RDNA 3
+// (`Gfx11`), RDNA 4 (`Gfx12`, e.g. Radeon RX 9060 XT / RX 9070),
+// `PreGfx9`, and `Unknown` MUST fail closed with zero CP_RB0 writes.
+// -------------------------------------------------------------------
+enum class AmdAsicGen : u8
+{
+    PreGfx9 = 0,
+    Gfx9,
+    Gfx10,
+    Gfx10_3,
+    Gfx11,
+    Gfx12,
+    Unknown,
+};
+
+/// Pure PCI device-ID classifier for AMD GPUs (vendor 0x1002, 2016-2026).
+/// Fail-closed: any unrecognised device ID returns `AmdAsicGen::Unknown`.
+constexpr AmdAsicGen AmdClassifyAsic(u16 device_id)
+{
+    // GCN 4 / Polaris (RX 400 / 500, Polaris 10/11/12/20/22).
+    if ((device_id >= 0x67C0u && device_id <= 0x67FFu) || (device_id >= 0x6980u && device_id <= 0x699Fu) ||
+        (device_id >= 0x694Cu && device_id <= 0x694Fu))
+    {
+        return AmdAsicGen::PreGfx9;
+    }
+
+    // GFX9 / Vega (Vega 10/12/20, Raven, Picasso, Renoir, Cezanne, Barcelo).
+    if ((device_id >= 0x6860u && device_id <= 0x687Fu) || (device_id >= 0x69A0u && device_id <= 0x69AFu) ||
+        (device_id >= 0x66A0u && device_id <= 0x66AFu) || (device_id >= 0x15DDu && device_id <= 0x15DEu) ||
+        device_id == 0x15D8u || device_id == 0x15E7u || device_id == 0x1636u || device_id == 0x1638u ||
+        device_id == 0x164Cu)
+    {
+        return AmdAsicGen::Gfx9;
+    }
+
+    // RDNA 1 / GFX10 (Navi 10/12/14).
+    if ((device_id >= 0x7310u && device_id <= 0x7347u) || (device_id >= 0x7360u && device_id <= 0x7362u))
+    {
+        return AmdAsicGen::Gfx10;
+    }
+
+    // RDNA 2 / GFX10.3 (Navi 21/22/23/24, Raphael, Rembrandt, Mendocino, Van Gogh).
+    if ((device_id >= 0x73A0u && device_id <= 0x73FFu) || (device_id >= 0x7420u && device_id <= 0x743Fu) ||
+        device_id == 0x164Eu || device_id == 0x1681u || device_id == 0x1506u || device_id == 0x163Fu)
+    {
+        return AmdAsicGen::Gfx10_3;
+    }
+
+    // RDNA 3 / GFX11 / GFX11.5 (Navi 31/32/33, Phoenix, Hawk Point, Strix).
+    if ((device_id >= 0x7440u && device_id <= 0x748Fu) || device_id == 0x15BFu || device_id == 0x15C8u ||
+        device_id == 0x1900u || device_id == 0x150Eu || device_id == 0x1586u)
+    {
+        return AmdAsicGen::Gfx11;
+    }
+
+    // RDNA 4 / GFX12 (Navi 48 RX 9070/XT, Navi 44 RX 9060/XT).
+    if ((device_id >= 0x7550u && device_id <= 0x755Fu) || (device_id >= 0x7590u && device_id <= 0x759Fu))
+    {
+        return AmdAsicGen::Gfx12;
+    }
+
+    return AmdAsicGen::Unknown;
+}
+
+/// Stable diagnostic name for `AmdAsicGen`.
+constexpr const char* AmdAsicGenName(AmdAsicGen gen)
+{
+    switch (gen)
+    {
+    case AmdAsicGen::PreGfx9:
+        return "pre-gfx9";
+    case AmdAsicGen::Gfx9:
+        return "gfx9";
+    case AmdAsicGen::Gfx10:
+        return "gfx10";
+    case AmdAsicGen::Gfx10_3:
+        return "gfx10.3";
+    case AmdAsicGen::Gfx11:
+        return "gfx11";
+    case AmdAsicGen::Gfx12:
+        return "gfx12";
+    case AmdAsicGen::Unknown:
+    default:
+        return "unknown";
+    }
+}
+
+/// Fail-closed predicate: true ONLY for generations verified to use the
+/// legacy SOC15 `mmCP_RB0_*` BAR5 register layout.
+constexpr bool AmdAsicSupportsLegacyCpRb0(AmdAsicGen gen)
+{
+    return gen == AmdAsicGen::Gfx9 || gen == AmdAsicGen::Gfx10 || gen == AmdAsicGen::Gfx10_3;
+}
 
 // -------------------------------------------------------------------
 // Vendor-specific probe stubs. Each `*Probe(info)` is called by
@@ -111,16 +249,19 @@ const GpuInfo& Gpu(u64 index);
 // past a page of code.
 // -------------------------------------------------------------------
 
-/// Classify an Intel iGPU by device_id. Returns the family tag
-/// ("gen9-skylake", "gen11-icelake", ...) or "unknown-intel-gpu".
-/// Pure string lookup; no register pokes.
+/// Classify an Intel GPU by device_id (Gen9 Skylake through Xe2 Battlemage).
+/// Returns a family tag or "intel-unknown". Pure lookup; no register pokes.
 const char* IntelGenTag(u16 device_id);
 
-/// Classify an AMD Radeon by device_id. GFX9 / GFX10 / GFX11 tags.
+/// Classify an AMD Radeon by device_id (GCN4/Polaris through RDNA4/GFX12).
 const char* AmdGenTag(u16 device_id);
 
-/// Classify an NVIDIA GPU by device_id. Turing / Ampere / Ada tags.
+/// Classify an NVIDIA GPU by device_id (Pascal through Blackwell RTX 5000).
 const char* NvidiaGenTag(u16 device_id);
+
+/// Decode an NVIDIA PMC_BOOT_0 / PMC_BOOT_42 architecture byte into a short
+/// codename (e.g. 0x1B/0x18 -> "GB20x-blackwell"), or nullptr if unrecognised.
+const char* NvidiaArchName(u8 arch);
 
 /// Probe the firmware loader for `basename` under the `vendor`
 /// namespace (e.g. "intel-gpu" / "amd-gpu" / "nvidia-gpu"). On

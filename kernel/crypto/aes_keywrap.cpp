@@ -149,7 +149,12 @@ bool AesKeyUnwrap(const AesCtx& kek, const u8* ciphertext, u32 ciphertext_bytes,
         }
     }
 
-    if (a != kAesKwDefaultIV)
+    u8 a_bytes[kAesKwSemiBlockBytes];
+    u8 iv_bytes[kAesKwSemiBlockBytes];
+    ScopeWipe wipe_ab{a_bytes, sizeof(a_bytes)};
+    StoreBe64(a, a_bytes);
+    StoreBe64(kAesKwDefaultIV, iv_bytes);
+    if (!ConstTimeEqual(a_bytes, iv_bytes, kAesKwSemiBlockBytes))
     {
         // Never leave unauthenticated plaintext candidates in caller buffer.
         VolatileZero(out, static_cast<u64>(n) * kAesKwSemiBlockBytes);

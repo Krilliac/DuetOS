@@ -570,7 +570,18 @@ void CmdInstall(u32 argc, char** argv)
     // gated by DUETOS_INSTALLER_KERNEL_EMBED; report byte staging separately
     // from supported bootability.
     const duetos::u64 kern_len = duetos::fs::RamfsKernelElfSize();
-    ConsoleWriteln("  ESP /EFI/BOOT/BOOTX64.EFI written (experimental; no kernel handoff)");
+    if (report.efi_staged)
+    {
+        ConsoleWriteln("  ESP /EFI/BOOT/BOOTX64.EFI staged + read-back validated");
+    }
+    else
+    {
+        ConsoleWriteln("  ESP /EFI/BOOT/BOOTX64.EFI skipped (no embedded EFI blob)");
+    }
+    if (report.slot_a_staged)
+    {
+        ConsoleWriteln("  ESP /boot/duetos-kernel-a.elf staged + read-back validated");
+    }
     if (report.staged_slot != 0)
     {
         const char slot_name = (report.staged_slot == 2) ? 'b' : 'a';
@@ -590,9 +601,14 @@ void CmdInstall(u32 argc, char** argv)
     }
     if (use_duetfs)
     {
-        ConsoleWriteln("  /system formatted as DuetFS — kernel.elf path-create");
-        ConsoleWriteln("    through the Rust ABI is a follow-on; stage the kernel");
-        ConsoleWriteln("    ELF onto /system/boot/ from another OS.");
+        if (report.duetfs_sentinel_written)
+        {
+            ConsoleWriteln("  /system formatted as DuetFS (/etc/installed sentinel written)");
+        }
+        else
+        {
+            ConsoleWriteln("  /system formatted as DuetFS (warning: /etc/installed sentinel write failed)");
+        }
     }
     else if (kern_len == 0)
     {

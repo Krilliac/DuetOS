@@ -39,6 +39,8 @@
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "mm/page_cache.h"
+#include "mm/page_ref.h"
 #include "util/string.h"
 
 namespace duetos::mm
@@ -238,6 +240,67 @@ void ConfirmedUserTlbShootdown(AddressSpace* as, u64 start, u64 end)
     }
 }
 
+// IPI-call callback: drop every non-global translation on this CPU. User
+// pages are never global, so a CR3 reload flushes all of them.
+void ReloadCr3(void* /*unused*/)
+{
+    arch::WriteCr3(arch::ReadCr3());
+}
+
+// Whole-AS variant of ConfirmedUserTlbShootdown. Used after fork has
+// write-protected an arbitrary scatter of parent pages, where per-page
+// invlpg IPIs would cost one round trip per page. Same caller-context rules
+// (task context; IF is enabled by the caller's ScopedTaskIrqEnableForShootdown
+// when peers must be drained).
+void ConfirmedUserTlbFlushAll(AddressSpace* as)
+{
+    KASSERT(as != nullptr, "mm/as", "whole-AS TLB flush without an AS");
+    cpu::CriticalGuard critical_guard;
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
+    if (AddressSpaceCurrent() == as)
+    {
+        ReloadCr3(nullptr);
+    }
+    const u32 limit = arch::SmpCpuIdLimit();
+    if (limit > acpi::kMaxCpus)
+    {
+        PanicAs("whole-AS TLB flush CPU limit exceeds target array", limit);
+    }
+    const u32 active_mask = __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE);
+    u32 target_ids[acpi::kMaxCpus] = {};
+    u32 target_count = 0;
+    for (u32 id = 0; id < limit; ++id)
+    {
+        const u32 bit = u32{1} << id;
+        if (id == self_id || (active_mask & bit) == 0)
+        {
+            continue;
+        }
+        cpu::PerCpu* peer = arch::SmpGetPercpu(id);
+        if (peer != nullptr && __atomic_load_n(&peer->tlb_ipi_ready, __ATOMIC_ACQUIRE))
+        {
+            target_ids[target_count++] = id;
+        }
+    }
+    if (target_count == 0)
+    {
+        return;
+    }
+    constexpr u64 kRflagsIf = 1ULL << 9;
+    if ((arch::ReadRflags() & kRflagsIf) == 0)
+    {
+        PanicAs("whole-AS TLB flush with interrupts disabled", self_id);
+    }
+    for (u32 target_index = 0; target_index < target_count; ++target_index)
+    {
+        while (!cpu::IpiCallOne(target_ids[target_index], &ReloadCr3, nullptr, /*wait=*/true))
+        {
+            asm volatile("pause" ::: "memory");
+        }
+    }
+}
+
 // Allocate a fresh page-table frame, zero it, return its kernel
 // virtual alias, or nullptr when the physical frame pool is dry.
 // Returning null (instead of panicking) lets reserve preparation fail
@@ -320,7 +383,7 @@ class ScopedTaskIrqEnableForShootdown
         {
             return false;
         }
-        if (cpu::CriticalNesting() != 0 || arch::HardIrqNestDepth() != 0)
+        if (cpu::CriticalNesting() != 0 || arch::HardIrqNestDepth() != 0 || arch::NmiIstNestDepth() != 0)
         {
             return false;
         }
@@ -332,6 +395,44 @@ class ScopedTaskIrqEnableForShootdown
         return true;
     }
 
+    bool m_enabled_here = false;
+};
+
+// #PF resolution window. The #PF gate always enters with IF=0, and the
+// interrupted context may itself have run with IF=0 (the Linux SYSCALL entry
+// masks IF for the whole syscall, so every kernel user-copy faults that way).
+// The caller (AddressSpaceTryResolveUserFault) has proven this CPU holds no
+// spinlock, critical section, hard-IRQ frame or NMI / #DF / #MC (IST) frame,
+// which is what makes the sleeping resolve legal; it then runs with
+// interrupts enabled and IF=0 is restored for the trap return. The IST check
+// is repeated here as a last line: an NMI / #MC handler must never enable
+// interrupts or sleep, whatever its caller checked. Thread affinity: the
+// faulting task only; not copyable.
+class ScopedFaultResolveIrqEnable
+{
+  public:
+    ScopedFaultResolveIrqEnable()
+    {
+        if ((arch::ReadRflags() & kRflagsIf) == 0 && arch::NmiIstNestDepth() == 0)
+        {
+            arch::Sti();
+            m_enabled_here = true;
+        }
+    }
+
+    ~ScopedFaultResolveIrqEnable()
+    {
+        if (m_enabled_here)
+        {
+            arch::Cli();
+        }
+    }
+
+    ScopedFaultResolveIrqEnable(const ScopedFaultResolveIrqEnable&) = delete;
+    ScopedFaultResolveIrqEnable& operator=(const ScopedFaultResolveIrqEnable&) = delete;
+
+  private:
+    static constexpr u64 kRflagsIf = 1ULL << 9;
     bool m_enabled_here = false;
 };
 
@@ -1147,63 +1248,10 @@ bool AddressSpaceCommitUserReservation(AddressSpace* as, const AddressSpaceReser
 namespace
 {
 
-bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64 reservation_token)
+// Body of MapOwnedUserPage after argument validation. Caller holds
+// as->mutation_lock (the fault resolver maps while revalidating under it).
+bool MapOwnedUserPageMutationLocked(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64 reservation_token)
 {
-    if (as == nullptr)
-    {
-        PanicAs("AddressSpaceMapUserPage with null AS", virt);
-    }
-    if ((virt & 0xFFF) != 0)
-    {
-        PanicAs("AddressSpaceMapUserPage: unaligned virt", virt);
-    }
-    if ((frame & 0xFFF) != 0)
-    {
-        PanicAs("AddressSpaceMapUserPage: unaligned phys", frame);
-    }
-    // Reject anything outside the canonical low half. A user mapping
-    // installed in the kernel half would either silently land inside
-    // shared kernel tables (corrupting every other AS's view of the
-    // kernel) or hit the panic in the boot direct map. Refusing here
-    // turns "obvious bug" into a named one.
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (virt > kUserMax)
-    {
-        PanicAs("AddressSpaceMapUserPage: virt outside canonical low half", virt);
-    }
-    if ((flags & kPageUser) == 0)
-    {
-        PanicAs("AddressSpaceMapUserPage: flags missing kPageUser", flags);
-    }
-    // W^X enforcement — no user mapping may be BOTH writable AND
-    // executable. That combination is the canonical shellcode-
-    // injection substrate (write bytes to a page, then jump there).
-    // A mapping that's writable must carry kPageNoExecute; a mapping
-    // that's executable (NX clear) must NOT carry kPageWritable.
-    // This applies to every caller of MapUserPage — loader, spawn,
-    // future mprotect-equivalent, etc. Panicking here turns "I
-    // accidentally introduced W+X in a new code path" into a boot-
-    // time failure rather than a silent regression.
-    //
-    // The kernel's own mapping API (mm::MapPage) mirrors this
-    // check; see paging.cpp.
-    if ((flags & (kPageWritable | kPageUserEverWritable)) != 0 && (flags & kPageNoExecute) == 0)
-    {
-        PanicAs("AddressSpaceMapUserPage: W^X violation (writable+exec user page)", flags);
-    }
-    // Reject kPageGlobal on user pages. A global mapping survives a
-    // CR3 flush, so a user page marked global would remain in the
-    // TLB across a process switch — cross-process leak. Kernel-half
-    // mappings legitimately use global; user-half never should.
-    if ((flags & kPageGlobal) != 0)
-    {
-        PanicAs("AddressSpaceMapUserPage: kPageGlobal on user page", flags);
-    }
-    if ((flags & kPageUserJit) != 0)
-    {
-        PanicAs("AddressSpaceMapUserPage: kPageUserJit must be stamped via AddressSpaceMarkJitPage", flags);
-    }
-    AddressSpaceMutationGuard mutation(*as);
     if (reservation_token == 0)
     {
         if (RangeOverlapsReservation(as, virt, virt + kPageSize))
@@ -1328,6 +1376,66 @@ bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64
     return true;
 }
 
+bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64 reservation_token)
+{
+    if (as == nullptr)
+    {
+        PanicAs("AddressSpaceMapUserPage with null AS", virt);
+    }
+    if ((virt & 0xFFF) != 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: unaligned virt", virt);
+    }
+    if ((frame & 0xFFF) != 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: unaligned phys", frame);
+    }
+    // Reject anything outside the canonical low half. A user mapping
+    // installed in the kernel half would either silently land inside
+    // shared kernel tables (corrupting every other AS's view of the
+    // kernel) or hit the panic in the boot direct map. Refusing here
+    // turns "obvious bug" into a named one.
+    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
+    if (virt > kUserMax)
+    {
+        PanicAs("AddressSpaceMapUserPage: virt outside canonical low half", virt);
+    }
+    if ((flags & kPageUser) == 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: flags missing kPageUser", flags);
+    }
+    // W^X enforcement — no user mapping may be BOTH writable AND
+    // executable. That combination is the canonical shellcode-
+    // injection substrate (write bytes to a page, then jump there).
+    // A mapping that's writable must carry kPageNoExecute; a mapping
+    // that's executable (NX clear) must NOT carry kPageWritable.
+    // This applies to every caller of MapUserPage — loader, spawn,
+    // future mprotect-equivalent, etc. Panicking here turns "I
+    // accidentally introduced W+X in a new code path" into a boot-
+    // time failure rather than a silent regression.
+    //
+    // The kernel's own mapping API (mm::MapPage) mirrors this
+    // check; see paging.cpp.
+    if ((flags & (kPageWritable | kPageUserEverWritable)) != 0 && (flags & kPageNoExecute) == 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: W^X violation (writable+exec user page)", flags);
+    }
+    // Reject kPageGlobal on user pages. A global mapping survives a
+    // CR3 flush, so a user page marked global would remain in the
+    // TLB across a process switch — cross-process leak. Kernel-half
+    // mappings legitimately use global; user-half never should.
+    if ((flags & kPageGlobal) != 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: kPageGlobal on user page", flags);
+    }
+    if ((flags & kPageUserJit) != 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: kPageUserJit must be stamped via AddressSpaceMarkJitPage", flags);
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    return MapOwnedUserPageMutationLocked(as, virt, frame, flags, reservation_token);
+}
+
 } // namespace
 
 bool AddressSpaceMapUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags)
@@ -1352,7 +1460,23 @@ struct RetiredUserPage
     u64 virt{};
     PhysAddr frame{kNullFrame};
     RetiredPageTables page_tables{};
+    u64 pte{}; // leaf value atomically swapped out (carries the hardware dirty bit)
 };
+
+// Drop an owned user frame after its translation is gone from every CPU.
+// A hardware-dirty MAP_SHARED page is reported to the page cache first so
+// its contents reach the file; the frame may stay alive (other sharers or
+// the page cache), so this is a reference drop, never a raw FreeFrame.
+// Caller holds mutation_lock but NOT regions_lock (the page-cache note may
+// sleep on the page-cache mutex).
+void RetireOwnedFrame(PhysAddr frame, u64 old_pte)
+{
+    if (CowPteNeedsDirtyNote(old_pte))
+    {
+        PageCacheNoteFrameDirty(frame);
+    }
+    PageRefRelease(frame);
+}
 
 // Commit the structural half of an unmap. Caller holds regions_lock and
 // the outer mutation_lock. TLB retirement and frame release happen only
@@ -1384,7 +1508,9 @@ RetiredUserPage DetachUserPageByIndexLocked(AddressSpace* as, u16 idx)
     {
         PanicAs("AddressSpaceUnmapUserPage: region table/PTE frame mismatch", virt);
     }
-    *pte = 0;
+    // Atomic swap: a peer CPU may be setting the dirty bit on this leaf
+    // right now; the returned value is the last one it published.
+    const u64 old_pte = __atomic_exchange_n(pte, u64{0}, __ATOMIC_ACQ_REL);
     RetiredPageTables page_tables = PruneEmptyTablePathLocked(as, virt);
 
     // Compact the region table — swap the dying slot with the last
@@ -1396,7 +1522,7 @@ RetiredUserPage DetachUserPageByIndexLocked(AddressSpace* as, u16 idx)
         as->regions[idx] = as->regions[last];
     }
     --as->region_count;
-    return RetiredUserPage{virt, frame, page_tables};
+    return RetiredUserPage{virt, frame, page_tables, old_pte};
 }
 } // namespace
 
@@ -1554,7 +1680,7 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
             ScopedTaskIrqEnableForShootdown shootdown_irq;
             TlbShootdownAddr(as, retired.virt);
         }
-        FreeFrame(retired.frame);
+        RetireOwnedFrame(retired.frame, retired.pte);
         ReleaseRetiredPageTables(retired.page_tables);
         ++retired_count;
     }
@@ -1589,7 +1715,10 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
     return true;
 }
 
-bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
+namespace
+{
+
+bool UnmapOwnedUserPageInternal(AddressSpace* as, u64 virt, PhysAddr expected_frame, bool check_expected)
 {
     if (as == nullptr)
     {
@@ -1604,6 +1733,10 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
     {
         PanicAs("AddressSpaceUnmapUserPage: virt outside canonical low half", virt);
     }
+    if (check_expected && (expected_frame == kNullFrame || (expected_frame & 0xFFF) != 0))
+    {
+        return false;
+    }
     AddressSpaceMutationGuard mutation(*as);
     if (RangeOverlapsReservation(as, virt, virt + kPageSize) || RangeOverlapsWriteLease(as, virt, virt + kPageSize))
     {
@@ -1613,7 +1746,7 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
     {
         sync::SpinLockGuard guard(as->regions_lock);
         // Find the region. Linear scan over region_count — typical
-        // region_count is small (≤128), and munmap is infrequent; this
+        // region_count is small (<=128), and munmap is infrequent; this
         // stays cheaper than building an index.
         u16 found = u16(-1);
         for (u16 i = 0; i < as->region_count; ++i)
@@ -1628,6 +1761,10 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
         {
             return false;
         }
+        if (check_expected && as->regions[found].frame != expected_frame)
+        {
+            return false;
+        }
         retired = DetachUserPageByIndexLocked(as, found);
     }
 
@@ -1637,9 +1774,21 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
         ScopedTaskIrqEnableForShootdown shootdown_irq;
         TlbShootdownAddr(as, retired.virt);
     }
-    FreeFrame(retired.frame);
+    RetireOwnedFrame(retired.frame, retired.pte);
     ReleaseRetiredPageTables(retired.page_tables);
     return true;
+}
+
+} // namespace
+
+bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
+{
+    return UnmapOwnedUserPageInternal(as, virt, kNullFrame, false);
+}
+
+bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expected_frame)
+{
+    return UnmapOwnedUserPageInternal(as, virt, expected_frame, true);
 }
 
 bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
@@ -1690,7 +1839,7 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
             ScopedTaskIrqEnableForShootdown shootdown_irq;
             TlbShootdownAddr(as, retired.virt);
         }
-        FreeFrame(retired.frame);
+        RetireOwnedFrame(retired.frame, retired.pte);
         ReleaseRetiredPageTables(retired.page_tables);
     }
 
@@ -1829,10 +1978,1029 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
     return *pte;
 }
 
-core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
+UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
 {
-    if (parent == nullptr)
+    UserPageFutexInfo out{};
+    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
+    if (as == nullptr || user_va > kUserMax)
+        return out;
+    const u64 page_va = user_va & ~(kPageSize - 1);
+    sync::SpinLockGuard guard(as->regions_lock);
+    u64* pte = WalkToPteIn(as->pml4_virt, page_va, nullptr);
+    constexpr u64 kReadableUser = kPagePresent | kPageUser;
+    if (pte == nullptr || (*pte & kReadableUser) != kReadableUser)
+        return out;
+    const PhysAddr frame = *pte & kAddrMask;
+    bool owned = false;
+    for (u16 i = 0; i < as->region_count; ++i)
+    {
+        if (as->regions[i].vaddr == page_va)
+        {
+            owned = true;
+            break;
+        }
+    }
+    out.phys_frame = frame;
+    out.present = true;
+    out.is_borrowed = !owned;
+    return out;
+}
+
+bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va)
+{
+    return AddressSpaceLookupUserFutexPage(as, user_va).is_borrowed;
+}
+
+PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va)
+{
+    const UserPageFutexInfo info = AddressSpaceLookupUserFutexPage(as, user_va);
+    if (!info.present || info.phys_frame == kNullFrame)
+        return kNullFrame;
+    return (info.phys_frame & ~(kPageSize - 1)) | (user_va & (kPageSize - 1));
+}
+
+// ---------------------------------------------------------------------------
+// Copy-on-write, shared frames and file-backed VMAs.
+// Lock order: see address_space.h "Copy-on-write, shared frames and file
+// mappings". Every helper suffixed `MutationLocked` requires the caller to
+// own as->mutation_lock; none of them is entered with regions_lock held.
+// ---------------------------------------------------------------------------
+namespace
+{
+
+constexpr u64 kUserVaEnd = 0x0000800000000000ULL;
+constexpr u16 kNoFileVma = 0xFFFF;
+
+bool UserPageRangeValid(u64 lo, u64 hi)
+{
+    return lo < hi && (lo & (kPageSize - 1)) == 0 && (hi & (kPageSize - 1)) == 0 && hi <= kUserVaEnd;
+}
+
+u16 FindFileVmaMutationLocked(const AddressSpace* as, u64 va)
+{
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        if (va >= as->file_vmas[i].lo && va < as->file_vmas[i].hi)
+        {
+            return i;
+        }
+    }
+    return kNoFileVma;
+}
+
+bool FileVmasOverlapMutationLocked(const AddressSpace* as, u64 lo, u64 hi)
+{
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        if (as->file_vmas[i].lo < hi && lo < as->file_vmas[i].hi)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Make room for `extra` more VMAs. KMalloc under a sleepable mutex is legal.
+bool FileVmaReserveMutationLocked(AddressSpace* as, u32 extra)
+{
+    const u32 need = static_cast<u32>(as->file_vma_count) + extra;
+    if (need > kMaxFileVmasPerAs)
+    {
+        return false;
+    }
+    if (need <= as->file_vma_capacity)
+    {
+        return true;
+    }
+    u32 cap = (as->file_vma_capacity == 0) ? 8u : static_cast<u32>(as->file_vma_capacity) * 2u;
+    while (cap < need)
+    {
+        cap *= 2u;
+    }
+    if (cap > kMaxFileVmasPerAs)
+    {
+        cap = kMaxFileVmasPerAs;
+    }
+    auto* grown = static_cast<AddressSpaceFileVma*>(KMalloc(sizeof(AddressSpaceFileVma) * cap));
+    if (grown == nullptr)
+    {
+        return false;
+    }
+    if (as->file_vma_count != 0)
+    {
+        memcpy(grown, as->file_vmas, sizeof(AddressSpaceFileVma) * as->file_vma_count);
+    }
+    KFree(as->file_vmas);
+    as->file_vmas = grown;
+    as->file_vma_capacity = static_cast<u16>(cap);
+    return true;
+}
+
+// Drop the VMA references of a detached table, then the table. Must run
+// with NO mutation_lock held: the last file reference writes the file back.
+void ReleaseDetachedFileVmas(AddressSpaceFileVma* vmas, u16 count)
+{
+    for (u16 i = 0; i < count; ++i)
+    {
+        PageCacheFileRelease(vmas[i].file);
+    }
+    KFree(vmas);
+}
+
+// Fork: the child (not yet published, so unlocked) inherits every VMA not
+// marked MADV_DONTFORK, retaining each file. Caller owns parent->mutation_lock.
+bool CopyFileVmasForFork(const AddressSpace* parent, AddressSpace* child)
+{
+    u16 keep = 0;
+    for (u16 i = 0; i < parent->file_vma_count; ++i)
+    {
+        if ((parent->file_vmas[i].flags & kFileVmaDontFork) == 0)
+        {
+            ++keep;
+        }
+    }
+    if (keep == 0)
+    {
+        return true;
+    }
+    auto* vmas = static_cast<AddressSpaceFileVma*>(KMalloc(sizeof(AddressSpaceFileVma) * keep));
+    if (vmas == nullptr)
+    {
+        return false;
+    }
+    u16 n = 0;
+    for (u16 i = 0; i < parent->file_vma_count; ++i)
+    {
+        if ((parent->file_vmas[i].flags & kFileVmaDontFork) != 0)
+        {
+            continue;
+        }
+        vmas[n] = parent->file_vmas[i];
+        PageCacheFileRetain(vmas[n].file);
+        ++n;
+    }
+    child->file_vmas = vmas;
+    child->file_vma_count = n;
+    child->file_vma_capacity = n;
+    child->file_vma_generation = 1;
+    return true;
+}
+
+// Unmap every ledger-owned, untokened page with vaddr in [lo, hi), one page
+// per structural transaction (same shape as ReleaseUserReservation).
+// Returns the number of pages retired.
+u64 UnmapOwnedPagesInRangeMutationLocked(AddressSpace* as, u64 lo, u64 hi)
+{
+    u64 retired_count = 0;
+    u16 scan = 0;
+    for (;;)
+    {
+        RetiredUserPage retired{};
+        bool found = false;
+        {
+            sync::SpinLockGuard guard(as->regions_lock);
+            while (scan < as->region_count && (as->regions[scan].vaddr < lo || as->regions[scan].vaddr >= hi ||
+                                               as->regions[scan].reservation_token != 0))
+            {
+                ++scan;
+            }
+            if (scan < as->region_count)
+            {
+                retired = DetachUserPageByIndexLocked(as, scan);
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            break;
+        }
+        {
+            ScopedTaskIrqEnableForShootdown shootdown_irq;
+            TlbShootdownAddr(as, retired.virt);
+        }
+        RetireOwnedFrame(retired.frame, retired.pte);
+        ReleaseRetiredPageTables(retired.page_tables);
+        ++retired_count;
+    }
+    return retired_count;
+}
+
+// Unmap the pages of every file VMA overlapping [lo, hi), clipped to it.
+u64 UnmapFileVmaPagesMutationLocked(AddressSpace* as, u64 lo, u64 hi)
+{
+    u64 n = 0;
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        const u64 a = (as->file_vmas[i].lo > lo) ? as->file_vmas[i].lo : lo;
+        const u64 b = (as->file_vmas[i].hi < hi) ? as->file_vmas[i].hi : hi;
+        if (a < b)
+        {
+            n += UnmapOwnedPagesInRangeMutationLocked(as, a, b);
+        }
+    }
+    return n;
+}
+
+// Split VMAs so no VMA straddles `lo` or `hi`. Each split retains the file
+// for the new half. Returns false (table unchanged past the failing split)
+// on OOM; already-performed splits are harmless (identical mappings).
+bool SplitFileVmasAtMutationLocked(AddressSpace* as, u64 cut)
+{
+    const u16 idx = FindFileVmaMutationLocked(as, cut);
+    if (idx == kNoFileVma || as->file_vmas[idx].lo == cut)
+    {
+        return true;
+    }
+    if (!FileVmaReserveMutationLocked(as, 1))
+    {
+        return false;
+    }
+    AddressSpaceFileVma upper = as->file_vmas[idx];
+    upper.pgoff += (cut - upper.lo) >> kPageSizeLog2;
+    upper.lo = cut;
+    as->file_vmas[idx].hi = cut;
+    PageCacheFileRetain(upper.file);
+    as->file_vmas[as->file_vma_count++] = upper;
+    ++as->file_vma_generation;
+    return true;
+}
+
+// Break COW on the present Cow page at `page`. Caller owns mutation_lock,
+// so no other mapper/unmapper/forker of `as` runs; hardware A/D updates are
+// absorbed by CAS. Never holds regions_lock across the allocation or copy.
+UserFaultResult BreakCowMutationLocked(AddressSpace* as, u64 page)
+{
+    u64 pte = 0;
+    PhysAddr old_frame = kNullFrame;
+    CowFaultAction action = CowFaultAction::NotCow;
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        u64* leaf = WalkToPteIn(as->pml4_virt, page, nullptr);
+        if (leaf == nullptr)
+        {
+            return UserFaultResult::NotHandled;
+        }
+        pte = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
+        old_frame = pte & kAddrMask;
+        action = CowDecideWriteFault(pte, PageRefSharers(old_frame));
+        if (action == CowFaultAction::ReuseInPlace)
+        {
+            // Sole owner: sharers==0 observed under our mutation_lock is
+            // stable (only an owner holding its own mutation_lock can add a
+            // sharer, and we are the only owner left).
+            u64 observed = pte;
+            while (!__atomic_compare_exchange_n(leaf, &observed, CowReusePte(observed), /*weak=*/false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            {
+                KASSERT((observed & kAddrMask) == old_frame, "mm/as", "COW reuse: frame changed under mutation lock");
+            }
+        }
+    }
+    switch (action)
+    {
+    case CowFaultAction::NotCow:
+        return UserFaultResult::NotHandled;
+    case CowFaultAction::Spurious:
+        return UserFaultResult::Handled;
+    case CowFaultAction::ReuseInPlace:
+        // Upgrade only (RO -> RW): a peer CPU holding the stale RO entry
+        // takes one spurious fault and finds the page writable.
+        if (AddressSpaceCurrent() == as)
+        {
+            Invlpg(page);
+        }
+        return UserFaultResult::Handled;
+    case CowFaultAction::Copy:
+        break;
+    }
+
+    auto copy_r = AllocateFrame();
+    if (!copy_r)
+    {
+        return UserFaultResult::OutOfMemory;
+    }
+    const PhysAddr copy = copy_r.value();
+    // Our reference keeps `old_frame` alive; its contents are the logical
+    // page contents of every Cow sharer (and of a page-cache file page).
+    memcpy(PhysToVirt(copy), PhysToVirt(old_frame), kPageSize);
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        u64* leaf = WalkToPteIn(as->pml4_virt, page, nullptr);
+        KASSERT(leaf != nullptr, "mm/as", "COW copy: leaf vanished under mutation lock");
+        u64 observed = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
+        for (;;)
+        {
+            // mutation_lock excludes every software PTE writer of `as`; only
+            // hardware A/D bits can move underneath us.
+            KASSERT((observed & kAddrMask) == old_frame && (observed & kPageUserCow) != 0, "mm/as",
+                    "COW copy: leaf changed under mutation lock");
+            if (__atomic_compare_exchange_n(leaf, &observed, CowCopiedPte(observed, copy), /*weak=*/false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            {
+                break;
+            }
+        }
+        // O(regions) ledger fix-up; the ledger has no VA index.
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            if (as->regions[i].vaddr == page)
+            {
+                as->regions[i].frame = copy;
+                break;
+            }
+        }
+    }
+    // Every CPU running `as` must drop the RO translation of `old_frame`
+    // before this AS's reference on it is released.
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownAddr(as, page);
+    }
+    PageRefRelease(old_frame);
+    return UserFaultResult::Handled;
+}
+
+UserFaultResult FileStatusToFault(PageCacheGetStatus status)
+{
+    switch (status)
+    {
+    case PageCacheGetStatus::Ok:
+        return UserFaultResult::Handled;
+    case PageCacheGetStatus::BeyondEof:
+    case PageCacheGetStatus::IoError:
+        return UserFaultResult::SigBus;
+    case PageCacheGetStatus::NoMemory:
+        return UserFaultResult::OutOfMemory;
+    }
+    return UserFaultResult::SigBus;
+}
+
+} // namespace
+
+bool AddressSpaceMapSharedUserFrame(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags)
+{
+    if (as == nullptr || frame == kNullFrame || !PageRefShare(frame))
+    {
+        return false;
+    }
+    if (!AddressSpaceMapUserPage(as, virt, frame, flags))
+    {
+        PageRefRelease(frame);
+        return false;
+    }
+    return true;
+}
+
+UserFaultResult AddressSpaceResolveUserFault(AddressSpace* as, u64 user_va, bool is_write, bool is_exec,
+                                             bool allow_file_fill)
+{
+    if (as == nullptr || user_va >= kUserVaEnd)
+    {
+        return UserFaultResult::NotHandled;
+    }
+    const u64 page = user_va & ~(kPageSize - 1);
+    // Each round either resolves, fails, or observed a racing VMA change;
+    // a private write to a freshly filled cache page takes two rounds
+    // (fill read-only/Cow, then break COW).
+    for (u32 round = 0; round < 8; ++round)
+    {
+        AddressSpaceFileVma snap{};
+        u32 generation = 0;
+        {
+            AddressSpaceMutationGuard mutation(*as);
+            u64 pte = 0;
+            {
+                sync::SpinLockGuard guard(as->regions_lock);
+                u64* leaf = WalkToPteIn(as->pml4_virt, page, nullptr);
+                pte = (leaf != nullptr) ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : 0;
+            }
+            if ((pte & kPagePresent) != 0)
+            {
+                if ((pte & kPageUser) == 0)
+                {
+                    return UserFaultResult::NotHandled;
+                }
+                if (is_exec)
+                {
+                    // Present + executable means a stale TLB entry.
+                    return ((pte & kPageNoExecute) == 0) ? UserFaultResult::Handled : UserFaultResult::NotHandled;
+                }
+                if (!is_write || (pte & kPageWritable) != 0)
+                {
+                    return UserFaultResult::Handled; // spurious (stale RO/NP entry)
+                }
+                return BreakCowMutationLocked(as, page);
+            }
+            const u16 idx = FindFileVmaMutationLocked(as, page);
+            if (idx == kNoFileVma)
+            {
+                return UserFaultResult::NotHandled;
+            }
+            snap = as->file_vmas[idx];
+            if ((is_write && (snap.pte_flags & kPageWritable) == 0) ||
+                (is_exec && (snap.pte_flags & kPageNoExecute) != 0))
+            {
+                return UserFaultResult::NotHandled; // PROT violation: SIGSEGV
+            }
+            if (!allow_file_fill)
+            {
+                // The fill sleeps on the page-cache mutex, the filesystem
+                // and the block driver; the faulting task owns a kernel
+                // mutex one of them may need. Fail the access (extable
+                // fixup / EFAULT) instead of risking a self-deadlock.
+                return UserFaultResult::NotHandled;
+            }
+            PageCacheFileRetain(snap.file);
+            generation = as->file_vma_generation;
+        }
+
+        // File I/O with no AS lock held.
+        const bool shared = (snap.flags & kFileVmaShared) != 0;
+        const u64 index = snap.pgoff + ((page - snap.lo) >> kPageSizeLog2);
+        PhysAddr frame = kNullFrame;
+        bool cached = false;
+        const PageCacheGetStatus status = PageCacheGetPage(snap.file, index, shared, &frame, &cached);
+        if (status != PageCacheGetStatus::Ok)
+        {
+            PageCacheFileRelease(snap.file);
+            return FileStatusToFault(status);
+        }
+
+        bool mapped = false;
+        bool raced = false;
+        {
+            AddressSpaceMutationGuard mutation(*as);
+            if (as->file_vma_generation != generation)
+            {
+                raced = true;
+            }
+            else
+            {
+                u64 pte = 0;
+                {
+                    sync::SpinLockGuard guard(as->regions_lock);
+                    u64* leaf = WalkToPteIn(as->pml4_virt, page, nullptr);
+                    pte = (leaf != nullptr) ? __atomic_load_n(leaf, __ATOMIC_ACQUIRE) : 0;
+                }
+                if ((pte & kPagePresent) != 0)
+                {
+                    raced = true; // another thread filled it; re-evaluate
+                }
+                else
+                {
+                    u64 flags = snap.pte_flags & ~(kPageUserCow | kPageUserSoftPolicyMask);
+                    if (shared)
+                    {
+                        flags |= kPageUserShared;
+                    }
+                    else if ((flags & kPageWritable) != 0 && cached)
+                    {
+                        // Private writable view of the shared cache frame.
+                        flags = (flags & ~kPageWritable) | kPageUserCow | kPageUserEverWritable;
+                    }
+                    if ((snap.flags & kFileVmaDontFork) != 0)
+                    {
+                        flags |= kPageUserDontFork;
+                    }
+                    mapped = MapOwnedUserPageMutationLocked(as, page, frame, flags, 0);
+                }
+            }
+        }
+        if (!mapped)
+        {
+            PageRefRelease(frame);
+        }
+        PageCacheFileRelease(snap.file);
+        if (raced)
+        {
+            continue;
+        }
+        if (!mapped)
+        {
+            return UserFaultResult::OutOfMemory;
+        }
+        if (is_write && !shared && cached)
+        {
+            continue; // next round breaks COW on the page just mapped
+        }
+        return UserFaultResult::Handled;
+    }
+    return UserFaultResult::NotHandled;
+}
+
+UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code)
+{
+    constexpr u64 kPfPresent = 1ULL << 0;
+    constexpr u64 kPfWrite = 1ULL << 1;
+    constexpr u64 kPfReserved = 1ULL << 3;
+    constexpr u64 kPfFetch = 1ULL << 4;
+    constexpr u64 kPfProtKey = 1ULL << 5;
+    if ((error_code & (kPfReserved | kPfProtKey)) != 0 || cr2 >= kUserVaEnd)
+    {
+        return UserFaultResult::NotHandled;
+    }
+    const bool is_write = (error_code & kPfWrite) != 0;
+    const bool is_exec = (error_code & kPfFetch) != 0;
+    // Only two kinds of fault are ours: a write to a present page (COW) and
+    // a not-present access (file demand fill). Skip everything else before
+    // touching any lock.
+    if ((error_code & kPfPresent) != 0 && !is_write)
+    {
+        return UserFaultResult::NotHandled;
+    }
+    // The resolver sleeps (mutexes, frame allocation, file I/O); bail out
+    // in any context that cannot. IF=0 alone is NOT such a context here: the
+    // Linux SYSCALL entry masks IF for the whole syscall, so every kernel
+    // copy faults with IF=0; non-preemptible code is caught by the
+    // spinlock / critical / hard-IRQ checks below.
+    if (!cpu::BspInstalled() || sched::CurrentTask() == nullptr || cpu::CriticalNesting() != 0 ||
+        arch::HardIrqNestDepth() != 0 || arch::NmiIstNestDepth() != 0)
+    {
+        return UserFaultResult::NotHandled;
+    }
+    const cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self == nullptr || self->held_locks_count != 0)
+    {
+        return UserFaultResult::NotHandled;
+    }
+    AddressSpace* as = AddressSpaceCurrent();
+    if (as == nullptr)
+    {
+        return UserFaultResult::NotHandled;
+    }
+    // Re-entrancy: a fault taken while this task already owns the AS
+    // mutation lock (kernel copy inside an mm transaction) must not
+    // self-deadlock on the non-recursive mutex.
+    if (as->mutation_lock.owner == sched::CurrentTask())
+    {
+        return UserFaultResult::NotHandled;
+    }
+    // A kernel copy (extable path) may run while its task owns a kernel
+    // mutex (filesystem, page cache, block driver, ...). The file fill would
+    // sleep on those; refuse it (EFAULT) rather than self-deadlock. A COW
+    // break needs only this AS's mutation lock (checked above) and frames.
+    const bool allow_file_fill = !sched::CurrentTaskOwnsInternalMutex();
+    // The #PF gate entered with IF=0: re-enable interrupts for the sleeping
+    // resolve (block-device completion waits, TLB shootdown IPIs) and
+    // restore IF=0 for the trap return.
+    ScopedFaultResolveIrqEnable irq_window;
+    return AddressSpaceResolveUserFault(as, cr2, is_write, is_exec, allow_file_fill);
+}
+
+bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
+                              bool shared, bool may_write)
+{
+    if (as == nullptr || file == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return false;
+    }
+    if ((pte_flags & kPageUser) == 0 || (pte_flags & (kPageGlobal | kPageUserJit)) != 0)
+    {
+        return false;
+    }
+    if ((pte_flags & kPageWritable) != 0)
+    {
+        if ((pte_flags & kPageNoExecute) == 0)
+        {
+            return false; // W^X
+        }
+        if (shared && (!may_write || !PageCacheFileWritable(file)))
+        {
+            return false;
+        }
+        pte_flags |= kPageUserEverWritable;
+    }
+    const u64 pages = (hi - lo) >> kPageSizeLog2;
+    if (pgoff > (~u64{0} >> kPageSizeLog2) - pages)
+    {
+        return false;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    if (RangeOverlapsReservation(as, lo, hi) || RangeOverlapsWriteLease(as, lo, hi) ||
+        FileVmasOverlapMutationLocked(as, lo, hi))
+    {
+        return false;
+    }
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            if (as->regions[i].vaddr >= lo && as->regions[i].vaddr < hi)
+            {
+                return false; // caller must clear the range first
+            }
+        }
+    }
+    if (!FileVmaReserveMutationLocked(as, 1))
+    {
+        return false;
+    }
+    PageCacheFileRetain(file);
+    as->file_vmas[as->file_vma_count++] =
+        AddressSpaceFileVma{lo,    hi,
+                            pgoff, pte_flags & ~(kPageUserCow | kPageUserSoftPolicyMask),
+                            file,  shared ? (kFileVmaShared | (may_write ? kFileVmaMayWrite : 0u)) : 0u,
+                            0u};
+    ++as->file_vma_generation;
+    return true;
+}
+
+i64 AddressSpaceUnmapFileRange(AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return 0;
+    }
+    PageCacheFile** to_flush = nullptr;
+    PageCacheFile** to_drop = nullptr;
+    u16 flush_count = 0;
+    u16 drop_count = 0;
+    u64 unmapped = 0;
+    bool oom = false;
+    {
+        AddressSpaceMutationGuard mutation(*as);
+        if (!FileVmasOverlapMutationLocked(as, lo, hi))
+        {
+            return 0;
+        }
+        if (!SplitFileVmasAtMutationLocked(as, lo) || !SplitFileVmasAtMutationLocked(as, hi))
+        {
+            oom = true;
+        }
+        else
+        {
+            unmapped = UnmapFileVmaPagesMutationLocked(as, lo, hi);
+            u16 inside = 0;
+            for (u16 i = 0; i < as->file_vma_count; ++i)
+            {
+                if (as->file_vmas[i].lo >= lo && as->file_vmas[i].hi <= hi)
+                {
+                    ++inside;
+                }
+            }
+            to_flush = static_cast<PageCacheFile**>(KMalloc(sizeof(PageCacheFile*) * inside));
+            to_drop = static_cast<PageCacheFile**>(KMalloc(sizeof(PageCacheFile*) * inside));
+            if (to_flush == nullptr || to_drop == nullptr)
+            {
+                // Pages are already unmapped (dirty data noted to the cache);
+                // keep the now-empty VMAs so nothing leaks. A later munmap /
+                // exit retries the removal.
+                oom = true;
+            }
+            else
+            {
+                u16 w = 0;
+                for (u16 i = 0; i < as->file_vma_count; ++i)
+                {
+                    const AddressSpaceFileVma& v = as->file_vmas[i];
+                    if (v.lo >= lo && v.hi <= hi)
+                    {
+                        if ((v.flags & kFileVmaShared) != 0)
+                        {
+                            PageCacheFileRetain(v.file);
+                            to_flush[flush_count++] = v.file;
+                        }
+                        to_drop[drop_count++] = v.file;
+                        continue;
+                    }
+                    as->file_vmas[w++] = v;
+                }
+                as->file_vma_count = w;
+                ++as->file_vma_generation;
+            }
+        }
+    }
+    i64 rc = 0;
+    for (u16 i = 0; i < flush_count; ++i)
+    {
+        if (PageCacheWriteback(to_flush[i]) < 0)
+        {
+            rc = -5;
+        }
+        PageCacheFileRelease(to_flush[i]);
+    }
+    for (u16 i = 0; i < drop_count; ++i)
+    {
+        PageCacheFileRelease(to_drop[i]);
+    }
+    KFree(to_flush);
+    KFree(to_drop);
+    if (oom)
+    {
+        return -12;
+    }
+    return (rc < 0) ? rc : static_cast<i64>(unmapped);
+}
+
+i64 AddressSpaceSyncFileRange(AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return 0;
+    }
+    PageCacheFile** files = nullptr;
+    u16 file_count = 0;
+    {
+        AddressSpaceMutationGuard mutation(*as);
+        u16 shared_vmas = 0;
+        for (u16 i = 0; i < as->file_vma_count; ++i)
+        {
+            const AddressSpaceFileVma& v = as->file_vmas[i];
+            if ((v.flags & kFileVmaShared) != 0 && v.lo < hi && lo < v.hi)
+            {
+                ++shared_vmas;
+            }
+        }
+        if (shared_vmas == 0)
+        {
+            return 0;
+        }
+        files = static_cast<PageCacheFile**>(KMalloc(sizeof(PageCacheFile*) * shared_vmas));
+        if (files == nullptr)
+        {
+            return -12;
+        }
+        PhysAddr dirty_frames[16];
+        u32 dirty_count = 0;
+        auto flush_dirty = [&]()
+        {
+            if (dirty_count == 0)
+            {
+                return;
+            }
+            // The D bit is clear in the PTE; peers must re-set it on their
+            // next store before the data counts as written back.
+            {
+                ScopedTaskIrqEnableForShootdown shootdown_irq;
+                ConfirmedUserTlbFlushAll(as);
+            }
+            for (u32 k = 0; k < dirty_count; ++k)
+            {
+                PageCacheNoteFrameDirty(dirty_frames[k]);
+            }
+            dirty_count = 0;
+        };
+        for (u16 i = 0; i < as->file_vma_count; ++i)
+        {
+            const AddressSpaceFileVma& v = as->file_vmas[i];
+            if ((v.flags & kFileVmaShared) == 0 || v.hi <= lo || hi <= v.lo)
+            {
+                continue;
+            }
+            PageCacheFileRetain(v.file);
+            files[file_count++] = v.file;
+            const u64 a = (v.lo > lo) ? v.lo : lo;
+            const u64 b = (v.hi < hi) ? v.hi : hi;
+            for (u64 va = a; va < b; va += kPageSize)
+            {
+                const bool leased = RangeOverlapsWriteLease(as, va, va + kPageSize);
+                PhysAddr frame = kNullFrame;
+                {
+                    sync::SpinLockGuard guard(as->regions_lock);
+                    u64* leaf = WalkToPteIn(as->pml4_virt, va, nullptr);
+                    if (leaf == nullptr)
+                    {
+                        continue;
+                    }
+                    u64 observed = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
+                    if ((observed & kPagePresent) == 0 || (observed & kCowPteDirty) == 0)
+                    {
+                        continue;
+                    }
+                    frame = observed & kAddrMask;
+                    // A write-leased page may be written through the direct map
+                    // at any time: keep it dirty, just report it.
+                    if (!leased)
+                    {
+                        while (!__atomic_compare_exchange_n(leaf, &observed, observed & ~kCowPteDirty,
+                                                            /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                        {
+                        }
+                    }
+                }
+                dirty_frames[dirty_count++] = frame;
+                if (dirty_count == 16)
+                {
+                    flush_dirty();
+                }
+            }
+        }
+        flush_dirty();
+    }
+    i64 rc = 0;
+    for (u16 i = 0; i < file_count; ++i)
+    {
+        if (PageCacheWriteback(files[i]) < 0)
+        {
+            rc = -5;
+        }
+        PageCacheFileRelease(files[i]);
+    }
+    KFree(files);
+    return rc;
+}
+
+bool AddressSpaceProtectFileRange(AddressSpace* as, u64 lo, u64 hi, u64 new_flags, bool commit)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi) || (new_flags & kPageUser) == 0 ||
+        (new_flags & (kPageGlobal | kPageUserJit)) != 0)
+    {
+        return false;
+    }
+    if ((new_flags & kPageWritable) != 0 && (new_flags & kPageNoExecute) == 0)
+    {
+        return false;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    // Validate every overlapping part before changing anything.
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        const AddressSpaceFileVma& v = as->file_vmas[i];
+        if (v.hi <= lo || hi <= v.lo)
+        {
+            continue;
+        }
+        if ((new_flags & kPageNoExecute) == 0 && UserPteEverWritable(v.pte_flags))
+        {
+            return false; // sticky W^X
+        }
+        // A shared mapping writes through to the file: only one that was
+        // writable-capable at mmap (O_RDWR + kCapFsWrite + writable backend)
+        // may become writable. MAP_PRIVATE stays COW-writable.
+        if ((new_flags & kPageWritable) != 0 && (v.flags & kFileVmaShared) != 0 &&
+            ((v.flags & kFileVmaMayWrite) == 0 || !PageCacheFileWritable(v.file)))
+        {
+            return false;
+        }
+    }
+    if (!SplitFileVmasAtMutationLocked(as, lo) || !SplitFileVmasAtMutationLocked(as, hi))
+    {
+        return false;
+    }
+    if (!commit)
+    {
+        return true; // validated + pre-split; protection unchanged
+    }
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        AddressSpaceFileVma& v = as->file_vmas[i];
+        if (v.lo >= lo && v.hi <= hi)
+        {
+            v.pte_flags = UserPteMergedFlagsForProtect(v.pte_flags, new_flags) | kPagePresent;
+        }
+    }
+    ++as->file_vma_generation;
+    return true;
+}
+
+u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return 0;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    if (RangeOverlapsWriteLease(as, lo, hi))
+    {
+        return 0;
+    }
+    const u64 n = UnmapFileVmaPagesMutationLocked(as, lo, hi);
+    ++as->file_vma_generation;
+    return n;
+}
+
+bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va)
+{
+    if (as == nullptr || va >= kUserVaEnd)
+    {
+        return false;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    return FindFileVmaMutationLocked(as, va & ~(kPageSize - 1)) != kNoFileVma;
+}
+
+u64 AddressSpaceLastFileVmaPage(const AddressSpace* as, u64 lo, u64 hi)
+{
+    if (as == nullptr || lo >= hi)
+    {
+        return ~u64{0};
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    u64 last = ~u64{0};
+    for (u16 i = 0; i < as->file_vma_count; ++i)
+    {
+        const AddressSpaceFileVma& v = as->file_vmas[i];
+        if (v.hi <= lo || hi <= v.lo)
+        {
+            continue;
+        }
+        const u64 end = (v.hi < hi) ? v.hi : hi;
+        const u64 page = (end - 1) & ~(kPageSize - 1);
+        if (last == ~u64{0} || page > last)
+        {
+            last = page;
+        }
+    }
+    return last;
+}
+
+i64 AddressSpaceSetForkPolicy(AddressSpace* as, u64 lo, u64 hi, ForkPolicy policy)
+{
+    if (as == nullptr || !UserPageRangeValid(lo, hi))
+    {
+        return -22;
+    }
+    AddressSpaceMutationGuard mutation(*as);
+    if (policy == ForkPolicy::WipeOnFork && FileVmasOverlapMutationLocked(as, lo, hi))
+    {
+        return -22;
+    }
+    if (policy == ForkPolicy::DontFork || policy == ForkPolicy::DoFork)
+    {
+        if (!SplitFileVmasAtMutationLocked(as, lo) || !SplitFileVmasAtMutationLocked(as, hi))
+        {
+            return -12;
+        }
+        for (u16 i = 0; i < as->file_vma_count; ++i)
+        {
+            AddressSpaceFileVma& v = as->file_vmas[i];
+            if (v.lo >= lo && v.hi <= hi)
+            {
+                v.flags =
+                    (policy == ForkPolicy::DontFork) ? (v.flags | kFileVmaDontFork) : (v.flags & ~kFileVmaDontFork);
+            }
+        }
+    }
+    sync::SpinLockGuard guard(as->regions_lock);
+    if (policy == ForkPolicy::WipeOnFork)
+    {
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            const u64 va = as->regions[i].vaddr;
+            if (va < lo || va >= hi)
+            {
+                continue;
+            }
+            u64* leaf = WalkToPteIn(as->pml4_virt, va, nullptr);
+            if (leaf != nullptr && (__atomic_load_n(leaf, __ATOMIC_ACQUIRE) & kPageUserShared) != 0)
+            {
+                return -22; // Linux: EINVAL for shared mappings
+            }
+        }
+    }
+    for (u16 i = 0; i < as->region_count; ++i)
+    {
+        const u64 va = as->regions[i].vaddr;
+        if (va < lo || va >= hi)
+        {
+            continue;
+        }
+        u64* leaf = WalkToPteIn(as->pml4_virt, va, nullptr);
+        if (leaf == nullptr)
+        {
+            continue;
+        }
+        // Software bits only: no TLB effect, CAS against hardware A/D.
+        u64 observed = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
+        for (;;)
+        {
+            u64 desired = observed;
+            switch (policy)
+            {
+            case ForkPolicy::DontFork:
+                desired |= kPageUserDontFork;
+                break;
+            case ForkPolicy::DoFork:
+                desired &= ~kPageUserDontFork;
+                break;
+            case ForkPolicy::WipeOnFork:
+                desired |= kPageUserWipeOnFork;
+                break;
+            case ForkPolicy::KeepOnFork:
+                desired &= ~kPageUserWipeOnFork;
+                break;
+            }
+            if (desired == observed || __atomic_compare_exchange_n(leaf, &observed, desired, /*weak=*/false,
+                                                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            {
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* parent_view)
+{
+    if (parent_view == nullptr)
         return core::Err{core::ErrorCode::InvalidArgument};
+    KASSERT(sched::CurrentTask() != nullptr && parent_view->mutation_lock.owner == sched::CurrentTask(), "mm/as",
+            "AddressSpaceForkMutationLocked requires caller to own parent->mutation_lock");
+    // COW write-protects parent PTEs (the logical contents never change) and
+    // the TLB flush / lease query APIs take a mutable AS. The caller's
+    // mutation_lock is what makes that safe, not constness.
+    AddressSpace* parent = const_cast<AddressSpace*>(parent_view);
+
     // Not RESULT_TRY_ASSIGN: clang-format misparses a pointer-typed
     // macro arg as multiplication (`AddressSpace * child`). The
     // explicit unwrap keeps the file's `Type* var` pointer style.
@@ -1841,10 +3009,36 @@ core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
         return core::Err{child_r.error()};
     AddressSpace* child = child_r.value();
 
-    // Stabilize the parent's owned-frame ledger for the whole copy, but
-    // take the IRQ-saving structural lock only long enough to snapshot
-    // one row and its PTE. Frame allocation and memcpy remain sleepable.
-    AddressSpaceMutationGuard parent_mutation(*parent);
+    // Every parent PTE downgraded below must be flushed from every CPU
+    // running the parent before parent->mutation_lock is released, on the
+    // success AND the failure path: a stale writable translation would let
+    // a parent thread write a frame the child now shares.
+    bool parent_downgraded = false;
+    struct ParentFlushGuard
+    {
+        AddressSpace* as;
+        bool* needed;
+        ~ParentFlushGuard()
+        {
+            if (*needed)
+            {
+                ScopedTaskIrqEnableForShootdown shootdown_irq;
+                ConfirmedUserTlbFlushAll(as);
+            }
+        }
+    } flush_guard{parent, &parent_downgraded};
+
+    // Inherit file VMAs first (each retains its page-cache file) so the
+    // child can demand-fill pages the parent never touched.
+    if (!CopyFileVmasForFork(parent, child))
+    {
+        AddressSpaceRelease(child);
+        return core::Err{core::ErrorCode::OutOfMemory};
+    }
+
+    // Caller holds parent->mutation_lock for the entire walk; take the
+    // IRQ-saving structural lock only long enough to snapshot/downgrade one
+    // row's PTE. Frame allocation, page copies and child maps stay sleepable.
     u16 parent_region_count = 0;
     {
         sync::SpinLockGuard parent_guard(parent->regions_lock);
@@ -1876,32 +3070,91 @@ core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
             AddressSpaceRelease(child);
             return core::Err{core::ErrorCode::InvalidArgument};
         }
-        // Extract flags: mask out the address bits, keep the
-        // protection / present / user / NX flags, and strip any temporal-W^X
-        // JIT bit so forked children inherit strict NX + sticky ever-writable.
-        const u64 flags = UserPteFlagsForFork(parent_pte & ~kAddrMask);
-        auto child_frame_r = AllocateFrame();
-        if (!child_frame_r)
+
+        // A live write lease pins W on its pages: deep-copy them instead of
+        // write-protecting the parent underneath the lease holder.
+        const bool leased = RangeOverlapsWriteLease(parent, va, va + kPageSize);
+        CowForkKind kind = CowClassifyForFork(parent_pte, leased);
+        if (kind == CowForkKind::Skip)
         {
-            AddressSpaceRelease(child);
-            return core::Err{child_frame_r.error()};
+            continue; // MADV_DONTFORK
         }
-        const PhysAddr child_frame = child_frame_r.value();
-        // Copy page contents through the direct-map alias.
-        const void* src = PhysToVirt(parent_frame);
-        void* dst = PhysToVirt(child_frame);
-        memcpy(dst, src, kPageSize);
+        const bool shares_frame =
+            kind == CowForkKind::ShareCow || kind == CowForkKind::ShareRo || kind == CowForkKind::ShareShared;
+        if (shares_frame && !PageRefShare(parent_frame))
+        {
+            // Sharer table unavailable: a private copy is always correct.
+            // A MAP_SHARED page cannot be copied without breaking sharing,
+            // so that is a hard failure.
+            if (kind == CowForkKind::ShareShared)
+            {
+                AddressSpaceRelease(child);
+                return core::Err{core::ErrorCode::OutOfMemory};
+            }
+            kind = CowForkKind::DeepCopy;
+        }
+
+        u64 parent_after = parent_pte;
+        if (kind == CowForkKind::ShareCow)
+        {
+            // Write-protect the parent leaf. CAS so a concurrent hardware
+            // A/D update by a peer CPU is neither lost nor resurrected with W.
+            sync::SpinLockGuard parent_guard(parent->regions_lock);
+            u64* parent_pte_ptr = WalkToPteIn(parent->pml4_virt, va, nullptr);
+            KASSERT(parent_pte_ptr != nullptr, "mm/as", "fork: validated parent PTE disappeared");
+            u64 observed = __atomic_load_n(parent_pte_ptr, __ATOMIC_ACQUIRE);
+            for (;;)
+            {
+                KASSERT((observed & kAddrMask) == parent_frame, "mm/as", "fork: parent PTE frame changed under lock");
+                const u64 desired = CowParentPteAfterFork(observed, CowForkKind::ShareCow);
+                if (__atomic_compare_exchange_n(parent_pte_ptr, &observed, desired, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE))
+                {
+                    parent_after = desired;
+                    break;
+                }
+            }
+            if ((parent_pte & kPageWritable) != 0)
+            {
+                parent_downgraded = true;
+            }
+        }
+
+        const u64 child_flags = CowChildFlagsForFork(parent_after, kind);
+        PhysAddr child_frame = parent_frame;
+        if (kind == CowForkKind::DeepCopy || kind == CowForkKind::WipeZero)
+        {
+            auto child_frame_r = AllocateFrame();
+            if (!child_frame_r)
+            {
+                AddressSpaceRelease(child);
+                return core::Err{child_frame_r.error()};
+            }
+            child_frame = child_frame_r.value();
+            void* dst = PhysToVirt(child_frame);
+            if (kind == CowForkKind::WipeZero)
+            {
+                memset(dst, 0, kPageSize);
+            }
+            else
+            {
+                memcpy(dst, PhysToVirt(parent_frame), kPageSize);
+            }
+        }
         // Deliberately drop parent_region.reservation_token here. Tokens are
         // capabilities scoped to one AS and are never inherited by fork;
         // committed caller-stack pages become ordinary child-owned mappings.
         // Linux child Tasks receive no owned-stack descriptor, so they cannot
         // demand-grow through the parent's uncommitted reservation window.
-        if (!AddressSpaceMapUserPage(child, va, child_frame, flags))
+        if (!AddressSpaceMapUserPage(child, va, child_frame, child_flags))
         {
             // A fork is all-or-nothing. The child owns none of this
-            // frame on refusal, and releasing the partial AS reclaims
-            // every page committed by earlier iterations.
-            FreeFrame(child_frame);
+            // frame on refusal (drop the share / the private copy), and
+            // releasing the partial AS reclaims every page committed by
+            // earlier iterations. Parent pages already marked Cow stay
+            // correct: once the child is gone their frames are exclusive
+            // again and the next write reuses them in place.
+            PageRefRelease(child_frame);
             AddressSpaceRelease(child);
             return core::Err{core::ErrorCode::OutOfMemory};
         }
@@ -1909,13 +3162,24 @@ core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
     return child;
 }
 
+core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
+{
+    if (parent == nullptr)
+        return core::Err{core::ErrorCode::InvalidArgument};
+    AddressSpaceMutationGuard parent_mutation(*parent);
+    return AddressSpaceForkMutationLocked(parent);
+}
+
 void AddressSpaceClearUserMappings(AddressSpace* as)
 {
     if (as == nullptr)
         return;
+    AddressSpaceFileVma* detached_vmas = nullptr;
+    u16 detached_vma_count = 0;
     for (;;)
     {
         bool pinned = false;
+        bool cleared = false;
         {
             AddressSpaceMutationGuard mutation(*as);
             pinned = AddressSpaceHasWriteLeases(as);
@@ -1930,7 +3194,8 @@ void AddressSpaceClearUserMappings(AddressSpace* as)
                         sync::SpinLockGuard guard(as->regions_lock);
                         if (as->region_count == 0)
                         {
-                            return;
+                            cleared = true;
+                            break;
                         }
                         retired = DetachUserPageByIndexLocked(as, u16(as->region_count - 1));
                     }
@@ -1938,10 +3203,22 @@ void AddressSpaceClearUserMappings(AddressSpace* as)
                         ScopedTaskIrqEnableForShootdown shootdown_irq;
                         TlbShootdownAddr(as, retired.virt);
                     }
-                    FreeFrame(retired.frame);
+                    RetireOwnedFrame(retired.frame, retired.pte);
                     ReleaseRetiredPageTables(retired.page_tables);
                 }
+                // exec: file mappings die with the old image.
+                detached_vmas = as->file_vmas;
+                detached_vma_count = as->file_vma_count;
+                as->file_vmas = nullptr;
+                as->file_vma_count = 0;
+                as->file_vma_capacity = 0;
+                ++as->file_vma_generation;
             }
+        }
+        if (cleared)
+        {
+            ReleaseDetachedFileVmas(detached_vmas, detached_vma_count);
+            return;
         }
         KASSERT(pinned, "mm/as", "write-lease wait lost its predicate");
         sched::SchedYield();
@@ -2001,8 +3278,22 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
         }
         else
         {
-            const u64 frame = *pte & kAddrMask;
-            *pte = frame | UserPteMergedFlagsForProtect(*pte, new_flags) | kPagePresent;
+            // CAS: hardware may set A/D concurrently. CowApplyProtect keeps
+            // the soft policy bits (Shared / DontFork / WipeOnFork) and turns
+            // a write grant on a still-shared private frame into Cow so the
+            // next write copies instead of scribbling on the sibling's page.
+            u64 observed = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+            for (;;)
+            {
+                const u64 frame = observed & kAddrMask;
+                const u64 merged = UserPteMergedFlagsForProtect(observed, new_flags);
+                const u64 desired = frame | CowApplyProtect(merged, observed, PageRefSharers(frame)) | kPagePresent;
+                if (__atomic_compare_exchange_n(pte, &observed, desired, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE))
+                {
+                    break;
+                }
+            }
         }
     }
     if (refused_write_to_exec)
@@ -2051,6 +3342,10 @@ bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt)
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
         constexpr u64 kRequiredRwNx = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
         if (pte == nullptr || (*pte & kRequiredRwNx) != kRequiredRwNx || (*pte & kPageGlobal) != 0)
+            return false;
+        // A JIT page flips between RW and RX in place; its frame must be
+        // exclusively this AS's (never COW-shared, page-cache or MAP_SHARED).
+        if (!CowPteMayBecomeJit(*pte, PageRefSharers(*pte & kAddrMask)))
             return false;
         *pte = (*pte) | kPageUserJit | kPageUserEverWritable;
     }
@@ -2242,6 +3537,64 @@ PhysAddr AddressSpaceLookupUserFrame(const AddressSpace* as, u64 virt)
     return kNullFrame;
 }
 
+bool AddressSpaceIsExclusivePrePublication(const AddressSpace* as)
+{
+    if (as == nullptr)
+        return false;
+    return __atomic_load_n(&as->refcount.value, __ATOMIC_ACQUIRE) == 1 &&
+           __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE) == 0;
+}
+
+AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace* as, u16 index, u64* vaddr_out,
+                                                                   void* kernel_dst)
+{
+    if (vaddr_out != nullptr)
+    {
+        *vaddr_out = 0;
+    }
+    if (as == nullptr || vaddr_out == nullptr || kernel_dst == nullptr)
+    {
+        return AddressSpaceRegionCopyStatus::InvalidArgument;
+    }
+
+    AddressSpaceMutationGuard mutation(*as);
+    u64 vaddr = 0;
+    PhysAddr frame = kNullFrame;
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        if (as->region_count > as->region_capacity || as->region_count > as->frame_budget ||
+            (as->region_count != 0 && as->regions == nullptr))
+        {
+            return AddressSpaceRegionCopyStatus::CorruptLedger;
+        }
+        if (index >= as->region_count)
+        {
+            return AddressSpaceRegionCopyStatus::EndOfTable;
+        }
+        const AddressSpaceUserRegion& region = as->regions[index];
+        constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+        if ((region.vaddr & (kPageSize - 1)) != 0 || region.vaddr > kUserLastPage || region.frame == kNullFrame ||
+            (region.frame & (kPageSize - 1)) != 0)
+        {
+            return AddressSpaceRegionCopyStatus::CorruptLedger;
+        }
+        u64* pte = WalkToPteIn(as->pml4_virt, region.vaddr, nullptr);
+        constexpr u64 kReadableUser = kPagePresent | kPageUser;
+        if (pte == nullptr || (*pte & kReadableUser) != kReadableUser || (*pte & kAddrMask) != region.frame)
+        {
+            return AddressSpaceRegionCopyStatus::CorruptLedger;
+        }
+        vaddr = region.vaddr;
+        frame = region.frame;
+    }
+
+    // mutation_lock remains held across the direct-map copy, pinning `frame`
+    // against concurrent unmap/release without holding regions_lock.
+    memcpy(kernel_dst, PhysToVirt(frame), kPageSize);
+    *vaddr_out = vaddr;
+    return AddressSpaceRegionCopyStatus::Ok;
+}
+
 bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace* as, AddressSpaceUserRegionSummary* out)
 {
     if (out == nullptr)
@@ -2301,33 +3654,39 @@ bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace* as, AddressSpa
 
 namespace
 {
-bool CopyUserMemoryTransaction(AddressSpace* as, u64 user_va, void* kernel_buffer, u64 len, bool write)
+enum class UserCopyAttempt : u8
 {
-    if (len == 0)
-    {
-        return true;
-    }
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    const u64 page_offset = user_va & (kPageSize - 1);
-    if (as == nullptr || kernel_buffer == nullptr || user_va > kUserMax || len > (kPageSize - page_offset))
-    {
-        return false;
-    }
+    Done,
+    Refused,
+    NeedsFault, // Cow page (write) or not-yet-filled file page
+};
 
+UserCopyAttempt TryCopyUserMemoryOnce(AddressSpace* as, u64 user_va, void* kernel_buffer, u64 len, bool write)
+{
+    const u64 page_offset = user_va & (kPageSize - 1);
     AddressSpaceMutationGuard mutation(*as);
     u64 pte_value = 0;
     {
         sync::SpinLockGuard guard(as->regions_lock);
         u64* pte = WalkToPteIn(as->pml4_virt, user_va, nullptr);
-        if (pte == nullptr)
-        {
-            return false;
-        }
-        pte_value = *pte;
+        pte_value = (pte != nullptr) ? __atomic_load_n(pte, __ATOMIC_ACQUIRE) : 0;
         constexpr u64 kReadableUser = kPagePresent | kPageUser;
-        if ((pte_value & kReadableUser) != kReadableUser || (write && (pte_value & kPageWritable) == 0))
+        if ((pte_value & kReadableUser) != kReadableUser)
         {
-            return false;
+            return (pte_value & kPagePresent) == 0 &&
+                           FindFileVmaMutationLocked(as, user_va & ~(kPageSize - 1)) != kNoFileVma
+                       ? UserCopyAttempt::NeedsFault
+                       : UserCopyAttempt::Refused;
+        }
+        if (write && (pte_value & kPageWritable) == 0)
+        {
+            return (pte_value & kPageUserCow) != 0 ? UserCopyAttempt::NeedsFault : UserCopyAttempt::Refused;
+        }
+        if (write && (pte_value & kPageUserShared) != 0)
+        {
+            // A direct-map store bypasses the MMU's dirty tracking; record it
+            // so msync / munmap write the MAP_SHARED page back.
+            __atomic_fetch_or(pte, kCowPteDirty, __ATOMIC_ACQ_REL);
         }
     }
 
@@ -2340,7 +3699,44 @@ bool CopyUserMemoryTransaction(AddressSpace* as, u64 user_va, void* kernel_buffe
     {
         memcpy(kernel_buffer, direct, len);
     }
-    return true;
+    return UserCopyAttempt::Done;
+}
+
+bool CopyUserMemoryTransaction(AddressSpace* as, u64 user_va, void* kernel_buffer, u64 len, bool write)
+{
+    if (len == 0)
+    {
+        return true;
+    }
+    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
+    const u64 page_offset = user_va & (kPageSize - 1);
+    if (as == nullptr || kernel_buffer == nullptr || user_va > kUserMax || len > (kPageSize - page_offset))
+    {
+        return false;
+    }
+    // A Cow / unfilled file page is resolved exactly like the user's own
+    // access would be, then the copy is retried (bounded: a concurrent
+    // fork may re-protect the page between rounds).
+    for (u32 round = 0; round < 4; ++round)
+    {
+        switch (TryCopyUserMemoryOnce(as, user_va, kernel_buffer, len, write))
+        {
+        case UserCopyAttempt::Done:
+            return true;
+        case UserCopyAttempt::Refused:
+            return false;
+        case UserCopyAttempt::NeedsFault:
+            // Same K7 rule as the #PF path: no sleeping file fill while this
+            // task owns a kernel mutex the fill may need.
+            if (AddressSpaceResolveUserFault(as, user_va, write, /*is_exec=*/false,
+                                             !sched::CurrentTaskOwnsInternalMutex()) != UserFaultResult::Handled)
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    return false;
 }
 } // namespace
 
@@ -2367,6 +3763,20 @@ AddressSpaceWriteLeaseStatus AddressSpaceAcquireWriteLease(AddressSpace* as, u64
         // Never overwrite a live or non-canonical output object: doing so could
         // orphan both the exact ledger row and its AddressSpace reference.
         return AddressSpaceWriteLeaseStatus::InvalidArgument;
+    }
+
+    // Break COW / fill file pages before the exclusive lease transaction so
+    // the leased pages are genuinely writable (the lease writes through the
+    // direct map, which never faults). Unresolvable pages fall through to
+    // the Unmapped / NotWritable verdicts below.
+    for (u64 page = user_va & ~(kPageSize - 1); page < hi; page += kPageSize)
+    {
+        const u64 pte = AddressSpaceProbePteRaw(as, page);
+        if ((pte & kPagePresent) == 0 || (pte & kPageUserCow) != 0)
+        {
+            (void)AddressSpaceResolveUserFault(as, page, /*is_write=*/true, /*is_exec=*/false,
+                                               !sched::CurrentTaskOwnsInternalMutex());
+        }
     }
 
     AddressSpaceMutationGuard mutation(*as);
@@ -2425,6 +3835,12 @@ AddressSpaceWriteLeaseStatus AddressSpaceAcquireWriteLease(AddressSpace* as, u64
             if ((*pte & kPageWritable) == 0)
             {
                 return AddressSpaceWriteLeaseStatus::NotWritable;
+            }
+            if ((*pte & kPageUserShared) != 0)
+            {
+                // Lease stores bypass the MMU: pre-mark the MAP_SHARED page
+                // dirty (msync keeps leased pages dirty, see SyncFileRange).
+                __atomic_fetch_or(pte, kCowPteDirty, __ATOMIC_ACQ_REL);
             }
             if (page == last_page)
             {
@@ -2623,6 +4039,8 @@ void AddressSpaceRelease(AddressSpace* as)
     KASSERT_WITH_VALUE(active_cpu_mask == 0, "mm/as", "AddressSpaceRelease while AS active on a peer CPU",
                        active_cpu_mask);
 
+    AddressSpaceFileVma* detached_vmas = nullptr;
+    u16 detached_vma_count = 0;
     {
         AddressSpaceMutationGuard mutation(*as);
         KASSERT(!AddressSpaceHasWriteLeases(as), "mm/as", "AddressSpaceRelease with live write lease");
@@ -2645,6 +4063,7 @@ void AddressSpaceRelease(AddressSpace* as)
         for (;;)
         {
             PhysAddr frame = kNullFrame;
+            u64 old_pte = 0;
             {
                 sync::SpinLockGuard guard(as->regions_lock);
                 if (as->region_count == 0)
@@ -2653,10 +4072,21 @@ void AddressSpaceRelease(AddressSpace* as)
                 }
                 --as->region_count;
                 frame = as->regions[as->region_count].frame;
+                // No CPU runs this AS any more (asserted above), so the
+                // leaf is stable; read it for the MAP_SHARED dirty bit.
+                u64* pte = WalkToPteIn(as->pml4_virt, as->regions[as->region_count].vaddr, nullptr);
+                old_pte = (pte != nullptr) ? *pte : 0;
             }
-            FreeFrame(frame);
+            // Frames may be shared (COW fork, page cache, vvar): drop this
+            // AS's reference instead of freeing outright.
+            RetireOwnedFrame(frame, old_pte);
         }
         arch::SerialWrite("[as] regions freed\n");
+        detached_vmas = as->file_vmas;
+        detached_vma_count = as->file_vma_count;
+        as->file_vmas = nullptr;
+        as->file_vma_count = 0;
+        as->file_vma_capacity = 0;
 
         // Free intermediate user-half tables, then the PML4 itself.
         FreeUserHalfTables(as->pml4_virt);
@@ -2673,6 +4103,10 @@ void AddressSpaceRelease(AddressSpace* as)
         KFree(as->regions);
         as->regions = nullptr;
     }
+
+    // File references drop outside mutation_lock: the last one writes the
+    // file back (FS I/O).
+    ReleaseDetachedFileVmas(detached_vmas, detached_vma_count);
 
     // mutation's destructor must release the embedded lock before the
     // AddressSpace allocation itself becomes invalid.
@@ -3165,6 +4599,142 @@ void AddressSpaceSelfTest()
     // wanted, spawn it via sched::SchedCreate after scheduler
     // bring-up — the worker's kernel stack is in kernel-half, so
     // the CR3 flip is safe from that context.
+
+    // Wave 13 lifetime contracts: exclusive pre-publication check, O(1)
+    // transaction-safe indexed region copy, atomic exact-frame unmap, and
+    // mutation-locked fork for sibling-quiesced MT fork().
+    if (!AddressSpaceIsExclusivePrePublication(a))
+    {
+        PanicAs("self-test: fresh private AS did not report exclusive pre-publication", 0);
+    }
+    AddressSpaceRetain(a);
+    if (AddressSpaceIsExclusivePrePublication(a))
+    {
+        AddressSpaceRelease(a);
+        PanicAs("self-test: shared AS reported exclusive pre-publication", 0);
+    }
+    AddressSpaceRelease(a);
+
+    {
+        u8 copied_page[kPageSize]{};
+        u64 copied_va = 0;
+        if (AddressSpaceCopyUserRegionPageByIndex(a, 0, &copied_va, copied_page) != AddressSpaceRegionCopyStatus::Ok ||
+            copied_va != kTestVa || copied_page[37] != leased_probe[0] || copied_page[40] != leased_probe[3])
+        {
+            PanicAs("self-test: AddressSpaceCopyUserRegionPageByIndex failed for index 0", copied_va);
+        }
+        if (AddressSpaceCopyUserRegionPageByIndex(a, 1, &copied_va, copied_page) !=
+                AddressSpaceRegionCopyStatus::EndOfTable ||
+            AddressSpaceCopyUserRegionPageByIndex(nullptr, 0, &copied_va, copied_page) !=
+                AddressSpaceRegionCopyStatus::InvalidArgument)
+        {
+            PanicAs("self-test: AddressSpaceCopyUserRegionPageByIndex boundary check failed", copied_va);
+        }
+    }
+
+    {
+        constexpr u64 kExactUnmapVa = 0x0000000058000000ULL;
+        auto exact_frame_r = AllocateFrame();
+        if (!exact_frame_r)
+        {
+            PanicAs("self-test: AllocateFrame failed for exact-frame unmap check", kExactUnmapVa);
+        }
+        const PhysAddr exact_frame = exact_frame_r.value();
+        if (!AddressSpaceMapUserPage(a, kExactUnmapVa, exact_frame,
+                                     kPagePresent | kPageWritable | kPageUser | kPageNoExecute))
+        {
+            FreeFrame(exact_frame);
+            PanicAs("self-test: MapUserPage failed for exact-frame unmap check", kExactUnmapVa);
+        }
+        if (AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, kNullFrame) ||
+            AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, exact_frame + kPageSize) ||
+            AddressSpaceProbePte(a, kExactUnmapVa) != exact_frame ||
+            !AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, exact_frame) ||
+            AddressSpaceProbePte(a, kExactUnmapVa) != kNullFrame ||
+            AddressSpaceUnmapUserPageIfFrame(a, kExactUnmapVa, exact_frame))
+        {
+            PanicAs("self-test: AddressSpaceUnmapUserPageIfFrame contract failed", kExactUnmapVa);
+        }
+    }
+
+    {
+        sched::MutexLock(&a->mutation_lock);
+        auto locked_fork_r = AddressSpaceForkMutationLocked(a);
+        sched::MutexUnlock(&a->mutation_lock);
+        if (!locked_fork_r)
+        {
+            PanicAs("self-test: AddressSpaceForkMutationLocked failed", kTestVa);
+        }
+        AddressSpace* locked_fork = locked_fork_r.value();
+        if ((AddressSpaceProbePteRaw(locked_fork, kTestVa) & kPageUserEverWritable) == 0)
+        {
+            AddressSpaceRelease(locked_fork);
+            PanicAs("self-test: AddressSpaceForkMutationLocked lost sticky W^X bit", kTestVa);
+        }
+        AddressSpaceRelease(locked_fork);
+    }
+
+    // Copy-on-write fork: parent and child share the frame read-only with
+    // kPageUserCow; the child's first write copies, after which the parent
+    // is the sole owner again and its write reuses the frame in place.
+    {
+        constexpr u64 kCowVa = kTestVa + 16 * kPageSize;
+        auto cow_frame_r = AllocateFrame();
+        if (!cow_frame_r)
+        {
+            PanicAs("self-test: AllocateFrame failed for COW check", kCowVa);
+        }
+        const PhysAddr cow_frame = cow_frame_r.value();
+        const u8 original[4] = {0x11, 0x22, 0x33, 0x44};
+        const u8 child_bytes[4] = {0xC1, 0xC2, 0xC3, 0xC4};
+        const u8 parent_bytes[4] = {0xA1, 0xA2, 0xA3, 0xA4};
+        if (!AddressSpaceMapUserPage(a, kCowVa, cow_frame, kPagePresent | kPageWritable | kPageUser | kPageNoExecute))
+        {
+            FreeFrame(cow_frame);
+            PanicAs("self-test: COW map refused", kCowVa);
+        }
+        if (!AddressSpaceWriteUserMemory(a, kCowVa, original, sizeof(original)))
+        {
+            PanicAs("self-test: COW seed write failed", kCowVa);
+        }
+        auto cow_fork_r = AddressSpaceFork(a);
+        if (!cow_fork_r)
+        {
+            PanicAs("self-test: AddressSpaceFork failed during COW check", kCowVa);
+        }
+        AddressSpace* cow_child = cow_fork_r.value();
+        const u64 parent_pte = AddressSpaceProbePteRaw(a, kCowVa);
+        const u64 child_pte = AddressSpaceProbePteRaw(cow_child, kCowVa);
+        if ((parent_pte & (kPageWritable | kPageUserCow)) != kPageUserCow ||
+            (child_pte & (kPageWritable | kPageUserCow)) != kPageUserCow || (parent_pte & kAddrMask) != cow_frame ||
+            (child_pte & kAddrMask) != cow_frame || PageRefSharers(cow_frame) != 1)
+        {
+            PanicAs("self-test: fork did not share the frame copy-on-write", parent_pte);
+        }
+        u8 readback[4] = {};
+        const auto same4 = [](const u8* x, const u8* y)
+        { return x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]; };
+        if (!AddressSpaceWriteUserMemory(cow_child, kCowVa, child_bytes, sizeof(child_bytes)) ||
+            (AddressSpaceProbePteRaw(cow_child, kCowVa) & kAddrMask) == cow_frame ||
+            (AddressSpaceProbePteRaw(cow_child, kCowVa) & kPageWritable) == 0 || PageRefSharers(cow_frame) != 0 ||
+            !AddressSpaceReadUserMemory(a, kCowVa, readback, sizeof(readback)) || !same4(readback, original))
+        {
+            PanicAs("self-test: COW child write leaked into the parent", kCowVa);
+        }
+        if (!AddressSpaceWriteUserMemory(a, kCowVa, parent_bytes, sizeof(parent_bytes)) ||
+            (AddressSpaceProbePteRaw(a, kCowVa) & kAddrMask) != cow_frame ||
+            (AddressSpaceProbePteRaw(a, kCowVa) & (kPageWritable | kPageUserCow)) != kPageWritable ||
+            !AddressSpaceReadUserMemory(cow_child, kCowVa, readback, sizeof(readback)) || !same4(readback, child_bytes))
+        {
+            PanicAs("self-test: COW sole-owner reuse failed", kCowVa);
+        }
+        AddressSpaceRelease(cow_child);
+        if (!AddressSpaceUnmapUserPage(a, kCowVa))
+        {
+            PanicAs("self-test: COW page unmap failed", kCowVa);
+        }
+        arch::SerialWrite("[mm/as] COW fork self-test OK\n");
+    }
 
     AddressSpaceRelease(a);
     AddressSpaceRelease(b);

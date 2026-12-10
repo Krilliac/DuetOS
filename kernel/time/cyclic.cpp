@@ -105,7 +105,15 @@ constinit sync::SpinLock g_cyclic_lock = {};
 // the very first Low cyclic is registered. CyclicRemove also
 // wakes the queue so a remove during park exits the park early
 // (the dispatcher loop will recompute its next deadline).
+//
+// `g_low_seq` is bumped (release) under `g_cyclic_lock` on every
+// Low-heap mutation before releasing the lock and waking `g_low_wq`,
+// and checked atomically under `g_sched_lock` via
+// `WaitQueueBlockIfSequenceUnchangedTimeoutCancellable` so a
+// Register/Remove racing between lock release and enqueue can never
+// lose a wakeup and leave `kcyclic-low` parked for `kLowParkTicks`.
 constinit sched::WaitQueue g_low_wq = {};
+constinit u64 g_low_seq = 0;
 
 // Diagnostic counters. Updated under g_cyclic_lock except for
 // fires_* which are bumped from the dispatcher AFTER the
@@ -348,7 +356,9 @@ void DispatchDueLocked(CyclicLevel level, u64 now, sync::IrqFlags& flags)
 // Low-level dispatcher kthread. Loops:
 //   - take the cyclic lock, dispatch any due Low cyclics
 //   - read the next Low deadline (or 10 s park if heap empty)
-//   - WaitQueueBlockTimeout on g_low_wq up to that deadline
+//   - WaitQueueBlockIfSequenceUnchangedTimeoutCancellable on g_low_wq
+//     against g_low_seq up to that deadline (closing the lost-wakeup
+//     window between dropping g_cyclic_lock and enqueueing on g_low_wq)
 // The block is interruptible — CyclicRegister(Low) and
 // CyclicRemove(Low) call WaitQueueWakeAll(g_low_wq) so the
 // kthread re-computes its deadline immediately when the heap
@@ -393,10 +403,12 @@ constexpr u64 kLowParkTicks = 10 * 100; // 10 s @ 100 Hz
                 continue;
             }
         }
+        const u64 observed_seq = __atomic_load_n(&g_low_seq, __ATOMIC_ACQUIRE);
         sync::SpinLockRelease(g_cyclic_lock, flags);
 
         const u64 wait_ticks = (deadline > now) ? (deadline - now) : 1;
-        sched::WaitQueueBlockTimeout(&g_low_wq, wait_ticks);
+        (void)sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&g_low_wq, &g_low_seq, observed_seq,
+                                                                         wait_ticks);
     }
 }
 
@@ -460,6 +472,10 @@ CyclicId CyclicRegister(CyclicLevel level, u64 interval_ticks, CyclicFn fn, void
     HeapPush(level, slot_idx, slot.deadline_ticks);
     ++g_registrations_total;
     ++g_registrations_live;
+    if (level == CyclicLevel::Low)
+    {
+        __atomic_add_fetch(&g_low_seq, 1, __ATOMIC_RELEASE);
+    }
 
     sync::SpinLockRelease(g_cyclic_lock, flags);
 
@@ -505,6 +521,10 @@ void CyclicRemove(CyclicId id)
             slot.name = nullptr;
             ++slot.generation;
             --g_registrations_live;
+            if (removed_level == CyclicLevel::Low)
+            {
+                __atomic_add_fetch(&g_low_seq, 1, __ATOMIC_RELEASE);
+            }
             sync::SpinLockRelease(g_cyclic_lock, flags);
             if (removed_level == CyclicLevel::Low)
             {

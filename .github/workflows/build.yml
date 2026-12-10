@@ -109,7 +109,7 @@ jobs:
           for attempt in 1 2 3 4; do
             if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64; then break; fi
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -295,7 +295,7 @@ jobs:
           for attempt in 1 2 3 4; do
             if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64; then break; fi
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -333,6 +333,101 @@ jobs:
           path: |
             build/x86_64-release/duetos.iso
             build/x86_64-release/kernel/duetos-kernel.elf
+          retention-days: 7
+
+  # aarch64 bring-up tier: build the QEMU `virt` kernel (debug + release,
+  # clang + lld, no Rust, no grub) and boot the debug image under TCG with
+  # tools/test/qemu-aarch64-smoke.sh in every machine configuration the
+  # port supports. Each smoke run is a main boot (self-tests, virtio,
+  # PCIe; must print DUETOS-AARCH64-SMOKE: PASS) plus a panic-path boot
+  # (duetos.panic_test; must stop every CPU and power off). One boot takes
+  # seconds; the 300 s per-boot timeout only fires on a wedge.
+  build-aarch64:
+    name: aarch64 build + QEMU virt smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain + QEMU
+        run: |
+          for attempt in 1 2 3 4; do
+            if sudo apt-get update; then break; fi
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3 4; do
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
+                qemu-system-arm; then break; fi
+            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
+            sleep $((attempt * 5))
+          done
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+          qemu-system-aarch64 --version | head -1
+      - name: Configure + build aarch64-debug
+        run: |
+          cmake --preset aarch64-debug
+          cmake --build --preset aarch64-debug --parallel "$(nproc)"
+      - name: Configure + build aarch64-release
+        run: |
+          cmake --preset aarch64-release
+          cmake --build --preset aarch64-release --parallel "$(nproc)"
+      - name: QEMU virt smoke (all configurations)
+        shell: bash
+        run: |
+          # Exit 2 from the script means a prerequisite is missing: a
+          # required CI smoke must never skip, so it counts as a failure.
+          # The verdict is read three ways (exit code, the script's own
+          # PASS line, the kernel's PASS line in the serial log) so a run
+          # that stops checking cannot look like a pass.
+          # The step shell runs with -e; failures are collected, not fatal.
+          set +e
+          set -uo pipefail
+          failed=0
+          run_smoke() {
+            local tag="$1" preset="$2" machine="$3" modern="$4"
+            local out="smoke-${tag}.out"
+            echo "::group::aarch64 smoke ${tag} (preset=${preset} machine=${machine} modern-virtio=${modern})"
+            DUETOS_SKIP_BUILD=1 DUETOS_TIMEOUT=300 DUETOS_PRESET="${preset}" \
+              DUETOS_MACHINE="${machine}" DUETOS_VIRTIO_MODERN="${modern}" \
+              tools/test/qemu-aarch64-smoke.sh 2>&1 | tee "${out}"
+            local rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            mkdir -p aarch64-smoke-logs
+            cp -f "${out}" aarch64-smoke-logs/ || true
+            cp -f "build/${preset}/smoke/qemu-aarch64-serial.log" "aarch64-smoke-logs/serial-${tag}.log" 2>/dev/null || true
+            cp -f "build/${preset}/smoke/qemu-aarch64-serial-panic.log" "aarch64-smoke-logs/serial-panic-${tag}.log" 2>/dev/null || true
+            if [ "${rc}" -ne 0 ]; then
+              echo "::error::aarch64 smoke ${tag}: script exit code ${rc} (1 = regression, 2 = prerequisite missing)"
+              failed=1
+              return
+            fi
+            if ! grep -qxF "qemu-aarch64-smoke: PASS (main run + panic run, machine=${machine} preset=${preset})" "${out}"; then
+              echo "::error::aarch64 smoke ${tag}: exit code 0 but no overall PASS verdict line"
+              failed=1
+              return
+            fi
+            if ! grep -qF "DUETOS-AARCH64-SMOKE: PASS" "aarch64-smoke-logs/serial-${tag}.log"; then
+              echo "::error::aarch64 smoke ${tag}: serial log lacks DUETOS-AARCH64-SMOKE: PASS"
+              failed=1
+              return
+            fi
+            echo "aarch64 smoke ${tag}: PASS"
+          }
+          run_smoke gicv2-el1 aarch64-debug virt 0
+          run_smoke gicv3 aarch64-debug virt,gic-version=3 0
+          run_smoke el2-entry aarch64-debug virt,virtualization=on 0
+          run_smoke virtio-modern aarch64-debug virt 1
+          run_smoke release aarch64-release virt 0
+          exit "${failed}"
+      - name: Upload aarch64 smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-smoke-logs
+          if-no-files-found: ignore
+          path: aarch64-smoke-logs/
           retention-days: 7
 
   # Fuzz gate: build every libFuzzer harness in tests/fuzz and run
@@ -419,7 +514,7 @@ jobs:
             if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
                 qemu-system-x86 grub-common grub-pc-bin \
                 grub-efi-amd64-bin xorriso mtools ovmf \
-                gcc-mingw-w64-x86-64; then break; fi
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -884,12 +979,16 @@ jobs:
             sleep $((attempt * 5))
           done
           for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 cmake ninja-build; then break; fi
+            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ninja-build; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
+          # tests/host generates the real linux-vdso.so.1 image
+          # (tools/build/build-linux-vdso.sh: clang + ld.lld + objcopy) for
+          # test_mm_cow_pagecache_vdso; configure fails without ld.lld.
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \

@@ -51,6 +51,15 @@ struct DuetosExfatDirEntry
     u8 _pad4[7];
 };
 
+struct DuetosExfatUpcaseDirent
+{
+    u32 table_checksum;
+    u32 first_cluster;
+    u64 data_length;
+    u8 ok;
+    u8 _pad[7];
+};
+
 extern "C"
 {
     /// Probe + parse an exFAT VBR (Volume Boot Record). Returns
@@ -77,6 +86,15 @@ extern "C"
     /// 0 on invalid input, 0xFFFFFFFF on end-of-chain (any value >=
     /// 0xFFFFFFF8 per spec), otherwise the next cluster index.
     u32 duetos_exfat_fat_chain_next(const u8* fat, usize fat_len, u32 cluster);
+
+    /// Parse a 32-byte Up-case Table root directory entry (type 0x82).
+    /// Returns true with `out->ok = 1` when type, cluster (>= 2), and
+    /// even byte length (2..=131072) validate per exFAT spec §7.2.
+    bool duetos_exfat_parse_upcase_dirent(const u8* buf, usize len, DuetosExfatUpcaseDirent* out);
+
+    /// Advance the incremental 32-bit exFAT Up-case Table checksum
+    /// (spec §7.2.2) across `buf[0..len)`.
+    u32 duetos_exfat_upcase_checksum_step(u32 state, const u8* buf, usize len);
 }
 
 } // namespace duetos::fs::exfat

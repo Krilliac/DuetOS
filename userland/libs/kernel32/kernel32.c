@@ -451,6 +451,26 @@ typedef struct
 static DUETOS_TP_TIMER g_tp_timers[DUETOS_TP_TIMER_MAX];
 static volatile int g_tp_thread_started = 0;
 
+__declspec(dllexport) BOOL CloseHandle(HANDLE h); /* kernel32_io.c */
+
+/* Invoke one timer's callback and clear its `running` flag. The flag
+ * store is the last touch of the slot, so CloseThreadpoolTimer (which
+ * waits for running == 0) may recycle it immediately afterwards. */
+static void tp_timer_invoke(DUETOS_TP_TIMER* t)
+{
+    DUETOS_TP_TIMER_CALLBACK cb = t->callback;
+    void* ctx = t->context;
+    if (cb != (DUETOS_TP_TIMER_CALLBACK)0)
+        cb((void*)0, ctx, (void*)t);
+    __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
+}
+
+static DWORD tp_timer_fire_thread(void* arg)
+{
+    tp_timer_invoke((DUETOS_TP_TIMER*)arg);
+    return 0;
+}
+
 static DWORD tp_timer_service_thread(void* arg)
 {
     (void)arg;
@@ -463,6 +483,12 @@ static DWORD tp_timer_service_thread(void* arg)
             if (!t->in_use || !t->armed || now < t->due_ms)
                 continue;
 
+            /* A timer whose previous callback is still executing is
+             * not re-entered: the fire stays due and is delivered on
+             * the first poll after that callback returns. */
+            if (t->running || t->callback == (DUETOS_TP_TIMER_CALLBACK)0)
+                continue;
+
             /* Re-arm (or disarm) BEFORE the callback runs so a
              * callback that calls SetThreadpoolTimer on its own
              * timer wins over the periodic re-arm below. */
@@ -471,13 +497,20 @@ static DWORD tp_timer_service_thread(void* arg)
             else
                 t->armed = 0;
 
-            DUETOS_TP_TIMER_CALLBACK cb = t->callback;
-            void* ctx = t->context;
-            if (cb == (DUETOS_TP_TIMER_CALLBACK)0)
-                continue;
             t->running = 1;
-            cb((void*)0, ctx, (void*)t);
-            t->running = 0;
+            /* Run the callback on its own short-lived thread so a
+             * long-running or blocking callback only delays its own
+             * timer. If a thread cannot be created, run it inline. */
+            DWORD ctid = 0;
+            HANDLE ch = CreateThread((void*)0, 0, tp_timer_fire_thread, (void*)t, 0, &ctid);
+            if (ch == (HANDLE)0)
+            {
+                tp_timer_invoke(t);
+            }
+            else
+            {
+                (void)CloseHandle(ch);
+            }
         }
         Sleep(10);
     }
@@ -496,11 +529,12 @@ static void tp_timer_ensure_service(void)
     (void)h;
 }
 
-// GAP: one shared service thread runs every callback, so a long-running or
-// blocking callback delays every other threadpool timer in the process, and
-// the 10 ms poll is the resolution floor. The pcbe (TP_CALLBACK_ENVIRON)
-// argument is accepted but not honoured — there is no pool to assign to.
-// Revisit when a real worker pool lands.
+// One shared service thread tracks due times (10 ms poll, which is also the
+// resolution floor); each due callback runs on its own short-lived thread,
+// so a blocking callback delays only its own timer. The pcbe
+// (TP_CALLBACK_ENVIRON) argument is accepted but ignored: DuetOS has no
+// CreateThreadpool / private-pool objects to assign a timer to, so every
+// timer belongs to the process default pool.
 __declspec(dllexport) void* CreateThreadpoolTimer(DUETOS_TP_TIMER_CALLBACK pfnti, void* pv, void* pcbe)
 {
     (void)pcbe;
@@ -657,11 +691,13 @@ __declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* l
     return (DWORD)rv;
 }
 
+extern DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                               DWORD dwMilliseconds, BOOL bAlertable);
+
 __declspec(dllexport) DWORD WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
                                                      DWORD dwMilliseconds, BOOL bAlertable)
 {
-    (void)bAlertable;
-    return WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
+    return kernel32_wait_multiple_objects_ex(nCount, lpHandles, bWaitAll, dwMilliseconds, bAlertable);
 }
 
 __declspec(dllexport) LONG ApiSetQueryApiSetPresence(const void* Namespace, unsigned char* Present)

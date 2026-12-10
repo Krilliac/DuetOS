@@ -51,11 +51,22 @@ class BestEffortApiExists(unittest.TestCase):
         self.assertIn("Fat32EndBestEffort", FAT32_H)
 
     def test_acquire_is_actually_bounded(self) -> None:
-        impl = body(FAT32_C, "bool Fat32BeginBestEffort(")
-        self.assertIn("MutexLockTimed", impl,
+        for sig in ("bool Fat32BeginBestEffort(", "bool Fat32BeginBestEffortForVolume("):
+            with self.subTest(signature=sig):
+                wrapper = body(FAT32_C, sig)
+                self.assertIn("BeginBestEffortSlot(", wrapper)
+                self.assertNotRegex(wrapper, r"\bMutexLock\s*\(",
+                                    "must not fall back to a blocking acquire")
+
+        helper = body(FAT32_C, "bool BeginBestEffortSlot(")
+        self.assertIn("MutexLockTimed", helper,
                       "an unbounded MutexLock here would defeat the whole point")
-        self.assertNotRegex(impl, r"\bMutexLock\s*\(",
+        self.assertIn("try_lock()", helper,
+                      "host-test path must also use a non-blocking try_lock")
+        self.assertNotRegex(helper, r"\bMutexLock\s*\(",
                             "must not fall back to a blocking acquire")
+        self.assertNotRegex(helper, r"\.lock\s*\(",
+                            "host-test path must not fall back to a blocking lock")
 
     def test_result_cannot_be_silently_ignored(self) -> None:
         self.assertIn("[[nodiscard]]", FAT32_H,
@@ -64,8 +75,23 @@ class BestEffortApiExists(unittest.TestCase):
     def test_reentrant_call_is_refused(self) -> None:
         # Re-entering would make the paired End release a lock an outer
         # scope still owns.
-        impl = body(FAT32_C, "bool Fat32BeginBestEffort(")
-        self.assertIn("owner == me", impl)
+        for sig in ("bool Fat32BeginBestEffort(", "bool Fat32BeginBestEffortForVolume("):
+            with self.subTest(signature=sig):
+                self.assertIn("BeginBestEffortSlot(", body(FAT32_C, sig))
+
+        helper = body(FAT32_C, "bool BeginBestEffortSlot(")
+        self.assertIn("AtomicLoadAcquire(&state.mutex.owner) == me", helper)
+        self.assertLess(
+            helper.index("AtomicLoadAcquire(&state.mutex.owner) == me"),
+            helper.index("MutexLockTimed"),
+            "kernel reentrancy refusal must run before attempting acquisition",
+        )
+        self.assertIn("state.owner_host_tid.load(std::memory_order_acquire) == me", helper)
+        self.assertLess(
+            helper.index("state.owner_host_tid.load(std::memory_order_acquire) == me"),
+            helper.index("try_lock()"),
+            "host-test reentrancy refusal must run before attempting acquisition",
+        )
 
 
 class HeartbeatNeverBlocks(unittest.TestCase):

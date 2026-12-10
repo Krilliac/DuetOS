@@ -40,10 +40,17 @@
  * cleans the stack.
  */
 
+#include "../common/duet_seh32.h"
+
 typedef unsigned int size_t;
 
 /* Defined in msvcrt_32.c. */
 void abort(void);
+void* malloc(size_t n);
+void* realloc(void* ptr, size_t n);
+
+#define MSVCRT32_PROCENV_VA 0x65000000u
+#define MSVCRT32_UEF_SLOT_OFF 0x600u
 
 /* ------------------------------------------------------------------
  * CRT internal locks — _lock(locknum) / _unlock(locknum)
@@ -167,20 +174,57 @@ __declspec(dllexport) int atexit(Msvcrt32AtexitFn fn)
     return _onexit(fn) != (Msvcrt32AtexitFn)0 ? 0 : -1;
 }
 
-/* __dllonexit(fn, pbegin, pend) is the DLL-scoped registrar. Its real
- * signature threads the caller's own table through pbegin/pend so
- * each DLL owns its list; we register into the single process table
- * instead, which is equivalent for an image set that is never
- * unloaded (FreeLibrary is a no-op in kernel32_32). */
-// GAP: the caller's per-DLL table (pbegin/pend) is not threaded - a
-// handler registered here runs at process exit rather than at
-// FreeLibrary time. Revisit if DLL unload ever becomes real.
+/* __dllonexit(fn, pbegin, pend) — per-DLL atexit/onexit table registrar.
+ * Threads the caller DLL's own heap-backed [pbegin, pend) pointer array so
+ * each DLL owns its LIFO teardown list independently (walked by the DLL's
+ * CRT on DLL_PROCESS_DETACH). Falls back to the process-wide table when
+ * pbegin/pend are NULL. */
 __declspec(dllexport) Msvcrt32AtexitFn __dllonexit(Msvcrt32AtexitFn fn, Msvcrt32AtexitFn** pbegin,
                                                    Msvcrt32AtexitFn** pend)
 {
-    (void)pbegin;
-    (void)pend;
-    return _onexit(fn);
+    if (fn == (Msvcrt32AtexitFn)0)
+        return (Msvcrt32AtexitFn)0;
+    if (pbegin == (Msvcrt32AtexitFn**)0 || pend == (Msvcrt32AtexitFn**)0)
+        return _onexit(fn);
+
+    msvcrt32_atexit_lock();
+    Msvcrt32AtexitFn* begin = *pbegin;
+    Msvcrt32AtexitFn* end = *pend;
+    if (begin == (Msvcrt32AtexitFn*)0 || end == (Msvcrt32AtexitFn*)0 || end < begin)
+    {
+        const size_t init_cap = 32u;
+        Msvcrt32AtexitFn* table = (Msvcrt32AtexitFn*)malloc(init_cap * sizeof(Msvcrt32AtexitFn));
+        if (table == (Msvcrt32AtexitFn*)0)
+        {
+            msvcrt32_atexit_unlock();
+            return (Msvcrt32AtexitFn)0;
+        }
+        table[0] = fn;
+        *pbegin = table;
+        *pend = table + 1;
+        msvcrt32_atexit_unlock();
+        return fn;
+    }
+
+    const size_t count = (size_t)(end - begin);
+    /* Grow whenever count reaches a 32-entry chunk boundary (keeping at least
+     * one extra slot for the appended entry without requiring _msize). */
+    if (count == 0u || (count & 31u) == 0u)
+    {
+        const size_t next_cap = count + 32u;
+        Msvcrt32AtexitFn* grown = (Msvcrt32AtexitFn*)realloc(begin, next_cap * sizeof(Msvcrt32AtexitFn));
+        if (grown == (Msvcrt32AtexitFn*)0)
+        {
+            msvcrt32_atexit_unlock();
+            return (Msvcrt32AtexitFn)0;
+        }
+        begin = grown;
+        *pbegin = begin;
+    }
+    begin[count] = fn;
+    *pend = begin + count + 1u;
+    msvcrt32_atexit_unlock();
+    return fn;
 }
 
 /* _cexit runs every registered handler in LIFO order and returns
@@ -252,19 +296,25 @@ __declspec(dllexport) int _callnewh(size_t size)
  * ------------------------------------------------------------------ */
 
 /* _XcptFilter(code, ptrs) is the __except filter MSVC wraps main() in.
- * On Windows it runs the unhandled-exception path and then reports a
- * disposition. Returning EXCEPTION_EXECUTE_HANDLER (0) makes the
- * generated __except block run, which calls _exit(code) — i.e. an
- * unhandled exception terminates, which is the behaviour we can
- * actually deliver. Matches the x86_64 thunk row (kOffPinReturn0). */
-// GAP: no unhandled-exception reporting - the filter neither invokes
-// SetUnhandledExceptionFilter's callback nor writes a dump; it only
-// selects the caller's terminate path.
+ * Consults the process-wide SetUnhandledExceptionFilter callback stored in
+ * the shared proc-env slot (DUET32_PROCENV_VA + 0x600) so CRT unhandled
+ * exceptions invoke user/app crash filters and propagate their disposition
+ * (EXCEPTION_CONTINUE_EXECUTION = -1, EXCEPTION_CONTINUE_SEARCH = 0,
+ * EXCEPTION_EXECUTE_HANDLER = 1). When no filter is installed, returns
+ * EXCEPTION_CONTINUE_SEARCH (0) / fallback disposition cleanly. */
+typedef long(__stdcall* Msvcrt32TopLevelFilterFn)(void*);
+
 __declspec(dllexport) int _XcptFilter(unsigned long xcptnum, void* pxcptinfoptrs)
 {
     (void)xcptnum;
-    (void)pxcptinfoptrs;
-    return 0; /* EXCEPTION_EXECUTE_HANDLER */
+    const unsigned* slot = (const unsigned*)(MSVCRT32_PROCENV_VA + MSVCRT32_UEF_SLOT_OFF);
+    const unsigned filter_va = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (filter_va != 0u && pxcptinfoptrs != (void*)0)
+    {
+        Msvcrt32TopLevelFilterFn fn = (Msvcrt32TopLevelFilterFn)(unsigned long)filter_va;
+        return (int)fn(pxcptinfoptrs);
+    }
+    return 0;
 }
 
 /* _except_handler4_common is the SEH4 (/GS-hardened) frame handler
@@ -284,51 +334,129 @@ __declspec(dllexport) int _XcptFilter(unsigned long xcptnum, void* pxcptinfoptrs
  * whether or not an exception is ever raised. Resolving it to a
  * defined no-handler is the difference between "runs" and "dies at
  * load-adjacent first touch". */
-// STUB: no SEH4 scope-table walk, no cookie validation, no filter or
-// finally-block execution - every frame reports "not mine", so a
-// guest's try/except and try/finally blocks never run. Requires a
-// kernel-side 32-bit exception dispatcher first: the x86_64 path
-// works end to end (kernel seh_dispatch.cpp -> ntdll
-// KiUserExceptionDispatcher -> __C_specific_handler), but it builds
-// an x64 CONTEXT and resumes at an x64 entry point. i386 SEH is a
-// different shape entirely - the fs:[0] registration chain rather
-// than .pdata tables - so none of that engine is reusable here.
+/* SEH4 common frame handler backed by shared i386 SEH4 engine. */
 __declspec(dllexport) int _except_handler4_common(unsigned long* cookie, void* check_fn, void* exception_record,
                                                   void* registration, void* context, void* dispatcher)
 {
-    (void)cookie;
-    (void)check_fn;
-    (void)exception_record;
-    (void)registration;
-    (void)context;
-    (void)dispatcher;
-    return 1; /* ExceptionContinueSearch */
+    _Static_assert(sizeof(*cookie) == sizeof(duet32_u32), "i386 cookie must be 32-bit");
+    return duet_seh32_except_handler4_common((duet32_u32*)cookie, check_fn, (DUET32_EXCEPTION_RECORD*)exception_record,
+                                             registration, (DUET32_CONTEXT*)context, dispatcher);
 }
 
 /* ------------------------------------------------------------------
  * Floating-point control word
  * ------------------------------------------------------------------ */
 
-/* _controlfp(new, mask) reads-modifies-writes the CRT's view of the
- * FP control word and returns the resulting value. The CRT startup
- * path calls it to pin precision and then stores the answer, so a
- * constant 0 return (what the x86_64 thunk gives) tells the CRT that
- * every exception mask is CLEAR — the opposite of the MSVC default,
- * and a value it may later try to restore. Tracking the word here
- * keeps the read-back coherent.
+/* _controlfp(new, mask) reads-modifies-writes the FP control word and
+ * returns the resulting value in MSVC's encoding. The change is applied
+ * to the real x87 control word (fldcw) and the SSE MXCSR (ldmxcsr), so
+ * rounding-mode and exception-mask changes take effect; the kernel
+ * saves and restores both per task across context switches.
  *
- * The seed is MSVC's _CW_DEFAULT: all six FP exceptions masked
- * (_MCW_EM = 0x0008001F) with round-to-nearest and 53-bit precision,
- * i.e. 0x0008001F. */
-// GAP: bookkeeping only - the x87/SSE control registers are not
-// actually reprogrammed, so a guest that sets a rounding mode or
-// unmasks an FP exception gets the value back but not the behaviour.
-static unsigned g_fp_control = 0x0008001Fu;
+ * MSVC encoding (x86): _MCW_EM 0x0008001F (INEXACT 0x01, UNDERFLOW
+ * 0x02, OVERFLOW 0x04, ZERODIVIDE 0x08, INVALID 0x10, DENORMAL
+ * 0x80000), _MCW_RC 0x300 (rounding control, bits 8-9; the hardware
+ * field sits at bits 10-11), _MCW_PC 0x30000 (24-bit 0x20000, 53-bit
+ * 0x10000, 64-bit 0), _MCW_DN 0x03000000 (0x01000000 = flush to zero).
+ * The seed is read back from the live registers on first use, so a
+ * fresh process reports 0x0008001F (all masked, nearest, 64-bit).
+ *
+ * Bits that have no hardware mapping here (_MCW_IC and the DAZ half
+ * of _MCW_DN, which is not valid on every CPU) are stored and read
+ * back but not applied. Thread affinity: the registers are per-thread
+ * hardware state while g_fp_control is process-wide bookkeeping, as
+ * in the single-thread-oriented 32-bit images this DLL serves. */
+#define DUET_FP_EM 0x0008001Fu
+#define DUET_FP_RC 0x00000300u
+#define DUET_FP_PC 0x00030000u
+#define DUET_FP_DN 0x03000000u
+#define DUET_FP_IC 0x00040000u
+#define DUET_FP_KNOWN (DUET_FP_EM | DUET_FP_RC | DUET_FP_PC | DUET_FP_DN | DUET_FP_IC)
+
+/* MSVC exception-mask bit for hardware mask index 0..5 (IM, DM, ZM,
+ * OM, UM, PM - the same index order in both the x87 CW bits 0-5 and
+ * MXCSR bits 7-12). */
+static const unsigned g_fp_em_bit[6] = {0x10u, 0x80000u, 0x08u, 0x04u, 0x02u, 0x01u};
+
+static unsigned g_fp_control = 0;
+static int g_fp_control_seeded = 0;
+
+static unsigned fp_msvc_from_hw(unsigned short cw, unsigned mxcsr)
+{
+    unsigned v = 0;
+    for (int i = 0; i < 6; ++i)
+        if (cw & (1u << i))
+            v |= g_fp_em_bit[i];
+    v |= (unsigned)(cw & 0xC00u) >> 2; /* RC bits 10-11 -> 8-9 */
+    switch ((cw >> 8) & 3u)            /* PC */
+    {
+    case 0:
+        v |= 0x20000u; /* 24-bit */
+        break;
+    case 2:
+        v |= 0x10000u; /* 53-bit */
+        break;
+    default:
+        break; /* 64-bit */
+    }
+    if (mxcsr & 0x8000u)
+        v |= 0x01000000u; /* FZ -> _DN_FLUSH */
+    return v;
+}
+
+static void fp_apply_hw(unsigned v)
+{
+    unsigned short cw;
+    unsigned mxcsr;
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+
+    cw = (unsigned short)(cw & ~(0x3Fu | 0x300u | 0xC00u));
+    mxcsr &= ~((0x3Fu << 7) | (3u << 13) | 0x8000u);
+    for (int i = 0; i < 6; ++i)
+    {
+        if (v & g_fp_em_bit[i])
+        {
+            cw = (unsigned short)(cw | (1u << i));
+            mxcsr |= 1u << (7 + i);
+        }
+    }
+    cw = (unsigned short)(cw | ((v & DUET_FP_RC) << 2));
+    mxcsr |= ((v & DUET_FP_RC) >> 8) << 13;
+    switch (v & DUET_FP_PC)
+    {
+    case 0x20000u:
+        break; /* 24-bit: PC field 00 */
+    case 0x10000u:
+        cw = (unsigned short)(cw | (2u << 8));
+        break;
+    default:
+        cw = (unsigned short)(cw | (3u << 8));
+        break;
+    }
+    if (v & 0x01000000u)
+        mxcsr |= 0x8000u;
+    __asm__ volatile("fldcw %0" : : "m"(cw));
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+}
 
 __declspec(dllexport) unsigned _controlfp(unsigned newcw, unsigned mask)
 {
+    if (!g_fp_control_seeded)
+    {
+        unsigned short cw;
+        unsigned mxcsr;
+        __asm__ volatile("fnstcw %0" : "=m"(cw));
+        __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+        g_fp_control = fp_msvc_from_hw(cw, mxcsr);
+        g_fp_control_seeded = 1;
+    }
+    mask &= DUET_FP_KNOWN;
     if (mask != 0)
+    {
         g_fp_control = (g_fp_control & ~mask) | (newcw & mask);
+        fp_apply_hw(g_fp_control);
+    }
     return g_fp_control;
 }
 

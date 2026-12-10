@@ -26,6 +26,7 @@ constexpr u64 kCcQueueDesc = 0x20;
 constexpr u64 kCcQueueDriver = 0x28;
 constexpr u64 kCcQueueDevice = 0x30;
 constexpr u64 kCcDeviceStatus = 0x14;
+constexpr u64 kCcConfigGeneration = 0x15; // u8, bumped by the device on every config change
 
 // 64-bit writes must split into two 32-bit stores (virtio 1.0
 // §4.1.3.1; the common_cfg is 4-byte aligned, not 8-byte).
@@ -76,7 +77,7 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
     // single-page allocation invariant holds.
     Write16(L->common_cfg, kCcQueueSelect, queue_index);
     const u16 dev_max = Read16(L->common_cfg, kCcQueueSize);
-    if (dev_max == 0)
+    if (dev_max == 0 || VirtioMmioGone16(dev_max))
     {
         KLOG_WARN_V("drivers/virtio/queue", "queue not available on device", static_cast<u64>(queue_index));
         return false;
@@ -110,7 +111,8 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
     }
 
     const u16 notify_off = Read16(L->common_cfg, kCcQueueNotifyOff);
-    if (!VirtioNotifyOffsetValid(notify_off, L->notify_off_multiplier, L->notify_length))
+    if (VirtioMmioGone16(notify_off) ||
+        !VirtioNotifyOffsetValid(notify_off, L->notify_off_multiplier, L->notify_length))
     {
         KLOG_WARN_2V("drivers/virtio/queue", "notify offset exceeds notify cap bounds", "notify_off",
                      static_cast<u64>(notify_off), "notify_len", static_cast<u64>(L->notify_length));
@@ -161,10 +163,9 @@ bool VirtioQueueMsixVectorSet(VirtioPciLayout* L, VirtioQueue* q, u16 msix_entry
     // Must run after VirtioQueueSetup and BEFORE VirtioMarkDriverOk
     // so the device latches the route before any I/O is possible.
     //
-    // The config-change vector is explicitly parked at NO_VECTOR:
-    // no DuetOS virtio driver consumes config-change interrupts
-    // yet, and parking it (the reset default, restated) keeps that
-    // contract visible here rather than implicit.
+    // The config-change vector is parked at NO_VECTOR here (the
+    // reset default, restated); a driver that consumes config-change
+    // interrupts routes it afterwards with VirtioBindConfigMsix.
     Write16(L->common_cfg, kCcMsixConfig, kVirtioMsiNoVector);
     Write16(L->common_cfg, kCcQueueSelect, q->queue_index);
     Write16(L->common_cfg, kCcQueueMsixVector, msix_entry);
@@ -211,17 +212,121 @@ u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queu
     return decision.active_vector;
 }
 
+bool VirtioConfigMsixVectorSet(VirtioPciLayout* L, u16 msix_entry)
+{
+    if (L == nullptr || L->common_cfg == nullptr)
+        return false;
+    Write16(L->common_cfg, kCcMsixConfig, msix_entry);
+    const u16 readback = Read16(L->common_cfg, kCcMsixConfig);
+    if (msix_entry == kVirtioMsiNoVector)
+        return readback == kVirtioMsiNoVector;
+    return readback == msix_entry;
+}
+
+u8 VirtioBindConfigMsix(VirtioPciLayout* L, u16 msix_entry, void (*handler)())
+{
+    if (L == nullptr || !L->present || L->common_cfg == nullptr || handler == nullptr ||
+        msix_entry == kVirtioMsiNoVector)
+        return 0;
+    auto bind = pci::PciMsixBindSimple(L->addr, msix_entry, handler, /*out_route=*/nullptr);
+    if (!bind.has_value())
+        return 0;
+    const u8 vec = bind.value();
+    if (!VirtioConfigMsixVectorSet(L, msix_entry))
+    {
+        (void)VirtioConfigMsixVectorSet(L, kVirtioMsiNoVector);
+        duetos::arch::IrqInstall(vec, nullptr);
+        return 0;
+    }
+    return vec;
+}
+
+namespace
+{
+struct DeviceCfgCtx
+{
+    volatile u8* common_cfg;
+    volatile u8* device_cfg;
+};
+
+u8 DeviceCfgGeneration(void* raw)
+{
+    const auto* c = static_cast<const DeviceCfgCtx*>(raw);
+    return *reinterpret_cast<volatile u8*>(c->common_cfg + kCcConfigGeneration);
+}
+
+u32 DeviceCfgRead32(void* raw, u32 offset)
+{
+    const auto* c = static_cast<const DeviceCfgCtx*>(raw);
+    return *reinterpret_cast<volatile u32*>(c->device_cfg + offset);
+}
+} // namespace
+
+bool VirtioReadDeviceCfg64(const VirtioPciLayout* L, u32 offset, u64* out)
+{
+    if (L == nullptr || L->common_cfg == nullptr || L->device_cfg == nullptr || out == nullptr || (offset & 3u) != 0u ||
+        L->device_cfg_length < 8u || offset > L->device_cfg_length - 8u)
+        return false;
+    DeviceCfgCtx ctx{L->common_cfg, L->device_cfg};
+    const virtio_irq_contract::ConfigReadOps ops{&DeviceCfgGeneration, &DeviceCfgRead32, &ctx};
+    return virtio_irq_contract::ReadConfigU64Stable(ops, offset, virtio_irq_contract::kConfigGenerationMaxAttempts,
+                                                    out);
+}
+
 void VirtioMarkDriverOk(VirtioPciLayout* L)
 {
     if (L == nullptr || L->common_cfg == nullptr)
         return;
     const u8 cur = *reinterpret_cast<volatile u8*>(L->common_cfg + kCcDeviceStatus);
+    if (VirtioStatusGone(cur))
+        return;
     *reinterpret_cast<volatile u8*>(L->common_cfg + kCcDeviceStatus) = static_cast<u8>(cur | kStatusDriverOk);
+}
+
+bool VirtioQueueReprogram(VirtioPciLayout* L, VirtioQueue* q)
+{
+    if (L == nullptr || q == nullptr || !L->present || L->common_cfg == nullptr || L->notify == nullptr ||
+        q->desc_phys == mm::kNullFrame || q->avail_phys == mm::kNullFrame || q->used_phys == mm::kNullFrame ||
+        q->desc == nullptr || q->avail_hdr == nullptr || q->used_hdr == nullptr || q->queue_size == 0)
+        return false;
+
+    Write16(L->common_cfg, kCcQueueSelect, q->queue_index);
+    const u16 dev_max = Read16(L->common_cfg, kCcQueueSize);
+    if (dev_max == 0 || VirtioMmioGone16(dev_max) || q->queue_size > dev_max)
+        return false;
+
+    const u16 notify_off = Read16(L->common_cfg, kCcQueueNotifyOff);
+    if (VirtioMmioGone16(notify_off) ||
+        !VirtioNotifyOffsetValid(notify_off, L->notify_off_multiplier, L->notify_length))
+        return false;
+
+    auto zero_page = [](mm::PhysAddr phys)
+    {
+        auto* bytes = static_cast<volatile u8*>(mm::PhysToVirt(phys));
+        for (u64 i = 0; i < mm::kPageSize; ++i)
+            bytes[i] = 0;
+    };
+    zero_page(q->desc_phys);
+    zero_page(q->avail_phys);
+    zero_page(q->used_phys);
+    q->last_used_idx = 0;
+    q->next_avail = 0;
+
+    Write16(L->common_cfg, kCcQueueSize, q->queue_size);
+    Write64(L->common_cfg, kCcQueueDesc, q->desc_phys);
+    Write64(L->common_cfg, kCcQueueDriver, q->avail_phys);
+    Write64(L->common_cfg, kCcQueueDevice, q->used_phys);
+    q->notify_off = notify_off;
+    Write16(L->common_cfg, kCcQueueEnable, 1);
+    q->up = true;
+    return true;
 }
 
 void VirtioQueuePublish(VirtioPciLayout* L, VirtioQueue* q, u16 desc_head)
 {
     if (L == nullptr || q == nullptr || !q->up || L->notify == nullptr)
+        return;
+    if (L->common_cfg != nullptr && VirtioStatusGone(*reinterpret_cast<volatile u8*>(L->common_cfg + kCcDeviceStatus)))
         return;
 
     // Slot in the available ring. `idx` is monotonic; modulo by

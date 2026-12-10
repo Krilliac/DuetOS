@@ -19,6 +19,34 @@ def between(start: str, end: str) -> str:
     return SOURCE[begin:finish]
 
 
+def function_body(source: str, signature: str) -> str:
+    start = source.index(signature)
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : index + 1]
+    raise AssertionError(f"unterminated function: {signature}")
+
+
+def block_body(source: str, anchor: str) -> str:
+    start = source.index(anchor)
+    brace = source.index("{", start)
+    depth = 0
+    for index in range(brace, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : index + 1]
+    raise AssertionError(f"unterminated block: {anchor}")
+
+
 class Fat32EmptyWriteContract(unittest.TestCase):
     def test_empty_write_delegates_after_sparse_write_rejection(self) -> None:
         body = between("i64 WriteInDir(", "i64 Fat32AppendInRoot(")
@@ -36,11 +64,22 @@ class Fat32EmptyWriteContract(unittest.TestCase):
         self.assertIn("return AppendInDir(v, dir_cluster, name, buf, len)", empty.group("body"))
 
     def test_empty_truncate_growth_reuses_append_allocation(self) -> None:
-        body = between("i64 TruncateInDir(", "i64 WriteInDir(")
-        grow = body[body.index("if (new_size > old_size)") : body.index("// Shrink:")]
-        self.assertIn("AppendInDir(v, dir_cluster, name, zeros, chunk)", grow)
-        self.assertNotRegex(
+        # TruncateInDir resolves the record and delegates to the slot-keyed
+        # TruncateAtLoc (identity-keyed truncate, FL-54); growth lives there.
+        self.assertIn("TruncateAtLoc(v, loc, new_size)", function_body(SOURCE, "i64 TruncateInDir("))
+        body = function_body(SOURCE, "i64 TruncateAtLoc(")
+        grow_start = body.index("if (new_size > old_size)")
+        prefix = body[:grow_start]
+        grow = block_body(body, "if (new_size > old_size)")
+        self.assertRegex(
             grow,
+            r"static\s+constexpr\s+u8\s+kZeros\s*\[\s*\d+\s*\]\s*=\s*\{\s*\}\s*;",
+            "growth path should source zero bytes from an immutable .rodata buffer",
+        )
+        self.assertIn("AppendAtLoc(v, loc, kZeros, chunk)", grow)
+        self.assertIn("return static_cast<i64>(new_size);", grow)
+        self.assertNotRegex(
+            prefix + grow,
             r"if\s*\(e->first_cluster\s*<\s*2\)\s*return\s+-1",
             "truncate still rejects the clusterless empty-file state before append can allocate it",
         )

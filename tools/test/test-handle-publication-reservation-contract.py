@@ -42,8 +42,20 @@ class HandlePublicationReservationContract(unittest.TestCase):
         self.assertIn("slot.reserved_type != obj->type", publish)
         self.assertIn("slot.obj = obj;", publish)
         self.assertIn("slot.state = HandleSlotState::Live;", publish)
-        self.assertNotIn("KObjectAcquire", publish)
-        self.assertNotIn("KObjectRelease", publish)
+        # Publication adopts the caller's object refcount (never calls
+        # KObjectAcquire/KObjectRelease) while tracking handle_count strictly
+        # outside table.lock and rolling back handle_count on failure.
+        acquire_handle = publish.index("KObjectAcquireHandle(obj);")
+        lock = publish.index("sync::SpinLockGuard guard(table.lock);")
+        live = publish.index("slot.state = HandleSlotState::Live;")
+        success_return = publish.index("if (published)")
+        rollback_handle = publish.index("KObjectReleaseHandle(obj);")
+        self.assertLess(acquire_handle, lock)
+        self.assertLess(lock, live)
+        self.assertLess(live, success_return)
+        self.assertLess(success_return, rollback_handle)
+        self.assertNotRegex(publish, r"\bKObjectAcquire\s*\(")
+        self.assertNotRegex(publish, r"\bKObjectRelease\s*\(")
 
     def test_service_endpoint_has_an_append_only_object_tag_and_channel_rights(self) -> None:
         kobject_header = (ROOT / "kernel/ipc/kobject.h").read_text(encoding="utf-8")

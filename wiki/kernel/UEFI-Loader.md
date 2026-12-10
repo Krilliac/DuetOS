@@ -5,32 +5,27 @@
 > **Execution context:** Pre-kernel — runs in UEFI firmware, x86_64
 > long mode, Microsoft x64 ABI, identity-mapped, Boot Services live.
 >
-> **Maturity:** Experimental. Phase A and ELF-header probe B.1 shipped;
-> segment loading and the real kernel handoff are pending.
+> **Maturity:** Phase A, ELF-header probe B.1, and full Phase B.2–B.3
+> handoff with 2 MiB-aligned KASLR + OVMF smoke verification shipped;
+> GRUB + Multiboot2 remains supported for BIOS/ISO boots.
 
 ## Status
 
 The UEFI loader lives in `boot/uefi/` and produces `BOOTX64.EFI`,
 the PE32+ image a UEFI firmware loads from `EFI/BOOT/BOOTX64.EFI`
-on a FAT32 ESP. It is **not a supported release boot path**: today the
-kernel boots through GRUB + Multiboot2 on either BIOS or UEFI firmware.
-The direct loader is a real binary that firmware accepts and runs, but it
-halts after validating the kernel ELF header.
+on a FAT32 ESP. Today both boot paths are live: BIOS/UEFI ISO boots
+via GRUB + Multiboot2, and direct UEFI firmware boots via `BOOTX64.EFI`
+with a random 2 MiB-aligned KASLR slide into `entry_uefi` in
+`kernel/arch/x86_64/boot.S`, verified by `tools/test/uefi-smoke.sh`.
 
-Promotion out of experimental status requires all of the following in one
-versioned contract: load the ELF `PT_LOAD` segments, call
-`ExitBootServices`, build a versioned `BootInfo`, hand control to the kernel,
-and gate that complete path in required CI. Until then, a passing direct-UEFI
-smoke proves only the bounded loader phase named by the test.
-
-The loader has two phases (Phase B is itself sliced):
+The loader phases:
 
 | Phase | Scope | Status |
 | ----- | ----- | ------ |
-| **A**     | Toolchain + ABI proof. `efi_main` prints a banner via `ConOut->OutputString` + COM1, calls `BootServices->Stall`, halts. No kernel handoff. | ✅ Shipped |
-| **B.1**   | File-system probe + ELF header validation. Walks `image_handle → LoadedImage → DeviceHandle → SimpleFileSystem → root → \duetos-kernel.elf`, reads the 64-byte `Elf64_Ehdr`, validates magic / class / endianness / `EM_X86_64` / `e_phnum`, logs `e_entry`. Halts. No segment load yet. | ✅ Shipped |
-| **B.2**   | Allocate pages, load each `PT_LOAD` segment, set up the kernel page tables (or hand the kernel its own setup), and build a versioned DuetOS `BootInfo` (memory map + framebuffer + cmdline). | ⏳ Pending |
-| **B.3**   | Call `ExitBootServices`, jump to a new `entry_uefi` symbol in `boot.S` with the versioned `BootInfo`, and pass the complete path in required CI. | ⏳ Pending |
+| **A**     | Toolchain + ABI proof. `efi_main` prints a banner via `ConOut->OutputString` + COM1, calls `BootServices->Stall`, halts. | ✅ Shipped |
+| **B.1**   | File-system probe + ELF header validation. Walks `image_handle → LoadedImage → DeviceHandle → SimpleFileSystem → root → \duetos-kernel.elf`, reads the 64-byte `Elf64_Ehdr`, validates magic / class / endianness / `EM_X86_64` / `e_phnum`, logs `e_entry`. | ✅ Shipped |
+| **B.2**   | Scan `GetMemoryMap`, pick random 2 MiB-aligned KASLR slide in a 64 MiB window (`RDRAND`/TSC entropy) via `AllocatePages`, load `PT_LOAD` segments, capture GOP framebuffer + ACPI RSDP into versioned `DuetosBootInfo` (`boot/uefi/boot_info.h`), build 4-level page tables + synthesized Multiboot2 snapshot. | ✅ Shipped |
+| **B.3**   | Retry-safe `ExitBootServices`, switch CR3, jump to `entry_uefi` in `boot.S`, update `KaslrGetKernelSlide` + `FrameAllocatorInit` layout reservation, and pass `tools/test/uefi-smoke.sh` under OVMF. | ✅ Shipped |
 
 ## Why two phases
 

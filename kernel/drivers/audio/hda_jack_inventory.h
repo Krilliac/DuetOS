@@ -54,6 +54,7 @@ struct HdaJackRecord
     HdaPinConfigDefault config;
     bool jack_present_known; // true once GET_PIN_SENSE has been polled
     bool jack_present;       // bit-31 of last GET_PIN_SENSE response
+    u32 pin_caps;            // GET_PARAMETER(PIN_CAPS = 0x0C), 0 if unqueried
 };
 
 /// Reset the inventory. Idempotent.
@@ -64,6 +65,10 @@ void HdaJackInventoryReset();
 /// once and stores the result. Returns true on success, false if
 /// the table is full.
 bool HdaJackInventoryRecord(u8 codec_slot, u8 pin_node, u32 config_default_raw);
+
+/// Update the cached Pin Capabilities dword (`GET_PARAMETER` 0x0C) for a
+/// previously-recorded pin widget. No-op if not found.
+void HdaJackInventoryStampPinCaps(u8 codec_slot, u8 pin_node, u32 pin_caps);
 
 /// Update the cached presence state for a previously-recorded pin
 /// widget. Looks up by (codec_slot, pin_node). No-op if not found.
@@ -76,6 +81,10 @@ u32 HdaJackInventoryCount();
 /// false on out-of-range. The returned record is a copy (the
 /// internal table holds the source of truth).
 bool HdaJackInventoryRead(u32 index, HdaJackRecord* out);
+
+/// Look up a recorded pin widget by `(codec_slot, pin_node)`. Returns true
+/// and copies the record into `*out` if found.
+bool HdaJackInventoryFindByCodecPin(u8 codec_slot, u8 pin_node, HdaJackRecord* out);
 
 /// Convenience: find the first pin whose decoded default-device
 /// matches `target` (typically Speaker or HpOut). Returns false

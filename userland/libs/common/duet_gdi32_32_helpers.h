@@ -1186,4 +1186,343 @@ static inline int duet_gdi32_rgn_delete(Duet32RgnTable* tbl, unsigned int handle
     return 1;
 }
 
+/* ------------------------------------------------------------------
+ * 7. Multi-rect regions
+ *
+ * A region's area is a YX-banded rect list: rects are non-empty and
+ * sorted by top; the rects of one band share top and bottom and
+ * ascend in x without touching; bands do not overlap, and two
+ * vertically adjacent bands never carry the same x spans (they are
+ * merged). That form is canonical -- equal areas give equal lists --
+ * and is what the kernel's clip channel (SYS_GDI_EXT SET_CLIP) takes.
+ *
+ * Duet32RgnTable (section 5) still owns the handle and the bounding
+ * box; Duet32RgnStore holds each slot's rect list in one shared
+ * arena, compacted when a list is replaced.
+ * ------------------------------------------------------------------ */
+
+#define DUET_GDI32_RGNOP_AND 1
+#define DUET_GDI32_RGNOP_OR 2
+#define DUET_GDI32_RGNOP_XOR 3
+#define DUET_GDI32_RGNOP_DIFF 4
+#define DUET_GDI32_RGNOP_COPY 5
+
+#define DUET_GDI32_RGN_ARENA_RECTS 4096
+
+static inline int duet_gdi32_rgnset_pred(int mode, int in_a, int in_b)
+{
+    switch (mode)
+    {
+    case DUET_GDI32_RGNOP_AND:
+        return (in_a && in_b) ? 1 : 0;
+    case DUET_GDI32_RGNOP_OR:
+        return (in_a || in_b) ? 1 : 0;
+    case DUET_GDI32_RGNOP_XOR:
+        return (in_a != in_b) ? 1 : 0;
+    case DUET_GDI32_RGNOP_DIFF:
+        return (in_a && !in_b) ? 1 : 0;
+    default:
+        return in_a ? 1 : 0;
+    }
+}
+
+/* Combine the x spans of one band of `a` (na rects) with one band of
+ * `b` (nb rects; either may be empty) into out[0..cap) as rects with
+ * the given top / bottom. Returns the span count, or -1 on overflow. */
+static inline int duet_gdi32_rgnset_band(int mode, const Duet32Rect* a, int na, const Duet32Rect* b, int nb, int top,
+                                         int bottom, Duet32Rect* out, int cap)
+{
+    int i = 0;
+    int j = 0;
+    int n = 0;
+    int have_x = 0;
+    int x = 0;
+    while (i < na || j < nb)
+    {
+        /* Next boundary at or right of x, and whether each side covers [x, next). */
+        int in_a = 0;
+        int in_b = 0;
+        int next = 2147483647;
+        if (!have_x)
+        {
+            x = (i < na) ? a[i].left : b[j].left;
+            if (j < nb && b[j].left < x)
+                x = b[j].left;
+            have_x = 1;
+        }
+        if (i < na)
+        {
+            if (x < a[i].left)
+            {
+                next = a[i].left;
+            }
+            else
+            {
+                in_a = 1;
+                next = a[i].right;
+            }
+        }
+        if (j < nb)
+        {
+            if (x < b[j].left)
+            {
+                if (b[j].left < next)
+                    next = b[j].left;
+            }
+            else
+            {
+                in_b = 1;
+                if (b[j].right < next)
+                    next = b[j].right;
+            }
+        }
+        if (duet_gdi32_rgnset_pred(mode, in_a, in_b))
+        {
+            if (n > 0 && out[n - 1].right == x)
+            {
+                out[n - 1].right = next;
+            }
+            else
+            {
+                if (n >= cap)
+                    return -1;
+                out[n].left = x;
+                out[n].top = top;
+                out[n].right = next;
+                out[n].bottom = bottom;
+                ++n;
+            }
+        }
+        x = next;
+        if (i < na && in_a && a[i].right == next)
+            ++i;
+        if (j < nb && in_b && b[j].right == next)
+            ++j;
+    }
+    return n;
+}
+
+/* out = a <mode> b for two banded lists (COPY ignores b). `out` must
+ * not alias either input. Returns the rect count, or -1 when more
+ * than `cap` rects are needed. */
+static inline int duet_gdi32_rgnset_combine(int mode, const Duet32Rect* a, int na, const Duet32Rect* b, int nb,
+                                            Duet32Rect* out, int cap)
+{
+    int ia = 0;
+    int ib = 0;
+    int n = 0;
+    int prev_start = -1;
+    int prev_count = 0;
+    int have_y = 0;
+    int y = 0;
+    if (mode < DUET_GDI32_RGNOP_AND || mode > DUET_GDI32_RGNOP_COPY || na < 0 || nb < 0 || cap < 0)
+        return -1;
+    if (mode == DUET_GDI32_RGNOP_COPY)
+        nb = 0;
+    while (ia < na || ib < nb)
+    {
+        int ea = ia;
+        int eb = ib;
+        int a_on = 0;
+        int b_on = 0;
+        int y1 = 2147483647;
+        while (ea < na && a[ea].top == a[ia].top)
+            ++ea;
+        while (eb < nb && b[eb].top == b[ib].top)
+            ++eb;
+        if (!have_y)
+        {
+            y = (ia < na) ? a[ia].top : b[ib].top;
+            if (ib < nb && b[ib].top < y)
+                y = b[ib].top;
+            have_y = 1;
+        }
+        else
+        {
+            /* Skip a gap between bands on both sides. */
+            int first = 2147483647;
+            if (ia < na)
+                first = (a[ia].top > y) ? a[ia].top : y;
+            if (ib < nb)
+            {
+                const int tb = (b[ib].top > y) ? b[ib].top : y;
+                if (tb < first)
+                    first = tb;
+            }
+            y = first;
+        }
+        if (ia < na)
+        {
+            a_on = (a[ia].top <= y) ? 1 : 0;
+            y1 = a_on ? a[ia].bottom : a[ia].top;
+        }
+        if (ib < nb)
+        {
+            b_on = (b[ib].top <= y) ? 1 : 0;
+            const int edge = b_on ? b[ib].bottom : b[ib].top;
+            if (edge < y1)
+                y1 = edge;
+        }
+        const int k = duet_gdi32_rgnset_band(mode, a + ia, a_on ? (ea - ia) : 0, b + ib, b_on ? (eb - ib) : 0, y, y1,
+                                             out + n, cap - n);
+        if (k < 0)
+            return -1;
+        if (k > 0)
+        {
+            int merge = (prev_start >= 0 && prev_count == k && out[prev_start].bottom == y) ? 1 : 0;
+            for (int s = 0; merge && s < k; ++s)
+            {
+                if (out[prev_start + s].left != out[n + s].left || out[prev_start + s].right != out[n + s].right)
+                    merge = 0;
+            }
+            if (merge)
+            {
+                for (int s = 0; s < k; ++s)
+                    out[prev_start + s].bottom = y1;
+            }
+            else
+            {
+                prev_start = n;
+                prev_count = k;
+                n += k;
+            }
+        }
+        y = y1;
+        if (a_on && a[ia].bottom == y1)
+            ia = ea;
+        if (b_on && b[ib].bottom == y1)
+            ib = eb;
+    }
+    return n;
+}
+
+/* Bounding box of a banded list; all zero for an empty one. */
+static inline void duet_gdi32_rgnset_box(const Duet32Rect* r, int n, Duet32Rect* box)
+{
+    box->left = 0;
+    box->top = 0;
+    box->right = 0;
+    box->bottom = 0;
+    if (n <= 0)
+        return;
+    box->left = r[0].left;
+    box->right = r[0].right;
+    box->top = r[0].top;
+    box->bottom = r[n - 1].bottom;
+    for (int i = 1; i < n; ++i)
+    {
+        if (r[i].left < box->left)
+            box->left = r[i].left;
+        if (r[i].right > box->right)
+            box->right = r[i].right;
+    }
+}
+
+static inline int duet_gdi32_rgnset_contains(const Duet32Rect* r, int n, int x, int y)
+{
+    for (int i = 0; i < n; ++i)
+    {
+        if (y < r[i].top)
+            return 0;
+        if (y < r[i].bottom && x >= r[i].left && x < r[i].right)
+            return 1;
+    }
+    return 0;
+}
+
+/* 1 when the half-open rect has no pixel in the region. */
+static inline int duet_gdi32_rgnset_misses_rect(const Duet32Rect* r, int n, const Duet32Rect* rc)
+{
+    for (int i = 0; i < n; ++i)
+    {
+        if (rc->bottom <= r[i].top)
+            return 1;
+        if (rc->top < r[i].bottom && rc->left < r[i].right && rc->right > r[i].left)
+            return 0;
+    }
+    return 1;
+}
+
+typedef struct
+{
+    int off;
+    int count;
+} Duet32RgnExtent;
+
+typedef struct
+{
+    Duet32Rect rects[DUET_GDI32_RGN_ARENA_RECTS];
+    Duet32RgnExtent ext[DUET_GDI32_MAX_REGIONS];
+    int used;
+} Duet32RgnStore;
+
+/* Rect list of region slot `slot`; *out_count is 0 for an empty one. */
+static inline const Duet32Rect* duet_gdi32_rgnstore_get(const Duet32RgnStore* st, int slot, int* out_count)
+{
+    *out_count = 0;
+    if (!st || slot < 0 || slot >= DUET_GDI32_MAX_REGIONS)
+        return (const Duet32Rect*)0;
+    *out_count = st->ext[slot].count;
+    return st->rects + st->ext[slot].off;
+}
+
+/* Slide every live extent down so the free space is one tail block. */
+static inline void duet_gdi32_rgnstore_compact(Duet32RgnStore* st)
+{
+    int used = 0;
+    int floor_off = -1;
+    for (;;)
+    {
+        int pick = -1;
+        for (int s = 0; s < DUET_GDI32_MAX_REGIONS; ++s)
+        {
+            if (st->ext[s].count <= 0 || st->ext[s].off <= floor_off)
+                continue;
+            if (pick < 0 || st->ext[s].off < st->ext[pick].off)
+                pick = s;
+        }
+        if (pick < 0)
+            break;
+        floor_off = st->ext[pick].off;
+        if (st->ext[pick].off != used)
+        {
+            for (int i = 0; i < st->ext[pick].count; ++i)
+                st->rects[used + i] = st->rects[st->ext[pick].off + i];
+            st->ext[pick].off = used;
+        }
+        used += st->ext[pick].count;
+        /* Offsets only shrink and stay ordered, so the scan floor is
+         * the extent's original offset, never below its new one. */
+    }
+    st->used = used;
+}
+
+/* Replace slot's list with rects[0..n). `rects` must not point into
+ * the store. Returns 1, or 0 (slot left empty) when the arena cannot
+ * hold n rects. */
+static inline int duet_gdi32_rgnstore_set(Duet32RgnStore* st, int slot, const Duet32Rect* rects, int n)
+{
+    if (!st || slot < 0 || slot >= DUET_GDI32_MAX_REGIONS || n < 0 || (n > 0 && !rects))
+        return 0;
+    st->ext[slot].count = 0;
+    st->ext[slot].off = 0;
+    if (n == 0)
+        return 1;
+    if (n > DUET_GDI32_RGN_ARENA_RECTS - st->used)
+        duet_gdi32_rgnstore_compact(st);
+    if (n > DUET_GDI32_RGN_ARENA_RECTS - st->used)
+        return 0;
+    for (int i = 0; i < n; ++i)
+        st->rects[st->used + i] = rects[i];
+    st->ext[slot].off = st->used;
+    st->ext[slot].count = n;
+    st->used += n;
+    return 1;
+}
+
+static inline void duet_gdi32_rgnstore_clear(Duet32RgnStore* st, int slot)
+{
+    (void)duet_gdi32_rgnstore_set(st, slot, (const Duet32Rect*)0, 0);
+}
+
 #endif /* DUETOS_COMMON_DUET_GDI32_32_HELPERS_H */

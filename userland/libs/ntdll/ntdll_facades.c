@@ -40,14 +40,42 @@ __declspec(dllexport) NTSTATUS NtQueryEvent(HANDLE EventHandle, ULONG EventInfor
 __declspec(dllexport) NTSTATUS NtSignalAndWaitForSingleObject(HANDLE ObjectToSignal, HANDLE WaitableObject,
                                                               BOOL Alertable, void* Time)
 {
-    /* Best-effort: signal first object, then wait on second.
-     * Atomicity not preserved (sub-GAP). */
-    /* The low 12 bits carry the mutex/event band plus slot (1..63),
-     * while bits 12..30 carry a non-zero handle generation. */
+    /* Mutex / event / semaphore on both sides: SYS_WIN32_EXT_OP op 10
+     * (SignalAndWait) signals and waits in one kernel call. Both handles
+     * are validated first, and a manual-reset event pulse that lands
+     * between the halves still releases the waiter (the kernel
+     * snapshots the event's set epoch before signalling). Other wait
+     * targets (thread handles) and alertable waits take the two-step
+     * path below, which is still safe for level-triggered objects. */
     unsigned long long sig_handle = (unsigned long long)ObjectToSignal;
     unsigned sig_low_tag = (unsigned)sig_handle & 0xFFFu;
     unsigned sig_generation = (unsigned)sig_handle >> 12;
     int sig_is_opaque = sig_handle != 0 && sig_handle <= 0x7FFFFFFFu && sig_generation != 0;
+    if (!Alertable)
+    {
+        unsigned long long ms;
+        if (Time == (void*)0)
+            ms = 0xFFFFFFFFull; /* INFINITE */
+        else if (*(const long long*)Time < 0)
+            ms = (unsigned long long)(-*(const long long*)Time) / 10000ULL;
+        else
+            ms = 0; /* absolute deadline: approximated as a poll, as NtWaitForSingleObject does */
+        if (ms > 0xFFFFFFFEull && Time != (void*)0)
+            ms = 0xFFFFFFFEull;
+        register long long r10 __asm__("r10") = (long long)ms;
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)240), /* SYS_WIN32_EXT_OP */
+                           "D"((long long)10), "S"((long long)sig_handle), "d"((long long)WaitableObject), "r"(r10)
+                         : "memory");
+        if (rv == 0 || rv == 0x80 || rv == 0x102)
+            return (NTSTATUS)rv; /* STATUS_SUCCESS / STATUS_ABANDONED / STATUS_TIMEOUT */
+        if (rv == 0x12A)
+            return (sig_is_opaque && sig_low_tag > 0x200u && sig_low_tag < 0x240u)
+                       ? (NTSTATUS)0xC0000046  /* STATUS_MUTANT_NOT_OWNED */
+                       : (NTSTATUS)0xC0000047; /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
+    }
     long long sig_status = 0;
     if (sig_is_opaque && sig_low_tag > 0x200u && sig_low_tag < 0x240u)
         __asm__ volatile("int $0x80"
@@ -59,6 +87,17 @@ __declspec(dllexport) NTSTATUS NtSignalAndWaitForSingleObject(HANDLE ObjectToSig
                          : "=a"(sig_status)
                          : "a"((long long)31), "D"((long long)ObjectToSignal)
                          : "memory");
+    else if (sig_is_opaque && sig_low_tag > 0x500u && sig_low_tag < 0x540u)
+    {
+        /* SYS_SEM_RELEASE returns the previous count (>= 0) on success. */
+        __asm__ volatile("int $0x80"
+                         : "=a"(sig_status)
+                         : "a"((long long)52), /* SYS_SEM_RELEASE */
+                           "D"((long long)ObjectToSignal), "S"((long long)1)
+                         : "memory");
+        if (sig_status >= 0)
+            sig_status = 0;
+    }
     if (sig_status != 0)
         return (NTSTATUS)0xC0000008;
     return NtWaitForSingleObject(WaitableObject, Alertable, (const long long*)Time);
@@ -76,9 +115,12 @@ __declspec(dllexport) NTSTATUS NtSignalAndWaitForSingleObject(HANDLE ObjectToSig
  * is a userland-shim concern, not a kernel ABI gap.
  *
  * Returns STATUS_SUCCESS on success, STATUS_NOT_IMPLEMENTED
- * on cross-process / unknown-tid (kernel returns -1). The
- * thread handle is opaque; v0 takes the low 32 bits as the
- * target tid, the same convention kernel32!QueueUserAPC uses.
+ * when the kernel refuses (-1): unknown / dead tid, full queue, or a
+ * cross-process target without kCapDebug. A foreign thread handle
+ * from NtOpenThread (kCapDebug) is accepted and the APC lands in the
+ * target process's queue. The thread handle is opaque; v0 takes the
+ * low 32 bits as the target tid, the same convention
+ * kernel32!QueueUserAPC uses.
  */
 __declspec(dllexport) NTSTATUS NtQueueApcThread(HANDLE ThreadHandle, void* ApcRoutine, void* NormalContext,
                                                 void* SystemArgument1, void* SystemArgument2)
@@ -108,8 +150,13 @@ __declspec(dllexport) NTSTATUS NtQueueApcThreadEx(HANDLE ThreadHandle, HANDLE Re
 
 __declspec(dllexport) NTSTATUS NtAlertThread(HANDLE ThreadHandle)
 {
-    (void)ThreadHandle;
-    return (NTSTATUS)0xC0000002;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)56) /* SYS_NT_INVOKE */, "D"((long long)0x0070) /* NtAlertThread */,
+                       "S"((long long)(unsigned long long)ThreadHandle)
+                     : "memory");
+    return (NTSTATUS)rv;
 }
 
 __declspec(dllexport) NTSTATUS NtCallbackReturn(void* OutputBuffer, ULONG OutputLength, NTSTATUS Status)
@@ -259,13 +306,72 @@ __declspec(dllexport) NTSTATUS NtSetIoCompletion(HANDLE IoCompletionHandle, void
     return NTSTATUS_SUCCESS;
 }
 
+/* Convert an NT LARGE_INTEGER* Timeout (100 ns units) to a Win32 millisecond
+ * budget for SYS_IOCP_REMOVE:
+ *   - NULL          -> 0xFFFFFFFF (INFINITE)
+ *   - *Timeout == 0 -> 0 (immediate non-blocking probe)
+ *   - *Timeout < 0  -> relative duration in 100 ns units, rounded up to ms
+ *                      (sub-ms -1..-9999 -> 1 ms; INT64_MIN safe; capped at
+ *                      0xFFFFFFFE so a finite timeout never becomes INFINITE)
+ *   - *Timeout > 0  -> absolute FILETIME compared against NtQuerySystemTime */
+static unsigned long long ntdll_iocp_timeout_ms(const void* Timeout)
+{
+    if (Timeout == (const void*)0)
+        return 0xFFFFFFFFULL;
+    const long long raw = *(const long long*)Timeout;
+    if (raw == 0LL)
+        return 0ULL;
+    unsigned long long ns100 = 0ULL;
+    if (raw < 0LL)
+    {
+        ns100 = 0ULL - (unsigned long long)raw;
+    }
+    else
+    {
+        long long now_ft = 0LL;
+        (void)NtQuerySystemTime(&now_ft);
+        if (raw <= now_ft)
+            return 0ULL;
+        ns100 = (unsigned long long)(raw - now_ft);
+    }
+    unsigned long long ms = (ns100 / 10000ULL) + ((ns100 % 10000ULL) != 0ULL ? 1ULL : 0ULL);
+    if (ms >= 0xFFFFFFFFULL)
+        ms = 0xFFFFFFFEULL;
+    return ms;
+}
+
+static long long ntdll_iocp_remove_raw(HANDLE IoCompletionHandle, void* CompletionKey, void* CompletionValue,
+                                       void* IoStatusBlock, unsigned long long timeout_arg)
+{
+    long long rv;
+    __asm__ volatile("mov %[iosb], %%r10\n\t"
+                     "mov %[timeout], %%r8\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)161), /* SYS_IOCP_REMOVE */
+                       "D"((long long)IoCompletionHandle), "S"((long long)CompletionKey),
+                       "d"((long long)CompletionValue), [iosb] "r"((long long)IoStatusBlock), [timeout] "r"(timeout_arg)
+                     : "r10", "r8", "rcx", "r11", "memory");
+    return rv;
+}
+
+__declspec(dllexport) NTSTATUS NtTestAlert(void);
+
+typedef struct
+{
+    void* KeyContext;
+    void* ApcContext;
+    NTSTATUS Status;
+    ULONG _pad_status;
+    unsigned long long Information;
+} DUETOS_FILE_IO_COMPLETION_INFORMATION;
+
 __declspec(dllexport) NTSTATUS NtRemoveIoCompletion(HANDLE IoCompletionHandle, void* CompletionKey,
                                                     void* CompletionValue, void* IoStatusBlock, void* Timeout)
 {
-    /* Timeout is a pointer to a LARGE_INTEGER (NT 100ns ticks).
-     * v0 collapses to "infinite if non-null, immediate if null".
-     * Sub-GAP: real timeout integration not wired. */
-    const unsigned long long timeout_ms = (Timeout != (void*)0) ? (unsigned long long)-1 : 0;
+    if (IoCompletionHandle == (HANDLE)0 || IoCompletionHandle == (HANDLE)(long long)-1)
+        return NTSTATUS_INVALID_HANDLE;
+    const unsigned long long timeout_ms = ntdll_iocp_timeout_ms(Timeout);
     long long rv;
     __asm__ volatile("mov %[iosb], %%r10\n\t"
                      "mov %[timeout], %%r8\n\t"
@@ -275,58 +381,89 @@ __declspec(dllexport) NTSTATUS NtRemoveIoCompletion(HANDLE IoCompletionHandle, v
                        "D"((long long)IoCompletionHandle), "S"((long long)CompletionKey),
                        "d"((long long)CompletionValue), [iosb] "r"((long long)IoStatusBlock), [timeout] "r"(timeout_ms)
                      : "r10", "r8", "rcx", "r11", "memory");
-    if (rv < 0)
-        return (NTSTATUS)0xC0000008;
+    if (rv == 1)
+        return NTSTATUS_SUCCESS;
     if (rv == 0)
-        return (NTSTATUS)0x00000102; /* STATUS_TIMEOUT */
-    return NTSTATUS_SUCCESS;
+        return (NTSTATUS)0x00000102UL; /* STATUS_TIMEOUT */
+    if (rv == -2)
+        return (NTSTATUS)0x00000080UL; /* STATUS_ABANDONED_WAIT_0 */
+    return NTSTATUS_INVALID_HANDLE;
 }
 
-__declspec(dllexport) NTSTATUS NtRemoveIoCompletionEx(HANDLE IoCompletionHandle, void* IoCompletionInformation,
+__declspec(dllexport) NTSTATUS NtRemoveIoCompletionEx(HANDLE IoCompletionHandle,
+                                                      DUETOS_FILE_IO_COMPLETION_INFORMATION* IoCompletionInformation,
                                                       ULONG Count, ULONG* NumEntriesRemoved, void* Timeout,
-                                                      BOOL Alertable)
+                                                      unsigned char Alertable)
 {
-    (void)Alertable;
     if (NumEntriesRemoved != (ULONG*)0)
-        *NumEntriesRemoved = 0;
-    if (Count == 0 || IoCompletionInformation == (void*)0)
+        *NumEntriesRemoved = 0UL;
+    if (Count == 0UL || IoCompletionInformation == (DUETOS_FILE_IO_COMPLETION_INFORMATION*)0 ||
+        NumEntriesRemoved == (ULONG*)0)
         return NTSTATUS_INVALID_PARAMETER;
-    /* Loop NtRemoveIoCompletion to fill the caller's array. Each
-     * record is 32 bytes (key + apcctx + IO_STATUS_BLOCK). The
-     * shape matches OVERLAPPED_ENTRY {lpCompletionKey, lpOverlapped,
-     * Internal, dwNumberOfBytesTransferred}. */
-    unsigned char* out = (unsigned char*)IoCompletionInformation;
-    unsigned filled = 0;
-    for (unsigned i = 0; i < Count; ++i)
+    if (IoCompletionHandle == (HANDLE)0 || IoCompletionHandle == (HANDLE)(long long)-1)
+        return NTSTATUS_INVALID_HANDLE;
+
+    const unsigned long long first_ms = ntdll_iocp_timeout_ms(Timeout);
+    const unsigned long long timeout_ms = Alertable ? ((1ULL << 62) | first_ms) : first_ms;
+
+    unsigned long long key = 0;
+    unsigned long long apc = 0;
+    unsigned long long iosb[2] = {0, 0};
+    long long rv;
+    __asm__ volatile("mov %[iosb], %%r10\n\t"
+                     "mov %[timeout], %%r8\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)161), /* SYS_IOCP_REMOVE */
+                       "D"((long long)IoCompletionHandle), "S"((long long)&key),
+                       "d"((long long)&apc), [iosb] "r"((long long)iosb), [timeout] "r"(timeout_ms)
+                     : "r10", "r8", "rcx", "r11", "memory");
+    if (rv == 2)
     {
-        unsigned long long iosb[2];
-        unsigned long long key = 0;
-        unsigned long long apc = 0;
-        const unsigned long long timeout_ms = (i == 0 && Timeout != (void*)0) ? (unsigned long long)-1 : 0;
-        long long rv;
-        __asm__ volatile("mov %[iosb], %%r10\n\t"
-                         "mov %[timeout], %%r8\n\t"
-                         "int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)161), /* SYS_IOCP_REMOVE */
-                           "D"((long long)IoCompletionHandle), "S"((long long)&key),
-                           "d"((long long)&apc), [iosb] "r"((long long)iosb), [timeout] "r"(timeout_ms)
-                         : "r10", "r8", "rcx", "r11", "memory");
-        if (rv != 1)
-            break;
-        unsigned base = i * 32;
-        for (unsigned j = 0; j < 8; ++j)
+        (void)NtTestAlert();
+        return (NTSTATUS)0x000000C0UL; /* STATUS_USER_APC */
+    }
+    if (rv == 3)
+        return (NTSTATUS)0x00000101UL; /* STATUS_ALERTED */
+    if (rv == -2)
+        return (NTSTATUS)0x00000080UL; /* STATUS_ABANDONED_WAIT_0 */
+    if (rv < 0)
+        return NTSTATUS_INVALID_HANDLE;
+    if (rv == 0)
+    {
+        if (Alertable)
         {
-            out[base + j] = (unsigned char)((key >> (j * 8)) & 0xFF);
-            out[base + 8 + j] = (unsigned char)((apc >> (j * 8)) & 0xFF);
-            out[base + 16 + j] = (unsigned char)((iosb[0] >> (j * 8)) & 0xFF);
-            out[base + 24 + j] = (unsigned char)((iosb[1] >> (j * 8)) & 0xFF);
+            const NTSTATUS alert_st = NtTestAlert();
+            if (alert_st == (NTSTATUS)0x000000C0UL || alert_st == (NTSTATUS)0x00000101UL)
+                return alert_st;
         }
+        return (NTSTATUS)0x00000102UL; /* STATUS_TIMEOUT */
+    }
+
+    IoCompletionInformation[0].KeyContext = (void*)key;
+    IoCompletionInformation[0].ApcContext = (void*)apc;
+    IoCompletionInformation[0].Status = (NTSTATUS)iosb[0];
+    IoCompletionInformation[0]._pad_status = 0UL;
+    IoCompletionInformation[0].Information = iosb[1];
+
+    ULONG filled = 1UL;
+    while (filled < Count)
+    {
+        key = 0;
+        apc = 0;
+        iosb[0] = 0;
+        iosb[1] = 0;
+        if (ntdll_iocp_remove_raw(IoCompletionHandle, &key, &apc, iosb, 0ULL) != 1)
+            break;
+        IoCompletionInformation[filled].KeyContext = (void*)key;
+        IoCompletionInformation[filled].ApcContext = (void*)apc;
+        IoCompletionInformation[filled].Status = (NTSTATUS)iosb[0];
+        IoCompletionInformation[filled]._pad_status = 0UL;
+        IoCompletionInformation[filled].Information = iosb[1];
         ++filled;
     }
-    if (NumEntriesRemoved != (ULONG*)0)
-        *NumEntriesRemoved = filled;
-    return filled > 0 ? NTSTATUS_SUCCESS : (NTSTATUS)0x00000102;
+    *NumEntriesRemoved = filled;
+    return NTSTATUS_SUCCESS;
 }
 
 /* PostQueuedCompletionStatus — Win32-shaped post onto a
@@ -420,8 +557,44 @@ __declspec(dllexport) NTSTATUS NtFlushInstructionCache(HANDLE ProcessHandle, voi
 
 __declspec(dllexport) NTSTATUS NtTestAlert(void)
 {
-    /* No APC / alert engine — always returns NO_ALERT (a success
-     * status meaning "nothing pending"). */
+    /* Drain and execute every queued user-mode APC for this thread via
+     * SYS_DRAIN_USER_APC (188), then consume any pending kernel alert flag
+     * via SYS_NT_INVOKE(NtTestAlert). Returns STATUS_USER_APC (0x000000C0)
+     * if any APC executed, STATUS_ALERTED (0x00000101) if an alert flag was
+     * set with no APCs, else NTSTATUS_SUCCESS (0x00000000). */
+    unsigned int fired = 0;
+    for (;;)
+    {
+        unsigned long long pfn_raw = 0;
+        unsigned long long data = 0;
+        unsigned long long arg1 = 0;
+        unsigned long long arg2 = 0;
+        register long long r10 __asm__("r10") = (long long)&arg2;
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)188) /* SYS_DRAIN_USER_APC */, "D"((long long)&pfn_raw),
+                           "S"((long long)&data), "d"((long long)&arg1), "r"(r10)
+                         : "memory");
+        if (rv != 1)
+            break;
+        typedef void (*PIO_APC_ROUTINE)(unsigned long long, unsigned long long, unsigned long long);
+        PIO_APC_ROUTINE pfn3 = (PIO_APC_ROUTINE)(void*)pfn_raw;
+        if (pfn3 != (PIO_APC_ROUTINE)0)
+        {
+            pfn3(data, arg1, arg2);
+            ++fired;
+        }
+    }
+    long long alert_rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(alert_rv)
+                     : "a"((long long)56) /* SYS_NT_INVOKE */, "D"((long long)0x01D3) /* NtTestAlert */
+                     : "memory");
+    if (fired > 0)
+        return (NTSTATUS)0x000000C0; /* STATUS_USER_APC */
+    if ((NTSTATUS)alert_rv == (NTSTATUS)0x00000101)
+        return (NTSTATUS)0x00000101; /* STATUS_ALERTED */
     return NTSTATUS_SUCCESS;
 }
 
@@ -432,10 +605,12 @@ __declspec(dllexport) NTSTATUS NtTestAlert(void)
  * NT process-creation thunks — explicit NotImpl facades.
  *
  * v0 has no Win32 PE process spawn pipeline. Process creation
- * happens at boot via the loader; runtime PE spawn via Win32 API
- * needs a section-from-file path that doesn't exist yet (sub-GAP
- * in §11.8). NtCreateUserProcess (the modern Vista+ API) gets
- * the same treatment.
+ * happens at boot via the loader. NtCreateProcess / NtCreateProcessEx
+ * take an image SECTION handle, and NtCreateSection here is
+ * anonymous (pagefile-backed) only, so there is no SEC_IMAGE-from-file
+ * path to build one from; they stay STATUS_NOT_IMPLEMENTED. Runtime PE
+ * spawn goes through NtCreateUserProcess below, which names the image
+ * by path and is wired to SYS_PROCESS_SPAWN_EX.
  *
  * NtSuspendProcess / NtResumeProcess work at the per-process
  * granularity by walking every thread; v0 returns NotImpl
@@ -494,8 +669,12 @@ __declspec(dllexport) NTSTATUS ZwCreateProcessEx(HANDLE* ProcessHandle, ULONG De
  * Only the fields v0 actually consumes are named; the rest is
  * skipped via byte-offset reads so we don't need the full layout
  * here. ImagePathName is the path to the .exe we're spawning;
- * everything else (CommandLine, environment, current directory,
- * console handles) is accepted but unused — sub-GAP.
+ * CommandLine (+0x70) and CurrentDirectory.DosPath (+0x38) are also
+ * consumed (NtCreateUserProcess forwards them to SYS_PROCESS_SPAWN_EX).
+ * The environment block (+0x80) and console / std handles are not read:
+ * a child inherits the spawner's environment, and stdio inheritance is
+ * the SYS_PROCESS_SPAWN_EX bundle Win32 CreateProcess builds from
+ * STARTUPINFO, which this native entry point has no equivalent of.
  *
  * UNICODE_STRING layout on x64:
  *   +0x00  Length        (USHORT, byte count, NOT including NUL)
@@ -590,19 +769,38 @@ static int ntdll_translate_image_path(const wchar_t16* buf, unsigned chars, char
     return 1;
 }
 
-/* NtCreateUserProcess — backed by SYS_PROCESS_SPAWN = 158.
+/* Narrow the UNICODE_STRING at `us` (x64 layout: USHORT Length at +0,
+ * PWSTR Buffer at +8) into `out` as NUL-terminated ASCII ('?' above
+ * 0x7F). Returns 1 when a non-empty string fit, else 0 with out[0] = 0. */
+static int ntdll_narrow_unicode_string(const unsigned char* us, char* out, unsigned cap)
+{
+    out[0] = '\0';
+    const unsigned short length_bytes = *(const unsigned short*)us;
+    const unsigned short* buf = *(const unsigned short* const*)(us + 8);
+    const unsigned chars = (unsigned)(length_bytes / 2);
+    if (buf == (const unsigned short*)0 || chars == 0 || chars >= cap)
+        return 0;
+    for (unsigned i = 0; i < chars; ++i)
+        out[i] = (char)(buf[i] <= 0x7Fu ? buf[i] : '?');
+    out[chars] = '\0';
+    return 1;
+}
+
+/* NtCreateUserProcess — backed by SYS_PROCESS_SPAWN_EX = 190.
  *
- * Pulls ImagePathName out of RTL_USER_PROCESS_PARAMETERS, translates
- * the Windows-shaped path to the kernel's "/disk/N/..." form, and
- * issues SYS_PROCESS_SPAWN. Writes the new pid (cast to HANDLE) to
- * *ProcessHandle. ThreadHandle is set to -1 — the new thread's tid
- * is the same as its pid in v0 (single-thread-per-process at spawn),
- * so callers wanting a real thread handle can NtOpenThread the pid.
+ * Pulls ImagePathName, CommandLine and CurrentDirectory out of
+ * RTL_USER_PROCESS_PARAMETERS, translates the image path to the
+ * kernel's "/disk/N/..." form, and issues SYS_PROCESS_SPAWN_EX.
+ * Writes the new pid (cast to HANDLE) to *ProcessHandle and the real
+ * primary-thread handle the kernel hands back to *ThreadHandle.
+ * THREAD_CREATE_FLAGS_CREATE_SUSPENDED (ThreadFlags bit 0) starts the
+ * child suspended.
  *
- * Sub-GAPs (accepted but unused): CommandLine (kernel doesn't pass
- * arguments yet); ProcessFlags / ThreadFlags (no PROCESS_CREATE_*
- * semantics); CreateInfo / AttributeList (PS_ATTRIBUTE list is
- * Windows-internal); object attributes (no NT object-namespace yet).
+ * Not consumed, because DuetOS has nothing to apply them to:
+ * ProcessFlags (no PROCESS_CREATE_FLAGS_* semantics beyond what the
+ * spawn syscall already does); CreateInfo / AttributeList (the
+ * PS_ATTRIBUTE list is Windows-internal); object attributes (there is
+ * no NT object namespace to name the process in).
  */
 __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE* ThreadHandle,
                                                    ULONG ProcessDesiredAccess, ULONG ThreadDesiredAccess,
@@ -615,7 +813,6 @@ __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE
     (void)ProcessObjectAttributes;
     (void)ThreadObjectAttributes;
     (void)ProcessFlags;
-    (void)ThreadFlags;
     (void)CreateInfo;
     (void)AttributeList;
     if (ProcessHandle == (HANDLE*)0 || ThreadHandle == (HANDLE*)0 || ProcessParameters == (void*)0)
@@ -633,14 +830,42 @@ __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE
     if (!ntdll_translate_image_path(buffer, chars, path, sizeof(path)))
         return NTSTATUS_INVALID_PARAMETER;
 
+    /* CommandLine (+0x70) and CurrentDirectory.DosPath (+0x38), narrowed
+     * to ASCII ('?' above 0x7F) into buffers sized for the kernel's
+     * 384-byte cmdline / 128-byte cwd copies. An absent or oversized
+     * string is simply not passed, so the child gets the defaults. */
+    char cmdline[384];
+    char cwd[128];
+    const int have_cmdline = ntdll_narrow_unicode_string(pp + 0x70, cmdline, sizeof(cmdline));
+    const int have_cwd = ntdll_narrow_unicode_string(pp + 0x38, cwd, sizeof(cwd));
+
+    struct
+    {
+        unsigned long long thread_handle;
+        unsigned long long thread_id;
+    } thread_out;
+    thread_out.thread_handle = 0;
+    thread_out.thread_id = 0;
+
+    /* SYS_PROCESS_SPAWN_EX = 190: rdi = path, rsi = flags (bit0 cmdline,
+     * bit1 suspended, bit2 cwd, bit3 out-thread), rdx = stdio bundle
+     * (none), r10 = cmdline, r8 = cwd, r9 = out-thread struct. */
+    const long long spawn_flags =
+        (have_cmdline ? 1LL : 0LL) | ((ThreadFlags & 0x1u) ? 2LL : 0LL) | (have_cwd ? 4LL : 0LL) | 8LL;
+    register long long r10_reg __asm__("r10") = have_cmdline ? (long long)cmdline : 0LL;
+    register long long r8_reg __asm__("r8") = have_cwd ? (long long)cwd : 0LL;
+    register long long r9_reg __asm__("r9") = (long long)&thread_out;
     long long pid;
-    /* SYS_PROCESS_SPAWN = 158: rdi = const char* path, rsi = u64 flags. */
-    __asm__ volatile("int $0x80" : "=a"(pid) : "a"((long long)158), "D"((long long)path), "S"((long long)0) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(pid)
+                     : "a"((long long)190), "D"((long long)path), "S"(spawn_flags), "d"(0LL), "r"(r10_reg), "r"(r8_reg),
+                       "r"(r9_reg)
+                     : "memory");
     if (pid < 0)
         return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED — most likely cap miss */
 
     *ProcessHandle = (HANDLE)pid;
-    *ThreadHandle = (HANDLE)-1; /* sub-GAP: caller can NtOpenThread(pid) for a real handle */
+    *ThreadHandle = thread_out.thread_handle != 0 ? (HANDLE)thread_out.thread_handle : (HANDLE)-1;
     return NTSTATUS_SUCCESS;
 }
 

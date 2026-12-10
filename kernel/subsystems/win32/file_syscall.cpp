@@ -2,6 +2,7 @@
 
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/dir_syscall.h"
+#include "subsystems/win32/iocp_syscall.h"
 #include "subsystems/win32/job_syscall.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
@@ -21,6 +22,7 @@
 #include "proc/process.h"
 #include "syscall/syscall.h"
 #include "fs/file_route.h"
+#include "fs/win32_file_access.h"
 #include "fs/ramfs.h"
 #include "fs/vfs.h"
 #include "mm/paging.h"
@@ -56,7 +58,14 @@ void DoFileOpen(arch::TrapFrame* frame)
         return;
     }
 
-    u64 path_cap = frame->rsi;
+    // rsi bit 31 (fs::kFileOpenAccessPresent) says rdx carries the
+    // caller's dwDesiredAccess; without it the caller is legacy and the
+    // mask is derived (fs/win32_file_access.h). rsi bit 30
+    // (fs::kFileOpenShareModePresent) says r10 carries dwShareMode; without
+    // it the handle shares everything (legacy).
+    const u32 granted_access = fs::Win32FileAccessFromOpenArgs(frame->rsi, frame->rdx);
+    const u32 share_mode = fs::Win32FileShareFromOpenArgs(frame->rsi, frame->r10);
+    u64 path_cap = fs::Win32FileOpenPathCap(frame->rsi);
     if (path_cap >= core::kSyscallPathMax)
         path_cap = core::kSyscallPathMax - 1;
     if (path_cap == 0)
@@ -71,7 +80,7 @@ void DoFileOpen(arch::TrapFrame* frame)
         return;
     }
 
-    const u64 handle = fs::routing::OpenForProcess(proc, kpath);
+    const u64 handle = fs::routing::OpenForProcess(proc, kpath, granted_access, share_mode);
     if (handle != static_cast<u64>(-1) && handle != 0)
         custom::OnHandleAlloc(proc, handle, static_cast<u32>(core::SYS_FILE_OPEN), frame->rip);
     frame->rax = handle;
@@ -261,24 +270,11 @@ void DoFileClose(arch::TrapFrame* frame)
     }
     else if (is_iocp)
     {
-        // Migrated to IocpPort + kobj_handles. Same shape as the
-        // event / semaphore arms, plus an explicit IocpClose BEFORE
-        // the table remove: a consumer parked inside IocpWait holds
-        // its own lookup reference, so the destroy callback would
-        // never fire while it sleeps — the explicit close-broadcast
-        // is what wakes it (it then observes `closed` and returns
-        // STATUS_ABANDONED-shaped failure to user mode).
-        // (Pre-migration: this arm did not exist; NtClose on an
-        // IOCP handle silently leaked the legacy pool slot. Fixed
-        // incidentally by routing through the unified handle table.)
-        auto detached =
-            ipc::HandleTableDetach(proc->kobj_handles, iocp_ipc_h, ipc::KObjectType::Iocp, ipc::kHandleRightDestroy);
-        if (detached.has_value())
-        {
-            ipc::KObject* obj = detached.value();
-            ipc::IocpClose(reinterpret_cast<ipc::IocpPort*>(obj));
-            ipc::KObjectRelease(obj); // drop transferred table reference
-        }
+        // Route through the shared IOCP close helper so DoFileClose and
+        // SysIocpClose share identical duplicated-handle ref-counting:
+        // IocpClose (and its waiter wake broadcast) runs only when the last
+        // live handle-table reference is detached (`handle_count == 0`).
+        (void)CloseIocpHandleForProcess(proc, handle);
     }
     else if (handle >= core::Process::kWin32RegistryBase &&
              handle < core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
@@ -457,6 +453,81 @@ void DoFileWrite(arch::TrapFrame* frame)
     frame->rax = wrote;
 }
 
+namespace
+{
+
+// SYS_FILE_READ_AT / SYS_FILE_WRITE_AT carry the 64-bit file offset as two
+// 32-bit halves (r10 = bits 0..31, r8 = bits 32..63) so a PE32 caller, whose
+// `int $0x80` arguments are zero-extended 32-bit registers, can express the
+// full range. A set upper half in either register is malformed.
+bool DecodeSplitOffset(const arch::TrapFrame* frame, u64* out)
+{
+    if ((frame->r10 >> 32) != 0 || (frame->r8 >> 32) != 0)
+        return false;
+    *out = (frame->r8 << 32) | frame->r10;
+    return true;
+}
+
+} // namespace
+
+void DoFileReadAt(arch::TrapFrame* frame)
+{
+    KDBG_3V(Win32Thunk, "win32/file", "DoFileReadAt", "handle", frame->rdi, "count", frame->rdx, "off_lo", frame->r10);
+    // Positional ReadFile (OVERLAPPED.Offset): same contract as
+    // SYS_FILE_READ but at the given offset, and the handle cursor is
+    // neither read nor moved, so concurrent overlapped reads on one handle
+    // need no seek + read lock in user mode.
+    core::Process* proc = core::CurrentProcess();
+    u64 position = 0;
+    if (proc == nullptr || !DecodeSplitOffset(frame, &position))
+    {
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+    u64 cap_bytes = frame->rdx;
+    if (cap_bytes == 0)
+    {
+        frame->rax = 0;
+        return;
+    }
+    constexpr u64 kStageBytes = 4096;
+    if (cap_bytes > kStageBytes)
+        cap_bytes = kStageBytes;
+    frame->rax =
+        fs::routing::ReadToUserAtForProcess(proc, frame->rdi, reinterpret_cast<void*>(frame->rsi), cap_bytes, position);
+}
+
+void DoFileWriteAt(arch::TrapFrame* frame)
+{
+    KDBG_3V(Win32Thunk, "win32/file", "DoFileWriteAt", "handle", frame->rdi, "count", frame->rdx, "off_lo", frame->r10);
+    // Positional WriteFile (OVERLAPPED.Offset). kCapFsWrite is gated
+    // centrally by `SyscallGate` (cap_table.def), like SYS_FILE_WRITE.
+    core::Process* proc = core::CurrentProcess();
+    u64 position = 0;
+    if (proc == nullptr || !DecodeSplitOffset(frame, &position))
+    {
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+    u64 cap_bytes = frame->rdx;
+    if (cap_bytes == 0)
+    {
+        frame->rax = 0;
+        return;
+    }
+    // Per-call kernel-stack staging (see DoFileWrite).
+    constexpr u64 kStageBytes = 4096;
+    if (cap_bytes > kStageBytes)
+        cap_bytes = kStageBytes;
+    u8 stage[kStageBytes];
+    if (!mm::CopyFromUser(stage, reinterpret_cast<const void*>(frame->rsi), cap_bytes))
+    {
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+    frame->rax = fs::routing::WriteAtForProcess(proc, frame->rdi, stage, cap_bytes, position);
+}
+
 void DoFileTruncate(arch::TrapFrame* frame)
 {
     KDBG_2V(Win32Thunk, "win32/file", "DoFileTruncate", "handle", frame->rdi, "new_size", frame->rsi);
@@ -547,6 +618,7 @@ void DoFileUnlink(arch::TrapFrame* frame)
     constexpr u64 kStatusInvalidParameter = 0xC000000DULL;
     constexpr u64 kStatusAccessDenied = 0xC0000022ULL;
     constexpr u64 kStatusObjectNameNotFound = 0xC0000034ULL;
+    constexpr u64 kStatusSharingViolation = 0xC0000043ULL;
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr || !core::ProcessHasCap(proc, core::kCapFsWrite))
     {
@@ -566,9 +638,11 @@ void DoFileUnlink(arch::TrapFrame* frame)
         frame->rax = kStatusInvalidParameter;
         return;
     }
-    if (!fs::routing::UnlinkForProcess(proc, kpath))
+    bool sharing_violation = false;
+    if (!fs::routing::UnlinkForProcess(proc, kpath, &sharing_violation))
     {
-        frame->rax = kStatusObjectNameNotFound;
+        // A FAT32 file held by a Win32 handle without FILE_SHARE_DELETE.
+        frame->rax = sharing_violation ? kStatusSharingViolation : kStatusObjectNameNotFound;
         return;
     }
     frame->rax = kStatusSuccess;
@@ -584,6 +658,7 @@ void DoFileRename(arch::TrapFrame* frame)
     constexpr u64 kStatusInvalidParameter = 0xC000000DULL;
     constexpr u64 kStatusAccessDenied = 0xC0000022ULL;
     constexpr u64 kStatusObjectNameCollision = 0xC0000035ULL;
+    constexpr u64 kStatusSharingViolation = 0xC0000043ULL;
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
@@ -605,12 +680,15 @@ void DoFileRename(arch::TrapFrame* frame)
         frame->rax = kStatusInvalidParameter;
         return;
     }
-    if (!fs::routing::RenameForProcess(proc, ksrc, kdst))
+    bool sharing_violation = false;
+    if (!fs::routing::RenameForProcess(proc, ksrc, kdst, &sharing_violation))
     {
-        // Rename failure could be missing src OR existing dst;
-        // we don't disambiguate in v0. Pick the more common
-        // misuse (collision) for a simple caller signal.
-        frame->rax = kStatusObjectNameCollision;
+        // A sharing violation (FAT32 source or replaced destination held by
+        // a Win32 handle without FILE_SHARE_DELETE) is reported as such.
+        // Otherwise the failure could be missing src OR existing dst; we
+        // don't disambiguate in v0. Pick the more common misuse (collision)
+        // for a simple caller signal.
+        frame->rax = sharing_violation ? kStatusSharingViolation : kStatusObjectNameCollision;
         return;
     }
     frame->rax = kStatusSuccess;

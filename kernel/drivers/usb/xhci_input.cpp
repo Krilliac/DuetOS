@@ -62,7 +62,7 @@ void HidMouseInjectN(const u8* report, u32 len)
         p.buttons |= kMouseButtonRight;
     if (report[0] & 0x04)
         p.buttons |= kMouseButtonMiddle;
-    if (len >= 5)
+    if (len >= 4)
     {
         if (report[0] & 0x08)
             p.buttons |= kMouseButton4;
@@ -84,50 +84,24 @@ void HidMouseInject(const u8 report[3])
 namespace
 {
 
-// Pull `bits` bits starting at `bit_off` out of `report[0..len)`.
-// HID packs fields in little-endian bit order; bit 0 of byte 0 is
-// the lowest-significance bit of the report stream. Returns 0 for
-// any out-of-range read so a malformed report can't run off the
-// end. `bits` must be ≤ 32.
-u32 ExtractBitsLE(const u8* report, u32 len, u32 bit_off, u32 bits)
+constexpr XhciMouseFieldSpec ToMouseFieldSpec(const hid::HidMouseField& f)
 {
-    if (report == nullptr || bits == 0 || bits > 32)
-        return 0;
-    u32 acc = 0;
-    for (u32 i = 0; i < bits; ++i)
+    XhciMouseFieldSpec spec{};
+    spec.present = f.present;
+    spec.is_signed = f.is_signed;
+    spec.bit_size = f.bit_size;
+    spec.bit_offset = f.bit_offset;
+    return spec;
+}
+
+bool UsageListContains(const u8* list, u8 count, u8 usage)
+{
+    for (u8 i = 0u; i < count; ++i)
     {
-        const u32 src_bit = bit_off + i;
-        const u32 byte_off = src_bit >> 3;
-        const u32 in_byte = src_bit & 7;
-        if (byte_off >= len)
-            break; // truncate-on-short-report
-        const u32 b = (report[byte_off] >> in_byte) & 1u;
-        acc |= b << i;
+        if (list[i] == usage)
+            return true;
     }
-    return acc;
-}
-
-// Sign-extend a `bits`-wide unsigned value to a 32-bit signed
-// integer. `bits` must be in [1..32]. Used to lift HID's variable-
-// width relative axes into i32 deltas.
-i32 SignExtend(u32 value, u32 bits)
-{
-    if (bits == 0 || bits >= 32)
-        return static_cast<i32>(value);
-    const u32 mask = (1u << bits) - 1u;
-    value &= mask;
-    const u32 sign_bit = 1u << (bits - 1);
-    if (value & sign_bit)
-        return static_cast<i32>(value | ~mask);
-    return static_cast<i32>(value);
-}
-
-i32 ExtractField(const u8* report, u32 len, const hid::HidMouseField& f)
-{
-    if (!f.present || f.bit_size == 0)
-        return 0;
-    const u32 raw = ExtractBitsLE(report, len, f.bit_offset, f.bit_size);
-    return f.is_signed ? SignExtend(raw, f.bit_size) : static_cast<i32>(raw);
+    return false;
 }
 
 } // namespace
@@ -135,48 +109,58 @@ i32 ExtractField(const u8* report, u32 len, const hid::HidMouseField& f)
 void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaque)
 {
     using namespace duetos::drivers::input;
-    if (report == nullptr || layout_opaque == nullptr || len == 0)
+    if (report == nullptr || layout_opaque == nullptr || len == 0u)
         return;
     const auto* layout = static_cast<const hid::HidMouseLayout*>(layout_opaque);
     if (!layout->valid)
         return;
 
-    // Skip the optional Report ID prefix byte. The layout's
-    // bit offsets are relative to the start of the *payload*,
-    // so a report with an ID prefix slides the report pointer
-    // forward and reduces `len` by one.
-    if (layout->report_id != 0)
-    {
-        if (len < 1 || report[0] != layout->report_id)
-            return;
-        ++report;
-        --len;
-    }
+    const XhciDecodedMouseReport decoded = XhciDecodeMouseReport(
+        report, len, layout->report_id, ToMouseFieldSpec(layout->buttons), ToMouseFieldSpec(layout->x),
+        ToMouseFieldSpec(layout->y), ToMouseFieldSpec(layout->wheel), ToMouseFieldSpec(layout->h_tilt));
+    if (!decoded.valid)
+        return;
 
     MousePacket p{};
-    p.buttons = 0;
-    if (layout->buttons.present)
-    {
-        const u32 mask = ExtractBitsLE(report, len, layout->buttons.bit_offset, layout->buttons.bit_size);
-        if (mask & 0x01u)
-            p.buttons |= kMouseButtonLeft;
-        if (mask & 0x02u)
-            p.buttons |= kMouseButtonRight;
-        if (mask & 0x04u)
-            p.buttons |= kMouseButtonMiddle;
-        if (mask & 0x08u)
-            p.buttons |= kMouseButton4;
-        if (mask & 0x10u)
-            p.buttons |= kMouseButton5;
-    }
-    p.dx = ExtractField(report, len, layout->x);
-    p.dy = ExtractField(report, len, layout->y);
-    p.dz = ExtractField(report, len, layout->wheel);
-    // Horizontal tilt has no MousePacket field today — the
-    // existing PS/2 surface only carries a single Z (vertical
-    // wheel). Discarded for now; revisit when a UI consumer
-    // legitimately wants horizontal scroll.
+    p.buttons = 0u;
+    if ((decoded.buttons_5bit & 0x01u) != 0u)
+        p.buttons |= kMouseButtonLeft;
+    if ((decoded.buttons_5bit & 0x02u) != 0u)
+        p.buttons |= kMouseButtonRight;
+    if ((decoded.buttons_5bit & 0x04u) != 0u)
+        p.buttons |= kMouseButtonMiddle;
+    if ((decoded.buttons_5bit & 0x08u) != 0u)
+        p.buttons |= kMouseButton4;
+    if ((decoded.buttons_5bit & 0x10u) != 0u)
+        p.buttons |= kMouseButton5;
+    p.dx = decoded.dx;
+    p.dy = decoded.dy;
+    p.dz = decoded.dz;
+    // AC Pan (`decoded.ac_pan`) is decoded and validated cleanly by
+    // XhciDecodeMouseReport; MousePacket currently carries vertical Z only.
     MouseInjectPacket(p);
+}
+
+// drivers/input GamepadRumbleWriteFn for xHCI-attached gamepads. The
+// ctx is the HidRumbleTransport the bring-up path filled in; valid is
+// checked with acquire before and after snapshotting the fields, and
+// XhciSendHidOutputReportChecked verifies device_gen against the live
+// DeviceState so a concurrent teardown or slot reuse fails fast.
+bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len)
+{
+    const auto* t = static_cast<const HidRumbleTransport*>(ctx);
+    if (t == nullptr || report == nullptr || len == 0)
+        return false;
+    if (!__atomic_load_n(&t->valid, __ATOMIC_ACQUIRE))
+        return false;
+    const u8 slot_id = t->slot_id;
+    const u8 interface_num = t->interface_num;
+    const u8 int_out_ep = t->int_out_ep;
+    const u8 report_id = t->report_id;
+    const u32 device_gen = t->device_gen;
+    if (!__atomic_load_n(&t->valid, __ATOMIC_ACQUIRE) || device_gen == 0)
+        return false;
+    return XhciSendHidOutputReportChecked(slot_id, device_gen, interface_num, int_out_ep, report_id, report, len);
 }
 
 // Boot-protocol keyboard report diffing now lives in the
@@ -186,6 +170,80 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaq
 void HidDiffAndInject(const u8 prev[8], const u8 curr[8])
 {
     duetos::drivers::input::HidKeyboardDiffAndInject(prev, curr);
+}
+
+void HidKeyboardReportInject(HidEndpoint& ep, const u8* report, u32 len)
+{
+    using namespace duetos::drivers::input;
+    if (report == nullptr || len < 8u)
+        return;
+
+    if (!ep.is_nkro_kbd && !ep.kbd_has_report_id && len == 8u)
+    {
+        u8 curr[8] = {};
+        for (u32 b = 0u; b < 8u; ++b)
+            curr[b] = report[b];
+        HidDiffAndInject(ep.prev, curr);
+        for (u32 b = 0u; b < 8u; ++b)
+            ep.prev[b] = curr[b];
+        return;
+    }
+
+    XhciNkroDecodeResult decoded{};
+    if (!XhciDecodeKeyboardReport(report, len, ep.kbd_has_report_id, ep.kbd_report_id, &decoded) || !decoded.valid)
+        return;
+    if (decoded.rollover_error)
+        return;
+
+    const u8 mods = HidKeyboardTranslateModifiers(decoded.modifiers);
+    const bool shift = (mods & kKeyModShift) != 0u;
+
+    if (decoded.modifiers != ep.prev_nkro_mod)
+    {
+        KeyEvent ev{};
+        ev.code = kKeyNone;
+        ev.modifiers = mods;
+        ev.is_release = false;
+        ev._pad = 0u;
+        KeyboardInjectEvent(ev);
+    }
+
+    for (u8 i = 0u; i < ep.prev_nkro_count; ++i)
+    {
+        const u8 usage = ep.prev_nkro_usages[i];
+        if (UsageListContains(decoded.usages, decoded.usage_count, usage))
+            continue;
+        const u16 code = HidKeyboardTranslateUsage(usage, shift);
+        if (code == kKeyNone)
+            continue;
+        KeyEvent ev{};
+        ev.code = code;
+        ev.modifiers = mods;
+        ev.is_release = true;
+        ev._pad = 0u;
+        KeyboardInjectEvent(ev);
+    }
+
+    for (u8 i = 0u; i < decoded.usage_count; ++i)
+    {
+        const u8 usage = decoded.usages[i];
+        if (UsageListContains(ep.prev_nkro_usages, ep.prev_nkro_count, usage))
+            continue;
+        const u16 code = HidKeyboardTranslateUsage(usage, shift);
+        if (code == kKeyNone)
+            continue;
+        KeyEvent ev{};
+        ev.code = code;
+        ev.modifiers = mods;
+        ev.is_release = false;
+        ev._pad = 0u;
+        KeyboardInjectEvent(ev);
+    }
+
+    ep.prev_nkro_mod = decoded.modifiers;
+    ep.prev_nkro_count = decoded.usage_count;
+    for (u8 i = 0u; i < decoded.usage_count; ++i)
+        ep.prev_nkro_usages[i] = decoded.usages[i];
 }
 
 } // namespace duetos::drivers::usb::xhci::internal

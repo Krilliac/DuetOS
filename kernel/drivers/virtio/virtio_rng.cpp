@@ -119,6 +119,11 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
 
     for (u32 spin = 0; spin < 1000000; ++spin)
     {
+        if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(L))
+        {
+            g_rng.req_in_flight = false;
+            return false;
+        }
         if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) == 0)
             (void)DrainRngUsed(/*from_irq=*/false);
         if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) != 0)
@@ -211,6 +216,14 @@ void VirtioRngQuiesce()
     g_rng.completed_len = 0;
     g_rng.entropy_pulled = false;
     sync::SpinLockRelease(g_rng.vq_lock, flags);
+}
+
+bool VirtioRngDetach(pci::DeviceAddress addr)
+{
+    if (!g_rng.q.up || !virtio_irq_contract::SameBdf(g_rng.layout.addr, addr))
+        return false;
+    VirtioRngQuiesce();
+    return true;
 }
 
 } // namespace duetos::drivers::virtio

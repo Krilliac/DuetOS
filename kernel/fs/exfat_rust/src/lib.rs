@@ -73,9 +73,25 @@ pub struct DuetosExfatDirEntry {
 const EXFAT_OEM_ID: &[u8; 8] = b"EXFAT   ";
 
 pub const EXFAT_DIRENT_END_OF_DIR: u8 = 0x00;
+pub const EXFAT_DIRENT_UPCASE_TABLE: u8 = 0x82;
 pub const EXFAT_DIRENT_FILE: u8 = 0x85;
 pub const EXFAT_DIRENT_STREAM_EXT: u8 = 0xC0;
 pub const EXFAT_DIRENT_FILE_NAME: u8 = 0xC1;
+
+/// Maximum raw byte length of an exFAT Up-case Table stream (65536 UTF-16 code
+/// units × 2 bytes = 128 KiB per Microsoft exFAT spec §7.2).
+pub const EXFAT_MAX_UPCASE_TABLE_BYTES: u64 = 131_072;
+
+/// Parsed Up-case Table root directory entry (type 0x82, exFAT spec §7.2).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosExfatUpcaseDirent {
+    pub table_checksum: u32,
+    pub first_cluster: u32,
+    pub data_length: u64,
+    pub ok: u8,
+    pub _pad: [u8; 7],
+}
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
     if ptr.is_null() {
@@ -272,6 +288,36 @@ fn fat_chain_next(fat: &[u8], cluster: u32) -> u32 {
     next
 }
 
+/// Parse a 32-byte Up-case Table directory entry (type 0x82, spec §7.2).
+fn parse_upcase_dirent(slot: &[u8], out: &mut DuetosExfatUpcaseDirent) -> bool {
+    if slot.len() < 32 {
+        return false;
+    }
+    if slot[0] != EXFAT_DIRENT_UPCASE_TABLE {
+        return false;
+    }
+    let checksum = load_u32_le(slot, 0x04);
+    let first_cluster = load_u32_le(slot, 0x14);
+    let data_length = load_u64_le(slot, 0x18);
+    if first_cluster < 2 || data_length < 2 || (data_length & 1) != 0 || data_length > EXFAT_MAX_UPCASE_TABLE_BYTES {
+        return false;
+    }
+    out.table_checksum = checksum;
+    out.first_cluster = first_cluster;
+    out.data_length = data_length;
+    out.ok = 1;
+    true
+}
+
+/// Incremental 32-bit exFAT Up-case Table checksum (spec §7.2.2):
+/// rotate-right by 1 bit and wrapping-add each byte.
+fn upcase_checksum_step(mut state: u32, buf: &[u8]) -> u32 {
+    for &b in buf {
+        state = state.rotate_right(1).wrapping_add(u32::from(b));
+    }
+    state
+}
+
 // ---------- FFI ----------
 
 /// # Safety
@@ -365,6 +411,44 @@ pub unsafe extern "C" fn duetos_exfat_fat_chain_next(fat: *const u8, fat_len: us
         return 0;
     };
     fat_chain_next(slice, cluster)
+}
+
+/// # Safety
+///
+/// Every non-null input pointer must remain readable for its paired length, and
+/// every non-null output pointer must remain writable for its declared C type.
+/// Input and output ranges must not alias for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_exfat_parse_upcase_dirent(
+    buf: *const u8,
+    len: usize,
+    out: *mut DuetosExfatUpcaseDirent,
+) -> bool {
+    let mut out_scope = ();
+    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
+        return false;
+    };
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return false;
+    };
+    parse_upcase_dirent(slice, dst)
+}
+
+/// # Safety
+///
+/// When `len > 0`, `buf` must be non-null and readable for `len` bytes for the
+/// duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_exfat_upcase_checksum_step(state: u32, buf: *const u8, len: usize) -> u32 {
+    if len == 0 {
+        return state;
+    }
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return state;
+    };
+    upcase_checksum_step(state, slice)
 }
 
 #[cfg(test)]
@@ -587,5 +671,48 @@ mod tests {
         let mut fat = [0u8; 16];
         fat[8..12].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
         assert_eq!(fat_chain_next(&fat, 2), 0xFFFF_FFFF);
+    }
+
+    // ---- Up-case Table dirent & checksum ----
+
+    #[test]
+    fn upcase_dirent_valid_parses() {
+        let mut slot = [0u8; 32];
+        slot[0] = EXFAT_DIRENT_UPCASE_TABLE;
+        slot[4..8].copy_from_slice(&0xE619_D30Du32.to_le_bytes());
+        slot[0x14..0x18].copy_from_slice(&4u32.to_le_bytes());
+        slot[0x18..0x20].copy_from_slice(&5836u64.to_le_bytes());
+        let mut out = DuetosExfatUpcaseDirent::default();
+        assert!(parse_upcase_dirent(&slot, &mut out));
+        assert_eq!(out.ok, 1);
+        assert_eq!(out.table_checksum, 0xE619_D30D);
+        assert_eq!(out.first_cluster, 4);
+        assert_eq!(out.data_length, 5836);
+    }
+
+    #[test]
+    fn upcase_dirent_rejects_bad_fields() {
+        let mut slot = [0u8; 32];
+        slot[0] = EXFAT_DIRENT_UPCASE_TABLE;
+        slot[0x14..0x18].copy_from_slice(&1u32.to_le_bytes()); // reserved cluster
+        slot[0x18..0x20].copy_from_slice(&256u64.to_le_bytes());
+        let mut out = DuetosExfatUpcaseDirent::default();
+        assert!(!parse_upcase_dirent(&slot, &mut out));
+
+        slot[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        slot[0x18..0x20].copy_from_slice(&255u64.to_le_bytes()); // odd length
+        assert!(!parse_upcase_dirent(&slot, &mut out));
+
+        slot[0x18..0x20].copy_from_slice(&(EXFAT_MAX_UPCASE_TABLE_BYTES + 2).to_le_bytes());
+        assert!(!parse_upcase_dirent(&slot, &mut out));
+    }
+
+    #[test]
+    fn upcase_checksum_step_matches_streaming() {
+        let data = [0x61u8, 0x00, 0x41, 0x00, 0xE9, 0x00, 0xC9, 0x00];
+        let full = upcase_checksum_step(0, &data);
+        let part1 = upcase_checksum_step(0, &data[..3]);
+        let part2 = upcase_checksum_step(part1, &data[3..]);
+        assert_eq!(full, part2);
     }
 }

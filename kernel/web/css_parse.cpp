@@ -405,7 +405,9 @@ void ParsePseudo(const char*& p, const char* e, SimpleSelector* sel, Arena& aren
             }
         }
     }
-    else if ((duetos::core::StrEqual(name, "not") || duetos::core::StrEqual(name, "has")) && argB != nullptr)
+    else if ((duetos::core::StrEqual(name, "not") || duetos::core::StrEqual(name, "has") ||
+              duetos::core::StrEqual(name, "is") || duetos::core::StrEqual(name, "where")) &&
+             argB != nullptr)
     {
         // :not(selector-list) / :has(relative-selector-list) — parse each
         // comma-separated complex selector argument and append to the host
@@ -418,10 +420,32 @@ void ParsePseudo(const char*& p, const char* e, SimpleSelector* sel, Arena& aren
             return;
         }
         const bool isHas = duetos::core::StrEqual(name, "has");
+        const bool isWhere = duetos::core::StrEqual(name, "where");
+        const bool isAnyOf = isWhere || duetos::core::StrEqual(name, "is");
         SimpleSelector** listHead = isHas ? &sel->hasSelectors : &sel->negations;
-        while (*listHead != nullptr)
+        if (isAnyOf)
         {
-            listHead = &(*listHead)->notNext;
+            // :is()/:where() each get their own holder so two of them on one
+            // compound AND together (each holder is an OR over its arguments).
+            SimpleSelector* holder = ArenaNew<SimpleSelector>(arena);
+            if (holder == nullptr)
+            {
+                return;
+            }
+            SimpleSelector** g = &sel->isGroups;
+            while (*g != nullptr)
+            {
+                g = &(*g)->notNext;
+            }
+            *g = holder;
+            listHead = &holder->anyOf;
+        }
+        else
+        {
+            while (*listHead != nullptr)
+            {
+                listHead = &(*listHead)->notNext;
+            }
         }
 
         u32 maxSpec = 0;
@@ -444,7 +468,7 @@ void ParsePseudo(const char*& p, const char* e, SimpleSelector* sel, Arena& aren
             }
             s = (comma < argE) ? comma + 1 : argE;
         }
-        if (anyParsed)
+        if (anyParsed && !isWhere)
         {
             aIdsFromNot += (maxSpec >> 16) & 0xFFu;
             bClasses += (maxSpec >> 8) & 0xFFu;

@@ -15,6 +15,8 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
@@ -120,7 +122,8 @@ bool RangeHasAnyPresentPte(const mm::AddressSpace* as, u64 base, u64 aligned)
         if ((mm::AddressSpaceProbePteRaw(as, base + off) & mm::kPagePresent) != 0)
             return true;
     }
-    return false;
+    // A file VMA occupies its range before any page is faulted in.
+    return mm::AddressSpaceLastFileVmaPage(as, base, base + aligned) != ~u64{0};
 }
 
 u64 AdvanceMmapCursorPastOccupied(core::Process* p, u64 aligned)
@@ -138,6 +141,9 @@ u64 AdvanceMmapCursorPastOccupied(core::Process* p, u64 aligned)
             if ((mm::AddressSpaceProbePteRaw(p->as, candidate + off) & mm::kPagePresent) != 0)
                 colliding_page = candidate + off;
         }
+        const u64 vma_page = mm::AddressSpaceLastFileVmaPage(p->as, candidate, candidate + aligned);
+        if (vma_page != ~u64{0} && (colliding_page == ~u64{0} || vma_page > colliding_page))
+            colliding_page = vma_page;
         if (colliding_page == ~u64{0})
         {
             p->linux_mmap_cursor = candidate;
@@ -155,6 +161,9 @@ void PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned)
     if (p == nullptr || p->as == nullptr || aligned == 0)
         return;
     (void)MemfdUnmapRange(p, base, aligned);
+    // File VMAs first: their present pages are retired (dirty MAP_SHARED
+    // data noted + written back) and the lazily-filled range is released.
+    (void)mm::AddressSpaceUnmapFileRange(p->as, base, base + aligned);
     for (u64 va = base; va < base + aligned; va += mm::kPageSize)
     {
         const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
@@ -324,6 +333,10 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     constexpr u64 kMadvDontneed = 4;
     constexpr u64 kMadvFree = 8;
     constexpr u64 kMadvRemove = 9;
+    constexpr u64 kMadvDontfork = 10;
+    constexpr u64 kMadvDofork = 11;
+    constexpr u64 kMadvWipeonfork = 18;
+    constexpr u64 kMadvKeeponfork = 19;
     constexpr u64 kMaxMadviseClearBytes = 16384ULL * kPageSize; // 64 MiB
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
@@ -365,6 +378,17 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
         core::ScopedProcessRuntimeAccess runtime_access(p);
         if (!runtime_access)
             return kESRCH;
+        // Seal check inside the VM transaction: DoMseal records seals under
+        // the same vm_transaction_lock, so a concurrent mseal cannot land
+        // between this check and the destructive clear below.
+        if (LinuxIsRangeSealed(p->pid, addr, len))
+            return kEPERM;
+
+        // File-backed pages are dropped, not zeroed: the next touch refills
+        // from the file (MAP_PRIVATE loses its COW copy, MAP_SHARED keeps
+        // the cached data), exactly Linux's MADV_DONTNEED semantics.
+        if (const u64 drop_end = PageUp(addr + len); drop_end > addr)
+            (void)mm::AddressSpaceDropFileRangePages(p->as, addr, drop_end);
 
         u64 va = addr;
         u64 end = addr + len;
@@ -392,8 +416,10 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
         for (u64 page_va = va & ~(kPageSize - 1); page_va < end; page_va += kPageSize)
         {
             const u64 pte = mm::AddressSpaceProbePteRaw(p->as, page_va);
-            constexpr u64 kRwUserMask = mm::kPagePresent | mm::kPageUser | mm::kPageWritable;
-            if ((pte & kRwUserMask) != kRwUserMask)
+            constexpr u64 kUserMask = mm::kPagePresent | mm::kPageUser;
+            // Logically writable = W or copy-on-write (the zeroing store
+            // below breaks COW through the fault path).
+            if ((pte & kUserMask) != kUserMask || !mm::UserPteLogicallyWritable(pte))
                 continue;
             u64 cur = (va > page_va) ? va : page_va;
             const u64 page_end = (end < page_va + kPageSize) ? end : (page_va + kPageSize);
@@ -405,6 +431,26 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
             }
         }
         return 0;
+    }
+    case kMadvDontfork:
+    case kMadvDofork:
+    case kMadvWipeonfork:
+    case kMadvKeeponfork:
+    {
+        if (p == nullptr || p->as == nullptr)
+            return kEINVAL;
+        core::ScopedProcessRuntimeAccess runtime_access(p);
+        if (!runtime_access)
+            return kESRCH;
+        const u64 policy_end = PageUp(addr + len);
+        if (policy_end <= addr)
+            return kEINVAL;
+        const mm::ForkPolicy policy = (advice == kMadvDontfork)     ? mm::ForkPolicy::DontFork
+                                      : (advice == kMadvDofork)     ? mm::ForkPolicy::DoFork
+                                      : (advice == kMadvWipeonfork) ? mm::ForkPolicy::WipeOnFork
+                                                                    : mm::ForkPolicy::KeepOnFork;
+        const i64 rc = mm::AddressSpaceSetForkPolicy(p->as, addr, policy_end, policy);
+        return (rc == 0) ? 0 : ((rc == -12) ? kENOMEM : kEINVAL);
     }
     default:
         // Unknown advice — Linux returns -EINVAL.
@@ -470,6 +516,9 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: addr outside user range -> EINVAL", addr);
         return kEINVAL;
     }
+    // mseal(2): checked under the VM transaction DoMseal also records under.
+    if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
+        return kEPERM;
     const u64 pages = aligned_len / kPageSize;
     if (pages > kMaxMprotectPages)
     {
@@ -492,7 +541,12 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
         const u64 va = addr + i * kPageSize;
         const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
         if ((pte & mm::kPagePresent) == 0)
-            return kENOMEM;
+        {
+            // A not-yet-faulted page of a file mapping is still mapped.
+            if (!mm::AddressSpaceFileRangeCovers(p->as, va))
+                return kENOMEM;
+            continue;
+        }
         const bool is_jit_page = jit_allowed && mm::UserPteIsJit(pte);
         if (is_jit_page)
             has_jit_pages = true;
@@ -503,9 +557,19 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
             return kEACCES;
         }
     }
+    // File VMAs record the protection future faults install. Validate them
+    // as a whole first (sticky W^X; a MAP_SHARED VMA that was not
+    // writable-capable at mmap, or a read-only file's shared mapping, refuses
+    // PROT_WRITE with EACCES) and pre-split at the range edges; the stored
+    // protection is committed only after every present PTE changed, so a
+    // failing PTE pass leaves the file VMAs untouched.
+    if (!mm::AddressSpaceProtectFileRange(p->as, addr, addr + aligned_len, new_flags, /*commit=*/false))
+        return kEACCES;
     for (u64 i = 0; i < pages; ++i)
     {
         const u64 va = addr + i * kPageSize;
+        if ((mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPagePresent) == 0)
+            continue; // unfaulted file page: covered by the VMA update above
         if (has_jit_pages)
         {
             const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
@@ -530,6 +594,9 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
             return kENOMEM;
         }
     }
+    // Pre-split above: only a concurrent remap of the range can fail here.
+    if (!mm::AddressSpaceProtectFileRange(p->as, addr, addr + aligned_len, new_flags, /*commit=*/true))
+        return kENOMEM;
     return 0;
 }
 
@@ -693,6 +760,10 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if (is_fixed_noreplace && RangeHasAnyPresentPte(p->as, base, aligned))
         return kEEXIST;
+    // Held under runtime_access (vm_transaction_lock), the lock DoMseal
+    // records under, so the check and the replacement below are atomic.
+    if (is_fixed && !is_fixed_noreplace && LinuxIsRangeSealed(p->pid, base, aligned))
+        return kEPERM;
 
     const u64 jit_pages = wants_jit ? (aligned / mm::kPageSize) : 0ULL;
     if (wants_jit)
@@ -800,6 +871,9 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     core::Process::LinuxFd snapshot{};
     if (!core::LinuxFdRefreshRetainedRegular(&acquired, &io_guard, &snapshot))
         return kEBADF;
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDevPts ||
+        snapshot.vfs_backing == core::Process::kLinuxFdBackingCgroup)
+        return kENODEV;
 
     const bool is_fat32 = (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32);
     const fs::fat32::Volume* v = is_fat32 ? fs::fat32::Fat32Volume(snapshot.vfs_volume) : nullptr;
@@ -808,6 +882,24 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if (is_fixed && !is_fixed_noreplace)
         PrepareFixedTargetRange(p, base, aligned);
+
+    // Page-cached backends get a lazily-filled file VMA (shared cache
+    // frames, COW for MAP_PRIVATE, writeback for MAP_SHARED); virtual and
+    // ramfs files keep the eager private copy below.
+    u32 mmap_status_flags = 0;
+    if (!core::LinuxFdIoGuardGetStatusFlags(&io_guard, &mmap_status_flags))
+        return kEBADF;
+    const i64 cached_result =
+        LinuxMmapFilePageCached(p, snapshot, mmap_status_flags, base, aligned, pte_flags, off, is_shared);
+    if (cached_result != kFileMmapNotPageCached)
+    {
+        if (cached_result < 0)
+            return cached_result;
+        if (!is_fixed)
+            p->linux_mmap_cursor += aligned;
+        KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap file (page cache) OK; base", base);
+        return cached_result;
+    }
 
     const u64 file_mapping_end = base + aligned;
     mm::AddressSpaceReservationToken file_mapping_reservation{};
@@ -898,8 +990,15 @@ i64 DoMunmap(u64 addr, u64 len)
     const u64 aligned_len = PageUp(len);
     if (aligned_len == 0 || !mm::IsUserAddressRangeForMode(addr, aligned_len, p->user_is_pe32))
         return kEINVAL;
+    // mseal(2): checked under the VM transaction DoMseal also records under.
+    if (LinuxIsRangeSealed(p->pid, addr, aligned_len))
+        return kEPERM;
 
-    const u64 memfd_freed = MemfdUnmapRange(p, addr, aligned_len);
+    u64 memfd_freed = MemfdUnmapRange(p, addr, aligned_len);
+    // File VMAs: retire present pages (dirty MAP_SHARED data written back)
+    // and drop the lazily-filled part of the range.
+    if (const i64 file_freed = mm::AddressSpaceUnmapFileRange(p->as, addr, addr + aligned_len); file_freed > 0)
+        memfd_freed += static_cast<u64>(file_freed);
 
     u64 unmap_begin = addr;
     u64 unmap_end = addr + aligned_len;
@@ -954,11 +1053,15 @@ i64 DoMunmap(u64 addr, u64 len)
 //     contiguous free VA at the existing position; v0's mmap
 //     cursor is bump-only so we can never grow in place and
 //     return -ENOMEM as Linux does.
-//   MREMAP_FIXED   = 0x2 — caller-supplied target VA. Not
-//     implemented in v0 (would need a fixed-VA reservation
-//     check in the address space).
+//   MREMAP_FIXED   = 0x2 — caller-supplied target VA (requires
+//     MAYMOVE, page-aligned, must not overlap the source). Like
+//     Linux, whatever is mapped at the target is unmapped first and
+//     the mapping always moves there, whatever the size change.
 //
-// Three cases handled:
+// mseal(2): the source range and an MREMAP_FIXED target are checked
+// for seals inside the VM transaction (the lock DoMseal records under).
+//
+// Cases handled without MREMAP_FIXED:
 //   shrink (new_len < old_len): unmap pages in the tail
 //     [old_addr + new_len, old_addr + old_len), return old_addr.
 //   same  (new_len == old_len): no-op, return old_addr.
@@ -971,14 +1074,14 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     constexpr u64 kPageSize = 4096;
     constexpr u64 kMremapMaymove = 0x1;
     constexpr u64 kMremapFixed = 0x2;
-    (void)new_addr;
+    const bool fixed = (flags & kMremapFixed) != 0;
 
     if ((old_addr & (kPageSize - 1)) != 0)
         return kEINVAL;
     if (old_len == 0 || new_len == 0)
         return kEINVAL;
-    if ((flags & kMremapFixed) != 0)
-        return kEINVAL; // sub-GAP — fixed VA not honored
+    if (fixed && ((flags & kMremapMaymove) == 0 || (new_addr & (kPageSize - 1)) != 0 || new_addr == 0))
+        return kEINVAL;
 
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || p->as == nullptr || p->abi_flavor != core::kAbiLinux)
@@ -997,10 +1100,32 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     const u64 old_pages = old_aligned / kPageSize;
     const u64 new_pages = new_aligned / kPageSize;
 
-    if (new_pages == old_pages)
+    if (LinuxIsRangeSealed(p->pid, old_addr, old_aligned))
+        return kEPERM;
+
+    // The mremap engine moves owned anonymous pages only; a file VMA would
+    // lose its lazily-filled pages and its writeback binding if moved.
+    if (mm::AddressSpaceLastFileVmaPage(p->as, old_addr, old_addr + old_aligned) != ~u64{0})
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mremap: file-backed range unsupported -> EINVAL",
+                     old_addr);
+        return kEINVAL;
+    }
+
+    if (fixed)
+    {
+        if (new_addr >= kMremapUserMaxExclusive || new_aligned > (kMremapUserMaxExclusive - new_addr))
+            return kEINVAL;
+        if (new_addr < old_addr + old_aligned && new_addr + new_aligned > old_addr)
+            return kEINVAL; // Linux: source and target may not overlap
+        if (LinuxIsRangeSealed(p->pid, new_addr, new_aligned))
+            return kEPERM;
+    }
+
+    if (!fixed && new_pages == old_pages)
         return static_cast<i64>(old_addr);
 
-    if (new_pages < old_pages)
+    if (!fixed && new_pages < old_pages)
     {
         const u64 tail_va = old_addr + new_pages * kPageSize;
         for (u64 i = 0; i < (old_pages - new_pages); ++i)
@@ -1008,11 +1133,28 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
         return static_cast<i64>(old_addr);
     }
 
-    // new_pages > old_pages — needs MAYMOVE.
+    // new_pages > old_pages — needs MAYMOVE (MREMAP_FIXED implies it).
     if ((flags & kMremapMaymove) == 0)
         return kENOMEM;
 
-    const u64 base = p->linux_mmap_cursor;
+    if (fixed)
+    {
+        // Bound the per-page target clear below (it runs under the VM
+        // transaction); 1 GiB matches the scale of the other bounded spans.
+        constexpr u64 kMaxMremapFixedPages = 262144ULL;
+        if (new_pages > kMaxMremapFixedPages || old_pages > kMaxMremapFixedPages)
+            return kENOMEM;
+        // The source must be fully mapped before the target is cleared, so a
+        // bad source fails with EFAULT without destroying the target.
+        for (u64 i = 0; i < old_pages; ++i)
+        {
+            if ((mm::AddressSpaceProbePteRaw(p->as, old_addr + i * kPageSize) & mm::kPagePresent) == 0)
+                return kEFAULT;
+        }
+        PrepareFixedTargetRange(p, new_addr, new_aligned);
+    }
+
+    const u64 base = fixed ? new_addr : p->linux_mmap_cursor;
     const u64 pte_flags = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
 
     // Defense-in-depth — same kUserMax gate as DoMmap. If new_pages
@@ -1051,7 +1193,9 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     // Keep the source intact until every bounded read/write transaction has
     // succeeded. A missing source page is EFAULT, and any failure releases
     // the exact destination reservation so the operation is failure-atomic.
-    if (!CopyUserRangeOverlapSafe(p->as, old_addr, base, old_aligned))
+    // A fixed move may shrink: copy only what fits in the new mapping.
+    const u64 copy_len = old_aligned < new_aligned ? old_aligned : new_aligned;
+    if (!CopyUserRangeOverlapSafe(p->as, old_addr, base, copy_len))
         return kEFAULT;
 
     if (!mm::AddressSpaceCommitUserReservationReplacingOwnedRange(p->as, destination_reservation, base, destination_end,
@@ -1059,8 +1203,9 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
         return kENOMEM;
     release_destination.dismiss();
 
-    p->linux_mmap_cursor += new_aligned;
-    arch::SerialWrite("[linux] mremap MAYMOVE old=");
+    if (!fixed)
+        p->linux_mmap_cursor += new_aligned;
+    arch::SerialWrite(fixed ? "[linux] mremap FIXED old=" : "[linux] mremap MAYMOVE old=");
     arch::SerialWriteHex(old_addr);
     arch::SerialWrite(" old_pages=");
     arch::SerialWriteHex(old_pages);
@@ -1089,8 +1234,24 @@ i64 DoMsync(u64 addr, u64 len, u64 flags)
     // MS_ASYNC and MS_SYNC are mutually exclusive.
     if ((flags & 0x1) && (flags & 0x4))
         return kEINVAL;
-    (void)len;
-    return 0;
+    if (len == 0)
+        return 0;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || p->as == nullptr)
+        return kENOMEM;
+    const u64 end = PageUp(addr + len);
+    if (end <= addr || !mm::IsUserAddressRangeForMode(addr, end - addr, p->user_is_pe32))
+        return kENOMEM;
+    core::ScopedProcessRuntimeAccess runtime_access(p);
+    if (!runtime_access)
+        return kESRCH;
+    // MS_ASYNC is honoured synchronously too (no flusher thread): harvest
+    // hardware dirty bits of MAP_SHARED file pages and write them back.
+    // MS_INVALIDATE needs nothing: cached pages are the file's only copy.
+    const i64 rc = mm::AddressSpaceSyncFileRange(p->as, addr, end);
+    if (rc == -12)
+        return kENOMEM;
+    return (rc < 0) ? kEIO : 0;
 }
 
 // mincore(addr, len, vec): mark every page in [addr, addr+len)

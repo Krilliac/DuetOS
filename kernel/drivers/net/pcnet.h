@@ -147,5 +147,7 @@ constexpr bool TxReclaimOne(TxCursor& cursor)
 bool PcnetBringUp(NicInfo& nic, u32 iface_index);
 bool PcnetQuiesceAll();
 void PcnetHealthPoll();
+bool PcnetSuspendPrepare();
+void PcnetSuspendResume();
 
 } // namespace duetos::drivers::net

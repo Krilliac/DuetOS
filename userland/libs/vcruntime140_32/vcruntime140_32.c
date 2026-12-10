@@ -7,6 +7,7 @@
  */
 
 #include "../common/duet32_syscall.h"
+#include "../common/duet_seh32.h"
 
 typedef unsigned int size_t;
 typedef unsigned short wchar_t16;
@@ -160,27 +161,16 @@ __declspec(dllexport) wchar_t16* wcsstr(const wchar_t16* hay, const wchar_t16* n
  * SEH3 / SEH4 / C++ exception runtime helpers
  * ------------------------------------------------------------------ */
 
-// STUB: i386 SEH3/SEH4 frame-handler scope-table evaluation requires a
-// kernel-side 32-bit exception dispatcher; return ExceptionContinueSearch (1).
 __declspec(dllexport) int _except_handler3(void* rec, void* frame, void* ctx, void* disp)
 {
-    (void)rec;
-    (void)frame;
-    (void)ctx;
-    (void)disp;
-    return 1; /* ExceptionContinueSearch */
+    return duet_seh32_except_handler3((DUET32_EXCEPTION_RECORD*)rec, frame, (DUET32_CONTEXT*)ctx, disp);
 }
 
 __declspec(dllexport) int _except_handler4_common(ULONG* cookie, void* check_fn, void* rec, void* frame, void* ctx,
                                                   void* disp)
 {
-    (void)cookie;
-    (void)check_fn;
-    (void)rec;
-    (void)frame;
-    (void)ctx;
-    (void)disp;
-    return 1; /* ExceptionContinueSearch */
+    return duet_seh32_except_handler4_common((duet32_u32*)cookie, check_fn, (DUET32_EXCEPTION_RECORD*)rec, frame,
+                                             (DUET32_CONTEXT*)ctx, disp);
 }
 
 __declspec(dllexport) int __CxxFrameHandler3(void* rec, void* frame, void* ctx, void* disp)

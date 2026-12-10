@@ -64,6 +64,8 @@ struct State
     u8 tries_remaining; // 0..255; 3 is the default at install time.
     bool valid;         // false after a failed parse.
     u8 _pad[3];
+    u64 installed_epoch; // monotonic anti-rollback epoch of active/confirmed image (0 = unset).
+    u64 pending_epoch;   // monotonic anti-rollback epoch of pending image (0 = none).
 };
 
 /// Return the canonical default state — used when no state file
@@ -94,6 +96,12 @@ const char* Name(Slot s);
 /// with the previous active preserved as `last_healthy`. Returns
 /// the updated state — caller serialises + writes.
 State BeginInstall(const State& cur, Slot target);
+
+/// Like `BeginInstall`, additionally recording the monotonic
+/// anti-rollback `target_epoch` in `pending_epoch` so `MarkHealthy`
+/// advances `installed_epoch` once the new slot boots clean and
+/// `Rollback` discards it on failure.
+State BeginInstallWithEpoch(const State& cur, Slot target, u64 target_epoch);
 
 /// State transition: the running kernel completed boot
 /// successfully and is calling in to confirm itself healthy.
@@ -151,6 +159,23 @@ inline constexpr const char* kGrubCfgPath = "/boot/grub/grub.cfg";
 /// output buffer (three static menuentries + header comments).
 inline constexpr u64 kGrubCfgCapacity = 1024;
 
+/// `GrubCfgGenerateWithRoot` never needs more than this many bytes of
+/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints).
+inline constexpr u64 kGrubCfgWithRootCapacity = 2048;
+
+/// Optional GRUB root-device / UUID search configuration for
+/// `GrubCfgGenerateWithRoot`. Eliminates the hardcoded `(hd0,gptN)`
+/// single-disk assumption on multi-disk installations while keeping
+/// deterministic device hints as fallback.
+struct GrubRootConfig
+{
+    const char* esp_root_hint;    // fallback GRUB device hint (default "(hd0,gpt1)")
+    const char* system_root_hint; // fallback system partition hint (default "(hd0,gpt2)")
+    const char* esp_fs_uuid;      // optional FAT/FS UUID for `--fs-uuid` search on ESP
+    const char* system_fs_uuid;   // optional FS UUID for `--fs-uuid` search on system part
+    bool use_search_fallback;     // emit `search --no-floppy --set=root` (--fs-uuid or --file)
+};
+
 /// Return the ESP-relative path for a given slot's kernel image.
 /// nullptr for invalid slots.
 const char* SlotKernelPath(Slot s);
@@ -168,6 +193,14 @@ const char* SlotKernelPath(Slot s);
 /// when the state is invalid or `buf_cap` is too small. A buffer
 /// of `kGrubCfgCapacity` always suffices.
 u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap);
+
+/// Configurable variant of `GrubCfgGenerate` supporting explicit GRUB
+/// root device hints and `search --no-floppy --set=root` (`--fs-uuid`
+/// when a UUID is provided, or `--file` sentinel search when
+/// `use_search_fallback` is true). Rejects unsafe characters in hints
+/// or UUIDs fail-closed (returns 0). Passing `root_cfg == nullptr`
+/// produces the exact same output as `GrubCfgGenerate`.
+u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap);
 
 // ---------------------------------------------------------------
 // Callback-based persistence. The state-file lives on the ESP

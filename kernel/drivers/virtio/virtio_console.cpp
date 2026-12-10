@@ -1,4 +1,5 @@
 #include "drivers/virtio/virtio.h"
+#include "drivers/virtio/virtio_console_contract.h"
 #include "drivers/virtio/virtio_pci.h"
 
 #include "arch/x86_64/traps.h"
@@ -11,23 +12,14 @@
 #include "sync/spinlock.h"
 
 /*
- * virtio-console — paravirtualised serial.
+ * virtio-console — paravirtualised serial with VIRTIO_CONSOLE_F_MULTIPORT
+ * (virtio 1.0 §5.3).
  *
- * Spec: virtio 1.0 §5.3. Two-queue minimum for one port:
- *
- *   queue 0  receiveq    host → guest input (keyboard / pipe)
- *   queue 1  transmitq   guest → host output (log / stdout)
- *
- * Multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`) adds two control
- * queues + per-port queue pairs. v0 stays single-port —
- * the immediate value is forwarding kernel diagnostics to
- * QEMU's `-chardev` sink and reading host-injected input bytes.
- *
- * Context: kernel. Allocation happens at probe time only; the
- * write path reuses the static TX scratch page under `vq_lock`
- * so runtime is allocation-free and SMP/IRQ-safe. MSI-X entry 0
- * is bound for receiveq + transmitq when supported, with automatic
- * fallback to polling.
+ * Single-port mode uses queue 0 (receiveq0) and queue 1 (transmitq0).
+ * Multiport mode additionally binds queue 2 (control receiveq) and queue 3
+ * (control transmitq) plus per-port queue pairs for up to 8 ports, handling
+ * DEVICE_READY, PORT_ADD, PORT_REMOVE, PORT_READY, CONSOLE_PORT, PORT_OPEN,
+ * and PORT_NAME while preserving backward-compatible port 0 defaults.
  */
 
 namespace duetos::drivers::virtio
@@ -37,57 +29,185 @@ namespace
 {
 
 namespace driver_lifetime = duetos::drivers::net;
+namespace contract = virtio_console_contract;
 
-[[maybe_unused]] inline constexpr u64 kConsoleFeatureMultiport = 1ULL << 1;
+inline constexpr u32 kPortBufLen = 256u; // 8 ports * 256 = 2048 B
+inline constexpr u32 kCtrlTxOffset = contract::kMaxPorts * kPortBufLen;
+inline constexpr u32 kCtrlRxSlots = 8u;
+inline constexpr u32 kCtrlRxSlotStride = 128u;
+inline constexpr u32 kCtrlRxBaseOffset = contract::kMaxPorts * kPortBufLen;
+inline constexpr u32 kConsoleRxPollTicks = 2u;
+inline constexpr u32 kConsoleJoinBudgetTicks = 200u;
+
+struct PortQueueState
+{
+    VirtioQueue rxq;
+    VirtioQueue txq;
+    bool rx_up;
+    bool tx_up;
+    bool rx_posted;
+    volatile u8 tx_done;
+    u32 rx_consumed;
+    u32 rx_avail;
+};
 
 struct ConsoleState
 {
+    bool attached;
     bool up;
-    bool rx_up;
+    bool multiport;
     u8 irq_vector;
-    volatile u8 tx_done;
-    u8 _pad[4];
+    volatile u8 ctrl_tx_done;
+    u8 _pad[3];
     VirtioPciLayout layout;
-    VirtioQueue txq;
-    VirtioQueue rxq;
+    contract::PortTable port_table;
+    PortQueueState ports[contract::kMaxPorts];
+    VirtioQueue ctrl_rxq;
+    VirtioQueue ctrl_txq;
     sync::SpinLock vq_lock;
     duetos::sched::WaitQueue rx_wait;
     driver_lifetime::DriverWorkerLease rx_worker;
-    mm::PhysAddr tx_buf_phys;
+    mm::PhysAddr tx_buf_phys; // ports[0..7] TX + ctrl TX
     u8* tx_buf_virt;
-    mm::PhysAddr rx_buf_phys;
+    mm::PhysAddr rx_buf_phys; // ports[0..7] RX + ctrl RX slots
     u8* rx_buf_virt;
-    u32 rx_consumed;
-    u32 rx_avail;
     u64 irq_notifications;
 };
 
 constinit ConsoleState g_console = {};
-inline constexpr u32 kTxBufLen = 256;
-inline constexpr u32 kRxBufLen = 256;
-inline constexpr u32 kConsoleRxPollTicks = 2;
-inline constexpr u32 kConsoleJoinBudgetTicks = 200;
 
-void DrainTxUsedLocked()
+void PostPortRxLocked(u32 port_id)
 {
-    u32 head = 0;
-    u32 used_len = 0;
-    while (VirtioQueueTryPop(&g_console.txq, &head, &used_len))
+    if (port_id >= contract::kMaxPorts || g_console.rx_buf_virt == nullptr)
+        return;
+    PortQueueState& pq = g_console.ports[port_id];
+    if (!pq.rx_up || !pq.rxq.up)
+        return;
+    VirtqDesc* const d = const_cast<VirtqDesc*>(pq.rxq.desc);
+    d[0].addr = g_console.rx_buf_phys + port_id * kPortBufLen;
+    d[0].len = kPortBufLen;
+    d[0].flags = kVirtqDescWrite;
+    d[0].next = 0u;
+    pq.rx_posted = true;
+    VirtioQueuePublish(&g_console.layout, &pq.rxq, /*desc_head=*/0u);
+}
+
+void PostCtrlRxSlotLocked(u16 slot)
+{
+    if (!g_console.ctrl_rxq.up || g_console.rx_buf_virt == nullptr || slot >= kCtrlRxSlots)
+        return;
+    VirtqDesc* const d = const_cast<VirtqDesc*>(g_console.ctrl_rxq.desc);
+    const u32 off = kCtrlRxBaseOffset + static_cast<u32>(slot) * kCtrlRxSlotStride;
+    d[slot].addr = g_console.rx_buf_phys + off;
+    d[slot].len = kCtrlRxSlotStride;
+    d[slot].flags = kVirtqDescWrite;
+    d[slot].next = 0u;
+    VirtioQueuePublish(&g_console.layout, &g_console.ctrl_rxq, slot);
+}
+
+void DrainCtrlTxUsedLocked()
+{
+    if (!g_console.ctrl_txq.up)
+        return;
+    u32 head = 0u;
+    u32 used_len = 0u;
+    while (VirtioQueueTryPop(&g_console.ctrl_txq, &head, &used_len))
+        __atomic_store_n(&g_console.ctrl_tx_done, 1u, __ATOMIC_RELEASE);
+}
+
+bool SendControlLocked(const contract::ControlMessage& msg)
+{
+    if (!g_console.multiport || !g_console.ctrl_txq.up || g_console.tx_buf_virt == nullptr)
+        return false;
+    if (VirtioPciDeviceGone(&g_console.layout))
+        return false;
+
+    DrainCtrlTxUsedLocked();
+    __atomic_store_n(&g_console.ctrl_tx_done, 0u, __ATOMIC_RELEASE);
+    auto* const dst = reinterpret_cast<contract::ControlMessage*>(g_console.tx_buf_virt + kCtrlTxOffset);
+    *dst = msg;
+    VirtqDesc* const d = const_cast<VirtqDesc*>(g_console.ctrl_txq.desc);
+    d[0].addr = g_console.tx_buf_phys + kCtrlTxOffset;
+    d[0].len = sizeof(contract::ControlMessage);
+    d[0].flags = 0u;
+    d[0].next = 0u;
+    VirtioQueuePublish(&g_console.layout, &g_console.ctrl_txq, /*desc_head=*/0u);
+
+    for (u32 spin = 0u; spin < 200000u; ++spin)
     {
-        __atomic_store_n(&g_console.tx_done, 1u, __ATOMIC_RELEASE);
+        DrainCtrlTxUsedLocked();
+        if (__atomic_load_n(&g_console.ctrl_tx_done, __ATOMIC_ACQUIRE) != 0u)
+            return true;
+        if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&g_console.layout))
+            return false;
+        asm volatile("pause" ::: "memory");
+    }
+    return false;
+}
+
+void DrainCtrlRxLocked()
+{
+    if (!g_console.multiport || !g_console.ctrl_rxq.up || g_console.rx_buf_virt == nullptr)
+        return;
+    u32 head = 0u;
+    u32 used_len = 0u;
+    while (VirtioQueueTryPop(&g_console.ctrl_rxq, &head, &used_len))
+    {
+        if (head < kCtrlRxSlots && used_len >= sizeof(contract::ControlMessage))
+        {
+            const u8* const slot_bytes = g_console.rx_buf_virt + kCtrlRxBaseOffset + head * kCtrlRxSlotStride;
+            contract::ControlMessage msg{};
+            auto* const dst = reinterpret_cast<u8*>(&msg);
+            for (u32 i = 0u; i < sizeof(contract::ControlMessage); ++i)
+                dst[i] = slot_bytes[i];
+
+            const u32 payload_len = contract::ClampCtrlRxPayloadLen(used_len, kCtrlRxSlotStride);
+            const u8* const payload = (payload_len > 0u) ? (slot_bytes + sizeof(contract::ControlMessage)) : nullptr;
+            const contract::ControlReply reply = contract::HandleHostControl(&g_console.port_table, msg, payload,
+                                                                             payload_len, g_console.layout.num_queues);
+
+            if (reply.setup_port_queues && reply.port_id < contract::kMaxPorts)
+            {
+                PortQueueState& pq = g_console.ports[reply.port_id];
+                if (pq.rx_up && !pq.rx_posted)
+                    PostPortRxLocked(reply.port_id);
+            }
+            if (reply.send_port_ready)
+                (void)SendControlLocked(contract::MakePortReady(reply.port_id, reply.port_ready_value != 0u));
+            if (reply.send_port_open)
+                (void)SendControlLocked(contract::MakePortOpen(reply.port_id, reply.port_open_value != 0u));
+        }
+        if (head < kCtrlRxSlots)
+            PostCtrlRxSlotLocked(static_cast<u16>(head));
     }
 }
 
-void TryPopRxLocked()
+void DrainPortTxUsedLocked(u32 port_id)
 {
-    if (!g_console.rx_up || g_console.rx_consumed < g_console.rx_avail)
+    if (port_id >= contract::kMaxPorts)
         return;
-    u32 head = 0;
-    u32 used_len = 0;
-    if (VirtioQueueTryPop(&g_console.rxq, &head, &used_len))
+    PortQueueState& pq = g_console.ports[port_id];
+    if (!pq.tx_up || !pq.txq.up)
+        return;
+    u32 head = 0u;
+    u32 used_len = 0u;
+    while (VirtioQueueTryPop(&pq.txq, &head, &used_len))
+        __atomic_store_n(&pq.tx_done, 1u, __ATOMIC_RELEASE);
+}
+
+void TryPopPortRxLocked(u32 port_id)
+{
+    if (port_id >= contract::kMaxPorts)
+        return;
+    PortQueueState& pq = g_console.ports[port_id];
+    if (!pq.rx_up || !pq.rxq.up || pq.rx_consumed < pq.rx_avail)
+        return;
+    u32 head = 0u;
+    u32 used_len = 0u;
+    if (VirtioQueueTryPop(&pq.rxq, &head, &used_len))
     {
-        g_console.rx_consumed = 0;
-        g_console.rx_avail = (used_len <= kRxBufLen) ? used_len : kRxBufLen;
+        pq.rx_consumed = 0u;
+        pq.rx_avail = (used_len <= kPortBufLen) ? used_len : kPortBufLen;
     }
 }
 
@@ -98,8 +218,12 @@ void VirtioConsoleIrqHandler()
         if (g_console.up)
         {
             ++g_console.irq_notifications;
-            DrainTxUsedLocked();
-            TryPopRxLocked();
+            DrainCtrlTxUsedLocked();
+            for (u32 p = 0u; p < g_console.port_table.max_nr_ports && p < contract::kMaxPorts; ++p)
+            {
+                DrainPortTxUsedLocked(p);
+                TryPopPortRxLocked(p);
+            }
         }
         sync::SpinLockRelease(g_console.vq_lock, flags);
     }
@@ -109,16 +233,31 @@ void VirtioConsoleIrqHandler()
 void VirtioConsoleRxEntry(void*)
 {
     const u64 generation = driver_lifetime::DriverWorkerLeaseActiveGeneration(&g_console.rx_worker);
-    if (generation == 0)
+    if (generation == 0u)
         return;
     const u32 my_gen = VirtioModuleGeneration();
-    u8 prev_byte = 0;
+    u8 prev_byte = 0u;
     while (driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) &&
            VirtioModuleGeneration() == my_gen)
     {
-        u32 drained = 0;
-        u8 byte = 0;
-        while (drained < kRxBufLen && VirtioConsolePollByte(&byte))
+        if (g_console.up && VirtioPciDeviceGone(&g_console.layout))
+        {
+            auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+            g_console.up = false;
+            sync::SpinLockRelease(g_console.vq_lock, flags);
+            break;
+        }
+        if (g_console.multiport)
+        {
+            auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+            if (g_console.up)
+                DrainCtrlRxLocked();
+            sync::SpinLockRelease(g_console.vq_lock, flags);
+        }
+
+        u32 drained = 0u;
+        u8 byte = 0u;
+        while (drained < kPortBufLen && VirtioConsolePollByte(&byte))
         {
             ++drained;
             // Coalesce CRLF into a single Enter key event.
@@ -128,12 +267,12 @@ void VirtioConsoleRxEntry(void*)
                 continue;
             }
             prev_byte = byte;
-            u16 keycode = 0;
+            u16 keycode = 0u;
             if (virtio_irq_contract::TranslateConsoleRxByte(byte, &keycode))
             {
                 duetos::drivers::input::KeyEvent ev{};
                 ev.code = keycode;
-                ev.modifiers = 0;
+                ev.modifiers = 0u;
                 ev.is_release = false;
                 duetos::drivers::input::KeyboardInjectEvent(ev);
             }
@@ -141,7 +280,7 @@ void VirtioConsoleRxEntry(void*)
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) ||
             VirtioModuleGeneration() != my_gen)
             break;
-        if (g_console.irq_vector != 0)
+        if (g_console.irq_vector != 0u)
             (void)duetos::sched::WaitQueueBlockTimeout(&g_console.rx_wait, kConsoleRxPollTicks);
         else
             duetos::sched::SchedSleepTicks(kConsoleRxPollTicks);
@@ -149,110 +288,184 @@ void VirtioConsoleRxEntry(void*)
     (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&g_console.rx_worker, generation);
 }
 
+void TeardownAllQueuesLocked()
+{
+    for (u32 p = 0u; p < contract::kMaxPorts; ++p)
+    {
+        VirtioQueueTeardown(&g_console.ports[p].txq);
+        VirtioQueueTeardown(&g_console.ports[p].rxq);
+        g_console.ports[p] = {};
+    }
+    VirtioQueueTeardown(&g_console.ctrl_rxq);
+    VirtioQueueTeardown(&g_console.ctrl_txq);
+}
+
 } // namespace
 
 bool VirtioConsoleProbe(const VirtioPciLayout& L)
 {
-    if (g_console.up)
+    if (g_console.attached)
     {
         KLOG_WARN("drivers/virtio/console", "second device detected; v0 supports only one");
         return false;
     }
 
     VirtioPciLayout layout = L;
-    if (!VirtioNegotiate(&layout, kFeatureVersion1))
-    {
-        KLOG_WARN("drivers/virtio/console", "feature negotiation failed");
+    if (VirtioPciDeviceGone(&layout))
         return false;
+
+    const u64 dev_features =
+        (static_cast<u64>(layout.device_features_hi) << 32u) | static_cast<u64>(layout.device_features_lo);
+    const bool want_multiport = ((dev_features & contract::kFeatureMultiport) != 0ULL) && (layout.num_queues >= 4u);
+    u64 features = kFeatureVersion1;
+    if (want_multiport)
+        features |= contract::kFeatureMultiport;
+
+    if (!VirtioNegotiate(&layout, features))
+    {
+        // Fall back cleanly to single-port if multiport negotiation was refused.
+        if (!want_multiport || !VirtioNegotiate(&layout, kFeatureVersion1))
+        {
+            KLOG_WARN("drivers/virtio/console", "feature negotiation failed");
+            return false;
+        }
+        features = kFeatureVersion1;
     }
-    if (layout.num_queues < 2)
+    if (layout.num_queues < 2u)
     {
         KLOG_WARN_V("drivers/virtio/console", "device exposes too few queues", static_cast<u64>(layout.num_queues));
         return false;
     }
 
-    // queue_index 1 is the port-0 transmitq.
-    if (!VirtioQueueSetup(&layout, &g_console.txq, /*queue_index=*/1, kVirtqDefaultSize))
+    const bool multiport = (features & contract::kFeatureMultiport) != 0ULL;
+    u32 max_nr_ports = 1u;
+    if (multiport && layout.device_cfg != nullptr && layout.device_cfg_length >= 8u)
     {
-        KLOG_WARN("drivers/virtio/console", "transmitq setup failed");
-        return false;
+        const u32 dev_max_ports = *reinterpret_cast<volatile u32*>(layout.device_cfg + 4u);
+        if (!VirtioMmioGone32(dev_max_ports) && dev_max_ports > 0u)
+            max_nr_ports = (dev_max_ports > contract::kMaxPorts) ? contract::kMaxPorts : dev_max_ports;
     }
 
-    // queue_index 0 is the port-0 receiveq.
-    if (VirtioQueueSetup(&layout, &g_console.rxq, /*queue_index=*/0, kVirtqDefaultSize))
+    contract::InitPortTable(&g_console.port_table, multiport, max_nr_ports);
+    g_console.multiport = multiport;
+
+    // Set up port 0 TX/RX queues (indices 1 and 0).
+    if (!VirtioQueueSetup(&layout, &g_console.ports[0].txq, contract::kQueuePort0Tx, kVirtqDefaultSize))
     {
-        auto rx_phys_r = mm::AllocateFrame();
+        KLOG_WARN("drivers/virtio/console", "port 0 transmitq setup failed");
+        return false;
+    }
+    g_console.ports[0].tx_up = true;
+    if (VirtioQueueSetup(&layout, &g_console.ports[0].rxq, contract::kQueuePort0Rx, kVirtqDefaultSize))
+        g_console.ports[0].rx_up = true;
+
+    // Set up control queues (indices 2 and 3) + extra port queues before DRIVER_OK.
+    if (multiport)
+    {
+        if (!VirtioQueueSetup(&layout, &g_console.ctrl_rxq, contract::kQueueCtrlRx, kVirtqDefaultSize) ||
+            !VirtioQueueSetup(&layout, &g_console.ctrl_txq, contract::kQueueCtrlTx, kVirtqDefaultSize))
+        {
+            TeardownAllQueuesLocked();
+            KLOG_WARN("drivers/virtio/console", "controlq setup failed");
+            return false;
+        }
+        for (u32 p = 1u; p < g_console.port_table.max_nr_ports; ++p)
+        {
+            if (!contract::PortQueuesFit(p, layout.num_queues))
+                break;
+            if (VirtioQueueSetup(&layout, &g_console.ports[p].rxq, contract::PortRxQueueIndex(p), kVirtqDefaultSize))
+                g_console.ports[p].rx_up = true;
+            if (VirtioQueueSetup(&layout, &g_console.ports[p].txq, contract::PortTxQueueIndex(p), kVirtqDefaultSize))
+                g_console.ports[p].tx_up = true;
+        }
+    }
+
+    auto tx_phys_r = mm::AllocateFrame();
+    auto rx_phys_r = mm::AllocateFrame();
+    if (!tx_phys_r || !rx_phys_r)
+    {
+        if (tx_phys_r)
+            mm::FreeFrame(tx_phys_r.value());
         if (rx_phys_r)
-        {
-            const mm::PhysAddr rx_phys = rx_phys_r.value();
-            g_console.rx_buf_phys = rx_phys;
-            g_console.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(rx_phys));
-            g_console.rx_up = true;
-        }
-        else
-        {
-            VirtioQueueTeardown(&g_console.rxq);
-            KLOG_WARN("drivers/virtio/console", "rx buffer alloc failed (TX-only)");
-        }
-    }
-    else
-    {
-        KLOG_WARN("drivers/virtio/console", "receiveq setup failed (TX-only)");
-    }
-
-    auto phys_r = mm::AllocateFrame();
-    if (!phys_r)
-    {
-        if (g_console.rx_buf_phys != mm::kNullFrame)
-        {
-            mm::FreeFrame(g_console.rx_buf_phys);
-            g_console.rx_buf_phys = mm::kNullFrame;
-            g_console.rx_buf_virt = nullptr;
-        }
-        g_console.rx_up = false;
-        VirtioQueueTeardown(&g_console.rxq);
-        VirtioQueueTeardown(&g_console.txq);
-        KLOG_WARN("drivers/virtio/console", "tx buffer alloc failed");
+            mm::FreeFrame(rx_phys_r.value());
+        TeardownAllQueuesLocked();
+        KLOG_WARN("drivers/virtio/console", "TX/RX DMA buffer alloc failed");
         return false;
     }
-    const mm::PhysAddr phys = phys_r.value();
-    g_console.tx_buf_phys = phys;
-    g_console.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(phys));
-    for (u32 i = 0; i < 4096; ++i)
-        g_console.tx_buf_virt[i] = 0;
 
-    VirtioQueue* queues[2] = {&g_console.txq, &g_console.rxq};
-    const u32 queue_count = g_console.rx_up ? 2u : 1u;
-    g_console.irq_vector = VirtioBindQueuesMsix(&layout, queues, queue_count, VirtioConsoleIrqHandler);
-    if (g_console.irq_vector != 0)
+    g_console.tx_buf_phys = tx_phys_r.value();
+    g_console.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_console.tx_buf_phys));
+    g_console.rx_buf_phys = rx_phys_r.value();
+    g_console.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_console.rx_buf_phys));
+    for (u32 i = 0u; i < mm::kPageSize; ++i)
     {
+        g_console.tx_buf_virt[i] = 0u;
+        g_console.rx_buf_virt[i] = 0u;
+    }
+
+    VirtioQueue* irq_queues[2u * contract::kMaxPorts + 2u] = {};
+    u32 irq_qcount = 0u;
+    if (multiport)
+    {
+        irq_queues[irq_qcount++] = &g_console.ctrl_rxq;
+        irq_queues[irq_qcount++] = &g_console.ctrl_txq;
+    }
+    for (u32 p = 0u; p < g_console.port_table.max_nr_ports; ++p)
+    {
+        if (g_console.ports[p].tx_up)
+            irq_queues[irq_qcount++] = &g_console.ports[p].txq;
+        if (g_console.ports[p].rx_up)
+            irq_queues[irq_qcount++] = &g_console.ports[p].rxq;
+    }
+
+    g_console.irq_vector = VirtioBindQueuesMsix(&layout, irq_queues, irq_qcount, VirtioConsoleIrqHandler);
+    if (g_console.irq_vector != 0u)
         KLOG_INFO_V("drivers/virtio/console", "MSI-X bound; vector", static_cast<u64>(g_console.irq_vector));
-    }
     else
-    {
         KLOG_INFO("drivers/virtio/console", "MSI-X unavailable — polling mode");
-    }
 
     g_console.layout = layout;
     VirtioMarkDriverOk(&g_console.layout);
 
-    if (g_console.rx_up)
     {
-        VirtqDesc* d = const_cast<VirtqDesc*>(g_console.rxq.desc);
-        d[0].addr = g_console.rx_buf_phys;
-        d[0].len = kRxBufLen;
-        d[0].flags = kVirtqDescWrite;
-        d[0].next = 0;
-        VirtioQueuePublish(&g_console.layout, &g_console.rxq, /*desc_head=*/0);
+        auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+        g_console.attached = true;
+        g_console.up = true;
+        if (multiport)
+        {
+            const u16 slots = (g_console.ctrl_rxq.queue_size < kCtrlRxSlots) ? g_console.ctrl_rxq.queue_size
+                                                                             : static_cast<u16>(kCtrlRxSlots);
+            for (u16 s = 0u; s < slots; ++s)
+                PostCtrlRxSlotLocked(s);
+            (void)SendControlLocked(contract::MakeDeviceReady(true));
+            DrainCtrlRxLocked();
+            // Ensure port 0 stays usable even if the host delays PORT_ADD.
+            if (!g_console.port_table.ports[0].present)
+            {
+                g_console.port_table.ports[0].present = true;
+                g_console.port_table.ports[0].ready = true;
+                g_console.port_table.ports[0].is_console = true;
+                g_console.port_table.ports[0].guest_open = true;
+                g_console.port_table.ports[0].rx_queue_idx = contract::kQueuePort0Rx;
+                g_console.port_table.ports[0].tx_queue_idx = contract::kQueuePort0Tx;
+                ++g_console.port_table.active_count;
+            }
+            if (g_console.ports[0].rx_up && !g_console.ports[0].rx_posted)
+                PostPortRxLocked(0u);
+        }
+        else if (g_console.ports[0].rx_up)
+        {
+            PostPortRxLocked(0u);
+        }
+        sync::SpinLockRelease(g_console.vq_lock, flags);
     }
 
-    g_console.up = true;
-    if (g_console.rx_up)
+    if (g_console.ports[0].rx_up || multiport)
     {
         const u64 rx_gen = driver_lifetime::DriverWorkerLeasePrepare(&g_console.rx_worker);
-        if (rx_gen == 0 || duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") == nullptr)
+        if (rx_gen == 0u || duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") == nullptr)
         {
-            if (rx_gen != 0)
+            if (rx_gen != 0u)
             {
                 (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&g_console.rx_worker, rx_gen);
                 (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&g_console.rx_worker, rx_gen);
@@ -261,9 +474,11 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
             KLOG_WARN("drivers/virtio/console", "RX worker spawn failed (TX-only)");
         }
     }
-    KLOG_INFO_V("drivers/virtio/console", "attached (port 0)", static_cast<u64>(layout.num_queues));
+
+    KLOG_INFO_2V("drivers/virtio/console", multiport ? "attached (multiport)" : "attached (port 0)", "queues",
+                 static_cast<u64>(layout.num_queues), "ports", static_cast<u64>(g_console.port_table.active_count));
     static const char kHello[] = "[duetos] virtio-console online\n";
-    VirtioConsoleWrite(kHello, sizeof(kHello) - 1);
+    VirtioConsoleWrite(kHello, sizeof(kHello) - 1u);
     return true;
 }
 
@@ -271,40 +486,41 @@ void VirtioConsoleQuiesce()
 {
     {
         auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-        if (!g_console.up)
+        if (!g_console.attached)
         {
             sync::SpinLockRelease(g_console.vq_lock, flags);
             return;
         }
         g_console.up = false;
-        g_console.rx_up = false;
+        g_console.attached = false;
         sync::SpinLockRelease(g_console.vq_lock, flags);
     }
 
     const u64 rx_gen = driver_lifetime::DriverWorkerLeaseActiveGeneration(&g_console.rx_worker);
-    if (rx_gen != 0)
+    if (rx_gen != 0u)
     {
         (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&g_console.rx_worker, rx_gen);
         duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
-        for (u32 waited = 0; waited < kConsoleJoinBudgetTicks; ++waited)
+        for (u32 waited = 0u; waited < kConsoleJoinBudgetTicks; ++waited)
         {
             if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&g_console.rx_worker, rx_gen))
                 break;
             duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
-            duetos::sched::SchedSleepTicks(1);
+            duetos::sched::SchedSleepTicks(1u);
         }
     }
 
     // Stop hardware (clear BME + reset device) BEFORE removing the IDT
     // handler or freeing virtqueue / scratch pages.
     VirtioPciParkUnclaimed(&g_console.layout);
-    if (g_console.irq_vector != 0)
+    if (g_console.irq_vector != 0u)
     {
         duetos::arch::IrqInstall(g_console.irq_vector, nullptr);
-        g_console.irq_vector = 0;
+        g_console.irq_vector = 0u;
     }
 
-    const bool worker_joined = (rx_gen == 0) || driver_lifetime::DriverWorkerLeaseRelease(&g_console.rx_worker, rx_gen);
+    const bool worker_joined =
+        (rx_gen == 0u) || driver_lifetime::DriverWorkerLeaseRelease(&g_console.rx_worker, rx_gen);
     if (!worker_joined)
     {
         KLOG_ERROR("drivers/virtio/console", "RX worker join timed out; DMA retained");
@@ -312,8 +528,7 @@ void VirtioConsoleQuiesce()
     }
 
     auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-    VirtioQueueTeardown(&g_console.txq);
-    VirtioQueueTeardown(&g_console.rxq);
+    TeardownAllQueuesLocked();
     if (g_console.tx_buf_phys != mm::kNullFrame)
     {
         mm::FreeFrame(g_console.tx_buf_phys);
@@ -326,58 +541,83 @@ void VirtioConsoleQuiesce()
         g_console.rx_buf_phys = mm::kNullFrame;
         g_console.rx_buf_virt = nullptr;
     }
-    g_console.rx_consumed = 0;
-    g_console.rx_avail = 0;
-    g_console.tx_done = 0;
+    g_console.multiport = false;
+    g_console.ctrl_tx_done = 0u;
+    g_console.port_table = {};
     g_console.layout = {};
     sync::SpinLockRelease(g_console.vq_lock, flags);
 }
 
-bool VirtioConsoleWrite(const char* buf, u32 len)
+bool VirtioConsoleDetach(pci::DeviceAddress addr)
 {
-    if (!g_console.up || buf == nullptr || len == 0)
+    if (!g_console.attached || !virtio_irq_contract::SameBdf(g_console.layout.addr, addr))
         return false;
-    if (len > kTxBufLen)
-        len = kTxBufLen;
+    VirtioConsoleQuiesce();
+    return true;
+}
+
+bool VirtioConsoleWritePort(u32 port_id, const char* buf, u32 len)
+{
+    if (!g_console.up || buf == nullptr || len == 0u || port_id >= contract::kMaxPorts)
+        return false;
+    if (VirtioPciDeviceGone(&g_console.layout))
+    {
+        g_console.up = false;
+        return false;
+    }
+    if (len > kPortBufLen)
+        len = kPortBufLen;
 
     {
         auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-        if (!g_console.up || !g_console.txq.up || g_console.tx_buf_virt == nullptr)
+        if (!g_console.up || !contract::CanRoutePortIo(g_console.port_table, port_id))
         {
             sync::SpinLockRelease(g_console.vq_lock, flags);
             return false;
         }
-        DrainTxUsedLocked();
-        __atomic_store_n(&g_console.tx_done, 0u, __ATOMIC_RELEASE);
+        PortQueueState& pq = g_console.ports[port_id];
+        if (!pq.tx_up || !pq.txq.up || g_console.tx_buf_virt == nullptr)
+        {
+            sync::SpinLockRelease(g_console.vq_lock, flags);
+            return false;
+        }
+        DrainPortTxUsedLocked(port_id);
+        __atomic_store_n(&pq.tx_done, 0u, __ATOMIC_RELEASE);
 
-        for (u32 i = 0; i < len; ++i)
-            g_console.tx_buf_virt[i] = static_cast<u8>(buf[i]);
+        u8* const slot_virt = g_console.tx_buf_virt + port_id * kPortBufLen;
+        for (u32 i = 0u; i < len; ++i)
+            slot_virt[i] = static_cast<u8>(buf[i]);
 
-        VirtqDesc* d = const_cast<VirtqDesc*>(g_console.txq.desc);
-        d[0].addr = g_console.tx_buf_phys;
+        VirtqDesc* const d = const_cast<VirtqDesc*>(pq.txq.desc);
+        d[0].addr = g_console.tx_buf_phys + port_id * kPortBufLen;
         d[0].len = len;
-        d[0].flags = 0;
-        d[0].next = 0;
-
-        VirtioQueuePublish(&g_console.layout, &g_console.txq, /*desc_head=*/0);
+        d[0].flags = 0u;
+        d[0].next = 0u;
+        VirtioQueuePublish(&g_console.layout, &pq.txq, /*desc_head=*/0u);
         sync::SpinLockRelease(g_console.vq_lock, flags);
     }
 
-    for (u32 spin = 0; spin < 2000000; ++spin)
+    PortQueueState& pq = g_console.ports[port_id];
+    for (u32 spin = 0u; spin < 2000000u; ++spin)
     {
-        if (__atomic_load_n(&g_console.tx_done, __ATOMIC_ACQUIRE) != 0)
+        if (__atomic_load_n(&pq.tx_done, __ATOMIC_ACQUIRE) != 0u)
             return true;
+        if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&g_console.layout))
+        {
+            g_console.up = false;
+            return false;
+        }
         {
             auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-            if (!g_console.up || !g_console.txq.up)
+            if (!g_console.up || !pq.txq.up)
             {
                 sync::SpinLockRelease(g_console.vq_lock, flags);
                 return false;
             }
-            DrainTxUsedLocked();
+            DrainPortTxUsedLocked(port_id);
             sync::SpinLockRelease(g_console.vq_lock, flags);
         }
-        if (__atomic_load_n(&g_console.tx_done, __ATOMIC_ACQUIRE) != 0)
+        if (__atomic_load_n(&pq.tx_done, __ATOMIC_ACQUIRE) != 0u)
             return true;
         asm volatile("pause" ::: "memory");
     }
@@ -385,36 +625,76 @@ bool VirtioConsoleWrite(const char* buf, u32 len)
     return false;
 }
 
-bool VirtioConsolePollByte(u8* out)
+bool VirtioConsolePollBytePort(u32 port_id, u8* out)
 {
-    if (!g_console.up || !g_console.rx_up || out == nullptr)
+    if (!g_console.up || out == nullptr || port_id >= contract::kMaxPorts)
         return false;
+    if (VirtioPciDeviceGone(&g_console.layout))
+    {
+        g_console.up = false;
+        return false;
+    }
     auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-    if (!g_console.up || !g_console.rx_up || !g_console.rxq.up || g_console.rx_buf_virt == nullptr)
+    if (!g_console.up || !contract::CanRoutePortIo(g_console.port_table, port_id))
     {
         sync::SpinLockRelease(g_console.vq_lock, flags);
         return false;
     }
-    TryPopRxLocked();
-    if (g_console.rx_consumed >= g_console.rx_avail)
+    PortQueueState& pq = g_console.ports[port_id];
+    if (!pq.rx_up || !pq.rxq.up || g_console.rx_buf_virt == nullptr)
     {
         sync::SpinLockRelease(g_console.vq_lock, flags);
         return false;
     }
-    *out = g_console.rx_buf_virt[g_console.rx_consumed++];
-    if (g_console.rx_consumed >= g_console.rx_avail)
+    TryPopPortRxLocked(port_id);
+    if (pq.rx_consumed >= pq.rx_avail)
     {
-        VirtqDesc* d = const_cast<VirtqDesc*>(g_console.rxq.desc);
-        d[0].addr = g_console.rx_buf_phys;
-        d[0].len = kRxBufLen;
-        d[0].flags = kVirtqDescWrite;
-        d[0].next = 0;
-        VirtioQueuePublish(&g_console.layout, &g_console.rxq, /*desc_head=*/0);
-        g_console.rx_consumed = 0;
-        g_console.rx_avail = 0;
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+        return false;
+    }
+    const u8* const slot_virt = g_console.rx_buf_virt + port_id * kPortBufLen;
+    *out = slot_virt[pq.rx_consumed++];
+    if (pq.rx_consumed >= pq.rx_avail)
+    {
+        PostPortRxLocked(port_id);
+        pq.rx_consumed = 0u;
+        pq.rx_avail = 0u;
     }
     sync::SpinLockRelease(g_console.vq_lock, flags);
     return true;
+}
+
+bool VirtioConsoleWrite(const char* buf, u32 len)
+{
+    return VirtioConsoleWritePort(/*port_id=*/0u, buf, len);
+}
+
+bool VirtioConsolePollByte(u8* out)
+{
+    return VirtioConsolePollBytePort(/*port_id=*/0u, out);
+}
+
+u32 VirtioConsolePortCount()
+{
+    if (!g_console.up)
+        return 0u;
+    return g_console.port_table.active_count;
+}
+
+bool VirtioConsolePortOpen(u32 port_id)
+{
+    if (!g_console.up || !g_console.multiport || port_id >= contract::kMaxPorts)
+        return false;
+    auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+    if (!g_console.up || !contract::CanRoutePortIo(g_console.port_table, port_id))
+    {
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+        return false;
+    }
+    g_console.port_table.ports[port_id].guest_open = true;
+    const bool ok = SendControlLocked(contract::MakePortOpen(port_id, true));
+    sync::SpinLockRelease(g_console.vq_lock, flags);
+    return ok;
 }
 
 } // namespace duetos::drivers::virtio

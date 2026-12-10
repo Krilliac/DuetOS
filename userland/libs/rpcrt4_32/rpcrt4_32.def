@@ -1,0 +1,17 @@
+LIBRARY rpcrt4.dll
+
+EXPORTS
+    UuidCreate
+    UuidCreateNil
+    UuidIsNil
+    UuidEqual
+    UuidToStringA
+    UuidFromStringA
+    RpcStringFreeA
+    RpcStringBindingComposeA
+    RpcStringBindingParseA
+    RpcBindingFromStringBindingA
+    RpcBindingToStringBindingA
+    RpcBindingFree
+    RpcBindingSetAuthInfoA
+    RpcEpResolveBinding

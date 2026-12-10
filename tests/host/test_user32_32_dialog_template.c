@@ -36,6 +36,35 @@ void user32_record_set_enabled(HWND hwnd, int enabled)
     (void)hwnd;
     (void)enabled;
 }
+/* The MUI satellite lookup (user32_32_mui.c) is not part of this TU:
+ * report "no EXE image, no satellite" so dlg32_resource fails closed. */
+const void* user32_32_exe_base(void)
+{
+    return 0;
+}
+int user32_32_is_exe_module(HINSTANCE inst)
+{
+    (void)inst;
+    return 0;
+}
+int user32_32_mui_view(DUET_RES_VIEW* out_view)
+{
+    (void)out_view;
+    return 0;
+}
+/* The desktop-preference store's registry access: no registry on the
+ * host, so every op reports STATUS_OBJECT_NAME_NOT_FOUND and the store
+ * stays on its defaults. */
+int user32_32_registry_call(unsigned op, unsigned a1, unsigned a2, unsigned a3, unsigned a4, unsigned a5)
+{
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    return (int)0xC0000034u;
+}
 
 static int expect(int condition, const char* name)
 {

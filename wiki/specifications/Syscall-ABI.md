@@ -1284,6 +1284,12 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 231 | `SYS_STDIN_PEEK` |
 | 232 | `SYS_FILE_TRUNCATE` |
 | 233 | `SYS_DLL_LIFECYCLE` |
+| 234 | `SYS_GAMEPAD_RUMBLE` |
+| 235 | `SYS_AUDIO_READ` |
+| 236 | `SYS_WIN_CONTROLS_DISPATCH` |
+| 237 | `SYS_D2D_CALL` |
+| 238 | `SYS_CHECKPOINT_OP` |
+| 239 | `SYS_LIVEPATCH_OP` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference
@@ -1541,4 +1547,10 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 231 | `SYS_STDIN_PEEK` | `rdi` = user destination buffer, or 0 for the count-only form; `rsi` = capacity in bytes (0 = count-only) | total bytes currently buffered (0 when empty), u64(-1) on a bad user pointer;... |
 | 232 | `SYS_FILE_TRUNCATE` | `rsi` = -1; `rdi` = Win32 file handle rsi = target size in bytes | — |
 | 233 | `SYS_DLL_LIFECYCLE` | `rdi` = DllLifecycleOp rsi; `r10` = operation-specific scalars / user pointers rax = non-zero... | — |
+| 234 | `SYS_GAMEPAD_RUMBLE` | `rdi` = slot index (0; `rsi` = left (strong / low-frequency) motor speed; `rdx` = right (weak / high-frequency) motor speed | 0 on success, u64(-1) on bad/disconnected slot, bad speed, or error |
+| 235 | `SYS_AUDIO_READ` | `rdi` = i16* user destination buffer rsi = u64 byte capacity of d... | frames copied, or 0 if capture inactive / empty / fault |
+| 236 | `SYS_WIN_CONTROLS_DISPATCH` | `rdi` = u64 op (WinControlsOp opcode 1; `rsi` = WinControlsRequest* user request pointer rdx = u64 reques... | 0 on success, or a negative errno on failure |
+| 237 | `SYS_D2D_CALL` | `rdi` = u64 op (D2dSyscallOp 1; `rsi` = void* user request pointer rdx = u64 request byte size (m... | 0 on success, or a negative kD2dSyscallErr* code on failure |
+| 238 | `SYS_CHECKPOINT_OP` | `rdi` = u64 op (CheckpointOp) rsi = CheckpointOpRequest* user req... | 0 on success, or a negative errno on failure |
+| 239 | `SYS_LIVEPATCH_OP` | `rdi` = u64 op (LivepatchOp) rsi = LivepatchOpRequest* user reque... | 0 on success, or a negative errno on failure |
 <!-- /AUTO:syscall_args -->

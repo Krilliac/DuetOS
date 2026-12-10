@@ -368,13 +368,14 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 {
     if (v == nullptr || v->read_only || !IsValidFatName(name))
         return -1;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return -1;
     if (buf == nullptr && len != 0)
         return -1;
     if (len > 0xFFFFFFFFu)
         return -1;
 
+    u8* const scratch = VolumeScratch(v);
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
 
     // Decide which directory-entry layout to use: plain SFN (fast
@@ -449,15 +450,15 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
             if (chunk == cluster_bytes)
             {
                 for (u64 i = 0; i < chunk; ++i)
-                    g_scratch[i] = src[written + i];
+                    scratch[i] = src[written + i];
             }
             else
             {
-                VZero(g_scratch, cluster_bytes);
+                VZero(scratch, cluster_bytes);
                 for (u64 i = 0; i < chunk; ++i)
-                    g_scratch[i] = src[written + i];
+                    scratch[i] = src[written + i];
             }
-            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
+            if (drivers::storage::BlockDeviceWrite(v->block_handle, lba, v->sectors_per_cluster, scratch) != 0)
             {
                 FreeClusterChain(*v, first_cluster);
                 return -1;
@@ -493,7 +494,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     // All records live inside one sector (guaranteed by
     // FindFreeRunInDir for the common v0 case with ≤ 16 slots
     // per sector).
-    if (drivers::storage::BlockDeviceRead(v->block_handle, slot_lba, 1, g_scratch) != 0)
+    if (drivers::storage::BlockDeviceRead(v->block_handle, slot_lba, 1, scratch) != 0)
     {
         if (first_cluster != 0)
             FreeClusterChain(*v, first_cluster);
@@ -502,7 +503,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     bool consumed_eod = false;
     for (u32 s = 0; s < slots_needed; ++s)
     {
-        if (g_scratch[slot_off + s * 32] == 0x00)
+        if (scratch[slot_off + s * 32] == 0x00)
         {
             consumed_eod = true;
             break;
@@ -511,22 +512,22 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     if (use_lfn)
     {
         const u8 chk = SfnChecksum(sfn);
-        // Fragments: ordinal N (highest, is_last=true) on disk first,
-        // ordinal 1 last — so on disk we walk from slot 0 to
-        // lfn_frag_count-1 placing ord=N, N-1, ..., 1.
         for (u32 i = 0; i < lfn_frag_count; ++i)
         {
             const u32 ord = lfn_frag_count - i;
-            const bool is_last_piece = (i == 0); // physical-first = logical-last
+            const bool is_last_piece = (i == 0);
             const u32 chunk_start = (ord - 1) * 13;
             u32 chunk_len = 0;
             while (chunk_len < 13 && chunk_start + chunk_len < long_len)
                 ++chunk_len;
-            u8* rec = g_scratch + slot_off + i * 32;
+            u8* rec = scratch + slot_off + i * 32;
             EncodeLfnFragment(name + chunk_start, chunk_len, static_cast<u8>(ord), is_last_piece, chk, rec);
         }
     }
-    u8* rec = g_scratch + slot_off + lfn_frag_count * 32;
+    u8* rec = scratch + slot_off + lfn_frag_count * 32;
+    // A new file incarnation takes this slot: give it a fresh generation so
+    // no identity cached for an earlier occupant can match it.
+    (void)Fat32SlotGenerationBump(*v, Fat32SlotPosition(*v, slot_lba, slot_off + lfn_frag_count * 32));
     VZero(rec, 32);
     for (u32 i = 0; i < 11; ++i)
         rec[i] = sfn[i];
@@ -540,15 +541,12 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     rec[29] = static_cast<u8>((size32 >> 8) & 0xFF);
     rec[30] = static_cast<u8>((size32 >> 16) & 0xFF);
     rec[31] = static_cast<u8>((size32 >> 24) & 0xFF);
-    // If we consumed the end-of-dir marker, the next 32 B slot (if any)
-    // must read as 0x00 to keep the enumerator honest. If we reused a
-    // pure 0xE5 interior run, never clobber the live entry that follows.
     const u32 past_end = slot_off + slots_needed * 32;
     if (consumed_eod && past_end + 32 <= v->bytes_per_sector)
     {
-        g_scratch[past_end] = 0x00;
+        scratch[past_end] = 0x00;
     }
-    if (drivers::storage::BlockDeviceWrite(v->block_handle, slot_lba, 1, g_scratch) != 0)
+    if (drivers::storage::BlockDeviceWrite(v->block_handle, slot_lba, 1, scratch) != 0)
     {
         if (first_cluster != 0)
             FreeClusterChain(*v, first_cluster);
@@ -563,21 +561,29 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     return static_cast<i64>(len);
 }
 
-bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
+// Remove `name` from `dir_cluster`. `moving` = the record is being moved by
+// a rename (its chain now belongs to the new record): never free the chain.
+// Otherwise a file still referenced by an open description / mapping becomes
+// an orphan (record removed, chain kept until the last holder is gone; see
+// Fat32TrackDeleteKeepsChain) -- POSIX unlink-while-open semantics.
+bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving = false)
 {
     if (v == nullptr || v->read_only || name == nullptr)
         return false;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return false;
+    u8* const scratch = VolumeScratch(v);
     struct FindCtx
     {
         const char* want;
         u64 lba;
         u32 off;
         u32 first_cluster;
+        u32 size;
+        u8 attributes;
         bool found;
     };
-    FindCtx fc{name, 0, 0, 0, false};
+    FindCtx fc{name, 0, 0, 0, 0, 0, false};
     WalkDirOnDisk(
         *v, dir_cluster,
         [](u64 lba, u32 off, const u8* raw, const DirEntry& e, void* cx) -> bool
@@ -588,6 +594,8 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
                 c->lba = lba;
                 c->off = off;
                 c->first_cluster = e.first_cluster;
+                c->size = e.size_bytes;
+                c->attributes = e.attributes;
                 c->found = true;
                 (void)raw;
                 return false;
@@ -598,13 +606,25 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
     if (!fc.found)
         return false;
 
+    // Decide the chain's fate while the record still carries its identity:
+    // a referenced file keeps its chain as an orphan.
+    const u64 slot_pos = Fat32SlotPosition(*v, fc.lba, fc.off);
+    const bool keep_chain = moving || Fat32TrackDeleteKeepsChain(*v, slot_pos, Fat32SlotGeneration(*v, slot_pos),
+                                                                 fc.first_cluster, fc.size, fc.attributes);
+
+    // The record in this slot ends here: retire its identity before anything
+    // is released, so even a partial failure below cannot leave a matchable
+    // stale identity (holders of a moved / orphaned file resolve it through
+    // the forward / orphan tables, never through this slot).
+    (void)Fat32SlotGenerationBump(*v, slot_pos);
+
     // Free clusters FIRST — if this fails partway, the dir entry
     // still points at a partially-freed chain, which is bad but
     // the deletion was requested; the operator knows. If we
     // marked the entry deleted first and then the cluster chain
     // free failed, we'd leak clusters from a file that's already
     // invisible. Freeing first minimizes leak risk.
-    if (fc.first_cluster >= 2)
+    if (!keep_chain && fc.first_cluster >= 2)
     {
         if (!FreeClusterChain(*v, fc.first_cluster))
             return false;
@@ -622,22 +642,22 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
     // Doesn't cross sector boundaries in v0 — long-name runs
     // never exceed a single sector's 16-slot capacity for our
     // test image.
-    if (drivers::storage::BlockDeviceRead(v->block_handle, fc.lba, 1, g_scratch) != 0)
+    if (drivers::storage::BlockDeviceRead(v->block_handle, fc.lba, 1, scratch) != 0)
         return false;
-    const u8 sfn_chk = SfnChecksum(g_scratch + fc.off);
-    g_scratch[fc.off] = 0xE5;
+    const u8 sfn_chk = SfnChecksum(scratch + fc.off);
+    scratch[fc.off] = 0xE5;
     {
         u32 probe = fc.off;
         for (u32 step = 0; step < 20 && probe >= 32; ++step)
         {
             probe -= 32;
-            const u8* e = g_scratch + probe;
+            const u8* e = scratch + probe;
             if (e[0] == 0xE5 || e[11] != 0x0F || e[13] != sfn_chk)
                 break;
-            g_scratch[probe] = 0xE5;
+            scratch[probe] = 0xE5;
         }
     }
-    if (drivers::storage::BlockDeviceWrite(v->block_handle, fc.lba, 1, g_scratch) != 0)
+    if (drivers::storage::BlockDeviceWrite(v->block_handle, fc.lba, 1, scratch) != 0)
         return false;
 
     if (dir_cluster == v->root_cluster)
@@ -658,11 +678,12 @@ bool SeedDotEntries(const Volume& v, u32 new_dir_cluster, u32 parent_cluster)
 {
     if (!ZeroCluster(v, new_dir_cluster))
         return false;
+    u8* const scratch = VolumeScratch(&v);
     // One sector of the new cluster = first two 32-B records.
     const u64 lba = u64(v.data_start_sector) + u64(new_dir_cluster - 2) * u64(v.sectors_per_cluster);
-    VZero(g_scratch, v.bytes_per_sector);
+    VZero(scratch, v.bytes_per_sector);
 
-    u8* dot = g_scratch;
+    u8* dot = scratch;
     for (u32 i = 0; i < 11; ++i)
         dot[i] = ' ';
     dot[0] = '.';
@@ -672,23 +693,19 @@ bool SeedDotEntries(const Volume& v, u32 new_dir_cluster, u32 parent_cluster)
     dot[20] = static_cast<u8>((new_dir_cluster >> 16) & 0xFF);
     dot[21] = static_cast<u8>((new_dir_cluster >> 24) & 0xFF);
 
-    u8* dotdot = g_scratch + 32;
+    u8* dotdot = scratch + 32;
     for (u32 i = 0; i < 11; ++i)
         dotdot[i] = ' ';
     dotdot[0] = '.';
     dotdot[1] = '.';
     dotdot[11] = 0x10;
-    // Spec: when parent IS the root, record 0 in ".." — not the
-    // root's actual cluster number. Our enumerator already hides
-    // dot entries, so the value only matters if tools like
-    // chkdsk / fsck inspect the raw record.
     const u32 dotdot_cluster = (parent_cluster == v.root_cluster) ? 0 : parent_cluster;
     dotdot[26] = static_cast<u8>(dotdot_cluster & 0xFF);
     dotdot[27] = static_cast<u8>((dotdot_cluster >> 8) & 0xFF);
     dotdot[20] = static_cast<u8>((dotdot_cluster >> 16) & 0xFF);
     dotdot[21] = static_cast<u8>((dotdot_cluster >> 24) & 0xFF);
 
-    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, g_scratch) == 0;
+    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) == 0;
 }
 
 // Write a directory-slot SFN (+ optional LFN fragments) that
@@ -738,12 +755,13 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     const u32 slots_needed = lfn_frag_count + 1;
     if (!ReserveRunInDir(v, dir_cluster, slots_needed, &slot_lba, &slot_off))
         return false;
-    if (drivers::storage::BlockDeviceRead(v.block_handle, slot_lba, 1, g_scratch) != 0)
+    u8* const scratch = VolumeScratch(&v);
+    if (drivers::storage::BlockDeviceRead(v.block_handle, slot_lba, 1, scratch) != 0)
         return false;
     bool consumed_eod = false;
     for (u32 s = 0; s < slots_needed; ++s)
     {
-        if (g_scratch[slot_off + s * 32] == 0x00)
+        if (scratch[slot_off + s * 32] == 0x00)
         {
             consumed_eod = true;
             break;
@@ -760,11 +778,12 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
             u32 chunk_len = 0;
             while (chunk_len < 13 && chunk_start + chunk_len < long_len)
                 ++chunk_len;
-            u8* rec = g_scratch + slot_off + i * 32;
+            u8* rec = scratch + slot_off + i * 32;
             EncodeLfnFragment(name + chunk_start, chunk_len, static_cast<u8>(ord), is_last_piece, chk, rec);
         }
     }
-    u8* rec = g_scratch + slot_off + lfn_frag_count * 32;
+    u8* rec = scratch + slot_off + lfn_frag_count * 32;
+    (void)Fat32SlotGenerationBump(v, Fat32SlotPosition(v, slot_lba, slot_off + lfn_frag_count * 32));
     VZero(rec, 32);
     for (u32 i = 0; i < 11; ++i)
         rec[i] = sfn[i];
@@ -780,9 +799,9 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     const u32 past_end = slot_off + slots_needed * 32;
     if (consumed_eod && past_end + 32 <= v.bytes_per_sector)
     {
-        g_scratch[past_end] = 0x00;
+        scratch[past_end] = 0x00;
     }
-    return drivers::storage::BlockDeviceWrite(v.block_handle, slot_lba, 1, g_scratch) == 0;
+    return drivers::storage::BlockDeviceWrite(v.block_handle, slot_lba, 1, scratch) == 0;
 }
 
 // True if a directory's cluster chain contains ANY entry beyond
@@ -814,85 +833,77 @@ bool DirHasOnlyDots(const Volume& v, u32 dir_cluster)
 
 i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     const i64 rc = CreateInDir(v, v->root_cluster, name, buf, len);
     if (rc >= 0)
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
     return rc;
 }
 
 i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
     const i64 rc = CreateInDir(v, parent_cluster, basename, buf, len);
     if (rc >= 0)
-        internal::Fat32InvalidatePathCache();
+        internal::Fat32InvalidatePathCache(v);
     return rc;
 }
 
 bool Fat32DeleteInRoot(const Volume* v, const char* name)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only)
         return false;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     if (!DeleteInDir(v, v->root_cluster, name))
         return false;
-    internal::Fat32InvalidatePathCache();
-    // Flush the underlying device. Unlink is metadata-only but
-    // also frees a cluster chain — if the device's volatile write
-    // cache loses the FAT update but keeps the dir-entry deletion,
-    // we orphan the clusters; the reverse direction leaks the
-    // entry. A flush at the commit boundary closes the window.
-    // BlockDeviceFlush on a backend without a flush op is a no-op
-    // (RAM disk, partition over read-only parent), so this is
-    // cost-free for those paths.
+    internal::Fat32InvalidatePathCache(v);
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
 
 bool Fat32DeleteAtPath(const Volume* v, const char* path)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return false;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
-    internal::Fat32InvalidatePathCache();
+    internal::Fat32InvalidatePathCache(v);
+    // Lazy reap point: orphans / forwards whose holders are gone.
+    Fat32TrackReapLocked(*v);
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
 
 bool Fat32MkdirAtPath(const Volume* v, const char* path)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return false;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return false;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
 
-    // Allocate a fresh cluster for the new directory's data,
-    // seed it with "." and ".." entries.
     const u32 new_cluster = AllocateFreeCluster(*v);
     if (new_cluster == 0)
         return false;
@@ -902,8 +913,6 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         return false;
     }
 
-    // Plant the entry in the parent. On failure, roll back the
-    // cluster allocation.
     if (!PlantDirEntry(*v, parent_cluster, basename, new_cluster, 0, /*attrs=*/0x10))
     {
         FreeClusterChain(*v, new_cluster);
@@ -914,19 +923,19 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         Volume* vm = const_cast<Volume*>(v);
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
-    internal::Fat32InvalidatePathCache();
+    internal::Fat32InvalidatePathCache(v);
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
 
 bool Fat32RmdirAtPath(const Volume* v, const char* path)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || path == nullptr)
         return false;
-    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    if (!ValidateGeometry(*v, kScratchBytes))
         return false;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
@@ -938,11 +947,9 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
         return false; // not a directory
     if (!DirHasOnlyDots(*v, target.first_cluster))
         return false; // not empty
-    // Reuse DeleteInDir — it frees the cluster chain AND clears
-    // preceding LFN fragments, which is exactly what we need.
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
-    internal::Fat32InvalidatePathCache();
+    internal::Fat32InvalidatePathCache(v);
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
@@ -950,11 +957,11 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
 Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* final_path, const char* staging_path,
                                                    const void* buf, u64 len)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || final_path == nullptr || staging_path == nullptr ||
         (buf == nullptr && len != 0))
         return Fat32ReplaceStatus::Invalid;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
 
     const char* final_key = final_path;
     const char* staging_key = staging_path;
@@ -1055,11 +1062,6 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
 
 namespace
 {
-// Bounce buffer cap for v0 rename (copy-then-delete). 4 MiB covers typical
-// real-world config/package/temp-file atomic-rename workflows while staying
-// comfortably inside the kernel heap. Larger files still require streaming.
-constexpr u64 kRenameBounceMax = 4u * 1024u * 1024u;
-
 bool PathIEqualTrimmed(const char* a, const char* b)
 {
     if (a == nullptr || b == nullptr)
@@ -1090,12 +1092,18 @@ bool PathIEqualTrimmed(const char* a, const char* b)
     return a[ia] == '\0' && b[ib] == '\0';
 }
 
+// Rename of a regular file = chain-preserving move: plant the destination
+// record on the SAME cluster chain, then remove the source record without
+// freeing the chain. No data is copied (no size cap), and open descriptions
+// / mappings of the file follow it: the move is recorded as a forward from
+// the source record's identity to the new one (Fat32TrackMoved), so
+// Fat32EntryAtSlot keeps resolving the identity they hold.
 bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* dst_path, bool allow_overwrite)
 {
-    Fat32Guard guard;
-    internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
         return false;
+    Fat32VolumeGuard guard(v);
+    internal::Fat32InvalidatePathCache(v);
 
     // Resolve src — must exist + be a regular file.
     DirEntry src_entry;
@@ -1103,8 +1111,6 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         return false;
     if ((src_entry.attributes & 0x10) != 0)
         return false; // refuse directory rename in v0
-    if (src_entry.size_bytes > kRenameBounceMax)
-        return false;
 
     if (PathIEqualTrimmed(src_path, dst_path))
         return true;
@@ -1113,47 +1119,55 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
     const bool dst_exists = Fat32LookupPath(v, dst_path, &dst_probe);
     if (dst_exists)
     {
+        // The destination is the source record reached through another path
+        // string (LFN vs 8.3 alias): renaming a file onto itself is a
+        // successful no-op, and must not unlink the source below. Case-only
+        // renames are already no-ops above (FAT lookup is case-insensitive).
+        if (src_entry.slot_pos != 0 && dst_probe.slot_pos == src_entry.slot_pos &&
+            dst_probe.slot_gen == src_entry.slot_gen)
+            return true;
         if (!allow_overwrite)
             return false;
         if ((dst_probe.attributes & 0x10) != 0)
             return false; // cannot overwrite directory with regular file
     }
 
-    // Read src into the bounce buffer BEFORE mutating dst so a read or OOM
-    // failure cannot destroy an existing destination file.
-    void* bounce = (src_entry.size_bytes != 0) ? mm::KMalloc(static_cast<u64>(src_entry.size_bytes)) : nullptr;
-    if (bounce == nullptr && src_entry.size_bytes != 0)
+    // Resolve both parents before mutating anything.
+    u32 src_parent = 0;
+    char src_base[128];
+    u32 dst_parent = 0;
+    char dst_base[128];
+    if (!ResolveParentDir(*v, src_path, &src_parent, src_base, sizeof(src_base)) ||
+        !ResolveParentDir(*v, dst_path, &dst_parent, dst_base, sizeof(dst_base)))
         return false;
-    if (src_entry.size_bytes != 0)
+
+    // An overwritten destination is unlinked (an orphan if still open).
+    if (dst_exists && !Fat32DeleteAtPath(v, dst_path))
+        return false;
+
+    if (!PlantDirEntry(*v, dst_parent, dst_base, src_entry.first_cluster, src_entry.size_bytes, src_entry.attributes))
+        return false;
+    DirEntry moved{};
+    if (!FindInDirByName(*v, dst_parent, dst_base, &moved))
     {
-        const i64 read_total = Fat32ReadFile(v, &src_entry, bounce, src_entry.size_bytes);
-        if (read_total < 0 || static_cast<u64>(read_total) != src_entry.size_bytes)
-        {
-            mm::KFree(bounce);
-            return false;
-        }
+        // Cannot name the new record: take it back so the chain is never
+        // owned by two records.
+        (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
+        return false;
     }
-
-    if (dst_exists)
+    if (!DeleteInDir(v, src_parent, src_base, /*moving=*/true))
     {
-        if (!Fat32DeleteAtPath(v, dst_path))
-        {
-            if (bounce != nullptr)
-                mm::KFree(bounce);
-            return false;
-        }
+        (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
+        return false;
     }
-
-    // Create the destination with the same content.
-    const i64 written = Fat32CreateAtPath(v, dst_path, bounce, src_entry.size_bytes);
-    if (bounce != nullptr)
-        mm::KFree(bounce);
-    if (written < 0 || static_cast<u64>(written) != src_entry.size_bytes)
-        return false;
-
-    // Destination is good. Delete the source.
-    if (!Fat32DeleteAtPath(v, src_path))
-        return false;
+    Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, moved.slot_pos, moved.slot_gen);
+    if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
+    {
+        Volume* vm = const_cast<Volume*>(v);
+        WalkRootIntoSnapshot(*vm, vm->root_cluster);
+    }
+    internal::Fat32InvalidatePathCache(v);
+    Fat32TrackReapLocked(*v);
     return true;
 }
 } // namespace
@@ -1166,6 +1180,52 @@ bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_pa
 bool Fat32RenameAtPathOverwrite(const Volume* v, const char* src_path, const char* dst_path)
 {
     return Fat32RenameAtPathImpl(v, src_path, dst_path, true);
+}
+
+namespace
+{
+// Entry of the regular file `path` names, for the guarded operations' veto
+// check (directories and the synthesized root are never offered). Caller
+// holds the volume guard.
+bool LookupRegularLocked(const Volume* v, const char* path, DirEntry* out)
+{
+    return Fat32LookupPath(v, path, out) && (out->attributes & 0x10) == 0 && out->slot_pos != 0;
+}
+} // namespace
+
+Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32MutationAllowFn allow, void* ctx)
+{
+    if (v == nullptr || v->read_only || path == nullptr)
+        return Fat32GuardedStatus::Failed;
+    // One hold across lookup, check and unlink (the nested calls re-enter the
+    // guard recursively).
+    Fat32VolumeGuard guard(v);
+    DirEntry e{};
+    if (allow != nullptr && LookupRegularLocked(v, path, &e) && !allow(v, e, ctx))
+        return Fat32GuardedStatus::Vetoed;
+    return Fat32DeleteAtPath(v, path) ? Fat32GuardedStatus::Ok : Fat32GuardedStatus::Failed;
+}
+
+Fat32GuardedStatus Fat32RenameAtPathOverwriteIf(const Volume* v, const char* src_path, const char* dst_path,
+                                                Fat32MutationAllowFn allow, void* ctx)
+{
+    if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
+        return Fat32GuardedStatus::Failed;
+    Fat32VolumeGuard guard(v);
+    if (allow != nullptr)
+    {
+        DirEntry s{};
+        const bool src_regular = LookupRegularLocked(v, src_path, &s);
+        if (src_regular && !allow(v, s, ctx))
+            return Fat32GuardedStatus::Vetoed;
+        // A replaced destination is unlinked by the rename; the same file
+        // under a case-variant name is not.
+        DirEntry d{};
+        if (LookupRegularLocked(v, dst_path, &d) &&
+            !(src_regular && d.slot_pos == s.slot_pos && d.slot_gen == s.slot_gen) && !allow(v, d, ctx))
+            return Fat32GuardedStatus::Vetoed;
+    }
+    return Fat32RenameAtPathImpl(v, src_path, dst_path, true) ? Fat32GuardedStatus::Ok : Fat32GuardedStatus::Failed;
 }
 
 } // namespace duetos::fs::fat32

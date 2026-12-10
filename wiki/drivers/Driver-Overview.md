@@ -21,13 +21,14 @@ directly.
 |-------|------|-----------------|
 | PCI bus | `kernel/drivers/pci/` | PCIe enumeration |
 | VirtIO | `kernel/drivers/virtio/` | Shared transport + virtio-rng, virtio-blk, virtio-net (virtqueues + I/O) |
-| Storage | `kernel/drivers/storage/` | NVMe, AHCI |
-| USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS class |
+| Storage | `kernel/drivers/storage/` | NVMe, AHCI, RAID, SDHCI (`sdhci_blk`) |
+| USB | `kernel/drivers/usb/` | xHCI host + HID/MSC/CDC-ECM/RNDIS/UAC/UVC/Printer/BTUSB + USB4 Connection Manager (`usb4_pci` NHI) |
 | Network | `kernel/drivers/net/` | AMD PCnet and exact-identity RTL8125 (wired); mt76 / iwlwifi / rtl88xx / bcm43xx / ath9k_htc (wireless shells) |
 | GPU | `kernel/drivers/gpu/` | virtio-gpu, Intel/AMD/NVIDIA discovery |
 | Audio | `kernel/drivers/audio/` | Intel HDA |
-| Input | `kernel/drivers/input/` | PS/2 keyboard/mouse |
-| Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme |
+| Input | `kernel/drivers/input/` | PS/2 keyboard/mouse, HID keyboard/gamepad, Precision Touchpad (`touchpad_hid`), IME |
+| TTY | `kernel/drivers/tty/` | POSIX PTY master/slave pairs (`/dev/ptmx`, `/dev/pts/*` via `devpts`) |
+| Video | `kernel/drivers/video/` | Framebuffer, compositor primitives, theme, ConsoleMux, OSK |
 | Power | `kernel/drivers/power/` | Reboot / shutdown |
 | IOMMU | `kernel/drivers/iommu/` | Intel VT-d + AMD-Vi DMA remapping — see [IOMMU](IOMMU.md) |
 | MEI | `kernel/drivers/mei/` | Intel Management Engine Interface (HECI) — see [ME/PSP Mitigation](../security/ME-PSP-Mitigation.md) |
@@ -102,21 +103,22 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 <!-- AUTO:driver_list -->
 | Class | Source files | Path |
 |-------|--------------|------|
-| `audio` | 5 | `kernel/drivers/audio/` |
-| `gpu` | 27 | `kernel/drivers/gpu/` |
-| `input` | 4 | `kernel/drivers/input/` |
-| `iommu` | 5 | `kernel/drivers/iommu/` |
+| `audio` | 6 | `kernel/drivers/audio/` |
+| `gpu` | 30 | `kernel/drivers/gpu/` |
+| `input` | 8 | `kernel/drivers/input/` |
+| `iommu` | 6 | `kernel/drivers/iommu/` |
 | `mei` | 1 | `kernel/drivers/mei/` |
-| `net` | 22 | `kernel/drivers/net/` |
+| `net` | 26 | `kernel/drivers/net/` |
 | `npu` | 1 | `kernel/drivers/npu/` |
-| `pci` | 1 | `kernel/drivers/pci/` |
+| `pci` | 2 | `kernel/drivers/pci/` |
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
-| `storage` | 3 | `kernel/drivers/storage/` |
-| `tpm` | 3 | `kernel/drivers/tpm/` |
-| `usb` | 21 | `kernel/drivers/usb/` |
-| `video` | 50 | `kernel/drivers/video/` |
-| `virtio` | 9 | `kernel/drivers/virtio/` |
+| `storage` | 6 | `kernel/drivers/storage/` |
+| `tpm` | 5 | `kernel/drivers/tpm/` |
+| `tty` | 2 | `kernel/drivers/tty/` |
+| `usb` | 26 | `kernel/drivers/usb/` |
+| `video` | 56 | `kernel/drivers/video/` |
+| `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 
 _The driver inventory above is auto-synced by `docs/sync-wiki.sh sync`

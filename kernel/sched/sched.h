@@ -259,8 +259,14 @@ bool SchedThreadExistsByTid(u64 target_tid);
 
 /// Authorize a TID-scoped operation against an owning process without
 /// letting a scheduler-owned Task* escape the lifetime lock. Returns
-/// false for missing, dead, kernel-only, or foreign-process tasks.
+/// false for missing, dead, or foreign-process tasks.
 bool SchedTaskBelongsToProcessByTid(u64 target_tid, const core::Process* process);
+
+/// Apply a Linux scheduling policy (`SCHED_OTHER=0`, `SCHED_FIFO=1`,
+/// `SCHED_RR=2`, `SCHED_BATCH=3`, `SCHED_IDLE=5`) onto a live task's real
+/// MLFQ scheduler dispatch band under `g_sched_lock`. Returns false if `tid`
+/// does not match a live non-Dead task.
+bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority);
 
 /// True only when the current Task is the sole scheduler-visible member of
 /// `process`. Dead-but-not-reaped Tasks deliberately block exec: their owned
@@ -269,6 +275,48 @@ bool SchedTaskBelongsToProcessByTid(u64 target_tid, const core::Process* process
 /// holding that lock cannot observe a false quiescent gap between unlink and
 /// exact reservation release.
 bool SchedProcessReadyForExec(const core::Process* process);
+
+/// Bounded set of sibling TIDs temporarily suspended during a coherent
+/// multi-threaded `fork()` snapshot. Owned on the `DoFork` kernel stack and
+/// always paired with `SchedResumeForkSiblings`.
+struct ForkSiblingQuiesceSet
+{
+    static constexpr u32 kMaxSiblings = 32;
+    u64 tids[kMaxSiblings]{};
+    u32 count = 0;
+    bool active = false;
+};
+
+enum class ForkQuiesceStatus : u8
+{
+    Ok = 0,
+    InvalidArgument,
+    TimedOut,
+    TooManySiblings,
+    SuspendOverflow,
+};
+
+/// [task context] Quiesce every live sibling Task of `process` (all non-Dead
+/// tasks belonging to `process` other than `CurrentTask()`) for a coherent
+/// point-in-time `fork()` snapshot.
+///
+/// Preconditions (lock order: `vm_transaction_lock -> as->mutation_lock -> g_sched_lock`):
+///   - Caller MUST hold `process->vm_transaction_lock` so `SchedCreateUser`
+///     cannot publish a new sibling during quiescence.
+///   - Caller MUST hold `process->as->mutation_lock` before suspending siblings
+///     so no suspended sibling can remain parked while holding `mutation_lock`.
+///
+/// Single-threaded processes take the zero-yield fast path (`count == 0`).
+/// Multi-threaded processes suspend every live sibling, send resched IPIs to
+/// peer CPUs running them, and wait in a bounded yield loop until all recorded
+/// siblings are off-CPU (`on_cpu == 0`) or Dead. On timeout or capacity
+/// refusal, every suspended sibling is resumed automatically before returning
+/// a non-Ok status so callers can fail closed with `-EAGAIN`.
+ForkQuiesceStatus SchedQuiesceForkSiblings(const core::Process* process, ForkSiblingQuiesceSet* out_set);
+
+/// Resume every sibling recorded by `SchedQuiesceForkSiblings` and clear `set`.
+/// Safe to call on an empty or already-resumed set.
+void SchedResumeForkSiblings(ForkSiblingQuiesceSet* set);
 
 /// True iff the task's state is Dead. Used by syscalls that track
 /// thread-handle signaling (WaitForSingleObject on a CreateThread
@@ -341,6 +389,52 @@ class ScopedTaskCancellationDeferral
     bool active_;
 };
 
+/// Scheduler tick length in nanoseconds (kTickHz = 100). CPU-time
+/// accounting (utime/stime, CPU-time clocks and ITIMER_VIRTUAL/PROF) has
+/// this granularity.
+inline constexpr u64 kSchedTickNs = 10'000'000ULL;
+
+/// RAII scope placed by a syscall dispatcher around its handler switch:
+/// while any scope is open on the current process-backed task, timer ticks
+/// are charged as system time (Linux stime) instead of user time. Owning
+/// task only (never crosses tasks); nests; inert for kernel-only tasks.
+/// Without a scope every process tick is user time.
+class ScopedSyscallServiceAccounting
+{
+  public:
+    ScopedSyscallServiceAccounting();
+    ~ScopedSyscallServiceAccounting();
+
+    ScopedSyscallServiceAccounting(const ScopedSyscallServiceAccounting&) = delete;
+    ScopedSyscallServiceAccounting& operator=(const ScopedSyscallServiceAccounting&) = delete;
+
+  private:
+    Task* task_;
+};
+
+/// User / system CPU ticks of the current task (0 for kernel-only tasks).
+void SchedCurrentTaskCpuTicks(u64* utime_out, u64* stime_out);
+
+/// Exit-to-user work bits a task's timer tick can set for it (Linux
+/// TIF_NOTIFY_RESUME shape). kTaskUserWorkTimers: an interval / POSIX timer
+/// of the task's process is due (subsystems/linux/linux_exit_work.h).
+inline constexpr u32 kTaskUserWorkTimers = 1u << 0;
+
+/// Atomically take (read and clear) the current task's exit-to-user work
+/// bits. 0 before SchedInit or for no current task. Owning task only.
+u32 SchedCurrentTaskTakeUserWork();
+
+/// Send a reschedule IPI to every OTHER CPU whose current task belongs to
+/// `process`, so a thread running there in ring 3 takes an IRQ and passes
+/// its exit-to-user work check now (cross-CPU signal publication). Takes
+/// g_sched_lock briefly; call with it NOT held. Any context where
+/// WaitQueueWakeAll is legal. No-op before the BSP scheduler is installed.
+void SchedKickCpusRunningProcess(const core::Process* process);
+
+/// User / system CPU ticks of live process-backed task `tid`. False when no
+/// such live task exists. Takes g_sched_lock.
+bool SchedTaskCpuTicksById(u64 target_tid, u64* utime_out, u64* stime_out);
+
 /// Consume the one initial cancellation deferral owned by every user Task.
 /// All ring-0 -> ring-3 entry stubs call this before disabling interrupts or
 /// changing segment/GS state. If termination arrived before first entry, the
@@ -409,6 +503,12 @@ void OnApTimerTick();
 /// Pointer to the currently-executing task. Never null after SchedInit.
 Task* CurrentTask();
 
+/// True while the current task owns at least one internal (kernel) Mutex.
+/// Only the task itself acquires or releases its own mutexes (a hand-off
+/// installs ownership on a blocked waiter), so the answer is stable for
+/// the caller. False before SchedInit. Any context; no lock taken.
+bool CurrentTaskOwnsInternalMutex();
+
 /// Opaque identity of the currently-executing task. Monotonically
 /// assigned at SchedCreate and never reused — the boot task is 0, then
 /// 1, 2, 3, … in creation order. Used by SYS_GETPID and any future
@@ -423,6 +523,11 @@ u64 CurrentTaskId();
 /// the current Task is the exact recorded owner.
 bool SchedTrackCurrentAbandonableOwnership(AbandonableOwnershipNode* node);
 bool SchedUntrackCurrentAbandonableOwnership(AbandonableOwnershipNode* node);
+
+/// Force-abandon every abandonable object currently owned by `task`, detaching
+/// the ledger under `g_sched_lock` and running each abandonment callback
+/// outside the lock. Returns the number of abandoned objects.
+u32 SchedAbandonOwnedByTask(Task* task);
 
 /// Win32 last-error slot for the currently-running task. Windows stores
 /// LastError in the TEB, making it thread-local; DuetOS keeps the slot
@@ -475,6 +580,53 @@ u32 CurrentTaskFiberCount();
 u64* CurrentTaskActiveFiberFlsValues();
 u64* CurrentTaskActiveFiberFlsGenerations();
 
+/// Pointer to the current task's plain-thread FLS fallback arrays (32 u64s),
+/// used when the task is not converted to a fiber. Separate from Win32 TLS so
+/// FLS callbacks never alias or clobber TlsAlloc/TlsSetValue slots.
+u64* CurrentTaskFlsFallbackValues();
+u64* CurrentTaskFlsFallbackGenerations();
+
+/// Read/write the current task's active FLS slot (active fiber when converted,
+/// else plain-thread fallback) under `g_sched_lock` so concurrent cross-thread
+/// `SchedDrainFlsSlotForProcess` cannot race slot reads or writes. Never logs
+/// or touches user memory while the lock is held.
+u64 CurrentTaskFlsSlotGet(u32 slot, u64 generation);
+void CurrentTaskFlsSlotSet(u32 slot, u64 generation, u64 value);
+
+/// Pair returned by scheduler FLS drain helpers for ring-3 callback dispatch.
+struct FlsDrainEntry
+{
+    u64 callback_va;
+    u64 value;
+};
+
+/// Selectors for `SchedDrainCurrentTaskFls` beyond concrete fiber indices
+/// `0 .. kFiberCap-1`.
+inline constexpr u32 kFiberDrainActive = 0xFE;
+inline constexpr u32 kFiberDrainThread = 0xFF;
+
+/// Atomically drain and zero all non-zero values for FLS `slot` (matching
+/// `generation`) across every live Task belonging to `process` (all in-use
+/// fibers plus each task's plain-thread fallback slot). Records up to `max_out`
+/// `(callback_va, value)` entries when `callback_va != 0 && out != nullptr`.
+u32 SchedDrainFlsSlotForProcess(const core::Process* process, u32 slot, u64 generation, u64 callback_va,
+                                FlsDrainEntry* out, u32 max_out);
+
+/// Atomically drain and zero all non-zero FLS slots (0..kFlsCap-1) on the
+/// selected fiber(s) of the current task (`0..kFiberCap-1`, `kFiberDrainActive`,
+/// or `kFiberDrainThread`). Serialized under `g_sched_lock` against concurrent
+/// `SchedDrainFlsSlotForProcess` so every non-null value invokes its callback
+/// at most once.
+u32 SchedDrainCurrentTaskFls(u32 fiber_selector, u32 in_use_mask, const u64 generations[kFlsCap],
+                             const u64 callbacks[kFlsCap], FlsDrainEntry* out, u32 max_out);
+
+/// Per-task Win32 alert state (NtAlertThread / NtTestAlert).
+/// `SchedTaskSetAlerted` marks the live task identified by `tid` as alerted
+/// (returns false if missing or dead). `SchedTaskTestAndClearAlert` consumes
+/// and clears the calling task's alert flag, returning its prior value.
+bool SchedTaskSetAlerted(u64 tid);
+bool SchedTaskTestAndClearAlert();
+
 /// Read/write the FiberData (TEB+0x20) of the active fiber.
 u64 CurrentTaskFiberData();
 
@@ -513,6 +665,13 @@ bool CurrentTaskFiberDelete(u32 slot, u64* out_stack_base, u64* out_stack_pages)
 
 /// True if `slot` is the currently active fiber.
 bool CurrentTaskFiberIsActive(u32 slot);
+
+/// Revert the current task from a fiber to a plain thread
+/// (ConvertFiberToThread). Frees ONLY the active fiber's slot — other
+/// CreateFiber'd slots stay valid until DeleteFiber — and sets the task
+/// back to kFiberNone so CurrentTaskIsFiber() is false and a later
+/// ConvertThreadToFiber succeeds. Returns false if not a fiber.
+bool CurrentTaskFiberRevert();
 
 /// Read the task ID of an arbitrary `Task*`. Returns 0 for nullptr.
 /// Used by Win32 custom-diagnostics deadlock-detection to record a
@@ -686,7 +845,72 @@ void HybridPlacementSelfTest();
 /// kLowBandEscapeValve-th pop services the lowest non-empty band.
 /// Non-panicking; emits one `[mlfq-preempt-selftest] PASS`/`FAIL` line
 /// (+ a kBootSelftestFail probe on failure) so CI can grep for it.
+/// Also invokes `MlfqAgingSelfTest()` to validate behavioral decay/aging.
 void MlfqPreemptSelfTest();
+
+/// MLFQ behavioral aging & decay acceptance test (T8-01-followon).
+/// Structural (not timing-based): proves both pure `mlfq::MlfqState`
+/// transitions (CPU-bound demotion, yield non-boost, interactive block/sleep
+/// wake boost, starvation wait-time aging, runtime SetPriorityClass snap)
+/// AND scratch-runqueue ordering + aging sweep (`RunqSelectPopBand`,
+/// `RunqUnlinkBandHead`, `AgeRunqueueBandsOn`) so a demoted band-2 CPU hog
+/// lands in band 3 below a freshly-ready band-2 interactive task and later
+/// ages back to band 2 without violating priority-class ceilings.
+/// Non-panicking; emits one `[mlfq-aging-selftest] PASS`/`FAIL` line
+/// (+ a kBootSelftestFail probe on failure).
+void MlfqAgingSelfTest();
+
+/// Bounded Priority Inheritance (PI) acceptance test for `sched::Mutex`.
+/// Proves direct low->high owner boosting + Ready runqueue promotion,
+/// transitive multi-hop chain propagation (bounded by `pi::kPiMaxChainDepth`
+/// with cycle termination), multi-mutex partial/full boost restoration on
+/// unlock, timed-out / cancelled waiter boost cleanup, and (when idle/timer
+/// are online) live multi-task PI contention hand-off. Non-panicking; emits
+/// `[sched-pi-selftest] PASS (boost + runq-promote + chain + release-restore)`
+/// or `FAIL` (+ a `kBootSelftestFail` probe on failure).
+void SchedPiSelfTest();
+
+/// B2-followup Step 4 per-CPU fastpath and try-steal/balance telemetry.
+struct PercpuFastpathStats
+{
+    bool enabled;
+    u8 _pad[7];
+    u64 fastpath_switches;           // switches taking 2-deep [g_sched_lock, g_runq_locks[cpu]] handoff
+    u64 global_handoff_switches;     // switches taking 1-deep [g_sched_lock] handoff
+    u64 two_lock_handoffs;           // total 2-deep ctxsw lock-pass handoffs completed
+    u64 try_steal_attempts;          // cross-CPU StealNormalFromPeer try-lock attempts
+    u64 try_steal_successes;         // cross-CPU steals that lifted a victim task
+    u64 try_steal_contended_skips;   // cross-CPU steals skipped on contended/self-held peer lock
+    u64 try_balance_attempts;        // cross-CPU BalancePullOnce try-lock attempts
+    u64 try_balance_successes;       // cross-CPU balances that migrated a victim task
+    u64 try_balance_contended_skips; // cross-CPU balances skipped on contended/self-held peer lock
+};
+
+/// Enable or disable the B2 Step 4 per-CPU 2-deep local fastpath gate.
+/// Blocking WaitQueue/Sleep/Exit paths and S3 AP parking always retain the
+/// global `g_sched_lock` handoff regardless of this setting.
+void SchedSetPercpuFastpath(bool enabled);
+
+/// Read a lock-free snapshot of B2 Step 4 fastpath and try-steal/balance metrics.
+PercpuFastpathStats SchedPercpuFastpathStats();
+
+/// Boot self-test for B2-followup Steps 3b & 4 (SMP lock-splitting policy,
+/// 2-deep ctxsw lock-pass LIFO stack, dynamic fresh-task lockdep seeding,
+/// `SpinLockTryGuard` peer steal/balance discipline, and per-CPU fastpath gate).
+/// Non-panicking; emits `[sched-b2-steps3b4-selftest] PASS` or `FAIL`
+/// (+ a `kBootSelftestFail` probe on failure).
+void SchedB2Steps3b4SelfTest();
+
+/// Boot self-test for Wave 22 deferred-zombie reaper race hardening.
+/// Validates `b2::EvaluateDyingSlotPublish` / `EvaluateDyingSlotDrain` /
+/// `CtxswZombieHandoffCheck` invariants and spawns concurrent churn tasks
+/// (`SchedCreate` + wake/yield/sleep/exit across both trampoline return and
+/// direct `SchedExit`) to stress `SchedExitTerminal` ->
+/// `SchedFinishTaskSwitch` -> `ReaperMain` under SMP. Requires idle + reaper
+/// online (`Phase::Sched`). Non-panicking; emits a single-line
+/// `[sched-reaper-race-selftest] PASS (...)` or `FAIL` (+ a
+/// `kBootSelftestFail` probe with value `0x2201u`).
+void SchedReaperRaceSelfTest();
 
 /// Boot self-test for OnApTimerTick. Runs the per-CPU tick with
 /// interrupts off and asserts the per-CPU + global tick counters
@@ -1276,6 +1500,11 @@ struct Mutex
         Internal = 0,
         AbandonableUserWaitable = 1,
     } ownership_class{OwnershipClass::Internal};
+    /// Intrusive singly-linked list of Mutexes currently held by `owner`
+    /// (`Task::pi_owned_head`), serialized under `g_sched_lock` so releasing one
+    /// mutex recomputes the owner's `pi_boost_band` from any remaining contended
+    /// mutexes. Zero-init (`nullptr`) preserves `memset`-zero compatibility.
+    Mutex* pi_owned_next{nullptr};
 };
 
 enum class MutexAcquireResult : u8

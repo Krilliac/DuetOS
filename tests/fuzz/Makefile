@@ -20,6 +20,16 @@
 # libFuzzer is clang-only; pin clang++ and ignore a g++ in the
 # environment. Override on the command line if needed: make CXX=clang++-18
 CXX      := clang++
+
+# libFuzzer symbolizes every newly covered function ("NEW_FUNC[...]")
+# through llvm-symbolizer, which honours DEBUGINFOD_URLS (Ubuntu login
+# shells set it to debuginfod.ubuntu.com) and blocks on a network
+# lookup: measured 23 s per symbolization vs 0.03 s without it, and
+# sometimes unbounded. That stall sits outside any input, so neither
+# -timeout nor -max_total_time can fire and a run-* target hangs.
+# Keep it out of every recipe's environment.
+unexport DEBUGINFOD_URLS
+
 KERNEL   := $(abspath ../../kernel)
 CRYPTO   := $(KERNEL)/crypto
 WIRELESS := $(KERNEL)/net/wireless
@@ -28,6 +38,9 @@ NETDRV   := $(KERNEL)/drivers/net
 CXXFLAGS := -std=c++23 -g -O1 -fno-omit-frame-pointer -DDUETOS_HOST_TEST \
             -fsanitize=fuzzer,address,undefined \
             -I host_shim -I $(KERNEL)
+CXXFLAGS_NO_SHIM := -std=c++23 -g -O1 -fno-omit-frame-pointer -DDUETOS_HOST_TEST \
+            -fsanitize=fuzzer,address,undefined \
+            -I $(KERNEL)
 
 LOADER   := $(KERNEL)/loader
 EXEC_META := $(LOADER)/exec_meta_rust
@@ -61,7 +74,10 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_tls \
              $(BIN)/fuzz_nvidia_gsp_fw $(BIN)/fuzz_amd_gfx_fw \
              $(BIN)/fuzz_acpi $(BIN)/fuzz_aml $(BIN)/fuzz_ec \
-             $(BIN)/fuzz_bt_hci
+             $(BIN)/fuzz_bt_hci $(BIN)/fuzz_nfs $(BIN)/fuzz_touchpad \
+             $(BIN)/fuzz_ipp $(BIN)/fuzz_rdp \
+             $(BIN)/fuzz_kpatch $(BIN)/fuzz_vmm \
+             $(BIN)/fuzz_sdhci $(BIN)/fuzz_usb4
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -160,7 +176,8 @@ $(BIN)/fuzz_gpt: fuzz_gpt.cpp $(FS)/gpt.cpp $(UTIL)/crc32.cpp | $(BIN)
 # FAT32 volume parser. Same read-only-disk shim as fuzz_gpt; the
 # probe spans fat32.cpp plus the lookup/dir/read companion TUs.
 $(BIN)/fuzz_fat32: fuzz_fat32.cpp $(FS)/fat32.cpp $(FS)/fat32_lookup.cpp \
-		$(FS)/fat32_dir.cpp $(FS)/fat32_read.cpp host_shim/fs_stubs.cpp | $(BIN)
+		$(FS)/fat32_dir.cpp $(FS)/fat32_read.cpp host_shim/fs_stubs.cpp \
+		host_shim/fat32_track_stub.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # exFAT volume parser. Byte parsing is the no_std duetos_exfat
@@ -226,7 +243,7 @@ $(BIN)/libduetos_net_parsers_fuzz.a: host_shim/net_parsers_fuzz_shim.rs \
 
 $(BIN)/fuzz_net: fuzz_net.cpp $(NET)/stack.cpp $(NET)/firewall.cpp \
 		$(NET)/socket.cpp $(NET)/tcp.cpp $(NET)/tcp_segment.cpp $(NET)/tcp_timer.cpp \
-		$(NET)/tcp_cubic.cpp $(NET)/tcp_sack.cpp $(NET)/ipv6.cpp \
+		$(NET)/tcp_cubic.cpp $(NET)/tcp_bbr.cpp $(NET)/tcp_sack.cpp $(NET)/ipv6.cpp \
 		host_shim/net_stubs.cpp host_shim/fs_stubs.cpp \
 		$(BIN)/libduetos_net_parsers_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(NET_PARSERS_RUST)/include $^ -o $@
@@ -292,9 +309,10 @@ $(BIN)/fuzz_asn1: fuzz_asn1.cpp $(CRYPTO)/asn1.cpp | $(BIN)
 
 # x509.cpp pulls bigint/rsa (RsaPublicKeyFromBE on the parse path,
 # BigIntToBytesBE in the in-TU self-test) — link both. rsa.cpp now also
-# pulls sha256 (RsaPssSha256Verify -> MGF1-SHA256), so link sha256.cpp.
+# pulls sha256/sha384/sha512 (PKCS#1 v1.5 SHA-512 + RSA-PSS SHA-256/384/512).
 $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
-		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/sha256.cpp | $(BIN)
+		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/sha256.cpp \
+		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- firmware-package envelope -----------------------------------
@@ -306,8 +324,8 @@ $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 # crypto/asn1 are linked so both gates run on the harness.
 # host_shim/util/result.h supplies Result.
 $(BIN)/fuzz_fw_pkg: fuzz_fw_pkg.cpp $(LOADER)/firmware_package.cpp \
-		$(CRYPTO)/sha256.cpp $(CRYPTO)/rsa.cpp \
-		$(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp | $(BIN)
+		$(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
+		$(CRYPTO)/rsa.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- PE export-directory walker ----------------------------------
@@ -364,11 +382,11 @@ $(BIN)/libduetos_tls_fuzz.a: host_shim/tls_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern duetos_tls=$(BIN)/libduetos_tls.rlib $< -o $@
 
-$(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp \
-		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha1.cpp \
-		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/aes.cpp \
+$(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp $(NET)/ec.cpp \
+		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
+		$(CRYPTO)/sha1.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/aes.cpp \
 		$(CRYPTO)/aes_gcm.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
-		$(BIN)/libduetos_tls_fuzz.a | $(BIN)
+		$(CRYPTO)/x25519.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include $^ -o $@
 
 # --- USB descriptors (Rust-backed) -------------------------------
@@ -394,7 +412,7 @@ $(BIN)/libusbclass_fuzz.a: host_shim/usbclass_fuzz_shim.rs \
 	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
 		--extern usbclass=$(BIN)/libusbclass.rlib $< -o $@
 
-$(BIN)/fuzz_usbclass: fuzz_usbclass.cpp $(USB)/usb_class_desc.cpp \
+$(BIN)/fuzz_usbclass: fuzz_usbclass.cpp $(USB)/usb_class_desc.cpp $(USB)/usb_audio.cpp \
 		$(BIN)/libusbclass_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(USBCLASS_RUST)/include $^ -o $@
 
@@ -593,10 +611,55 @@ $(BIN)/libduetos_hci_fuzz.a: host_shim/hci_rust_fuzz_shim.rs \
 
 $(BIN)/fuzz_bt_hci: fuzz_bt_hci.cpp \
 		$(NET)/bluetooth/hci.cpp $(NET)/bluetooth/hid.cpp \
+		$(NET)/bluetooth/hid_report_desc.cpp \
 		$(KERNEL)/drivers/input/hid_keyboard.cpp \
 		host_shim/bt_hci_stubs.cpp \
 		$(BIN)/libduetos_hci_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(HCI_RUST)/include $^ -o $@
+
+# --- ONC-RPC v2 / XDR + NFSv3 + MOUNT v3 + Portmapper v2 + TCP RM ---
+$(BIN)/fuzz_nfs: fuzz_nfs.cpp $(NET)/nfs.cpp $(NET)/nfs_transport.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- HID Precision Touchpad Descriptor/Report + Gesture Translator ---
+$(BIN)/fuzz_touchpad: fuzz_touchpad.cpp $(KERNEL)/drivers/input/touchpad.cpp \
+		$(KERNEL)/drivers/input/touchpad_hid.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- IPP / Print Spooler / UVC / USB Printer parsers ----------------
+$(BIN)/fuzz_ipp: fuzz_ipp.cpp $(NET)/ipp.cpp $(NET)/print_spooler.cpp \
+		$(KERNEL)/drivers/usb/uvc.cpp \
+		$(KERNEL)/drivers/usb/usb_printer.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- RDP X.224 / MCS / Fast-Path Input Server + Codec ---------------
+$(BIN)/fuzz_rdp: fuzz_rdp.cpp $(NET)/rdp_proto.cpp $(NET)/rdp_server.cpp \
+		$(KERNEL)/security/session_switch.cpp $(FS)/pkg_index.cpp \
+		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha1.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- Signed ELF64 .kpatch Bundle + LivePatch + KCFI -----------------
+$(BIN)/fuzz_kpatch: fuzz_kpatch.cpp $(KERNEL)/core/livepatch_elf.cpp \
+		$(KERNEL)/core/livepatch.cpp $(KERNEL)/security/kcfi.cpp \
+		$(CRYPTO)/ed25519.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha512.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- /dev/kvm-Style VMM + VMX/SVM + EPT/NPT -------------------------
+$(BIN)/fuzz_vmm: fuzz_vmm.cpp $(KERNEL)/virt/vmm_device.cpp \
+		$(KERNEL)/virt/vmx_svm.cpp $(KERNEL)/virt/ept_npt.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- SDHCI v3/v4 ADMA2 / CSD / Block Adapter ------------------------
+$(BIN)/fuzz_sdhci: fuzz_sdhci.cpp $(KERNEL)/drivers/storage/sdhci.cpp \
+		$(KERNEL)/drivers/storage/sdhci_blk.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
+
+# --- USB4/Thunderbolt Connection Mgr + DROM + PCIe NHI ---------------
+$(BIN)/fuzz_usb4: fuzz_usb4.cpp $(KERNEL)/drivers/usb/usb4.cpp \
+		$(KERNEL)/drivers/usb/usb4_pci.cpp \
+		$(KERNEL)/drivers/storage/sdhci.cpp \
+		$(KERNEL)/drivers/storage/sdhci_blk.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
 # run-pe seeds the corpus first (see seeds/gen_pe_seeds.py) so the

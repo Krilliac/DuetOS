@@ -237,9 +237,15 @@ JsValue FsValidate(Interp& I, sp::Cap cap, const JsValue* args, duetos::u32 argc
 
     // Symlink-TOCTOU re-check: re-confirm `canon` is STILL within `roots`
     // immediately before the fs syscall, closing the validate→execute window.
-    // GAP: FAT32 has no symlinks so string containment is sufficient here; real
-    // symlink resolution must be re-enforced by the fs layer AFTER path
-    // resolution on symlink-capable backends — revisit when ext4 write lands.
+    // String containment is COMPLETE here, not an approximation: ExecFsWrite /
+    // ExecFsRead call the FAT32 driver directly (Fat32Volume(0) +
+    // Fat32*AtPath / Fat32LookupPath), never the VFS, and FAT32 has no
+    // symlinks, hard links or reparse points, so the canonical string IS the
+    // resolved object. Canonicalize already refuses trailing '.'/' ' aliases
+    // and IsWithin compares case-sensitively (FAT case-folding can only make
+    // it deny, never escape). Invariant for future edits: if these executors
+    // are ever routed through the VFS or a symlink-capable backend (ext4),
+    // containment must be re-checked on the RESOLVED path inside the fs layer.
     char recheck[512];
     if (!sp::CanonicalizeAndContain(canon, b->roots, recheck, sizeof(recheck)))
     {
@@ -267,7 +273,8 @@ Result<JsValue> MFsRead(Interp& I, const JsValue&, const JsValue* a, duetos::u32
 {
     return FsValidate(I, sp::Cap::FsRead, a, n, static_cast<PrivBind*>(c));
 }
-// proc.spawn(path[, args]): validate the target against the exec roots, audit,
+// proc.spawn(path[, args]): validate the target against the exec roots,
+// validate/package bounded `args` into a structured `PrivExecArgv`, audit,
 // then — on allow and with a spawn executor registered — load+spawn the image
 // with caps derived from the armed scope (child <= broker; see priv_exec.cpp).
 // Returns { ok:true, pid } | { ok:false, error }. With no executor (self-test /
@@ -281,40 +288,117 @@ Result<JsValue> MProcSpawn(Interp& I, const JsValue&, const JsValue* a, duetos::
     const duetos::u32 plen = (n > 0) ? ValueToChars(a[0], path, sizeof(path) - 1) : 0;
     path[plen] = '\0'; // ValueToChars does not NUL-terminate.
 
+    // Validate optional argv array up front (fail closed on non-array,
+    // > kMaxPrivArgv, oversize arg, embedded NUL/control, or shell metachar).
+    PrivExecArgv packaged{};
+    packaged.valid = true;
+    const char* argvErr = nullptr;
+    if (n > 1 && a[1].type != JsType::Undefined && a[1].type != JsType::Null)
+    {
+        if (a[1].type != JsType::Object || a[1].as.obj == nullptr || !a[1].as.obj->isArray)
+        {
+            argvErr = "EINVAL: argv must be an array";
+            packaged.valid = false;
+        }
+        else
+        {
+            const JsObject* arr = a[1].as.obj;
+            if (arr->length > kMaxPrivArgv)
+            {
+                argvErr = "EINVAL: too many argv entries";
+                packaged.valid = false;
+            }
+            else
+            {
+                const char* rawPtrs[kMaxPrivArgv] = {};
+                duetos::u32 rawLens[kMaxPrivArgv] = {};
+                bool allStrings = true;
+                for (duetos::u32 i = 0u; i < arr->length; ++i)
+                {
+                    const JsValue& el =
+                        (arr->elems != nullptr && i < arr->elemsCap) ? arr->elems[i] : JsValue::Undefined();
+                    if (el.type != JsType::String || el.as.str == nullptr)
+                    {
+                        allStrings = false;
+                        argvErr = "EINVAL: argv entries must be strings";
+                        packaged.valid = false;
+                        break;
+                    }
+                    rawPtrs[i] = el.as.str->data;
+                    rawLens[i] = el.as.str->len;
+                }
+                if (allStrings)
+                {
+                    const PrivArgvStatus st = ValidateAndPackagePrivArgv(rawPtrs, rawLens, arr->length, &packaged);
+                    if (st != PrivArgvStatus::Ok)
+                    {
+                        switch (st)
+                        {
+                        case PrivArgvStatus::TooManyArgs:
+                            argvErr = "EINVAL: too many argv entries";
+                            break;
+                        case PrivArgvStatus::ArgTooLong:
+                            argvErr = "EINVAL: argv entry too long";
+                            break;
+                        case PrivArgvStatus::ControlOrNulRejected:
+                            argvErr = "EINVAL: argv contains whitespace, control, non-ASCII, or NUL byte";
+                            break;
+                        case PrivArgvStatus::ShellMetaRejected:
+                            argvErr = "EINVAL: argv contains disallowed shell metacharacter";
+                            break;
+                        default:
+                            argvErr = "EINVAL: invalid argv";
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     char canon[512];
     const sp::PrivRequest req{sp::Cap::ProcSpawn, (n > 0) ? path : nullptr, 0, nullptr};
     const sp::Verdict v = sp::ValidateRequest(*b->tab, b->roots, req, canon, sizeof(canon));
+    const bool allow = v.ok && packaged.valid;
 
-    // Audit the canonical target (path only — never argv contents), with a real
-    // ISO-8601 timestamp. `iso` outlives the synchronous AuditAppend.
+    // Audit the canonical target and validated argc (never raw argv contents),
+    // with a real ISO-8601 timestamp. `iso` outlives the synchronous AuditAppend.
     char iso[24];
     FormatIso8601(iso, sizeof(iso));
-    char summ[560];
+    char summ[584];
     duetos::u32 so = 0;
     for (const char* p = "path="; *p != '\0'; ++p)
         summ[so++] = *p;
-    for (const char* p = v.ok ? canon : path; *p != '\0' && so + 1 < sizeof(summ); ++p)
+    for (const char* p = v.ok ? canon : path; *p != '\0' && so + 16 < sizeof(summ); ++p)
         summ[so++] = *p;
+    for (const char* p = ",argc="; *p != '\0' && so + 4 < sizeof(summ); ++p)
+        summ[so++] = *p;
+    if (packaged.argc >= 10u && so + 2 < sizeof(summ))
+        summ[so++] = static_cast<char>('0' + (packaged.argc / 10u) % 10u);
+    if (so + 1 < sizeof(summ))
+        summ[so++] = static_cast<char>('0' + (packaged.argc % 10u));
     summ[so] = '\0';
-    Audit(b, iso, sp::Cap::ProcSpawn, summ, v.ok);
+    Audit(b, iso, sp::Cap::ProcSpawn, summ, allow);
 
     if (!v.ok)
         return MakeResult(I, false, v.error); // denied: NEVER execute.
+    if (!packaged.valid)
+        return MakeResult(I, false, argvErr != nullptr ? argvErr : "EINVAL: invalid argv");
     if (b->spawnExec == nullptr)
         return MakeResult(I, v.ok, v.error); // no executor: validate+audit only.
 
     // Symlink-TOCTOU re-check (symmetry with FsValidate): re-confirm `canon` is
     // STILL contained immediately before the spawn, closing the validate->execute
-    // window, and hand the re-validated path to the executor. GAP: FAT32 has no
-    // symlinks so containment is string-stable here; a symlink-capable exec
-    // backend (ext4) must re-enforce scope in the fs layer after path resolution.
+    // window, and hand the re-validated path to the executor.
     char recheck[512];
     if (!sp::CanonicalizeAndContain(canon, b->roots, recheck, sizeof(recheck)))
         return MakeResult(I, false, "EPERM: spawn containment re-check failed");
 
-    // argv is validated/audited as a count only; the executor drops it (GAP:
-    // the spawn ABI carries no argv vector yet — see priv_exec.cpp).
-    const duetos::i64 pid = b->spawnExec(recheck, nullptr, 0, b->tab->scope, b->execCtx);
+    const char* argvPtrs[kMaxPrivArgv] = {};
+    for (duetos::u32 i = 0u; i < packaged.argc; ++i)
+        argvPtrs[i] = packaged.args[i];
+    const duetos::i64 pid =
+        b->spawnExec(recheck, packaged.argc > 0u ? argvPtrs : nullptr, packaged.argc, b->tab->scope, b->execCtx);
     if (pid < 0)
         return MakeResult(I, false, "EIO: spawn failed");
     JsObject* o = ObjNew(I.arena, false);
@@ -322,6 +406,7 @@ Result<JsValue> MProcSpawn(Interp& I, const JsValue&, const JsValue* a, duetos::
         return JsValue::Undefined();
     ObjSet(o, I.arena, "ok", 2, JsValue::Bool(true));
     ObjSet(o, I.arena, "pid", 3, JsValue::Int(pid));
+    ObjSet(o, I.arena, "argc", 4, JsValue::Int(static_cast<duetos::i64>(packaged.argc)));
     return JsValue::Obj(o);
 }
 

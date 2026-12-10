@@ -15,6 +15,8 @@
  *   internal::ComputeLfnChecksum — FAT32 SFN-checksum (spec §7.2)
  *   internal::WalkDirChain       — full cluster-chain iterator with LFN stitching
  *   internal::WalkRootIntoSnapshot — fill Volume::root_entries[] cache
+ *   internal::Fat32SlotGeneration* — per-volume directory-slot generations
+ *                                    (DirEntry::slot_pos / slot_gen)
  *
  * Plus the two public dir-shaped APIs:
  *
@@ -28,6 +30,8 @@
 #include "fs/fat32.h"
 
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_internal.h"
+#include "fs/object_generation.h"
 #include "log/klog.h"
 
 namespace duetos::fs::fat32
@@ -37,6 +41,78 @@ using namespace internal;
 
 namespace internal
 {
+
+namespace
+{
+
+// Directory-slot generations of one volume slot: `base` for every slot never
+// mutated since mount (0 = not seeded yet), `map` for the others. Read and
+// mutated only under the volume's Fat32VolumeGuard (or the mount + slot guard
+// on reset).
+struct SlotGenTable
+{
+    u64 base;
+    ObjectGenerationMap map;
+};
+
+constinit SlotGenTable g_slot_gens[kMaxVolumes] = {};
+
+SlotGenTable& SlotTableFor(const Volume& v)
+{
+    return g_slot_gens[VolumeSlotIndex(&v) % kMaxVolumes];
+}
+
+void SeedSlotTable(SlotGenTable& t)
+{
+    if (t.base == 0)
+        t.base = NextObjectGeneration();
+}
+
+} // namespace
+
+u64 Fat32SlotGeneration(const Volume& v, u64 slot_pos)
+{
+    if (slot_pos == 0)
+        return 0;
+    SlotGenTable& t = SlotTableFor(v);
+    SeedSlotTable(t);
+    return t.map.Get(slot_pos, t.base);
+}
+
+u64 Fat32SlotGenerationBump(const Volume& v, u64 slot_pos)
+{
+    if (slot_pos == 0)
+        return 0;
+    SlotGenTable& t = SlotTableFor(v);
+    SeedSlotTable(t);
+    const u64 gen = NextObjectGeneration();
+    if (!t.map.Set(slot_pos, gen))
+    {
+        // Cannot record the slot: retire every identity on the volume. The
+        // new base is past every generation issued so far, so no cached
+        // identity (any slot, any mount) can match a live slot again.
+        t.base = gen;
+        t.map.Reset();
+        KLOG_WARN("fs/fat32", "slot generation table full: retired every cached file identity on the volume");
+    }
+    return gen;
+}
+
+void Fat32SlotGenerationReset(const Volume* v, bool unmount)
+{
+    if (v == nullptr)
+        return;
+    // Forwards / orphans name slots of the old mount. On unmount, orphan
+    // chains nobody references any more are freed first (their last holder
+    // went away since the last reap point). A chain still referenced at
+    // unmount (an unlinked file still open) is not freed: its holder may
+    // still be reading it; like a crash, it is left as lost clusters for
+    // fsck.
+    internal_write::Fat32TrackResetVolume(*v, unmount);
+    SlotGenTable& t = SlotTableFor(*v);
+    t.map.Clear();
+    t.base = 0;
+}
 
 // Populate `out` with "NAME.EXT\0" given an 11-byte FAT 8.3 name.
 // `name` is caller-owned; `out` must be at least 13 bytes. Trailing
@@ -175,10 +251,11 @@ u8 ComputeLfnChecksum(const u8* sfn11)
 // completion (end-of-dir or EOC), false on I/O error. A visitor
 // returning false also ends the walk (still not an error).
 //
-// Reuses g_scratch for cluster data; the visitor MUST copy any
+// Reuses `VolumeScratch(&v)` for cluster data; the visitor MUST copy any
 // DirEntry fields it wants to keep before returning.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx)
 {
+    u8* const scratch = VolumeScratch(&v);
     // LFN accumulator. FAT32 spec allows up to 20 LFN fragments ×
     // 13 UTF-16 chars = 260 chars; we truncate to DirEntry::name's
     // 128-byte budget at copy-out time.
@@ -208,7 +285,7 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
         const u32 bytes = v.sectors_per_cluster * v.bytes_per_sector;
         for (u32 off = 0; off + 32 <= bytes; off += 32)
         {
-            const u8* e = g_scratch + off;
+            const u8* e = scratch + off;
             if (e[0] == 0x00)
                 return true; // end of dir
             if (e[0] == 0xE5)
@@ -299,21 +376,15 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
             pending_checksum_consistent = true;
             VZero(pending_long, sizeof(pending_long));
 
+            // Slot identity: absolute position of this SFN record.
+            const u64 cluster_lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
+            decoded.slot_pos = Fat32SlotPosition(v, cluster_lba + off / v.bytes_per_sector, off % v.bytes_per_sector);
+            decoded.slot_gen = Fat32SlotGeneration(v, decoded.slot_pos);
+
             if (!visit(decoded, ctx))
                 return true;
         }
         cluster = ReadFatEntry(v, cluster);
-    }
-    if (step == kMaxDirChainSteps)
-    {
-        // Bound exhausted without reaching a natural EOC. This is
-        // either a directory bigger than v0 supports (~64 clusters
-        // × cluster bytes) or a circular cluster chain — both are
-        // corruption signals worth surfacing. The caller still
-        // sees the entries we DID walk; it just won't know the
-        // tail is missing without this WARN.
-        KLOG_WARN_V("fs/fat32", "WalkDirChain hit step bound; possible cluster-chain corruption",
-                    static_cast<u64>(first_cluster));
     }
     return true;
 }
@@ -347,6 +418,7 @@ u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32
 {
     if (v == nullptr || out == nullptr || cap == 0)
         return 0;
+    Fat32VolumeGuard guard(v);
     struct Ctx
     {
         DirEntry* out;

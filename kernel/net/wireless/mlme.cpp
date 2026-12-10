@@ -1,12 +1,17 @@
 #include "net/wireless/mlme.h"
 
 #include "core/panic.h"
-#include "log/klog.h"
 #include "crypto/pbkdf2.h"
+#include "crypto/wipe.h"
+#include "log/klog.h"
 #include "net/wireless/wifi_diag.h"
 #include "sched/sched.h"
 #include "time/tick.h"
+#include "util/random.h"
 #include "util/result_check.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "time/cyclic.h"
+#endif
 
 namespace duetos::net::wireless
 {
@@ -14,10 +19,26 @@ namespace duetos::net::wireless
 namespace
 {
 
+u16 ReadLe16(const u8* buf, u32 off)
+{
+    return static_cast<u16>(static_cast<u16>(buf[off]) | (static_cast<u16>(buf[off + 1u]) << 8u));
+}
+
 void WriteLe16(u8* buf, u32 off, u16 v)
 {
     buf[off] = static_cast<u8>(v & 0xFFu);
     buf[off + 1] = static_cast<u8>((v >> 8) & 0xFFu);
+}
+
+u32 BoundedStrLen(const char* s, u32 max_len)
+{
+    u32 n = 0;
+    if (s != nullptr)
+    {
+        while (n < max_len && s[n] != '\0')
+            ++n;
+    }
+    return n;
 }
 
 void CopyBytes(u8* dst, const u8* src, u32 n)
@@ -67,9 +88,46 @@ bool BeaconMatchesSsid(const BeaconParsed& b, const char* ssid, u8 ssid_len)
 
 } // namespace
 
+bool MlmeRsnIeCapabilities(const u8* ie, u32 ie_len, u16* out_caps)
+{
+    if (out_caps == nullptr)
+        return false;
+    *out_caps = 0;
+    if (ie == nullptr || ie_len < 2u || ie[0] != kIeRsn)
+        return false;
+    const u32 body_len = ie[1];
+    if (2u + body_len > ie_len)
+        return false;
+    const u8* p = ie + 2u;
+    // Version(2) + group cipher(4) + pairwise count(2).
+    u32 off = 8u;
+    if (off > body_len)
+        return false;
+    const u32 pair_cnt = ReadLe16(p, 6u);
+    if (pair_cnt > (body_len - off) / 4u)
+        return false;
+    off += pair_cnt * 4u;
+    if (off + 2u > body_len)
+        return false;
+    const u32 akm_cnt = ReadLe16(p, off);
+    off += 2u;
+    if (akm_cnt > (body_len - off) / 4u)
+        return false;
+    off += akm_cnt * 4u;
+    if (off + 2u > body_len)
+        return false;
+    *out_caps = ReadLe16(p, off);
+    return true;
+}
+
 u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
 {
-    if (out == nullptr || cap < 22)
+    return MlmeBuildPskRsnIe(EapolAkmSuite::Psk, out, cap, false);
+}
+
+u32 MlmeBuildPskRsnIe(EapolAkmSuite akm, u8* out, u32 cap, bool mfp_capable)
+{
+    if (out == nullptr || cap < 22 || (akm != EapolAkmSuite::Psk && akm != EapolAkmSuite::PskSha256))
         return 0;
     u32 o = 0;
     out[o++] = kIeRsn;
@@ -89,17 +147,969 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
     out[o++] = 0x0F;
     out[o++] = 0xAC;
     out[o++] = kCipherCcmp128;
-    // AKM count = 1, PSK.
+    // AKM count = 1: exactly the AKM chosen for this association.
     out[o++] = 0x01;
     out[o++] = 0x00;
     out[o++] = 0x00;
     out[o++] = 0x0F;
     out[o++] = 0xAC;
-    out[o++] = kAkmPsk;
-    // RSN capabilities = 0.
-    out[o++] = 0x00;
-    out[o++] = 0x00;
+    out[o++] = (akm == EapolAkmSuite::PskSha256) ? kAkmPskSha256 : kAkmPsk;
+    // RSN capabilities: MFPC iff this STA can verify protected management
+    // frames (IEEE 802.11w: PMF is optional with WPA2-PSK, negotiated when
+    // both sides set MFPC). MFPR stays 0: the STA does not demand PMF of the
+    // AP, it only offers it (an AP with MFPR=1 then gets the PMF it needs).
+    const u16 caps = mfp_capable ? kRsnCapMfpc : static_cast<u16>(0u);
+    WriteLe16(out, o, caps);
+    o += 2u;
     return o;
+}
+
+::duetos::core::Result<EapolAkmSuite> MlmeSelectRsnAkm(const BeaconParsed& bss, bool driver_verifies_mgmt_protection,
+                                                       bool require_wpa3)
+{
+    if (!bss.rsn_present)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    const bool offers_sae = BeaconOffersAkm(bss, kAkmSae);
+    const bool mfp_required = (bss.rsn_capabilities & kRsnCapMfpr) != 0u;
+    // PMF is negotiated iff both sides advertise MFPC (an AP's MFPR=1 implies
+    // it is capable) and this STA's driver can verify protected frames.
+    const bool mfp_negotiated =
+        driver_verifies_mgmt_protection && (bss.rsn_capabilities & (kRsnCapMfpc | kRsnCapMfpr)) != 0u;
+    // SAE whenever both sides can do it: with a PMF-verifying driver a BSS
+    // that lists SAE is never joined with PSK, whatever else it lists.
+    if (offers_sae && driver_verifies_mgmt_protection)
+        return EapolAkmSuite::Sae;
+    // SAE mandates PMF. A driver that cannot verify protected management
+    // frames cannot do SAE; the caller asked for nothing less.
+    if (require_wpa3)
+        return ::duetos::core::Err{offers_sae ? ::duetos::core::ErrorCode::Unsupported
+                                              : ::duetos::core::ErrorCode::PermissionDenied};
+    // WPA2-PSK (plain, or a WPA3 transition-mode BSS on a driver without
+    // SAE). An AP that requires MFP (MFPR=1) is joined only when PMF can be
+    // negotiated, i.e. by a PMF-capable driver (which advertises MFPC=1).
+    if (mfp_required && !mfp_negotiated)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    // PSK-SHA256 (00-0F-AC:6) is used only together with PMF: it is the PSK
+    // AKM of 802.11w (Wi-Fi Alliance PMF / WPA3 transition practice), and an
+    // association without MFP falls back to 00-0F-AC:2. With PMF it is
+    // preferred when offered (SHA-256 KDF, AES-CMAC MIC).
+    if (mfp_negotiated && BeaconOffersAkm(bss, kAkmPskSha256))
+        return EapolAkmSuite::PskSha256;
+    if (BeaconOffersAkm(bss, kAkmPsk))
+        return EapolAkmSuite::Psk;
+    // SAE-only BSS on this driver, AKM 6 without PMF, or no personal AKM.
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
+
+u32 MlmeBuildSaeRsnIe(const u8* pmkid_or_null, u8* out, u32 cap)
+{
+    const bool has_pmkid = (pmkid_or_null != nullptr);
+    const u32 body_len = has_pmkid ? 38u : 20u;
+    const u32 total_len = 2u + body_len;
+    if (out == nullptr || cap < total_len)
+        return 0u;
+
+    u32 o = 0;
+    out[o++] = kIeRsn;
+    out[o++] = static_cast<u8>(body_len);
+    // Version 1.
+    out[o++] = 0x01;
+    out[o++] = 0x00;
+    // Group cipher: CCMP-128 (00-0F-AC:4).
+    out[o++] = 0x00;
+    out[o++] = 0x0F;
+    out[o++] = 0xAC;
+    out[o++] = kCipherCcmp128;
+    // Pairwise cipher count = 1, CCMP-128.
+    out[o++] = 0x01;
+    out[o++] = 0x00;
+    out[o++] = 0x00;
+    out[o++] = 0x0F;
+    out[o++] = 0xAC;
+    out[o++] = kCipherCcmp128;
+    // AKM count = 1, SAE (00-0F-AC:8).
+    out[o++] = 0x01;
+    out[o++] = 0x00;
+    out[o++] = 0x00;
+    out[o++] = 0x0F;
+    out[o++] = 0xAC;
+    out[o++] = kAkmSae;
+    // RSN capabilities: MFPR | MFPC (PMF mandatory for WPA3-SAE).
+    const u16 rsn_caps = static_cast<u16>(kRsnCapMfpr | kRsnCapMfpc);
+    WriteLe16(out, o, rsn_caps);
+    o += 2u;
+    if (has_pmkid)
+    {
+        // PMKID count = 1 + 16-byte PMKID.
+        WriteLe16(out, o, 1u);
+        o += 2u;
+        CopyBytes(out + o, pmkid_or_null, kSaePmkidBytes);
+        o += kSaePmkidBytes;
+    }
+    return o;
+}
+
+::duetos::core::Result<u32> MlmeBuildAuthSaeCommitFrame(SaeContext& sae, const u8 sta_mac[6], const u8 ap_mac[6],
+                                                        u8* out, u32 cap, const u8* rand_be32, const u8* mask_be32)
+{
+    if (sta_mac == nullptr || ap_mac == nullptr || out == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (cap < kFrameMacHeaderBytes + kSaeCommitMinBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+
+    const u32 hdr_len = BuildMgmtMacHeader(static_cast<u8>(MgmtSubtype::Authentication), ap_mac, sta_mac, ap_mac, out);
+    u32 body_len = 0;
+    auto br = SaeBuildCommit(sae, rand_be32, mask_be32, out + hdr_len, cap - hdr_len, &body_len);
+    if (!br.has_value())
+        return ::duetos::core::Err{br.error()};
+    diag::RecordOk(diag::Layer::Mlme, "sae-commit-build", hdr_len + body_len, static_cast<u64>(sae.method), 0);
+    return hdr_len + body_len;
+}
+
+::duetos::core::Result<u32> MlmeBuildAuthSaeConfirmFrame(SaeContext& sae, const u8 sta_mac[6], const u8 ap_mac[6],
+                                                         u8* out, u32 cap)
+{
+    if (sta_mac == nullptr || ap_mac == nullptr || out == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (cap < kFrameMacHeaderBytes + kSaeConfirmFrameBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+
+    const u32 hdr_len = BuildMgmtMacHeader(static_cast<u8>(MgmtSubtype::Authentication), ap_mac, sta_mac, ap_mac, out);
+    u32 body_len = 0;
+    auto br = SaeBuildConfirm(sae, out + hdr_len, cap - hdr_len, &body_len);
+    if (!br.has_value())
+        return ::duetos::core::Err{br.error()};
+    diag::RecordOk(diag::Layer::Mlme, "sae-confirm-build", hdr_len + body_len, sae.send_confirm, 0);
+    return hdr_len + body_len;
+}
+
+::duetos::core::Result<void> MlmeParseAuthSaeFrame(const u8* frame, u32 frame_len, MlmeParsedSaeAuth* out)
+{
+    if (frame == nullptr || out == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    *out = {};
+    if (frame_len < kFrameMacHeaderBytes + kSaeAuthHdrBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Truncated};
+
+    const u16 fc = ReadLe16(frame, 0u);
+    if (FcType(fc) != FrameType::Management || FcSubtype(fc) != static_cast<u8>(MgmtSubtype::Authentication))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    CopyBytes(out->da, frame + 4u, 6u);
+    CopyBytes(out->sa, frame + 10u, 6u);
+    CopyBytes(out->bssid, frame + 16u, 6u);
+
+    const u8* body = frame + kFrameMacHeaderBytes;
+    const u32 body_len = frame_len - kFrameMacHeaderBytes;
+    const u16 alg = ReadLe16(body, 0u);
+    const u16 seq = ReadLe16(body, 2u);
+    const u16 status = ReadLe16(body, 4u);
+    if (alg != kSaeAuthAlgorithm)
+    {
+        *out = {};
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    }
+
+    out->status_code = status;
+    out->auth_body = body;
+    out->auth_body_len = body_len;
+
+    if (seq == kSaeAuthSeqCommit)
+    {
+        out->kind = MlmeSaeAuthKind::Commit;
+        auto dr = SaeDecodeCommit(body, body_len, &out->commit);
+        if (!dr.has_value())
+        {
+            *out = {};
+            return dr;
+        }
+        return ::duetos::core::Result<void>{};
+    }
+    if (seq == kSaeAuthSeqConfirm)
+    {
+        out->kind = MlmeSaeAuthKind::Confirm;
+        auto dr = SaeDecodeConfirm(body, body_len, &out->confirm);
+        if (!dr.has_value())
+        {
+            *out = {};
+            return dr;
+        }
+        return ::duetos::core::Result<void>{};
+    }
+
+    *out = {};
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+}
+
+// ---------------------------------------------------------------------------
+// MLME clock + timers (SAE t0, SA Query, association comeback)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr u64 kMlmeMsPerTick = 10;
+#if defined(DUETOS_HOST_TEST)
+constinit u64 (*g_mlme_clock_override)() = nullptr;
+#else
+static_assert(1000u / time::TickHz() == kMlmeMsPerTick, "MLME clock assumes a 10 ms tick");
+// Written only under the MLME lock (MlmeEnsureTimerService).
+constinit time::CyclicId g_mlme_timer_cyclic = time::kInvalidCyclicId;
+#endif
+
+::duetos::core::Result<void> SendMgmt(WirelessDevice* wdev, const u8* frame, u32 len)
+{
+    if (wdev->ops.SendMgmtFrame == nullptr)
+        return ::duetos::core::Result<void>{};
+    return wdev->ops.SendMgmtFrame(wdev, frame, len, wdev->connected_channel);
+}
+
+void FailAttempt(WirelessDevice* wdev, bool preserve_failure_diag)
+{
+    WirelessWipeSecurityState(wdev, preserve_failure_diag);
+    WirelessSetState(wdev, WirelessOpState::Failed);
+}
+
+bool BytesEqual(const u8* a, const u8* b, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+        if (a[i] != b[i])
+            return false;
+    return true;
+}
+
+void SaeT0Disarm(WirelessDevice* wdev)
+{
+    wdev->sae_t0_armed = false;
+    wdev->sae_t0_deadline_ms = 0;
+}
+
+// Arm (or re-arm) t0 after we sent a Commit/Confirm, but only while the SAE
+// exchange is still waiting for the peer: a driver may deliver the peer's
+// reply synchronously inside SendMgmtFrame and complete the exchange.
+void SaeT0RearmIfWaiting(WirelessDevice* wdev, u64 now_ms)
+{
+    if (wdev->sae_active && wdev->op_state == WirelessOpState::Authenticating &&
+        (wdev->sae.state == SaeState::Committed || wdev->sae.state == SaeState::Confirmed))
+    {
+        wdev->sae_t0_armed = true;
+        wdev->sae_t0_deadline_ms = now_ms + kMlmeSaeRetransPeriodMs;
+        return;
+    }
+    SaeT0Disarm(wdev);
+}
+
+// Re-send our existing Commit (same scalar/element/token).
+::duetos::core::Result<void> SaeRetransmitCommit(WirelessDevice* wdev)
+{
+    u8 buf[kMlmeSaeAuthFrameMaxBytes];
+    const u32 hdr = BuildMgmtMacHeader(static_cast<u8>(MgmtSubtype::Authentication), wdev->connected_bssid, wdev->mac,
+                                       wdev->connected_bssid, buf);
+    u32 body = 0;
+    auto rb = SaeRebuildCommit(wdev->sae, buf + hdr, static_cast<u32>(sizeof(buf)) - hdr, &body);
+    if (!rb.has_value())
+        return rb;
+    return SendMgmt(wdev, buf, hdr + body);
+}
+
+// Send a Confirm (in Confirmed, SaeBuildConfirm increments send-confirm).
+::duetos::core::Result<void> SaeSendConfirm(WirelessDevice* wdev)
+{
+    u8 buf[kFrameMacHeaderBytes + kSaeConfirmFrameBytes + 16u];
+    auto cb =
+        MlmeBuildAuthSaeConfirmFrame(wdev->sae, wdev->mac, wdev->connected_bssid, buf, static_cast<u32>(sizeof(buf)));
+    if (!cb.has_value())
+        return ::duetos::core::Err{cb.error()};
+    return SendMgmt(wdev, buf, cb.value());
+}
+
+// Build and send the SAE Association Request (SAE RSN IE). On failure the
+// attempt is ended (Failed, security state wiped) and the error returned.
+::duetos::core::Result<void> SendSaeAssocRequest(WirelessDevice* wdev)
+{
+    const u8 kDefaultRates[8] = {0x82, 0x84, 0x8B, 0x96, 0, 0, 0, 0};
+    u8 assoc_buf[kMlmeAssocReqFrameMaxBytes];
+    auto ar = MlmeBuildAssocReqFrame(wdev->mac, wdev->connected_bssid, wdev->connected_ssid, wdev->connected_ssid_len,
+                                     kDefaultRates, 4u, wdev->active_rsn_ie, wdev->active_rsn_ie_len, assoc_buf,
+                                     static_cast<u32>(sizeof(assoc_buf)));
+    if (!ar.has_value())
+    {
+        FailAttempt(wdev, false);
+        return ::duetos::core::Err{ar.error()};
+    }
+
+    if (wdev->ops.SendMgmtFrame != nullptr)
+    {
+        auto sr = wdev->ops.SendMgmtFrame(wdev, assoc_buf, ar.value(), wdev->connected_channel);
+        if (!sr.has_value())
+        {
+            FailAttempt(wdev, /*preserve_failure_diag=*/true);
+            return sr;
+        }
+    }
+    else if (wdev->ops.Associate != nullptr)
+    {
+        WirelessAssocRequest as{};
+        CopyBytes(as.bssid, wdev->connected_bssid, 6u);
+        as.ssid_len = wdev->connected_ssid_len;
+        for (u8 i = 0; i < wdev->connected_ssid_len; ++i)
+            as.ssid[i] = wdev->connected_ssid[i];
+        as.ssid[wdev->connected_ssid_len] = '\0';
+        as.channel = wdev->connected_channel;
+        CopyBytes(as.rsn_ie, wdev->active_rsn_ie, wdev->active_rsn_ie_len);
+        as.rsn_ie_len = wdev->active_rsn_ie_len;
+        as.timeout_ms = 1000u;
+        auto sr = wdev->ops.Associate(wdev, as);
+        if (!sr.has_value())
+        {
+            FailAttempt(wdev, /*preserve_failure_diag=*/true);
+            return sr;
+        }
+    }
+    return ::duetos::core::Result<void>{};
+}
+
+// Walk the Association Response IEs (after cap/status/AID) for a Timeout
+// Interval element of type "association comeback". Bounds-checked; false on
+// a malformed IE list or when the element is absent.
+bool ParseAssocComebackMs(const u8* ies, u32 len, u64* out_ms)
+{
+    u32 off = 0;
+    while (off + 2u <= len)
+    {
+        const u8 id = ies[off];
+        const u32 ie_len = ies[off + 1u];
+        if (off + 2u + ie_len > len)
+            return false;
+        const u8* body = ies + off + 2u;
+        if (id == kIeTimeoutInterval && ie_len == kIeTimeoutIntervalLen && body[0] == kTimeoutIntervalAssocComeback)
+        {
+            const u64 tu = static_cast<u64>(body[1]) | (static_cast<u64>(body[2]) << 8u) |
+                           (static_cast<u64>(body[3]) << 16u) | (static_cast<u64>(body[4]) << 24u);
+            *out_ms = MlmeTuToMsCeil(tu);
+            return true;
+        }
+        off += 2u + ie_len;
+    }
+    return false;
+}
+
+void SaQueryClear(WirelessDevice* wdev)
+{
+    wdev->sa_query_active = false;
+    wdev->sa_query_start_ms = 0;
+    wdev->sa_query_retry_ms = 0;
+    for (u32 i = 0; i < kWdevSaQueryMaxTransIds; ++i)
+        wdev->sa_query_trans_ids[i] = 0;
+    wdev->sa_query_trans_count = 0;
+}
+
+// Send one protected SA Query Request with a fresh random transaction
+// identifier and schedule the next retry. A send failure is only recorded:
+// the procedure's maximum timeout still decides the association's fate.
+void SaQuerySendRequest(WirelessDevice* wdev, u64 now_ms)
+{
+    wdev->sa_query_retry_ms = now_ms + kMlmeSaQueryRetryTimeoutMs;
+    if (wdev->sa_query_trans_count >= kWdevSaQueryMaxTransIds)
+        return;
+    u8 id_bytes[2] = {};
+    ::duetos::core::RandomFillBytes(id_bytes, sizeof(id_bytes));
+    const u16 trans_id = static_cast<u16>(static_cast<u16>(id_bytes[0]) | (static_cast<u16>(id_bytes[1]) << 8u));
+    wdev->sa_query_trans_ids[wdev->sa_query_trans_count++] = trans_id;
+
+    u8 buf[kMlmeSaQueryFrameBytes];
+    auto fb = MlmeBuildSaQueryFrame(wdev->mac, wdev->connected_bssid, kSaQueryActionRequest, trans_id, buf,
+                                    static_cast<u32>(sizeof(buf)));
+    ::duetos::core::Result<void> sr = ::duetos::core::Result<void>{};
+    if (fb.has_value())
+        sr = SendMgmt(wdev, buf, fb.value());
+    else
+        sr = ::duetos::core::Err{fb.error()};
+    if (!sr.has_value())
+    {
+        diag::RecordErr(diag::Layer::Mlme, "sa-query-tx-err", static_cast<u32>(sr.error()), wdev->sa_query_trans_count,
+                        0, wdev->wdev_id);
+        return;
+    }
+    diag::RecordOk(diag::Layer::Mlme, "sa-query-req-tx", trans_id, wdev->sa_query_trans_count, wdev->wdev_id);
+}
+
+void SaQueryStart(WirelessDevice* wdev, u64 now_ms)
+{
+    if (wdev->sa_query_active)
+        return; // one procedure at a time; its timeout already decides
+    SaQueryClear(wdev);
+    wdev->sa_query_active = true;
+    wdev->sa_query_start_ms = now_ms;
+    ++wdev->sa_query_started;
+    KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                "unprotected deauth/disassoc reason 6/7 with PMF: starting SA Query");
+    SaQuerySendRequest(wdev, now_ms);
+}
+
+void SaeT0Expired(WirelessDevice* wdev, u64 now_ms)
+{
+    SaeT0Disarm(wdev);
+    if (!wdev->sae_active || wdev->op_state != WirelessOpState::Authenticating ||
+        (wdev->sae.state != SaeState::Committed && wdev->sae.state != SaeState::Confirmed))
+        return;
+    if (wdev->sae_sync >= kMlmeSaeMaxSync)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "SAE retransmissions exhausted");
+        diag::RecordErr(diag::Layer::Mlme, "sae-t0-sync-exhausted",
+                        static_cast<u32>(::duetos::core::ErrorCode::Timeout), wdev->sae_sync,
+                        static_cast<u64>(wdev->sae.state), wdev->wdev_id);
+        FailAttempt(wdev, false);
+        return;
+    }
+    ++wdev->sae_sync;
+    ++wdev->sae_retransmits;
+    const bool committed = wdev->sae.state == SaeState::Committed;
+    auto r = committed ? SaeRetransmitCommit(wdev) : SaeSendConfirm(wdev);
+    if (!r.has_value())
+    {
+        diag::RecordErr(diag::Layer::Mlme, "sae-t0-retx-err", static_cast<u32>(r.error()), wdev->sae_sync,
+                        committed ? 1u : 2u, wdev->wdev_id);
+        FailAttempt(wdev, /*preserve_failure_diag=*/true);
+        return;
+    }
+    diag::RecordOk(diag::Layer::Mlme, "sae-t0-retx", wdev->sae_sync, committed ? 1u : 2u, wdev->wdev_id);
+    SaeT0RearmIfWaiting(wdev, now_ms);
+}
+
+void AssocComebackExpired(WirelessDevice* wdev)
+{
+    wdev->assoc_comeback_pending = false;
+    wdev->assoc_comeback_deadline_ms = 0;
+    if (!wdev->sae_active || wdev->op_state != WirelessOpState::Associating || wdev->sae.state != SaeState::Accepted)
+        return;
+    diag::RecordOk(diag::Layer::Mlme, "assoc-comeback-retx", wdev->assoc_comeback_count, 0, wdev->wdev_id);
+    (void)SendSaeAssocRequest(wdev);
+}
+
+void SaQueryService(WirelessDevice* wdev, u64 now_ms)
+{
+    if (!wdev->pmf_active || wdev->op_state != WirelessOpState::Connected)
+    {
+        SaQueryClear(wdev);
+        return;
+    }
+    if (now_ms - wdev->sa_query_start_ms >= kMlmeSaQueryMaxTimeoutMs)
+    {
+        ++wdev->sa_query_timeouts;
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                    "SA Query timed out: association no longer valid");
+        diag::RecordErr(diag::Layer::Mlme, "sa-query-timeout", static_cast<u32>(::duetos::core::ErrorCode::Timeout),
+                        wdev->sa_query_trans_count, wdev->sa_query_timeouts, wdev->wdev_id);
+        SaQueryClear(wdev);
+        (void)MlmeDisconnect(wdev, kReasonAuthExpired);
+        return;
+    }
+    if (now_ms >= wdev->sa_query_retry_ms)
+        SaQuerySendRequest(wdev, now_ms);
+}
+
+void ServiceTimersLocked(WirelessDevice* wdev, u64 now_ms)
+{
+    if (wdev->sae_t0_armed && now_ms >= wdev->sae_t0_deadline_ms)
+        SaeT0Expired(wdev, now_ms);
+    if (wdev->assoc_comeback_pending && now_ms >= wdev->assoc_comeback_deadline_ms)
+        AssocComebackExpired(wdev);
+    if (wdev->sa_query_active)
+        SaQueryService(wdev, now_ms);
+}
+
+#if !defined(DUETOS_HOST_TEST)
+// Low-level cyclic (kthread context, every tick). Never blocks on the MLME
+// lock: a busy lock just defers the service to the next tick.
+void MlmeTimerCyclic(void*)
+{
+    if (!WirelessMlmeTryLock())
+        return;
+    const u64 now_ms = MlmeNowMs();
+    const u32 n = WirelessDeviceCount();
+    for (u32 i = 0; i < n; ++i)
+    {
+        WirelessDevice* w = WirelessDeviceAt(i);
+        if (w != nullptr)
+            ServiceTimersLocked(w, now_ms);
+    }
+    WirelessMlmeUnlock();
+}
+#endif
+
+} // namespace
+
+u64 MlmeNowMs()
+{
+#if defined(DUETOS_HOST_TEST)
+    if (g_mlme_clock_override != nullptr)
+        return g_mlme_clock_override();
+#endif
+    return time::TickCount() * kMlmeMsPerTick;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void MlmeSetClockForTest(u64 (*now_ms)())
+{
+    g_mlme_clock_override = now_ms;
+}
+#endif
+
+void MlmeServiceTimers(WirelessDevice* wdev, u64 now_ms)
+{
+    if (wdev == nullptr)
+        return;
+    WirelessMlmeLockGuard mlme_guard;
+    ServiceTimersLocked(wdev, now_ms);
+}
+
+bool MlmeEnsureTimerService()
+{
+#if defined(DUETOS_HOST_TEST)
+    return true;
+#else
+    WirelessMlmeLockGuard mlme_guard;
+    if (g_mlme_timer_cyclic != time::kInvalidCyclicId)
+        return true;
+    g_mlme_timer_cyclic = time::CyclicRegister(time::CyclicLevel::Low, 1u, &MlmeTimerCyclic, nullptr, "wifi-mlme");
+    return g_mlme_timer_cyclic != time::kInvalidCyclicId;
+#endif
+}
+
+::duetos::core::Result<u32> MlmeBuildSaQueryFrame(const u8 sta_mac[6], const u8 ap_mac[6], u8 action, u16 trans_id,
+                                                  u8* out, u32 cap)
+{
+    if (sta_mac == nullptr || ap_mac == nullptr || out == nullptr ||
+        (action != kSaQueryActionRequest && action != kSaQueryActionResponse))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (cap < kMlmeSaQueryFrameBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+    u32 o = BuildMgmtMacHeader(static_cast<u8>(MgmtSubtype::Action), ap_mac, sta_mac, ap_mac, out);
+    WriteLe16(out, 0u, static_cast<u16>(ReadLe16(out, 0u) | kFcProtected));
+    out[o++] = kActionCategorySaQuery;
+    out[o++] = action;
+    WriteLe16(out, o, trans_id);
+    o += 2u;
+    return o;
+}
+
+::duetos::core::Result<void> MlmeHandleMgmtFrame(WirelessDevice* wdev, const WirelessFrameRx& f)
+{
+    if (wdev == nullptr || f.frame == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (f.frame_len < kFrameMacHeaderBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    const u16 fc = ReadLe16(f.frame, 0u);
+    if (FcType(fc) != FrameType::Management)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    const MgmtSubtype subtype = static_cast<MgmtSubtype>(FcSubtype(fc));
+    const u8* da = f.frame + 4u;
+    const u8* sa = f.frame + 10u;
+    const u8* bssid = f.frame + 16u;
+
+    // IEEE 802.11-2020 12.2.8 / 11.13: a robust management frame is only
+    // protected if its CCMP/GCMP (or BIP) check passed. FC.Protected is just a
+    // header bit anyone can set, so a "protected" Deauth / Disassoc / Action
+    // frame the driver did not validate is forged (or undecryptable) and is
+    // dropped before it can tear the association down or answer an SA Query.
+    const bool robust =
+        subtype == MgmtSubtype::Deauthentication || subtype == MgmtSubtype::Disassoc || subtype == MgmtSubtype::Action;
+    if (robust && (fc & kFcProtected) != 0u && !f.protection_verified)
+    {
+        ++wdev->unverified_protected_mgmt_drops;
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                    "protected robust mgmt frame without verified protection dropped");
+        diag::RecordErr(diag::Layer::Mlme, "mgmt-protected-unverified-drop",
+                        static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied), static_cast<u64>(subtype),
+                        wdev->unverified_protected_mgmt_drops, wdev->wdev_id);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+    }
+
+    if (subtype == MgmtSubtype::Deauthentication || subtype == MgmtSubtype::Disassoc)
+    {
+        if (wdev->op_state != WirelessOpState::Idle && wdev->op_state != WirelessOpState::Down &&
+            MacEqual(bssid, wdev->connected_bssid))
+        {
+            // IEEE 802.11w: once keys are installed with PMF negotiated, an
+            // unprotected Deauth/Disassoc is unauthenticated and must not tear
+            // the association down. Reason 6/7 (the AP claims it lost our
+            // state) starts the SA Query procedure (IEEE 802.11-2020 11.13):
+            // only a protected SA Query Response keeps the association.
+            // A frame reaching here with FC.Protected set had
+            // WirelessFrameRx::protection_verified (checked above), and PMF is
+            // only ever active on a driver that sets it from real decrypt / MIC
+            // evidence (WirelessDeviceOps::verifies_mgmt_protection). GAP: no
+            // in-tree hardware driver delivers management frames to this stack
+            // yet, so none declares the capability; only the software mock AP
+            // device does.
+            if (wdev->pmf_active && (fc & kFcProtected) == 0u)
+            {
+                ++wdev->unprotected_mgmt_drops;
+                KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                            "unprotected deauth/disassoc dropped (PMF active)");
+                diag::RecordErr(diag::Layer::Mlme, "mgmt-deauth-unprot-drop",
+                                static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied),
+                                static_cast<u64>(subtype), wdev->unprotected_mgmt_drops, wdev->wdev_id);
+                const u16 reason =
+                    (f.frame_len >= kFrameMacHeaderBytes + 2u) ? ReadLe16(f.frame, kFrameMacHeaderBytes) : 0u;
+                if ((reason == kReasonClass2FromNonAuth || reason == kReasonClass3FromNonAssoc) &&
+                    wdev->op_state == WirelessOpState::Connected && MacEqual(da, wdev->mac))
+                    SaQueryStart(wdev, MlmeNowMs());
+                return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+            }
+            KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                        "deauth/disassoc received — wiping security state");
+            diag::RecordOk(diag::Layer::Mlme, "mgmt-deauth-rx", static_cast<u64>(subtype), 0, wdev->wdev_id);
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Idle);
+        }
+        return ::duetos::core::Result<void>{};
+    }
+
+    if (subtype == MgmtSubtype::Action)
+    {
+        if (f.frame_len < kFrameMacHeaderBytes + 1u)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        if (f.frame[kFrameMacHeaderBytes] != kActionCategorySaQuery)
+            return ::duetos::core::Result<void>{}; // other categories are not handled by the MLME
+        if (f.frame_len < kMlmeSaQueryFrameBytes)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        if (wdev->op_state == WirelessOpState::Idle || wdev->op_state == WirelessOpState::Down ||
+            !MacEqual(da, wdev->mac) || !MacEqual(sa, wdev->connected_bssid) || !MacEqual(bssid, wdev->connected_bssid))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        if (!wdev->pmf_active)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState}; // SA Query needs PMF
+        if ((fc & kFcProtected) == 0u)
+        {
+            // Robust Action frame without protection: unauthenticated.
+            ++wdev->unprotected_mgmt_drops;
+            diag::RecordErr(diag::Layer::Mlme, "sa-query-unprot-drop",
+                            static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied),
+                            f.frame[kFrameMacHeaderBytes + 1u], wdev->unprotected_mgmt_drops, wdev->wdev_id);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        }
+        const u8 action = f.frame[kFrameMacHeaderBytes + 1u];
+        const u16 trans_id = ReadLe16(f.frame, kFrameMacHeaderBytes + 2u);
+        if (action == kSaQueryActionRequest)
+        {
+            if (wdev->op_state != WirelessOpState::Connected)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+            u8 resp[kMlmeSaQueryFrameBytes];
+            auto rb = MlmeBuildSaQueryFrame(wdev->mac, wdev->connected_bssid, kSaQueryActionResponse, trans_id, resp,
+                                            static_cast<u32>(sizeof(resp)));
+            if (!rb.has_value())
+                return ::duetos::core::Err{rb.error()};
+            diag::RecordOk(diag::Layer::Mlme, "sa-query-resp-tx", trans_id, 0, wdev->wdev_id);
+            return SendMgmt(wdev, resp, rb.value());
+        }
+        if (action == kSaQueryActionResponse)
+        {
+            if (wdev->sa_query_active)
+            {
+                for (u32 i = 0; i < wdev->sa_query_trans_count; ++i)
+                {
+                    if (wdev->sa_query_trans_ids[i] != trans_id)
+                        continue;
+                    ++wdev->sa_query_confirmed;
+                    KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                                "SA Query answered: association kept");
+                    diag::RecordOk(diag::Layer::Mlme, "sa-query-confirmed", trans_id, wdev->sa_query_trans_count,
+                                   wdev->wdev_id);
+                    SaQueryClear(wdev);
+                    return ::duetos::core::Result<void>{};
+                }
+            }
+            diag::RecordErr(diag::Layer::Mlme, "sa-query-resp-discard",
+                            static_cast<u32>(::duetos::core::ErrorCode::Corrupt), trans_id,
+                            wdev->sa_query_active ? 1u : 0u, wdev->wdev_id);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    }
+
+    if (subtype == MgmtSubtype::Authentication)
+    {
+        if (f.frame_len < kFrameMacHeaderBytes + kSaeAuthHdrBytes)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+        const u16 auth_algo = ReadLe16(f.frame, kFrameMacHeaderBytes);
+        if (auth_algo == 0u)
+        {
+            // Open System Authentication response (WPA2-PSK / Open path).
+            return ::duetos::core::Result<void>{};
+        }
+        if (auth_algo != kSaeAuthAlgorithm)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+        if (!wdev->sae_active)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+        if (!MacEqual(da, wdev->mac) || !MacEqual(sa, wdev->connected_bssid) || !MacEqual(bssid, wdev->connected_bssid))
+        {
+            diag::RecordErr(diag::Layer::Mlme, "sae-addr-mismatch",
+                            static_cast<u32>(::duetos::core::ErrorCode::Corrupt), f.frame_len, 0, wdev->wdev_id);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
+
+        // Invalid frames below are discarded rather than fatal; the SAE
+        // retransmission timer t0 (MlmeServiceTimers) re-sends our last
+        // message and fails the attempt once Sync exceeds dot11RSNASAESync.
+        MlmeParsedSaeAuth parsed{};
+        auto pr = MlmeParseAuthSaeFrame(f.frame, f.frame_len, &parsed);
+        if (!pr.has_value())
+        {
+            // Unauthenticated malformed/invalid Commit or Confirm (bad scalar,
+            // off-curve element, truncated, unknown status): silently discard,
+            // keeping the SAE instance and op_state as they were.
+            diag::RecordErr(diag::Layer::Mlme, "sae-parse-discard", static_cast<u32>(pr.error()), f.frame_len, 0,
+                            wdev->wdev_id);
+            return pr;
+        }
+
+        if (wdev->op_state != WirelessOpState::Authenticating)
+        {
+            // Reject replayed SAE Confirm frames arriving after SAE already completed.
+            if (parsed.kind == MlmeSaeAuthKind::Confirm && wdev->sae.peer_confirm_seen &&
+                parsed.confirm.send_confirm <= wdev->sae.peer_rc && parsed.confirm.send_confirm != 0xFFFFu)
+            {
+                diag::RecordErr(diag::Layer::Mlme, "sae-confirm-replay",
+                                static_cast<u32>(::duetos::core::ErrorCode::Corrupt), parsed.confirm.send_confirm,
+                                wdev->sae.peer_rc, wdev->wdev_id);
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+            }
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
+
+        if (parsed.kind == MlmeSaeAuthKind::Commit && wdev->sae.state == SaeState::Confirmed &&
+            wdev->sae.peer_commit_seen && !parsed.commit.is_anti_clogging_request &&
+            BytesEqual(parsed.commit.scalar, wdev->sae.peer_scalar, kSaeScalarBytes) &&
+            BytesEqual(parsed.commit.element.x, wdev->sae.peer_element.x, kSaeFieldBytes) &&
+            BytesEqual(parsed.commit.element.y, wdev->sae.peer_element.y, kSaeFieldBytes))
+        {
+            // IEEE 802.11-2020 12.4.8.6.5: the peer repeated its Commit (it
+            // lost ours or our Confirm). Re-send Commit and Confirm, bump Sync.
+            if (wdev->sae_sync >= kMlmeSaeMaxSync)
+            {
+                diag::RecordErr(diag::Layer::Mlme, "sae-commit-dup-sync-cap",
+                                static_cast<u32>(::duetos::core::ErrorCode::Timeout), wdev->sae_sync, 0, wdev->wdev_id);
+                FailAttempt(wdev, false);
+                return ::duetos::core::Err{::duetos::core::ErrorCode::Timeout};
+            }
+            ++wdev->sae_sync;
+            ++wdev->sae_retransmits;
+            auto cr = SaeRetransmitCommit(wdev);
+            if (cr.has_value())
+                cr = SaeSendConfirm(wdev);
+            if (!cr.has_value())
+            {
+                FailAttempt(wdev, /*preserve_failure_diag=*/true);
+                return cr;
+            }
+            diag::RecordOk(diag::Layer::Mlme, "sae-commit-dup-resend", wdev->sae_sync, wdev->sae.send_confirm,
+                           wdev->wdev_id);
+            SaeT0RearmIfWaiting(wdev, MlmeNowMs());
+            return ::duetos::core::Result<void>{};
+        }
+
+        if (parsed.kind == MlmeSaeAuthKind::Commit)
+        {
+            SaeCommitAction action = SaeCommitAction::None;
+            auto cr = SaeProcessCommit(wdev->sae, parsed.auth_body, parsed.auth_body_len, &action);
+            if (!cr.has_value())
+            {
+                if (cr.error() == ::duetos::core::ErrorCode::Overflow)
+                {
+                    // Anti-clogging retry cap reached: a local decision to stop
+                    // the token ping-pong, so the attempt ends here.
+                    WirelessWipeSecurityState(wdev);
+                    WirelessSetState(wdev, WirelessOpState::Failed);
+                    diag::RecordErr(diag::Layer::Mlme, "sae-clog-retry-cap", static_cast<u32>(cr.error()), 0, 0,
+                                    wdev->wdev_id);
+                    return cr;
+                }
+                // Invalid, reflected or wrong-state Commit: silently discard
+                // (IEEE 802.11-2020 12.4.8.6). SaeProcessCommit leaves the
+                // protocol instance unchanged on every such failure.
+                diag::RecordErr(diag::Layer::Mlme, "sae-commit-discard", static_cast<u32>(cr.error()), 0, 0,
+                                wdev->wdev_id);
+                return cr;
+            }
+
+            if (action == SaeCommitAction::RetryWithToken)
+            {
+                u8 retry_buf[kMlmeSaeAuthFrameMaxBytes];
+                auto rb = MlmeBuildAuthSaeCommitFrame(wdev->sae, wdev->mac, wdev->connected_bssid, retry_buf,
+                                                      static_cast<u32>(sizeof(retry_buf)));
+                if (!rb.has_value())
+                {
+                    WirelessWipeSecurityState(wdev);
+                    WirelessSetState(wdev, WirelessOpState::Failed);
+                    return ::duetos::core::Err{rb.error()};
+                }
+                if (wdev->ops.SendMgmtFrame != nullptr)
+                {
+                    auto sr = wdev->ops.SendMgmtFrame(wdev, retry_buf, rb.value(), wdev->connected_channel);
+                    if (!sr.has_value())
+                    {
+                        WirelessWipeSecurityState(wdev, /*preserve_failure_diag=*/true);
+                        WirelessSetState(wdev, WirelessOpState::Failed);
+                        return sr;
+                    }
+                }
+                SaeT0RearmIfWaiting(wdev, MlmeNowMs());
+                return ::duetos::core::Result<void>{};
+            }
+
+            if (action == SaeCommitAction::SendConfirm)
+            {
+                u8 confirm_buf[kFrameMacHeaderBytes + kSaeConfirmFrameBytes + 16u];
+                auto cb = MlmeBuildAuthSaeConfirmFrame(wdev->sae, wdev->mac, wdev->connected_bssid, confirm_buf,
+                                                       static_cast<u32>(sizeof(confirm_buf)));
+                if (!cb.has_value())
+                {
+                    WirelessWipeSecurityState(wdev);
+                    WirelessSetState(wdev, WirelessOpState::Failed);
+                    return ::duetos::core::Err{cb.error()};
+                }
+                if (wdev->ops.SendMgmtFrame != nullptr)
+                {
+                    auto sr = wdev->ops.SendMgmtFrame(wdev, confirm_buf, cb.value(), wdev->connected_channel);
+                    if (!sr.has_value())
+                    {
+                        WirelessWipeSecurityState(wdev, /*preserve_failure_diag=*/true);
+                        WirelessSetState(wdev, WirelessOpState::Failed);
+                        return sr;
+                    }
+                }
+                SaeT0RearmIfWaiting(wdev, MlmeNowMs());
+            }
+            return ::duetos::core::Result<void>{};
+        }
+
+        // Incoming AP SAE Confirm -> verify Confirm MAC -> SaeState::Accepted -> send AssocReq.
+        auto vr = SaeProcessConfirm(wdev->sae, parsed.auth_body, parsed.auth_body_len);
+        if (!vr.has_value() || wdev->sae.state != SaeState::Accepted)
+        {
+            // Bad Confirm MAC, replayed send-confirm, or Confirm before keys:
+            // silently discard (IEEE 802.11-2020 12.4.8.6.5/6). The Confirm is
+            // unauthenticated until its MAC verifies, so it cannot end the
+            // exchange; SaeProcessConfirm only bumps its failure counter.
+            diag::RecordErr(diag::Layer::Mlme, "sae-confirm-discard",
+                            static_cast<u32>(vr.has_value() ? ::duetos::core::ErrorCode::BadState : vr.error()), 0, 0,
+                            wdev->wdev_id);
+            return vr.has_value() ? ::duetos::core::Err{::duetos::core::ErrorCode::BadState} : vr;
+        }
+
+        EapolPmkHandoff handoff{};
+        duetos::crypto::ScopeWipe wipe_handoff{&handoff, sizeof(handoff)};
+        auto hr = SaeExportEapolHandoff(wdev->sae, &handoff);
+        if (!hr.has_value() || !handoff.valid)
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return hr.has_value() ? ::duetos::core::Err{::duetos::core::ErrorCode::BadState} : hr;
+        }
+
+        if (handoff.pmkid_valid)
+        {
+            CopyBytes(wdev->sae_pmkid, handoff.pmkid, kSaePmkidBytes);
+            wdev->sae_pmkid_valid = true;
+        }
+        wdev->active_akm = EapolAkmSuite::Sae;
+        wdev->active_rsn_ie_len = MlmeBuildSaeRsnIe(wdev->sae_pmkid_valid ? wdev->sae_pmkid : nullptr,
+                                                    wdev->active_rsn_ie, static_cast<u32>(sizeof(wdev->active_rsn_ie)));
+        if (wdev->active_rsn_ie_len == 0u)
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BufferTooSmall};
+        }
+
+        SaeT0Disarm(wdev);
+        WirelessSetState(wdev, WirelessOpState::Associating);
+        return SendSaeAssocRequest(wdev);
+    }
+
+    if (subtype == MgmtSubtype::AssocResponse)
+    {
+        if (f.frame_len < kFrameMacHeaderBytes + 6u)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+        // AssocResp body: u16 cap_info, u16 status_code, u16 aid.
+        const u16 status = ReadLe16(f.frame, kFrameMacHeaderBytes + 2u);
+        if (!wdev->sae_active)
+        {
+            if (status != kStatusSuccess)
+                return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+            return ::duetos::core::Result<void>{};
+        }
+
+        if (wdev->op_state != WirelessOpState::Associating || wdev->sae.state != SaeState::Accepted)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        if (!MacEqual(da, wdev->mac) || !MacEqual(sa, wdev->connected_bssid) || !MacEqual(bssid, wdev->connected_bssid))
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        if (status == kStatusAssocRejectedTemporarily)
+        {
+            // Association comeback (IEEE 802.11-2020 9.4.2.48 Timeout Interval
+            // type 3): re-send the Association Request after the advertised
+            // time, a bounded number of times. A missing/malformed element,
+            // an excessive comeback time or too many deferrals end the attempt.
+            u64 comeback_ms = 0;
+            if (wdev->assoc_comeback_count < kMlmeAssocComebackMaxCount &&
+                ParseAssocComebackMs(f.frame + kFrameMacHeaderBytes + 6u, f.frame_len - (kFrameMacHeaderBytes + 6u),
+                                     &comeback_ms) &&
+                comeback_ms <= kMlmeAssocComebackMaxMs)
+            {
+                ++wdev->assoc_comeback_count;
+                wdev->assoc_comeback_pending = true;
+                wdev->assoc_comeback_deadline_ms = MlmeNowMs() + comeback_ms;
+                diag::RecordOk(diag::Layer::Mlme, "sae-assoc-comeback", comeback_ms, wdev->assoc_comeback_count,
+                               wdev->wdev_id);
+                return ::duetos::core::Result<void>{};
+            }
+        }
+        if (status != kStatusSuccess)
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            diag::RecordErr(diag::Layer::Mlme, "sae-assoc-denied",
+                            static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied), status, 0, wdev->wdev_id);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        }
+        wdev->assoc_comeback_pending = false;
+        wdev->assoc_comeback_deadline_ms = 0;
+
+        EapolPmkHandoff handoff{};
+        duetos::crypto::ScopeWipe wipe_handoff{&handoff, sizeof(handoff)};
+        auto hr = SaeExportEapolHandoff(wdev->sae, &handoff);
+        if (!hr.has_value() || !handoff.valid)
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return hr.has_value() ? ::duetos::core::Err{::duetos::core::ErrorCode::BadState} : hr;
+        }
+
+        FourWayInit(wdev->fw, handoff.pmk, wdev->mac, wdev->connected_bssid, handoff.use_kdf_sha256,
+                    handoff.use_aes_cmac_mic);
+        if (handoff.pmkid_valid)
+            FourWaySetExpectedPmkid(wdev->fw, handoff.pmkid);
+        if (!FourWaySetExpectedApIes(wdev->fw, wdev->bss_rsn_ie, wdev->bss_rsn_ie_len, wdev->bss_rsnxe,
+                                     wdev->bss_rsnxe_len))
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
+        WirelessSetState(wdev, WirelessOpState::Handshaking);
+        diag::RecordOk(diag::Layer::Mlme, "sae-4way-init", handoff.key_descriptor_version,
+                       handoff.pmkid_valid ? 1u : 0u, wdev->wdev_id);
+        return ::duetos::core::Result<void>{};
+    }
+
+    return ::duetos::core::Result<void>{};
 }
 
 ::duetos::core::Result<u32> MlmeBuildAuthOpenFrame(const u8 sta_mac[6], const u8 ap_mac[6], u8* out, u32 cap)
@@ -242,21 +1252,47 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
         KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "Connect: invalid wdev or ssid_len");
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
+    WirelessMlmeLockGuard mlme_guard;
+    if (!MlmeEnsureTimerService())
+    {
+        // Without the timer service SAE is not retransmitted and an SA Query
+        // never times out (the association is then kept, as before 11.13).
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                    "connect: MLME timer service unavailable (cyclic registration refused)");
+        diag::RecordErr(diag::Layer::Mlme, "mlme-timer-unavailable",
+                        static_cast<u32>(::duetos::core::ErrorCode::BadState), 0, 0, wdev->wdev_id);
+    }
     KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect starting", "ssid", req.ssid);
     diag::RecordOk(diag::Layer::Mlme, "connect-start", req.ssid_len, req.desired_channel, wdev->wdev_id, req.ssid);
 
     // Pick a target BSS. When a passphrase is supplied, refuse Open
     // networks so an evil-twin AP broadcasting the same SSID without
-    // RSN/WPA cannot silently downgrade a PSK connection.
+    // RSN/WPA cannot silently downgrade a PSK connection. When
+    // `require_wpa3` is set, also refuse WPA/WPA2 downgrades.
     const bool want_psk = req.passphrase[0] != '\0';
+    if (req.require_wpa3 && !want_psk)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                    "connect: require_wpa3 set with empty passphrase");
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    }
+
     BeaconParsed* target = nullptr;
     bool saw_open_downgrade = false;
+    bool saw_wpa3_downgrade = false;
     for (u32 i = 0; i < wdev->scan_result_count; ++i)
     {
         if (!BeaconMatchesSsid(wdev->scan_results[i], req.ssid, req.ssid_len))
             continue;
         if (!MacIsZero(req.desired_bssid) && !MacEqual(wdev->scan_results[i].bssid, req.desired_bssid))
             continue;
+        // require_wpa3 needs a BSS whose RSN AKM list offers SAE (WPA3-only or
+        // transition mode); the label alone is not the AKM list.
+        if (req.require_wpa3 && !BeaconOffersAkm(wdev->scan_results[i], kAkmSae))
+        {
+            saw_wpa3_downgrade = true;
+            continue;
+        }
         if (want_psk && wdev->scan_results[i].security == WirelessSecurity::Open)
         {
             saw_open_downgrade = true;
@@ -267,6 +1303,15 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
     }
     if (target == nullptr)
     {
+        if (saw_wpa3_downgrade)
+        {
+            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                         "connect: refusing Open/WPA2 downgrade when require_wpa3 is set", "ssid", req.ssid);
+            diag::RecordErr(diag::Layer::Mlme, "connect-wpa3-downgrade",
+                            static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied), req.ssid_len, 0, 0,
+                            req.ssid);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        }
         if (saw_open_downgrade)
         {
             KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
@@ -283,11 +1328,134 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
     }
 
+    // Clear any stale key material before beginning a fresh association.
+    WirelessWipeSecurityState(wdev);
+    wdev->peer_mfpc = target->rsn_present && (target->rsn_capabilities & kRsnCapMfpc) != 0u;
+
+    // RSN BSS: pick the AKM from its full AKM list, as wpa_supplicant does
+    // (MlmeSelectRsnAkm). WPA3-SAE mandates PMF (the SAE RSN IE carries
+    // MFPR|MFPC); a driver that cannot verify protected management frames
+    // would drop the AP's genuine protected SA Query Response, so it never
+    // does SAE. It joins a transition-mode BSS (SAE + PSK, MFPR=0) with
+    // WPA2-PSK and MFP off instead, and is refused a WPA3-only one.
+    EapolAkmSuite rsn_akm = EapolAkmSuite::None;
+    if (target->rsn_present)
+    {
+        auto sel = MlmeSelectRsnAkm(*target, wdev->ops.verifies_mgmt_protection, req.require_wpa3);
+        if (!sel.has_value())
+        {
+            const bool sae_no_pmf = BeaconOffersAkm(*target, kAkmSae) && !wdev->ops.verifies_mgmt_protection;
+            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                         sae_no_pmf ? "connect: WPA3-only BSS needs PMF; this driver cannot verify protected "
+                                      "management frames"
+                                    : "connect: BSS offers no AKM this STA can use",
+                         "ssid", req.ssid);
+            diag::RecordErr(diag::Layer::Mlme, sae_no_pmf ? "connect-sae-no-pmf" : "connect-akm-unsupported",
+                            static_cast<u32>(sel.error()), req.ssid_len, target->rsn_capabilities,
+                            target->rsn_akm_count, req.ssid);
+            return ::duetos::core::Err{sel.error()};
+        }
+        rsn_akm = sel.value();
+        // Message 3 of the 4-way handshake must repeat these elements byte for
+        // byte; without a complete copy that check cannot be made.
+        if (target->rsn_ie_raw_len == 0u || target->rsn_ie_raw_overflow || target->rsnxe_raw_overflow)
+        {
+            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                         "connect: BSS RSN element/RSNXE not captured; cannot verify the 4-way handshake", "ssid",
+                         req.ssid);
+            diag::RecordErr(diag::Layer::Mlme, "connect-rsn-uncaptured",
+                            static_cast<u32>(::duetos::core::ErrorCode::Unsupported), target->rsn_ie_raw_len,
+                            target->rsn_ie_raw_overflow ? 1u : 0u, target->rsnxe_raw_overflow ? 1u : 0u, req.ssid);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        }
+        CopyBytes(wdev->bss_rsn_ie, target->rsn_ie_raw, target->rsn_ie_raw_len);
+        wdev->bss_rsn_ie_len = target->rsn_ie_raw_len;
+        CopyBytes(wdev->bss_rsnxe, target->rsnxe_raw, target->rsnxe_raw_len);
+        wdev->bss_rsnxe_len = target->rsnxe_raw_len;
+        diag::RecordOk(diag::Layer::Mlme, "connect-akm", static_cast<u64>(rsn_akm), target->rsn_capabilities,
+                       wdev->wdev_id, req.ssid);
+    }
+
+    // WPA3-SAE live path: Commit -> Confirm -> AssocReq (SAE RSN IE) -> AES-128-CMAC 4-way.
+    if (rsn_akm == EapolAkmSuite::Sae)
+    {
+        if (!want_psk)
+        {
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                        "connect: WPA3-SAE network requires non-empty passphrase");
+            diag::RecordErr(diag::Layer::Mlme, "connect-sae-no-pass",
+                            static_cast<u32>(::duetos::core::ErrorCode::InvalidArgument), 0, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        }
+
+        const u32 pass_len = BoundedStrLen(req.passphrase, static_cast<u32>(sizeof(req.passphrase) - 1u));
+        CopyBytes(wdev->connected_bssid, target->bssid, 6u);
+        wdev->connected_ssid_len = req.ssid_len;
+        for (u8 i = 0; i < req.ssid_len; ++i)
+            wdev->connected_ssid[i] = req.ssid[i];
+        wdev->connected_ssid[req.ssid_len] = '\0';
+        wdev->connected_security = WirelessSecurity::Wpa3;
+        wdev->connected_channel = (req.desired_channel != 0u) ? req.desired_channel : target->channel;
+        wdev->active_akm = EapolAkmSuite::Sae;
+
+        SaeConfig scfg{};
+        CopyBytes(scfg.own_mac, wdev->mac, 6u);
+        CopyBytes(scfg.peer_mac, target->bssid, 6u);
+        scfg.ssid = reinterpret_cast<const u8*>(req.ssid);
+        scfg.ssid_len = req.ssid_len;
+        scfg.password = reinterpret_cast<const u8*>(req.passphrase);
+        scfg.password_len = pass_len;
+        scfg.method = req.sae_method;
+
+        auto ir = SaeInit(wdev->sae, scfg);
+        if (!ir.has_value())
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return ir;
+        }
+        wdev->sae_active = true;
+        WirelessSetState(wdev, WirelessOpState::Authenticating);
+
+        u8 commit_buf[kMlmeSaeAuthFrameMaxBytes];
+        auto cb = MlmeBuildAuthSaeCommitFrame(wdev->sae, wdev->mac, target->bssid, commit_buf,
+                                              static_cast<u32>(sizeof(commit_buf)));
+        if (!cb.has_value())
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return ::duetos::core::Err{cb.error()};
+        }
+        if (wdev->ops.SendMgmtFrame != nullptr)
+        {
+            auto sr = wdev->ops.SendMgmtFrame(wdev, commit_buf, cb.value(), wdev->connected_channel);
+            if (!sr.has_value())
+            {
+                WirelessWipeSecurityState(wdev, /*preserve_failure_diag=*/true);
+                WirelessSetState(wdev, WirelessOpState::Failed);
+                return sr;
+            }
+        }
+        if (wdev->op_state == WirelessOpState::Failed)
+        {
+            WirelessWipeSecurityState(wdev, /*preserve_failure_diag=*/true);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
+        SaeT0RearmIfWaiting(wdev, MlmeNowMs());
+        diag::RecordOk(diag::Layer::Mlme, "connect-sae-handoff", static_cast<u64>(req.sae_method), 0, wdev->wdev_id);
+        return ::duetos::core::Result<void>{};
+    }
+
     // Derive PMK from passphrase + SSID.
-    u8 pmk[32];
+    u8 pmk[32] = {};
+    duetos::crypto::ScopeWipe wipe_pmk{pmk, sizeof(pmk)};
     bool psk_mode = false;
-    if (req.passphrase[0] != '\0' &&
-        (target->security == WirelessSecurity::Wpa2 || target->security == WirelessSecurity::Wpa))
+    // RSN BSS: the AKM MlmeSelectRsnAkm chose. No RSN element (WPA-1, or a
+    // hand-built scan entry): the legacy label decides, as before.
+    const bool rsn_psk = rsn_akm == EapolAkmSuite::Psk || rsn_akm == EapolAkmSuite::PskSha256;
+    const EapolAkmSuite psk_akm = (rsn_akm == EapolAkmSuite::PskSha256) ? EapolAkmSuite::PskSha256 : EapolAkmSuite::Psk;
+    if (want_psk && (rsn_psk || (!target->rsn_present && (target->security == WirelessSecurity::Wpa2 ||
+                                                          target->security == WirelessSecurity::Wpa))))
     {
         duetos::crypto::WpaPmkDerive(req.passphrase, req.ssid, req.ssid_len, pmk);
         psk_mode = true;
@@ -335,7 +1503,8 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
         as.ssid[req.ssid_len] = '\0';
         as.channel = target->channel;
         if (psk_mode)
-            as.rsn_ie_len = MlmeBuildDefaultRsnIe(as.rsn_ie, sizeof(as.rsn_ie));
+            as.rsn_ie_len =
+                MlmeBuildPskRsnIe(psk_akm, as.rsn_ie, sizeof(as.rsn_ie), wdev->ops.verifies_mgmt_protection);
         as.timeout_ms = 1000;
         auto r = wdev->ops.Associate(wdev, as);
         if (!r.has_value())
@@ -357,8 +1526,26 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
         for (u8 i = 0; i < req.ssid_len; ++i)
             wdev->connected_ssid[i] = req.ssid[i];
         wdev->connected_ssid[req.ssid_len] = '\0';
-        wdev->connected_security = target->security;
-        FourWayInit(wdev->fw, pmk, wdev->mac, target->bssid, /*sha256=*/false, /*aes_cmac=*/false);
+        // A transition-mode BSS carries the Wpa3 label but this association is
+        // WPA2-PSK; report what was negotiated.
+        wdev->connected_security = rsn_psk ? WirelessSecurity::Wpa2 : target->security;
+        wdev->connected_channel = target->channel;
+        wdev->active_akm = psk_akm;
+        wdev->active_rsn_ie_len =
+            MlmeBuildPskRsnIe(psk_akm, wdev->active_rsn_ie, static_cast<u32>(sizeof(wdev->active_rsn_ie)),
+                              wdev->ops.verifies_mgmt_protection);
+        // PSK-SHA256 (00-0F-AC:6) uses the SHA-256 KDF and AES-128-CMAC MIC.
+        const bool sha256_akm = psk_akm == EapolAkmSuite::PskSha256;
+        FourWayInit(wdev->fw, pmk, wdev->mac, target->bssid, sha256_akm, sha256_akm);
+        // Bind the beacon's RSN element / RSNXE (empty for a non-RSN BSS) so a
+        // message 3 that differs aborts the handshake.
+        if (!FourWaySetExpectedApIes(wdev->fw, wdev->bss_rsn_ie, wdev->bss_rsn_ie_len, wdev->bss_rsnxe,
+                                     wdev->bss_rsnxe_len))
+        {
+            WirelessWipeSecurityState(wdev);
+            WirelessSetState(wdev, WirelessOpState::Failed);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        }
         WirelessSetState(wdev, WirelessOpState::Handshaking);
         KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
                     "PSK mode — 4-way handshake context initialized");
@@ -372,6 +1559,8 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
             wdev->connected_ssid[i] = req.ssid[i];
         wdev->connected_ssid[req.ssid_len] = '\0';
         wdev->connected_security = WirelessSecurity::Open;
+        wdev->connected_channel = target->channel;
+        wdev->active_akm = EapolAkmSuite::None;
         KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "open network — connected", "ssid",
                      req.ssid);
     }
@@ -386,10 +1575,19 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
         KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "Disconnect: null wdev");
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
+    WirelessMlmeLockGuard mlme_guard;
     KLOG_INFO_AV(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "disconnecting; reason",
                  static_cast<u64>(reason));
     diag::RecordOk(diag::Layer::Mlme, "disconnect", reason, 0, wdev->wdev_id);
     WirelessSetState(wdev, WirelessOpState::Disconnecting);
+    WirelessWipeSecurityState(wdev);
+    for (u32 i = 0; i < 6u; ++i)
+        wdev->connected_bssid[i] = 0;
+    for (u32 i = 0; i < sizeof(wdev->connected_ssid); ++i)
+        wdev->connected_ssid[i] = '\0';
+    wdev->connected_ssid_len = 0;
+    wdev->connected_security = WirelessSecurity::Open;
+    wdev->connected_channel = 0;
     if (wdev->ops.Disconnect != nullptr)
     {
 #if defined(DUETOS_HOST_TEST)
@@ -452,8 +1650,32 @@ void MlmeSelfTest()
         KASSERT(r.has_value() && r.value() == 26, "net/wireless/mlme", "deauth frame bad length");
         KASSERT(buf[24] == kReasonDeauthLeaving && buf[25] == 0, "net/wireless/mlme", "deauth reason wrong");
     }
+
+    {
+        u8 sae_rsn[48] = {};
+        const u32 len_no_pmkid = MlmeBuildSaeRsnIe(nullptr, sae_rsn, static_cast<u32>(sizeof(sae_rsn)));
+        KASSERT(len_no_pmkid == 22u, "net/wireless/mlme", "SAE RSN IE (no PMKID) wrong length");
+        KASSERT(sae_rsn[0] == kIeRsn && sae_rsn[1] == 20u, "net/wireless/mlme", "SAE RSN IE header wrong");
+        KASSERT(sae_rsn[19] == kAkmSae, "net/wireless/mlme", "SAE RSN IE AKM != SAE");
+        KASSERT(ReadLe16(sae_rsn, 20u) == (kRsnCapMfpr | kRsnCapMfpc), "net/wireless/mlme",
+                "SAE RSN IE missing MFPR|MFPC");
+
+        const u8 pmkid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        const u32 len_pmkid = MlmeBuildSaeRsnIe(pmkid, sae_rsn, static_cast<u32>(sizeof(sae_rsn)));
+        KASSERT(len_pmkid == 40u, "net/wireless/mlme", "SAE RSN IE (with PMKID) wrong length");
+        KASSERT(sae_rsn[1] == 38u && ReadLe16(sae_rsn, 22u) == 1u && sae_rsn[24] == 1u && sae_rsn[39] == 16u,
+                "net/wireless/mlme", "SAE RSN IE PMKID payload wrong");
+        u16 caps = 0;
+        KASSERT(MlmeRsnIeCapabilities(sae_rsn, len_pmkid, &caps) && caps == (kRsnCapMfpr | kRsnCapMfpc),
+                "net/wireless/mlme", "RSN IE capability parse wrong");
+        KASSERT(!MlmeRsnIeCapabilities(sae_rsn, 21u, &caps) && caps == 0u, "net/wireless/mlme",
+                "truncated RSN IE capability parse accepted");
+        (void)len_no_pmkid;
+        (void)len_pmkid;
+        (void)caps;
+    }
     KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
-                "self-test OK (auth/assoc/deauth + RSN IE verified)");
+                "self-test OK (auth/assoc/deauth + WPA2/SAE RSN IE verified)");
 }
 
 } // namespace duetos::net::wireless

@@ -32,7 +32,7 @@ void Car25519(gf o)
 // Constant-time conditional swap of p and q when b == 1.
 void Sel25519(gf p, gf q, int b)
 {
-    i64 c = ~(static_cast<i64>(b) - 1);
+    const i64 c = static_cast<i64>(ConstTimeBarrierU64(~(static_cast<u64>(b) - 1ull)));
     for (int i = 0; i < 16; ++i)
     {
         i64 t = c & (p[i] ^ q[i]);
@@ -44,6 +44,8 @@ void Sel25519(gf p, gf q, int b)
 void Pack25519(u8* o, const gf n)
 {
     gf m, t;
+    ScopeWipe wipe_m{m, sizeof(m)};
+    ScopeWipe wipe_t{t, sizeof(t)};
     for (int i = 0; i < 16; ++i)
         t[i] = n[i];
     Car25519(t);
@@ -89,6 +91,7 @@ void Sub(gf o, const gf a, const gf b)
 void Mul(gf o, const gf a, const gf b)
 {
     i64 t[31];
+    ScopeWipe wipe_t{t, sizeof(t)};
     for (int i = 0; i < 31; ++i)
         t[i] = 0;
     for (int i = 0; i < 16; ++i)
@@ -110,6 +113,7 @@ void Sqr(gf o, const gf a)
 void Inv25519(gf o, const gf i)
 {
     gf c;
+    ScopeWipe wipe_c{c, sizeof(c)};
     for (int a = 0; a < 16; ++a)
         c[a] = i[a];
     for (int a = 253; a >= 0; --a)

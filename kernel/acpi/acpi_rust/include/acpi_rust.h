@@ -111,6 +111,18 @@ struct DuetosAcpiSratMemoryAffinity
     u8 _pad2[7];
 };
 
+struct DuetosAcpiEcdt
+{
+    u64 control_address;
+    u64 data_address;
+    u32 uid;
+    u8 control_space_id;
+    u8 data_space_id;
+    u8 gpe_bit;
+    u8 ok;
+    char ec_id[64];
+};
+
 extern "C"
 {
     /// Probe + parse an ACPI RSDP. v1 (20 bytes) and v2 (36 bytes)
@@ -142,6 +154,12 @@ extern "C"
     /// (entries are variable-length and chained by their `length`
     /// byte; caller advances the cursor).
     bool duetos_acpi_parse_srat_memory_affinity(const u8* buf, usize len, usize off, DuetosAcpiSratMemoryAffinity* out);
+
+    /// Decode an ECDT (Embedded Controller Boot Resources Table,
+    /// ACPI 6.5 §5.2.15). `buf` is the entire table including the
+    /// 36-byte ACPI SDT header. Validates signature, length,
+    /// checksum, and NUL-terminated EC_ID string.
+    bool duetos_acpi_parse_ecdt(const u8* buf, usize len, DuetosAcpiEcdt* out);
 }
 
 } // namespace duetos::acpi::rust

@@ -26,26 +26,39 @@
  *     compound (div.note#x), comma selector-lists. Specificity (a,b,c).
  *   - Structural pseudo-classes: :first-child, :last-child,
  *     :nth-child(N | even | odd | an+b).
- *   - Negation :not(simple) of a single simple selector.
+ *   - Negation :not(simple) of a single simple selector; matches-any :is(...)
+ *     (specificity of its most specific argument) and :where(...) (zero).
  *   - Attribute selectors: [attr], [attr="v"], [attr~="v"], [attr^="v"],
  *     [attr$="v"], [attr*="v"].
  *   - A practical ComputedStyle subset (see the struct below).
  *   - Value parsing: px, %, em/rem, named colors + #rgb/#rgba/#rrggbb/#rrggbbaa + rgb()/rgba().
  *   - Flexbox properties: display:flex/inline-flex, flex-direction, flex-wrap,
- *     flex-flow, justify-content, align-items, align-self, flex-grow,
- *     flex-shrink, flex-basis, flex shorthand, gap/row-gap/column-gap, and
- *     min/max width & height.
+ *     flex-flow, justify-content, align-items (incl. baseline), align-self,
+ *     align-content, order, flex-grow, flex-shrink, flex-basis, flex shorthand,
+ *     gap/row-gap/column-gap, and min/max width & height.
+ *   - Positioning, stacking, clipping & floats: position (static/relative/
+ *     absolute/fixed/sticky), top/right/bottom/left, z-index, overflow/
+ *     overflow-x/overflow-y (visible/hidden/clip/scroll/auto), float
+ *     (none/left/right), clear (none/left/right/both).
+ *   - Grid & Tables: display:grid/inline-grid/table/table-row-group/
+ *     table-header-group/table-footer-group/table-row/table-cell,
+ *     grid-template-columns/grid-template-rows (px, %, em/rem, fr, auto,
+ *     repeat(N, ...)), grid-column-start/end, grid-row-start/end,
+ *     grid-column/grid-row shorthands.
+ *   - Per-edge borders: border-{top,right,bottom,left}{,-width,-color,-style}.
  *   - A built-in User-Agent default stylesheet.
- *   - Cascade UA < author, specificity then source order, !important, inheritance.
+ *   - Cascade UA < author, specificity then source order, !important (UA
+ *     !important beats author !important; inline beats sheet), inheritance,
+ *     and the CSS-wide keywords inherit / initial / unset for every modelled
+ *     property. box-sizing: content-box | border-box.
  *
  * GAP (deliberately out of scope for this slice):
  *   - :hover and other dynamic/state pseudo-classes, ::before / ::after
  *     pseudo-elements.
  *   - The column combinator (||).
  *   - @media / @import / @font-face (parsed-past, not honored).
- *   - calc(), custom properties / var().
- *   - grid / floats / position; vh/vw units. We support px + % + em/rem +
- *     a practical keyword subset.
+ *   - calc(), custom properties / var(), vh/vw units. We support px + % +
+ *     em/rem + fr + a practical keyword subset.
  */
 
 #include "util/types.h"
@@ -101,6 +114,14 @@ enum class Display : u8
     Flex,
     InlineFlex,
     None,
+    Grid,
+    InlineGrid,
+    Table,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
 };
 
 enum class FlexDirection : u8
@@ -134,6 +155,7 @@ enum class AlignItems : u8
     FlexStart,
     FlexEnd,
     Center,
+    Baseline,
 };
 
 enum class AlignSelf : u8
@@ -143,6 +165,87 @@ enum class AlignSelf : u8
     FlexStart,
     FlexEnd,
     Center,
+    Baseline,
+};
+
+enum class AlignContent : u8
+{
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+};
+
+enum class Position : u8
+{
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+};
+
+enum class Overflow : u8
+{
+    Visible,
+    Hidden,
+    Clip,
+    Scroll,
+    Auto,
+};
+
+enum class FloatKind : u8
+{
+    None,
+    Left,
+    Right,
+};
+
+enum class ClearKind : u8
+{
+    None,
+    Left,
+    Right,
+    Both,
+};
+
+enum class GridTrackKind : u8
+{
+    Auto,
+    Px,
+    Percent,
+    Fr, // value scaled by kFlexFactorScale (1000 == 1fr)
+};
+
+struct GridTrack
+{
+    GridTrackKind kind = GridTrackKind::Auto;
+    i32 value = 0; // px, percent, or milli-fr (1000 == 1fr)
+};
+
+/// Upper bound on parsed grid tracks per axis (bounds repeat() expansion).
+inline constexpr u32 kMaxGridTracks = 64u;
+
+/// A CSS Grid line placement value (`grid-column-start`, `grid-column-end`,
+/// `grid-row-start`, `grid-row-end`): `auto`, a 1-based non-zero grid line
+/// index (positive from start, negative from end of explicit grid), or
+/// `span <positive-integer>`.
+enum class GridLineKind : u8
+{
+    Auto,
+    Line,
+    Span,
+};
+
+struct GridLine
+{
+    GridLineKind kind = GridLineKind::Auto;
+    i32 value = 0; // non-zero line index (Line) or positive track span count (Span)
+
+    static constexpr GridLine AutoVal() { return GridLine{GridLineKind::Auto, 0}; }
+    constexpr bool IsAuto() const { return kind == GridLineKind::Auto; }
 };
 
 /// Fixed-point scale for `flex-grow` and `flex-shrink` factors (1000 == 1.0).
@@ -157,6 +260,21 @@ inline constexpr u32 kMaxFlexFactor = 1000000u;
 inline constexpr bool IsFlexDisplay(Display d)
 {
     return d == Display::Flex || d == Display::InlineFlex;
+}
+
+inline constexpr bool IsGridDisplay(Display d)
+{
+    return d == Display::Grid || d == Display::InlineGrid;
+}
+
+inline constexpr bool IsTableDisplay(Display d)
+{
+    return d == Display::Table;
+}
+
+inline constexpr bool IsClippingOverflow(Overflow o)
+{
+    return o == Overflow::Hidden || o == Overflow::Clip || o == Overflow::Scroll || o == Overflow::Auto;
 }
 
 enum class FontWeight : u8
@@ -193,12 +311,14 @@ enum class BorderStyle : u8
 };
 
 /// Per-edge box metrics (margin / padding). Top/right/bottom/left.
+/// CSS initial value for margin and padding is 0px (not `auto`), so
+/// `margin-*: auto` is distinguishable from an unset margin.
 struct EdgeLengths
 {
-    Length top;
-    Length right;
-    Length bottom;
-    Length left;
+    Length top = Length::Px(0);
+    Length right = Length::Px(0);
+    Length bottom = Length::Px(0);
+    Length left = Length::Px(0);
 };
 
 /// A single resolved border edge: width (px), color, on/off style.
@@ -250,6 +370,40 @@ struct ComputedStyle
     Length flexBasis = Length::AutoVal();
     Length rowGap = Length::Px(0);
     Length columnGap = Length::Px(0);
+
+    // --- Wave 12 additions (all non-inherited, default-initialized) ---
+    i32 order = 0;
+    AlignContent alignContent = AlignContent::Stretch;
+    bool hasAlignContent = false;
+    Position position = Position::Static;
+    Length top = Length::AutoVal();
+    Length right = Length::AutoVal();
+    Length bottom = Length::AutoVal();
+    Length left = Length::AutoVal();
+    i32 zIndex = 0;
+    bool hasZIndex = false; // false == `z-index: auto`
+    Overflow overflowX = Overflow::Visible;
+    Overflow overflowY = Overflow::Visible;
+    FloatKind floatKind = FloatKind::None;
+    ClearKind clearKind = ClearKind::None;
+    const char* gridTemplateColumns = nullptr; // arena-owned validated track list
+    const char* gridTemplateRows = nullptr;    // arena-owned validated track list
+    Border borderTop{};
+    Border borderRight{};
+    Border borderBottom{};
+    Border borderLeft{};
+    bool hasPerEdgeBorder = false;
+
+    // --- Wave 25 additions (all non-inherited, default-initialized) ---
+    GridLine gridColumnStart = GridLine::AutoVal();
+    GridLine gridColumnEnd = GridLine::AutoVal();
+    GridLine gridRowStart = GridLine::AutoVal();
+    GridLine gridRowEnd = GridLine::AutoVal();
+
+    // `box-sizing: border-box` (non-inherited): width/height/min-*/max-* then
+    // name the border box, so layout deducts padding + border to get the
+    // content box. Default content-box.
+    bool boxSizingBorder = false;
 };
 
 // ---------------------------------------------------------------------
@@ -352,6 +506,13 @@ struct SimpleSelector
     // the element must NOT match. Chained via `notNext`.
     SimpleSelector* negations = nullptr;
     SimpleSelector* notNext = nullptr;
+    // :is(...) / :where(...) arguments. `isGroups` is a chain (via `notNext`)
+    // of holder selectors, one per :is()/:where() on this compound; each
+    // holder's `anyOf` chain (via `notNext`) is the OR-list of its arguments.
+    // The compound matches only if EVERY holder has at least one matching
+    // argument (two :is() on one compound AND together).
+    SimpleSelector* isGroups = nullptr;
+    SimpleSelector* anyOf = nullptr;
     // :has(...) arguments. Each entry is a relative/complex selector that
     // must match inside (or relative to) the element. Chained via `notNext`.
     SimpleSelector* hasSelectors = nullptr;
@@ -372,7 +533,7 @@ struct Declaration
 {
     const char* property = nullptr; // lowercased
     const char* value = nullptr;    // trimmed raw value
-    bool important = false;         // `!important` (best-effort; GAP)
+    bool important = false;         // `!important`: applied in the cascade's second pass (css.cpp)
     Declaration* next = nullptr;
 };
 
@@ -455,6 +616,16 @@ bool ParseLength(const char* s, Length& out);
 /// fixed-point milli-units scaled by `kFlexFactorScale` (1000 == 1.0),
 /// saturating at `kMaxFlexFactor`. Rejects negative values and trailing units.
 bool ParseFlexFactor(const char* s, u32& out);
+
+/// Parse a CSS `grid-template-columns` / `grid-template-rows` value supporting
+/// `none`, `auto`, `px`, `%`, `em`/`rem`, `<number>fr`, and `repeat(N, ...)`.
+/// Writes up to `cap` tracks into `out` and sets `countOut`. Returns true iff
+/// valid.
+bool ParseGridTrackList(const char* s, GridTrack* out, u32 cap, u32& countOut);
+
+/// Parse a CSS Grid line placement value (`auto`, `<non-zero-integer>`, or
+/// `span [<positive-integer>]`) into `out`. Returns true iff valid.
+bool ParseGridLine(const char* s, GridLine& out);
 
 /// Parse a single complex CSS selector (`sel`..`sel+len`) into an
 /// arena-allocated right-anchored `SimpleSelector` chain, or nullptr if

@@ -112,7 +112,7 @@ class LinuxFdResidualReceiptContractTests(unittest.TestCase):
 
     def test_regular_truncate_is_guarded_and_commits_shared_metadata(self) -> None:
         body = function_body(self.source["syscall_fs_mut.cpp"], r"i64\s+DoFtruncate")
-        ordered(self, body, "LinuxFdAcquire", "LinuxFdIoGuardEnter", "Fat32TruncateAtPath",
+        ordered(self, body, "LinuxFdAcquire", "LinuxFdIoGuardEnter", "Fat32TruncateAtSlot",
                 "LinuxFdCommitRegularMetadataAcquired", "LinuxFdIoGuardExit", "LinuxFdAcquiredRelease")
 
     def test_poll_and_directory_cursors_hold_receipts(self) -> None:

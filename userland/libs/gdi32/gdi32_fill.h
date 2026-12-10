@@ -45,14 +45,15 @@
 #define GDI_FILL_ALTERNATE 1
 #define GDI_FILL_WINDING 2
 
-/* Maximum edge crossings tracked on one scanline. A path capped at
- * GDI_PATH_MAX_PTS points can in principle cross a scanline more
- * often than this; GdiFillScan reports the overflow rather than
- * truncating silently.
- * GAP: a path whose single scanline is crossed by more than
- * GDI_FILL_MAX_CROSSINGS edges fails the fill instead of filling
- * partially. Raise the cap if a real PE drives a denser path. */
-#define GDI_FILL_MAX_CROSSINGS 64
+/* Maximum edge crossings tracked on one scanline. gdi32's path
+ * recorder holds at most GDI_PATH_MAX_PTS (512) points, and a closed
+ * subpath of n points has n edges, so no recordable path can put more
+ * than 512 edges across one scanline: the cap equals that bound and
+ * GdiFillScan cannot overflow on a path the recorder produced. The
+ * two per-scanline arrays cost 4 KiB of stack. Callers that feed a
+ * larger hand-built edge list still get -1 rather than a silently
+ * truncated fill. */
+#define GDI_FILL_MAX_CROSSINGS 512
 
 /* Coordinate magnitude the crossing arithmetic is proven safe for.
  * The widest intermediate is 2 * (xtop * 2 * dy + dx * 2 * dy), which
@@ -208,8 +209,11 @@ static inline int GdiFillScan(const GdiFillEdge* edges, int ecount, int mode, Gd
 
     for (int y = ymin; y < ymax; ++y)
     {
-        int cross_x[GDI_FILL_MAX_CROSSINGS];
-        int cross_w[GDI_FILL_MAX_CROSSINGS];
+        /* Static, not stack: 2 x 512 ints would make clang emit a
+         * __chkstk probe the freestanding DLLs have no provider for.
+         * Like the rest of gdi32's state this is not reentrant. */
+        static int cross_x[GDI_FILL_MAX_CROSSINGS];
+        static int cross_w[GDI_FILL_MAX_CROSSINGS];
         int n = 0;
 
         for (int e = 0; e < ecount; ++e)

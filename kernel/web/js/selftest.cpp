@@ -29,6 +29,12 @@ bool StrEqZ(const char* a, const char* b)
     return duetos::core::StrEqual(a, b);
 }
 
+u32 StrLenU32(const char* s)
+{
+    const duetos::usize len = duetos::core::StrLen(s);
+    return len > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<u32>(len);
+}
+
 // Format an unsigned count as decimal into `out`; returns chars.
 u32 WriteDec(u32 v, char* out)
 {
@@ -55,8 +61,8 @@ bool CheckCase(const char* src, const char* expectVal, const char* expectConsole
     char resultBuf[256];
     char consoleBuf[512];
     EvalConfig cfg;
-    Result<void> r = JsEvalToString(src, duetos::core::StrLen(src), resultBuf, sizeof(resultBuf), consoleBuf,
-                                    sizeof(consoleBuf), cfg);
+    Result<void> r = JsEvalToString(src, StrLenU32(src), resultBuf, static_cast<u32>(sizeof(resultBuf)), consoleBuf,
+                                    static_cast<u32>(sizeof(consoleBuf)), cfg);
     if (!r)
     {
         ::duetos::arch::SerialWrite("[js-dbg] eval-err src=<");
@@ -95,7 +101,7 @@ bool CheckErr(const char* src, ErrorCode want, const EvalConfig& cfg)
 {
     JsValue v = JsValue::Undefined();
     char consoleBuf[64];
-    Result<void> r = JsEval(src, duetos::core::StrLen(src), &v, consoleBuf, sizeof(consoleBuf), cfg);
+    Result<void> r = JsEval(src, StrLenU32(src), &v, consoleBuf, static_cast<u32>(sizeof(consoleBuf)), cfg);
     bool ok = !r && r.error() == want;
     if (!ok)
     {
@@ -180,8 +186,9 @@ void JsSelfTest()
     // 22. JSON.parse field access (number, string, array element)
     run(CheckCase("var o=JSON.parse('{\"n\":42,\"s\":\"hi\",\"arr\":[7,8]}'); o.n + ',' + o.s + ',' + o.arr[1];",
                   "42,hi,8", nullptr));
-    // 23. JSON.parse of malformed input yields undefined (no throw)
-    run(CheckCase("typeof JSON.parse('{bad json');", "undefined", nullptr));
+    // 23. JSON.parse of malformed input throws a catchable SyntaxError
+    run(CheckCase("var r23 = ''; try { JSON.parse('{bad json'); } catch (e) { r23 = e.name; } r23;", "SyntaxError",
+                  nullptr));
     // 24. template literal with an interpolated expression
     run(CheckCase("`a${1+2}b`;", "a3b", nullptr));
     // 25. template literal: multiple interpolations + identifiers
@@ -296,6 +303,27 @@ void JsSelfTest()
     run(CheckCase("'John Smith'.replace(/(\\w+) (\\w+)/, '$2 $1');", "Smith John", nullptr));
     // 70. word-boundary anchor.
     run(CheckCase("/\\bcat\\b/.test('the cat sat') + ',' + /\\bcat\\b/.test('category');", "true,false", nullptr));
+    // 70b. sticky ('y') flag: exact anchor at lastIndex, advances on match, resets on miss.
+    run(CheckCase("var r=/foo/y; var a=r.test('barfoo'); r.lastIndex=3; var b=r.exec('barfoo'); "
+                  "var c=r.lastIndex; var d=r.test('barfoo'); "
+                  "a + ',' + b[0] + ',' + b.index + ',' + c + ',' + d + ',' + r.lastIndex;",
+                  "false,foo,3,6,false,0", nullptr));
+    // 70c. canonical .flags ordering ('gimsuy') + .sticky / .unicode / .dotAll properties.
+    run(CheckCase("var r=/a/yuigms; r.flags + ',' + r.sticky + ',' + r.unicode + ',' + r.dotAll;",
+                  "gimsuy,true,true,true", nullptr));
+    // 70d. global+sticky ('gy') match and replace stop when sticky anchor breaks.
+    run(CheckCase("'aabb'.match(/a/gy).join('') + ',' + 'aabb'.replace(/a/gy,'X');", "aa,XXbb", nullptr));
+    // 70e. unicode ('u') flag: \\u{1F600}, '.' atomic UTF-8 code point, multi-byte quantifier, non-ASCII range.
+    run(CheckCase("/^\\u{1F600}$/u.test('\xF0\x9F\x98\x80') + ',' + /^.$/u.test('\xF0\x9F\x98\x80') + ',' + "
+                  "/^\xC3\xA9+$/u.test('\xC3\xA9\xC3\xA9') + ',' + "
+                  "/^[\\u{03B1}-\\u{03C9}]+$/u.test('\xCE\xB1\xCE\xB2\xCF\x89');",
+                  "true,true,true,true", nullptr));
+    // 70f. unicode ('u') strict escape rejection + duplicate flag rejection.
+    {
+        EvalConfig cfg;
+        run(CheckErr("/\\a/u;", ErrorCode::InvalidArgument, cfg));
+        run(CheckErr("/a/yy;", ErrorCode::InvalidArgument, cfg));
+    }
 
     // ---- Math completion: random range + transcendentals ----
     // 73. Math.random() is in [0, 1) — RANGE check only (non-deterministic
@@ -441,6 +469,57 @@ void JsSelfTest()
     // 29. SEC-101: the guard rejects only mismatches — a method called on the
     // correct receiver type still works (the happy path is intact).
     run(CheckCase("var a=[1,2]; a.push(3); a.length + ',' + 'x'.charCodeAt(0);", "3,120", nullptr));
+
+    // ---- Wave 12: Runtime Fidelity (catchable errors, ToNumber, ASI, Symbol.toPrimitive, deep stack, RegExp) ----
+    // W12-1. Catchable TypeError on calling non-function, null/undefined prop access, and invalid receiver.
+    run(CheckCase("var r=''; "
+                  "try { (42)(); } catch (e) { r += e.name + ','; } "
+                  "try { var x = null; x.foo; } catch (e) { r += e.name + ','; } "
+                  "try { var f = [].push; f(1); } catch (e) { r += e.name; } "
+                  "r;",
+                  "TypeError,TypeError,TypeError", nullptr));
+    // W12-2. Catchable RangeError on invalid array length, toFixed digits, and recursion depth overflow.
+    run(CheckCase("var r=''; "
+                  "try { new Array(-1); } catch (e) { r += e.name + ','; } "
+                  "try { (1.5).toFixed(101); } catch (e) { r += e.name + ','; } "
+                  "try { function rec(){ return rec(); } rec(); } catch (e) { r += e.name; } "
+                  "r;",
+                  "RangeError,RangeError,RangeError", nullptr));
+    // W12-3. String-to-Number coercion across arithmetic, unary +/-, and ++/--.
+    run(CheckCase("var x='9'; var y=++x; ('42' - 2) + ',' + ('6' * '7') + ',' + y + ',' + (+' 0x10 ') + ',' + (+'');",
+                  "40,42,10,16,0", nullptr));
+    // W12-4. ASI before postfix ++ / -- (`a\n++b` -> `a; ++b;`).
+    run(CheckCase("var a=1; var b=2;\na\n++b\na + ',' + b;", "1,3", nullptr));
+    // W12-5. Symbol.toPrimitive with number/string/default hints + TypeError on non-primitive return.
+    run(CheckCase("var o = { [Symbol.toPrimitive](hint) { "
+                  "  if (hint === 'number') return 10; "
+                  "  if (hint === 'string') return 'STR'; "
+                  "  return 5; "
+                  "} }; "
+                  "var bad = { valueOf: function(){ return {}; }, toString: function(){ return {}; } }; "
+                  "var err=''; try { bad + 1; } catch (e) { err = e.name; } "
+                  "(+o) + ',' + `${o}` + ',' + (o + 1) + ',' + err;",
+                  "10,STR,6,TypeError", nullptr));
+    // W12-6. Deep recursion (260 frames) on iterative arena-backed call-frame stack.
+    run(CheckCase("function sum(n){ if (n <= 0) return 0; return n + sum(n - 1); } sum(260);", "33930", nullptr));
+    // W12-7. RegExp lookahead, lookbehind, backreferences, and Unicode property escapes.
+    run(CheckCase("/foo(?=bar)/.test('foobar') + ',' + /foo(?!bar)/.test('foobar') + ',' + "
+                  "/(?<=\\$)\\d+/.exec('$42')[0] + ',' + /(?<!\\$)\\d+/.exec('99')[0] + ',' + "
+                  "/(\\w+)-\\1/.test('ha-ha') + ',' + /^\\p{L}+\\p{N}+$/u.test('abc123');",
+                  "true,false,42,99,true,true", nullptr));
+
+    // ---- Wave 24: ES2019-ES2023 Array/String/Object builtins & canonical index checks ----
+    // W24-1. Array.prototype.{at, flat, flatMap, findLast, findLastIndex} + String.prototype.at.
+    run(CheckCase("[10,20,30].at(-1) + ',' + 'abc'.at(-2) + ',' + "
+                  "[1,[2,[3]]].flat(2).join('-') + ',' + "
+                  "[1,2].flatMap(x => [x, x*10]).join(',') + ',' + "
+                  "[1,4,2,4,3].findLast(x => x > 2) + ',' + [1,4,2,4,3].findLastIndex(x => x === 4);",
+                  "30,b,1-2-3,1,10,2,20,3,3", nullptr));
+    // W24-2. Object.fromEntries, Object.hasOwn (incl. canonical index), and Object.is.
+    run(CheckCase("var o = Object.fromEntries([['a', 1], ['b', 2]]); "
+                  "o.a + ',' + Object.hasOwn(o, 'b') + ',' + Object.hasOwn(o, 'toString') + ',' + "
+                  "Object.hasOwn([9], '0px') + ',' + Object.is(NaN, NaN);",
+                  "1,true,false,false,true", nullptr));
 
     char numBuf[12];
 

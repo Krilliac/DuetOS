@@ -62,6 +62,34 @@ static int di_read_gamepad_slot(uint32_t slot, DuetGamepadWire* wire, void* ctx)
     return 1;
 }
 
+/* SYS_GAMEPAD_RUMBLE = 234 — rdi = slot (0..3), rsi = left motor,
+ * rdx = right motor (0..65535 each). Returns 0 on success, -1 on bad /
+ * disconnected slot, missing kCapInput, or transport failure. */
+static inline long long di_gamepad_rumble(DWORD slot, DWORD left, DWORD right)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)234), "D"((long long)slot), "S"((long long)left), "d"((long long)right)
+                     : "memory");
+    return rv;
+}
+
+static int di_rumble_cb(uint32_t slot, uint32_t left, uint32_t right, void* ctx)
+{
+    (void)ctx;
+    return di_gamepad_rumble((DWORD)slot, (DWORD)left, (DWORD)right) == 0 ? 0 : 1;
+}
+
+/* SYS_PERF_COUNTER = 13 — kernel tick counter at 100 Hz (10 ms/tick); the
+ * force-feedback engine's effect clock. */
+static inline unsigned long long di_now_ms(void)
+{
+    long long ticks;
+    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) : "memory");
+    return (unsigned long long)ticks * 10ull;
+}
+
 /* SYS_WIN_GET_KEYSTATE = 77, SYS_WIN_GET_CURSOR = 78 — same numbers
  * user32.dll uses. Returning a real key state out of GetDeviceState is
  * the only path Win32 PEs that use DirectInput keyboard/mouse have to
@@ -233,7 +261,9 @@ static unsigned char DikToVk(unsigned dik)
  *   slot 11  GetDeviceData (no buffered events)                     *
  *   slot 12  Acquire / 13 Unacquire                                 *
  *   slot 14  SetCooperativeLevel                                    *
- *   slot 18..22 Force-feedback GAPs (no interrupt-OUT writer yet)   *
+ *   slot 18  CreateEffect / 19 EnumEffects / 20 GetEffectInfo       *
+ *   slot 21  GetForceFeedbackState / 22 SendForceFeedbackCommand    *
+ *            (real force feedback over SYS_GAMEPAD_RUMBLE, 234)     *
  *   slot 25  Poll (real for gamepad connection check)               *
  * Most others → DX_HSTUB.                                           *
  * ---------------------------------------------------------------- */
@@ -257,7 +287,28 @@ typedef struct DiDeviceImpl
     UINT gamepad_slot;
     INT range_min;
     INT range_max;
+    UINT is_unicode;   /* created through IDirectInput8W (1) or A (0) */
+    DuetDiFfDevice ff; /* force-feedback effect pool + actuator / pause state */
 } DiDeviceImpl;
+
+/* Recompute the motor mix from every playing effect and push it to the
+ * pad when it changed. Returns DIERR_INPUTLOST when the pad is gone. */
+static HRESULT didev_ff_sync(DiDeviceImpl* self)
+{
+    return (HRESULT)duet_di8_ff_sync(&self->ff, (uint64_t)di_now_ms(), (uint32_t)self->gamepad_slot, di_rumble_cb,
+                                     NULL);
+}
+
+/* Cheap time-driven refresh for the per-frame entry points (Poll /
+ * GetDeviceState): skipped entirely while the device has no effects and
+ * its motors are known silent. */
+static void didev_ff_tick(DiDeviceImpl* self)
+{
+    if (self->kind != kDiKindGamepad)
+        return;
+    if (self->ff.live_effects != 0u || self->ff.sent_left != 0u || self->ff.sent_right != 0u)
+        (void)didev_ff_sync(self);
+}
 
 static HRESULT didev_QueryInterface(DiDeviceImpl* self, REFIID riid, void** out)
 {
@@ -280,6 +331,10 @@ static ULONG didev_Release(DiDeviceImpl* self)
 {
     if (--self->refcount == 0)
     {
+        /* Never leave the pad rumbling because an app dropped its device
+         * with an effect still playing. */
+        if (self->kind == kDiKindGamepad && (self->ff.sent_left != 0u || self->ff.sent_right != 0u))
+            (void)di_rumble_cb((uint32_t)self->gamepad_slot, 0u, 0u, NULL);
         dx_heap_free(self);
         return 0;
     }
@@ -467,6 +522,7 @@ static HRESULT didev_GetDeviceState(DiDeviceImpl* self, DWORD size, void* data)
     {
         DuetGamepadWire wire;
         di_read_gamepad_slot((uint32_t)self->gamepad_slot, &wire, NULL);
+        didev_ff_tick(self);
         return (HRESULT)duet_di8_wire_to_joystate(&wire, self->range_min, self->range_max, (uint32_t)size, data);
     }
 
@@ -483,32 +539,241 @@ static HRESULT didev_GetDeviceData(DiDeviceImpl* self, DWORD obj_size, void* rg,
         *in_out = 0; /* no buffered events */
     return DX_S_OK;
 }
-static HRESULT didev_CreateEffect(DiDeviceImpl* self, REFIID guid, const void* eff, void** out, void* unk)
+/* ---------------------------------------------------------------- *
+ * IDirectInputEffect — IUnknown(3) + 10 methods. The effect's state  *
+ * lives in its device's bounded pool (DUET_DI8_FF_MAX_EFFECTS); the  *
+ * COM object is a handle (device + pool index) that also holds one   *
+ * device reference, so the pool outlives every effect object and     *
+ * Release returns the slot (no leak even when the app never Unloads). *
+ *   slot 3 Initialize  4 GetEffectGuid  5 GetParameters              *
+ *   slot 6 SetParameters  7 Start  8 Stop  9 GetEffectStatus         *
+ *   slot 10 Download  11 Unload  12 Escape                            *
+ * ---------------------------------------------------------------- */
+
+#define DIEFF_VTBL_SLOTS 13
+
+/* IID_IDirectInputEffect = {e7e1f7c0-88d2-11d0-9ad0-00a0c9a06e35} */
+static const DxGuid kIID_IDirectInputEffect = {
+    0xe7e1f7c0, 0x88d2, 0x11d0, {0x9a, 0xd0, 0x00, 0xa0, 0xc9, 0xa0, 0x6e, 0x35}};
+
+typedef struct DiEffectImpl
+{
+    void* const* lpVtbl;
+    ULONG refcount;
+    DiDeviceImpl* dev;
+    INT idx; /* index into dev->ff.fx[] */
+} DiEffectImpl;
+
+static HRESULT dieff_QueryInterface(DiEffectImpl* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirectInputEffect))
+    {
+        self->refcount++;
+        *out = self;
+        return DX_S_OK;
+    }
+    *out = NULL;
+    return DX_E_NOINTERFACE;
+}
+static ULONG dieff_AddRef(DiEffectImpl* self)
+{
+    return ++self->refcount;
+}
+static ULONG dieff_Release(DiEffectImpl* self)
+{
+    if (--self->refcount == 0)
+    {
+        DiDeviceImpl* dev = self->dev;
+        duet_di8_ff_free(&dev->ff, (int)self->idx);
+        (void)didev_ff_sync(dev); /* silence the motors if this was the last player */
+        dx_heap_free(self);
+        (void)didev_Release(dev);
+        return 0;
+    }
+    return self->refcount;
+}
+static HRESULT dieff_Initialize(DiEffectImpl* self, HMODULE inst, DWORD ver, REFIID guid)
 {
     (void)self;
+    (void)inst;
+    (void)ver;
     (void)guid;
-    (void)eff;
-    (void)unk;
-    if (out)
-        *out = NULL;
-    // GAP: force-feedback effects unimplemented — hid_gamepad has no interrupt-OUT writer yet
-    return (HRESULT)DUET_DIERR_UNSUPPORTED;
+    return DX_S_OK; /* CreateEffect already initialised the effect */
+}
+static HRESULT dieff_GetEffectGuid(DiEffectImpl* self, DuetDiGuid* out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    *out = duet_di8_ff_guid((uint32_t)self->dev->ff.fx[self->idx].kind);
+    return DX_S_OK;
+}
+static HRESULT dieff_GetParameters(DiEffectImpl* self, DuetDiEffectDesc* eff, DWORD flags)
+{
+    if (!eff)
+        return DX_E_POINTER;
+    return (HRESULT)duet_di8_ff_get_params(&self->dev->ff.fx[self->idx], eff, (uint32_t)flags);
+}
+static HRESULT dieff_SetParameters(DiEffectImpl* self, const DuetDiEffectDesc* eff, DWORD flags)
+{
+    HRESULT hr;
+    if (!eff)
+        return DX_E_POINTER;
+    hr = (HRESULT)duet_di8_ff_set_params(&self->dev->ff, (int)self->idx, eff, (uint32_t)flags, (uint64_t)di_now_ms());
+    if (hr != DX_S_OK)
+        return hr;
+    return didev_ff_sync(self->dev);
+}
+static HRESULT dieff_Start(DiEffectImpl* self, DWORD iterations, DWORD flags)
+{
+    HRESULT hr =
+        (HRESULT)duet_di8_ff_start(&self->dev->ff, (int)self->idx, (uint32_t)iterations, (uint32_t)flags, di_now_ms());
+    if (hr != DX_S_OK)
+        return hr;
+    return didev_ff_sync(self->dev);
+}
+static HRESULT dieff_Stop(DiEffectImpl* self)
+{
+    duet_di8_ff_stop(&self->dev->ff, (int)self->idx);
+    return didev_ff_sync(self->dev);
+}
+static HRESULT dieff_GetEffectStatus(DiEffectImpl* self, DWORD* out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    *out = (DWORD)duet_di8_ff_effect_status(&self->dev->ff, (int)self->idx, di_now_ms());
+    (void)didev_ff_sync(self->dev); /* push any expiry to the motors */
+    return DX_S_OK;
+}
+static HRESULT dieff_Download(DiEffectImpl* self)
+{
+    DuetGamepadWire wire;
+    if (!di_read_gamepad_slot((uint32_t)self->dev->gamepad_slot, &wire, NULL) || wire.connected == 0)
+        return (HRESULT)DUET_DIERR_INPUTLOST;
+    self->dev->ff.fx[self->idx].downloaded = 1u;
+    return DX_S_OK;
+}
+static HRESULT dieff_Unload(DiEffectImpl* self)
+{
+    duet_di8_ff_unload(&self->dev->ff, (int)self->idx);
+    return didev_ff_sync(self->dev);
+}
+static HRESULT dieff_Escape(DiEffectImpl* self, void* esc)
+{
+    (void)self;
+    (void)esc;
+    return (HRESULT)DUET_DIERR_UNSUPPORTED; /* no vendor escape channel */
+}
+
+static void* g_dieff_vtbl[DIEFF_VTBL_SLOTS];
+static void dieff_init_vtbl_once(void)
+{
+    static int g_inited = 0;
+    if (g_inited)
+        return;
+    g_inited = 1;
+    g_dieff_vtbl[0] = (void*)dieff_QueryInterface;
+    g_dieff_vtbl[1] = (void*)dieff_AddRef;
+    g_dieff_vtbl[2] = (void*)dieff_Release;
+    g_dieff_vtbl[3] = (void*)dieff_Initialize;
+    g_dieff_vtbl[4] = (void*)dieff_GetEffectGuid;
+    g_dieff_vtbl[5] = (void*)dieff_GetParameters;
+    g_dieff_vtbl[6] = (void*)dieff_SetParameters;
+    g_dieff_vtbl[7] = (void*)dieff_Start;
+    g_dieff_vtbl[8] = (void*)dieff_Stop;
+    g_dieff_vtbl[9] = (void*)dieff_GetEffectStatus;
+    g_dieff_vtbl[10] = (void*)dieff_Download;
+    g_dieff_vtbl[11] = (void*)dieff_Unload;
+    g_dieff_vtbl[12] = (void*)dieff_Escape;
+}
+
+/* IDirectInputDevice8::CreateEffect — only gamepads have motors. The
+ * seven stock GUID_* effects are supported; anything else is
+ * DIERR_DEVICENOTREG, a full pool DIERR_DEVICEFULL. */
+static HRESULT didev_CreateEffect(DiDeviceImpl* self, REFIID guid, const void* eff, void** out, void* unk)
+{
+    int idx = -1;
+    HRESULT hr;
+    DiEffectImpl* e;
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (unk)
+        return (HRESULT)DUET_DIERR_NOAGGREGATION;
+    if (self->kind != kDiKindGamepad)
+        return (HRESULT)DUET_DIERR_UNSUPPORTED;
+    if (!guid)
+        return DX_E_POINTER;
+    /* DirectInput8 allows lpeff == NULL (initial parameters set later via
+     * IDirectInputEffect::SetParameters). */
+    hr = (HRESULT)duet_di8_ff_create(&self->ff, (const DuetDiGuid*)guid, (const DuetDiEffectDesc*)eff, &idx);
+    if (hr != DX_S_OK)
+        return hr;
+    dieff_init_vtbl_once();
+    e = (DiEffectImpl*)dx_heap_alloc(sizeof(*e));
+    if (!e)
+    {
+        duet_di8_ff_free(&self->ff, idx);
+        return DX_E_OUTOFMEMORY;
+    }
+    dx_memzero(e, sizeof(*e));
+    e->lpVtbl = g_dieff_vtbl;
+    e->refcount = 1;
+    e->dev = self;
+    e->idx = (INT)idx;
+    self->refcount++; /* the effect keeps its device (and pool) alive */
+    *out = e;
+    return DX_S_OK;
 }
 static HRESULT didev_EnumEffects(DiDeviceImpl* self, void* cb, void* ctx, DWORD eff_type)
 {
-    (void)self;
-    (void)cb;
-    (void)ctx;
-    (void)eff_type;
-    // GAP: force-feedback effect enumeration unimplemented — hid_gamepad has no interrupt-OUT writer yet
+    if (!cb)
+        return DX_E_INVALIDARG;
+    if (self->kind != kDiKindGamepad)
+        return DX_S_OK; /* keyboards / mice expose no effects */
+    return (HRESULT)duet_di8_ff_enum_effects((uint32_t)eff_type, (DuetDiEnumCallback)cb, ctx, (int)self->is_unicode);
+}
+/* slot 20 — GetEffectInfo(LPDIEFFECTINFO, REFGUID). */
+static HRESULT didev_GetEffectInfo(DiDeviceImpl* self, void* info, REFIID guid)
+{
+    uint32_t kind;
+    if (!info || !guid)
+        return DX_E_POINTER;
+    if (self->kind != kDiKindGamepad)
+        return (HRESULT)DUET_DIERR_UNSUPPORTED;
+    kind = duet_di8_ff_kind_from_guid((const DuetDiGuid*)guid);
+    if (kind == kDuetDiFfNone)
+        return (HRESULT)DUET_DIERR_DEVICENOTREG;
+    if (self->is_unicode && *(const DWORD*)info == (DWORD)sizeof(DuetDiEffectInfoW))
+        duet_di8_ff_fill_info_w(kind, (DuetDiEffectInfoW*)info);
+    else if (!self->is_unicode && *(const DWORD*)info == (DWORD)sizeof(DuetDiEffectInfoA))
+        duet_di8_ff_fill_info_a(kind, (DuetDiEffectInfoA*)info);
+    else
+        return DX_E_INVALIDARG;
     return DX_S_OK;
 }
+/* slot 21 — GetForceFeedbackState(LPDWORD). */
+static HRESULT didev_GetForceFeedbackState(DiDeviceImpl* self, DWORD* out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    if (self->kind != kDiKindGamepad)
+        return (HRESULT)DUET_DIERR_UNSUPPORTED;
+    *out = (DWORD)duet_di8_ff_state(&self->ff, di_now_ms());
+    (void)didev_ff_sync(self);
+    return DX_S_OK;
+}
+/* slot 22 — SendForceFeedbackCommand(DISFFC_*). */
 static HRESULT didev_SendForceFeedbackCommand(DiDeviceImpl* self, DWORD flags)
 {
-    (void)self;
-    (void)flags;
-    // GAP: force-feedback commands unimplemented — hid_gamepad has no interrupt-OUT writer yet
-    return (HRESULT)DUET_DIERR_UNSUPPORTED;
+    HRESULT hr;
+    if (self->kind != kDiKindGamepad)
+        return (HRESULT)DUET_DIERR_UNSUPPORTED;
+    hr = (HRESULT)duet_di8_ff_command(&self->ff, (uint32_t)flags, di_now_ms());
+    if (hr != DX_S_OK)
+        return hr;
+    return didev_ff_sync(self);
 }
 static HRESULT didev_Poll(DiDeviceImpl* self)
 {
@@ -517,6 +782,7 @@ static HRESULT didev_Poll(DiDeviceImpl* self)
         DuetGamepadWire wire;
         if (!di_read_gamepad_slot((uint32_t)self->gamepad_slot, &wire, NULL) || wire.connected == 0)
             return (HRESULT)DUET_DIERR_INPUTLOST;
+        didev_ff_tick(self);
     }
     return DX_S_OK;
 }
@@ -544,11 +810,13 @@ static void didev_init_vtbl_once(void)
     g_didev_vtbl[14] = (void*)didev_SetCooperativeLevel;
     g_didev_vtbl[18] = (void*)didev_CreateEffect;
     g_didev_vtbl[19] = (void*)didev_EnumEffects;
+    g_didev_vtbl[20] = (void*)didev_GetEffectInfo;
+    g_didev_vtbl[21] = (void*)didev_GetForceFeedbackState;
     g_didev_vtbl[22] = (void*)didev_SendForceFeedbackCommand;
     g_didev_vtbl[25] = (void*)didev_Poll;
 }
 
-static DiDeviceImpl* didev_alloc(UINT kind, UINT gamepad_slot)
+static DiDeviceImpl* didev_alloc(UINT kind, UINT gamepad_slot, UINT is_unicode)
 {
     didev_init_vtbl_once();
     DiDeviceImpl* d = (DiDeviceImpl*)dx_heap_alloc(sizeof(*d));
@@ -559,6 +827,7 @@ static DiDeviceImpl* didev_alloc(UINT kind, UINT gamepad_slot)
     d->refcount = 1;
     d->kind = kind;
     d->gamepad_slot = gamepad_slot;
+    d->is_unicode = is_unicode;
     d->range_min = DUET_DIPROP_DEFAULT_MIN;
     d->range_max = DUET_DIPROP_DEFAULT_MAX;
     return d;
@@ -615,7 +884,6 @@ static ULONG di_Release(DiImpl* self)
 }
 static HRESULT di_CreateDevice(DiImpl* self, REFIID guid, void** dev_out, void* unk)
 {
-    (void)self;
     (void)unk;
     if (!dev_out)
         return DX_E_POINTER;
@@ -648,7 +916,7 @@ static HRESULT di_CreateDevice(DiImpl* self, REFIID guid, void** dev_out, void* 
             }
         }
     }
-    DiDeviceImpl* d = didev_alloc(kind, slot);
+    DiDeviceImpl* d = didev_alloc(kind, slot, (UINT)(self->is_unicode != 0));
     if (!d)
     {
         *dev_out = NULL;

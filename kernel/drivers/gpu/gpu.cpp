@@ -21,7 +21,9 @@
 
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
+#if !defined(DUETOS_HOST_TEST)
 #include "core/init.h"
+#endif
 #include "core/panic.h"
 #include "drivers/gpu/amd_gpu.h"
 #include "drivers/gpu/bochs_vbe.h"
@@ -33,7 +35,9 @@
 #include "loader/firmware_loader.h"
 #include "log/klog.h"
 #include "mm/paging.h"
+#if !defined(DUETOS_HOST_TEST)
 #include "security/driver_domain.h"
+#endif
 
 namespace duetos::drivers::gpu
 {
@@ -50,6 +54,10 @@ u64 g_gpu_count = 0;
 // Module-scope so `GpuShutdown` can clear it and the next
 // `GpuInit` re-walks PCI.
 constinit bool g_init_done = false;
+
+// Hardware safe mode (`nomodeset` / `hw-safe=1`). Disables all vendor
+// GPU Bringup and VirtioGpuBringUp while leaving PCI/GOP discovery intact.
+constinit bool g_safe_mode = false;
 
 struct VendorEntry
 {
@@ -76,45 +84,6 @@ const VendorEntry* FindVendor(u16 vid)
             return &v;
     }
     return nullptr;
-}
-
-// NVIDIA PMC_BOOT_0 architecture-nibble -> short codename. Used by
-// the cross-vendor diagnostic line in `LogGpu`. The nvidia driver
-// scaffold (drivers/gpu/nvidia_gpu.cpp) re-derives the same value
-// independently.
-const char* NvidiaArchName(u8 arch)
-{
-    switch (arch)
-    {
-    case 0x40:
-        return "NV40-curie";
-    case 0x50:
-        return "NV50-tesla";
-    case 0xC0:
-        return "GF100-fermi";
-    case 0xE0:
-        return "GK-kepler";
-    case 0x10:
-        return "GM10x-maxwell";
-    case 0x11:
-        return "GM20x-maxwell";
-    case 0x12:
-        return "GP10x-pascal";
-    case 0x13:
-        return "GV10x-volta";
-    case 0x14:
-        return "TU10x-turing";
-    case 0x15:
-        return "GA10x-ampere";
-    case 0x16:
-        return "GH10x-hopper";
-    case 0x17:
-        return "AD10x-ada";
-    case 0x18:
-        return "GB10x-blackwell";
-    default:
-        return nullptr;
-    }
 }
 
 // Classify a virtio device by modern device_id. Modern virtio-over-
@@ -182,34 +151,44 @@ void RunVendorProbe(GpuInfo& g)
     {
     case kVendorNvidia:
         nvidia::Probe(g);
-        if (g.mmio_live)
+        if (g.mmio_live && g.arch == nullptr)
         {
-            // Decode the architecture nibble for the cross-vendor
-            // diagnostic line. The nvidia driver scaffold logs the
-            // raw fields itself; we just want a tag here.
-            const u8 arch_nib = static_cast<u8>((g.probe_reg >> 20) & 0xFF);
-            g.arch = NvidiaArchName(arch_nib);
+            // Fallback decode only if `nvidia::Probe(g)` did not already
+            // populate `g.arch`. Both PMC_BOOT_0 and PMC_BOOT_42 store the
+            // 5-bit architecture ID in bits [28:24] (`(reg >> 24) & 0x1F`),
+            // matching `nvidia::NvidiaDecodeBootId`.
+            const u8 arch_id = static_cast<u8>((g.probe_reg >> 24u) & 0x1Fu);
+            g.arch = NvidiaArchName(arch_id);
+            if (g.arch == nullptr && g.mmio_virt != nullptr && g.mmio_size >= (nvidia::kNvidiaRegPmcBoot42 + 4u) &&
+                BoundedBar0MapSize(g.vendor_id, g.mmio_size) >= (nvidia::kNvidiaRegPmcBoot42 + 4u))
+            {
+                const u32 boot42 = *reinterpret_cast<const volatile u32*>(static_cast<const u8*>(g.mmio_virt) +
+                                                                          nvidia::kNvidiaRegPmcBoot42);
+                if (boot42 != 0xFFFFFFFFu)
+                {
+                    const u8 boot42_arch = static_cast<u8>((boot42 >> 24u) & 0x1Fu);
+                    g.arch = NvidiaArchName(boot42_arch);
+                }
+            }
         }
         break;
     case kVendorIntel:
     {
         intel::Probe(g);
+        if (g_safe_mode)
+        {
+            arch::SerialWrite("[gpu] safe-mode active (nomodeset/hw-safe): skipping Intel bringup (GOP fallback)\n");
+            break;
+        }
         // Probe is pure observation; Bringup actually programs the
         // RCS ring. We only attempt bring-up when the probe came
         // back live — otherwise a wedged or absent decode would
-        // cause us to write to a phantom MMIO window. On QEMU's
-        // emulated displays this case never enters (vendor=Bochs
-        // 0x1234 / virtio-gpu 0x1AF4, not Intel 0x8086), so the
-        // typical smoke boot returns here without firing the ring
-        // probe; the IntelRcsRingSelfTest below emits the
-        // "no Intel device — skipped" sentinel for CI.
+        // cause us to write to a phantom MMIO window.
         if (g.mmio_live)
         {
             auto br = intel::Bringup(g);
             if (!br.has_value() && br.error() != ::duetos::core::ErrorCode::AlreadyExists)
             {
-                // Bringup logged its own WARN + probe; don't
-                // duplicate the diagnostic here.
                 (void)br;
             }
         }
@@ -218,19 +197,19 @@ void RunVendorProbe(GpuInfo& g)
     case kVendorAmd:
     {
         amd::Probe(g);
-        // Same pattern as Intel: Probe is pure observation, Bringup
-        // programs the CP_RB0 register file. We only attempt
-        // bring-up when probe came back live; on QEMU's emulated
-        // displays the vendor never matches AMD so the case never
-        // enters and AmdCpRingSelfTest emits the structural
-        // "no AMD device — skipped" sentinel for CI.
+        if (g_safe_mode)
+        {
+            arch::SerialWrite("[gpu] safe-mode active (nomodeset/hw-safe): skipping AMD bringup (GOP fallback)\n");
+            break;
+        }
+        // Probe is pure observation; Bringup enforces the P0 fail-closed
+        // GFX11/GFX12/PreGfx9/Unknown/SafeMode safety gate before any
+        // legacy CP_RB0 MMIO access.
         if (g.mmio_live)
         {
             auto br = amd::Bringup(g);
             if (!br.has_value() && br.error() != ::duetos::core::ErrorCode::AlreadyExists)
             {
-                // Bringup logged its own WARN + probe; don't
-                // duplicate the diagnostic here.
                 (void)br;
             }
         }
@@ -238,6 +217,17 @@ void RunVendorProbe(GpuInfo& g)
     }
     default:
         break;
+    }
+
+    if (g_safe_mode)
+    {
+        // Safe mode (`nomodeset` / `hw-safe=1`): skip Bochs VBE and
+        // virtio-gpu bringup/rebind so UEFI GOP stays completely intact.
+        if (g.vendor_id == kVendorQemuBochs || (g.vendor_id == kVendorRedHatVirt && g.device_id == 0x1050))
+        {
+            arch::SerialWrite("[gpu] safe-mode active (nomodeset/hw-safe): skipping display bringup (GOP fallback)\n");
+        }
+        return;
     }
 
     // Bochs VBE aperture is a QEMU-only detail — probing it on bare
@@ -440,6 +430,10 @@ void LogGpu(const GpuInfo& g)
             arch::SerialWrite(" -> ");
             arch::SerialWriteHex(reinterpret_cast<u64>(g.mmio_virt));
         }
+        else if (BoundedBar0MapSize(g.vendor_id, g.mmio_size) == 0u)
+        {
+            arch::SerialWrite(" (vram-bar0 deferred)");
+        }
         else
         {
             arch::SerialWrite(" (map failed)");
@@ -480,25 +474,22 @@ void GpuInit()
         g.vendor = (v != nullptr) ? v->short_name : "unknown";
         g.tier = (v != nullptr) ? v->tier : "unknown";
 
-        // BAR 0 is the primary MMIO aperture on every display
-        // controller we target today. Intel/AMD use BAR 0 for the
-        // register file; QEMU Bochs uses BAR 0 for its framebuffer.
-        // A future vendor-specific driver slice can probe more BARs
-        // (Intel's GMADR at BAR 2, AMD's doorbell aperture at BAR 5).
+        // BAR 0 is the primary aperture on display controllers:
+        //   - Intel / NVIDIA: register file (2 MiB – 16 MiB)
+        //   - QEMU Bochs: framebuffer (16 MiB)
+        //   - AMD GFX9+: VRAM framebuffer (256 MiB – 24 GiB); regs live at BAR5.
+        // Guard against >4 GiB VRAM BARs so 8/16/24 GiB ReBAR GPUs never
+        // exhaust the 512 MiB kernel MMIO arena.
         const pci::Bar bar0 = pci::PciReadBar(d.addr, 0);
         if (bar0.size != 0 && !bar0.is_io)
         {
             g.mmio_phys = bar0.address;
             g.mmio_size = bar0.size;
-            // Cap the map at 16 MiB for v0. Modern Intel/AMD GPUs
-            // advertise multi-hundred-MiB BARs; claiming the whole
-            // aperture up-front burns MMIO arena for no v0 value.
-            // The register file itself sits in the first couple of
-            // MiB; 16 MiB covers every known vendor + QEMU Bochs
-            // full framebuffer.
-            constexpr u64 kMmioCap = 16ULL * 1024 * 1024;
-            const u64 map_bytes = (bar0.size > kMmioCap) ? kMmioCap : bar0.size;
-            g.mmio_virt = mm::MapMmio(bar0.address, map_bytes);
+            const u64 map_bytes = BoundedBar0MapSize(d.vendor_id, bar0.size);
+            if (map_bytes != 0u)
+            {
+                g.mmio_virt = mm::MapMmio(bar0.address, map_bytes);
+            }
         }
 
         RunVendorProbe(g);
@@ -541,72 +532,164 @@ const GpuInfo& Gpu(u64 index)
     return g_gpus[index];
 }
 
+void SetSafeMode(bool enabled)
+{
+    g_safe_mode = enabled;
+}
+
+bool IsSafeMode()
+{
+    return g_safe_mode;
+}
+
 // -------------------------------------------------------------------
-// Vendor device-id classifiers. Each walks a compact table and
-// returns a family tag. Tables are intentionally coarse — they
-// identify the GPU generation + codename, not the exact SKU.
-// A full driver slice would refine this via revision / subsystem
-// IDs and per-SKU feature bits.
-//
-// Ranges rather than explicit IDs because modern GPU families
-// ship with dozens of device IDs (retail, mobile, workstation,
-// server). The ranges come from the vendor Linux kernel drivers
-// (i915, amdgpu, nouveau/nvidia-open) as of 2025.
+// Vendor device-id classifiers (2016-2026 coverage). Each walks a
+// compact, non-overlapping table and returns a family tag. Ranges
+// come from upstream Linux kernel PCI ID tables (i915/xe, amdgpu,
+// nouveau/nvidia-open) through 2026.
 // -------------------------------------------------------------------
 
 const char* IntelGenTag(u16 device_id)
 {
-    // Major Intel iGPU generations on PCI 0x8086. Integer ranges
-    // picked from i915 pci-id tables; not exhaustive — unknown IDs
-    // land on "intel-unknown".
-    if ((device_id >= 0x1900 && device_id <= 0x193B) || // Skylake
-        (device_id >= 0x5900 && device_id <= 0x593B))   // Kaby Lake
+    // Gen9 Skylake / Kaby Lake.
+    if ((device_id >= 0x1900u && device_id <= 0x193Bu) || (device_id >= 0x5900u && device_id <= 0x593Bu))
         return "gen9-skylake/kabylake";
-    if (device_id >= 0x3E90 && device_id <= 0x3EA7)
+    // Gen9.5 Coffee Lake / Whiskey Lake / Comet Lake.
+    if (device_id >= 0x3E90u && device_id <= 0x3EA9u)
         return "gen9.5-coffeelake";
-    if ((device_id >= 0x8A50 && device_id <= 0x8A7C) || // Ice Lake
-        (device_id >= 0x9A40 && device_id <= 0x9A7F))   // Tiger Lake
-        return "gen11-12-icelake/tigerlake";
-    if (device_id >= 0x4680 && device_id <= 0x46AB)
-        return "gen13-alderlake";
-    if (device_id >= 0x5690 && device_id <= 0x56C1)
+    if (device_id >= 0x9B21u && device_id <= 0x9BCAu)
+        return "gen9.5-cometlake";
+    // Gen11 Ice Lake.
+    if (device_id >= 0x8A50u && device_id <= 0x8A7Cu)
+        return "gen11-icelake";
+    // Gen12 / Xe-LP: Tiger Lake, Rocket Lake, Alder Lake, Raptor Lake.
+    if ((device_id >= 0x9A40u && device_id <= 0x9A7Fu) || (device_id >= 0x4C80u && device_id <= 0x4C9Au))
+        return "gen12-xe-lp-tigerlake/rocketlake";
+    if (device_id >= 0x4680u && device_id <= 0x46D2u)
+        return "gen12-xe-lp-alderlake";
+    if (device_id >= 0xA780u && device_id <= 0xA7ABu)
+        return "gen12-xe-lp-raptorlake";
+    // Arc Alchemist DG2 (Xe-HPG).
+    if (device_id >= 0x5690u && device_id <= 0x56C1u)
         return "gen12.7-dg2-arc";
+    // Meteor Lake / Arrow Lake (Xe-LPG / Xe-LPG+).
+    if ((device_id >= 0x7D40u && device_id <= 0x7D67u) || device_id == 0x7DD5u)
+        return "xe-lpg-meteorlake/arrowlake";
+    // Lunar Lake (Xe2-LPG).
+    if (device_id >= 0x6420u && device_id <= 0x64B0u)
+        return "xe2-lunarlake";
+    // Arc Battlemage BMG (Xe2-HPG: Arc B580 0xE20B, Arc B570 0xE20C, ...).
+    if (device_id >= 0xE200u && device_id <= 0xE22Fu)
+        return "xe2-hpg-battlemage";
     return "intel-unknown";
 }
 
 const char* AmdGenTag(u16 device_id)
 {
-    // AMDGPU generations on PCI 0x1002. GFX9 = Vega, GFX10 = RDNA1/2,
-    // GFX11 = RDNA3. Pre-GFX9 (GCN 1..4) are out of scope for the
-    // tier-1 roadmap; they report as "amd-pre-gfx9".
-    if (device_id >= 0x15DD && device_id <= 0x15DE)
+    // GCN 4 / Polaris (RX 400 / 500).
+    if ((device_id >= 0x67C0u && device_id <= 0x67FFu) || (device_id >= 0x6980u && device_id <= 0x699Fu) ||
+        (device_id >= 0x694Cu && device_id <= 0x694Fu))
+    {
+        return "gcn4-polaris";
+    }
+    // GFX9 / Vega (Raven, Picasso, Renoir, Cezanne, Barcelo, Vega 10/12/20).
+    if ((device_id >= 0x15DDu && device_id <= 0x15DEu) || device_id == 0x15D8u)
         return "gfx9-raven";
-    if (device_id >= 0x6860 && device_id <= 0x687F)
+    if (device_id == 0x15E7u || device_id == 0x1636u || device_id == 0x1638u || device_id == 0x164Cu)
+        return "gfx9-renoir/cezanne";
+    if ((device_id >= 0x6860u && device_id <= 0x687Fu) || (device_id >= 0x69A0u && device_id <= 0x69AFu) ||
+        (device_id >= 0x66A0u && device_id <= 0x66AFu))
+    {
         return "gfx9-vega";
-    if (device_id >= 0x7310 && device_id <= 0x7347)
+    }
+    // RDNA 1 / GFX10 (Navi 10/12/14).
+    if ((device_id >= 0x7310u && device_id <= 0x7347u) || (device_id >= 0x7360u && device_id <= 0x7362u))
         return "gfx10-navi1x";
-    if (device_id >= 0x73A0 && device_id <= 0x73FF)
+    // RDNA 2 / GFX10.3 (Navi 21/22/23/24, Raphael, Rembrandt, Mendocino, Van Gogh).
+    if ((device_id >= 0x73A0u && device_id <= 0x73FFu) || (device_id >= 0x7420u && device_id <= 0x743Fu))
         return "gfx10.3-navi2x";
-    if (device_id >= 0x7440 && device_id <= 0x747F)
+    if (device_id == 0x164Eu)
+        return "gfx10.3-raphael";
+    if (device_id == 0x1681u)
+        return "gfx10.3-rembrandt";
+    if (device_id == 0x1506u || device_id == 0x163Fu)
+        return "gfx10.3-apu";
+    // RDNA 3 / GFX11 / GFX11.5 (Navi 31/32/33, Phoenix, Hawk Point, Strix).
+    if (device_id >= 0x7440u && device_id <= 0x748Fu)
         return "gfx11-navi3x";
+    if (device_id == 0x15BFu)
+        return "gfx11-phoenix";
+    if (device_id == 0x15C8u || device_id == 0x1900u)
+        return "gfx11-hawkpoint";
+    if (device_id == 0x150Eu || device_id == 0x1586u)
+        return "gfx11.5-strix";
+    // RDNA 4 / GFX12 (Navi 48 RX 9070/XT 0x7550..0x755F, Navi 44 RX 9060/XT 0x7590..0x759F).
+    if ((device_id >= 0x7550u && device_id <= 0x755Fu) || (device_id >= 0x7590u && device_id <= 0x759Fu))
+        return "gfx12-navi4x";
     return "amd-pre-gfx9-or-unknown";
 }
 
 const char* NvidiaGenTag(u16 device_id)
 {
-    // NVIDIA generations on PCI 0x10DE. Classification is
-    // necessarily coarse — NVIDIA recycles device-id ranges across
-    // product lines. The modern-open-source window we target is
-    // Turing+ (TU10x, 0x1E..0x20 range).
-    if (device_id >= 0x1E00 && device_id <= 0x1F99)
+    // Pascal (GP10x: GTX 1000 series).
+    if (device_id >= 0x1B00u && device_id <= 0x1D8Fu)
+        return "pascal-gtx-1000";
+    // Turing (TU10x/TU117 RTX 2000 / GTX 1650, TU116 GTX 1660/1660S/1660Ti).
+    if (device_id >= 0x1E00u && device_id <= 0x1F99u)
         return "turing-rtx-2000";
-    if (device_id >= 0x2180 && device_id <= 0x22BB)
+    if (device_id >= 0x2180u && device_id <= 0x21DFu)
+        return "turing-gtx-1600";
+    // Ampere (GA102 RTX 3090/3080, GA103/104/106/107 RTX 3070..3050).
+    if (device_id >= 0x2200u && device_id <= 0x22FFu)
         return "ampere-rtx-3000";
-    if (device_id >= 0x2484 && device_id <= 0x25AF)
+    if (device_id >= 0x2300u && device_id <= 0x25AFu)
         return "ampere-ga10x";
-    if (device_id >= 0x2680 && device_id <= 0x28E1)
+    // Ada Lovelace (AD10x RTX 4000 series).
+    if (device_id >= 0x2680u && device_id <= 0x28E1u)
         return "ada-rtx-4000";
-    return "nvidia-pre-turing-or-unknown";
+    // Blackwell (GB20x RTX 5000 series: 5090 0x2B85, 5080 0x2C02,
+    // 5070 Ti 0x2C05, 5070 0x2F04, 5060 Ti 0x2D04, 5060 0x2D05).
+    if (device_id >= 0x2B00u && device_id <= 0x2F9Fu)
+        return "blackwell-rtx-5000";
+    return "nvidia-pre-pascal-or-unknown";
+}
+
+const char* NvidiaArchName(u8 arch)
+{
+    // Reconciled with `nvidia::NvidiaDecodeBootId` (`(reg >> 24) & 0x1F`) in
+    // `kernel/drivers/gpu/nvidia_gpu.cpp`.
+    switch (arch)
+    {
+    case 0x04u:
+        return "NV40-curie";
+    case 0x05u:
+        return "NV50-tesla";
+    case 0x0Cu:
+        return "GF100-fermi";
+    case 0x0Eu:
+        return "GK-kepler";
+    case 0x11u:
+        return "GM10x-maxwell";
+    case 0x12u:
+        return "GM20x-maxwell";
+    case 0x13u:
+        return "GP10x-pascal";
+    case 0x14u:
+        return "GV10x-volta";
+    case 0x16u:
+        return "TU10x-turing";
+    case 0x17u:
+        return "GA10x-ampere";
+    case 0x18u:
+    case 0x1Au:
+        return "GB10x-blackwell";
+    case 0x19u:
+        return "AD10x-ada";
+    case 0x1Bu:
+        return "GB20x-blackwell";
+    default:
+        return nullptr;
+    }
 }
 
 void ProbeFirmwareBlob(const char* vendor, const char* log_prefix, const char* basename)
@@ -628,6 +711,7 @@ void ProbeFirmwareBlob(const char* vendor, const char* log_prefix, const char* b
     ::duetos::core::FwRelease(fw.value());
 }
 
+#if !defined(DUETOS_HOST_TEST)
 namespace
 {
 
@@ -647,5 +731,6 @@ namespace
 } // namespace
 
 KERNEL_INITCALL(Drivers, "drivers/gpu.module", RegisterGpuModule)
+#endif
 
 } // namespace duetos::drivers::gpu

@@ -72,3 +72,23 @@ EXPORTS
     ReportEventW
     SystemFunction036
     IsTextUnicode
+    AccessCheck
+    AddAccessAllowedAce
+    AddAccessDeniedAce
+    ControlTraceW
+    ConvertSecurityDescriptorToStringSecurityDescriptorA
+    ConvertSecurityDescriptorToStringSecurityDescriptorW
+    ConvertStringSecurityDescriptorToSecurityDescriptorA
+    ConvertStringSecurityDescriptorToSecurityDescriptorW
+    EnableTraceEx2
+    GetAce
+    GetSecurityDescriptorDacl
+    InitializeSecurityDescriptor
+    IsValidSecurityDescriptor
+    MakeSelfRelativeSD
+    SetEntriesInAclA
+    SetEntriesInAclW
+    SetSecurityDescriptorDacl
+    SetSecurityDescriptorGroup
+    SetSecurityDescriptorOwner
+    StartTraceW

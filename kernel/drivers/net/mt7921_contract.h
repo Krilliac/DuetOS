@@ -22,7 +22,13 @@ namespace duetos::drivers::net::mt7921
 {
 
 inline constexpr u16 kPciVendorId = 0x14C3;
+inline constexpr u16 kPciVendorIdIttim = 0x0B48;
 inline constexpr u16 kPciDeviceId = 0x7961;
+inline constexpr u16 kPciDeviceIdMt7921Alt = 0x0608;
+inline constexpr u16 kPciDeviceIdMt7922 = 0x7922;
+inline constexpr u16 kPciDeviceIdMt7922Alt = 0x0616;
+inline constexpr u16 kPciDeviceIdMt7925 = 0x7925;
+inline constexpr u16 kPciDeviceIdMt7925Alt = 0x0717;
 inline constexpr u16 kSubsystemVendorId = 0x105B;
 inline constexpr u16 kSubsystemDeviceId = 0xE0B7;
 inline constexpr u8 kRevisionId = 0x00;
@@ -32,6 +38,8 @@ inline constexpr u8 kPciProgrammingInterface = 0x00;
 
 inline constexpr u8 kRequiredBarIndex = 0;
 inline constexpr u64 kMinimumBarBytes = 0x100000;
+inline constexpr u64 kMinimumBarBytesMt7925 = 0x200000;
+inline constexpr u64 kWfdmaV3AddressSpaceBytes = 1ull << 36;
 inline constexpr u32 kL1RemapRegisterOffset = 0x000FE24C;
 inline constexpr u32 kL1WindowOffset = 0x00040000;
 inline constexpr u32 kL1WindowBytes = 0x00010000;
@@ -40,6 +48,10 @@ inline constexpr u64 kMaximumFirmwareBytes = 4ull * 1024ull * 1024ull;
 
 inline constexpr char kWifiRamFirmwarePath[] = "mediatek/WIFI_RAM_CODE_MT7961_1.bin";
 inline constexpr char kRomPatchFirmwarePath[] = "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin";
+inline constexpr char kMt7922WifiRamFirmwarePath[] = "mediatek/WIFI_RAM_CODE_MT7922_1.bin";
+inline constexpr char kMt7922RomPatchFirmwarePath[] = "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin";
+inline constexpr char kMt7925WifiRamFirmwarePath[] = "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin";
+inline constexpr char kMt7925RomPatchFirmwarePath[] = "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin";
 
 enum class Status : u8
 {
@@ -245,5 +257,79 @@ Status ContractPlanRegisterAccess(ContractState* state, u32 physical_register, u
 // [single owner] Teardown is explicit; FinishTeardown is the sole reuse path.
 Status ContractBeginTeardown(ContractState* state);
 Status ContractFinishTeardown(ContractState* state);
+
+// ---------------------------------------------------------------------------
+// Multi-chip preflight profiles (MT7921 / MT7922 Wi-Fi 6E / MT7925 Wi-Fi 7)
+// and read-only firmware region extraction for DMA scatter-download staging.
+// All live-silicon MMIO remains strictly fail-closed ([HW-GATED]).
+// ---------------------------------------------------------------------------
+
+enum class ChipProfile : u8
+{
+    Mt7921 = 0,
+    Mt7922 = 1,
+    Mt7925 = 2,
+};
+
+struct ChipProfileSpec
+{
+    ChipProfile profile;
+    const char* name;
+    u16 vendor_id;
+    u16 primary_device_id;
+    u16 alternate_device_id;
+    u8 wfdma_version;
+    u8 dma_address_bits;
+    u64 minimum_bar_bytes;
+    const char* rom_patch_path;
+    const char* wifi_ram_path;
+    bool live_mmio_authorized; // Always false ([HW-GATED]) until verified live bring-up.
+};
+
+struct FirmwareRegionDescriptor
+{
+    u32 file_offset;
+    u32 stored_bytes;
+    u32 payload_bytes;
+    u32 target_address;
+    u32 data_mode;
+    u8 feature_flags;
+    bool downloadable;
+    bool override_start_address;
+    bool encrypted;
+};
+
+const char* ChipProfileName(ChipProfile profile);
+Status GetChipProfileSpec(ChipProfile profile, ChipProfileSpec* out_spec);
+
+// [any context, reentrant] Validates PCI identity against a chip profile
+// (MT7921 0x7961/0x0608, MT7922 0x7922/0x0616 + ITTIM 0x0B48:0x7922,
+// MT7925 0x7925/0x0717). Leaves ValidateIdentity() pinned to the exact
+// single-host MT7921 profile.
+Status ValidateIdentityForProfile(ChipProfile profile, const PciIdentity& identity);
+
+// [any context, reentrant] Validates BAR0 against the profile's aperture
+// (1 MiB for MT7921/MT7922, 2 MiB for MT7925).
+Status ValidateBarForProfile(ChipProfile profile, const BarResource& bar);
+
+// [any context, reentrant] Validates one WFDMA ring layout against the
+// profile's DMA address space (32-bit for WFDMA v2, 36-bit for MT7925 v3).
+Status ValidateRingLayoutForProfile(ChipProfile profile, const RingLayout& layout, u64* ring_bytes);
+
+// [any context, reentrant] Validates a firmware container and extracts each
+// region descriptor without modifying or uploading any bytes.
+Status ExtractFirmwareRegions(FirmwareKind kind, const u8* bytes, u64 byte_count, FirmwareRegionDescriptor* out_regions,
+                              u32 max_regions, u32* out_count);
+
+// [single owner] Profile-aware state machine entry points.
+Status ContractAcceptIdentityForProfile(ContractState* state, ChipProfile profile, const PciIdentity& identity);
+Status ContractAcceptBarForProfile(ContractState* state, ChipProfile profile, const BarResource& bar);
+Status ContractAcceptRingSetForProfile(ContractState* state, ChipProfile profile, const RingLayout* rings,
+                                       u64 ring_count);
+
+// [any context, reentrant] Fail-closed hardware MMIO authorization gate.
+// Returns false for every profile ([HW-GATED]) so no BAR0 writes can occur
+// on unverified silicon.
+bool ProfileLiveMmioAuthorized(ChipProfile profile);
 
 } // namespace duetos::drivers::net::mt7921

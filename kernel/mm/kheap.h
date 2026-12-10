@@ -106,11 +106,11 @@ void KernelHeapDrainBins();
 /// initialised would be worse than not at all.
 void KMallocSlabRoutingInit();
 
-/// Memory-pressure helper: push every routed object cached in the
-/// CALLING CPU's per-cache magazines back onto the route caches'
-/// global freelists (see SlabCacheDrainLocalMagazine). Invoked by
-/// KernelHeapDrainBins so existing reclaim call sites cover both
-/// layers. No-op before KMallocSlabRoutingInit.
+/// Memory-pressure helper: push every routed object cached in ALL CPUs'
+/// per-cache magazines back onto the route caches' global freelists (see
+/// SlabCacheDrainAllMagazines). Invoked by KernelHeapDrainBins so existing
+/// reclaim call sites cover both layers across SMP. No-op before
+/// KMallocSlabRoutingInit.
 void KMallocRouteDrain();
 
 /// Boot self-test for the routing layer: per-class route + header

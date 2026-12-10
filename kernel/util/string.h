@@ -22,9 +22,15 @@
  * cheap.
  */
 
-extern "C" void* memset(void* dst, int c, duetos::usize n);
-extern "C" void* memmove(void* dst, const void* src, duetos::usize n);
-extern "C" void* memcpy(void* dst, const void* src, duetos::usize n);
+// The length parameter is spelled `decltype(sizeof(0))`, which is size_t by
+// definition on every target, so these declarations match the compiler's
+// built-in ones (GCC -Wbuiltin-declaration-mismatch) and a hosted libc's
+// <cstring> exactly. On LP64 that type is `unsigned long` while duetos::usize
+// is `unsigned long long`; both are 64-bit unsigned, so usize arguments
+// convert without loss or warnings.
+extern "C" void* memset(void* dst, int c, decltype(sizeof(0)) n);
+extern "C" void* memmove(void* dst, const void* src, decltype(sizeof(0)) n);
+extern "C" void* memcpy(void* dst, const void* src, decltype(sizeof(0)) n);
 
 namespace duetos::core
 {
@@ -188,32 +194,44 @@ namespace duetos::core
 
 inline void* MemcpyChecked(void* dst, const void* src, duetos::usize n)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return memcpy(dst, src, n);
+#else
     const duetos::usize bound = __builtin_object_size(dst, 1);
     if (bound != static_cast<duetos::usize>(-1) && __builtin_expect(n > bound, 0))
     {
         BoundsCheckedFailed("memcpy", n, bound);
     }
     return memcpy(dst, src, n);
+#endif
 }
 
 inline void* MemsetChecked(void* dst, int c, duetos::usize n)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return memset(dst, c, n);
+#else
     const duetos::usize bound = __builtin_object_size(dst, 1);
     if (bound != static_cast<duetos::usize>(-1) && __builtin_expect(n > bound, 0))
     {
         BoundsCheckedFailed("memset", n, bound);
     }
     return memset(dst, c, n);
+#endif
 }
 
 inline void* MemmoveChecked(void* dst, const void* src, duetos::usize n)
 {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return memmove(dst, src, n);
+#else
     const duetos::usize bound = __builtin_object_size(dst, 1);
     if (bound != static_cast<duetos::usize>(-1) && __builtin_expect(n > bound, 0))
     {
         BoundsCheckedFailed("memmove", n, bound);
     }
     return memmove(dst, src, n);
+#endif
 }
 
 } // namespace duetos::core

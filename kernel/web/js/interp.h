@@ -4,6 +4,7 @@
 #include "web/js/arena.h"
 #include "web/js/ast.h"
 #include "web/js/object.h"
+#include "web/js/regexp.h"
 #include "web/js/value.h"
 
 /*
@@ -80,6 +81,20 @@ enum class Flow : u8
     Return,
 };
 
+// Maximum C++ native-reentry depth (e.g. ToPrimitive -> native toString ->
+// ToPrimitive, or nested Array.map -> JS -> Array.map) to prevent kernel
+// stack exhaustion via pure-C++ re-entrant loops.
+inline constexpr u32 kMaxNativeReentry = 32;
+
+struct EvalFrame;
+
+enum class PrimHint : u8
+{
+    Default = 0,
+    Number,
+    String,
+};
+
 struct Interp
 {
     Arena& arena;
@@ -92,23 +107,57 @@ struct Interp
     // objects before builtins are installed).
     JsObject* objectProto = nullptr;
 
+    // Shared Error.prototype (inherits Object.prototype, carries toString).
+    JsObject* errorProto = nullptr;
+
+    // Well-known Symbol.toPrimitive / Symbol.iterator instances and the
+    // user-symbol id counter.
+    JsSymbol* symToPrimitive = nullptr;
+    JsSymbol* symIterator = nullptr;
+    u32 nextSymbolId = 16;
+
+    // The Break / Continue node whose completion is propagating (its
+    // str/strLen is the target label, null for an unlabelled jump).
+    // Meaningful only while flow is Break or Continue.
+    const AstNode* flowTarget = nullptr;
+
+    // Arena-backed dynamic execution frame & call-argument stacks.
+    // Chunks are allocated lazily out of I.arena so JS recursion runs
+    // iteratively in O(1) native C++ stack space and teardown frees
+    // everything cleanly with zero leaks. `frameArenaStamp`/`argArenaStamp`
+    // detect an in-place arena rewind (as in JsDomContext::Create).
+    EvalFrame** frameChunks = nullptr;
+    u32 frameChunkCount = 0;
+    u32 frameTop = 0;
+    const u8* frameArenaBase = nullptr;
+    u64 frameArenaStamp = 0;
+
+    JsValue** argChunks = nullptr;
+    u32 argChunkCount = 0;
+    u32 argTop = 0;
+    const u8* argArenaBase = nullptr;
+    u64 argArenaStamp = 0;
+
+    // Reusable RegExp VM scratch buffers (cached in I.arena across matches).
+    ReScratch reScratch{};
+
     u64 stepBudget; // decremented each evaluated node; 0 => Timeout
-    u32 depth;      // current call depth
+    u32 depth;      // current JS call depth
     u32 maxDepth;
+    u32 nativeDepth = 0; // current C++ native-reentry depth (capped at kMaxNativeReentry)
 
     // Set when a Flow::Return propagates so the caller can read it.
     JsValue returnValue;
     Flow flow;
 
-    // Catchable-exception channel. A `throw expr` sets pendingThrow to the
-    // thrown JS value, sets hasPendingThrow, and returns Err{ErrorCode::
-    // BadState} so the throw rides the existing Err-unwind path up to the
-    // nearest `try`. `hasPendingThrow` is THE discriminator between a
-    // catchable JS throw and a genuine engine error (Timeout / Overflow):
-    // `catch` clears+binds ONLY when hasPendingThrow is true, so a runaway-
-    // loop Timeout or stack-guard Overflow propagates straight THROUGH
-    // try/catch/finally uncaught — a hostile script cannot catch its way
-    // past the budget / native-stack guard.
+    // Catchable-exception channel. A `throw expr` or engine-thrown
+    // TypeError / RangeError sets pendingThrow to the thrown JS value,
+    // sets hasPendingThrow, and returns an Err so the throw rides the
+    // existing Err-unwind path up to the nearest `try`. `hasPendingThrow`
+    // is THE discriminator between a catchable JS throw and an uncatchable
+    // engine fault (Timeout / OutOfMemory / native-stack guard): `catch`
+    // clears+binds ONLY when hasPendingThrow is true, so a runaway-loop
+    // Timeout propagates straight THROUGH try/catch/finally uncaught.
     JsValue pendingThrow;
     bool hasPendingThrow = false;
 
@@ -121,6 +170,81 @@ struct Interp
         --stepBudget;
         return true;
     }
+};
+
+// Function.prototype.bind payload (JsFunction::nativeCtx of a kFnBound
+// function). Arena-owned; `args` holds `argc` pre-bound arguments.
+struct JsBoundFn
+{
+    JsFunction* target;
+    JsValue thisVal;
+    JsValue* args;
+    u32 argc;
+};
+
+// ---- iteration protocol (builtins.cpp) ----
+//
+// A cursor over any iterable. Arrays and strings take index fast paths
+// (arrays have no patchable prototype in this engine, so the default
+// array iterator is the only possible one); everything else goes through
+// obj[Symbol.iterator]() / next(). Host objects without Symbol.iterator
+// but with a numeric `length` iterate as array-likes (DOM collections are
+// iterable in real browsers).
+inline constexpr u8 kIterArray = 1;
+inline constexpr u8 kIterString = 2; // idx = BYTE offset; yields whole code points
+inline constexpr u8 kIterGeneric = 3;
+inline constexpr u8 kIterArrayLike = 4;
+
+struct IterCursor
+{
+    u8 kind = 0;
+    JsValue src{}; // array / string / array-like
+    u32 idx = 0;
+    JsValue iter{}; // generic: iterator object
+    JsValue next{}; // generic: its next() method
+};
+
+// GetIterator: TypeError ("... is not iterable") for a non-iterable.
+Result<void> IterOpen(Interp& I, const JsValue& v, IterCursor& c);
+// IteratorStep: true + *out when a value was produced, false when done.
+Result<bool> IterStep(Interp& I, IterCursor& c, JsValue& out);
+// IteratorClose for an early exit (break/return): calls iter.return().
+Result<void> IterClose(Interp& I, IterCursor& c);
+// Drain an iterable into a fresh array (spread / destructuring / Array.from).
+Result<JsObject*> IterToArray(Interp& I, const JsValue& v);
+// for-in key list: own then inherited enumerable string keys (deduped).
+Result<JsObject*> ForInKeys(Interp& I, const JsValue& v);
+// CopyDataProperties (object spread / rest): own enumerable props of `src`
+// (getters invoked) onto `target`, skipping keys present in `excluded`
+// (an array of key strings, nullable).
+Result<void> CopyDataProperties(Interp& I, JsObject* target, const JsValue& src, const JsObject* excluded);
+// `key in obj` and `v instanceof ctor`.
+Result<bool> HasPropertyOp(Interp& I, const JsValue& obj, const JsValue& key);
+Result<bool> InstanceOfOp(Interp& I, const JsValue& v, const JsValue& ctor);
+// The lazily created own-property object of a function (never null unless
+// the arena is exhausted).
+JsObject* FunctionProps(Interp& I, JsFunction* fn);
+// F.prototype as an object (lazily created for ordinary functions), or
+// nullptr when F has no object-valued prototype.
+JsObject* FunctionPrototypeObject(Interp& I, JsFunction* fn);
+// [[Set]] obj.key = v through accessors / read-only checks (interp.cpp).
+Result<JsValue> SetMember(Interp& I, const JsValue& obj, const char* key, u32 keyLen, const JsValue& v);
+// ES2023 ToPropertyKey into a string or symbol JsValue (ints stringified).
+Result<JsValue> ToPropertyKeyValue(Interp& I, const JsValue& v);
+// Substring by UTF-16 code-unit range [us, ue) of a WTF-8 string (a split
+// surrogate pair yields its lone half). Defined in builtins.cpp.
+Result<JsValue> JsStrSliceUnits(Interp& I, const JsString* s, u32 us, u32 ue);
+
+// True when the current C++ stack frame is within kJsStackGuardMargin of a
+// kstack-arena slot's guard page. Checked on C++ native-reentry boundaries.
+bool NativeStackLow();
+
+// RAII guard for Interp::nativeDepth on C++ re-entrant native boundaries.
+struct NativeDepthGuard
+{
+    Interp& I;
+    explicit NativeDepthGuard(Interp& interp) : I(interp) { ++I.nativeDepth; }
+    ~NativeDepthGuard() { --I.nativeDepth; }
 };
 
 // Evaluate an expression node to a value.
@@ -143,17 +267,35 @@ Result<void> InstallBuiltins(Interp& I);
 // carry the method receiver for String/Array methods.
 Result<JsValue> CallNative(Interp& I, u16 nativeId, const JsValue& recv, const JsValue* args, u32 argc);
 
+// Create a JS Error object `{ name, message }` inheriting I.errorProto.
+JsValue MakeErrorObject(Interp& I, const char* name, const char* msg);
+// Raise a catchable JS Error object into I.pendingThrow / I.hasPendingThrow.
+// Returns Err{uncaughtCode} (or Err{OutOfMemory} if allocation fails).
+Result<JsValue> ThrowError(Interp& I, const char* name, const char* msg, ErrorCode uncaughtCode = ErrorCode::BadState);
+Result<JsValue> ThrowTypeError(Interp& I, const char* msg);
+Result<JsValue> ThrowRangeError(Interp& I, const char* msg, ErrorCode uncaughtCode = ErrorCode::InvalidArgument);
+
 // Resolve a member/method on a value (handles String.length,
 // Array.length, builtin-object members, and String/Array methods by
-// returning a bound native JsFunction). Returns Undefined for misses.
+// returning a bound native JsFunction). Throws catchable TypeError on
+// null/undefined. Returns Undefined for misses.
 Result<JsValue> GetMember(Interp& I, const JsValue& obj, const char* key, u32 keyLen);
+// Resolve a Symbol-keyed property on a value, walking the prototype chain.
+Result<JsValue> GetSymbolMember(Interp& I, const JsValue& obj, u32 symId);
 
 // ---- coercion ----
-// OrdinaryToPrimitive: coerce an object to a primitive by invoking its
-// valueOf()/toString() (order depends on `stringHint`). A primitive
-// input is returned unchanged. Returns Undefined if no method yields a
-// primitive (the caller then uses the structural fallback).
+// ES2023 ToPrimitive: checks [Symbol.toPrimitive](hint) first, then falls
+// back to OrdinaryToPrimitive (valueOf/toString), throwing a catchable
+// TypeError if conversion yields a non-primitive.
+Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint);
 Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, bool stringHint);
+// ES2023 ToNumber: coerces primitives/strings (whitespace-trimmed decimal,
+// hex/bin/oct, signs, Infinity, NaN, "" -> 0) and objects (via ToPrimitive)
+// to a JS Number; throws catchable TypeError on Symbol.
+Result<JsValue> ToNumber(Interp& I, const JsValue& v);
+// ES2023 ToString with exception propagation (throws catchable TypeError on
+// Symbol or failing ToPrimitive).
+Result<JsString*> ToJsStringResult(Interp& I, const JsValue& v);
 
 // ---- value <-> text ----
 // Coerce any value to its JS string form into the arena.
@@ -166,6 +308,7 @@ JsString* MakeString(Arena& a, const char* s, u32 n);
 // Strict (===) and loose (==) equality.
 bool StrictEquals(const JsValue& a, const JsValue& b);
 bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b);
+Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 
 // `typeof` operator string.
 const char* TypeofString(const JsValue& v);

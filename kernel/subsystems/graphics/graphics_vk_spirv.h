@@ -97,9 +97,11 @@ enum class StorageClass : u8
     Input = 1,
     Uniform = 2,
     Output = 3,
+    Workgroup = 4,
     Private = 6,
     Function = 7,
     PushConstant = 9,
+    StorageBuffer = 12,
 };
 
 // Per-type record. Compact — the type table is densely indexed via
@@ -123,6 +125,7 @@ struct TypeRecord
     u32 param_count;         // Function param count (max kMaxFnParams).
     u32 params[8];           // Function param type ids.
     u32 byte_size;           // Pre-computed total byte size for fast allocation.
+    bool is_runtime_array;   // true iff declared via OpTypeRuntimeArray (length unbound at compile time).
 };
 
 // A single scalar value in the interpreter — either a 32-bit int
@@ -263,32 +266,39 @@ struct Program
     u32 function_count;
     u32 entry_point_count;
 
-    u32 ext_inst_glsl_id; // id of the OpExtInstImport "GLSL.std.450", 0 if absent
+    u32 ext_inst_glsl_id;       // id of the OpExtInstImport "GLSL.std.450", 0 if absent
+    u32 id_bound;               // upper bound on SPIR-V ids in this module (1..kMaxIds)
+    bool has_derivatives;       // true iff any OpDPdx/OpDPdy/OpFwidth* appears in the module
+    bool has_barriers;          // true iff any OpControlBarrier/OpMemoryBarrier appears in the module
+    bool has_atomics;           // true iff any OpAtomic* appears in the module
+    bool has_workgroup_storage; // true iff any StorageClass::Workgroup variable is declared
 
     // Per-storage-class backing memory.
     StorageHeap input;
     StorageHeap output;
     StorageHeap uniform_constant;
     StorageHeap uniform;
+    StorageHeap workgroup;
     StorageHeap push_constant;
     StorageHeap private_storage;
 
-    // Descriptor bindings. Keyed by (set, binding); v0 supports
-    // a single descriptor set with up to 8 bindings. Slot value
-    // 0 means "no binding"; non-zero values are resource handles
-    // the executor's OpImageSample path dereferences.
+    // Descriptor bindings. Keyed by (set, binding); supports up to
+    // kMaxDescriptorSets sets with up to kMaxBindingsPerSet bindings.
+    // Slot value 0 means "no binding"; non-zero values are resource
+    // handles the executor's OpImageSample path dereferences.
     //
     // `sampler_bindings` carries the matching VkSampler handle
     // for CombinedImageSampler bindings — the executor reads its
     // addressing mode out of the sampler record so a caller's
     // VkCreateSampler choice (REPEAT / CLAMP / MIRROR / BORDER)
     // actually reaches the texel-fetch path.
-    static constexpr u32 kMaxDescriptorSets = 2;
+    static constexpr u32 kMaxDescriptorSets = 4;
     static constexpr u32 kMaxBindingsPerSet = 8;
     static constexpr u32 kMaxInputLocations = 16;
     u64 descriptor_bindings[kMaxDescriptorSets][kMaxBindingsPerSet];
     u64 sampler_bindings[kMaxDescriptorSets][kMaxBindingsPerSet];
     const u8* descriptor_data[kMaxDescriptorSets][kMaxBindingsPerSet];
+    u8* descriptor_rw_data[kMaxDescriptorSets][kMaxBindingsPerSet];
     u32 descriptor_data_size[kMaxDescriptorSets][kMaxBindingsPerSet];
     u32 input_ddx[kMaxInputLocations][4];
     u32 input_ddy[kMaxInputLocations][4];
@@ -362,6 +372,10 @@ u64 LookupSampler(const Program* prog, u32 set, u32 binding);
 /// for direct StorageClass::Uniform reads during execution.
 void BindDescriptorBuffer(Program* prog, u32 set, u32 binding, const void* data, u32 byte_size);
 
+/// Bind a writable host-visible SSBO buffer backing slice to (set, binding)
+/// for StorageClass::StorageBuffer / Uniform reads, stores, and atomics.
+void BindDescriptorBufferRW(Program* prog, u32 set, u32 binding, void* data, u32 byte_size);
+
 /// Record screen-space partial derivatives (dFdx/dFdy) for an Input location
 /// before executing the fragment shader.
 void WriteInputLocationDerivatives(Program* prog, u32 location, const u32 ddx_bits[4], const u32 ddy_bits[4]);
@@ -390,6 +404,51 @@ u32 EnumerateLocationVars(const Program* prog, StorageClass storage, LocationVar
 // completion (OpReturn reached), false on out-of-budget /
 // malformed instruction / unsupported opcode.
 bool ExecuteEntryPoint(Program* prog, const char* name);
+
+/// Maximum invocations executed cooperatively in a single compute workgroup.
+inline constexpr u32 kMaxWorkgroupInvocations = 64;
+
+/// Execute one compute workgroup cooperatively across all
+/// `local_size[0] * local_size[1] * local_size[2]` invocations (up to
+/// `kMaxWorkgroupInvocations`). Zeroes `prog->workgroup` before launch,
+/// isolates per-invocation Input/Private/Function memory, genuinely
+/// synchronizes all active invocations at `OpControlBarrier`, and
+/// executes `OpAtomic*` against shared `Workgroup` and `StorageBuffer`
+/// memory cells. Allocates per-invocation contexts from `mm::KMalloc`
+/// and frees them before return (OOM-safe).
+bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_workgroups[3], const u32 workgroup_id[3],
+                             const u32 local_size[3]);
+
+/// Per-lane input bundle for 2x2-quad fragment execution.
+/// Lane ordering: 0=(0,0) top-left, 1=(1,0) top-right,
+///                2=(0,1) bottom-left, 3=(1,1) bottom-right.
+inline constexpr u32 kMaxQuadVaryings = 8;
+inline constexpr u32 kMaxQuadVaryingComponents = 16;
+struct QuadFragmentInputs
+{
+    u32 frag_coord[4];
+    u32 varying_count;
+    u32 varying_locations[kMaxQuadVaryings];
+    u32 varying_components[kMaxQuadVaryings];
+    u32 varying_data[kMaxQuadVaryings][kMaxQuadVaryingComponents];
+    u32 varying_ddx[kMaxQuadVaryings][4];
+    u32 varying_ddy[kMaxQuadVaryings][4];
+};
+
+struct QuadFragmentOutputs
+{
+    bool ok;
+    bool killed;
+    u32 color_bits[4];
+};
+
+/// Execute a 2x2 quad of fragment invocations cooperatively so
+/// `OpDPdx`/`OpDPdy`/`OpFwidth` (and Fine/Coarse variants) evaluate real
+/// finite differences between neighbor lanes on arbitrary intermediate
+/// expressions. Allocates quad contexts from `mm::KMalloc` and frees
+/// them before return (OOM-safe).
+bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInputs inputs[4],
+                         QuadFragmentOutputs outputs[4]);
 
 /// Did the most recent ExecuteEntryPoint invocation hit OpKill?
 /// The shader rasterizer's per-pixel fragment loop reads this

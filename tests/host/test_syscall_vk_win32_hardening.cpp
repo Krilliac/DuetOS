@@ -280,7 +280,7 @@ void TestVulkanIsolationAndBounds()
     EXPECT_TRUE(BytesPerTexelForFormat(5) >= 4u);  // RGBA32F (16 B/texel)
 
     // Pool owner-PID & reaper + borrowed-mapping & UAF unbind simulation.
-    constexpr duetos::u32 kCap = 32;
+    static constexpr duetos::u32 kCap = 32;
     struct PoolSim
     {
         duetos::u32 used = 0;

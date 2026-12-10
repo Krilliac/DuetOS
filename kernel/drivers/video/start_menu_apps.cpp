@@ -681,4 +681,33 @@ void StartMenuAppsSelfTest()
     }
 }
 
+u32 StartMenuAppCount()
+{
+    return (g_slot_count <= kStartMenuAppsMax) ? g_slot_count : kStartMenuAppsMax;
+}
+
+bool StartMenuAppAt(u32 index, StartMenuAppInfo* out)
+{
+    if (out == nullptr)
+    {
+        return false;
+    }
+    const u32 count = StartMenuAppCount();
+    if (index >= count || !g_slots[index].used)
+    {
+        return false;
+    }
+    const Slot& s = g_slots[index];
+    out->label = s.label;
+    out->kind = s.kind;
+    out->role = s.role;
+    out->abi = StartMenuAbiFromShortcutKind(s.kind);
+    out->category = (s.kind == ShortcutKind::Role) ? StartMenuCategoryForRole(s.role) : StartMenuAppCategory::UserApp;
+    out->pinned = (s.kind == ShortcutKind::Role) ? StartMenuIsDefaultPinnedRole(s.role) : false;
+    out->action_id = kStartMenuAppsActionBase + index;
+    out->path = s.path;
+    out->args = s.args;
+    return true;
+}
+
 } // namespace duetos::drivers::video

@@ -15,10 +15,11 @@
  *                             parent-owned child relation rows;
  *                             -ECHILD is selector-specific and
  *                             blocking uses a sequence-aware SMP
- *                             predicate/enqueue handoff. See the
- *                             GAP notes on the handlers (no pgid
- *                             model, rusage zero-filled, no
- *                             stop/continue).
+ *                             predicate/enqueue handoff. Sub-GAPs:
+ *                             no pgid model (group selectors
+ *                             collapse to any child),
+ *                             rusage zero-filled, no stop/continue
+ *                             reporting.
  *   - fadvise64 / readahead → 0 after fd validation (no readahead
  *                             engine, but a bad fd still sees
  *                             -EBADF).
@@ -96,9 +97,10 @@ i64 DoWait4(u64 pid, u64 user_status, u64 options, u64 user_rusage)
     while (true)
     {
         core::Process::LinuxChildExit exit{};
+        u64 claim_token = 0;
         u64 observed_sequence = 0;
         const core::LinuxChildWaitResult wait_result =
-            core::ProcessPollLinuxChild(p, target_pid, &exit, &observed_sequence);
+            core::ProcessClaimLinuxChild(p, target_pid, &exit, &claim_token, &observed_sequence);
         if (wait_result != core::LinuxChildWaitResult::Exited)
         {
             // ECHILD is derived from the exact registered selector, not task
@@ -117,14 +119,17 @@ i64 DoWait4(u64 pid, u64 user_status, u64 options, u64 user_rusage)
                 return kEINTR;
             continue;
         }
-        // GAP: status is consumed before user writeback. A faulting status or
-        // rusage pointer returns EFAULT after reaping; add a claim/commit seam
-        // if Linux-compatible retry-on-EFAULT behavior becomes necessary.
+        // Fault-safe user writeback: the row is held in `Reaping` while copying
+        // to user memory outside any spinlock. On EFAULT, abort the claim so
+        // the child remains Exited and a subsequent wait4/waitid can reap it.
         if (user_status != 0)
         {
             const i32 wstatus = EncodeWStatus(exit);
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_status), &wstatus, sizeof(wstatus)))
+            {
+                (void)core::ProcessAbortLinuxChildClaim(p, claim_token);
                 return kEFAULT;
+            }
         }
         if (user_rusage != 0)
         {
@@ -134,8 +139,12 @@ i64 DoWait4(u64 pid, u64 user_status, u64 options, u64 user_rusage)
             for (u32 i = 0; i < sizeof(zero); ++i)
                 zero[i] = 0;
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_rusage), zero, sizeof(zero)))
+            {
+                (void)core::ProcessAbortLinuxChildClaim(p, claim_token);
                 return kEFAULT;
+            }
         }
+        (void)core::ProcessCommitLinuxChildClaim(p, claim_token);
         arch::SerialWrite("[linux/wait4] reaped pid=");
         arch::SerialWriteHex(exit.pid);
         arch::SerialWrite(" code=");
@@ -155,14 +164,15 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
     constexpr u64 kPPgid = 2;
     constexpr u64 kMaxSignedPid = 0x7FFFFFFFFFFFFFFFull;
     constexpr u64 kWExited = 0x4;
-    constexpr u64 kSupportedOptions = kWNOHANG | kWExited;
+    constexpr u64 kWNowait = 0x01000000;
+    constexpr u64 kSupportedOptions = kWNOHANG | kWExited | kWNowait;
     if (idtype != kPAll && idtype != kPPid && idtype != kPPgid)
         return kEINVAL;
     if (idtype == kPPid && (id == 0 || id > kMaxSignedPid))
         return kEINVAL;
     // Only exit events exist today. Requiring WEXITED prevents WSTOPPED- or
-    // WCONTINUED-only calls from consuming an unrelated terminal row, while
-    // the supported mask rejects WNOWAIT until poll has a non-consuming mode.
+    // WCONTINUED-only calls from consuming an unrelated terminal row; WNOWAIT
+    // is supported via the claim/abort seam so the child stays waitable.
     if ((options & kWExited) == 0 || (options & ~kSupportedOptions) != 0)
         return kEINVAL;
     core::Process* p = core::CurrentProcess();
@@ -170,12 +180,14 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
         return kECHILD;
     const i64 target_pid = (idtype == kPPid) ? static_cast<i64>(id) : kWaitPidAny;
     const bool nonblocking = (options & kWNOHANG) != 0;
+    const bool nowait = (options & kWNowait) != 0;
     while (true)
     {
         core::Process::LinuxChildExit exit{};
+        u64 claim_token = 0;
         u64 observed_sequence = 0;
         const core::LinuxChildWaitResult wait_result =
-            core::ProcessPollLinuxChild(p, target_pid, &exit, &observed_sequence);
+            core::ProcessClaimLinuxChild(p, target_pid, &exit, &claim_token, &observed_sequence);
         if (wait_result != core::LinuxChildWaitResult::Exited)
         {
             if (wait_result == core::LinuxChildWaitResult::NoMatchingChild)
@@ -201,8 +213,9 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
                 return kEINTR;
             continue;
         }
-        // GAP: as in wait4, the terminal row is consumed before user
-        // writeback, so EFAULT cannot currently be retried.
+        // Fault-safe user writeback: abort the claim on EFAULT so the child
+        // stays Exited for retry. On success with WNOWAIT, also abort the claim
+        // so the child remains waitable; otherwise commit/consume the row.
         if (user_info != 0)
         {
             // struct siginfo_t — first 32 bytes carry si_signo /
@@ -226,7 +239,10 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
                 exit.was_signaled ? static_cast<i32>(exit.exit_signal & 0x7F) : static_cast<i32>(exit.exit_code & 0xFF);
             info.si_code = exit.was_signaled ? 2 /*CLD_KILLED*/ : 1 /*CLD_EXITED*/;
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_info), &info, sizeof(info)))
+            {
+                (void)core::ProcessAbortLinuxChildClaim(p, claim_token);
                 return kEFAULT;
+            }
         }
         if (user_rusage != 0)
         {
@@ -234,8 +250,15 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
             for (u32 i = 0; i < sizeof(zero); ++i)
                 zero[i] = 0;
             if (!mm::CopyToUser(reinterpret_cast<void*>(user_rusage), zero, sizeof(zero)))
+            {
+                (void)core::ProcessAbortLinuxChildClaim(p, claim_token);
                 return kEFAULT;
+            }
         }
+        if (nowait)
+            (void)core::ProcessAbortLinuxChildClaim(p, claim_token);
+        else
+            (void)core::ProcessCommitLinuxChildClaim(p, claim_token);
         return 0; // waitid returns 0 on success (pid is in si_pid)
     }
 }
@@ -244,8 +267,9 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
 // timerfd_create / timerfd_settime / timerfd_gettime / signalfd
 // moved to syscall_async_io.cpp — backed by real expirations
 // counters, scheduler-tick conversions, and per-instance wait
-// queues. signalfd is a slot-only facade in v0 (no signal-delivery
-// engine; reads return -EAGAIN per the GAP).
+// queues. signalfd reads drain matching bits of the pending-signal
+// bitmap into signalfd_siginfo records (sender fields zero: the
+// bitmap carries no per-signal siginfo).
 
 // fadvise64(fd, offset, len, advice): readahead / dontneed hint.
 // No readahead engine — accept the call as a no-op so callers

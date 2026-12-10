@@ -1,6 +1,8 @@
 #pragma once
 
 #include "net/tcp.h"
+#include "net/tcp_accecn.h"
+#include "net/tcp_bbr.h"
 #include "net/tcp_sack.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -105,6 +107,10 @@ struct Tcb
     u16 peer_port;
     MacAddress local_mac;
     MacAddress peer_mac;
+    bool is_ipv6;
+    u8 _pad_v6[3];
+    Ipv6Address local_ip6;
+    Ipv6Address remote_ip6;
 
     u32 refs;
     bool initializing; // reserved while heap-backed buffers are allocated
@@ -170,25 +176,30 @@ struct Tcb
     u32 sack_high;
     SackScoreboard sack;
 
-    // ECN (RFC 3168). Negotiated on the SYN handshake (`ecn_ok`); the
-    // data plane threads IP-layer ECT/CE through stack.cpp's IPv4 recv
-    // path and SendSegment's TOS byte (EcnApplyTx).
+    // ECN (RFC 3168 classic fallback + RFC 9768 Accurate ECN).
+    // Negotiated on the SYN handshake (`ecn_ok`, `accecn.mode`); the
+    // data plane threads the 2-bit IP-layer ECN codepoint through
+    // stack.cpp's IPv4 recv path and SendSegment's TOS/TCP header
+    // (EcnApplyTx).
     //
-    // ecn_ok       — peer's SYN-ACK echoed (ECE=1, CWR=0) so ECN-
-    //                marked IP packets are in play on this connection.
-    // peer_ce_pending — RX side: an IP-layer CE-marked segment
-    //                   arrived; every outgoing ACK carries ECE until
-    //                   the peer's CWR retires the obligation (§6.1.3).
-    // sent_cwr     — TX side: cwnd was reduced for the most recent
-    //                ECE; the next outgoing data segment emits CWR=1
-    //                and clears this (§6.1.5).
+    // ecn_ok       — ECN (either AccECN or classic RFC 3168) is active
+    //                on this connection.
+    // peer_ce_pending — Classic ECN RX side: an IP-layer CE-marked
+    //                   segment arrived; every outgoing ACK carries ECE
+    //                   until the peer's CWR retires it (§6.1.3).
+    // sent_cwr     — Classic ECN TX side: cwnd was reduced for the most
+    //                recent ECE; the next outgoing data segment emits
+    //                CWR=1 and clears this (§6.1.5).
     // ecn_react_seq — one cwnd reduction per window of data (§6.1.2):
-    //                 further ECEs are ignored until snd_una passes
-    //                 this mark. Seeded to ISS at connection setup.
+    //                 further ECN congestion signals are ignored until
+    //                 snd_una passes this mark. Seeded to ISS at setup.
+    // accecn       — RFC 9768 Accurate ECN mode, handshake feedback,
+    //                3-bit ACE + 24-bit byte counters, and option state.
     bool ecn_ok;
     bool peer_ce_pending;
     bool sent_cwr;
     u32 ecn_react_seq;
+    AccEcnState accecn;
 
     // Congestion control (simplified Reno, RFC-5681).
     u32 cwnd;
@@ -215,6 +226,12 @@ struct Tcb
         u64 epoch_start;      // tick at epoch start; 0 = not in epoch
         bool enabled;         // false → fall back to NewReno
     } cubic;
+
+    // Opt-in congestion-control selector. Zero-initialized to CcAlgo::Cubic
+    // so existing TCP connections and tests remain 100% unchanged; CcAlgo::Bbr
+    // routes ACK/loss updates through integer-only BBR v1 (tcp_bbr.{h,cpp}).
+    CcAlgo cc_algo;
+    BbrState bbr;
 
     // RTT estimator (RFC-6298). All in ticks (100 Hz).
     bool rtt_have_sample;
@@ -304,6 +321,8 @@ u32 MsToTicks(u32 ms);
 bool IpEq(Ipv4Address a, Ipv4Address b);
 bool IpZero(Ipv4Address a);
 u32 BucketHash(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
+u32 BucketHashV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 local_port,
+                 const Ipv6Address& remote_ip6, u16 peer_port);
 // ML-02 (net-0): RFC 6528 keyed ISN. Returns a coarse-clock component
 // (NowTicks >> 6, ~640ms granularity) plus a secret-keyed hash of the
 // connection 4-tuple. The clock term keeps successive connections on
@@ -311,13 +330,17 @@ u32 BucketHash(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port
 // makes the ISN unpredictable to an off-path attacker. Defined in
 // tcp.cpp; called from the active-open and passive-open paths.
 u32 GenIsn(Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
+u32 GenIsnV6(const Ipv6Address& local_ip6, u16 local_port, const Ipv6Address& remote_ip6, u16 peer_port);
 TcbId MakeId(u32 idx, u8 generation);
 bool DecodeId(TcbId id, u32* out_idx);
 Tcb* TcbFromId(TcbId id);
 void BucketInsert(u32 idx);
 void BucketRemove(u32 idx);
 u32 LookupExact(NetInterfaceBinding binding, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port);
+u32 LookupExactV6(NetInterfaceBinding binding, const Ipv6Address& local_ip6, u16 local_port,
+                  const Ipv6Address& remote_ip6, u16 peer_port);
 u32 LookupListener(NetInterfaceBinding binding, u16 local_port);
+u32 LookupListenerV6(NetInterfaceBinding binding, const Ipv6Address& dst_ip6, u16 local_port);
 u32 AllocSlot();
 u16 AllocEphemeralPort();
 void ResetTcbStorage(Tcb& t);
@@ -354,15 +377,26 @@ bool PawsReject(const Tcb& t, u32 seg_tsval, u8 flags, bool has_timestamp);
 void ArmRtxTimer(Tcb& t);
 
 // Process an inbound segment. Called from OnSegment after the TCB
-// lookup. `peer_mac`/`peer_ip` come from the L2/L3 headers; `ip_ce`
-// is the IP-layer ECN CE mark (RFC 3168); the rest is parsed inline.
-// Drops the TCB on Closed.
-void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, bool ip_ce);
+// lookup. `peer_mac`/`peer_ip` come from the L2/L3 headers; `ip_ecn`
+// is the 2-bit IP-layer ECN codepoint (RFC 3168 / RFC 9768); the rest
+// is parsed inline. Drops the TCB on Closed.
+void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn);
+
+// Classic RFC 3168 bool-CE compatibility overload for callers/tests
+// that pass `ip_ce = true/false` directly.
+inline void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
+                           bool ip_ce)
+{
+    DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ce ? kIpEcnCe : kIpEcnNotEct);
+}
 
 // Send a one-shot RST in response to a segment that didn't match
 // any TCB. Used as the default reject path.
 void SendStandaloneRst(const NetInterfaceSnapshot& interface, const MacAddress& peer_mac, Ipv4Address peer_ip,
                        u16 peer_port, u16 local_port, u32 peer_seq, u32 peer_ack, u8 peer_flags);
+void SendStandaloneRstV6(const NetInterfaceSnapshot& interface, const MacAddress& peer_mac, const Ipv6Address& peer_ip6,
+                         const Ipv6Address& local_ip6, u16 peer_port, u16 local_port, u32 peer_seq, u32 peer_ack,
+                         u8 peer_flags);
 
 // Selftest hooks — exposed for the boot-time self-test in
 // tcp_selftest.cpp. Production callers go through OnSegment /
@@ -425,6 +459,13 @@ bool ApplySackScoreboard(Tcb& t, const SackBlock* blocks, u32 count);
 /// bits are negotiation-owned. Exposed for the boot self-test.
 u8 EcnApplyTx(Tcb& t, u8& flags, u32 payload_len);
 
+/// RFC 9768 + RFC 3168 TX-side ECN transform including the 9th TCP
+/// header flag bit (`AE` in `byte12_off` bit 0). Packs AccECN SYN,
+/// SYN-ACK, 3WHS final ACK, or established `r_cep & 7` ACE flags when
+/// AccECN is active; otherwise clears `AE` and delegates to classic
+/// RFC 3168 `EcnApplyTx`. Exposed for the boot self-test.
+u8 EcnApplyTx(Tcb& t, u8& byte12_off, u8& flags, u32 payload_len);
+
 /// RFC 3168 §6.1.2 inbound-ECE congestion response: one cwnd
 /// reduction per window of data, routed through the same CA hooks as
 /// the loss path (CUBIC with the Reno fallback) but with no
@@ -484,6 +525,10 @@ void CubicUpdate(Tcb& t, u32 cwnd_pkts, u32 acked_pkts);
 // Loss reaction: returns new ssthresh (pkts), updates last_max_cwnd,
 // ends the epoch. beta=717/1024 with fast-convergence.
 u32 CubicRecalcSsthresh(Tcb& t, u32 cwnd_pkts);
+
+// Opt-in congestion-control selector for a TCB (caller holds g_tcb_lock).
+// Defaults to CcAlgo::Cubic; CcAlgo::Bbr initializes t.bbr via BbrInit.
+void SetTcbCcAlgo(Tcb& t, CcAlgo algo);
 
 } // namespace internal
 

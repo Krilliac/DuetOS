@@ -40,6 +40,9 @@ enum class FirmwareFamily : u8
     BroadcomBrcmFullMac = 4,
     RealtekRtl88xx = 5,
     MediatekMt76 = 6,
+    RealtekRtw89 = 7,
+    QualcommAth11k = 8,
+    QualcommAth12k = 9,
 };
 
 enum class FirmwareSourceKind : u8
@@ -87,12 +90,31 @@ struct FirmwareSourceFacts
     bool requires_exact_hash;
 };
 
+struct OfflineFirmwarePathPolicy
+{
+    u16 vendor_id;
+    u16 device_id;
+    FirmwareFamily family;
+    const char* primary_path;
+    const char* secondary_path;  // optional M3/helper image (nullptr if single-blob)
+    const char* board_data_path; // optional calibration/board-2.bin (nullptr if N/A)
+};
+
 const char* FirmwareFamilyName(FirmwareFamily family);
 const char* FirmwareSourceKindName(FirmwareSourceKind kind);
 const char* FirmwareDispositionName(FirmwareDisposition disposition);
 
 const FirmwareSourceFacts* FirmwarePolicyFind(FirmwareFamily family);
 const FirmwareSourceFacts* FirmwarePolicyFindByName(const char* short_name);
+
+/// Look up offline /lib/firmware relative paths for a known PCI wireless ID.
+/// Returns nullptr for unrecognized vendor/device pairs.
+const OfflineFirmwarePathPolicy* FirmwarePolicyFindOfflinePath(u16 vendor_id, u16 device_id);
+
+/// Validate that a relative offline firmware path is non-empty, contains only
+/// safe printable ASCII, has no leading slash, no backslashes, and no `..`
+/// path traversal segments.
+bool FirmwarePolicyIsOfflineRelativePathSafe(const char* path);
 
 bool FirmwarePolicyCanBundle(const FirmwareSourceFacts& facts);
 bool FirmwarePolicyCanLoadRuntime(const FirmwareSourceFacts& facts);

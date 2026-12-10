@@ -20,6 +20,8 @@
 #ifndef DUETOS_COMMON_DUET32_GDI_ABI_H
 #define DUETOS_COMMON_DUET32_GDI_ABI_H
 
+#include <stdint.h>
+
 /* HDC = biased HWND | tag. HWNDs are small compositor indices, so
  * the top byte is free and the tag cannot collide with a real
  * handle. The 64-bit pair uses 0xDC00000000 for the same purpose;
@@ -38,7 +40,7 @@
  * window DC (a memory DC, or garbage). */
 static inline unsigned Duet32HwndFromHdc(const void* dc)
 {
-    const unsigned v = (unsigned)(unsigned long)dc;
+    const unsigned v = (unsigned)((uintptr_t)dc & 0xFFFFFFFFu);
     if ((v & DUET32_GDI_HDC_TAG) != DUET32_GDI_HDC_TAG)
         return 0;
     return v & ~DUET32_GDI_HDC_TAG;
@@ -48,7 +50,7 @@ static inline unsigned Duet32HwndFromHdc(const void* dc)
  * that is not one of ours, which is also what a NULL brush means. */
 static inline unsigned Duet32GdiObjectColour(const void* obj, unsigned tag)
 {
-    const unsigned v = (unsigned)(unsigned long)obj;
+    const unsigned v = (unsigned)((uintptr_t)obj & 0xFFFFFFFFu);
     if ((v & DUET32_GDI_TYPE_MASK) != tag)
         return 0;
     return v & DUET32_GDI_COLOUR_MASK;

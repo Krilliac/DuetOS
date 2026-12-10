@@ -225,6 +225,35 @@ int sendto_broken(int s, int b, int n, int addr, int cb) {
             self.assertIn("DROPPED_WRAPPER_PARAM", codes)
             self.assertIn("SOCK_SUBOP_REG_MISMATCH", codes)
 
+    def test_numeric_0x80_prefix_is_not_a_trampoline(self) -> None:
+        # 0x8000u (MEM_RELEASE) contains the substring "0x80"; a plain helper
+        # that ignores a parameter must not be audited as a syscall trampoline,
+        # while a real `int $0x80` wrapper that drops one still is.
+        with tempfile.TemporaryDirectory() as td:
+            repo = write_fixture_repo(
+                td,
+                {
+                    "userland/libs/heapish/heapish.c": """
+int VirtualFree(void* p, unsigned n, unsigned t);
+static void release(void* base, unsigned bytes) {
+    (void)bytes;
+    (void)VirtualFree(base, 0u, 0x8000u);
+}
+static long long dropper(long long a1, long long a2) {
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1), "D"(a1) : "memory");
+    (void)a2;
+    return rv;
+}
+long long use(void* b) { release(b, 4u); return dropper(1, 2); }
+""",
+                },
+            )
+            findings = CHECKER.audit_repo(repo).findings
+            dropped = [f for f in findings if f.code == "DROPPED_WRAPPER_PARAM"]
+            self.assertEqual(len(dropped), 1, [f.message for f in findings])
+            self.assertIn("'dropper'", dropped[0].message)
+
     def test_vacuous_repo_exits_2_and_live_repo_ratchet_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             empty_repo = write_fixture_repo(td, {"userland/libs/empty/empty.c": "int x = 0;\n"})

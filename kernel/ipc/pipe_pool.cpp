@@ -107,8 +107,14 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue* wq,
     wq->cv.wait(guard,
                 [&]()
                 {
+#if defined(_MSC_VER)
+                    return g_host_cancel.load(std::memory_order_acquire) ||
+                           std::atomic_ref<u64>(*const_cast<u64*>(sequence)).load(std::memory_order_acquire) !=
+                               observed_sequence;
+#else
                     return g_host_cancel.load(std::memory_order_acquire) ||
                            __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != observed_sequence;
+#endif
                 });
     return g_host_cancel.load(std::memory_order_acquire) ? WaitQueueBlockResult::Cancelled
                                                          : WaitQueueBlockResult::Woken;
@@ -233,14 +239,25 @@ constinit PipeLock g_pipe_lock = {
 
 u64 WaitSequenceSnapshotLocked(const u64* sequence)
 {
+#if defined(_MSC_VER)
+    return std::atomic_ref<u64>(*const_cast<u64*>(sequence)).load(std::memory_order_acquire);
+#else
     return __atomic_load_n(sequence, __ATOMIC_ACQUIRE);
+#endif
 }
 
 void WaitSequencePublishLocked(u64* sequence)
 {
+#if defined(_MSC_VER)
+    std::atomic_ref<u64> ref(*sequence);
+    const u64 observed = ref.load(std::memory_order_relaxed);
+    if (observed != ~u64{0})
+        ref.store(observed + 1, std::memory_order_release);
+#else
     const u64 observed = __atomic_load_n(sequence, __ATOMIC_RELAXED);
     if (observed != ~u64{0})
         __atomic_store_n(sequence, observed + 1, __ATOMIC_RELEASE);
+#endif
 }
 
 u8* TakePipeFreeLocked(Pipe& p)

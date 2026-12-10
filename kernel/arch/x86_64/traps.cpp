@@ -30,7 +30,9 @@
 
 #include "arch/x86_64/traps.h"
 
+#include "arch/x86_64/cet.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/fp_fault_decode.h"
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
@@ -51,6 +53,7 @@
 #include "diag/log_names.h"
 #include "core/boot_cmdline.h"
 #include "core/panic.h"
+#include "drivers/iommu/vtd.h"
 #include "log/klog.h"
 #include "util/saturating.h"
 #include "util/symbols.h"
@@ -68,6 +71,8 @@
 #include "proc/process.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/win32/vmap_syscall.h"
 #include "subsystems/win32/seh_dispatch.h"
 #include "arch/x86_64/smp.h"
@@ -309,6 +314,13 @@ constinit u64 g_irq_nest_depth_per_cpu[acpi::kMaxCpus] = {};
 // interrupted task with a live hard-IRQ frame on its stack, so that depth must
 // travel with the task while the CPU runs something else at depth 0.
 constinit u64 g_hard_irq_nest_depth_per_cpu[acpi::kMaxCpus] = {};
+
+// Per-CPU depth of live NMI / #DF / #MC frames (the IST-stack vectors). These
+// can interrupt ANY context -- including one with IF=0 that holds no
+// classified lock -- and do not bump the hard-IRQ depth, so code that would
+// enable interrupts or sleep (the #PF resolver window) must check this too.
+// Never travels with a task: an IST handler never schedules.
+constinit u64 g_nmi_ist_depth_per_cpu[acpi::kMaxCpus] = {};
 
 // Per-CPU ring of recent kernel-mode interrupted RIPs. TrapDispatch
 // pushes frame->rip on every kernel-mode ((cs & 3) == 0) dispatch — the
@@ -788,6 +800,12 @@ u64 HardIrqNestDepth()
 {
     return HardIrqNestSlot();
 }
+u64 NmiIstNestDepth()
+{
+    const u32 id = ::duetos::cpu::CurrentCpuIdOrBsp();
+    const u32 idx = (id < acpi::kMaxCpus) ? id : 0u;
+    return __atomic_load_n(&g_nmi_ist_depth_per_cpu[idx], __ATOMIC_RELAXED);
+}
 u64 HardIrqNestDepthRaw()
 {
     return HardIrqNestSlot();
@@ -1065,7 +1083,41 @@ constexpr ::duetos::u64 kMaxTightRecursion = 8;            // 8 tight descents i
 // deliberately 0 here: they never reach the IsolateTask path (the
 // breakpoint / GDB subsystems claim them first under LogAndContinue
 // policy), so a PE never sees them as a delivered exception.
-static u32 VectorToUserNtStatus(u64 vector)
+// Safe hardware FPU/SSE status sampling for ring-3 #MF (vec 16) and #XM
+// (vec 19). Always guard against CR0.EM (emulated -> #UD) and CR0.TS (task
+// switched -> #NM), and for SSE also CR4.OSFXSR (clear -> #UD). Uses no-wait
+// `fnstsw`/`fnstcw` (never `fstsw`/`fstcw`) so an unmasked pending x87 fault
+// cannot re-raise #MF inside the trap handler.
+static u32 SampleX87AndDecodeNtStatus()
+{
+    constexpr u64 kCr0Em = 1ULL << 2;
+    constexpr u64 kCr0Ts = 1ULL << 3;
+    if ((ReadCr0() & (kCr0Em | kCr0Ts)) != 0ULL)
+    {
+        return kNtStatusFloatInvalidOperation;
+    }
+    u16 fsw = 0;
+    u16 fcw = 0;
+    asm volatile("fnstsw %0" : "=m"(fsw));
+    asm volatile("fnstcw %0" : "=m"(fcw));
+    return DecodeX87FswToNtStatus(fsw, fcw);
+}
+
+static u32 SampleMxcsrAndDecodeNtStatus()
+{
+    constexpr u64 kCr0Em = 1ULL << 2;
+    constexpr u64 kCr0Ts = 1ULL << 3;
+    constexpr u64 kCr4Osfxsr = 1ULL << 9;
+    if ((ReadCr0() & (kCr0Em | kCr0Ts)) != 0ULL || (ReadCr4() & kCr4Osfxsr) == 0ULL)
+    {
+        return kNtStatusFloatMultipleTraps;
+    }
+    u32 mxcsr = 0;
+    asm volatile("stmxcsr %0" : "=m"(mxcsr));
+    return DecodeMxcsrToNtStatus(mxcsr);
+}
+
+static u32 VectorToUserNtStatus(u64 vector, bool sample_live_fp = false)
 {
     switch (vector)
     {
@@ -1082,17 +1134,19 @@ static u32 VectorToUserNtStatus(u64 vector)
     case 14:
         return 0xC0000005; // #PF STATUS_ACCESS_VIOLATION
     case 16:
-        // GAP: x87 #MF carries a status word distinguishing
-        // divide-by-zero / overflow / underflow / inexact / denormal
-        // / invalid; we deliver the generic
-        // STATUS_FLOAT_INVALID_OPERATION rather than decoding the FSW.
-        return 0xC0000090; // #MF STATUS_FLOAT_INVALID_OPERATION
+        if (sample_live_fp)
+        {
+            return SampleX87AndDecodeNtStatus();
+        }
+        return kNtStatusFloatInvalidOperation; // #MF fallback
     case 17:
         return 0x80000002; // #AC STATUS_DATATYPE_MISALIGNMENT
     case 19:
-        // GAP: SSE #XM's specific exception lives in MXCSR; we deliver
-        // the generic multiple-traps code rather than decoding it.
-        return 0xC00002B4; // #XM STATUS_FLOAT_MULTIPLE_TRAPS
+        if (sample_live_fp)
+        {
+            return SampleMxcsrAndDecodeNtStatus();
+        }
+        return kNtStatusFloatMultipleTraps; // #XM fallback
     default:
         return 0; // no structured-exception analogue
     }
@@ -1100,6 +1154,33 @@ static u32 VectorToUserNtStatus(u64 vector)
 
 extern "C" void TrapDispatch(TrapFrame* frame)
 {
+    // NMI / #DF / #MC run on IST stacks and may interrupt any context. Track
+    // their nesting first thing so everything below (and anything it calls,
+    // e.g. a #PF taken inside the handler) can refuse to enable interrupts or
+    // sleep. The non-returning exits (halt / panic) skip the decrement, which
+    // is harmless: that CPU never schedules again.
+    struct NmiIstScope
+    {
+        u64* slot;
+        explicit NmiIstScope(u64 vector)
+            : slot((vector == 2 || vector == 8 || vector == 18)
+                       ? &g_nmi_ist_depth_per_cpu[::duetos::cpu::CurrentCpuIdOrBsp() < acpi::kMaxCpus
+                                                      ? ::duetos::cpu::CurrentCpuIdOrBsp()
+                                                      : 0u]
+                       : nullptr)
+        {
+            if (slot != nullptr)
+                __atomic_fetch_add(slot, 1, __ATOMIC_RELAXED);
+        }
+        ~NmiIstScope()
+        {
+            if (slot != nullptr)
+                __atomic_fetch_sub(slot, 1, __ATOMIC_RELAXED);
+        }
+        NmiIstScope(const NmiIstScope&) = delete;
+        NmiIstScope& operator=(const NmiIstScope&) = delete;
+    } nmi_ist_scope(frame->vector);
+
     // Diagnostic: snapshot the iretq-frame RIP at entry so the
     // RAII guard below can detect a mid-handler scribble. The five
     // dispatcher-site validators (sched/trampoline, sync/rcu,
@@ -1227,10 +1308,24 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         const ::duetos::u64 wr_hi17 = wr_rip >> 47;
         const bool wr_noncanon = (wr_hi17 != 0ULL && wr_hi17 != 0x1FFFFULL);
         const bool wr_wild = (wr_rip == 0ULL) || (wr_rip == ~0ULL) || wr_noncanon;
-        static volatile ::duetos::u32 s_wild_rip_forensic_done = 0;
-        if (kmode && wr_wild && s_wild_rip_forensic_done == 0)
+        // First-fault claim is a CAS, not check-then-set: two CPUs taking a
+        // wild kernel RIP at once would otherwise both pass the check and
+        // interleave (tear) the one-shot record on the UART. Exactly one
+        // CPU wins and emits; a loser halts silently (the winner has
+        // already set panic mode, and a wild RIP cannot do useful work).
+        static ::duetos::u32 s_wild_rip_forensic_done = 0;
+        if (kmode && wr_wild)
         {
-            s_wild_rip_forensic_done = 1;
+            ::duetos::u32 wr_expected = 0;
+            if (!__atomic_compare_exchange_n(&s_wild_rip_forensic_done, &wr_expected, 1u, false, __ATOMIC_ACQ_REL,
+                                             __ATOMIC_ACQUIRE))
+            {
+                for (;;)
+                    asm volatile("cli; hlt");
+            }
+        }
+        if (kmode && wr_wild)
+        {
             asm volatile("cli");
             arch::SerialEnterPanicMode();
             PanicInProgressMark();
@@ -1374,6 +1469,27 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             ::duetos::core::PanicWithValue("arch/traps", "runaway trap recursion (fault loop)", g_tight_recursion);
         }
     }
+
+    // Exit-to-user work (Linux exit_to_user_mode_loop shape, see
+    // subsystems/linux/linux_exit_work.h). Declared FIRST so it runs LAST:
+    // after the cancellation boundary below (a killed task never gets here),
+    // the IRQ-depth / RIP-integrity scopes and the IRQ-tail reschedule, i.e.
+    // in plain task context on the way back to ring 3. Raises due interval /
+    // POSIX timers and delivers a pending signal by rewriting `frame`, as the
+    // syscall-return path does. Skipped for the int 0x80 gate (its dispatcher
+    // already ran that delivery) and for NMI / #DF / #MC, which must not
+    // re-enter signal or scheduler state.
+    struct ExitToUserWorkScope
+    {
+        TrapFrame* f;
+        bool armed;
+        ~ExitToUserWorkScope()
+        {
+            if (armed)
+                ::duetos::subsystems::linux::internal::LinuxExitToUserMode(f);
+        }
+    } exit_to_user_work{frame, (frame->cs & 3) == 3 && frame->vector != 0x80 && frame->vector != 2 &&
+                                   frame->vector != 8 && frame->vector != 18};
 
     // A user-origin trap is a cooperative cancellation boundary. Construct
     // this before every other dispatcher guard so IRQ depth, RIP-integrity,
@@ -1904,6 +2020,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     if ((frame->vector == 14 || frame->vector == 13) && (frame->cs & 3) == 0)
     {
         const ::duetos::debug::ExtableEntry* hit = ::duetos::debug::KernelExtableFindEntry(frame->rip);
+        if (hit != nullptr && frame->vector == 14 &&
+            ::duetos::mm::UserPageFaultTryResolve(ReadCr2(), frame->error_code) ==
+                ::duetos::mm::UserFaultResult::Handled)
+        {
+            return; // user-copy hit a COW / not-yet-filled file page: fixed, retry the access
+        }
         if (hit != nullptr)
         {
             SerialWrite("[extable] recovered kernel trap vec=");
@@ -2041,6 +2163,18 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             // iretq retries the faulting instruction fetch or write cleanly.
             return;
         }
+        const ::duetos::mm::UserFaultResult fault = ::duetos::mm::UserPageFaultTryResolve(cr2, frame->error_code);
+        if (fault == ::duetos::mm::UserFaultResult::Handled)
+        {
+            return; // COW broken or file page filled; OOM falls through to the kill path
+        }
+        if (fault == ::duetos::mm::UserFaultResult::SigBus &&
+            ::duetos::subsystems::linux::internal::LinuxSignalForceFault(
+                frame, ::duetos::subsystems::linux::internal::kLinuxSigbus,
+                ::duetos::subsystems::linux::internal::kLinuxBusAdrerr, cr2))
+        {
+            return; // SIGBUS (BUS_ADRERR, si_addr = cr2) handler frame built
+        }
 
         const auto stack_verdict = ::duetos::core::UserStackServiceFault(cr2, frame->error_code, frame->rsp);
         if (stack_verdict == ::duetos::core::UserStackFault::Grew)
@@ -2139,6 +2273,10 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // EXCEPTION_* value sees the right one. #BP/#DB are absent —
         // they are claimed earlier by the breakpoint / GDB subsystems
         // under LogAndContinue policy and never reach this block.
+        // Sample live x87 FSW/FCW (#MF) or SSE MXCSR (#XM) once while the
+        // faulting ring-3 FP state is untouched, so SEH delivery and the
+        // ring-3 minidump agree on the exact decoded STATUS_FLOAT_* code.
+        const u32 decoded_user_ntstatus = VectorToUserNtStatus(frame->vector, /*sample_live_fp=*/true);
         {
             // A ring-3 `int 0x29` arrives here as a #GP, and the
             // table below would call it STATUS_ACCESS_VIOLATION at a
@@ -2149,7 +2287,7 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             // Windows reports, so a __try/__except filtering on
             // STATUS_STACK_BUFFER_OVERRUN sees the right value and the
             // boot log names the failure instead of hiding it.
-            u32 seh_status = VectorToUserNtStatus(frame->vector);
+            u32 seh_status = decoded_user_ntstatus;
             if (stack_guard_hit)
             {
                 // Name the failure the way Windows does, so a PE's
@@ -2213,6 +2351,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             ++g_fault_ud;
             SerialWrite("  reason : INVALID_OPCODE\n");
         }
+        else if (frame->vector == 21)
+        {
+            SerialWrite("  reason : CONTROL_PROTECTION (");
+            SerialWrite(duetos::arch::CetDecodeControlProtectionFault(frame->error_code));
+            SerialWrite(")\n");
+        }
         SerialWrite("  task : ");
         ::duetos::core::WriteCurrentTaskLabel();
         SerialWrite("\n  pid  : ");
@@ -2265,7 +2409,7 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // .dmp's exception code matches what a covering __try/__except
         // would have seen. Vectors with no structured-exception
         // analogue fall back to STATUS_BREAKPOINT (0x80000003).
-        u32 user_ntstatus = VectorToUserNtStatus(frame->vector);
+        u32 user_ntstatus = decoded_user_ntstatus;
         if (user_ntstatus == 0)
         {
             user_ntstatus = 0x80000003;
@@ -2520,6 +2664,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         ++g_fault_ud;
         SerialWrite("  reason    : INVALID_OPCODE\n");
     }
+    else if (frame->vector == 21)
+    {
+        SerialWrite("  reason    : CONTROL_PROTECTION (");
+        SerialWrite(duetos::arch::CetDecodeControlProtectionFault(frame->error_code));
+        SerialWrite(")\n");
+    }
 
     SerialWrite("  --\n");
     // GPRs. Each register is printed with its raw hex (existing
@@ -2666,13 +2816,16 @@ void IrqInstall(u8 vector, IrqHandler handler)
 
 u8 IrqAllocVector()
 {
-    if (g_msix_next_vector == 0 || g_msix_next_vector > kMsixVectorMax)
+    while (g_msix_next_vector != 0 && g_msix_next_vector <= kMsixVectorMax)
     {
-        return 0;
+        const u8 v = g_msix_next_vector++;
+        if (v == ::duetos::drivers::iommu::kVtdFaultIrqVector)
+        {
+            continue; // reserved for VT-d FECTL DMA fault IRQ
+        }
+        return v;
     }
-    const u8 v = g_msix_next_vector;
-    ++g_msix_next_vector;
-    return v;
+    return 0;
 }
 
 
@@ -2806,6 +2959,10 @@ void TrapsSelfTest()
     ntmap_ok &= (VectorToUserNtStatus(19) == 0xC00002B4); // #XM
     ntmap_ok &= (VectorToUserNtStatus(3) == 0);           // #BP — no analogue
     ntmap_ok &= (VectorToUserNtStatus(15) == 0);          // reserved — no analogue
+    ntmap_ok &= (DecodeX87FswToNtStatus(0x0041u, 0x0000u) == kNtStatusFloatStackCheck);
+    ntmap_ok &= (DecodeX87FswToNtStatus(0x0004u, 0x0000u) == kNtStatusFloatDivideByZero);
+    ntmap_ok &= (DecodeMxcsrToNtStatus(0x0004u) == kNtStatusFloatDivideByZero);
+    ntmap_ok &= (DecodeMxcsrToNtStatus(0x000Cu) == kNtStatusFloatMultipleTraps);
     if (ntmap_ok)
     {
         SerialWrite("[traps] vector->NTSTATUS table OK (SEH delivery + minidump share one map)\n");

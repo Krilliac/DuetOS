@@ -11,20 +11,21 @@ namespace duetos::drivers::gpu::intel
 namespace
 {
 
+u16 ReadLe16(const u8* buf, u32 off)
+{
+    return static_cast<u16>(static_cast<u32>(buf[off]) | (static_cast<u32>(buf[off + 1u]) << 8u));
+}
+
 // Little-endian dword read at byte offset `off` of `buf`. The image
 // is treated as raw bytes — Intel GSC images are LE regardless of
 // host endianness, and the parser MUST not assume alignment beyond
-// byte. (FPT entries are 32-byte aligned in practice; we don't
-// take that on faith.)
+// byte.
 u32 ReadLe32(const u8* buf, u32 off)
 {
-    return static_cast<u32>(buf[off]) | (static_cast<u32>(buf[off + 1]) << 8) | (static_cast<u32>(buf[off + 2]) << 16) |
-           (static_cast<u32>(buf[off + 3]) << 24);
+    return static_cast<u32>(buf[off]) | (static_cast<u32>(buf[off + 1u]) << 8u) |
+           (static_cast<u32>(buf[off + 2u]) << 16u) | (static_cast<u32>(buf[off + 3u]) << 24u);
 }
 
-// Compare 4 bytes against an ASCII tag. The FPT entry name field
-// is fixed-width (4 bytes, no NUL) so we never read past the
-// declared bound.
 bool NameEq(const u8* p, const char* tag)
 {
     return p[0] == static_cast<u8>(tag[0]) && p[1] == static_cast<u8>(tag[1]) && p[2] == static_cast<u8>(tag[2]) &&
@@ -36,11 +37,32 @@ void NameCopy(char* dst, const u8* src)
     for (u32 i = 0; i < kIntelGscPartitionNameBytes; ++i)
     {
         const u8 c = src[i];
-        // Sanitize — sanitise control bytes the same way the
-        // iwlwifi parser does. The field is printed to serial.
         dst[i] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
     }
     dst[kIntelGscPartitionNameBytes] = '\0';
+}
+
+void CopyCpdName(char* dst, const u8* src)
+{
+    u32 out_len = 0u;
+    for (u32 i = 0u; i < kIntelGscCpdEntryNameBytes; ++i)
+    {
+        const u8 c = src[i];
+        if (c == 0u)
+            break;
+        dst[out_len++] = (c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '?';
+    }
+    dst[out_len] = '\0';
+}
+
+bool EndsWithDotMan(const char* name)
+{
+    u32 len = 0u;
+    while (name[len] != '\0')
+        ++len;
+    if (len < 4u)
+        return false;
+    return name[len - 4u] == '.' && name[len - 3u] == 'm' && name[len - 2u] == 'a' && name[len - 1u] == 'n';
 }
 
 // Locate the `$FPT` marker. Modern GSC images place it at byte 0;
@@ -61,6 +83,30 @@ bool FindFptHeader(const u8* blob, u32 blob_size, u32* hdr_off, bool* rom_bypass
         return true;
     }
     return false;
+}
+
+void TryExtractEmbeddedCpd(const IntelGscFwSection& section, IntelGscFwParsed* parsed)
+{
+    if (parsed->cpd_present || section.data == nullptr || section.size < kIntelGscCpdHeaderBytes)
+        return;
+    if (ReadLe32(section.data, 0u) != kIntelGscCpdMarker)
+        return;
+
+    IntelGscCpdParsed cpd{};
+    auto cr = IntelGscCpdParse(section.data, section.size, &cpd);
+    if (!cr.has_value() || !cpd.valid)
+        return;
+
+    parsed->cpd_present = true;
+    parsed->cpd_header_version = cpd.header_version;
+    parsed->cpd_entry_count = cpd.num_entries_walked;
+    parsed->cpd_image_offset = section.image_offset;
+    if (cpd.manifest.valid)
+    {
+        parsed->manifest = cpd.manifest;
+        const u64 abs_off = static_cast<u64>(section.image_offset) + static_cast<u64>(cpd.manifest.cpd_relative_offset);
+        parsed->manifest.image_offset = (abs_off <= 0xFFFFFFFFull) ? static_cast<u32>(abs_off) : 0u;
+    }
 }
 
 } // namespace
@@ -90,7 +136,152 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
         return IntelGscPartitionKind::Fpfs;
     if (NameEq(p, "PMCP"))
         return IntelGscPartitionKind::Pmcp;
+    if (NameEq(p, "RBEP"))
+        return IntelGscPartitionKind::Rbep;
+    if (NameEq(p, "NFTP"))
+        return IntelGscPartitionKind::Nftp;
     return IntelGscPartitionKind::Unknown;
+}
+
+::duetos::core::Result<void> IntelGscManifestParse(const u8* data, u32 size, u32 cpd_rel_offset, u32 image_offset,
+                                                   IntelGscManifestMeta* out)
+{
+    if (data == nullptr || out == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    *out = IntelGscManifestMeta{};
+
+    if (size < kIntelGscManifestMinBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u32 header_type = ReadLe32(data, 0x00u);
+    const u32 header_len_dw = ReadLe32(data, 0x04u);
+    const u32 header_ver = ReadLe32(data, 0x08u);
+    const u32 vendor = ReadLe32(data, 0x10u);
+    const u32 date_bcd = ReadLe32(data, 0x14u);
+    const u32 size_dw = ReadLe32(data, 0x18u);
+    const u32 header_id = ReadLe32(data, 0x1Cu);
+
+    if (header_id != kIntelGscManifestMagic)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    if (vendor != kIntelGscVendorIntel)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    const u64 hdr_bytes = static_cast<u64>(header_len_dw) * 4ull;
+    const u64 total_bytes = static_cast<u64>(size_dw) * 4ull;
+    if (hdr_bytes < kIntelGscManifestMinBytes || hdr_bytes > static_cast<u64>(size))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    if (total_bytes != 0u && (total_bytes < hdr_bytes || total_bytes > static_cast<u64>(size)))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    out->valid = true;
+    out->cpd_relative_offset = cpd_rel_offset;
+    out->image_offset = image_offset;
+    out->length = size;
+    out->header_type = header_type;
+    out->header_length_dwords = header_len_dw;
+    out->header_version = header_ver;
+    out->vendor = vendor;
+    out->date_bcd = date_bcd;
+    out->size_dwords = size_dw;
+
+    out->fw_version.major = ReadLe16(data, 0x24u);
+    out->fw_version.minor = ReadLe16(data, 0x26u);
+    out->fw_version.hotfix = ReadLe16(data, 0x28u);
+    out->fw_version.build = ReadLe16(data, 0x2Au);
+    out->security_version = ReadLe32(data, 0x2Cu);
+    out->compat_version.major = ReadLe16(data, 0x30u);
+    out->compat_version.minor = ReadLe16(data, 0x32u);
+    out->compat_version.hotfix = ReadLe16(data, 0x34u);
+    out->compat_version.build = ReadLe16(data, 0x36u);
+    return {};
+}
+
+::duetos::core::Result<void> IntelGscCpdParse(const u8* blob, u32 blob_size, IntelGscCpdParsed* parsed)
+{
+    if (blob == nullptr || parsed == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    *parsed = IntelGscCpdParsed{};
+
+    if (blob_size < kIntelGscCpdHeaderBytes + kIntelGscCpdEntryBytes)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    if (ReadLe32(blob, 0x00u) != kIntelGscCpdMarker)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    // `$CPD` header (20 bytes minimum):
+    //   [+0x00..+0x04)  marker = "$CPD"
+    //   [+0x04..+0x08)  num_of_entries
+    //   [+0x08]         header_version (2 on MTL/ARL/LNL/BMG)
+    //   [+0x09]         entry_version (1)
+    //   [+0x0A]         header_length (>= 20)
+    //   [+0x0B]         flags / checksum
+    //   [+0x0C..+0x10)  partition_name (4 ASCII bytes)
+    //   [+0x10..+0x14)  crc32
+    parsed->num_entries_declared = ReadLe32(blob, 0x04u);
+    parsed->header_version = blob[0x08u];
+    parsed->entry_version = blob[0x09u];
+    parsed->header_length = blob[0x0Au];
+    parsed->flags = blob[0x0Bu];
+    NameCopy(parsed->partition_name, blob + 0x0Cu);
+    parsed->crc32 = ReadLe32(blob, 0x10u);
+
+    if (parsed->header_length < kIntelGscCpdHeaderBytes || parsed->header_length > blob_size)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+    if (parsed->num_entries_declared == 0u || parsed->num_entries_declared > kIntelGscCpdMaxEntries)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    const u64 entries_off = static_cast<u64>(parsed->header_length);
+    const u64 entries_end =
+        entries_off + static_cast<u64>(parsed->num_entries_declared) * static_cast<u64>(kIntelGscCpdEntryBytes);
+    if (entries_end > static_cast<u64>(blob_size))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+
+    for (u32 i = 0u; i < parsed->num_entries_declared; ++i)
+    {
+        const u32 e_off = static_cast<u32>(entries_off) + i * kIntelGscCpdEntryBytes;
+        const u8* e = blob + e_off;
+        IntelGscCpdEntry& slot = parsed->entries[i];
+
+        CopyCpdName(slot.name, e);
+        const u32 raw_off = ReadLe32(e, 0x0Cu);
+        slot.offset = raw_off & kIntelGscCpdEntryOffsetMask;
+        slot.huffman_compressed = (raw_off & kIntelGscCpdEntryHuffmanFlag) != 0u;
+        slot.length = ReadLe32(e, 0x10u);
+        slot.is_manifest = EndsWithDotMan(slot.name);
+
+        const u64 end_pos = static_cast<u64>(slot.offset) + static_cast<u64>(slot.length);
+        const bool span_ok = (slot.length == 0u) || (slot.offset < blob_size && end_pos <= static_cast<u64>(blob_size));
+        if (!span_ok)
+        {
+            ++parsed->invalid_entries;
+            continue;
+        }
+
+        slot.data = (slot.length > 0u) ? (blob + slot.offset) : nullptr;
+        ++parsed->num_entries_walked;
+
+        // Extract `$MN2` manifest metadata from the first valid `.man`
+        // entry (or any uncompressed entry carrying `$MN2` magic).
+        if (!parsed->manifest.valid && !slot.huffman_compressed && slot.data != nullptr &&
+            slot.length >= kIntelGscManifestMinBytes)
+        {
+            const bool looks_mn2 = (ReadLe32(slot.data, 0x1Cu) == kIntelGscManifestMagic);
+            if (slot.is_manifest || looks_mn2)
+            {
+                IntelGscManifestMeta meta{};
+                if (IntelGscManifestParse(slot.data, slot.length, slot.offset, slot.offset, &meta).has_value() &&
+                    meta.valid)
+                {
+                    slot.is_manifest = true;
+                    parsed->manifest = meta;
+                }
+            }
+        }
+    }
+
+    parsed->walked_bytes = static_cast<u32>(entries_end);
+    parsed->valid = (parsed->num_entries_walked > 0u);
+    return {};
 }
 
 ::duetos::core::Result<void> IntelGscFwParse(const u8* blob, u32 blob_size, IntelGscFwParsed* parsed)
@@ -99,8 +290,6 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     *parsed = {};
 
-    // Smallest possible legal image: header + one entry, no rom-
-    // bypass prelude. Reject anything below that outright.
     if (blob_size < kIntelGscFptHeaderBytes + kIntelGscFptEntryBytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
 
@@ -108,26 +297,9 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
     if (!FindFptHeader(blob, blob_size, &hdr_off, &parsed->rom_bypass_present))
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
 
-    // Need the full header inside the blob.
     if (hdr_off + kIntelGscFptHeaderBytes > blob_size)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
 
-    // FPT header layout (32 bytes), starting at hdr_off:
-    //   [+0..+4)   marker = "$FPT"
-    //   [+4..+8)   num_entries
-    //   [+8]       header_version
-    //   [+9]       entry_version
-    //   [+10]      header_length
-    //   [+11]      header_checksum
-    //   [+12..+14) ticks_to_add
-    //   [+14..+16) tokens_to_add
-    //   [+16..+20) reserved / uma_size
-    //   [+20..+24) flash-layout CRC32
-    //   [+24]      fitc_major
-    //   [+25]      fitc_minor
-    //   [+26]      fitc_hotfix
-    //   [+27]      fitc_build
-    //   [+28..+32) reserved
     parsed->num_entries_declared = ReadLe32(blob, hdr_off + 4);
     parsed->header_version = blob[hdr_off + 8];
     parsed->entry_version = blob[hdr_off + 9];
@@ -135,26 +307,15 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
     parsed->header_checksum = blob[hdr_off + 11];
     parsed->fitc_version_packed = ReadLe32(blob, hdr_off + 24);
 
-    // A reasonable upper bound. Real GSC images carry well under
-    // 32 entries; values past the cap are almost certainly a corrupt
-    // blob's first 4 bytes interpreted as count.
     if (parsed->num_entries_declared == 0 || parsed->num_entries_declared > kIntelGscMaxEntries)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
 
-    // Verify the entry array fits inside the blob.
     const u64 entries_off = static_cast<u64>(hdr_off) + kIntelGscFptHeaderBytes;
     const u64 entries_end =
         entries_off + static_cast<u64>(parsed->num_entries_declared) * static_cast<u64>(kIntelGscFptEntryBytes);
     if (entries_end > blob_size)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
 
-    // Walk every entry. Each is 32 bytes:
-    //   [+0..+4)   name (ASCII, 4 bytes)
-    //   [+4..+8)   reserved1
-    //   [+8..+12)  offset (image-relative)
-    //   [+12..+16) length
-    //   [+16..+28) reserved2
-    //   [+28..+32) partition_flags
     for (u32 i = 0; i < parsed->num_entries_declared; ++i)
     {
         const u32 e_off = static_cast<u32>(entries_off) + i * kIntelGscFptEntryBytes;
@@ -166,19 +327,12 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
         slot.length = ReadLe32(e, 12);
         slot.partition_flags = ReadLe32(e, 28);
 
-        // Bounds check the partition span against the image. An
-        // out-of-range entry doesn't kill the parse — many real
-        // GSC images list "future-use" entries with
-        // length=0 / offset=0; mark only those whose declared span
-        // genuinely escapes the blob.
         const u64 part_end = static_cast<u64>(slot.offset) + static_cast<u64>(slot.length);
         const bool span_ok = (slot.length == 0) || (slot.offset < blob_size && part_end <= blob_size);
 
         if (!span_ok)
         {
             ++parsed->invalid_entries;
-            // Defensive: we still walk the remainder so the caller
-            // sees the count correctly. Don't store a bogus view.
             continue;
         }
 
@@ -191,6 +345,9 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
         {
         case IntelGscPartitionKind::Ftpr:
             parsed->ftpr = sec;
+            break;
+        case IntelGscPartitionKind::Rbep:
+            parsed->rbep = sec;
             break;
         case IntelGscPartitionKind::Oprom:
             parsed->oprom = sec;
@@ -219,6 +376,15 @@ IntelGscPartitionKind IntelGscClassifyName(const char* four_bytes)
 
     parsed->walked_bytes = static_cast<u32>(entries_end);
     parsed->valid = (parsed->num_entries_walked > 0);
+
+    // Opportunistically extract `$CPD` + `$MN2` manifest metadata from
+    // FTPR (or RBEP on Meteor/Arrow/Lunar/Battlemage) when present.
+    if (parsed->valid)
+    {
+        TryExtractEmbeddedCpd(parsed->ftpr, parsed);
+        TryExtractEmbeddedCpd(parsed->rbep, parsed);
+    }
+
     return ::duetos::core::Result<void>{};
 }
 
@@ -240,6 +406,20 @@ void IntelGscFwLog(const IntelGscFwParsed& parsed)
     arch::SerialWriteHex(parsed.oprom_code.size);
     arch::SerialWrite(" ia_fw=");
     arch::SerialWriteHex(parsed.ia_fw.size);
+    if (parsed.cpd_present)
+    {
+        arch::SerialWrite(" cpd_ver=");
+        arch::SerialWriteHex(parsed.cpd_header_version);
+        if (parsed.manifest.valid)
+        {
+            arch::SerialWrite(" man_off=");
+            arch::SerialWriteHex(parsed.manifest.image_offset);
+            arch::SerialWrite(" fw_ver=");
+            arch::SerialWriteHex(parsed.manifest.fw_version.major);
+            arch::SerialWrite(".");
+            arch::SerialWriteHex(parsed.manifest.fw_version.minor);
+        }
+    }
     arch::SerialWrite(" unknown=");
     arch::SerialWriteHex(parsed.unknown_entries);
     arch::SerialWrite(" invalid=");
@@ -250,40 +430,14 @@ void IntelGscFwLog(const IntelGscFwParsed& parsed)
 
     if (parsed.manufacturing_flags != 0)
     {
-        // Manufacturing partitions (MFTP / DLMP) must never appear in a
-        // production GSC image. Their presence signals a factory-debug
-        // build — which may expose undocumented test interfaces on the
-        // GSC/ME side that are absent from production silicon.
-        //
-        // Enforcement routes through Image-Guard so the rejection honours
-        // the current guard mode: Advisory logs and continues; Enforce
-        // prompts the operator and returns false (blocked). Either way a
-        // WARN sentinel lands in the boot log so an operator can grep for it.
-        //
-        // Per-partition debug detail is gated at DEBUG so release boots
-        // stay quiet on the serial console.
-        //
-        // GAP: per-partition CPD/SHA-256 hash chain verification against
-        // the known-bad kFindingHashDeny catalogue — requires the CPD
-        // manifest parser and a populated hash table, neither of which
-        // exist yet; replace this block with Inspect() covering the FTPR
-        // payload once the CPD parser lands. — revisit when CPD parser lands.
         KLOG_DEBUG_V("drivers/gpu/intel-gsc-fw", "manufacturing_flags set", parsed.manufacturing_flags);
         if (parsed.manufacturing_flags & 0x1u)
             KLOG_DEBUG("drivers/gpu/intel-gsc-fw", "MFTP (manufacturing test partition) present in image");
         if (parsed.manufacturing_flags & 0x2u)
             KLOG_DEBUG("drivers/gpu/intel-gsc-fw", "DLMP (debug-logger manufacturing partition) present in image");
 
-        // Always emit a WARN so the sentinel appears regardless of guard
-        // mode — operators running Advisory still see the problem.
         KLOG_WARN("drivers/gpu/intel-gsc-fw", "GSC image carries manufacturing partition(s) — production load refused");
 
-        // Synthesise a descriptor for Image-Guard. No raw bytes are
-        // available at log time (IntelGscFwLog receives a view struct,
-        // not the blob pointer), so bytes=nullptr triggers the
-        // name-based deny path only. Gate() will: in Advisory mode log
-        // its own finding and return true; in Enforce mode prompt the
-        // operator and return false on denial.
         ::duetos::security::ImageDescriptor desc{};
         desc.kind = ::duetos::security::ImageKind::KernelThread;
         desc.name = "intel-gsc-fw:manufacturing-partition";
@@ -293,11 +447,6 @@ void IntelGscFwLog(const IntelGscFwParsed& parsed)
         const bool allowed = ::duetos::security::Gate(desc);
         if (!allowed)
         {
-            // Enforce mode: operator denied the image. The guard has
-            // already recorded the denial; emit a second WARN so the
-            // boot log marks the exact enforcement point, then KASSERT
-            // to halt the driver — the GSC must not be programmed with
-            // a manufacturing firmware on a production system.
             KLOG_WARN("drivers/gpu/intel-gsc-fw",
                       "Image-Guard denied GSC manufacturing firmware in Enforce mode — driver halted");
             KASSERT(false, "drivers/gpu/intel-gsc-fw",
@@ -309,12 +458,18 @@ void IntelGscFwLog(const IntelGscFwParsed& parsed)
 namespace
 {
 
+void WriteLe16(u8* buf, u32 off, u16 v)
+{
+    buf[off] = static_cast<u8>(v & 0xFFu);
+    buf[off + 1u] = static_cast<u8>((v >> 8u) & 0xFFu);
+}
+
 void WriteLe32(u8* buf, u32 off, u32 v)
 {
-    buf[off] = static_cast<u8>(v & 0xFF);
-    buf[off + 1] = static_cast<u8>((v >> 8) & 0xFF);
-    buf[off + 2] = static_cast<u8>((v >> 16) & 0xFF);
-    buf[off + 3] = static_cast<u8>((v >> 24) & 0xFF);
+    buf[off] = static_cast<u8>(v & 0xFFu);
+    buf[off + 1u] = static_cast<u8>((v >> 8u) & 0xFFu);
+    buf[off + 2u] = static_cast<u8>((v >> 16u) & 0xFFu);
+    buf[off + 3u] = static_cast<u8>((v >> 24u) & 0xFFu);
 }
 
 void WriteName(u8* buf, u32 off, const char* tag)
@@ -323,8 +478,6 @@ void WriteName(u8* buf, u32 off, const char* tag)
         buf[off + i] = static_cast<u8>(tag[i]);
 }
 
-// Build a synthetic FPT image into `buf`, with three entries: FTPR,
-// OPRO, and one unknown name. Returns the total used byte count.
 u32 BuildSyntheticImage(u8* buf, u32 cap, u32 fitc_packed, bool with_rom_bypass)
 {
     for (u32 i = 0; i < cap; ++i)
@@ -340,10 +493,10 @@ u32 BuildSyntheticImage(u8* buf, u32 cap, u32 fitc_packed, bool with_rom_bypass)
     constexpr u32 kEntries = 3;
     WriteLe32(buf, hdr_off + 0, kIntelGscFptMarker);
     WriteLe32(buf, hdr_off + 4, kEntries);
-    buf[hdr_off + 8] = 0x20;  // header_version
-    buf[hdr_off + 9] = 0x10;  // entry_version
-    buf[hdr_off + 10] = 0x20; // header_length = 32
-    buf[hdr_off + 11] = 0xAB; // header_checksum (not validated by parser yet)
+    buf[hdr_off + 8] = 0x20;
+    buf[hdr_off + 9] = 0x10;
+    buf[hdr_off + 10] = 0x20;
+    buf[hdr_off + 11] = 0xAB;
     WriteLe32(buf, hdr_off + 24, fitc_packed);
 
     const u32 entries_off = hdr_off + kIntelGscFptHeaderBytes;
@@ -366,7 +519,6 @@ u32 BuildSyntheticImage(u8* buf, u32 cap, u32 fitc_packed, bool with_rom_bypass)
     write_entry(1, "OPRO", oprom_off, oprom_size, 0x2);
     write_entry(2, "ZZZZ", unk_off, unk_size, 0x0);
 
-    // Stamp partition payloads with recognisable bytes.
     for (u32 i = 0; i < ftpr_size; ++i)
         buf[ftpr_off + i] = static_cast<u8>(0xA0 | (i & 0xF));
     for (u32 i = 0; i < oprom_size; ++i)
@@ -377,11 +529,68 @@ u32 BuildSyntheticImage(u8* buf, u32 cap, u32 fitc_packed, bool with_rom_bypass)
     return unk_off + unk_size;
 }
 
+u32 BuildSyntheticCpdWithManifest(u8* buf, u32 cap)
+{
+    for (u32 i = 0u; i < cap; ++i)
+        buf[i] = 0u;
+
+    constexpr u32 kEntries = 2u;
+    constexpr u32 kManOff = kIntelGscCpdHeaderBytes + kEntries * kIntelGscCpdEntryBytes; // 20 + 48 = 68
+    constexpr u32 kManLen = 128u;
+    constexpr u32 kCodeOff = kManOff + kManLen; // 196
+    constexpr u32 kCodeLen = 32u;
+    constexpr u32 kTotal = kCodeOff + kCodeLen; // 228
+    if (cap < kTotal)
+        return 0u;
+
+    WriteLe32(buf, 0x00u, kIntelGscCpdMarker);
+    WriteLe32(buf, 0x04u, kEntries);
+    buf[0x08u] = 2u;                                       // header_version
+    buf[0x09u] = 1u;                                       // entry_version
+    buf[0x0Au] = static_cast<u8>(kIntelGscCpdHeaderBytes); // 20
+    buf[0x0Bu] = 0u;
+    WriteName(buf, 0x0Cu, "FTPR");
+    WriteLe32(buf, 0x10u, 0x12345678u);
+
+    // Entry 0: "GSC_FW.man"
+    const u32 e0 = kIntelGscCpdHeaderBytes;
+    const char* man_name = "GSC_FW.man";
+    for (u32 i = 0u; man_name[i] != '\0'; ++i)
+        buf[e0 + i] = static_cast<u8>(man_name[i]);
+    WriteLe32(buf, e0 + 0x0Cu, kManOff);
+    WriteLe32(buf, e0 + 0x10u, kManLen);
+
+    // Entry 1: "GSC_FW.bin" (with Huffman flag bit 25 set)
+    const u32 e1 = kIntelGscCpdHeaderBytes + kIntelGscCpdEntryBytes;
+    const char* bin_name = "GSC_FW.bin";
+    for (u32 i = 0u; bin_name[i] != '\0'; ++i)
+        buf[e1 + i] = static_cast<u8>(bin_name[i]);
+    WriteLe32(buf, e1 + 0x0Cu, kCodeOff | kIntelGscCpdEntryHuffmanFlag);
+    WriteLe32(buf, e1 + 0x10u, kCodeLen);
+
+    // `$MN2` manifest at kManOff
+    WriteLe32(buf, kManOff + 0x00u, 4u);          // header_type
+    WriteLe32(buf, kManOff + 0x04u, 32u);         // header_length_dwords (128 B)
+    WriteLe32(buf, kManOff + 0x08u, 0x00020000u); // header_version
+    WriteLe32(buf, kManOff + 0x10u, kIntelGscVendorIntel);
+    WriteLe32(buf, kManOff + 0x14u, 0x20260415u); // date_bcd
+    WriteLe32(buf, kManOff + 0x18u, 32u);         // size_dwords
+    WriteLe32(buf, kManOff + 0x1Cu, kIntelGscManifestMagic);
+    WriteLe16(buf, kManOff + 0x24u, 102u);  // fw_version.major (BMG/LNL)
+    WriteLe16(buf, kManOff + 0x26u, 0u);    // fw_version.minor
+    WriteLe16(buf, kManOff + 0x28u, 10u);   // fw_version.hotfix
+    WriteLe16(buf, kManOff + 0x2Au, 1878u); // fw_version.build
+    WriteLe32(buf, kManOff + 0x2Cu, 5u);    // security_version
+    WriteLe16(buf, kManOff + 0x30u, 1u);    // compat.major
+    WriteLe16(buf, kManOff + 0x32u, 2u);    // compat.minor
+
+    return kTotal;
+}
+
 } // namespace
 
 void IntelGscFwSelfTest()
 {
-    // Synthetic image in a static buffer (no heap allocation).
     constexpr u32 kBufBytes = 384;
     static u8 buf[kBufBytes] = {};
     const u32 used = BuildSyntheticImage(buf, kBufBytes, 0x04030201u, /*with_rom_bypass=*/false);
@@ -423,7 +632,7 @@ void IntelGscFwSelfTest()
         u8 bad[kIntelGscFptHeaderBytes + kIntelGscFptEntryBytes] = {};
         WriteLe32(bad, 0, 0xDEADBEEFu);
         IntelGscFwParsed p{};
-        auto rr = IntelGscFwParse(bad, sizeof(bad), &p);
+        auto rr = IntelGscFwParse(bad, static_cast<u32>(sizeof(bad)), &p);
         KASSERT(!rr.has_value() && rr.error() == ::duetos::core::ErrorCode::Corrupt, "drivers/gpu/intel-gsc-fw",
                 "selftest bad-marker should return Corrupt");
     }
@@ -434,7 +643,7 @@ void IntelGscFwSelfTest()
         WriteLe32(oversize, 0, kIntelGscFptMarker);
         WriteLe32(oversize, 4, 0x80000000u);
         IntelGscFwParsed p{};
-        auto rr = IntelGscFwParse(oversize, sizeof(oversize), &p);
+        auto rr = IntelGscFwParse(oversize, static_cast<u32>(sizeof(oversize)), &p);
         KASSERT(!rr.has_value() && rr.error() == ::duetos::core::ErrorCode::Corrupt, "drivers/gpu/intel-gsc-fw",
                 "selftest oversize-num-entries should return Corrupt");
     }
@@ -443,9 +652,9 @@ void IntelGscFwSelfTest()
     {
         u8 ov[kIntelGscFptHeaderBytes + kIntelGscFptEntryBytes] = {};
         WriteLe32(ov, 0, kIntelGscFptMarker);
-        WriteLe32(ov, 4, 4); // claims 4 entries but blob only fits 1
+        WriteLe32(ov, 4, 4);
         IntelGscFwParsed p{};
-        auto rr = IntelGscFwParse(ov, sizeof(ov), &p);
+        auto rr = IntelGscFwParse(ov, static_cast<u32>(sizeof(ov)), &p);
         KASSERT(!rr.has_value() && rr.error() == ::duetos::core::ErrorCode::Corrupt, "drivers/gpu/intel-gsc-fw",
                 "selftest entry-array-overflow should return Corrupt");
     }
@@ -454,21 +663,19 @@ void IntelGscFwSelfTest()
     {
         u8 small[8] = {};
         IntelGscFwParsed p{};
-        auto rr = IntelGscFwParse(small, sizeof(small), &p);
+        auto rr = IntelGscFwParse(small, static_cast<u32>(sizeof(small)), &p);
         KASSERT(!rr.has_value() && rr.error() == ::duetos::core::ErrorCode::InvalidArgument, "drivers/gpu/intel-gsc-fw",
                 "selftest short-input should return InvalidArgument");
     }
 
-    // Negative case: a single entry whose declared span leaves the
-    // blob. The parse itself succeeds; that one entry is counted as
-    // invalid, the FTPR slot is empty.
+    // Negative case: bogus entry span.
     {
         constexpr u32 kImg = kIntelGscFptHeaderBytes + kIntelGscFptEntryBytes;
         u8 bogus[kImg] = {};
         WriteLe32(bogus, 0, kIntelGscFptMarker);
         WriteLe32(bogus, 4, 1);
         WriteName(bogus, kIntelGscFptHeaderBytes + 0, "FTPR");
-        WriteLe32(bogus, kIntelGscFptHeaderBytes + 8, 0xFFFF0000u); // offset way past blob
+        WriteLe32(bogus, kIntelGscFptHeaderBytes + 8, 0xFFFF0000u);
         WriteLe32(bogus, kIntelGscFptHeaderBytes + 12, 0x10);
         IntelGscFwParsed p{};
         auto rr = IntelGscFwParse(bogus, kImg, &p);
@@ -478,10 +685,7 @@ void IntelGscFwSelfTest()
                 "selftest bogus-span FTPR slot should be empty");
     }
 
-    // Manufacturing-flag detection: synthesize an image whose only
-    // non-skeleton entry is MFTP. The parse must set bit 0. Then verify
-    // IntelGscFwLog runs the Image-Guard path without panicking in
-    // Advisory mode (the default at boot), which always allows.
+    // Manufacturing-flag detection.
     {
         constexpr u32 kImg = kIntelGscFptHeaderBytes + kIntelGscFptEntryBytes + 16;
         u8 mfg[kImg] = {};
@@ -496,14 +700,26 @@ void IntelGscFwSelfTest()
         KASSERT((p.manufacturing_flags & 0x1u) != 0u, "drivers/gpu/intel-gsc-fw",
                 "selftest mfg-detect bit 0 should be set");
 
-        // IntelGscFwLog with manufacturing_flags set calls security::Gate()
-        // in Advisory mode (the guard default at boot). Advisory always
-        // returns true, so no KASSERT fires here. This confirms the Guard
-        // path executes without panicking on an advisory boot.
         const ::duetos::security::Mode prior = ::duetos::security::GuardMode();
         KASSERT(prior == ::duetos::security::Mode::Advisory, "drivers/gpu/intel-gsc-fw",
                 "selftest expects Advisory guard mode (boot default)");
-        IntelGscFwLog(p); // must not KASSERT in Advisory mode
+        IntelGscFwLog(p);
+    }
+
+    // Wave 23: `$CPD` + `$MN2` manifest metadata extraction.
+    {
+        static u8 cpd_buf[384] = {};
+        const u32 cpd_len = BuildSyntheticCpdWithManifest(cpd_buf, static_cast<u32>(sizeof(cpd_buf)));
+        KASSERT(cpd_len > 0u, "drivers/gpu/intel-gsc-fw", "selftest cpd build failed");
+        IntelGscCpdParsed cpd{};
+        auto cr = IntelGscCpdParse(cpd_buf, cpd_len, &cpd);
+        KASSERT(cr.has_value() && cpd.valid, "drivers/gpu/intel-gsc-fw", "selftest cpd parse failed");
+        KASSERT(cpd.header_version == 2u && cpd.num_entries_walked == 2u, "drivers/gpu/intel-gsc-fw",
+                "selftest cpd header mismatch");
+        KASSERT(cpd.entries[1].huffman_compressed && cpd.entries[1].offset == 196u, "drivers/gpu/intel-gsc-fw",
+                "selftest cpd huffman flag/offset mismatch");
+        KASSERT(cpd.manifest.valid && cpd.manifest.fw_version.major == 102u && cpd.manifest.fw_version.build == 1878u,
+                "drivers/gpu/intel-gsc-fw", "selftest cpd manifest version mismatch");
     }
 
     arch::SerialWrite("[intel-gsc-fw] selftest pass\n");

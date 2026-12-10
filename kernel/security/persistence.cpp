@@ -59,6 +59,13 @@ inline u32 LoadLE32(const u8* p)
 
 using duetos::core::StrLen;
 
+u32 BoundedStrLenU32(const char* s)
+{
+    const usize len = StrLen(s);
+    constexpr usize kMaxU32 = static_cast<usize>(~u32{0});
+    return len > kMaxU32 ? ~u32{0} : static_cast<u32>(len);
+}
+
 // Pack the cleartext header (everything that precedes the
 // ciphertext). Returns the number of bytes written
 // (= kPersistenceHeaderBytes).
@@ -261,16 +268,17 @@ void PersistenceSelfTest()
     p.parallelism = 1;
 
     const char* pw = "the right password";
-    const u32 pw_len = StrLen(pw);
+    const u32 pw_len = BoundedStrLenU32(pw);
 
     const u32 cap = PersistenceEncodedSize(kRecCount, kRecSize);
     u8 envelope[kPersistenceHeaderBytes + kRecCount * kRecSize + kPersistenceMacBytes];
-    KASSERT(cap == sizeof(envelope), "security/persistence", "envelope size mismatch (header math broke)");
+    constexpr u32 kEnvelopeBytes = static_cast<u32>(sizeof(envelope));
+    KASSERT(cap == kEnvelopeBytes, "security/persistence", "envelope size mismatch (header math broke)");
 
     u32 written = 0;
-    KASSERT(PersistenceEncode(plaintext, kRecCount, kRecSize, pw, pw_len, p, envelope, sizeof(envelope), &written),
+    KASSERT(PersistenceEncode(plaintext, kRecCount, kRecSize, pw, pw_len, p, envelope, kEnvelopeBytes, &written),
             "security/persistence", "encode failed");
-    KASSERT(written == sizeof(envelope), "security/persistence", "encode wrote wrong number of bytes");
+    KASSERT(written == kEnvelopeBytes, "security/persistence", "encode wrote wrong number of bytes");
 
     // Sanity: ciphertext != plaintext (otherwise the AEAD is a
     // no-op — would catch a regression where we skip the
@@ -283,59 +291,59 @@ void PersistenceSelfTest()
 
     // Round-trip decrypt: must succeed and yield byte-identical bytes.
     u8 recovered[kRecCount * kRecSize];
+    constexpr u32 kPlaintextBytes = static_cast<u32>(sizeof(recovered));
     u32 got_count = 0, got_size = 0;
-    KASSERT(
-        PersistenceDecode(envelope, sizeof(envelope), pw, pw_len, recovered, sizeof(recovered), &got_count, &got_size),
-        "security/persistence", "decode rejected its own envelope");
+    KASSERT(PersistenceDecode(envelope, kEnvelopeBytes, pw, pw_len, recovered, kPlaintextBytes, &got_count, &got_size),
+            "security/persistence", "decode rejected its own envelope");
     KASSERT(got_count == kRecCount, "security/persistence", "decode returned wrong record_count");
     KASSERT(got_size == kRecSize, "security/persistence", "decode returned wrong record_size");
-    KASSERT(BytesEq(recovered, plaintext, sizeof(plaintext)), "security/persistence", "round-trip plaintext mismatch");
+    KASSERT(BytesEq(recovered, plaintext, kPlaintextBytes), "security/persistence", "round-trip plaintext mismatch");
 
     // Tampered MAC.
     {
         u8 tampered[sizeof(envelope)];
-        for (u32 i = 0; i < sizeof(envelope); ++i)
+        for (u32 i = 0; i < kEnvelopeBytes; ++i)
             tampered[i] = envelope[i];
-        tampered[sizeof(envelope) - 1] ^= 0x01;
-        KASSERT(!PersistenceDecode(tampered, sizeof(envelope), pw, pw_len, recovered, sizeof(recovered), &got_count,
-                                   &got_size),
-                "security/persistence", "tampered MAC accepted");
+        tampered[kEnvelopeBytes - 1] ^= 0x01;
+        KASSERT(
+            !PersistenceDecode(tampered, kEnvelopeBytes, pw, pw_len, recovered, kPlaintextBytes, &got_count, &got_size),
+            "security/persistence", "tampered MAC accepted");
     }
 
     // Tampered ciphertext.
     {
         u8 tampered[sizeof(envelope)];
-        for (u32 i = 0; i < sizeof(envelope); ++i)
+        for (u32 i = 0; i < kEnvelopeBytes; ++i)
             tampered[i] = envelope[i];
         tampered[kPersistenceHeaderBytes + 4] ^= 0x01;
-        KASSERT(!PersistenceDecode(tampered, sizeof(envelope), pw, pw_len, recovered, sizeof(recovered), &got_count,
-                                   &got_size),
-                "security/persistence", "tampered ciphertext accepted");
+        KASSERT(
+            !PersistenceDecode(tampered, kEnvelopeBytes, pw, pw_len, recovered, kPlaintextBytes, &got_count, &got_size),
+            "security/persistence", "tampered ciphertext accepted");
     }
 
     // Tampered header byte (record_count field) — covered by the
     // AEAD's associated-data MAC.
     {
         u8 tampered[sizeof(envelope)];
-        for (u32 i = 0; i < sizeof(envelope); ++i)
+        for (u32 i = 0; i < kEnvelopeBytes; ++i)
             tampered[i] = envelope[i];
         tampered[8] ^= 0x01; // first byte of record_count
-        KASSERT(!PersistenceDecode(tampered, sizeof(envelope), pw, pw_len, recovered, sizeof(recovered), &got_count,
-                                   &got_size),
-                "security/persistence", "tampered header accepted");
+        KASSERT(
+            !PersistenceDecode(tampered, kEnvelopeBytes, pw, pw_len, recovered, kPlaintextBytes, &got_count, &got_size),
+            "security/persistence", "tampered header accepted");
     }
 
     // Wrong password.
     {
         const char* wrong = "the wrong password";
-        KASSERT(!PersistenceDecode(envelope, sizeof(envelope), wrong, StrLen(wrong), recovered, sizeof(recovered),
+        KASSERT(!PersistenceDecode(envelope, kEnvelopeBytes, wrong, BoundedStrLenU32(wrong), recovered, kPlaintextBytes,
                                    &got_count, &got_size),
                 "security/persistence", "wrong password accepted");
     }
 
     // Truncated input.
     {
-        KASSERT(!PersistenceDecode(envelope, 10, pw, pw_len, recovered, sizeof(recovered), &got_count, &got_size),
+        KASSERT(!PersistenceDecode(envelope, 10, pw, pw_len, recovered, kPlaintextBytes, &got_count, &got_size),
                 "security/persistence", "truncated input accepted");
     }
 

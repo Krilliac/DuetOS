@@ -1,8 +1,13 @@
+#include "core/boot_safety_policy.h"
+#include "util/types.h"
+
+#ifndef DUETOS_VIRTIO_BLK_PURE_ONLY
 #include "drivers/storage/block.h"
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_pci.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
@@ -12,6 +17,7 @@
 #include "mm/page.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
+#endif
 
 /*
  * virtio-blk — block device.
@@ -64,10 +70,14 @@
  *     itself. Poll mode loses nothing — without an IRQ there is
  *     no wakeup to parallelise around.
  *
- * GAP: config-change interrupts are not consumed (the device's
- * MSI-X config vector stays parked at NO_VECTOR), so a runtime
- * capacity resize goes unnoticed — revisit if a hot-resize
- * workload appears. A request that times out abandons its slot;
+ * Config change (virtio 1.0 §5.2.6 capacity resize): when the queue
+ * MSI-X bind succeeds, MSI-X table entry 1 is bound to
+ * VirtioBlkConfigIrqHandler and routed via common_cfg msix_config
+ * (VirtioBindConfigMsix). The ISR re-reads `capacity` under the
+ * config_generation protocol and publishes a grow/shrink through
+ * BlockDeviceUpdateCapacity (IRQ-safe). GAP: polling mode (no MSI-X)
+ * and devices whose MSI-X table has a single entry still miss runtime
+ * resizes. A request that times out abandons its slot;
  * the slot is quarantined until the device's late completion
  * arrives (ClaimSlot then reclaims it) so a stalled device
  * degrades capacity instead of corrupting a successor request.
@@ -75,6 +85,72 @@
 
 namespace duetos::drivers::virtio
 {
+
+// Completion budget at the 100 Hz scheduler tick (FL-03):
+//   - Bare metal: 200 ticks (2 s).
+//   - Emulator (QEMU TCG / KVM under host I/O pressure): 600 ticks (6 s)
+//     so host scheduling stalls never trip false write timeouts.
+inline constexpr u64 kBlkBudgetTicks = 200u;
+inline constexpr u64 kBlkEmulatorBudgetTicks = 600u;
+
+constexpr u64 VirtioBlkEffectiveBudgetTicks(bool is_emulator)
+{
+    return is_emulator ? kBlkEmulatorBudgetTicks : kBlkBudgetTicks;
+}
+
+// Pure disk-write safety contract (`no-disk-write` / `hw-safe=1`):
+// only `VIRTIO_BLK_T_IN` (0 = read) is non-mutating; writes, flushes,
+// and discards must fail closed with zero queue submission when either
+// the device is read-only or `duetos::core::BootNoDiskWrite()` is active.
+constexpr bool VirtioBlkHdrTypeMutatesDisk(u32 hdr_type)
+{
+    return hdr_type != 0u;
+}
+
+constexpr bool VirtioBlkMutationAllowed(bool dev_read_only, bool boot_no_disk_write)
+{
+    return !dev_read_only && !boot_no_disk_write;
+}
+
+inline bool VirtioBlkAllowsDiskMutation(bool dev_read_only)
+{
+    return VirtioBlkMutationAllowed(dev_read_only, ::duetos::core::BootNoDiskWrite());
+}
+
+struct VirtioBlkExpiryRecoveryResult
+{
+    bool completed;
+    bool final_sweep_ran;
+    u32 drained;
+};
+
+using VirtioBlkLockedDrainFn = u32 (*)(void* ctx, u8* out_slot_done);
+
+// Pure post-expiry completion recovery contract (FL-03): before abandoning a
+// slot on deadline expiry, perform ONE final vq_lock-guarded used-ring drain
+// + slot->done check so a completion that landed right as the tick counter
+// rolled past budget succeeds cleanly.
+inline VirtioBlkExpiryRecoveryResult VirtioBlkWaitExpiryRecovery(bool slot_done_now, bool deadline_expired,
+                                                                 VirtioBlkLockedDrainFn locked_drain_fn, void* ctx)
+{
+    if (slot_done_now)
+    {
+        return VirtioBlkExpiryRecoveryResult{true, false, 0u};
+    }
+    if (!deadline_expired)
+    {
+        return VirtioBlkExpiryRecoveryResult{false, false, 0u};
+    }
+    u8 done_after = 0u;
+    u32 drained = 0u;
+    if (locked_drain_fn != nullptr)
+    {
+        drained = locked_drain_fn(ctx, &done_after);
+    }
+    return VirtioBlkExpiryRecoveryResult{done_after != 0u, true, drained};
+}
+
+#ifndef DUETOS_VIRTIO_BLK_PURE_ONLY
 
 // VIRTIO_BLK_F_* — driver opts into a small set. SEG_MAX +
 // BLK_SIZE + RO are the ones the read/write path uses.
@@ -129,10 +205,6 @@ constexpr u32 kBlkSlotDiscardOff = 32;
 static_assert(kBlkSlots * kBlkDescsPerSlot <= kVirtqDefaultSize, "slot partition must fit the queue");
 static_assert(kBlkSlots * kBlkSlotStride <= 4096, "slot scratch regions must fit one page");
 
-// Completion budget: ~2 s at the 100 Hz scheduler tick. Matches
-// the old ~5M-pause poll budget in spirit; tick-based so IRQ-mode
-// waiters can sleep instead of burning CPU.
-constexpr u64 kBlkBudgetTicks = 200;
 // Per-block chunk while waiting. Bounds the cross-CPU lost-wakeup
 // window (ISR wake landing between a waiter's re-check and its
 // enqueue) to one chunk.
@@ -151,13 +223,14 @@ struct ReqSlot
 
 struct DeviceState
 {
+    bool attached;
     bool up;
     bool read_only;
     bool discard;
     u8 irq_vector;        // bound MSI-X IDT vector; 0 = polling mode
     u8 num_slots;         // usable slots: min(kBlkSlots, queue_size / 3)
     bool irq_path_logged; // one-shot "irq-completion path active" sentinel
-    u8 _pad[2];
+    u8 config_vector;     // bound config-change MSI-X IDT vector; 0 = none
 
     VirtioPciLayout layout;
     VirtioQueue q;
@@ -179,6 +252,10 @@ struct DeviceState
     // Completions recovered by WaitForSlot's chunk-wakeup sweep when an
     // MSI-X interrupt edge was coalesced or missed under KVM/SMP load.
     u64 chunk_recoveries;
+    // Config-change interrupts seen / capacity resizes published to the
+    // block layer (relaxed atomics, written by the config ISR).
+    u64 config_changes;
+    u64 capacity_updates;
 
     ReqSlot slots[kBlkSlots];
 
@@ -201,15 +278,11 @@ constinit DeviceState g_blk = {};
 
 // --- IRQ-driven completion + multi-in-flight slot machinery -----------------
 
-// Drain any completed entries from the virtqueue's used ring under
-// vq_lock and mark their slots done. Called both from the MSI-X
-// ISR (`from_irq=true`, which bumps `irq_completions`) and from
-// `WaitForSlot` after a chunk wait (`from_irq=false`, which self-heals
-// if an MSI-X edge was coalesced or missed under KVM/SMP load).
-u32 DrainCompletedSlots(DeviceState* dev, bool from_irq)
+// Drain any completed entries from the virtqueue's used ring while caller
+// holds `dev->vq_lock` and mark their slots done.
+u32 DrainUsedRingLocked(DeviceState* dev, bool from_irq)
 {
     u32 drained = 0;
-    auto flags = sync::SpinLockAcquire(dev->vq_lock);
     u32 id = 0;
     u32 used_len = 0;
     while (VirtioQueueTryPop(&dev->q, &id, &used_len))
@@ -223,7 +296,22 @@ u32 DrainCompletedSlots(DeviceState* dev, bool from_irq)
             ++dev->chunk_recoveries;
         ++drained;
     }
-    sync::SpinLockRelease(dev->vq_lock, flags);
+    return drained;
+}
+
+// Acquire `vq_lock`, drain completed entries via `DrainUsedRingLocked`, and
+// wake parked completion waiters outside the spinlock. Called both from the
+// MSI-X ISR (`from_irq=true`, which bumps `irq_completions`) and from
+// `WaitForSlot` after a chunk wait (`from_irq=false`, which self-heals if an
+// MSI-X edge was coalesced or missed under KVM/SMP load).
+u32 DrainCompletedSlots(DeviceState* dev, bool from_irq)
+{
+    u32 drained = 0;
+    {
+        auto flags = sync::SpinLockAcquire(dev->vq_lock);
+        drained = DrainUsedRingLocked(dev, from_irq);
+        sync::SpinLockRelease(dev->vq_lock, flags);
+    }
     if (drained != 0)
         duetos::sched::WaitQueueWakeAll(&dev->cq_wait);
     return drained;
@@ -239,6 +327,33 @@ void VirtioBlkIrqHandler()
     (void)DrainCompletedSlots(&g_blk, /*from_irq=*/true);
 }
 
+// Config-change MSI-X handler (virtio 1.0 §5.2.6). IRQ context, same
+// rules as VirtioBlkIrqHandler (no EOI, no logging). Work: a bounded
+// generation-checked MMIO re-read of `capacity` plus the IRQ-safe block
+// registry update. A device that has not finished registering
+// (block_handle still invalid) or is being detached is ignored.
+void VirtioBlkConfigIrqHandler()
+{
+    if (!__atomic_load_n(&g_blk.up, __ATOMIC_ACQUIRE))
+        return;
+    __atomic_fetch_add(&g_blk.config_changes, 1u, __ATOMIC_RELAXED);
+    const u32 handle = __atomic_load_n(&g_blk.block_handle, __ATOMIC_ACQUIRE);
+    if (handle == duetos::drivers::storage::kBlockHandleInvalid)
+        return;
+    u64 reread = 0;
+    if (!VirtioReadDeviceCfg64(&g_blk.layout, /*offset=*/0u, &reread))
+        return;
+    const u64 registered = __atomic_load_n(&g_blk.sector_count, __ATOMIC_ACQUIRE);
+    const auto change = virtio_irq_contract::EvaluateCapacityChange(registered, reread);
+    if (change != virtio_irq_contract::CapacityChange::Grew && change != virtio_irq_contract::CapacityChange::Shrank)
+        return;
+    if (duetos::drivers::storage::BlockDeviceUpdateCapacity(handle, reread))
+    {
+        __atomic_store_n(&g_blk.sector_count, reread, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_blk.capacity_updates, 1u, __ATOMIC_RELAXED);
+    }
+}
+
 // Claim a free request slot, blocking (bounded) when all are in
 // flight. Returns the slot index, or -1 on timeout. A slot whose
 // waiter abandoned it (completion timeout) is reclaimed once the
@@ -247,7 +362,8 @@ void VirtioBlkIrqHandler()
 // be reused.
 i32 ClaimSlot(DeviceState* dev)
 {
-    const u64 deadline = duetos::arch::TimerTicks() + kBlkBudgetTicks;
+    const u64 budget_ticks = VirtioBlkEffectiveBudgetTicks(duetos::arch::IsEmulator());
+    const u64 deadline = duetos::arch::TimerTicks() + budget_ticks;
     for (;;)
     {
         {
@@ -299,6 +415,30 @@ void ReleaseSlot(DeviceState* dev, u32 slot, bool abandoned)
     }
 }
 
+struct FinalSweepCtx
+{
+    DeviceState* dev;
+    u32 slot;
+};
+
+u32 FinalSweepLockedDrain(void* raw_ctx, u8* out_slot_done)
+{
+    auto* ctx = static_cast<FinalSweepCtx*>(raw_ctx);
+    u32 drained = 0;
+    u8 done = 0;
+    {
+        auto flags = sync::SpinLockAcquire(ctx->dev->vq_lock);
+        drained = DrainUsedRingLocked(ctx->dev, /*from_irq=*/false);
+        done = __atomic_load_n(&ctx->dev->slots[ctx->slot].done, __ATOMIC_ACQUIRE);
+        sync::SpinLockRelease(ctx->dev->vq_lock, flags);
+    }
+    if (drained != 0)
+        duetos::sched::WaitQueueWakeAll(&ctx->dev->cq_wait);
+    if (out_slot_done != nullptr)
+        *out_slot_done = done;
+    return drained;
+}
+
 // Shared completion wait — the one helper behind read/write/flush/
 // discard, modeled on nvme.cpp's SubmitAndWait tail. IRQ mode
 // blocks on cq_wait (the ISR marks the slot done) and self-heals on
@@ -308,7 +448,8 @@ void ReleaseSlot(DeviceState* dev, u32 slot, bool abandoned)
 // is set, false on budget exhaustion.
 bool WaitForSlot(DeviceState* dev, u32 slot)
 {
-    const u64 deadline = duetos::arch::TimerTicks() + kBlkBudgetTicks;
+    const u64 budget_ticks = VirtioBlkEffectiveBudgetTicks(duetos::arch::IsEmulator());
+    const u64 deadline = duetos::arch::TimerTicks() + budget_ticks;
     for (;;)
     {
         const bool done_now = (__atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0);
@@ -318,8 +459,16 @@ bool WaitForSlot(DeviceState* dev, u32 slot)
             return true;
         if (action == virtio_irq_contract::ChunkWakeAction::FinalSweepBeforeTimeout)
         {
-            (void)DrainCompletedSlots(dev, /*from_irq=*/false);
-            return __atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0;
+            FinalSweepCtx sweep_ctx{dev, slot};
+            const VirtioBlkExpiryRecoveryResult recovery =
+                VirtioBlkWaitExpiryRecovery(done_now, expired, &FinalSweepLockedDrain, &sweep_ctx);
+            return recovery.completed;
+        }
+        if (VirtioPciDeviceGone(&dev->layout))
+        {
+            __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
+            KLOG_WARN("drivers/virtio/blk", "device vanished during I/O wait; failing fast");
+            return false;
         }
         if (dev->irq_vector != 0)
         {
@@ -356,6 +505,9 @@ struct BlkSubmit
 // release. Returns 0 on an OK status byte, -1 on timeout / non-OK.
 i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
 {
+    if (VirtioBlkHdrTypeMutatesDisk(sub.hdr_type) && ::duetos::core::BootNoDiskWrite())
+        return -1;
+
     const bool poll_mode = (dev->irq_vector == 0);
     if (poll_mode)
         duetos::sched::MutexLock(&dev->req_lock);
@@ -420,8 +572,11 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
 
     // Publish under vq_lock — serialises next_avail / avail->idx /
     // the notify doorbell across concurrent submitters.
+    // Full sequential-consistency fence ensures all descriptor and scratch
+    // header writes are visible before ringing the queue doorbell (FL-03).
     {
         auto flags = sync::SpinLockAcquire(dev->vq_lock);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         VirtioQueuePublish(&dev->layout, &dev->q, head);
         sync::SpinLockRelease(dev->vq_lock, flags);
     }
@@ -455,9 +610,14 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
 
 i32 VirtioBlkBlockRequest(DeviceState* dev, u64 lba, u32 count, void* buf, bool is_write)
 {
-    if (dev == nullptr || !dev->up || buf == nullptr || count == 0)
+    if (dev == nullptr || !__atomic_load_n(&dev->up, __ATOMIC_ACQUIRE) || buf == nullptr || count == 0)
         return -1;
-    if (is_write && dev->read_only)
+    if (VirtioPciDeviceGone(&dev->layout))
+    {
+        __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
+        return -1;
+    }
+    if (is_write && !VirtioBlkAllowsDiskMutation(dev->read_only))
         return -1;
 
     // The block layer already bounds-checked against sector_count
@@ -490,6 +650,8 @@ i32 VirtioBlkBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 
 i32 VirtioBlkBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
+    if (::duetos::core::BootNoDiskWrite())
+        return -1;
     // Write data is driver-write in the chain (host reads from
     // the buffer), so the device doesn't touch our buffer — the
     // const_cast strips the C-side promise, not the actual
@@ -502,7 +664,9 @@ i32 VirtioBlkBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 i32 VirtioBlkBlockFlush(void* cookie)
 {
     auto* dev = static_cast<DeviceState*>(cookie);
-    if (dev == nullptr || !dev->up)
+    if (dev == nullptr || !__atomic_load_n(&dev->up, __ATOMIC_ACQUIRE))
+        return -1;
+    if (::duetos::core::BootNoDiskWrite())
         return -1;
 
     // VIRTIO_BLK_T_FLUSH: header.sector is ignored, no data
@@ -522,9 +686,11 @@ i32 VirtioBlkBlockFlush(void* cookie)
 i32 VirtioBlkBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     auto* dev = static_cast<DeviceState*>(cookie);
-    if (dev == nullptr || !dev->up)
+    if (dev == nullptr || !__atomic_load_n(&dev->up, __ATOMIC_ACQUIRE))
         return -1;
     if (count == 0)
+        return -1;
+    if (::duetos::core::BootNoDiskWrite())
         return -1;
     if (!dev->discard)
         return 0; // Hint dropped — caller treats this as success.
@@ -551,12 +717,62 @@ constinit const duetos::drivers::storage::BlockOps kBlkOps = {
 
 bool VirtioBlkIsAttached(pci::DeviceAddress addr)
 {
-    return g_blk.up && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
+    return __atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE) && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
+}
+
+bool VirtioBlkDetach(pci::DeviceAddress addr)
+{
+    if (!VirtioBlkIsAttached(addr))
+        return false;
+    __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
+    VirtioPciParkUnclaimed(&g_blk.layout);
+    if (g_blk.irq_vector != 0u)
+    {
+        duetos::arch::IrqInstall(g_blk.irq_vector, nullptr);
+        g_blk.irq_vector = 0u;
+    }
+    if (g_blk.config_vector != 0u)
+    {
+        duetos::arch::IrqInstall(g_blk.config_vector, nullptr);
+        g_blk.config_vector = 0u;
+    }
+    duetos::sched::WaitQueueWakeAll(&g_blk.cq_wait);
+    duetos::sched::WaitQueueWakeAll(&g_blk.slot_free_wait);
+
+    // Tear down virtqueue & scratch page when no waiters still hold active
+    // request slots; if an I/O waiter is still unwinding, retain DMA safely.
+    bool any_in_use = false;
+    {
+        auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
+        for (u8 i = 0u; i < g_blk.num_slots && i < kBlkSlots; ++i)
+        {
+            if (g_blk.slots[i].in_use != 0u)
+            {
+                any_in_use = true;
+                break;
+            }
+        }
+        if (!any_in_use)
+        {
+            VirtioQueueTeardown(&g_blk.q);
+            if (g_blk.hdr_phys != mm::kNullFrame)
+            {
+                mm::FreeFrame(g_blk.hdr_phys);
+                g_blk.hdr_phys = mm::kNullFrame;
+                g_blk.hdr_virt = nullptr;
+            }
+            g_blk.layout = {};
+        }
+        sync::SpinLockRelease(g_blk.vq_lock, flags);
+    }
+    KLOG_WARN("drivers/virtio/blk", "detached (surprise removal / explicit detach)");
+    return true;
 }
 
 bool VirtioBlkProbe(const VirtioPciLayout& L)
 {
-    if (g_blk.up)
+    if (__atomic_load_n(&g_blk.attached, __ATOMIC_ACQUIRE))
     {
         // Second virtio-blk device — v0 supports only one. The
         // probe still acks/drives the device so it doesn't sit
@@ -629,11 +845,22 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     // the driver works either way, IRQ mode just stops burning the
     // CPU and unlocks real request parallelism.
     VirtioQueue* const queues[1] = {&g_blk.q};
+    // The config ISR must not touch a stale handle before registration.
+    __atomic_store_n(&g_blk.block_handle, duetos::drivers::storage::kBlockHandleInvalid, __ATOMIC_RELEASE);
     const u8 irq_vector = VirtioBindQueuesMsix(&layout, queues, 1, VirtioBlkIrqHandler);
+    u8 config_vector = 0;
     if (irq_vector != 0)
     {
         KLOG_INFO_V("drivers/virtio/blk", "MSI-X bound; IRQ-driven completion armed, vector",
                     static_cast<u64>(irq_vector));
+        // Config-change vector on entry 1; routed after the queues
+        // because VirtioQueueMsixVectorSet re-parks msix_config.
+        config_vector = VirtioBindConfigMsix(&layout, virtio_irq_contract::kConfigMsixEntry, VirtioBlkConfigIrqHandler);
+        if (config_vector != 0)
+            KLOG_INFO_V("drivers/virtio/blk", "config-change MSI-X armed (capacity resize), vector",
+                        static_cast<u64>(config_vector));
+        else
+            KLOG_INFO("drivers/virtio/blk", "config-change MSI-X unavailable; runtime resize not observed");
     }
     else
     {
@@ -664,8 +891,10 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     g_blk.read_only = ((want & kBlkFeatureRo) != 0);
     g_blk.discard = ((want & kBlkFeatureDiscard) != 0);
     g_blk.irq_vector = irq_vector;
+    g_blk.config_vector = config_vector;
     g_blk.num_slots = num_slots;
-    g_blk.up = true;
+    __atomic_store_n(&g_blk.attached, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_blk.up, true, __ATOMIC_RELEASE);
 
     duetos::drivers::storage::BlockDesc desc{};
     desc.name = "vblk0";
@@ -677,10 +906,11 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     if (h == duetos::drivers::storage::kBlockHandleInvalid)
     {
         KLOG_WARN("drivers/virtio/blk", "BlockDeviceRegister failed");
-        g_blk.up = false;
+        __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
         return false;
     }
-    g_blk.block_handle = h;
+    __atomic_store_n(&g_blk.block_handle, h, __ATOMIC_RELEASE);
 
     KLOG_INFO_2V("drivers/virtio/blk", "attached as block device", "sectors", capacity, "sector-size",
                  static_cast<u64>(sector_size));
@@ -841,7 +1071,7 @@ void VirtioBlkSelfTest()
     }
 
     const u32 handle = g_blk.block_handle;
-    bool write_mode = BlockDeviceIsWritable(handle) && !g_blk.read_only &&
+    bool write_mode = BlockDeviceIsWritable(handle) && VirtioBlkAllowsDiskMutation(g_blk.read_only) &&
                       g_blk.sector_count >= kStLbaBase + kStLanes * kStLaneStride + 1;
 
     // Partition-signature check: GptProbe adopts disks via the LBA-0
@@ -902,8 +1132,10 @@ void VirtioBlkSelfTest()
     }
 
     // Join with a generous budget (the lanes sleep on the IRQ wait
-    // queue, not the CPU). 1000 ticks ≈ 10 s at the 100 Hz tick.
-    const u64 deadline = duetos::arch::TimerTicks() + 1000;
+    // queue, not the CPU). 1000 ticks (~10 s) on bare metal; 3000 ticks
+    // (~30 s) under emulator/TCG so host I/O stalls never trip StFail(7).
+    const u64 join_ticks = duetos::arch::IsEmulator() ? 3000u : 1000u;
+    const u64 deadline = duetos::arch::TimerTicks() + join_ticks;
     bool all_done = false;
     while (!all_done)
     {
@@ -947,5 +1179,7 @@ void VirtioBlkSelfTest()
     SerialWriteDec(total_reqs);
     duetos::arch::SerialWrite(" requests)\n");
 }
+
+#endif // !DUETOS_VIRTIO_BLK_PURE_ONLY
 
 } // namespace duetos::drivers::virtio

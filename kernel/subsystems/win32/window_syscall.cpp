@@ -50,6 +50,7 @@
 #include "syscall/syscall.h"
 #include "drivers/audio/pcspk.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/theme.h"
@@ -58,6 +59,7 @@
 #include "mm/paging.h"
 #include "sched/sched.h"
 #include "subsystems/graphics/font.h"
+#include "subsystems/win32/gdi_ext_abi.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -714,6 +716,42 @@ void DoGdiRectangle(arch::TrapFrame* frame)
     frame->rax = ok ? 1 : 0;
 }
 
+namespace
+{
+
+/// Bytes one SYS_GDI_TEXT_OUT / SYS_GDI_TEXT_OUT_W call keeps.
+inline constexpr u32 kGdiTextOutSyscallMax = 255;
+
+/// Record a NUL-terminated run on a window: inline in the primitive
+/// when it fits kWinTextOutMax, otherwise as a pool-backed TextEx run
+/// with the same 8x8 transparent rendering.
+void GdiRecordWindowText(u32 h_comp, i32 x, i32 y, const char* text, u32 rgb)
+{
+    using namespace duetos::drivers::video;
+    u32 len = 0;
+    while (len < kGdiTextOutSyscallMax && text[len] != '\0')
+        ++len;
+    if (len <= kWinTextOutMax)
+    {
+        WindowClientTextOut(h_comp, x, y, text, rgb);
+        return;
+    }
+    WinGdiTextDesc d{};
+    d.x = x;
+    d.y = y;
+    d.text = text;
+    d.len = len;
+    d.glyph = &Font8x8Lookup;
+    d.glyph_h = 8;
+    d.cell_w = 8;
+    d.cell_h = 8;
+    d.fg = rgb;
+    d.rop2 = gdiraster::kRop2Copy;
+    (void)WindowClientTextEx(h_comp, d);
+}
+
+} // namespace
+
 void DoGdiTextOut(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
@@ -724,14 +762,14 @@ void DoGdiTextOut(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    char text[kWinTextOutMax + 1];
+    char text[kGdiTextOutSyscallMax + 1];
     for (u32 i = 0; i < sizeof(text); ++i)
         text[i] = '\0';
     const u64 user_text = frame->r10;
     const u64 user_len = frame->r8;
     if (user_text != 0 && user_len > 0)
     {
-        const u64 copy_len = (user_len > kWinTextOutMax) ? kWinTextOutMax : user_len;
+        const u64 copy_len = (user_len > kGdiTextOutSyscallMax) ? kGdiTextOutSyscallMax : user_len;
         if (!duetos::mm::CopyFromUser(text, reinterpret_cast<const void*>(user_text), copy_len))
         {
             frame->rax = 0;
@@ -782,7 +820,7 @@ void DoGdiTextOut(arch::TrapFrame* frame)
         const u32 h_comp = HwndToCompositorHandleForCaller(hdc, proc->pid);
         if (h_comp != kWindowInvalid)
         {
-            WindowClientTextOut(h_comp, x, y, text, paint_rgb);
+            GdiRecordWindowText(h_comp, x, y, text, paint_rgb);
             const Theme& theme = ThemeCurrent();
             DesktopCompose(theme.desktop_bg, nullptr);
             ok = true;
@@ -805,18 +843,18 @@ void DoGdiTextOutW(arch::TrapFrame* frame)
     // UTF-16 copy-in + high-byte strip. Each wchar_t (u16) becomes
     // one char. Non-ASCII (> 0x7F) falls back to '?' so the glyph
     // lookup gets a valid placeholder.
-    char text[kWinTextOutMax + 1];
+    char text[kGdiTextOutSyscallMax + 1];
     for (u32 i = 0; i < sizeof(text); ++i)
         text[i] = '\0';
     const u64 user_text = frame->r10;
     const u64 user_len_wchars = frame->r8;
     if (user_text != 0 && user_len_wchars > 0)
     {
-        const u64 clamp = (user_len_wchars > kWinTextOutMax) ? kWinTextOutMax : user_len_wchars;
+        const u64 clamp = (user_len_wchars > kGdiTextOutSyscallMax) ? kGdiTextOutSyscallMax : user_len_wchars;
         // Copy the UTF-16 source into a small on-stack buffer, then
         // walk it byte-by-byte to produce ASCII. Stack-bounce is
-        // kWinTextOutMax * 2 = 96 bytes at kWinTextOutMax=47.
-        u16 wbuf[kWinTextOutMax];
+        // kGdiTextOutSyscallMax * 2 = 510 bytes.
+        u16 wbuf[kGdiTextOutSyscallMax];
         if (!duetos::mm::CopyFromUser(wbuf, reinterpret_cast<const void*>(user_text), clamp * 2))
         {
             frame->rax = 0;
@@ -859,7 +897,7 @@ void DoGdiTextOutW(arch::TrapFrame* frame)
         const u32 h_comp = HwndToCompositorHandleForCaller(hdc, proc->pid);
         if (h_comp != kWindowInvalid)
         {
-            WindowClientTextOut(h_comp, x, y, text, paint_rgb);
+            GdiRecordWindowText(h_comp, x, y, text, paint_rgb);
             const Theme& theme = ThemeCurrent();
             DesktopCompose(theme.desktop_bg, nullptr);
             ok = true;
@@ -2324,6 +2362,18 @@ void DoWinCaret(arch::TrapFrame* frame)
         return;
     }
     const u64 op = frame->rdi;
+    if (op == 6)
+    {
+        // SetCaretBlinkTime mutates the global desktop caret cadence; gate on
+        // kCapInput before taking CompositorLock (matching DoWinClipSetText /
+        // DoWinBeep).
+        if (!duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+        {
+            duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
+            frame->rax = 0;
+            return;
+        }
+    }
     bool ok = true;
     CompositorLock();
     const Caret& cur = WindowCaretGet();
@@ -2425,6 +2475,23 @@ void DoWinCaret(arch::TrapFrame* frame)
         }
         WindowCaretShow(false);
         break;
+    case 5: // GetBlinkTime
+    {
+        const u32 blink_ms = WindowCaretGetBlinkTime();
+        CompositorUnlock();
+        frame->rax = blink_ms;
+        return;
+    }
+    case 6: // SetBlinkTime(msec)
+    {
+        if ((frame->rsi >> 32) != 0u)
+        {
+            ok = false;
+            break;
+        }
+        ok = WindowCaretSetBlinkTime(static_cast<u32>(frame->rsi));
+        break;
+    }
     default:
         ok = false;
         break;
@@ -2981,5 +3048,349 @@ void TrackPopupCancelByOwner(u64 pid)
         CompositorUnlock();
     }
 }
+
+// --- SYS_GDI_EXT ---------------------------------------------------
+//
+// Extended window-DC drawing: clip region upload, brush fills of
+// rects / ellipses / polygons, pen strokes, ROP3 blits, long / scaled
+// / rotated text, and the composed-client-pixel readback. Wire format
+// in gdi_ext_abi.h. Every variable-size input is bounded, copied into
+// a kheap staging buffer before CompositorLock (CopyFromUser may
+// fault), and validated again by the WindowClient* recorder.
+//
+// The handle must be a window owned by the caller; memory DCs are not
+// accepted here (their draws stay on the SYS_GDI_* bitmap paths).
+
+namespace
+{
+
+constinit u32 g_gdi_ext_font16_index = 0xFFFFFFFFu;
+constinit const u8 kGdiExtBlankGlyph[16] = {};
+
+/// 8x16 glyph rows for `ch` from the first registry font with 16-row
+/// cells; a blank cell if none is registered.
+const u8* GdiExtGlyph16(char ch)
+{
+    u32 idx = g_gdi_ext_font16_index;
+    if (idx == 0xFFFFFFFFu)
+    {
+        for (u32 i = 0; i < graphics::kFontRegistryCapacity; ++i)
+        {
+            const graphics::FontEntry* fe = graphics::FontRegistryGet(i);
+            if (fe != nullptr && fe->glyph_height == 16)
+            {
+                idx = i;
+                g_gdi_ext_font16_index = i;
+                break;
+            }
+        }
+    }
+    const graphics::FontEntry* fe = (idx != 0xFFFFFFFFu) ? graphics::FontRegistryGet(idx) : nullptr;
+    const u8* g = (fe != nullptr && fe->glyph_height == 16) ? fe->LookupGlyph(ch) : nullptr;
+    return (g != nullptr) ? g : kGdiExtBlankGlyph;
+}
+
+/// kheap copy of `count` user elements of `elem` bytes; nullptr on a
+/// null pointer, allocation failure or a faulting copy.
+void* GdiExtCopyIn(u64 user, u64 count, u64 elem)
+{
+    if (user == 0 || count == 0)
+        return nullptr;
+    const u64 bytes = count * elem;
+    void* p = duetos::mm::KMalloc(bytes);
+    if (p == nullptr)
+        return nullptr;
+    if (!duetos::mm::CopyFromUser(p, reinterpret_cast<const void*>(user), bytes))
+    {
+        duetos::mm::KFree(p);
+        return nullptr;
+    }
+    return p;
+}
+
+/// Stage a brush. On success *out_pat owns the tile (nullptr = solid).
+bool GdiExtBrushIn(u64 user_pat, u32 colorref, u32 pat_w, u32 pat_h, i32 org_x, i32 org_y,
+                   duetos::drivers::video::gdiraster::GdiBrush* out, u32** out_pat)
+{
+    using namespace duetos::drivers::video;
+    *out_pat = nullptr;
+    out->rgb = ColorRefToRgb(colorref);
+    out->pat = nullptr;
+    out->pat_w = 0;
+    out->pat_h = 0;
+    out->org_x = org_x;
+    out->org_y = org_y;
+    if (user_pat == 0)
+        return true;
+    if (pat_w == 0 || pat_h == 0 || pat_w > kWinGdiMaxPatternSide || pat_h > kWinGdiMaxPatternSide)
+        return false;
+    u32* pat = static_cast<u32*>(GdiExtCopyIn(user_pat, static_cast<u64>(pat_w) * pat_h, sizeof(u32)));
+    if (pat == nullptr)
+        return false;
+    *out_pat = pat;
+    out->pat = pat;
+    out->pat_w = pat_w;
+    out->pat_h = pat_h;
+    return true;
+}
+
+u8 GdiExtRop2(u32 rop2)
+{
+    return (rop2 >= 1 && rop2 <= 16) ? static_cast<u8>(rop2) : duetos::drivers::video::gdiraster::kRop2Copy;
+}
+
+template <class Args> bool GdiExtArgsIn(const arch::TrapFrame* frame, Args* out)
+{
+    if (frame->rdx == 0 || frame->r10 != sizeof(Args))
+        return false;
+    return duetos::mm::CopyFromUser(out, reinterpret_cast<const void*>(frame->rdx), sizeof(Args));
+}
+
+/// Run `record(h_comp)` under the compositor lock against the caller's
+/// window, recomposing when it recorded something.
+template <class Fn> bool GdiExtWithWindow(u64 hwnd, u64 pid, bool recompose, Fn record)
+{
+    using namespace duetos::drivers::video;
+    bool ok = false;
+    CompositorLock();
+    const u32 h_comp = HwndToCompositorHandleForCaller(hwnd, pid);
+    if (h_comp != kWindowInvalid)
+    {
+        ok = record(h_comp);
+        if (ok && recompose)
+        {
+            const Theme& theme = ThemeCurrent();
+            DesktopCompose(theme.desktop_bg, nullptr);
+        }
+    }
+    CompositorUnlock();
+    return ok;
+}
+
+u64 GdiExtSetClipOp(arch::TrapFrame* frame, u64 pid)
+{
+    using namespace duetos::drivers::video;
+    GdiExtSetClip a{};
+    if (!GdiExtArgsIn(frame, &a) || a.count > kWinClipMaxRects)
+        return 0;
+    gdiraster::GdiClipRect* rects = nullptr;
+    if (a.enabled != 0 && a.count != 0)
+    {
+        rects = static_cast<gdiraster::GdiClipRect*>(GdiExtCopyIn(a.rects, a.count, sizeof(gdiraster::GdiClipRect)));
+        if (rects == nullptr)
+            return 0;
+    }
+    const bool ok = GdiExtWithWindow(frame->rsi, pid, false, [&](u32 h_comp)
+                                     { return WindowClientSetClip(h_comp, rects, a.count, a.enabled != 0); });
+    if (rects != nullptr)
+        duetos::mm::KFree(rects);
+    return ok ? 1 : 0;
+}
+
+u64 GdiExtFillShapeOp(arch::TrapFrame* frame, u64 pid)
+{
+    using namespace duetos::drivers::video;
+    GdiExtFillShape a{};
+    if (!GdiExtArgsIn(frame, &a) || a.shape > kGdiExtShapePolygon)
+        return 0;
+    WinGdiFillDesc d{};
+    d.shape = static_cast<u8>(a.shape);
+    d.rop2 = GdiExtRop2(a.rop2);
+    d.winding = a.fill_mode == kGdiExtFillWinding;
+    d.x = a.x;
+    d.y = a.y;
+    d.w = a.w;
+    d.h = a.h;
+    gdiraster::GdiPoint* pts = nullptr;
+    u32* counts = nullptr;
+    u32* pat = nullptr;
+    bool ok = true;
+    if (a.shape == kGdiExtShapePolygon)
+    {
+        ok = a.npts != 0 && a.npts <= kWinGdiMaxPoints && a.ncontours != 0 && a.ncontours <= kWinGdiMaxContours;
+        if (ok)
+        {
+            pts = static_cast<gdiraster::GdiPoint*>(GdiExtCopyIn(a.pts, a.npts, sizeof(gdiraster::GdiPoint)));
+            counts = static_cast<u32*>(GdiExtCopyIn(a.counts, a.ncontours, sizeof(u32)));
+            ok = pts != nullptr && counts != nullptr;
+        }
+        d.pts = pts;
+        d.counts = counts;
+        d.npts = a.npts;
+        d.ncontours = a.ncontours;
+    }
+    ok = ok && GdiExtBrushIn(a.pattern, a.colorref, a.pat_w, a.pat_h, a.org_x, a.org_y, &d.brush, &pat);
+    if (ok)
+        ok = GdiExtWithWindow(frame->rsi, pid, true, [&](u32 h_comp) { return WindowClientFillShape(h_comp, d); });
+    if (pts != nullptr)
+        duetos::mm::KFree(pts);
+    if (counts != nullptr)
+        duetos::mm::KFree(counts);
+    if (pat != nullptr)
+        duetos::mm::KFree(pat);
+    return ok ? 1 : 0;
+}
+
+u64 GdiExtStrokeOp(arch::TrapFrame* frame, u64 pid)
+{
+    using namespace duetos::drivers::video;
+    GdiExtStroke a{};
+    if (!GdiExtArgsIn(frame, &a) || a.shape > kGdiExtStrokeEllipse || a.dash_count > kGdiExtMaxDashRuns ||
+        a.cap > kGdiExtCapFlat || a.join > kGdiExtJoinMiter || a.width > 1024)
+        return 0;
+    WinGdiStrokeDesc d{};
+    d.shape = static_cast<u8>(a.shape);
+    d.rop2 = GdiExtRop2(a.rop2);
+    d.inside = a.inside != 0;
+    d.x = a.x;
+    d.y = a.y;
+    d.w = a.w;
+    d.h = a.h;
+    d.pen.rgb = ColorRefToRgb(a.colorref);
+    d.pen.width = a.width;
+    d.pen.dash_count = a.dash_count;
+    for (u32 i = 0; i < kGdiExtMaxDashRuns; ++i)
+        d.pen.dash[i] = (i < a.dash_count) ? a.dash[i] : 0;
+    d.pen.phase = a.phase;
+    d.pen.gap_rgb = ColorRefToRgb(a.gap_colorref);
+    d.pen.gap_opaque = a.gap_opaque != 0;
+    d.pen.cap = static_cast<u8>(a.cap);
+    d.pen.join = static_cast<u8>(a.join);
+    gdiraster::GdiPoint* pts = nullptr;
+    bool ok = gdiraster::DashValid(d.pen);
+    if (ok && a.shape != kGdiExtStrokeEllipse)
+    {
+        ok = a.npts != 0 && a.npts <= kWinGdiMaxPoints;
+        if (ok)
+        {
+            pts = static_cast<gdiraster::GdiPoint*>(GdiExtCopyIn(a.pts, a.npts, sizeof(gdiraster::GdiPoint)));
+            ok = pts != nullptr;
+        }
+        d.pts = pts;
+        d.npts = a.npts;
+    }
+    if (ok)
+        ok = GdiExtWithWindow(frame->rsi, pid, true, [&](u32 h_comp) { return WindowClientStroke(h_comp, d); });
+    if (pts != nullptr)
+        duetos::mm::KFree(pts);
+    return ok ? 1 : 0;
+}
+
+u64 GdiExtBlitRopOp(arch::TrapFrame* frame, u64 pid)
+{
+    using namespace duetos::drivers::video;
+    GdiExtBlitRop a{};
+    if (!GdiExtArgsIn(frame, &a) || a.w == 0 || a.h == 0 || a.w > 0x7FFFFFFFu || a.h > 0x7FFFFFFFu)
+        return 0;
+    u32* pixels = nullptr;
+    u32* pat = nullptr;
+    gdiraster::GdiBrush brush{};
+    bool ok = true;
+    if (gdiraster::Rop3UsesSrc(a.rop3))
+    {
+        const u64 px = static_cast<u64>(a.w) * a.h;
+        ok = px <= kWinBlitMaxPx;
+        if (ok)
+        {
+            pixels = static_cast<u32*>(GdiExtCopyIn(a.pixels, px, sizeof(u32)));
+            ok = pixels != nullptr;
+        }
+    }
+    ok = ok && GdiExtBrushIn(a.pattern, a.colorref, a.pat_w, a.pat_h, a.org_x, a.org_y, &brush, &pat);
+    if (ok)
+        ok = GdiExtWithWindow(frame->rsi, pid, true, [&](u32 h_comp)
+                              { return WindowClientBitBltRop(h_comp, a.x, a.y, pixels, a.w, a.h, a.rop3, brush); });
+    if (pixels != nullptr)
+        duetos::mm::KFree(pixels);
+    if (pat != nullptr)
+        duetos::mm::KFree(pat);
+    return ok ? 1 : 0;
+}
+
+u64 GdiExtTextOp(arch::TrapFrame* frame, u64 pid)
+{
+    using namespace duetos::drivers::video;
+    GdiExtText a{};
+    if (!GdiExtArgsIn(frame, &a) || a.len == 0 || a.len > kGdiExtTextMaxLen || a.cell_w > 256 || a.cell_h > 256)
+        return 0;
+    char* text = static_cast<char*>(GdiExtCopyIn(a.text, a.len, 1));
+    if (text == nullptr)
+        return 0;
+    const u64 font_handle = (a.hfont != 0) ? a.hfont : GdiLookupDcFontHandle(frame->rsi);
+    const graphics::FontEntry* font = GdiResolveDcFont(font_handle);
+    const bool tall = font != nullptr && font->glyph_height == 16;
+    WinGdiTextDesc d{};
+    d.x = a.x;
+    d.y = a.y;
+    d.text = text;
+    d.len = a.len;
+    d.glyph = tall ? &GdiExtGlyph16 : &Font8x8Lookup;
+    d.glyph_h = tall ? 16u : 8u;
+    d.cell_w = (a.cell_w != 0) ? a.cell_w : 8u;
+    d.cell_h = (a.cell_h != 0) ? a.cell_h : d.glyph_h;
+    d.escapement = a.escapement;
+    d.fg = ColorRefToRgb(a.colorref);
+    d.bg = ColorRefToRgb(a.bk_colorref);
+    d.rop2 = GdiExtRop2(a.rop2);
+    d.opaque = (a.flags & kGdiExtTextOpaque) != 0;
+    d.underline = (a.flags & kGdiExtTextUnderline) != 0;
+    d.strikeout = (a.flags & kGdiExtTextStrikeout) != 0;
+    const bool ok = GdiExtWithWindow(frame->rsi, pid, true, [&](u32 h_comp) { return WindowClientTextEx(h_comp, d); });
+    duetos::mm::KFree(text);
+    return ok ? 1 : 0;
+}
+
+u64 GdiExtGetPixelOp(arch::TrapFrame* frame, u64 pid)
+{
+    using namespace duetos::drivers::video;
+    GdiExtGetPixel a{};
+    if (!GdiExtArgsIn(frame, &a))
+        return 0xFFFFFFFFu;
+    u32 rgb = 0;
+    const bool ok = GdiExtWithWindow(frame->rsi, pid, false,
+                                     [&](u32 h_comp) { return WindowClientReadPixel(h_comp, a.x, a.y, &rgb); });
+    if (!ok)
+        return 0xFFFFFFFFu;
+    // 0x00RRGGBB -> COLORREF 0x00BBGGRR.
+    return ((rgb & 0xFFu) << 16) | (rgb & 0xFF00u) | ((rgb >> 16) & 0xFFu);
+}
+
+} // namespace
+
+void DoGdiExt(arch::TrapFrame* frame)
+{
+    const duetos::core::Process* proc = duetos::core::CurrentProcess();
+    const u64 op = frame->rdi;
+    if (proc == nullptr || (frame->rsi & kGdiTagMask) != 0)
+    {
+        frame->rax = (op == kGdiExtOpGetPixel) ? 0xFFFFFFFFu : 0;
+        return;
+    }
+    switch (op)
+    {
+    case kGdiExtOpSetClip:
+        frame->rax = GdiExtSetClipOp(frame, proc->pid);
+        break;
+    case kGdiExtOpFillShape:
+        frame->rax = GdiExtFillShapeOp(frame, proc->pid);
+        break;
+    case kGdiExtOpStroke:
+        frame->rax = GdiExtStrokeOp(frame, proc->pid);
+        break;
+    case kGdiExtOpBlitRop:
+        frame->rax = GdiExtBlitRopOp(frame, proc->pid);
+        break;
+    case kGdiExtOpText:
+        frame->rax = GdiExtTextOp(frame, proc->pid);
+        break;
+    case kGdiExtOpGetPixel:
+        frame->rax = GdiExtGetPixelOp(frame, proc->pid);
+        break;
+    default:
+        frame->rax = 0;
+        break;
+    }
+}
+
 
 } // namespace duetos::subsystems::win32

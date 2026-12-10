@@ -59,16 +59,21 @@ using CHAR16 = char16_t; // UCS-2 — UEFI strings are UCS-2 (binary-compatible 
 using EFI_HANDLE = void*;
 using EFI_EVENT = void*;
 using EFI_STATUS = UINTN;
+using EFI_PHYSICAL_ADDRESS = UINT64;
+using EFI_VIRTUAL_ADDRESS = UINT64;
 
 // ---------------------------------------------------------------
 // EFI_STATUS values. The high bit set marks an error; otherwise
-// it's a warning or success. We use only EFI_SUCCESS in Phase A.
+// it's a warning or success.
 // ---------------------------------------------------------------
 
 inline constexpr EFI_STATUS EFI_SUCCESS = 0;
 inline constexpr EFI_STATUS EFI_LOAD_ERROR = 0x8000000000000001ULL;
 inline constexpr EFI_STATUS EFI_INVALID_PARAMETER = 0x8000000000000002ULL;
 inline constexpr EFI_STATUS EFI_UNSUPPORTED = 0x8000000000000003ULL;
+inline constexpr EFI_STATUS EFI_BUFFER_TOO_SMALL = 0x8000000000000005ULL;
+inline constexpr EFI_STATUS EFI_OUT_OF_RESOURCES = 0x8000000000000009ULL;
+inline constexpr EFI_STATUS EFI_NOT_FOUND = 0x800000000000000EULL;
 
 // ---------------------------------------------------------------
 // EFI_GUID — identifies every UEFI protocol. The UEFI spec
@@ -152,18 +157,45 @@ enum EFI_MEMORY_TYPE : UINT32
     EfiPersistentMemory = 14,
 };
 
+enum EFI_ALLOCATE_TYPE : UINT32
+{
+    AllocateAnyPages = 0,
+    AllocateMaxAddress = 1,
+    AllocateAddress = 2,
+    MaxAllocateType = 3,
+};
+
+// EFI_MEMORY_DESCRIPTOR — returned by BootServices->GetMemoryMap.
+// NOTE: firmware may return `descriptor_size > sizeof(EFI_MEMORY_DESCRIPTOR)`
+// (OVMF commonly uses 48 bytes). Always step by `descriptor_size` bytes.
+struct EFI_MEMORY_DESCRIPTOR
+{
+    UINT32 Type;
+    UINT32 Pad;
+    EFI_PHYSICAL_ADDRESS PhysicalStart;
+    EFI_VIRTUAL_ADDRESS VirtualStart;
+    UINT64 NumberOfPages;
+    UINT64 Attribute;
+};
+
+static_assert(sizeof(EFI_MEMORY_DESCRIPTOR) == 40, "EFI_MEMORY_DESCRIPTOR base size must be 40 bytes");
+
 // ---------------------------------------------------------------
 // EFI_BOOT_SERVICES — populated by the firmware before it hands
-// control to a loader. Phase A used only `Stall`; Phase B.1 adds
-// types for `AllocatePool` / `FreePool` / `HandleProtocol`. The
-// remaining fields stay `void*` placeholders preserving the spec
-// layout so Phase B.2+ can fill in prototypes incrementally.
+// control to a loader. Typed through LocateProtocol per UEFI 2.10 §4.4.
 // ---------------------------------------------------------------
 
-using EFI_STALL = EFI_STATUS (*)(UINTN microseconds);
+using EFI_ALLOCATE_PAGES = EFI_STATUS (*)(EFI_ALLOCATE_TYPE type, EFI_MEMORY_TYPE memory_type, UINTN pages,
+                                          EFI_PHYSICAL_ADDRESS* memory);
+using EFI_FREE_PAGES = EFI_STATUS (*)(EFI_PHYSICAL_ADDRESS memory, UINTN pages);
+using EFI_GET_MEMORY_MAP = EFI_STATUS (*)(UINTN* memory_map_size, EFI_MEMORY_DESCRIPTOR* memory_map, UINTN* map_key,
+                                          UINTN* descriptor_size, UINT32* descriptor_version);
 using EFI_ALLOCATE_POOL = EFI_STATUS (*)(EFI_MEMORY_TYPE pool_type, UINTN size, void** out_buffer);
 using EFI_FREE_POOL = EFI_STATUS (*)(void* buffer);
 using EFI_HANDLE_PROTOCOL = EFI_STATUS (*)(EFI_HANDLE handle, EFI_GUID* protocol, void** out_interface);
+using EFI_EXIT_BOOT_SERVICES = EFI_STATUS (*)(EFI_HANDLE image_handle, UINTN map_key);
+using EFI_STALL = EFI_STATUS (*)(UINTN microseconds);
+using EFI_LOCATE_PROTOCOL = EFI_STATUS (*)(EFI_GUID* protocol, void* registration, void** out_interface);
 
 struct EFI_BOOT_SERVICES
 {
@@ -174,9 +206,9 @@ struct EFI_BOOT_SERVICES
     void* RestoreTPL;
 
     // Memory services
-    void* AllocatePages;
-    void* FreePages;
-    void* GetMemoryMap;
+    EFI_ALLOCATE_PAGES AllocatePages;
+    EFI_FREE_PAGES FreePages;
+    EFI_GET_MEMORY_MAP GetMemoryMap;
     EFI_ALLOCATE_POOL AllocatePool;
     EFI_FREE_POOL FreePool;
 
@@ -204,19 +236,50 @@ struct EFI_BOOT_SERVICES
     void* StartImage;
     void* Exit;
     void* UnloadImage;
-    void* ExitBootServices;
+    EFI_EXIT_BOOT_SERVICES ExitBootServices;
 
     // Misc services
     void* GetNextMonotonicCount;
     EFI_STALL Stall;
     void* SetWatchdogTimer;
 
-    // (DriverSupport / OpenProtocol / Connect / etc. continue
-    // beyond here — Phase B.2+ fills them in when the loader
-    // needs them. The struct is open-ended in the spec, so
-    // leaving the tail off does not affect offsets used by
-    // Phase A / B.1.)
+    // DriverSupport services
+    void* ConnectController;
+    void* DisconnectController;
+
+    // Open and Close Protocol services
+    void* OpenProtocol;
+    void* CloseProtocol;
+    void* OpenProtocolInformation;
+
+    // Library services
+    void* ProtocolsPerHandle;
+    void* LocateHandleBuffer;
+    EFI_LOCATE_PROTOCOL LocateProtocol;
 };
+
+static_assert(sizeof(EFI_BOOT_SERVICES) == 328, "EFI_BOOT_SERVICES prefix size through LocateProtocol must be 328");
+
+// ---------------------------------------------------------------
+// EFI_CONFIGURATION_TABLE — firmware table directory referenced by
+// EFI_SYSTEM_TABLE::ConfigurationTable. Used to locate ACPI RSDP.
+// ---------------------------------------------------------------
+
+struct EFI_CONFIGURATION_TABLE
+{
+    EFI_GUID VendorGuid;
+    void* VendorTable;
+};
+
+static_assert(sizeof(EFI_CONFIGURATION_TABLE) == 24, "EFI_CONFIGURATION_TABLE must be 24 bytes");
+
+// ACPI 2.0+ RSDP GUID: 8868E871-E4F1-11D3-BC22-0080C73C8881
+inline constexpr EFI_GUID kEfiAcpi20TableGuid = {
+    0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
+
+// ACPI 1.0 RSDP GUID: EB9D2D30-2D88-11D3-9A16-0090273FC14D
+inline constexpr EFI_GUID kEfiAcpiTableGuid = {
+    0xEB9D2D30, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
 
 // ---------------------------------------------------------------
 // EFI_SYSTEM_TABLE — top-level handoff from firmware to loader.
@@ -238,7 +301,7 @@ struct EFI_SYSTEM_TABLE
     void* RuntimeServices;
     EFI_BOOT_SERVICES* BootServices;
     UINTN NumberOfTableEntries;
-    void* ConfigurationTable;
+    EFI_CONFIGURATION_TABLE* ConfigurationTable;
 };
 
 // ---------------------------------------------------------------
@@ -295,6 +358,7 @@ using EFI_FILE_OPEN = EFI_STATUS (*)(EFI_FILE_PROTOCOL* self, EFI_FILE_PROTOCOL*
                                      UINT64 open_mode, UINT64 attributes);
 using EFI_FILE_CLOSE = EFI_STATUS (*)(EFI_FILE_PROTOCOL* self);
 using EFI_FILE_READ = EFI_STATUS (*)(EFI_FILE_PROTOCOL* self, UINTN* buffer_size, void* buffer);
+using EFI_FILE_SET_POSITION = EFI_STATUS (*)(EFI_FILE_PROTOCOL* self, UINT64 position);
 
 struct EFI_FILE_PROTOCOL
 {
@@ -305,12 +369,10 @@ struct EFI_FILE_PROTOCOL
     EFI_FILE_READ Read;
     void* Write;       // EFI_FILE_WRITE
     void* GetPosition; // EFI_FILE_GET_POSITION
-    void* SetPosition; // EFI_FILE_SET_POSITION
-    void* GetInfo;     // EFI_FILE_GET_INFO
-    void* SetInfo;     // EFI_FILE_SET_INFO
-    void* Flush;       // EFI_FILE_FLUSH
-    // Revision >= 0x00020000 adds OpenEx/ReadEx/WriteEx/FlushEx;
-    // we don't need them for Phase B.1.
+    EFI_FILE_SET_POSITION SetPosition;
+    void* GetInfo; // EFI_FILE_GET_INFO
+    void* SetInfo; // EFI_FILE_SET_INFO
+    void* Flush;   // EFI_FILE_FLUSH
 };
 
 struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
@@ -321,6 +383,61 @@ struct EFI_SIMPLE_FILE_SYSTEM_PROTOCOL
 {
     UINT64 Revision;
     EFI_SIMPLE_FS_OPEN_VOLUME OpenVolume;
+};
+
+// ---------------------------------------------------------------
+// Phase B.2 — Graphics Output Protocol (UEFI 2.10 §12.9).
+// Optional: headless / serial-only boots proceed if absent.
+// ---------------------------------------------------------------
+
+inline constexpr EFI_GUID kEfiGraphicsOutputProtocolGuid = {
+    0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
+
+enum EFI_GRAPHICS_PIXEL_FORMAT : UINT32
+{
+    PixelRedGreenBlueReserved8BitPerColor = 0,
+    PixelBlueGreenRedReserved8BitPerColor = 1,
+    PixelBitMask = 2,
+    PixelBltOnly = 3,
+    PixelFormatMax = 4,
+};
+
+struct EFI_PIXEL_BITMASK
+{
+    UINT32 RedMask;
+    UINT32 GreenMask;
+    UINT32 BlueMask;
+    UINT32 ReservedMask;
+};
+
+struct EFI_GRAPHICS_OUTPUT_MODE_INFORMATION
+{
+    UINT32 Version;
+    UINT32 HorizontalResolution;
+    UINT32 VerticalResolution;
+    EFI_GRAPHICS_PIXEL_FORMAT PixelFormat;
+    EFI_PIXEL_BITMASK PixelInformation;
+    UINT32 PixelsPerScanLine;
+};
+
+static_assert(sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION) == 36, "GOP mode info must be 36 bytes");
+
+struct EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE
+{
+    UINT32 MaxMode;
+    UINT32 Mode;
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* Info;
+    UINTN SizeOfInfo;
+    EFI_PHYSICAL_ADDRESS FrameBufferBase;
+    UINTN FrameBufferSize;
+};
+
+struct EFI_GRAPHICS_OUTPUT_PROTOCOL
+{
+    void* QueryMode;
+    void* SetMode;
+    void* Blt;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE* Mode;
 };
 
 } // namespace duetos::boot::uefi

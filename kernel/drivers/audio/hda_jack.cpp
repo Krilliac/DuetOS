@@ -9,16 +9,6 @@ namespace duetos::drivers::audio::hda
 namespace
 {
 
-template <typename E> E ToEnum4(u32 raw, u32 shift)
-{
-    return static_cast<E>((raw >> shift) & 0xF);
-}
-
-template <typename E> E ToEnum2(u32 raw, u32 shift)
-{
-    return static_cast<E>((raw >> shift) & 0x3);
-}
-
 void Eq(u64 actual, u64 expected, const char* what)
 {
     if (actual == expected)
@@ -37,18 +27,7 @@ void Eq(u64 actual, u64 expected, const char* what)
 
 HdaPinConfigDefault HdaDecodePinConfigDefault(u32 raw)
 {
-    HdaPinConfigDefault c{};
-    c.raw = raw;
-    c.port_connectivity = ToEnum2<HdaPortConnectivity>(raw, 30);
-    c.location_gross = u8((raw >> 28) & 0x3);
-    c.location_geometric = u8((raw >> 24) & 0xF);
-    c.default_device = ToEnum4<HdaDefaultDevice>(raw, 20);
-    c.connection_type = ToEnum4<HdaConnectionType>(raw, 16);
-    c.color = ToEnum4<HdaJackColor>(raw, 12);
-    c.default_association = u8((raw >> 4) & 0xF);
-    c.sequence = u8(raw & 0xF);
-    c.jack_detect_override = ((raw >> 8) & 0x1) != 0;
-    return c;
+    return HdaDecodePinConfigDefaultPure(raw);
 }
 
 const char* HdaDefaultDeviceTag(HdaDefaultDevice d)

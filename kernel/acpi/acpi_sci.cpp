@@ -1,6 +1,8 @@
 #include "acpi/acpi_sci.h"
 
 #include "acpi/acpi.h"
+#include "acpi/aml.h"
+#include "acpi/ec.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
@@ -36,6 +38,8 @@ constinit u16 g_gpe0_base = 0;
 constinit u8 g_gpe0_half = 0; // status bytes (== enable bytes)
 constinit u16 g_gpe1_base = 0;
 constinit u8 g_gpe1_half = 0;
+constinit u32 g_gpe0_armed_mask = 0;
+constinit u32 g_gpe1_armed_mask = 0;
 
 // IRQ context. No AML, no allocation, no blocking. Read + write-1-
 // clear PM1 / GPE status, latch what fired, wake the worker.
@@ -67,11 +71,10 @@ void SciHandler()
     }
 
     // GPE status: ack every set bit so the level-triggered SCI
-    // de-asserts. The matching `_Qxx` AML method is NOT run here —
-    // see acpi_sci.h GAP. We also clear the GPE's enable bit so a
-    // re-raise can't livelock the SCI before a `_Qxx` consumer
-    // exists.
-    for (u8 i = 0; i < g_gpe0_half; ++i)
+    // de-asserts, and mask its enable bit until the `env-monitor`
+    // process-context worker drains EC `_Qxx` / `_Lxx` / `_Exx` and
+    // calls `AcpiSciReenableGpes` (only for selectively-armed bits).
+    for (u8 i = 0; i < g_gpe0_half && i < 4u; ++i)
     {
         const u16 sp = static_cast<u16>(g_gpe0_base + i);
         const u8 s = arch::Inb(sp);
@@ -80,10 +83,10 @@ void SciHandler()
             gpe0 |= static_cast<u32>(s) << (8u * i);
             arch::Outb(sp, s); // write-1-clear status
             const u16 ep = static_cast<u16>(g_gpe0_base + g_gpe0_half + i);
-            arch::Outb(ep, static_cast<u8>(arch::Inb(ep) & ~s)); // mask
+            arch::Outb(ep, static_cast<u8>(arch::Inb(ep) & ~s)); // mask until worker drains
         }
     }
-    for (u8 i = 0; i < g_gpe1_half; ++i)
+    for (u8 i = 0; i < g_gpe1_half && i < 4u; ++i)
     {
         const u16 sp = static_cast<u16>(g_gpe1_base + i);
         const u8 s = arch::Inb(sp);
@@ -184,15 +187,57 @@ void AcpiSciInit(sched::WaitQueue* wake)
         }
     }
 
-    // Clear any stale PWRBTN_STS, then arm PWRBTN_EN. GPEs are
-    // intentionally left disabled in v0 (no `_Qxx` consumer yet —
-    // see header GAP); the handler still acks them defensively.
+    // Clear any stale PWRBTN_STS, then arm PWRBTN_EN.
     arch::Outw(g_pm1a_sts, kPwrBtnBit);
     arch::Outw(pm1a_en, static_cast<u16>(arch::Inw(pm1a_en) | kPwrBtnBit));
     if (g_pm1b_sts != 0)
     {
         arch::Outw(g_pm1b_sts, kPwrBtnBit);
         arch::Outw(pm1b_en, static_cast<u16>(arch::Inw(pm1b_en) | kPwrBtnBit));
+    }
+
+    // Selectively arm GPE0/GPE1 enable bits ONLY for known `\_GPE._Lxx` /
+    // `\_GPE._Exx` AML methods and the EC `_GPE` index. Unknown GPEs stay
+    // masked so an unhandled level-triggered source can never storm.
+    GpeEnableMasks gpe_masks{};
+    const u8 gpe1_base_idx = Gpe1Base();
+    const u32 ns_count = AmlNamespaceCount();
+    for (u32 i = 0; i < ns_count; ++i)
+    {
+        const AmlNamespaceEntry* entry = AmlNamespaceEntryAt(i);
+        if (entry == nullptr || entry->kind != AmlObjectKind::Method)
+            continue;
+        u8 gpe_bit = 0;
+        bool is_level = false;
+        if (AcpiSciParseGpeMethodPath(entry->path, &gpe_bit, &is_level))
+        {
+            (void)AcpiSciAddGpeBit(&gpe_masks, gpe_bit, g_gpe0_half, g_gpe1_half, gpe1_base_idx);
+        }
+    }
+    u8 ec_gpe = 0;
+    if (AcpiEcGpeBit(&ec_gpe))
+    {
+        (void)AcpiSciAddGpeBit(&gpe_masks, ec_gpe, g_gpe0_half, g_gpe1_half, gpe1_base_idx);
+    }
+    g_gpe0_armed_mask = gpe_masks.gpe0_mask;
+    g_gpe1_armed_mask = gpe_masks.gpe1_mask;
+
+    // Clear stale GPE status and program exact selective enable masks.
+    for (u8 i = 0; i < g_gpe0_half; ++i)
+    {
+        arch::Outb(static_cast<u16>(g_gpe0_base + i), 0xFFu);
+        const u8 en = (i < 4u) ? static_cast<u8>((g_gpe0_armed_mask >> (8u * i)) & 0xFFu) : 0u;
+        arch::Outb(static_cast<u16>(g_gpe0_base + g_gpe0_half + i), en);
+    }
+    for (u8 i = 0; i < g_gpe1_half; ++i)
+    {
+        arch::Outb(static_cast<u16>(g_gpe1_base + i), 0xFFu);
+        const u8 en = (i < 4u) ? static_cast<u8>((g_gpe1_armed_mask >> (8u * i)) & 0xFFu) : 0u;
+        arch::Outb(static_cast<u16>(g_gpe1_base + g_gpe1_half + i), en);
+    }
+    if (g_gpe0_armed_mask != 0 || g_gpe1_armed_mask != 0)
+    {
+        KLOG_INFO_2V("acpi/sci", "selectively armed GPE masks", "gpe0", g_gpe0_armed_mask, "gpe1", g_gpe1_armed_mask);
     }
 
     // Route the SCI line through the IOAPIC and install the handler.
@@ -236,6 +281,37 @@ SciPending AcpiSciTakePending()
     return out;
 }
 
+void AcpiSciReenableGpes(u32 gpe0_bits, u32 gpe1_bits)
+{
+    if (!g_active)
+        return;
+    const u32 re0 = gpe0_bits & g_gpe0_armed_mask;
+    const u32 re1 = gpe1_bits & g_gpe1_armed_mask;
+    if (re0 == 0 && re1 == 0)
+        return;
+    sync::SpinLockGuard g(g_sci_lock);
+    for (u8 i = 0; i < g_gpe0_half && i < 4u; ++i)
+    {
+        const u8 mask = static_cast<u8>((re0 >> (8u * i)) & 0xFFu);
+        if (mask == 0)
+            continue;
+        const u16 sp = static_cast<u16>(g_gpe0_base + i);
+        const u16 ep = static_cast<u16>(g_gpe0_base + g_gpe0_half + i);
+        arch::Outb(sp, mask); // clear residual status before unmasking
+        arch::Outb(ep, static_cast<u8>(arch::Inb(ep) | mask));
+    }
+    for (u8 i = 0; i < g_gpe1_half && i < 4u; ++i)
+    {
+        const u8 mask = static_cast<u8>((re1 >> (8u * i)) & 0xFFu);
+        if (mask == 0)
+            continue;
+        const u16 sp = static_cast<u16>(g_gpe1_base + i);
+        const u16 ep = static_cast<u16>(g_gpe1_base + g_gpe1_half + i);
+        arch::Outb(sp, mask);
+        arch::Outb(ep, static_cast<u8>(arch::Inb(ep) | mask));
+    }
+}
+
 void AcpiSciSelfTest()
 {
     // Decode predicate on a synthetic PM1 status word — no port
@@ -256,6 +332,21 @@ void AcpiSciSelfTest()
     KASSERT(p.power_button && p.gpe0_status == 0xAB, "acpi/sci", "take-pending did not read latched state");
     const SciPending q = AcpiSciTakePending();
     KASSERT(!q.power_button && q.gpe0_status == 0, "acpi/sci", "take-pending did not clear latch");
+
+    // Selective GPE path parser and mask builder checks.
+    u8 gpe_bit = 0;
+    bool is_level = false;
+    KASSERT(AcpiSciParseGpeMethodPath("\\_GPE._L17", &gpe_bit, &is_level) && gpe_bit == 0x17u && is_level, "acpi/sci",
+            "GPE _L17 parse failed");
+    KASSERT(AcpiSciParseGpeMethodPath("\\_GPE._E03", &gpe_bit, &is_level) && gpe_bit == 0x03u && !is_level, "acpi/sci",
+            "GPE _E03 parse failed");
+    KASSERT(!AcpiSciParseGpeMethodPath("\\_GPE._Q17", &gpe_bit, &is_level), "acpi/sci", "non-GPE _Qxx accepted");
+    GpeEnableMasks m{};
+    KASSERT(AcpiSciAddGpeBit(&m, 0x17u, 4u, 2u, 32u) && m.gpe0_mask == (1u << 0x17u) && m.gpe1_mask == 0u, "acpi/sci",
+            "GPE0 selective mask wrong");
+    KASSERT(AcpiSciAddGpeBit(&m, 34u, 4u, 2u, 32u) && m.gpe1_mask == (1u << 2u), "acpi/sci",
+            "GPE1 selective mask wrong");
+    KASSERT(!AcpiSciAddGpeBit(&m, 50u, 4u, 2u, 32u), "acpi/sci", "OOB GPE bit accepted");
 
     arch::SerialWrite("[acpi/sci-selftest] PASS\n");
 }

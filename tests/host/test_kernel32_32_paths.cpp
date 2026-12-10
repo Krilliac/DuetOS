@@ -179,5 +179,52 @@ int main()
         EXPECT_TRUE(Duet32ResolveSeekTarget(0, 0, DUET32_FILE_BEGIN, &off, nullptr) == 0);
     }
 
+    // Duet32ComposeMoveDistance: without a high dword the low dword is a
+    // SIGNED 32-bit move; with one, low is UNSIGNED and (high:low) is one i64.
+    EXPECT_EQ(Duet32ComposeMoveDistance(-1, nullptr), -1LL);
+    EXPECT_EQ(Duet32ComposeMoveDistance(-2147483647 - 1, nullptr), -2147483648LL);
+    EXPECT_EQ(Duet32ComposeMoveDistance(2147483647, nullptr), 2147483647LL);
+    {
+        const int hi0 = 0;
+        EXPECT_EQ(Duet32ComposeMoveDistance(-1, &hi0), 0xFFFFFFFFLL); // low is unsigned here
+        const int hi1 = 1;
+        EXPECT_EQ(Duet32ComposeMoveDistance(0, &hi1), 0x100000000LL);
+        EXPECT_EQ(Duet32ComposeMoveDistance(0x10, &hi1), 0x100000010LL);
+        const int hi_neg = -1;
+        EXPECT_EQ(Duet32ComposeMoveDistance(-1, &hi_neg), -1LL); // 0xFFFFFFFF:FFFFFFFF
+        EXPECT_EQ(Duet32ComposeMoveDistance(-2, &hi_neg), -2LL);
+        EXPECT_EQ(Duet32ComposeMoveDistance(0, &hi_neg), -4294967296LL);
+        const int hi_max = 0x7FFFFFFF;
+        EXPECT_EQ(Duet32ComposeMoveDistance(-1, &hi_max), 0x7FFFFFFFFFFFFFFFLL);
+    }
+
+    // Duet32SplitSeekResult: SetFilePointer's return split.
+    {
+        unsigned lo = 0xAAAAAAAAu;
+        int hi = 0x55;
+        EXPECT_TRUE(Duet32SplitSeekResult(0x123456789ULL, 1, &lo, &hi) == 1);
+        EXPECT_EQ(lo, 0x23456789u);
+        EXPECT_EQ(hi, 1);
+        EXPECT_TRUE(Duet32SplitSeekResult(0xFFFFFFFFULL, 0, &lo, &hi) == 1); // fits without high
+        EXPECT_EQ(lo, 0xFFFFFFFFu);
+        EXPECT_EQ(hi, 0);
+        lo = 0xAAAAAAAAu;
+        hi = 0x55;
+        EXPECT_TRUE(Duet32SplitSeekResult(0x100000000ULL, 0, &lo, &hi) == 0); // >4 GiB, no high
+        EXPECT_EQ(lo, 0xAAAAAAAAu);                                            // untouched on failure
+        EXPECT_EQ(hi, 0x55);
+        EXPECT_TRUE(Duet32SplitSeekResult(0xFFFFFFFF00000000ULL, 1, &lo, &hi) == 1);
+        EXPECT_EQ(lo, 0u);
+        EXPECT_EQ(hi, -1);
+        EXPECT_TRUE(Duet32SplitSeekResult(1, 1, nullptr, &hi) == 0);
+        EXPECT_TRUE(Duet32SplitSeekResult(1, 1, &lo, nullptr) == 0);
+        // Round trip with the composer for a >4 GiB position.
+        const int high_in = 2;
+        const long long d = Duet32ComposeMoveDistance(0x1000, &high_in);
+        EXPECT_TRUE(Duet32SplitSeekResult(static_cast<unsigned long long>(d), 1, &lo, &hi) == 1);
+        EXPECT_EQ(lo, 0x1000u);
+        EXPECT_EQ(hi, 2);
+    }
+
     return finish_main("kernel32_32_paths");
 }

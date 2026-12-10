@@ -49,6 +49,14 @@ struct FakeAp
     u8 channel;
     bool wpa2; // true → WPA2-PSK; false → open
 
+    // The AP's RSN element (ID + length + body): advertised in the beacon and
+    // repeated in M3 KeyData (IEEE 802.11-2020 12.7.6.4). FakeApInit sets
+    // WPA2-PSK/CCMP-128 with RSN capabilities 0; a test may replace it (e.g.
+    // a WPA3 transition-mode AKM list) before building the beacon / M3.
+    static constexpr u32 kMaxRsnIeBytes = 40;
+    u8 rsn_ie[kMaxRsnIeBytes];
+    u32 rsn_ie_len;
+
     // Derived once at init.
     u8 pmk[32];
 

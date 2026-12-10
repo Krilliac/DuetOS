@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/framebuffer.h"
 
@@ -248,6 +249,111 @@ void RenderSoftShadowWithRoundStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 
     FramebufferFillRect(ux, uy + h - 1U, w, 1U, stroke_colour);
     FramebufferFillRect(ux, uy, 1U, h, stroke_colour);
     FramebufferFillRect(ux + w - 1U, uy, 1U, h, stroke_colour);
+}
+
+void RenderShadowProfile(i32 x, i32 y, u32 w, u32 h, const ShadowProfile& profile, u8 theme_intensity,
+                         u32 stroke_colour) noexcept
+{
+    if (w == 0U || h == 0U || theme_intensity == 0U || profile.opacity == 0U || profile.radius == 0U)
+    {
+        return;
+    }
+    const u8 eff_opacity =
+        static_cast<u8>((static_cast<u32>(profile.opacity) * static_cast<u32>(theme_intensity) + 127U) / 255U);
+    if (eff_opacity != 0U)
+    {
+        RenderSoftShadow(x, y + profile.offset_y, w, h, profile.radius, eff_opacity, profile.colour);
+    }
+    if (stroke_colour == 0U || x < 0 || y < 0)
+    {
+        return;
+    }
+    const u32 ux = static_cast<u32>(x);
+    const u32 uy = static_cast<u32>(y);
+    if (profile.corner_radius > 0U)
+    {
+        FramebufferDrawRoundRect(ux, uy, w, h, profile.corner_radius, stroke_colour);
+        return;
+    }
+    FramebufferFillRect(ux, uy, w, 1U, stroke_colour);
+    FramebufferFillRect(ux, uy + h - 1U, w, 1U, stroke_colour);
+    FramebufferFillRect(ux, uy, 1U, h, stroke_colour);
+    FramebufferFillRect(ux + w - 1U, uy, 1U, h, stroke_colour);
+}
+
+void RenderAeroSpecularTopEdge(u32 x, u32 y, u32 w, u32 radius, u32 specular_argb) noexcept
+{
+    if (w == 0U || !FramebufferAvailable())
+    {
+        return;
+    }
+    const u8 base_a = static_cast<u8>((specular_argb >> 24) & 0xFFU);
+    if (base_a == 0U)
+    {
+        return;
+    }
+    const auto fb = FramebufferGet();
+    if (fb.width == 0U || fb.height == 0U || x >= fb.width || y >= fb.height)
+    {
+        return;
+    }
+
+    const u32 spec_rgb = specular_argb & 0x00FFFFFFU;
+    const u32 avail_w = fb.width - x;
+    const u32 draw_w = (w < avail_w) ? w : avail_w;
+    const u32 half_w = w / 2U;
+    const u32 r = (radius > half_w) ? half_w : radius;
+    const u32 inset = (r > 1U) ? RoundedCornerRowInset(r, 0U) : 0U;
+    if (w <= 2U * inset)
+    {
+        return;
+    }
+    const u32 taper = (r > 1U) ? 4U : 0U;
+    const u32 span_end = w - inset;
+    const u32 flat_start = inset + taper;
+    const u32 flat_end = (span_end > taper) ? (span_end - taper) : 0U;
+
+    if (flat_start < flat_end)
+    {
+        const u32 left_end = (flat_start < draw_w) ? flat_start : draw_w;
+        for (u32 dx = inset; dx < left_end; ++dx)
+        {
+            const u8 a = ComputeAeroSpecularAlpha(dx, w, radius, base_a);
+            if (a != 0U)
+            {
+                FramebufferBlendPixel(x + dx, y, (static_cast<u32>(a) << 24) | spec_rgb);
+            }
+        }
+        if (flat_start < draw_w)
+        {
+            const u32 mid_end = (flat_end < draw_w) ? flat_end : draw_w;
+            if (mid_end > flat_start)
+            {
+                FramebufferBlendFill(x + flat_start, y, mid_end - flat_start, 1U,
+                                     (static_cast<u32>(base_a) << 24) | spec_rgb);
+            }
+        }
+        const u32 right_end = (span_end < draw_w) ? span_end : draw_w;
+        for (u32 dx = flat_end; dx < right_end; ++dx)
+        {
+            const u8 a = ComputeAeroSpecularAlpha(dx, w, radius, base_a);
+            if (a != 0U)
+            {
+                FramebufferBlendPixel(x + dx, y, (static_cast<u32>(a) << 24) | spec_rgb);
+            }
+        }
+        return;
+    }
+
+    const u32 clamped_end = (span_end < draw_w) ? span_end : draw_w;
+    for (u32 dx = inset; dx < clamped_end; ++dx)
+    {
+        const u8 a = ComputeAeroSpecularAlpha(dx, w, radius, base_a);
+        if (a != 0U)
+        {
+            FramebufferBlendPixel(x + dx, y, (static_cast<u32>(a) << 24) | spec_rgb);
+        }
+    }
 }
 
 void ShadowSelfTest()

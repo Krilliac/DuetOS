@@ -67,19 +67,99 @@ duetos::core::CapSet DeriveChildCaps(const sp::CapSet& s)
     return caps;
 }
 
+PrivExecAuditRecord g_lastAudit{};
+
+void CopyZ(char* dst, duetos::u32 cap, const char* src)
+{
+    if (dst == nullptr || cap == 0u)
+        return;
+    duetos::u32 i = 0u;
+    if (src != nullptr)
+    {
+        for (; src[i] != '\0' && i + 1u < cap; ++i)
+            dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
 } // namespace
+
+const PrivExecAuditRecord& PrivExecLastAuditRecord()
+{
+    return g_lastAudit;
+}
+
+void PrivExecResetAuditRecord()
+{
+    g_lastAudit = PrivExecAuditRecord{};
+}
+
+bool PrivExecFormatCmdline(const char* canonPath, const duetos::web::priv::PrivExecArgv& argv, char* out,
+                           duetos::u32 outCap)
+{
+    if (out == nullptr || outCap == 0u)
+        return false;
+    out[0] = '\0';
+    if (canonPath == nullptr || canonPath[0] == '\0' || !argv.valid)
+        return false;
+    duetos::u32 o = 0u;
+    for (duetos::u32 i = 0u; canonPath[i] != '\0'; ++i)
+    {
+        if (o + 1u >= outCap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[o++] = canonPath[i];
+    }
+    for (duetos::u32 a = 0u; a < argv.argc; ++a)
+    {
+        if (o + 1u >= outCap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[o++] = ' ';
+        const char* s = argv.args[a];
+        for (duetos::u32 j = 0u; s[j] != '\0'; ++j)
+        {
+            if (o + 1u >= outCap)
+            {
+                out[0] = '\0';
+                return false;
+            }
+            out[o++] = s[j];
+        }
+    }
+    out[o] = '\0';
+    return true;
+}
 
 duetos::i64 PrivSpawnExec(const char* canonPath, const char* const* argv, duetos::u32 argc,
                           const sp::CapSet& armedScope, void* ctx)
 {
-    (void)argv;
-    (void)argc;
     (void)ctx;
 
-    if (canonPath == nullptr)
+    if (canonPath == nullptr || canonPath[0] == '\0')
     {
         return kErrNoEnt;
     }
+
+    // Defense-in-depth argv validation and structured packaging: even direct
+    // C++ callers are enforced against argc cap, length bounds, NUL/control
+    // bytes, and shell metacharacter injection.
+    duetos::web::priv::PrivExecArgv packaged{};
+    if (duetos::web::priv::ValidateAndPackagePrivArgv(argv, nullptr, argc, &packaged) !=
+        duetos::web::priv::PrivArgvStatus::Ok)
+    {
+        return kErrInval;
+    }
+
+    // Record the validated structured argv payload for audit/test hooks.
+    g_lastAudit = PrivExecAuditRecord{};
+    CopyZ(g_lastAudit.canonPath, static_cast<duetos::u32>(sizeof(g_lastAudit.canonPath)), canonPath);
+    g_lastAudit.argv = packaged;
+    g_lastAudit.valid = true;
 
     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
     if (vol == nullptr)
@@ -129,23 +209,9 @@ duetos::i64 PrivSpawnExec(const char* canonPath, const char* const* argv, duetos
     // Child caps are derived strictly from the armed scope — never trusted.
     const duetos::core::CapSet childCaps = DeriveChildCaps(armedScope);
 
-    // GAP: argv not delivered to child — SpawnPe/ElfFile carry no argv vector yet; revisit when the spawn ABI gains one.
-    //
-    // Spawn into the SANDBOX ramfs namespace (RamfsSandboxRoot, the same
-    // minimal one-file root the kernel hands every untrusted process): a
-    // page-spawned child IS untrusted, so it must not inherit the trusted
-    // ramfs view. The spawn API requires a non-null root — nullptr is rejected
-    // up front (spawn.cpp) and would fail every launch — so the sandbox root is
-    // both the correct confinement AND the only working choice.
-    //
-    // Budgets are SANDBOX-class, NOT the trusted launch profile files.cpp uses:
-    //   - tick: kTickBudgetSandbox (~10 s) so the scheduler AUTO-KILLS a child
-    //     that runs away — a hostile page must not be able to spawn an
-    //     infinite-loop binary that starves a CPU core forever.
-    //   - frame: a bounded ceiling well below the trusted 8192. kFrameBudgetSandbox
-    //     (8) is too tight for a PE (the Win32 import set preloads ~44 DLLs, see
-    //     spawn.cpp), so we grant enough headroom for the preload + working set
-    //     while staying far from a trusted launch's full region table.
+    // Structured `packaged` argv has been validated and recorded in
+    // `g_lastAudit`; pass the confined sandbox root and sandbox budgets to the
+    // existing SpawnPeFile / SpawnElfFile entry points (preserving their ABI).
     constexpr duetos::u64 kBrokeredSpawnFrames = 512;
     const duetos::fs::RamfsNode* childRoot = duetos::fs::RamfsSandboxRoot();
     const duetos::u64 pid = is_pe
@@ -162,6 +228,7 @@ duetos::i64 PrivSpawnExec(const char* canonPath, const char* const* argv, duetos
     {
         return kErrNoExec;
     }
+    g_lastAudit.pid = pid;
     return static_cast<duetos::i64>(pid);
 }
 

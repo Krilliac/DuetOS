@@ -17,10 +17,10 @@
 #include "fs/fat32.h"
 #include "mm/kheap.h"
 #include "util/bmp.h"
-#include "util/jpeg.h"
-#include "util/png.h"
 #include "util/saturating.h"
 #include "util/tga.h"
+#include "web/jpeg.h"
+#include "web/png.h"
 
 namespace duetos::apps::imageview
 {
@@ -53,7 +53,7 @@ using duetos::util::kBmpInfoHeaderBytes;
 constexpr u32 kInkFg = 0x00D0D8E0;
 constexpr u32 kInkDim = 0x00808890;
 constexpr u32 kInkErr = 0x00E08070;
-constexpr u32 kBg = 0x00080A0E;
+constexpr u32 kBg = kImageViewBg;
 
 inline BmpInfo ParseBmpHeader(const u8* hdr)
 {
@@ -485,7 +485,11 @@ u32 StageRootImages(char out_names[kMaxFiles][kNameCap])
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return 0;
-    fat::DirEntry entries[fat::kMaxDirEntries];
+    const u64 entries_bytes = static_cast<u64>(fat::kMaxDirEntries) * static_cast<u64>(sizeof(fat::DirEntry));
+    void* entries_alloc = mm::KMalloc(entries_bytes);
+    if (entries_alloc == nullptr)
+        return 0;
+    auto* entries = static_cast<fat::DirEntry*>(entries_alloc);
     const u32 n = fat::Fat32ListDirByCluster(v, v->root_cluster, entries, fat::kMaxDirEntries);
     u32 count = 0;
     for (u32 i = 0; i < n && count < kMaxFiles; ++i)
@@ -504,6 +508,7 @@ u32 StageRootImages(char out_names[kMaxFiles][kNameCap])
         dst[j] = '\0';
         ++count;
     }
+    mm::KFree(entries_alloc);
     return count;
 }
 
@@ -738,31 +743,7 @@ bool ConsumeBytes(DecodeCtx* c, const u8* data, u64 len)
 // Preserves aspect ratio. Never upscales: a 4×4 image stays 4×4.
 void FitThumbnail(u32 src_w, u32 src_h, u32 cw, u32 ch, u32* out_w, u32* out_h)
 {
-    if (src_w == 0 || src_h == 0 || cw == 0 || ch == 0)
-    {
-        *out_w = 0;
-        *out_h = 0;
-        return;
-    }
-    // No upscale: cap at source dimensions.
-    u32 max_w = (cw < src_w) ? cw : src_w;
-    u32 max_h = (ch < src_h) ? ch : src_h;
-    // Aspect-fit. Find the larger of the two scale factors via
-    // cross-multiplication: src_w * out_h vs src_h * out_w.
-    // We want out_w / out_h == src_w / src_h, i.e. out_h = out_w * src_h / src_w.
-    u32 w = max_w;
-    u32 h = (static_cast<u64>(w) * src_h) / src_w;
-    if (h == 0)
-        h = 1;
-    if (h > max_h)
-    {
-        h = max_h;
-        w = (static_cast<u64>(h) * src_w) / src_h;
-        if (w == 0)
-            w = 1;
-    }
-    *out_w = w;
-    *out_h = h;
+    ImageViewFitThumbnail(src_w, src_h, cw, ch, out_w, out_h);
 }
 
 // Allocate + bg-prefill the thumbnail; sets g_state.pixels et al
@@ -772,12 +753,17 @@ bool AllocThumbnail(u32 dst_w, u32 dst_h)
 {
     if (dst_w == 0 || dst_h == 0)
         return false;
-    const u64 dst_bytes = static_cast<u64>(dst_w) * dst_h * 4;
+    if (dst_w > duetos::web::kJpegMaxDimension || dst_h > duetos::web::kJpegMaxDimension)
+        return false;
+    const u64 pixel_count = duetos::util::SatMul(static_cast<u64>(dst_w), static_cast<u64>(dst_h));
+    const u64 dst_bytes = duetos::util::SatMul(pixel_count, static_cast<u64>(4));
+    if (pixel_count == 0xFFFFFFFFFFFFFFFFull || dst_bytes == 0xFFFFFFFFFFFFFFFFull)
+        return false;
     void* dst_alloc = mm::KMalloc(dst_bytes);
     if (dst_alloc == nullptr)
         return false;
     u32* dst = static_cast<u32*>(dst_alloc);
-    for (u64 k = 0; k < static_cast<u64>(dst_w) * dst_h; ++k)
+    for (u64 k = 0; k < pixel_count; ++k)
     {
         dst[k] = kBg;
     }
@@ -991,22 +977,20 @@ bool DecodeTga(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const c
     return true;
 }
 
-// PNG decode path — same full-file-load shape as TGA. Caps file
-// size so a malformed IHDR can't make us allocate gigabytes; the
-// scratch budget is the bigger constraint and is bounded by the
-// filtered-scanline byte count derived from IHDR.
-constexpr u32 kPngMaxFileBytes = 4u * 1024u * 1024u + 4096u;
-
+// PNG decode path unified onto `kernel/web/png.h` (`duetos::web::PngDecode`).
+// Supports colour-types 0/2/3(+tRNS)/4/6 at all PNG-legal bit depths plus
+// 7-pass Adam7 interlaced PNGs, backed by a bounded `KMalloc` scratch arena
+// with guaranteed `KFree` cleanup on every exit path.
 bool DecodePng(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const char* name, u32 cw, u32 ch)
 {
     namespace fat = fs::fat32;
-    if (e->size_bytes > kPngMaxFileBytes)
+    if (e->size_bytes > kImageViewPngMaxFileBytes)
     {
         StatusSet("PNG too large (>4 MiB): ");
         StatusAppendStr(name);
         return false;
     }
-    if (e->size_bytes < duetos::util::kPngSignatureBytes + 8 + 13 + 4)
+    if (e->size_bytes < duetos::web::kPngSignatureBytes + 8u + 13u + 4u)
     {
         StatusSet("PNG truncated: ");
         StatusAppendStr(name);
@@ -1020,112 +1004,84 @@ bool DecodePng(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const c
     }
     u8* file_buf = static_cast<u8*>(file_alloc);
     const i64 read = fat::Fat32ReadFile(v, e, file_buf, e->size_bytes);
-    if (read < static_cast<i64>(duetos::util::kPngSignatureBytes + 8 + 13 + 4))
+    if (read < static_cast<i64>(duetos::web::kPngSignatureBytes + 8u + 13u + 4u))
     {
         mm::KFree(file_alloc);
         StatusSet("PNG read failed: ");
         StatusAppendStr(name);
         return false;
     }
+    const u32 file_len = static_cast<u32>(read);
 
-    duetos::util::PngInfo info = duetos::util::PngParseHeader(file_buf, static_cast<u32>(read));
-    if (!info.ok)
+    const ImageViewPngProbe probe = ImageViewProbePngHeader(file_buf, file_len);
+    if (!probe.ok || probe.arena_bytes == 0u || probe.arena_bytes > kImageViewPngMaxArenaBytes)
     {
         mm::KFree(file_alloc);
-        StatusSet("not a supported PNG (need 8-bit RGB/RGBA, non-interlaced): ");
+        StatusSet("not a supported PNG or dimensions exceed budget: ");
         StatusAppendStr(name);
         return false;
     }
 
-    // PngDecode wants scratch large enough for IDAT-bytes +
-    // (width*4 + 1) * height filtered scanlines. file_buf already
-    // holds the IDAT; we add the filtered-rows bound. Use
-    // SatMul/SatAdd so a crafted PNG IHDR claiming u32-max
-    // dimensions saturates instead of wrapping into a tiny
-    // KMalloc that PngDecode then overruns.
-    const u64 w64 = static_cast<u64>(info.width);
-    const u64 h64 = static_cast<u64>(info.height);
-    const u64 row_bytes = duetos::util::SatAdd(duetos::util::SatMul(w64, static_cast<u64>(4)), static_cast<u64>(1));
-    const u64 filtered_bytes = duetos::util::SatMul(row_bytes, h64);
-    const u64 scratch_bytes = duetos::util::SatAdd(filtered_bytes, static_cast<u64>(read));
-    const u64 inter_bytes = duetos::util::SatMul(duetos::util::SatMul(w64, h64), static_cast<u64>(4));
-    if (scratch_bytes == 0xFFFFFFFFFFFFFFFFull || inter_bytes == 0xFFFFFFFFFFFFFFFFull)
+    u32 dst_w = 0u;
+    u32 dst_h = 0u;
+    FitThumbnail(probe.width, probe.height, cw, ch, &dst_w, &dst_h);
+    if (!AllocThumbnail(dst_w, dst_h))
     {
         mm::KFree(file_alloc);
-        StatusSet("PNG dimensions overflow: ");
-        StatusAppendStr(name);
-        return false;
-    }
-    void* scratch_alloc = mm::KMalloc(scratch_bytes);
-    void* inter_alloc = mm::KMalloc(inter_bytes);
-    if (scratch_alloc == nullptr || inter_alloc == nullptr)
-    {
-        mm::KFree(file_alloc);
-        if (scratch_alloc)
-            mm::KFree(scratch_alloc);
-        if (inter_alloc)
-            mm::KFree(inter_alloc);
         StatusSet("out of kheap memory");
         return false;
     }
-    u32* inter = static_cast<u32*>(inter_alloc);
-    const bool ok = duetos::util::PngDecode(file_buf, static_cast<u32>(read), info, static_cast<u8*>(scratch_alloc),
-                                            static_cast<u32>(scratch_bytes), inter)
-                        .has_value();
-    mm::KFree(scratch_alloc);
-    mm::KFree(file_alloc);
-    if (!ok)
+    const u64 dst_pixels = duetos::util::SatMul(static_cast<u64>(dst_w), static_cast<u64>(dst_h));
+    if (dst_pixels == 0u || dst_pixels > 0xFFFFFFFFull)
     {
-        mm::KFree(inter_alloc);
+        FreePixels();
+        mm::KFree(file_alloc);
+        StatusSet("PNG thumbnail overflow: ");
+        StatusAppendStr(name);
+        return false;
+    }
+
+    void* arena_alloc = mm::KMalloc(probe.arena_bytes);
+    if (arena_alloc == nullptr)
+    {
+        FreePixels();
+        mm::KFree(file_alloc);
+        StatusSet("out of kheap memory (PNG): ");
+        StatusAppendStr(name);
+        return false;
+    }
+
+    u32 out_w = 0u;
+    u32 out_h = 0u;
+    const bool ok = ImageViewDecodePngToBgra(file_buf, file_len, cw, ch, static_cast<u8*>(arena_alloc),
+                                             static_cast<u32>(probe.arena_bytes), g_state.pixels,
+                                             static_cast<u32>(dst_pixels), &out_w, &out_h, nullptr, nullptr, kBg);
+    mm::KFree(arena_alloc);
+    mm::KFree(file_alloc);
+    if (!ok || out_w != dst_w || out_h != dst_h)
+    {
+        FreePixels();
         StatusSet("PNG decode FAILED: ");
         StatusAppendStr(name);
         return false;
     }
 
-    u32 dst_w = 0;
-    u32 dst_h = 0;
-    FitThumbnail(info.width, info.height, cw, ch, &dst_w, &dst_h);
-    if (!AllocThumbnail(dst_w, dst_h))
-    {
-        mm::KFree(inter_alloc);
-        StatusSet("out of kheap memory");
-        return false;
-    }
-
-    // Same NN-downsample + BGRA→0x00RRGGBB swap as the TGA path.
-    u32* dst = g_state.pixels;
-    for (u32 dy = 0; dy < dst_h; ++dy)
-    {
-        const u32 sy = (dy * info.height) / dst_h;
-        u32* drow = dst + static_cast<u64>(dy) * dst_w;
-        const u32* srow = inter + static_cast<u64>(sy) * info.width;
-        for (u32 dx = 0; dx < dst_w; ++dx)
-        {
-            const u32 sx = (dx * info.width) / dst_w;
-            const u32 px = srow[sx];
-            const u32 b = px & 0xFFu;
-            const u32 g = (px >> 8) & 0xFFu;
-            const u32 r = (px >> 16) & 0xFFu;
-            drow[dx] = b | (g << 8) | (r << 16);
-        }
-    }
-
-    mm::KFree(inter_alloc);
-
-    g_state.disp_w = dst_w;
-    g_state.disp_h = dst_h;
+    g_state.disp_w = out_w;
+    g_state.disp_h = out_h;
     StatusSet(name);
     StatusAppendStr("  ");
-    StatusAppendDec(info.width);
+    StatusAppendDec(probe.width);
     StatusAppendStr("x");
-    StatusAppendDec(info.height);
+    StatusAppendDec(probe.height);
     StatusAppendStr(" PNG");
     return true;
 }
 
-// JPEG decode path. Same full-file-load shape as PNG/TGA, with
-// caps that bound both the file read and the decoder scratch.
-constexpr u32 kJpegMaxFileBytes = 4u * 1024u * 1024u;
+// JPEG decode path wired to DuetOS's freestanding `kernel/web/jpeg` decoder.
+// Caps both file size and decoder arena bytes so a malformed SOF0 header can
+// never exhaust kernel heap or overflow pixel/stride math.
+constexpr u32 kJpegMaxFileBytes = kImageViewJpegMaxFileBytes;
+constexpr u64 kJpegMaxArenaBytes = 16u * 1024u * 1024u;
 
 bool DecodeJpeg(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const char* name, u32 cw, u32 ch)
 {
@@ -1136,7 +1092,7 @@ bool DecodeJpeg(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const 
         StatusAppendStr(name);
         return false;
     }
-    if (e->size_bytes < 4)
+    if (e->size_bytes < 4u)
     {
         StatusSet("JPEG truncated: ");
         StatusAppendStr(name);
@@ -1157,89 +1113,84 @@ bool DecodeJpeg(const fs::fat32::Volume* v, const fs::fat32::DirEntry* e, const 
         StatusAppendStr(name);
         return false;
     }
-
-    duetos::util::JpegInfo info = duetos::util::JpegParseHeader(file_buf, static_cast<u32>(read));
-    if (!info.ok || info.precision != 8 || info.components > 3)
+    const u32 file_len = static_cast<u32>(read);
+    if (!duetos::web::JpegHasMagic(file_buf, file_len))
     {
         mm::KFree(file_alloc);
-        StatusSet("unsupported JPEG (need 8-bit Baseline, <=3 components): ");
+        StatusSet("not a JPEG (missing FF D8 magic): ");
         StatusAppendStr(name);
         return false;
     }
 
-    const u64 scratch_bytes = duetos::util::JpegEstimateScratch(info);
-    const u64 inter_bytes = duetos::util::SatMul(
-        duetos::util::SatMul(static_cast<u64>(info.width), static_cast<u64>(info.height)), static_cast<u64>(4));
-    if (scratch_bytes == 0 || inter_bytes == 0xFFFFFFFFFFFFFFFFull)
+    duetos::web::JpegHeaderInfo hdr{};
+    if (!duetos::web::JpegProbeHeader(file_buf, file_len, &hdr) || !hdr.ok || !hdr.supported)
     {
         mm::KFree(file_alloc);
-        StatusSet("JPEG dimensions overflow: ");
+        StatusSet("unsupported JPEG (need 8-bit baseline or progressive, 1/3 comp): ");
         StatusAppendStr(name);
         return false;
     }
-    void* scratch_alloc = mm::KMalloc(scratch_bytes);
-    void* inter_alloc = mm::KMalloc(inter_bytes);
-    if (scratch_alloc == nullptr || inter_alloc == nullptr)
+
+    const u64 arena_bytes = duetos::web::JpegEstimateArenaBytes(hdr.width, hdr.height, hdr.components, hdr.progressive);
+    if (arena_bytes == 0u || arena_bytes > kJpegMaxArenaBytes)
     {
-        mm::KFree(scratch_alloc);
-        mm::KFree(inter_alloc);
+        mm::KFree(file_alloc);
+        StatusSet("JPEG dimensions exceed budget: ");
+        StatusAppendStr(name);
+        return false;
+    }
+
+    u32 dst_w = 0;
+    u32 dst_h = 0;
+    FitThumbnail(hdr.width, hdr.height, cw, ch, &dst_w, &dst_h);
+    if (!AllocThumbnail(dst_w, dst_h))
+    {
+        mm::KFree(file_alloc);
+        StatusSet("out of kheap memory");
+        return false;
+    }
+    const u64 dst_pixels = duetos::util::SatMul(static_cast<u64>(dst_w), static_cast<u64>(dst_h));
+    if (dst_pixels == 0u || dst_pixels > 0xFFFFFFFFull)
+    {
+        FreePixels();
+        mm::KFree(file_alloc);
+        StatusSet("JPEG thumbnail overflow: ");
+        StatusAppendStr(name);
+        return false;
+    }
+
+    void* arena_alloc = mm::KMalloc(arena_bytes);
+    if (arena_alloc == nullptr)
+    {
+        FreePixels();
         mm::KFree(file_alloc);
         StatusSet("out of kheap memory (JPEG): ");
         StatusAppendStr(name);
         return false;
     }
-    const auto decoded =
-        duetos::util::JpegDecode(file_buf, static_cast<u32>(read), info, static_cast<u8*>(scratch_alloc), scratch_bytes,
-                                 static_cast<u32*>(inter_alloc));
-    const u64 n = decoded.has_value() ? decoded.value() : 0;
-    mm::KFree(scratch_alloc);
+
+    u32 out_w = 0;
+    u32 out_h = 0;
+    const bool ok = ImageViewDecodeJpegToBgra(file_buf, file_len, cw, ch, static_cast<u8*>(arena_alloc),
+                                              static_cast<u32>(arena_bytes), g_state.pixels,
+                                              static_cast<u32>(dst_pixels), &out_w, &out_h, nullptr, nullptr);
+    mm::KFree(arena_alloc);
     mm::KFree(file_alloc);
-    if (n == 0)
+    if (!ok || out_w != dst_w || out_h != dst_h)
     {
-        mm::KFree(inter_alloc);
+        FreePixels();
         StatusSet("JPEG decode failed: ");
         StatusAppendStr(name);
         return false;
     }
 
-    // Fit-to-window NN downsample, matching the PNG path. The
-    // decoder already wrote 0xFF000000 | (R<<16) | (G<<8) | B so
-    // no channel swap is needed here.
-    const u32 dst_w = (info.width <= cw) ? info.width : cw;
-    const u32 dst_h = (info.height <= ch) ? info.height : ch;
-    // Allocate the destination before writing through it. DecodeCurrent()
-    // opens with FreePixels(), which sets g_state.pixels = nullptr; the BMP
-    // (:741), TGA (:871) and PNG (:1006) paths each call AllocThumbnail
-    // before their downsample loop, but this one did not — so opening any
-    // baseline JPEG stored through a null pointer, one row stride at a time.
-    if (!AllocThumbnail(dst_w, dst_h))
-    {
-        mm::KFree(inter_alloc);
-        StatusSet("out of kheap memory");
-        return false;
-    }
-    const u32* inter = static_cast<const u32*>(inter_alloc);
-    u32* dst = g_state.pixels;
-    for (u32 dy = 0; dy < dst_h; ++dy)
-    {
-        const u32 sy = (dy * info.height) / dst_h;
-        u32* drow = dst + static_cast<u64>(dy) * dst_w;
-        const u32* srow = inter + static_cast<u64>(sy) * info.width;
-        for (u32 dx = 0; dx < dst_w; ++dx)
-        {
-            const u32 sx = (dx * info.width) / dst_w;
-            drow[dx] = srow[sx] & 0x00FFFFFFu;
-        }
-    }
-    mm::KFree(inter_alloc);
-
-    g_state.disp_w = dst_w;
-    g_state.disp_h = dst_h;
+    g_state.disp_w = out_w;
+    g_state.disp_h = out_h;
     StatusSet(name);
     StatusAppendStr("  ");
-    StatusAppendDec(info.width);
+    StatusAppendDec(hdr.width);
     StatusAppendStr("x");
-    StatusAppendDec(info.height);
+    StatusAppendDec(hdr.height);
     StatusAppendStr(" JPEG");
     return true;
 }
@@ -1275,7 +1226,24 @@ bool DecodeCurrent(u32 cw, u32 ch)
         StatusAppendStr(name);
         return false;
     }
-    switch (ClassifyByName(name))
+    ImageFormat fmt = ClassifyByName(name);
+    u8 magic[8] = {};
+    if (e.size_bytes >= 8u && fat::Fat32ReadAt(v, &e, 0, magic, 8u) == 8)
+    {
+        if (ImageViewPngHasMagic(magic, 8u))
+        {
+            fmt = ImageFormat::Png;
+        }
+        else if (duetos::web::JpegHasMagic(magic, 2u))
+        {
+            fmt = ImageFormat::Jpeg;
+        }
+    }
+    else if (e.size_bytes >= 2u && fat::Fat32ReadAt(v, &e, 0, magic, 2u) == 2 && duetos::web::JpegHasMagic(magic, 2u))
+    {
+        fmt = ImageFormat::Jpeg;
+    }
+    switch (fmt)
     {
     case ImageFormat::Bmp:
         return DecodeBmp(v, &e, name, cw, ch);
@@ -1514,6 +1482,7 @@ void ClickZoomReset()
 
 void ImageViewInit(WindowHandle handle)
 {
+    FreePixels();
     g_state.handle = handle;
     g_state.count = 0;
     g_state.index = 0;
@@ -1557,6 +1526,14 @@ void ImageViewInit(WindowHandle handle)
             return selected;
         },
         1u << static_cast<u32>(duetos::drivers::video::DndKind::FileEntry));
+}
+
+void ImageViewClose()
+{
+    FreePixels();
+    g_state.status[0] = '\0';
+    g_state.needs_decode = false;
+    ZoomReset();
 }
 
 void ImageViewOnWheel(duetos::i32 dz, duetos::u8 modifiers)
@@ -1760,6 +1737,62 @@ void ImageViewSelfTest()
     if (fw != 4 || fh != 4)
         pass = false;
 
+    // Pure PNG + JPEG decode sub-checks shared with the host test suite
+    // (`ImageViewCodecSelfCheck` in imageview.h) so the boot self-test and
+    // the hosted test can never drift apart. The returned mask names the
+    // failing sub-checks (`kIvCodecFail*`). The scratch arena is shared with
+    // the display-path check below (boot-time, single-threaded).
+    static u8 s_codec_scratch[kImageViewCodecSelfCheckScratchBytes];
+    {
+        const u32 codec_fail = ImageViewCodecSelfCheck(s_codec_scratch, static_cast<u32>(sizeof(s_codec_scratch)));
+        if (codec_fail != 0u)
+        {
+            pass = false;
+            SerialWrite("[image] codec sub-check fail mask=");
+            arch::SerialWriteHex(codec_fail);
+            SerialWrite("\n");
+        }
+    }
+
+    // ImageView display path: live thumbnail kheap alloc + JPEG decode into
+    // the window buffer + KFree cleanup.
+    {
+#include "web/jpeg_fixtures.inc"
+        static_cast<void>(kJpegGray);
+        static_cast<void>(kJpegColor422);
+        static_cast<void>(kJpegProgressive);
+        u32* saved_pixels = g_state.pixels;
+        const u32 saved_dw = g_state.disp_w;
+        const u32 saved_dh = g_state.disp_h;
+        const u32 saved_aw = g_state.alloc_w;
+        const u32 saved_ah = g_state.alloc_h;
+        g_state.pixels = nullptr;
+        g_state.disp_w = 0;
+        g_state.disp_h = 0;
+        g_state.alloc_w = 0;
+        g_state.alloc_h = 0;
+        if (AllocThumbnail(16u, 16u))
+        {
+            const bool disp_ok = ImageViewDecodeJpegToBgra(
+                kJpegColor420, static_cast<u32>(sizeof(kJpegColor420)), 16u, 16u, s_codec_scratch,
+                static_cast<u32>(sizeof(s_codec_scratch)), g_state.pixels, 16u * 16u, &g_state.disp_w, &g_state.disp_h);
+            if (!disp_ok || g_state.disp_w != 16u || g_state.disp_h != 16u)
+                pass = false;
+            FreePixels();
+            if (g_state.pixels != nullptr || g_state.disp_w != 0u || g_state.disp_h != 0u)
+                pass = false;
+        }
+        else
+        {
+            pass = false;
+        }
+        g_state.pixels = saved_pixels;
+        g_state.disp_w = saved_dw;
+        g_state.disp_h = saved_dh;
+        g_state.alloc_w = saved_aw;
+        g_state.alloc_h = saved_ah;
+    }
+
     // Pass D: drive a synthetic click on the NEXT toolbar
     // button via the WidgetGroup dispatch chain. ClickNext
     // calls StepIndex(true) which advances g_state.index when
@@ -1811,7 +1844,7 @@ void ImageViewSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite("[image] self-test OK (BMP header round-trip + aspect-fit math + widget-click)\n");
+        SerialWrite("[image] self-test OK (BMP + PNG web-decode + JPEG web-decode + aspect-fit math + widget-click)\n");
         SerialWrite("[imageview-selftest] PASS\n");
     }
     else

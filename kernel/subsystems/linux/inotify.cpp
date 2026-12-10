@@ -8,17 +8,18 @@
  *   - syscall_io.cpp's DoRead state==10 arm calls InotifyRead.
  *   - syscall_file.cpp's DoClose state==10 arm calls InotifyRelease.
  *   - syscall_clone.cpp's DoFork state==10 arm calls InotifyRetain.
- *   - file_route.cpp's CreateForProcess / UnlinkForProcess /
- *     RenameForProcess publish IN_CREATE / IN_DELETE / IN_MOVED_*
- *     events via InotifyPublish.
+ *   - FS-mutation paths publish canonical `fs::FsWatchMask` events via
+ *     `duetos::fs::FsWatchPublish`; `InotifyFsWatchInit` registers
+ *     `InotifyPublish` as a sink to translate and fan them out to
+ *     Linux inotify and fanotify subscribers.
  */
 
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/syscall_internal.h"
-#include "subsystems/win32/dir_syscall.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/fs_watch.h"
 #include "ipc/kfile.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -232,48 +233,77 @@ i32 InotifyAlloc(u64 owner_pid)
     return -1;
 }
 
-// Caller holds g_inotify_lock.
-void RingPushLocked(InotifyInstance& inst, i32 wd, u32 mask, const char* path)
+// Caller holds g_inotify_lock. `with_name` is true when the watch is
+// on the parent directory of `path` (Linux reports the child's leaf
+// name) and false when the watch is on `path` itself (len 0, no name).
+//
+// Overflow follows Linux fsnotify_add_event(): ordinary events may use
+// kInotifyRingCap - 1 slots; the first event that finds them full is
+// replaced by a single IN_Q_OVERFLOW event (wd -1, no name) in the
+// reserved last slot, and events arriving while that marker is still
+// queued are dropped. Queued events are never discarded, so a reader
+// always learns that it lost events.
+void RingPushLocked(InotifyInstance& inst, i32 wd, u32 mask, const char* path, bool with_name)
 {
-    if (inst.count == kInotifyRingCap)
-    {
-        // Drop oldest — Linux's inotify queue overflow is reported
-        // via a synthetic IN_Q_OVERFLOW event (= 0x4000) but v0 just
-        // drops the oldest entry quietly; sub-GAP.
-        inst.tail = (inst.tail + 1) % kInotifyRingCap;
-        --inst.count;
-    }
+    if (inst.count >= kInotifyRingCap)
+        return; // IN_Q_OVERFLOW already occupies the reserved slot.
+    const bool overflow = inst.count == kInotifyRingCap - 1;
     InotifyEvent& e = inst.ring[inst.head];
-    e.wd = wd;
-    e.mask = mask;
+    e.wd = overflow ? -1 : wd;
+    e.mask = overflow ? kInQOverflow : mask;
     e.cookie = 0;
-    // name = leaf component of `path` (everything after the last '/').
-    const char* leaf = path;
-    for (const char* p = path; *p != '\0'; ++p)
-        if (*p == '/')
-            leaf = p + 1;
     for (u32 j = 0; j < kInotifyPathCap; ++j)
         e.name[j] = '\0';
-    u32 i = 0;
-    for (; i < kInotifyPathCap - 1 && leaf[i] != '\0'; ++i)
-        e.name[i] = leaf[i];
-    e.name[i] = '\0';
-    // Linux pads name_len up to a 4-byte multiple including NUL.
-    u32 nlen = i + 1;
-    nlen = (nlen + 3) & ~3u;
-    if (nlen > kInotifyPathCap)
-        nlen = kInotifyPathCap;
-    e.name_len = nlen;
+    e.name_len = 0;
+    if (!overflow && with_name)
+    {
+        // name = leaf component of `path` (everything after the last '/').
+        const char* leaf = path;
+        for (const char* p = path; *p != '\0'; ++p)
+            if (*p == '/')
+                leaf = p + 1;
+        u32 i = 0;
+        for (; i < kInotifyPathCap - 1 && leaf[i] != '\0'; ++i)
+            e.name[i] = leaf[i];
+        e.name[i] = '\0';
+        // Linux pads name_len up to a 4-byte multiple including NUL.
+        u32 nlen = i + 1;
+        nlen = (nlen + 3) & ~3u;
+        if (nlen > kInotifyPathCap)
+            nlen = kInotifyPathCap;
+        e.name_len = nlen;
+    }
     inst.head = (inst.head + 1) % kInotifyRingCap;
     ++inst.count;
     AdvanceReadSequenceLocked(inst);
 }
 
-} // namespace
-
-void InotifyPublish(const char* path, u32 mask)
+u32 FsWatchMaskToInotify(u32 watch_mask)
 {
-    if (path == nullptr || path[0] == '\0' || mask == 0)
+    u32 out = 0;
+    if ((watch_mask & fs::FsWatchMask::kCreate) != 0)
+        out |= kInCreate;
+    if ((watch_mask & fs::FsWatchMask::kModify) != 0)
+        out |= kInModify;
+    if ((watch_mask & fs::FsWatchMask::kDelete) != 0)
+        out |= kInDelete;
+    if ((watch_mask & fs::FsWatchMask::kMovedFrom) != 0)
+        out |= kInMovedFrom;
+    if ((watch_mask & fs::FsWatchMask::kMovedTo) != 0)
+        out |= kInMovedTo;
+    if ((watch_mask & fs::FsWatchMask::kAttrib) != 0)
+        out |= kInAttrib;
+    if ((watch_mask & fs::FsWatchMask::kIsDir) != 0)
+        out |= kInIsDir;
+    return out;
+}
+
+void InotifyPublish(const char* path, u32 watch_mask)
+{
+    if (path == nullptr || path[0] == '\0' || watch_mask == 0)
+        return;
+    const u32 mask = FsWatchMaskToInotify(watch_mask);
+    if (mask == 0)
         return;
     u32 wake_mask = 0;
     auto lock_flags = sync::SpinLockAcquire(g_inotify_lock);
@@ -285,10 +315,9 @@ void InotifyPublish(const char* path, u32 mask)
         bool published = false;
         // Fan out: any watch whose path is EITHER the full event
         // path OR the parent directory of the event path matches.
-        // The subtree case is approximated by the parent-dir check:
-        // a watcher on "/foo" gets events for "/foo/bar" because
-        // "/foo" is the parent of "/foo/bar". Sub-GAP: deeper
-        // ancestors aren't visited.
+        // inotify(7) is not recursive, so deeper ancestors are
+        // deliberately not visited: a watcher on "/foo" gets events
+        // for "/foo/bar" but not for "/foo/bar/baz".
         for (u32 w = 0; w < kInotifyWatchCap; ++w)
         {
             InotifyWatch& watch = inst.watches[w];
@@ -298,7 +327,7 @@ void InotifyPublish(const char* path, u32 mask)
                 continue;
             if (PathEqual(watch.path, path))
             {
-                RingPushLocked(inst, watch.wd, mask, path);
+                RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/false);
                 published = true;
                 continue;
             }
@@ -316,7 +345,7 @@ void InotifyPublish(const char* path, u32 mask)
             {
                 if (watch.path[0] == '/' && watch.path[1] == '\0')
                 {
-                    RingPushLocked(inst, watch.wd, mask, path);
+                    RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/true);
                     published = true;
                 }
                 continue;
@@ -336,7 +365,7 @@ void InotifyPublish(const char* path, u32 mask)
             }
             if (match && watch.path[parent_len] == '\0')
             {
-                RingPushLocked(inst, watch.wd, mask, path);
+                RingPushLocked(inst, watch.wd, mask, path, /*with_name=*/true);
                 published = true;
             }
         }
@@ -352,11 +381,15 @@ void InotifyPublish(const char* path, u32 mask)
     if (wake_mask != 0)
         LinuxPollEventWake();
     // Fan the same event out to fanotify subscribers. Lives outside
-    // the inotify Cli/Sti window because fanotify owns its own.
+    // g_inotify_lock because fanotify owns its own lock.
     FanotifyPublishFromInotify(path, mask);
-    // Same hand-off into the Win32 dir-notify pool that backs
-    // NtNotifyChangeDirectoryFile.
-    ::duetos::subsystems::win32::Win32DirNotifyPublish(path, mask);
+}
+
+} // namespace
+
+void InotifyFsWatchInit()
+{
+    (void)::duetos::fs::FsWatchRegisterSink(&InotifyPublish);
 }
 
 void InotifyRetain(u32 idx)

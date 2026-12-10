@@ -12,7 +12,7 @@
  * and tests/host/test_vcruntime_fh4.cpp (C++23 ASan + UBSan).
  *
  * Every read stays strictly inside caller-supplied byte spans via
- * forward byte loads — no unaligned pointer aliasing and no
+ * forward byte loads - no unaligned pointer aliasing and no
  * negative-offset overreads.
  */
 

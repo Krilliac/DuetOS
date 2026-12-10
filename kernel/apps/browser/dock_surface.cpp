@@ -99,39 +99,142 @@ DockEdge DockSurface::GutterHit(const Rect& client, u32 cx, u32 cy)
     return DockEdge::None;
 }
 
+DockEdge DockSurface::GutterHitWithHysteresis(const Rect& client, u32 cx, u32 cy, DockEdge currentHover)
+{
+    if (cx < client.x || cy < client.y || cx >= client.x + client.w || cy >= client.y + client.h)
+        return DockEdge::None;
+
+    const DockEdge entered = GutterHit(client, cx, cy);
+    if (entered != DockEdge::None)
+        return entered;
+
+    if (currentHover == DockEdge::None)
+        return DockEdge::None;
+
+    const u32 lx = client.x;
+    const u32 rx = client.x + client.w;
+    const u32 ty = client.y;
+    const u32 by = client.y + client.h;
+    switch (currentHover)
+    {
+    case DockEdge::Left:
+        return (cx - lx < kDockSnapExitGutter) ? DockEdge::Left : DockEdge::None;
+    case DockEdge::Right:
+        return (rx - cx < kDockSnapExitGutter) ? DockEdge::Right : DockEdge::None;
+    case DockEdge::Top:
+        return (cy - ty < kDockSnapExitGutter) ? DockEdge::Top : DockEdge::None;
+    case DockEdge::Bottom:
+        return (by - cy < kDockSnapExitGutter) ? DockEdge::Bottom : DockEdge::None;
+    default:
+        return DockEdge::None;
+    }
+}
+
+Rect DockSurface::DockedRectForEdge(const Rect& client, DockEdge targetEdge) const
+{
+    if (client.w == 0u || client.h == 0u)
+        return Rect{};
+
+    auto clampPct = [](u32 v, u32 lo, u32 hi) -> u32
+    {
+        if (v < lo)
+            return lo;
+        if (v > hi)
+            return hi;
+        return v;
+    };
+
+    switch (targetEdge)
+    {
+    case DockEdge::Left:
+    {
+        const u32 pct = clampPct(sidePct, kDockMinSidePct, kDockMaxSidePct);
+        const u32 w = static_cast<u32>((static_cast<u64>(client.w) * pct) / 100ULL);
+        return Rect{client.x, client.y, w, client.h};
+    }
+    case DockEdge::Right:
+    {
+        const u32 pct = clampPct(sidePct, kDockMinSidePct, kDockMaxSidePct);
+        const u32 w = static_cast<u32>((static_cast<u64>(client.w) * pct) / 100ULL);
+        return Rect{client.x + client.w - w, client.y, w, client.h};
+    }
+    case DockEdge::Top:
+    {
+        const u32 pct = clampPct(topPct, kDockMinTopPct, kDockMaxTopPct);
+        const u32 h = static_cast<u32>((static_cast<u64>(client.h) * pct) / 100ULL);
+        return Rect{client.x, client.y, client.w, h};
+    }
+    case DockEdge::Bottom:
+    {
+        const u32 pct = clampPct(bottomPct, kDockMinBottomPct, kDockMaxBottomPct);
+        const u32 h = static_cast<u32>((static_cast<u64>(client.h) * pct) / 100ULL);
+        return Rect{client.x, client.y + client.h - h, client.w, h};
+    }
+    default:
+        return Rect{};
+    }
+}
+
+Rect DockSurface::SnapPreviewRect(const Rect& client) const
+{
+    if (!dragging || hoverEdge == DockEdge::None)
+        return Rect{};
+    return DockedRectForEdge(client, hoverEdge);
+}
+
+void DockSurface::SetDockedSizePct(u32 pct)
+{
+    auto clampPct = [](u32 v, u32 lo, u32 hi) -> u32
+    {
+        if (v < lo)
+            return lo;
+        if (v > hi)
+            return hi;
+        return v;
+    };
+    if (edge == DockEdge::Bottom)
+        bottomPct = clampPct(pct, kDockMinBottomPct, kDockMaxBottomPct);
+    else if (edge == DockEdge::Top)
+        topPct = clampPct(pct, kDockMinTopPct, kDockMaxTopPct);
+    else
+        sidePct = clampPct(pct, kDockMinSidePct, kDockMaxSidePct);
+}
+
+void DockSurface::ResizeDockedByDelta(const Rect& client, duetos::i32 deltaPx)
+{
+    if (mode != DockMode::Docked || deltaPx == 0)
+        return;
+    const Rect cur = SurfaceRect(client);
+    if (edge == DockEdge::Left || edge == DockEdge::Right)
+    {
+        if (client.w == 0u)
+            return;
+        i64 target = static_cast<i64>(cur.w) + static_cast<i64>(deltaPx);
+        if (target < 0)
+            target = 0;
+        const u32 pct = static_cast<u32>((static_cast<u64>(target) * 100ULL) / client.w);
+        SetDockedSizePct(pct);
+    }
+    else if (edge == DockEdge::Bottom || edge == DockEdge::Top)
+    {
+        if (client.h == 0u)
+            return;
+        i64 target = static_cast<i64>(cur.h) + static_cast<i64>(deltaPx);
+        if (target < 0)
+            target = 0;
+        const u32 pct = static_cast<u32>((static_cast<u64>(target) * 100ULL) / client.h);
+        SetDockedSizePct(pct);
+    }
+}
+
 Rect DockSurface::SurfaceRect(const Rect& client) const
 {
     if (mode == DockMode::Floating)
         return floatRect;
 
     if (mode == DockMode::Docked)
-    {
-        switch (edge)
-        {
-        case DockEdge::Left:
-        {
-            const u32 w = client.w * kDockSidePct / 100;
-            return Rect{client.x, client.y, w, client.h};
-        }
-        case DockEdge::Right:
-        {
-            const u32 w = client.w * kDockSidePct / 100;
-            return Rect{client.x + client.w - w, client.y, w, client.h};
-        }
-        case DockEdge::Top:
-        {
-            const u32 h = client.h * kDockTopPct / 100;
-            return Rect{client.x, client.y, client.w, h};
-        }
-        case DockEdge::Bottom:
-        {
-            const u32 h = client.h * kDockBottomPct / 100;
-            return Rect{client.x, client.y + client.h - h, client.w, h};
-        }
-        default:
-            break;
-        }
-    }
+        return DockedRectForEdge(client, edge);
+
     return Rect{}; // Hidden
 }
 
@@ -154,6 +257,12 @@ Rect DockSurface::ContentRect(const Rect& client) const
     default:
         return client;
     }
+}
+
+Rect DockSurface::ReflowContentRect(const Rect& client, const DockSurface& primary, const DockSurface& secondary)
+{
+    const Rect afterPrimary = primary.ContentRect(client);
+    return secondary.ContentRect(afterPrimary);
 }
 
 void DockSurface::Summon(const Rect& client)
@@ -246,7 +355,7 @@ void DockSurface::DragUpdate(const Rect& client, u32 cx, u32 cy)
 {
     if (!dragging)
         return;
-    hoverEdge = GutterHit(client, cx, cy);
+    hoverEdge = GutterHitWithHysteresis(client, cx, cy, hoverEdge);
 
     // A floating surface tracks the cursor (grabbed at its header).
     if (mode == DockMode::Floating)

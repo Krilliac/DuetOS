@@ -45,8 +45,28 @@ bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
         return false;
     if (asn1::OidEquals(oid, kOidSha256WithRsa, sizeof(kOidSha256WithRsa)))
         *out = SignatureAlgo::Sha256WithRsa;
+    else if (asn1::OidEquals(oid, kOidSha384WithRsa, sizeof(kOidSha384WithRsa)))
+        *out = SignatureAlgo::Sha384WithRsa;
+    else if (asn1::OidEquals(oid, kOidSha512WithRsa, sizeof(kOidSha512WithRsa)))
+        *out = SignatureAlgo::Sha512WithRsa;
+    else if (asn1::OidEquals(oid, kOidRsaSsaPss, sizeof(kOidRsaSsaPss)))
+        *out = SignatureAlgo::RsaSsaPss;
+    else if (asn1::OidEquals(oid, kOidEcdsaSha256, sizeof(kOidEcdsaSha256)))
+        *out = SignatureAlgo::EcdsaWithSha256;
+    else if (asn1::OidEquals(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384)))
+        *out = SignatureAlgo::EcdsaWithSha384;
+    else if (asn1::OidEquals(oid, kOidEcdsaSha512, sizeof(kOidEcdsaSha512)))
+        *out = SignatureAlgo::EcdsaWithSha512;
     else if (asn1::OidEquals(oid, kOidSha1WithRsa, sizeof(kOidSha1WithRsa)))
         *out = SignatureAlgo::Sha1WithRsa;
+    else if (asn1::OidEquals(oid, kOidEd25519, sizeof(kOidEd25519)))
+    {
+        // RFC 8410 §3: AlgorithmIdentifier parameters MUST be absent for
+        // id-Ed25519 (reject explicit ASN.1 NULL or any trailing parameter).
+        if (oid.header_len + oid.len != algo.len)
+            return false;
+        *out = SignatureAlgo::Ed25519;
+    }
     return true;
 }
 
@@ -60,9 +80,13 @@ bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
 //       modulus         INTEGER,
 //       publicExponent  INTEGER
 //   }
-bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present)
+bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, u8 ed25519[32], bool* ed25519_present,
+               const u8** spki_key_bits, u32* spki_key_bits_len)
 {
     *rsa_present = false;
+    *ed25519_present = false;
+    *spki_key_bits = nullptr;
+    *spki_key_bits_len = 0;
     if (spki.tag != asn1::kTagSequence)
         return false;
     asn1::Element algo{};
@@ -75,8 +99,11 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present)
         return false;
     if (algo_oid.tag != asn1::kTagOid)
         return false;
-    // Only RSA in v0. Non-RSA algorithms parse OK but rsa_present stays false.
     const bool is_rsa = asn1::OidEquals(algo_oid, kOidRsaEncryption, sizeof(kOidRsaEncryption));
+    const bool is_ed25519 = asn1::OidEquals(algo_oid, kOidEd25519, sizeof(kOidEd25519));
+    // RFC 8410 §4: id-Ed25519 SPKI AlgorithmIdentifier parameters MUST be absent.
+    if (is_ed25519 && (algo_oid.header_len + algo_oid.len != algo.len))
+        return false;
     // BIT STRING after algorithm.
     const u32 algo_step = algo.header_len + algo.len;
     if (algo_step > spki.len)
@@ -87,11 +114,27 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present)
     if (bitstr.tag != asn1::kTagBitString || bitstr.len < 1)
         return false;
     // BIT STRING value starts with a one-byte "unused bits"
-    // count, then the actual bit-string contents. For RSA SPKI
-    // this contents is an ASN.1 SEQUENCE of (modulus, exponent).
+    // count, then the actual bit-string contents.
     const u8 unused_bits = bitstr.value[0];
     if (unused_bits != 0)
-        return false; // RSA SPKI never has trailing unused bits
+        return false; // RSA / EC / Ed25519 SPKI never has trailing unused bits
+    if (bitstr.len > 1)
+    {
+        *spki_key_bits = bitstr.value + 1;
+        *spki_key_bits_len = bitstr.len - 1;
+    }
+    if (is_ed25519)
+    {
+        // Exact 32-byte raw Ed25519 public key and no trailing SPKI fields.
+        if (algo_step + bitstr.header_len + bitstr.len != spki.len)
+            return false;
+        if (bitstr.len != 33)
+            return false;
+        for (u32 i = 0; i < 32; ++i)
+            ed25519[i] = bitstr.value[1 + i];
+        *ed25519_present = true;
+        return true;
+    }
     if (!is_rsa)
         return true;
     asn1::Element rsa_seq{};
@@ -180,13 +223,26 @@ bool ParseTbs(const asn1::Element& tbs, Certificate* out)
         off = first.header_len + first.len;
     }
     // serialNumber
-    if (!step_next())
-        return false;
-    // signature AlgorithmIdentifier (inside TBS — separate
-    // from the outer signatureAlgorithm; spec requires they
-    // match)
-    if (!step_next())
-        return false;
+    {
+        asn1::Element serial{};
+        if (asn1::Read(tbs.value + off, tbs.len - off, &serial) != asn1::Status::Ok ||
+            serial.tag != asn1::kTagInteger || serial.len == 0)
+            return false;
+        out->serial = serial.value;
+        out->serial_len = serial.len;
+        off += serial.header_len + serial.len;
+    }
+    // signature AlgorithmIdentifier (inside TBS — separate from the outer
+    // signatureAlgorithm; RFC 5280 §4.1.1.2 requires they match identically).
+    {
+        asn1::Element inner_algo{};
+        if (asn1::Read(tbs.value + off, tbs.len - off, &inner_algo) != asn1::Status::Ok ||
+            inner_algo.tag != asn1::kTagSequence)
+            return false;
+        out->tbs_sig_algo = tbs.value + off;
+        out->tbs_sig_algo_len = inner_algo.header_len + inner_algo.len;
+        off += inner_algo.header_len + inner_algo.len;
+    }
     // issuer Name
     if (!step_next())
         return false;
@@ -277,7 +333,8 @@ bool ParseTbs(const asn1::Element& tbs, Certificate* out)
     asn1::Element spki{};
     if (asn1::Read(tbs.value + off, tbs.len - off, &spki) != asn1::Status::Ok)
         return false;
-    if (!ParseSpki(spki, &out->subject_rsa, &out->subject_rsa_present))
+    if (!ParseSpki(spki, &out->subject_rsa, &out->subject_rsa_present, out->subject_ed25519,
+                   &out->subject_ed25519_present, &out->spki_key_bits, &out->spki_key_bits_len))
         return false;
     return true;
 }
@@ -333,6 +390,17 @@ Status Parse(const u8* der, u32 der_len, Certificate* out)
         return Status::BadSignatureAlgorithm;
     if (!ParseAlgorithmId(sig_algo, &out->sig_algo))
         return Status::BadSignatureAlgorithm;
+    out->outer_sig_algo = outer.value + algo_off;
+    out->outer_sig_algo_len = sig_algo.header_len + sig_algo.len;
+    // RFC 5280 §4.1.1.2 / §4.1.2.3: outer signatureAlgorithm MUST match
+    // inner TBSCertificate.signature identically.
+    if (out->tbs_sig_algo == nullptr || out->tbs_sig_algo_len == 0 || out->tbs_sig_algo_len != out->outer_sig_algo_len)
+        return Status::BadSignatureAlgorithm;
+    for (u32 i = 0; i < out->outer_sig_algo_len; ++i)
+    {
+        if (out->tbs_sig_algo[i] != out->outer_sig_algo[i])
+            return Status::BadSignatureAlgorithm;
+    }
     // signature BIT STRING
     const u32 sig_off = algo_off + sig_algo.header_len + sig_algo.len;
     asn1::Element sig_bs{};
@@ -342,6 +410,8 @@ Status Parse(const u8* der, u32 der_len, Certificate* out)
         return Status::BadSignatureBitString;
     out->signature = sig_bs.value + 1;
     out->signature_len = sig_bs.len - 1;
+    if (out->sig_algo == SignatureAlgo::Ed25519 && out->signature_len != 64)
+        return Status::BadSignatureBitString;
     return Status::Ok;
 }
 

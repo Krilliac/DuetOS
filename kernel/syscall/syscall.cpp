@@ -50,6 +50,7 @@
 #include "syscall/service_endpoint_ingress.h"
 #include "syscall/syscall.h"
 #include "drivers/video/cursor.h"
+#include "drivers/input/hid_gamepad.h"
 #include "drivers/video/widget.h"
 
 #include "arch/x86_64/cpu.h"
@@ -61,8 +62,10 @@
 #include "debug/bp_syscall.h"
 #include "debug/breakpoints.h"
 #include "debug/probes.h"
+#include "fs/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/tmpfs.h"
 #include "ipc/handle_table.h"
 #include "ipc/kevent.h"
 #include "ipc/kobject.h"
@@ -102,12 +105,17 @@
 #include "subsystems/win32/waitaddr_syscall.h"
 #include "syscall/syscall_vk.h"
 #include "subsystems/win32/apc_syscall.h"
+#include "subsystems/win32/compat_ext_syscall.h"
 #include "subsystems/win32/named_kobj_syscall.h"
 #include "subsystems/win32/named_pipe_syscall.h"
 #include "subsystems/win32/pipe_syscall.h"
 #include "subsystems/win32/semaphore_syscall.h"
+#include "core/sys_checkpoint_livepatch.h"
+#include "subsystems/graphics/d2d_syscall.h"
+#include "subsystems/win32/controls_syscall.h"
 #include "subsystems/win32/dir_syscall.h"
 #include "subsystems/win32/iocp_syscall.h"
+#include "subsystems/win32/sock_iocp.h"
 #include "subsystems/win32/job_syscall.h"
 #include "subsystems/win32/section.h"
 #include "subsystems/win32/spawn_syscall.h"
@@ -519,6 +527,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
     // VM transaction, and syscall-trail guard must unwind before a pending
     // task exit can publish Dead and orphan this kernel stack.
     sched::ScopedTaskCancellationDeferral cancellation_guard;
+    // Charge this syscall's CPU time as system time (utime/stime split).
+    sched::ScopedSyscallServiceAccounting syscall_accounting;
     const u64 num = frame->rax;
     // KPath: bump the per-syscall hit counter before any handler-
     // specific logic runs. Cheap (single bounds check + relaxed
@@ -616,12 +626,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // reason in one atomic ticket. SchedExit publishes that winner to the
         // Win32 thread row; the last Task also supplies the Process fallback
         // only when no process-wide close selected a result first.
-        // GAP: DLL_THREAD_DETACH not dispatched — revisit when DLL_PROCESS_ATTACH dispatch lands
-        // (dll_loader.h notes ATTACH as "not in scope yet"; sending DETACH without ATTACH
-        // would violate the DllMain sequencing contract and break correctly-written DLLs).
-        // When ATTACH exists: iterate proc->dll_images[], build a user-mode trampoline
-        // that calls each DllMain(hModule, DLL_THREAD_DETACH, NULL), redirect the trap
-        // frame through it, and have the trampoline re-issue SYS_EXIT on completion.
+        // Win32 DLL_THREAD_ATTACH / DLL_THREAD_DETACH notifications are
+        // dispatched in ring 3 by kernel32 (`CreateThread` trampoline and
+        // `ExitThread`) via `SYS_DLL_LIFECYCLE(QueryThreadNotifyList)`,
+        // strictly gated on `state == Attached && attached_notified &&
+        // !disable_thread_calls`.
 
         frame->rax = 0;
         sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, static_cast<u32>(code));
@@ -797,18 +806,31 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_PROCESS_VM_QUERY:
     {
         Process* caller = CurrentProcess();
-        if (caller == nullptr || !ProcessHasCap(caller, kCapDebug))
+        if (caller == nullptr)
         {
-            RecordSandboxDenial(kCapDebug);
             frame->rax = kStatusAccessDenied;
             return;
         }
-        ScopedProcessRef target_ref(ProcessLookupWin32ProcessHandleRetained(caller, frame->rdi));
-        Process* target = target_ref.Get();
-        if (target == nullptr)
+        const u64 handle = frame->rdi;
+        constexpr u64 kCurrentProcess = static_cast<u64>(-1);
+        const bool is_self = (handle == kCurrentProcess) || (caller->user_is_pe32 && handle == 0xFFFFFFFFULL);
+        ScopedProcessRef target_ref;
+        Process* target = caller;
+        if (!is_self)
         {
-            frame->rax = kStatusInvalidHandle;
-            return;
+            if (!ProcessHasCap(caller, kCapDebug))
+            {
+                RecordSandboxDenial(kCapDebug);
+                frame->rax = kStatusAccessDenied;
+                return;
+            }
+            target_ref.Reset(ProcessLookupWin32ProcessHandleRetained(caller, handle));
+            target = target_ref.Get();
+            if (target == nullptr)
+            {
+                frame->rax = kStatusInvalidHandle;
+                return;
+            }
         }
         ScopedProcessRuntimeAccess target_runtime(target);
         if (!target_runtime)
@@ -1141,6 +1163,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_AUDIO_WRITE:
         DoAudioWrite(frame);
+        return;
+    case SYS_AUDIO_READ:
+        DoAudioRead(frame);
         return;
     case SYS_NOW_NS:
         DoNowNs(frame);
@@ -1538,8 +1563,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // rdx = user buffer, r10 = buffer cap,
         // r8 = user u32* return_length.
         // Implemented classes: 0 (Basic), 4 (Times), 7 (DebugPort),
-        //   9 (Wow64), 20 (HandleCount), 24 (Session), 27 (ImageFileName),
-        //   43 (ImageFileNameWin32). Others return STATUS_NOT_IMPLEMENTED.
+        //   18 (PriorityClass), 20 (HandleCount), 22 (PriorityBoost),
+        //   24 (Session), 26 (Wow64), 27 (ImageFileName),
+        //   29 (BreakOnTermination), 30 (DebugObjectHandle),
+        //   31 (DebugFlags), 43 (ImageFileNameWin32), 75 (Subsystem).
+        // Set-only classes return STATUS_INVALID_INFO_CLASS (as NT does);
+        // other query classes return STATUS_NOT_IMPLEMENTED.
         Process* caller = CurrentProcess();
         if (caller == nullptr)
         {
@@ -1573,13 +1602,28 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         // NT ProcessInformationClass constants.
         constexpr u64 kProcessTimes = 4;
+        constexpr u64 kProcessBasePriority = 5;  // set-only
+        constexpr u64 kProcessRaisePriority = 6; // set-only
         constexpr u64 kProcessDebugPort = 7;
-        constexpr u64 kProcessWow64Information = 9;
+        constexpr u64 kProcessExceptionPort = 8;              // set-only
+        constexpr u64 kProcessAccessToken = 9;                // set-only
+        constexpr u64 kProcessUserModeIopl = 16;              // set-only
+        constexpr u64 kProcessEnableAlignmentFaultFixup = 17; // set-only
+        constexpr u64 kProcessPriorityClass = 18;
         constexpr u64 kProcessHandleCount = 20;
+        constexpr u64 kProcessPriorityBoost = 22;
         constexpr u64 kProcessSessionInformation = 24;
+        constexpr u64 kProcessForegroundInformation = 25; // set-only
+        constexpr u64 kProcessWow64Information = 26;
         constexpr u64 kProcessImageFileName = 27;
+        constexpr u64 kProcessBreakOnTermination = 29;
+        constexpr u64 kProcessDebugObjectHandle = 30;
+        constexpr u64 kProcessDebugFlags = 31;
         constexpr u64 kProcessImageFileNameWin32 = 43;
+        constexpr u64 kProcessSubsystemInformation = 75;
+        constexpr u64 kStatusInvalidInfoClass = 0xC0000003ULL;
         constexpr u64 kStatusInfoLengthMismatch = 0xC0000004ULL;
+        constexpr u64 kStatusPortNotSet = 0xC0000353ULL;
 
         // Helper: copy a kernel-side buffer to user, set *ReturnLength, and
         // write frame->rax. Calling code returns immediately after.
@@ -1694,13 +1738,115 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
         case kProcessWow64Information:
         {
-            // A ULONG_PTR (8 bytes on x64). Non-zero = process is 32-bit (WOW64).
-            // DuetOS only supports native 64-bit processes in v0 (PE32 processes
-            // run in compat mode but are not WOW64 in the NT sense). Return 0.
+            // Class 26 (it was wired to 9 = ProcessAccessToken, which is
+            // set-only on NT). A ULONG_PTR (8 bytes on x64). Non-zero = the
+            // PEB32 address of a WOW64 process. DuetOS only supports native
+            // 64-bit processes through this x64 entry (PE32 processes run in
+            // compat mode but are not WOW64 in the NT sense). Return 0.
             u64 wow = 0;
             WriteInfo(&wow, sizeof(wow));
             return;
         }
+
+        case kProcessPriorityClass:
+        {
+            // PROCESS_PRIORITY_CLASS { BOOLEAN Foreground; UCHAR PriorityClass; }.
+            // PriorityClass uses the NT PROCESS_PRIORITY_CLASS_* numbering
+            // (IDLE=1, NORMAL=2, HIGH=3, REALTIME=4, BELOW_NORMAL=5,
+            // ABOVE_NORMAL=6), translated from the Win32 *_PRIORITY_CLASS
+            // value SetPriorityClass stored. 0 (never set) is NORMAL.
+            struct ProcessPriorityClassInfo
+            {
+                u8 foreground;
+                u8 priority_class;
+            };
+            ProcessPriorityClassInfo info{};
+            info.foreground = 0;
+            switch (__atomic_load_n(&target->win32_priority_class, __ATOMIC_ACQUIRE))
+            {
+            case 0x40u: // IDLE_PRIORITY_CLASS
+                info.priority_class = 1;
+                break;
+            case 0x80u: // HIGH_PRIORITY_CLASS
+                info.priority_class = 3;
+                break;
+            case 0x100u: // REALTIME_PRIORITY_CLASS
+                info.priority_class = 4;
+                break;
+            case 0x4000u: // BELOW_NORMAL_PRIORITY_CLASS
+                info.priority_class = 5;
+                break;
+            case 0x8000u: // ABOVE_NORMAL_PRIORITY_CLASS
+                info.priority_class = 6;
+                break;
+            default: // NORMAL_PRIORITY_CLASS (0x20) or unset
+                info.priority_class = 2;
+                break;
+            }
+            WriteInfo(&info, sizeof(info));
+            return;
+        }
+
+        case kProcessPriorityBoost:
+        {
+            // ULONG DisableBoost. The scheduler has no per-process boost
+            // opt-out, so dynamic boosting is always enabled: 0.
+            u32 disable_boost = 0;
+            WriteInfo(&disable_boost, sizeof(disable_boost));
+            return;
+        }
+
+        case kProcessBreakOnTermination:
+        {
+            // ULONG: non-zero = critical process (its exit bugchecks).
+            // DuetOS has no critical-process marking: 0.
+            u32 critical = 0;
+            WriteInfo(&critical, sizeof(critical));
+            return;
+        }
+
+        case kProcessDebugObjectHandle:
+        {
+            // HANDLE out. No debug-object infrastructure exists (same fact
+            // ProcessDebugPort reports as 0), so NT's no-debugger result:
+            // a NULL handle and STATUS_PORT_NOT_SET.
+            u64 debug_object = 0;
+            if (WriteInfo(&debug_object, sizeof(debug_object)))
+            {
+                frame->rax = kStatusPortNotSet;
+            }
+            return;
+        }
+
+        case kProcessDebugFlags:
+        {
+            // ULONG: NT returns the inverse of EPROCESS.NoDebugInherit,
+            // i.e. 1 when the process is not being debugged. Consistent
+            // with ProcessDebugPort = 0 / no debug object above.
+            u32 debug_flags = 1;
+            WriteInfo(&debug_flags, sizeof(debug_flags));
+            return;
+        }
+
+        case kProcessSubsystemInformation:
+        {
+            // SUBSYSTEM_INFORMATION_TYPE (4-byte enum): Win32 = 0, WSL = 1.
+            // A Linux-ABI process is DuetOS's analogue of a WSL process.
+            u32 subsystem = (target->abi_flavor == kAbiLinux) ? 1u : 0u;
+            WriteInfo(&subsystem, sizeof(subsystem));
+            return;
+        }
+
+        case kProcessBasePriority:
+        case kProcessRaisePriority:
+        case kProcessExceptionPort:
+        case kProcessAccessToken:
+        case kProcessUserModeIopl:
+        case kProcessEnableAlignmentFaultFixup:
+        case kProcessForegroundInformation:
+            // Set-only classes: NtQueryInformationProcess rejects them.
+            frame->rax = kStatusInvalidInfoClass;
+            return;
 
         case kProcessHandleCount:
         {
@@ -1824,7 +1970,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
 
         default:
-            // GAP: remaining ProcessInfoClasses — revisit when callers need them.
+            // Query classes with no kernel state behind them yet (e.g.
+            // QuotaLimits, IoCounters, VmCounters, DefaultHardErrorMode --
+            // kernel32 keeps the error mode in-process -- Cookie,
+            // ImageInformation, CycleTime): STATUS_NOT_IMPLEMENTED so the
+            // caller falls back instead of trusting fabricated zeros.
             frame->rax = kStatusNotImplemented;
             return;
         }
@@ -2439,45 +2589,61 @@ void SyscallDispatch(arch::TrapFrame* frame)
             u8 sin_addr[4];
             u8 sin_zero[8];
         };
-        auto read_sa = [](u64 user_addr, u64 len, ::duetos::net::Ipv4Address& ip, u16& port) -> bool
+        struct WinSockaddrIn6
         {
-            if (len < sizeof(LinuxSockaddrIn))
+            u16 sin6_family;
+            u16 sin6_port_be;
+            u32 sin6_flowinfo;
+            u8 sin6_addr[16];
+            u32 sin6_scope_id;
+        };
+        static_assert(sizeof(WinSockaddrIn6) == 28, "sockaddr_in6 must be 28 bytes");
+        struct ParsedSockaddr
+        {
+            bool is_v6 = false;
+            ::duetos::net::Ipv4Address ip4{};
+            ::duetos::net::Ipv6Address ip6{};
+            u16 port = 0;
+        };
+        auto read_sa = [](u64 user_addr, u64 len, ParsedSockaddr& out) -> bool
+        {
+            out = {};
+            if (len < sizeof(u16))
                 return false;
-            LinuxSockaddrIn sa;
-            if (!mm::CopyFromUser(&sa, reinterpret_cast<const void*>(user_addr), sizeof(sa)))
+            u16 family = 0;
+            if (!mm::CopyFromUser(&family, reinterpret_cast<const void*>(user_addr), sizeof(family)))
                 return false;
-            // sin_family / sin6_family share the leading u16, and the
-            // port sits at the same offset (bytes 2-3) in both
-            // sockaddr_in and sockaddr_in6. A real IPv6 wire path now
-            // exists (net/ipv6.cpp handles 0x86DD frames, ICMPv6, and
-            // the v6 pseudo-header checksum), but the SOCKET layer
-            // (net/socket.{h,cpp}) is still keyed on Ipv4Address — it
-            // has no v6 address slot to bind/connect through. So an
-            // AF_INET6 sockaddr is parsed for its port (same offset)
-            // and mapped to the IPv4 wildcard (0.0.0.0) rather than
-            // misreading bytes 2..5 as a v4 address. This is an
-            // explicit, marked mapping — not a silent reinterpret —
-            // and is enough for a dual-stack client (ftp.exe) to bind
-            // its v6 socket and reach its prompt.
-            // GAP: AF_INET6 socket bind/connect/send is v4-backed — the
-            //      128-bit address is discarded at the socket boundary.
-            //      Revisit when net/socket.cpp grows a v6 address key
-            //      that can drive the (already real) v6 wire path.
-            if (sa.sin_family == 23 /* AF_INET6 */)
+            if (family == 23 /* Win32 AF_INET6 */ || family == 10 /* Linux AF_INET6 */)
             {
-                port = (u16(sa.sin_port_be & 0xFF) << 8) | u16(sa.sin_port_be >> 8);
-                for (u32 i = 0; i < 4; ++i)
-                    ip.octets[i] = 0;
+                if (len < sizeof(WinSockaddrIn6))
+                    return false;
+                WinSockaddrIn6 sa6{};
+                if (!mm::CopyFromUser(&sa6, reinterpret_cast<const void*>(user_addr), sizeof(sa6)))
+                    return false;
+                out.is_v6 = true;
+                out.port = static_cast<u16>((static_cast<u16>(sa6.sin6_port_be & 0xFFu) << 8) |
+                                            static_cast<u16>(sa6.sin6_port_be >> 8));
+                for (u32 i = 0; i < 16; ++i)
+                    out.ip6.octets[i] = sa6.sin6_addr[i];
                 return true;
             }
-            if (sa.sin_family != 2)
-                return false;
-            port = (u16(sa.sin_port_be & 0xFF) << 8) | u16(sa.sin_port_be >> 8);
-            for (u32 i = 0; i < 4; ++i)
-                ip.octets[i] = sa.sin_addr[i];
-            return true;
+            if (family == 2 /* AF_INET */)
+            {
+                if (len < sizeof(LinuxSockaddrIn))
+                    return false;
+                LinuxSockaddrIn sa{};
+                if (!mm::CopyFromUser(&sa, reinterpret_cast<const void*>(user_addr), sizeof(sa)))
+                    return false;
+                out.is_v6 = false;
+                out.port = static_cast<u16>((static_cast<u16>(sa.sin_port_be & 0xFFu) << 8) |
+                                            static_cast<u16>(sa.sin_port_be >> 8));
+                for (u32 i = 0; i < 4; ++i)
+                    out.ip4.octets[i] = sa.sin_addr[i];
+                return true;
+            }
+            return false;
         };
-        auto write_sa = [](u64 user_addr, u64 user_addrlen_ptr, ::duetos::net::Ipv4Address ip, u16 port) -> bool
+        auto write_sa = [](u64 user_addr, u64 user_addrlen_ptr, const ParsedSockaddr& addr) -> bool
         {
             if (user_addr == 0)
                 return true;
@@ -2485,19 +2651,41 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (user_addrlen_ptr != 0 &&
                 !mm::CopyFromUser(&cap, reinterpret_cast<const void*>(user_addrlen_ptr), sizeof(cap)))
                 return false;
+            if (addr.is_v6)
+            {
+                if (user_addrlen_ptr == 0)
+                    cap = sizeof(WinSockaddrIn6);
+                WinSockaddrIn6 sa6{};
+                sa6.sin6_family = 23; // Win32 AF_INET6
+                sa6.sin6_port_be =
+                    static_cast<u16>((static_cast<u16>(addr.port & 0xFFu) << 8) | static_cast<u16>(addr.port >> 8));
+                for (u32 i = 0; i < 16; ++i)
+                    sa6.sin6_addr[i] = addr.ip6.octets[i];
+                const u32 to_write = (cap < sizeof(sa6)) ? cap : static_cast<u32>(sizeof(sa6));
+                if (to_write > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_addr), &sa6, to_write))
+                    return false;
+                if (user_addrlen_ptr != 0)
+                {
+                    const u32 truth = static_cast<u32>(sizeof(sa6));
+                    if (!mm::CopyToUser(reinterpret_cast<void*>(user_addrlen_ptr), &truth, sizeof(truth)))
+                        return false;
+                }
+                return true;
+            }
             if (user_addrlen_ptr == 0)
                 cap = sizeof(LinuxSockaddrIn);
-            LinuxSockaddrIn sa = {};
+            LinuxSockaddrIn sa{};
             sa.sin_family = 2;
-            sa.sin_port_be = u16(((port & 0xFF) << 8) | (port >> 8));
+            sa.sin_port_be =
+                static_cast<u16>((static_cast<u16>(addr.port & 0xFFu) << 8) | static_cast<u16>(addr.port >> 8));
             for (u32 i = 0; i < 4; ++i)
-                sa.sin_addr[i] = ip.octets[i];
-            const u32 to_write = (cap < sizeof(sa)) ? cap : sizeof(sa);
+                sa.sin_addr[i] = addr.ip4.octets[i];
+            const u32 to_write = (cap < sizeof(sa)) ? cap : static_cast<u32>(sizeof(sa));
             if (to_write > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_addr), &sa, to_write))
                 return false;
             if (user_addrlen_ptr != 0)
             {
-                const u32 truth = sizeof(sa);
+                const u32 truth = static_cast<u32>(sizeof(sa));
                 if (!mm::CopyToUser(reinterpret_cast<void*>(user_addrlen_ptr), &truth, sizeof(truth)))
                     return false;
             }
@@ -2509,24 +2697,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         case kSockOpCreate:
         {
             const u16 dom = static_cast<u16>(frame->rsi);
-            // v0 has only an AF_INET (2) socket layer — no AF_INET6 (23)
-            // and no AF_UNIX (1). Win32 clients open dual-stack at
-            // startup: ftp.exe creates an AF_INET socket AND an AF_INET6
-            // socket and treats a failure of EITHER as fatal — it exits
-            // (rc=3) before reaching its interactive `ftp>` prompt.
-            // Since the prompt never needs a live connection, back an
-            // AF_INET6 request with a real AF_INET socket so the client
-            // gets a usable handle and proceeds; any later v6-specific
-            // I/O on it routes through the v4-keyed socket layer (the
-            // v6 wire path in net/ipv6.cpp is real, but the socket
-            // table has no v6 address key yet). AF_UNIX / other domains
-            // have no analogue and still report -EAFNOSUPPORT
-            // (97 -> WSAEAFNOSUPPORT).
-            // GAP: AF_INET6 sockets are v4-backed at the socket layer —
-            //      revisit when net/socket.cpp grows a v6 address key to
-            //      bind/connect through the existing v6 wire stack.
-            const u16 alloc_dom = (dom == 23 /* AF_INET6 */) ? ::duetos::net::kSocketDomainInet : dom;
-            if (alloc_dom != ::duetos::net::kSocketDomainInet)
+            u16 alloc_dom = 0;
+            if (dom == 2 /* AF_INET */)
+                alloc_dom = ::duetos::net::kSocketDomainInet;
+            else if (dom == 23 /* Win32 AF_INET6 */ || dom == 10 /* Linux AF_INET6 */)
+                alloc_dom = ::duetos::net::kSocketDomainInet6;
+            else
             {
                 rv = -97; // -EAFNOSUPPORT
                 break;
@@ -2544,26 +2720,60 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpBind:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            if (!read_sa(frame->rdx, frame->r10, ip, port))
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            if (!read_sa(frame->rdx, frame->r10, sa))
             {
                 rv = -22;
                 break;
             }
-            rv = ::duetos::net::SocketBind(static_cast<u32>(frame->rsi), ip, port) ? 0 : -98 /* -EADDRINUSE */;
+            const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+            if (fam == ::duetos::net::kSocketDomainInet6)
+            {
+                if (!sa.is_v6)
+                {
+                    rv = -22;
+                    break;
+                }
+                rv = ::duetos::net::SocketBindV6(idx, sa.ip6, sa.port) ? 0 : -98 /* -EADDRINUSE */;
+            }
+            else if (sa.is_v6)
+            {
+                rv = -22;
+            }
+            else
+            {
+                rv = ::duetos::net::SocketBind(idx, sa.ip4, sa.port) ? 0 : -98 /* -EADDRINUSE */;
+            }
             break;
         }
         case kSockOpConnect:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            if (!read_sa(frame->rdx, frame->r10, ip, port))
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            if (!read_sa(frame->rdx, frame->r10, sa))
             {
                 rv = -22;
                 break;
             }
-            rv = ::duetos::net::SocketConnect(static_cast<u32>(frame->rsi), ip, port) ? 0 : -100 /* -ENETDOWN */;
+            const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+            if (fam == ::duetos::net::kSocketDomainInet6)
+            {
+                if (!sa.is_v6)
+                {
+                    rv = -22;
+                    break;
+                }
+                rv = ::duetos::net::SocketConnectV6(idx, sa.ip6, sa.port) ? 0 : -100 /* -ENETDOWN */;
+            }
+            else if (sa.is_v6)
+            {
+                rv = -22;
+            }
+            else
+            {
+                rv = ::duetos::net::SocketConnect(idx, sa.ip4, sa.port) ? 0 : -100 /* -ENETDOWN */;
+            }
             break;
         }
         case kSockOpListen:
@@ -2572,15 +2782,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
         case kSockOpAccept:
         {
             const u32 listen_idx = static_cast<u32>(frame->rsi);
-            ::duetos::net::Ipv4Address peer_ip = {};
-            u16 peer_port = 0;
-            const i32 accepted = ::duetos::net::SocketAccept(listen_idx, &peer_ip, &peer_port);
+            const bool is_v6 = (::duetos::net::SocketFamilyOf(listen_idx) == ::duetos::net::kSocketDomainInet6);
+            ParsedSockaddr peer{};
+            peer.is_v6 = is_v6;
+            const i32 accepted = is_v6 ? ::duetos::net::SocketAcceptV6(listen_idx, &peer.ip6, &peer.port)
+                                       : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port);
             if (accepted < 0)
             {
                 rv = -22;
                 break;
             }
-            (void)write_sa(frame->rdx, frame->r10, peer_ip, peer_port);
+            (void)write_sa(frame->rdx, frame->r10, peer);
             // The accepted child socket belongs to the accepting process
             // too — stamp it so a server's connections are reclaimed on
             // its exit, not just the listener.
@@ -2603,27 +2815,49 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -14; // -EFAULT
                 break;
             }
-            ::duetos::net::Ipv4Address dst_ip = {};
-            u16 dst_port = 0;
+            ParsedSockaddr dst{};
+            bool has_dst = false;
             if (frame->r8 != 0)
             {
-                if (!read_sa(frame->r8, frame->r9, dst_ip, dst_port))
+                if (!read_sa(frame->r8, frame->r9, dst))
                 {
                     rv = -22;
                     break;
                 }
+                has_dst = true;
             }
-            const u16 socket_type = ::duetos::net::SocketTypeOf(static_cast<u32>(frame->rsi));
+            const u32 idx = static_cast<u32>(frame->rsi);
+            const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
             if (socket_type == 0)
             {
                 rv = -9; // -EBADF
                 break;
             }
             if (socket_type == ::duetos::net::kSocketTypeDgram)
-                rv = ::duetos::net::SocketSendDgram(static_cast<u32>(frame->rsi), dst_ip, dst_port, stage,
-                                                    static_cast<u32>(len));
+            {
+                const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+                if (fam == ::duetos::net::kSocketDomainInet6)
+                {
+                    if (has_dst && !dst.is_v6)
+                    {
+                        rv = -22;
+                        break;
+                    }
+                    rv = ::duetos::net::SocketSendtoV6(idx, dst.ip6, dst.port, stage, static_cast<u32>(len));
+                }
+                else if (has_dst && dst.is_v6)
+                {
+                    rv = -22;
+                }
+                else
+                {
+                    rv = ::duetos::net::SocketSendDgram(idx, dst.ip4, dst.port, stage, static_cast<u32>(len));
+                }
+            }
             else
-                rv = ::duetos::net::SocketSendStream(static_cast<u32>(frame->rsi), stage, static_cast<u32>(len));
+            {
+                rv = ::duetos::net::SocketSendStream(idx, stage, static_cast<u32>(len));
+            }
             break;
         }
         case kSockOpRecvfrom:
@@ -2633,7 +2867,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (cap > kStageCap)
                 cap = kStageCap;
             u8 stage[kStageCap];
-            const u16 socket_type = ::duetos::net::SocketTypeOf(static_cast<u32>(frame->rsi));
+            const u32 idx = static_cast<u32>(frame->rsi);
+            const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
             if (socket_type == 0)
             {
                 rv = -9;
@@ -2641,21 +2876,24 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             if (socket_type == ::duetos::net::kSocketTypeDgram)
             {
-                ::duetos::net::Ipv4Address src_ip = {};
-                u16 src_port = 0;
+                const bool is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
+                ParsedSockaddr src{};
+                src.is_v6 = is_v6;
                 u32 truth = 0;
-                rv = ::duetos::net::SocketRecvDgram(static_cast<u32>(frame->rsi), stage, static_cast<u32>(cap), &truth,
-                                                    &src_ip, &src_port);
+                rv = is_v6 ? ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(cap), &truth, &src.ip6,
+                                                                &src.port, false)
+                           : ::duetos::net::SocketRecvDgram(idx, stage, static_cast<u32>(cap), &truth, &src.ip4,
+                                                            &src.port);
                 if (rv > 0 && !mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), stage, static_cast<u64>(rv)))
                 {
                     rv = -14;
                     break;
                 }
-                (void)write_sa(frame->r8, frame->r9, src_ip, src_port);
+                (void)write_sa(frame->r8, frame->r9, src);
             }
             else
             {
-                rv = ::duetos::net::SocketRecvStream(static_cast<u32>(frame->rsi), stage, static_cast<u32>(cap));
+                rv = ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(cap));
                 if (rv > 0 && !mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), stage, static_cast<u64>(rv)))
                     rv = -14;
             }
@@ -2670,18 +2908,26 @@ void SyscallDispatch(arch::TrapFrame* frame)
             break;
         case kSockOpGetSock:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            ::duetos::net::SocketGetLocal(static_cast<u32>(frame->rsi), &ip, &port);
-            rv = write_sa(frame->rdx, frame->r10, ip, port) ? 0 : -14;
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            sa.is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
+            if (sa.is_v6)
+                ::duetos::net::SocketGetSockNameV6(idx, &sa.ip6, &sa.port);
+            else
+                ::duetos::net::SocketGetLocal(idx, &sa.ip4, &sa.port);
+            rv = write_sa(frame->rdx, frame->r10, sa) ? 0 : -14;
             break;
         }
         case kSockOpGetPeer:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            ::duetos::net::SocketGetPeer(static_cast<u32>(frame->rsi), &ip, &port);
-            rv = write_sa(frame->rdx, frame->r10, ip, port) ? 0 : -14;
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            sa.is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
+            if (sa.is_v6)
+                ::duetos::net::SocketGetPeerNameV6(idx, &sa.ip6, &sa.port);
+            else
+                ::duetos::net::SocketGetPeer(idx, &sa.ip4, &sa.port);
+            rv = write_sa(frame->rdx, frame->r10, sa) ? 0 : -14;
             break;
         }
         case kSockOpResolveA:
@@ -2795,6 +3041,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             rv = static_cast<i64>(::duetos::net::SocketPollEvents(sock_idx));
             break;
         }
+        default:
+            (void)::duetos::subsystems::win32::SockIocpTryDispatch(caller, frame, &rv);
+            break;
         }
         // Per-op trace of the winsock surface — DEBUG-gated so it is
         // silent under release defaults but lets a winsock-client
@@ -3013,6 +3262,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_FILE_WRITE:
         subsystems::win32::DoFileWrite(frame);
+        return;
+    case SYS_FILE_READ_AT:
+        subsystems::win32::DoFileReadAt(frame);
+        return;
+    case SYS_FILE_WRITE_AT:
+        subsystems::win32::DoFileWriteAt(frame);
         return;
     case SYS_FILE_TRUNCATE:
         subsystems::win32::DoFileTruncate(frame);
@@ -4062,8 +4317,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, kSyscallPathMax);
-        if (n == nullptr)
+        const fs::VfsNode vnode = fs::VfsResolveForProcess(proc, kpath, kSyscallPathMax);
+        if (!fs::VfsNodeIsValid(vnode) ||
+            (vnode.backend == fs::VfsBackend::RamVol && fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path)))
         {
             arch::SerialWrite("[fs] read miss pid=");
             arch::SerialWriteHex(proc->pid);
@@ -4073,7 +4329,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        if (n->type != fs::RamfsNodeType::kFile)
+        if (!fs::VfsNodeIsFile(vnode))
         {
             arch::SerialWrite("[fs] read not-file pid=");
             arch::SerialWriteHex(proc->pid);
@@ -4088,18 +4344,71 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // buffer capacity or the file size. Short reads are normal
         // — the caller gets the actual bytes-written count back in
         // rax and handles partial reads.
+        const u64 file_sz = fs::VfsNodeSize(vnode);
         const u64 cap_bytes = frame->rdx;
-        const u64 to_copy = (n->file_size < cap_bytes) ? n->file_size : cap_bytes;
+        const u64 to_copy = (file_sz < cap_bytes) ? file_sz : cap_bytes;
         if (to_copy == 0)
         {
             frame->rax = 0;
             return;
         }
 
-        if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), n->file_bytes, to_copy))
+        if (vnode.backend == fs::VfsBackend::Ramfs)
         {
-            frame->rax = static_cast<u64>(-1);
-            return;
+            if (vnode.ramfs == nullptr || vnode.ramfs->file_bytes == nullptr ||
+                !mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), vnode.ramfs->file_bytes, to_copy))
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+        }
+        else
+        {
+            if (to_copy > 16ull * 1024ull * 1024ull)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            u8* ktmp = static_cast<u8*>(mm::KMalloc(to_copy));
+            if (ktmp == nullptr)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            bool read_ok = false;
+            if (vnode.backend == fs::VfsBackend::Fat32)
+            {
+                const fs::fat32::Volume* vol = fs::fat32::Fat32Volume(vnode.fat32_volume_idx);
+                if (vol != nullptr)
+                {
+                    read_ok =
+                        (fs::fat32::Fat32ReadFile(vol, &vnode.fat32_entry, ktmp, to_copy) == static_cast<i64>(to_copy));
+                }
+            }
+            else if (vnode.backend == fs::VfsBackend::DuetFs)
+            {
+                const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                usize got = 0;
+                if (dev.read != nullptr &&
+                    fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, ktmp, static_cast<usize>(to_copy),
+                                                 &got) == fs::duetfs::kStatusOk &&
+                    got == to_copy)
+                {
+                    read_ok = true;
+                }
+            }
+            else if (vnode.backend == fs::VfsBackend::RamVol)
+            {
+                read_ok = (!fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path) &&
+                           fs::RamVolRead(vnode.ramvol_path, 0, ktmp, to_copy) == static_cast<i64>(to_copy));
+            }
+            if (!read_ok || !mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), ktmp, to_copy))
+            {
+                mm::KFree(ktmp);
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            mm::KFree(ktmp);
         }
 
         arch::SerialWrite("[fs] read ok pid=");
@@ -4139,8 +4448,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, kSyscallPathMax);
-        if (n == nullptr)
+        const fs::VfsNode vnode = fs::VfsResolveForProcess(proc, kpath, kSyscallPathMax);
+        if (!fs::VfsNodeIsValid(vnode) ||
+            (vnode.backend == fs::VfsBackend::RamVol && fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path)))
         {
             // Lookup miss. Could be: component not found, ".." hit
             // (jail-escape attempt), or a walk-through-file. All
@@ -4159,7 +4469,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // Hit. Write the file size back to the user's output slot.
         // Directories report size=0 — the existence alone is the
         // answer the caller needed.
-        const u64 size = (n->type == fs::RamfsNodeType::kFile) ? n->file_size : 0;
+        const u64 size = fs::VfsNodeIsFile(vnode) ? fs::VfsNodeSize(vnode) : 0;
         if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), &size, sizeof(size)))
         {
             frame->rax = static_cast<u64>(-1);
@@ -4217,8 +4527,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, kSyscallPathMax);
-        if (n == nullptr || n->type != fs::RamfsNodeType::kFile)
+        const fs::VfsNode vnode = fs::VfsResolveForProcess(proc, kpath, kSyscallPathMax);
+        if (!fs::VfsNodeIsValid(vnode) || !fs::VfsNodeIsFile(vnode))
         {
             arch::SerialWrite("[sys] spawn miss pid=");
             arch::SerialWriteHex(proc->pid);
@@ -4228,11 +4538,60 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        // Inherit caps + root + trusted budgets. Later slices can
-        // differentiate spawn from a sandboxed parent by dropping
-        // caps after SpawnElfFile.
-        const u64 child_pid = SpawnElfFile(kpath, n->file_bytes, n->file_size, child_caps, proc->root,
-                                           mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling);
+        u64 child_pid = 0;
+        auto inherit_root_prepare = [](Process* child, void* ctx) -> bool
+        {
+            const auto* parent = static_cast<const Process*>(ctx);
+            return ProcessInheritRoot(child, parent);
+        };
+        if (vnode.backend == fs::VfsBackend::Ramfs && vnode.ramfs != nullptr)
+        {
+            // Inherit caps + root (including any custom VfsNode subtree root)
+            // + trusted budgets.
+            child_pid = SpawnElfFile(kpath, vnode.ramfs->file_bytes, vnode.ramfs->file_size, child_caps, proc->root,
+                                     mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                                     ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
+        }
+        else
+        {
+            const u64 elf_sz = fs::VfsNodeSize(vnode);
+            if (elf_sz > 0 && elf_sz <= 16ull * 1024ull * 1024ull)
+            {
+                u8* elf_buf = static_cast<u8*>(mm::KMalloc(elf_sz));
+                if (elf_buf != nullptr)
+                {
+                    bool loaded = false;
+                    if (vnode.backend == fs::VfsBackend::Fat32)
+                    {
+                        const fs::fat32::Volume* vol = fs::fat32::Fat32Volume(vnode.fat32_volume_idx);
+                        loaded = (vol != nullptr && fs::fat32::Fat32ReadFile(vol, &vnode.fat32_entry, elf_buf,
+                                                                             elf_sz) == static_cast<i64>(elf_sz));
+                    }
+                    else if (vnode.backend == fs::VfsBackend::DuetFs)
+                    {
+                        const auto dev = fs::duetfs::DeviceForMountHandle(vnode.duetfs_block_handle);
+                        usize got = 0;
+                        loaded =
+                            (dev.read != nullptr &&
+                             fs::duetfs::duetfs_read_file(&dev, vnode.duetfs_node_id, 0, elf_buf,
+                                                          static_cast<usize>(elf_sz), &got) == fs::duetfs::kStatusOk &&
+                             got == elf_sz);
+                    }
+                    else if (vnode.backend == fs::VfsBackend::RamVol)
+                    {
+                        loaded = (!fs::routing::IsKernelPrivateRamVolPath(vnode.ramvol_path) &&
+                                  fs::RamVolRead(vnode.ramvol_path, 0, elf_buf, elf_sz) == static_cast<i64>(elf_sz));
+                    }
+                    if (loaded)
+                    {
+                        child_pid = SpawnElfFile(kpath, elf_buf, elf_sz, child_caps, proc->root,
+                                                 mm::kFrameBudgetTrusted, kTickBudgetTrusted, child_ceiling,
+                                                 ProcessHasCustomVfsRoot(proc) ? inherit_root_prepare : nullptr, proc);
+                    }
+                    mm::KFree(elf_buf);
+                }
+            }
+        }
         if (child_pid == 0)
         {
             arch::SerialWrite("[sys] spawn fail pid=");
@@ -4937,10 +5296,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                  kname[4] == 'm' && kname[5] == 's' && kname[6] == '-'));
             if (is_contract)
             {
-                // GAP: no host implemented behind this contract — the
-                // caller gets NULL, which is a legal Windows answer.
-                // Revisit only when a PE is observed to REQUIRE the
-                // contract's functions rather than probe for them.
+                // No host ships behind this contract: the caller gets
+                // NULL + ERROR_MOD_NOT_FOUND, exactly what Windows
+                // returns for a contract its api-set schema does not
+                // resolve. A host is added to the table above when a
+                // PE is observed to REQUIRE a contract's functions
+                // rather than probe for them.
                 arch::SerialWrite("[dll-load] api-set contract has no host (returning NULL, as Windows does) name=\"");
                 arch::SerialWrite(kname);
                 arch::SerialWrite("\"\n");
@@ -4951,6 +5312,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 arch::SerialWrite(has_subdir ? raw_path : kpath);
                 arch::SerialWrite("\"\n");
             }
+            // LoadLibrary's documented failure contract is NULL with the
+            // thread's last-error set. kernel32's LoadLibrary* returns
+            // this syscall's 0 verbatim and GetLastError reads the Task
+            // slot, so stamp ERROR_MOD_NOT_FOUND here; otherwise a caller
+            // sees a stale (often ERROR_SUCCESS) code for a failed load.
+            constexpr u32 kErrorModNotFound = 126;
+            (void)sched::SetCurrentTaskWin32LastError(kErrorModNotFound);
             frame->rax = 0;
             return;
         }
@@ -5313,6 +5681,24 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_GDI_CREATE_CURSOR_RGBA:
     {
+        // Destroy mode: rdi == 0 && rsi == 0 && rdx != 0 unregisters a
+        // custom cursor slot owned by the calling process.
+        if (frame->rdi == 0 && frame->rsi == 0 && frame->rdx != 0)
+        {
+            const Process* proc = CurrentProcess();
+            if (proc == nullptr || frame->rdx > 0xFFFFFFFFULL)
+            {
+                frame->rax = 0;
+                return;
+            }
+            const u32 custom_id = static_cast<u32>(frame->rdx);
+            duetos::drivers::video::CompositorLock();
+            const bool ok = duetos::drivers::video::CursorUnregisterCustom(custom_id, proc->pid);
+            duetos::drivers::video::CompositorUnlock();
+            frame->rax = ok ? 1ULL : 0ULL;
+            return;
+        }
+
         // PE registers a custom cursor from an RGBA pixel buffer.
         // rdi = rgba_ptr (u32* user), rsi = (width | height<<16),
         // rdx = (x_hot | y_hot<<8).
@@ -5445,6 +5831,36 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_GAMEPAD_STATE:
         subsystems::win32::DoGamepadState(frame);
         return;
+
+    case SYS_GAMEPAD_RUMBLE:
+    {
+        // rdi = slot (0..3), rsi / rdx = left / right motor speed
+        // (0..65535). kCapInput is enforced by the central pre-dispatch
+        // gate (cap_table.def); it is re-checked here (Layer 2) so a gate
+        // regression can never turn this into an unauthenticated USB
+        // write path. The driver call dispatches the output report with
+        // no spinlock held and may block on the USB transfer, which is
+        // fine from syscall (process) context.
+        const Process* proc = CurrentProcess();
+        if (proc == nullptr || !ProcessHasCap(proc, kCapInput))
+        {
+            RecordSandboxDenial(kCapInput);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        const u64 slot = frame->rdi;
+        const u64 left = frame->rsi;
+        const u64 right = frame->rdx;
+        if (slot >= drivers::input::kGamepadMaxSlots || left > 0xFFFFu || right > 0xFFFFu)
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        const bool ok =
+            drivers::input::GamepadSetRumble(static_cast<u32>(slot), static_cast<u16>(left), static_cast<u16>(right));
+        frame->rax = ok ? 0 : static_cast<u64>(-1);
+        return;
+    }
 
     case SYS_SERVICE_ENDPOINT_OP:
         DoServiceEndpointOp(frame);
@@ -5785,11 +6201,83 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = ProcessCompleteDllUnload(proc, arg1, caller_tid) ? 1ULL : 0ULL;
             return;
         }
+        case DllLifecycleOp::QueryThreadNotifyList:
+        {
+            const bool reverse_order = (arg1 != 0);
+            const u64 user_out = arg2;
+            const u64 max_entries = arg3;
+            if (user_out == 0 || max_entries == 0 || max_entries > kDllLifecycleMaxBatchEntries)
+            {
+                frame->rax = 0;
+                return;
+            }
+            DllLifecycleEntry entries[kDllLifecycleMaxBatchEntries]{};
+            u64 count = 0;
+            {
+                sync::SpinLockGuard guard(proc->dll_image_lock);
+                const u64 total = proc->dll_image_count;
+                for (u64 step = 0; step < total && count < max_entries; ++step)
+                {
+                    const u64 idx = reverse_order ? (total - 1 - step) : step;
+                    const DllImage& img = proc->dll_images[idx];
+                    if (img.state != DllLifecycleState::Attached || !img.attached_notified ||
+                        img.disable_thread_calls || img.base_va == 0 || img.entry_rva == 0)
+                    {
+                        continue;
+                    }
+                    DllLifecycleEntry e{};
+                    e.base_va = img.base_va;
+                    e.entry_va = img.base_va + static_cast<u64>(img.entry_rva);
+                    e.batch_id = 0;
+                    e.flags = kDllEntryFlagAttachCalled | kDllEntryFlagHasThreadCalls;
+                    if (img.pinned)
+                        e.flags |= kDllEntryFlagPinned;
+                    if (img.has_static_tls)
+                        e.flags |= kDllEntryFlagHasStaticTls;
+                    e.tls_cb_count = 0;
+                    entries[count++] = e;
+                }
+            }
+            if (count == 0)
+            {
+                frame->rax = 0;
+                return;
+            }
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_out), entries, count * sizeof(DllLifecycleEntry)))
+            {
+                frame->rax = 0;
+                return;
+            }
+            frame->rax = count;
+            return;
+        }
         default:
             frame->rax = 0;
             return;
         }
     }
+
+    case SYS_WIN_CONTROLS_DISPATCH:
+        subsystems::win32::controls::DoWinControlsDispatch(frame);
+        return;
+
+    case SYS_D2D_CALL:
+        frame->rax = subsystems::graphics::d2d::D2dSyscallDispatch(frame->rdi, frame->rsi, frame->rdx);
+        return;
+
+    case SYS_CHECKPOINT_OP:
+        DoCheckpointOp(frame);
+        return;
+
+    case SYS_LIVEPATCH_OP:
+        DoLivepatchOp(frame);
+        return;
+    case SYS_WIN32_EXT_OP:
+        subsystems::win32::DoWin32ExtOp(frame);
+        return;
+    case SYS_GDI_EXT:
+        subsystems::win32::DoGdiExt(frame);
+        return;
 
     default:
     {

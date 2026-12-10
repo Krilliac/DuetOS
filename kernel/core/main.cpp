@@ -147,6 +147,7 @@
 #include "drivers/pci/pci.h"
 #include "drivers/virtio/virtio.h"
 #include "drivers/power/power.h"
+#include "power/suspend.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/hid_descriptor.h"
@@ -271,6 +272,7 @@
 #include "loader/firmware_package.h"
 #include "diag/heartbeat.h"
 #include "diag/selfthink.h"
+#include "diag/smp_sync_stress.h"
 #include "diag/stress_driver.h"
 #include "log/klog.h"
 #include "log/klog_persist.h"
@@ -390,16 +392,17 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     using namespace duetos::mm;
 
     duetos::core::BootBringupEarly(multiboot_magic, multiboot_info);
+    const duetos::uptr mb_info_phys = duetos::core::BootResolvedMultibootInfo();
     duetos::core::BootBringupMemPaging();
-    duetos::core::BootBringupDesktop(multiboot_info);
+    duetos::core::BootBringupDesktop(mb_info_phys);
 
-    // cmdline was resolved inside BootBringupDesktop; re-derive
+    // cmdline was resolved inside BootBringupEarly/Desktop; re-derive
     // the cached pointer for the remaining boot phases. This is
     // a cache hit — FindBootCmdline does not re-walk the (by now
     // possibly-unmapped) multiboot_info buffer.
-    const char* cmdline = duetos::core::FindBootCmdline(multiboot_info);
+    const char* cmdline = duetos::core::FindBootCmdline(mb_info_phys);
 
-    duetos::core::BootBringupKernelServices(cmdline, multiboot_info);
+    duetos::core::BootBringupKernelServices(cmdline, mb_info_phys);
     SerialWrite("[bringup-tail] kernel-services done\n");
 
     // The LAPIC timer is armed and interrupts are live (the scheduler
@@ -476,7 +479,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the configured threshold (default 600s; override via
     // `idlelock=<seconds>` on the boot cmdline; 0 disables).
     {
-        const char* boot_cmdline = FindBootCmdline(multiboot_info);
+        const char* boot_cmdline = FindBootCmdline(mb_info_phys);
         if (boot_cmdline != nullptr)
         {
             const char* p = boot_cmdline;
@@ -746,6 +749,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     duetos::cpu::TopologyAssignClusters();
     duetos::cpu::TopologyDump();
 
+    // Post-SMP live S3 suspend/resume self-test (`s3test=smp`): proves APs
+    // park and rejoin alongside storage/NIC suspend participants.
+    if (CmdlineMatches(cmdline, "s3test", "smp"))
+    {
+        DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
+    }
+
     // `stress=cpu|mem|mix|spin` arms the stress driver in
     // kernel/diag/stress_driver.cpp. No-op when the token is absent, so a
     // normal boot pays nothing. Tunables come from the same cmdline:
@@ -782,6 +792,17 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // enough that a silent regression would mask real breakage in
     // future TLB-shootdown / runtime-checker callers.
     duetos::cpu::IpiCallSelfTest();
+
+    // SMP synchronization & IPC concurrency stress self-test (Wave 18,
+    // B2-followup Step 4). Runs after SchedStartReaper + SmpStartAps so
+    // workers exercise RwLock/SeqLock/SpinLockTryGuard/MessageRing across
+    // all online CPUs (and degrades cleanly on UP).
+    DUETOS_BOOT_SELFTEST(duetos::diag::SmpSyncStressSelfTest());
+
+    // Wave 22 sched/reaper atomic dying-slot drain + SMP churn regression
+    // self-test. Runs after SchedStartIdle + SchedStartReaper + SmpStartAps
+    // so idle_task, ReaperMain, timer ticks, and all online CPUs are live.
+    DUETOS_BOOT_SELFTEST(duetos::sched::SchedReaperRaceSelfTest());
 
     // Runtime invariant checker baseline is owned by
     // `BootBringupKernelServices`: it runs `RuntimeCheckerTeardown`

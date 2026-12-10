@@ -89,8 +89,11 @@ void BuildConfigureEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 
     // Zero the range we'll touch (Input Control + Slot + every
     // endpoint context up to the published high-water mark, so a
     // stale byte from an earlier, deeper build can't leak into a
-    // context the controller will now re-read).
-    const u32 end = (ctx_entries + 1) * ctx_bytes;
+    // context the controller will now re-read). Slot 0 is Input
+    // Control, slot 1 is Slot Context, and DCI d occupies slot
+    // (d + 1), so covering up through DCI ctx_entries requires
+    // (ctx_entries + 2) contexts (max (31 + 2) * 64 = 2112 <= 4096).
+    const u32 end = (ctx_entries + 2) * ctx_bytes;
     for (u32 i = 0; i < end; ++i)
         base[i] = 0;
 
@@ -107,8 +110,10 @@ void BuildConfigureEndpointInputContext(void* input_ctx_virt, u32 ctx_bytes, u8 
     slot[0] = (u32(speed) << 20) | (ctx_entries << 27);
     slot[1] = u32(port_num) << 16;
 
-    // New endpoint context at index new_dci.
-    volatile u32* ep = reinterpret_cast<volatile u32*>(base + new_dci * ctx_bytes);
+    // New endpoint context at index (new_dci + 1): Input Context slot 0 is
+    // Input Control, slot 1 is Slot Context, and DCI d lives at slot (d + 1)
+    // (xHCI 1.2 §6.2.5.1 Fig 6-6, matching EP0 at slot 2 above).
+    volatile u32* ep = reinterpret_cast<volatile u32*>(base + (new_dci + 1) * ctx_bytes);
     // DW0: Interval in bits 16..23 (xHCI encoding, 2^N × 125 µs).
     ep[0] = (new_interval & 0xFF) << 16;
     // DW1: CErr=3, EP Type, Max Packet Size.

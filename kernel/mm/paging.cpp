@@ -52,6 +52,8 @@
 #include "core/panic.h"
 #include "proc/process.h"
 #include "security/me_psp_guard.h"
+#include "sync/lockdep.h"
+#include "sync/spinlock.h"
 #include "util/saturating.h"
 
 namespace duetos::mm
@@ -71,6 +73,12 @@ constexpr u64 kAddrMask = 0x000FFFFFFFFFF000ULL; // bits 12..51 = phys frame
 
 constinit u64* g_pml4 = nullptr; // virtual pointer to the active PML4
 constinit u64 g_mmio_cursor = 0; // bump-allocator offset within MMIO arena
+// Serialises all kernel-half page-table walks/mutations (`g_pml4`, intermediate
+// `AllocateTable()` installs, leaf PTE writes, PS-page splits, and `g_mmio_cursor`).
+// Without this lock, concurrent SMP `AllocateKernelStack` calls crossing a
+// 2 MiB PD boundary race on `pd[i2]` creation and silently clobber each other's PT.
+constinit sync::SpinLock g_paging_lock{
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassPaging};
 // Page-table mutation counters — saturating per class BB. Reported
 // via inspect/health, not used for arithmetic that depends on wrap.
 constinit util::SatU64 g_tables_allocated = 0;
@@ -877,7 +885,10 @@ bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
     return _copy_user_to(user_dst, kernel_src, len) != 0;
 }
 
-void MapPage(uptr virt, PhysAddr phys, u64 flags)
+namespace
+{
+
+void MapPageUnlocked(uptr virt, PhysAddr phys, u64 flags)
 {
     if ((virt & kPageMask) != 0)
     {
@@ -887,25 +898,10 @@ void MapPage(uptr virt, PhysAddr phys, u64 flags)
     {
         PanicPaging("MapPage: unaligned physical address", phys);
     }
-    // Physical-address-bit invariant. x86_64 spec caps a frame's
-    // physical address at bit 51 — bits 52..63 are reserved and the
-    // PTE write below silently DROPS them via `phys & kAddrMask`
-    // (mask covers bits 12..51 only). A caller that hands us a
-    // `PhysAddr` with garbage in the high bits gets a successful map
-    // to the WRONG frame. Catch the wild-PA at the source instead
-    // of letting it land as a stale page-fault five frames up the
-    // stack.
     if (phys >= (1ULL << 52))
     {
         PanicPaging("MapPage: physical address > 52 bits", phys);
     }
-    // W^X enforcement — same rule as AddressSpaceMapUserPage. A
-    // kernel mapping that is both writable and executable is a
-    // loaded gun; enforce the invariant at the single choke point
-    // where kernel mappings are created. The defined kernel flag
-    // bundles (kKernelData, kKernelMmio, kKernelCode) already obey
-    // the rule, so this is a defensive check against ad-hoc
-    // flag sets leaking into future driver / allocator code.
     if ((flags & kPageWritable) != 0 && (flags & kPageNoExecute) == 0)
     {
         PanicPaging("MapPage: W^X violation (writable+exec kernel page)", flags);
@@ -922,7 +918,7 @@ void MapPage(uptr virt, PhysAddr phys, u64 flags)
     ++g_mappings_installed;
 }
 
-void UnmapPage(uptr virt)
+void UnmapPageUnlocked(uptr virt)
 {
     if ((virt & kPageMask) != 0)
     {
@@ -938,6 +934,20 @@ void UnmapPage(uptr virt)
     *pte = 0;
     Invlpg(virt);
     ++g_mappings_removed;
+}
+
+} // namespace
+
+void MapPage(uptr virt, PhysAddr phys, u64 flags)
+{
+    sync::SpinLockGuard guard(g_paging_lock);
+    MapPageUnlocked(virt, phys, flags);
+}
+
+void UnmapPage(uptr virt)
+{
+    sync::SpinLockGuard guard(g_paging_lock);
+    UnmapPageUnlocked(virt);
 }
 
 void KernelTlbReclaimBarrier(uptr virt, u64 len)
@@ -1055,19 +1065,23 @@ void* MapMmio(PhysAddr phys, u64 bytes)
     const u64 total = (page_offset + bytes + kPageMask) & ~kPageMask;
     const u64 frames = total >> kPageSizeLog2;
 
-    // total <= kMmioArenaBytes + a page and g_mmio_cursor <=
-    // kMmioArenaBytes, so this sum cannot overflow u64.
-    if (g_mmio_cursor + total > kMmioArenaBytes)
+    uptr base_virt = 0;
     {
-        return nullptr; // arena exhausted
-    }
+        sync::SpinLockGuard guard(g_paging_lock);
+        // total <= kMmioArenaBytes + a page and g_mmio_cursor <=
+        // kMmioArenaBytes, so this sum cannot overflow u64.
+        if (g_mmio_cursor + total > kMmioArenaBytes)
+        {
+            return nullptr; // arena exhausted
+        }
 
-    const uptr base_virt = kMmioArenaBase + g_mmio_cursor;
-    g_mmio_cursor += total;
+        base_virt = kMmioArenaBase + g_mmio_cursor;
+        g_mmio_cursor += total;
 
-    for (u64 i = 0; i < frames; ++i)
-    {
-        MapPage(base_virt + i * kPageSize, base_phys + i * kPageSize, kKernelMmio);
+        for (u64 i = 0; i < frames; ++i)
+        {
+            MapPageUnlocked(base_virt + i * kPageSize, base_phys + i * kPageSize, kKernelMmio);
+        }
     }
 
     return reinterpret_cast<void*>(base_virt + page_offset);
@@ -1085,9 +1099,10 @@ void UnmapMmio(void* virt, u64 bytes)
     const u64 total = (page_offset + bytes + kPageMask) & ~kPageMask;
     const u64 frames = total >> kPageSizeLog2;
 
+    sync::SpinLockGuard guard(g_paging_lock);
     for (u64 i = 0; i < frames; ++i)
     {
-        UnmapPage(base_virt + i * kPageSize);
+        UnmapPageUnlocked(base_virt + i * kPageSize);
     }
 }
 
@@ -1137,7 +1152,7 @@ using arch::SerialWriteHex;
 // pointer to a PT (not a PS page). Preserves the original PS
 // entry's physical base and common flags (P/W/U — the PS bit
 // itself is dropped since the new entry is a PT pointer).
-void SplitPsPage(u64 virt_2m_aligned)
+void SplitPsPageUnlocked(u64 virt_2m_aligned)
 {
     const u64 i4 = IndexPml4(virt_2m_aligned);
     const u64 i3 = IndexPdpt(virt_2m_aligned);
@@ -1247,7 +1262,8 @@ void SetPteFlags4K(u64 virt, u64 new_flags)
         PanicPaging("SetPteFlags4K: unaligned virt", virt);
     }
     const u64 ps_base = virt & ~0x1FFFFFULL; // 2 MiB-aligned
-    SplitPsPage(ps_base);
+    sync::SpinLockGuard guard(g_paging_lock);
+    SplitPsPageUnlocked(ps_base);
 
     u64* pte = WalkToPte(g_pml4, virt, /*create=*/false);
     if (pte == nullptr || (*pte & kPagePresent) == 0)
@@ -1261,6 +1277,7 @@ void SetPteFlags4K(u64 virt, u64 new_flags)
 
 u64 GetPteFlags4K(u64 virt)
 {
+    sync::SpinLockGuard guard(g_paging_lock);
     // 4 KiB read-only sibling of `SetPteFlags4K`. Walks down the
     // active PML4 the same way; on any "can't reach a leaf entry"
     // condition (unmapped, inside a still-2 MiB-PS region) returns
@@ -1403,38 +1420,41 @@ void ProtectKernelImage()
     const u64 text_end = (reinterpret_cast<u64>(_text_end) + kPageMask) & ~kPageMask;
     const u64 rodata_start = reinterpret_cast<u64>(_rodata_start) & ~kPageMask;
     const u64 rodata_end = (reinterpret_cast<u64>(_rodata_end) + kPageMask) & ~kPageMask;
-    u64* const hh_pdpt = static_cast<u64*>(PhysToVirt(g_pml4[IndexPml4(kKernelVirtualBase)] & kAddrMask));
-    const u64 hh_pdpt_entry = hh_pdpt[IndexPdpt(kKernelVirtualBase)];
-    if ((hh_pdpt_entry & kPagePresent) != 0 && (hh_pdpt_entry & kPageHugeOrPat) == 0)
     {
-        u64* const pd = static_cast<u64*>(PhysToVirt(hh_pdpt_entry & kAddrMask));
-        for (u64 i2 = 1; i2 < kEntriesPerTable; ++i2)
+        sync::SpinLockGuard guard(g_paging_lock);
+        u64* const hh_pdpt = static_cast<u64*>(PhysToVirt(g_pml4[IndexPml4(kKernelVirtualBase)] & kAddrMask));
+        const u64 hh_pdpt_entry = hh_pdpt[IndexPdpt(kKernelVirtualBase)];
+        if ((hh_pdpt_entry & kPagePresent) != 0 && (hh_pdpt_entry & kPageHugeOrPat) == 0)
         {
-            const u64 pd_entry = pd[i2];
-            if ((pd_entry & kPagePresent) == 0)
-                continue;
-            if ((pd_entry & kPageHugeOrPat) != 0)
+            u64* const pd = static_cast<u64*>(PhysToVirt(hh_pdpt_entry & kAddrMask));
+            for (u64 i2 = 1; i2 < kEntriesPerTable; ++i2)
             {
-                pd[i2] = pd_entry | kPageNoExecute;
-                continue;
-            }
-            u64* const pt = static_cast<u64*>(PhysToVirt(pd_entry & kAddrMask));
-            const u64 chunk_va = kKernelVirtualBase + i2 * (2ULL * 1024 * 1024);
-            for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
-            {
-                const u64 pte = pt[i1];
-                if ((pte & kPagePresent) == 0)
+                const u64 pd_entry = pd[i2];
+                if ((pd_entry & kPagePresent) == 0)
                     continue;
-                const u64 va = chunk_va + i1 * kPageSize;
-                if (va >= text_start && va < text_end)
+                if ((pd_entry & kPageHugeOrPat) != 0)
+                {
+                    pd[i2] = pd_entry | kPageNoExecute;
                     continue;
-                u64 updated = pte | kPageNoExecute;
-                if (va >= rodata_start && va < rodata_end)
-                    updated &= ~kPageWritable;
-                pt[i1] = updated;
+                }
+                u64* const pt = static_cast<u64*>(PhysToVirt(pd_entry & kAddrMask));
+                const u64 chunk_va = kKernelVirtualBase + i2 * (2ULL * 1024 * 1024);
+                for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
+                {
+                    const u64 pte = pt[i1];
+                    if ((pte & kPagePresent) == 0)
+                        continue;
+                    const u64 va = chunk_va + i1 * kPageSize;
+                    if (va >= text_start && va < text_end)
+                        continue;
+                    u64 updated = pte | kPageNoExecute;
+                    if (va >= rodata_start && va < rodata_end)
+                        updated &= ~kPageWritable;
+                    pt[i1] = updated;
+                }
             }
+            arch::WriteCr3(ReadCr3());
         }
-        arch::WriteCr3(ReadCr3());
     }
 
     arch::SerialWrite("[mm/paging] kernel image W^X applied\n");
@@ -1466,35 +1486,38 @@ void InstallBootStackGuard()
     // frame (the page stays kernel-image-owned); any access now #PFs with CR2 in
     // the guard. Because identity + higher-half share boot_pd, this also guards
     // the low alias — harmless, the boot stack is only used high post-jump.
-    SplitPsPage(guard_va & ~0x1FFFFFULL);
-    SplitPsPage(kKernelVirtualBase);
-    UnmapPage(guard_va);
-    g_boot_stack_guard_va = guard_va;
-
-    // Mark every 4 KiB page in boot_pd[0] (0..2 MiB) NoExecute EXCEPT physical
-    // 0x8000 (AP SMP trampoline) and 0x9000 (ACPI S3 wake trampoline); those two
-    // are isolated after AP bring-up in SmpStartAps.
-    u64* const hh_pdpt = static_cast<u64*>(PhysToVirt(g_pml4[IndexPml4(kKernelVirtualBase)] & kAddrMask));
-    const u64 hh_pdpt_entry = hh_pdpt[IndexPdpt(kKernelVirtualBase)];
-    if ((hh_pdpt_entry & kPagePresent) != 0 && (hh_pdpt_entry & kPageHugeOrPat) == 0)
     {
-        u64* const pd = static_cast<u64*>(PhysToVirt(hh_pdpt_entry & kAddrMask));
-        const u64 pd0_entry = pd[0];
-        if ((pd0_entry & kPagePresent) != 0 && (pd0_entry & kPageHugeOrPat) == 0)
+        sync::SpinLockGuard guard(g_paging_lock);
+        SplitPsPageUnlocked(guard_va & ~0x1FFFFFULL);
+        SplitPsPageUnlocked(kKernelVirtualBase);
+        UnmapPageUnlocked(guard_va);
+        g_boot_stack_guard_va = guard_va;
+
+        // Mark every 4 KiB page in boot_pd[0] (0..2 MiB) NoExecute EXCEPT physical
+        // 0x8000 (AP SMP trampoline) and 0x9000 (ACPI S3 wake trampoline); those two
+        // are isolated after AP bring-up in SmpStartAps.
+        u64* const hh_pdpt = static_cast<u64*>(PhysToVirt(g_pml4[IndexPml4(kKernelVirtualBase)] & kAddrMask));
+        const u64 hh_pdpt_entry = hh_pdpt[IndexPdpt(kKernelVirtualBase)];
+        if ((hh_pdpt_entry & kPagePresent) != 0 && (hh_pdpt_entry & kPageHugeOrPat) == 0)
         {
-            u64* const pt = static_cast<u64*>(PhysToVirt(pd0_entry & kAddrMask));
-            const u64 text_start = reinterpret_cast<u64>(_text_start) & ~kPageMask;
-            const u64 text_end = (reinterpret_cast<u64>(_text_end) + kPageMask) & ~kPageMask;
-            for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
+            u64* const pd = static_cast<u64*>(PhysToVirt(hh_pdpt_entry & kAddrMask));
+            const u64 pd0_entry = pd[0];
+            if ((pd0_entry & kPagePresent) != 0 && (pd0_entry & kPageHugeOrPat) == 0)
             {
-                if ((pt[i1] & kPagePresent) == 0 || i1 == 8 || i1 == 9)
-                    continue;
-                const u64 va = kKernelVirtualBase + i1 * kPageSize;
-                if (va >= text_start && va < text_end)
-                    continue;
-                pt[i1] |= kPageNoExecute;
+                u64* const pt = static_cast<u64*>(PhysToVirt(pd0_entry & kAddrMask));
+                const u64 text_start = reinterpret_cast<u64>(_text_start) & ~kPageMask;
+                const u64 text_end = (reinterpret_cast<u64>(_text_end) + kPageMask) & ~kPageMask;
+                for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
+                {
+                    if ((pt[i1] & kPagePresent) == 0 || i1 == 8 || i1 == 9)
+                        continue;
+                    const u64 va = kKernelVirtualBase + i1 * kPageSize;
+                    if (va >= text_start && va < text_end)
+                        continue;
+                    pt[i1] |= kPageNoExecute;
+                }
+                arch::WriteCr3(ReadCr3());
             }
-            arch::WriteCr3(ReadCr3());
         }
     }
 
@@ -1517,6 +1540,7 @@ bool IsBootStackGuardFault(u64 fault_va)
 
 PagingStats PagingStatsRead()
 {
+    sync::SpinLockGuard guard(g_paging_lock);
     return PagingStats{
         .page_tables_allocated = g_tables_allocated,
         .mappings_installed = g_mappings_installed,

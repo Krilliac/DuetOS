@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drivers/tty/devpts.h"
+#include "drivers/video/console_mux.h"
 #include "drivers/video/widget.h"
 #include "util/types.h"
 
@@ -82,6 +84,7 @@ namespace duetos::apps::terminal
 /// the backing store can hold.
 inline constexpr duetos::u32 kMaxCols = 100;
 inline constexpr duetos::u32 kMaxRows = 36;
+inline constexpr duetos::u32 kMaxTerminalSessions = 4u;
 
 /// Install Terminal state on `handle`. Seeds the grid from the
 /// current framebuffer-console shell buffer (boot log + the most
@@ -146,5 +149,203 @@ void TerminalSelfTest();
 /// TerminalSelfTest() invocation ran every check (including the
 /// chrome header / footer bind + paint) without error.
 bool TerminalSelfTestPassed();
+
+/// Snapshot up to `max_lines` most recent terminal lines (trimmed of
+/// trailing spaces, NUL-terminated) into `out_buf`, where row `i` sits at
+/// `out_buf + i * line_stride`. Safe to call from Quake Shell overlay even
+/// before the windowed Terminal has been drawn. Returns rows written.
+duetos::u32 TerminalSnapshotRecentLines(char* out_buf, duetos::u32 max_lines, duetos::u32 line_stride);
+
+/// Direct character and navigation-key input hooks for the Win+` Quake
+/// Shell overlay (routes cleanly to the same live kernel shell session).
+bool TerminalFeedCharDirect(char c);
+bool TerminalFeedKeyDirect(duetos::u16 keycode);
+
+/// Count of shell commands submitted through Terminal / Quake Shell.
+duetos::u32 TerminalCommandCount();
+
+/// Query current live terminal cursor column/row when available.
+bool TerminalGetCursor(duetos::u32* out_col, duetos::u32* out_row);
+
+// ---------------------------------------------------------------
+// Multi-session Terminal multiplexing (Wave 19).
+//
+// Each Terminal session binds a distinct `ConsoleSessionId` from
+// `console_mux` with its own VT parser, character-cell grid, and
+// 128-line scrollback ring. Switching sessions atomically rebinds
+// both the rendered viewport and the kernel shell's active session.
+// ---------------------------------------------------------------
+
+/// Active `ConsoleSessionId` currently displayed by the Terminal.
+duetos::drivers::video::ConsoleSessionId TerminalActiveSession();
+
+/// Count of currently open Terminal sessions (1..kMaxTerminalSessions).
+duetos::u32 TerminalSessionCount();
+
+/// Create a new independent Terminal session backed by a fresh
+/// `ConsoleMux` session. Returns its `ConsoleSessionId` or
+/// `kConsoleSessionInvalid` if full.
+duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name = nullptr);
+
+/// Switch the displayed Terminal viewport and active kernel shell
+/// session to `sid`. Returns false if `sid` is not an open Terminal session.
+bool TerminalSwitchSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Close a secondary Terminal session (`sid != kConsoleSessionDefault`),
+/// releasing its mux sink and falling back to session 0 if active.
+bool TerminalCloseSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Cycle forward / backward through currently open Terminal sessions.
+bool TerminalNextSession();
+bool TerminalPrevSession();
+
+/// Feed raw VT bytes into a specific open Terminal session's parser
+/// regardless of whether it is currently foregrounded.
+bool TerminalFeedBytesSession(duetos::drivers::video::ConsoleSessionId sid, const duetos::u8* bytes, duetos::u32 len);
+
+// ---------------------------------------------------------------
+// `/dev/pts` PTY master binding, resize & output pump (Wave 22).
+//
+// Any open Terminal session may optionally bind a `/dev/ptmx` master
+// `DevPtsHandle`. When PTY-backed:
+//   - Grid / window resizes forward `DevPtsWinsize` via
+//     `DevPtsIoctl(handle, kIoctlTiocswinsz, &ws, sizeof(ws))`.
+//   - `TerminalPumpPtySession` / `TerminalPumpPtySessions` drain master
+//     output (`DevPtsRead`) directly into the session's VT cell grid
+//     (`TerminalFeedBytesSession`).
+//   - User keystrokes (`TerminalFeedChar` / `TerminalFeedArrow`) write to
+//     the PTY master (`DevPtsWrite`) instead of the kernel shell.
+// Non-PTY sessions keep boot `ConsoleMux` + kernel shell routing intact.
+// ---------------------------------------------------------------
+
+/// Bind a live `/dev/ptmx` master handle to an existing open Terminal
+/// session `sid`. If `owns_handle` is true, `TerminalCloseSession` or
+/// `TerminalUnbindDevPtsSession` closes `master_handle` via
+/// `DevPtsCloseHandle`. Immediately forwards the session's current grid
+/// dimensions via `kIoctlTiocswinsz`. Returns false if `sid` is not an
+/// open Terminal session or `master_handle` is not a live Master handle.
+bool TerminalBindDevPtsSession(duetos::drivers::video::ConsoleSessionId sid,
+                               duetos::drivers::tty::DevPtsHandle master_handle, bool owns_handle = false);
+
+/// Detach any PTY master handle bound to `sid`. Closes the handle if owned
+/// by the session. Returns true iff a bound handle was detached.
+bool TerminalUnbindDevPtsSession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Allocate a fresh `/dev/ptmx` pair (`DevPtsOpenPtmx`), unlock its slave
+/// via `kIoctlTiocsptlck(0)`, open a new Terminal session via
+/// `TerminalCreateSession(name)`, and bind the master handle (owned by the
+/// session). Optionally writes the master handle and `/dev/pts/<N>` index.
+/// Returns the new `ConsoleSessionId` or `kConsoleSessionInvalid` on failure.
+duetos::drivers::video::ConsoleSessionId TerminalOpenPtySession(
+    const char* name = nullptr, duetos::u32 owner_pid = 0u,
+    duetos::drivers::tty::DevPtsHandle* out_master_handle = nullptr, duetos::u32* out_pts_id = nullptr);
+
+/// Return the bound PTY master handle for `sid`, or `kInvalidDevPtsHandle`
+/// if `sid` is invalid or not PTY-backed.
+duetos::drivers::tty::DevPtsHandle TerminalGetSessionDevPts(duetos::drivers::video::ConsoleSessionId sid);
+
+/// True iff `sid` is an open Terminal session bound to a live PTY master.
+bool TerminalSessionIsPtyBacked(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Resize an open Terminal session's grid to `(cols, rows)` (clamped to
+/// `[1..kMaxCols] x [1..kMaxRows]`) and forward `kIoctlTiocswinsz` with
+/// `(xpixel, ypixel)` when PTY-backed.
+bool TerminalResizeSession(duetos::drivers::video::ConsoleSessionId sid, duetos::u32 cols, duetos::u32 rows,
+                           duetos::u16 xpixel = 0u, duetos::u16 ypixel = 0u);
+
+/// Pump buffered master PTY output for a single open PTY-backed session
+/// (`DevPtsRead` -> `TerminalFeedBytesSession`). Returns total bytes pumped.
+duetos::u32 TerminalPumpPtySession(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Pump buffered master PTY output across all open PTY-backed Terminal
+/// sessions (`DevPtsRead` -> `TerminalFeedBytesSession`). Returns total bytes pumped.
+duetos::u32 TerminalPumpPtySessions();
+
+// ---------------------------------------------------------------
+// Direct Usershell PTY Slave Attachment (Wave 23).
+//
+// Coordinates attaching a `usershell` slave endpoint to a PTY-backed
+// Terminal session:
+//   - Prevents master/slave double-echo by coordinating `PtyTermios`
+//     (`TerminalEchoMode::ShellLocalEcho` disables PTY ECHO/ICANON so
+//     `usershell` is the sole echoer; `PtyLineDisciplineEcho` keeps PTY
+//     ECHO active and instructs `usershell` to suppress local echo).
+//   - Exposes live `TIOCGWINSZ` geometry queries and `SIGWINCH` resize
+//     notifications whenever `TerminalResizeSession` updates the grid.
+//   - Restores pre-attach termios and releases owned slave handles cleanly
+//     on explicit detach, session close, or master-read EOF.
+// ---------------------------------------------------------------
+
+enum class TerminalEchoMode : duetos::u8
+{
+    /// Disable PTY ECHO/ICANON/ISIG while keeping ONLCR/ICRNL so `usershell`
+    /// owns interactive line editing and echoes each character exactly once.
+    ShellLocalEcho = 0u,
+    /// Keep PTY canonical line discipline + ECHO enabled; `usershell` suppresses
+    /// local character echo so only the PTY echoes.
+    PtyLineDisciplineEcho = 1u,
+};
+
+using TerminalResizeNotifyFn = void (*)(duetos::drivers::video::ConsoleSessionId sid,
+                                        const duetos::drivers::tty::DevPtsWinsize& winsize, void* user_ctx);
+
+struct TerminalUsershellAttachment
+{
+    bool attached = false;
+    bool eof_detached = false;
+    bool pty_echo_enabled = false;
+    bool shell_local_echo = true;
+    duetos::u32 pts_id = duetos::drivers::tty::kInvalidPtyId;
+    duetos::u32 shell_pid = 0u;
+    duetos::drivers::tty::DevPtsHandle slave_handle = duetos::drivers::tty::kInvalidDevPtsHandle;
+    duetos::drivers::tty::DevPtsWinsize winsize{};
+    duetos::u32 resize_generation = 0u;
+    bool resize_pending = false;
+};
+
+/// Attach a `usershell` PTY slave endpoint to an existing PTY-backed Terminal
+/// session `sid`. Unlocks the slave if locked, opens `/dev/pts/<N>` for
+/// `shell_pid` (unless `existing_slave` is already a valid Slave handle on the
+/// same PTY pair), coordinates termios per `echo_mode` to prevent double-echo,
+/// queries initial `TIOCGWINSZ`, and registers a `SIGWINCH` resize observer.
+bool TerminalAttachUsershellSlave(
+    duetos::drivers::video::ConsoleSessionId sid, duetos::u32 shell_pid = 0u,
+    TerminalEchoMode echo_mode = TerminalEchoMode::ShellLocalEcho,
+    TerminalUsershellAttachment* out_attachment = nullptr,
+    duetos::drivers::tty::DevPtsHandle existing_slave = duetos::drivers::tty::kInvalidDevPtsHandle,
+    bool owns_slave = true);
+
+/// Register (or clear with `cb == nullptr`) a resize notification callback for
+/// an attached usershell slave on session `sid`.
+bool TerminalSetUsershellResizeCallback(duetos::drivers::video::ConsoleSessionId sid, TerminalResizeNotifyFn cb,
+                                        void* user_ctx = nullptr);
+
+/// Query the attached usershell slave's live window geometry via `TIOCGWINSZ`
+/// and optionally return the current resize generation counter.
+bool TerminalGetUsershellWinsize(duetos::drivers::video::ConsoleSessionId sid,
+                                 duetos::drivers::tty::DevPtsWinsize* out_ws, duetos::u32* out_resize_gen = nullptr);
+
+/// Consume a pending resize notification for an attached usershell slave on
+/// `sid`. Returns true iff a resize occurred since the previous consumption
+/// and populates `*out_ws` from live `TIOCGWINSZ`.
+bool TerminalConsumeUsershellResize(duetos::drivers::video::ConsoleSessionId sid,
+                                    duetos::drivers::tty::DevPtsWinsize* out_ws);
+
+/// Snapshot the usershell attachment status for open session `sid` (including
+/// `eof_detached` after an automatic EOF detach).
+bool TerminalGetUsershellAttachment(duetos::drivers::video::ConsoleSessionId sid,
+                                    TerminalUsershellAttachment* out_attachment);
+
+/// Detach an attached usershell slave from `sid`, clearing its `SIGWINCH`
+/// callback, restoring pre-attach termios when the master is still live, and
+/// closing the slave handle if owned by the session.
+bool TerminalDetachUsershellSlave(duetos::drivers::video::ConsoleSessionId sid);
+
+/// Return the current localized Terminal header chrome buffer.
+const char* TerminalHeaderText();
+
+/// Refresh localized Terminal chrome text from `duetos::i18n` and update
+/// the Terminal window's bound `A11yCompositorBridge` labels.
+void TerminalRefreshLocalization(duetos::u32 locale_session_id = 0u);
 
 } // namespace duetos::apps::terminal

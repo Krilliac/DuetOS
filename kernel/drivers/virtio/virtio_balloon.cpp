@@ -52,10 +52,11 @@ namespace
 
 struct BalloonState
 {
+    bool attached;
     bool up;
     u8 irq_vector;
     volatile u8 q_done;
-    u8 _pad[5];
+    u8 _pad[4];
     VirtioPciLayout layout;
     VirtioQueue inflateq; // queue 0
     VirtioQueue deflateq; // queue 1
@@ -118,6 +119,11 @@ bool SubmitPfnBatch(VirtioQueue* q, u32 count)
     {
         if (__atomic_load_n(&g_balloon.q_done, __ATOMIC_ACQUIRE) != 0)
             return true;
+        if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&g_balloon.layout))
+        {
+            g_balloon.up = false;
+            return false;
+        }
         {
             auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
             DrainBalloonQueuesLocked(/*from_irq=*/false);
@@ -142,8 +148,18 @@ u32 VirtioBalloonReconcile()
 {
     if (!g_balloon.up || g_balloon.layout.device_cfg == nullptr)
         return g_balloon.held_count;
+    if (VirtioPciDeviceGone(&g_balloon.layout))
+    {
+        g_balloon.up = false;
+        return g_balloon.held_count;
+    }
 
     const u32 target_pages = *reinterpret_cast<volatile u32*>(g_balloon.layout.device_cfg + 0);
+    if (VirtioMmioGone32(target_pages))
+    {
+        g_balloon.up = false;
+        return g_balloon.held_count;
+    }
     const u64 free_frames = mm::FreeFramesCount();
     const u64 total_frames = mm::TotalFrames();
     const auto plan =
@@ -208,7 +224,7 @@ u32 VirtioBalloonReconcile()
 
 bool VirtioBalloonProbe(const VirtioPciLayout& L)
 {
-    if (g_balloon.up)
+    if (g_balloon.attached)
     {
         KLOG_WARN("drivers/virtio/balloon", "second device detected; v0 supports only one");
         return false;
@@ -271,6 +287,7 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     VirtioMarkDriverOk(&layout);
     g_balloon.layout = layout;
     g_balloon.held_count = 0;
+    g_balloon.attached = true;
     g_balloon.up = true;
 
     const u32 reconciled_actual = VirtioBalloonReconcile();
@@ -283,12 +300,13 @@ void VirtioBalloonQuiesce()
 {
     {
         auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
-        if (!g_balloon.up)
+        if (!g_balloon.attached)
         {
             sync::SpinLockRelease(g_balloon.vq_lock, flags);
             return;
         }
         g_balloon.up = false;
+        g_balloon.attached = false;
         sync::SpinLockRelease(g_balloon.vq_lock, flags);
     }
     // Disable BME and reset device BEFORE clearing the IDT slot or freeing
@@ -318,6 +336,14 @@ void VirtioBalloonQuiesce()
     g_balloon.layout = {};
     g_balloon.q_done = 0;
     sync::SpinLockRelease(g_balloon.vq_lock, flags);
+}
+
+bool VirtioBalloonDetach(pci::DeviceAddress addr)
+{
+    if (!g_balloon.attached || !virtio_irq_contract::SameBdf(g_balloon.layout.addr, addr))
+        return false;
+    VirtioBalloonQuiesce();
+    return true;
 }
 
 } // namespace duetos::drivers::virtio

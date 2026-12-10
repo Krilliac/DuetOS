@@ -3,6 +3,7 @@
 #include "util/types.h"
 #include "util/saturating.h"
 #include "util/result.h"
+#include "mm/cow.h"
 #include "mm/frame_allocator.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
@@ -82,6 +83,31 @@
  *   - Lock order is mutation_lock -> regions_lock. Readers take only
  *     regions_lock. No allocator, scheduler, cross-subsystem call, or
  *     TLB IPI wait is allowed while regions_lock is held.
+ *
+ * Copy-on-write, shared frames and file mappings (lock order, outermost
+ * first; a thread may skip levels but never acquire upward):
+ *
+ *   Process::vm_transaction_lock          (Linux mm syscalls, fork, exec)
+ *     -> AddressSpace::mutation_lock      (one AS; fork holds the PARENT's)
+ *       -> page-cache mutex               (kernel/mm/page_cache.cpp)
+ *         -> AddressSpace::write_leases_lock
+ *           -> AddressSpace::regions_lock (IRQ-saving spin, innermost)
+ *   Frame sharer counts (kernel/mm/page_ref.h) are lock-free atomics and
+ *   may be touched under any of the above.
+ *
+ *   File I/O (page-cache fill and writeback) runs with NO mutation_lock and
+ *   NO page-cache mutex held: the fault path drops the AS lock, fills the
+ *   page, re-takes the lock and revalidates (file VMA generation + PTE).
+ *
+ *   Fork-vs-fault: fork write-protects the parent's private pages (W -> Cow)
+ *   and maps the shared frames into the child entirely under the parent's
+ *   mutation_lock, then flushes every CPU running the parent before the
+ *   lock is dropped. A parent thread's write fault blocks on that lock and
+ *   re-reads the PTE afterwards, so it can never copy a half-forked page.
+ *   Concurrent faults on the same frame from DIFFERENT address spaces are
+ *   resolved by the atomic sharer count alone: each faulting AS either
+ *   copies and drops its reference, or (count observed 0 under its own
+ *   mutation_lock, where nobody can add a sharer) reuses the frame.
  */
 
 namespace duetos::mm
@@ -257,6 +283,31 @@ struct AddressSpaceWriteLeaseRow
     u64 token_value; // zero when free; otherwise globally unique
 };
 
+struct PageCacheFile;
+
+// Lazily-populated file mapping. Pages in [lo, hi) are filled from the page
+// cache on first touch (see AddressSpaceResolveUserFault). `pte_flags` is
+// the protection the mapping was created / mprotect'ed with; Cow / Shared
+// are derived from `flags` at fault time. Protected by mutation_lock.
+struct AddressSpaceFileVma
+{
+    u64 lo;              // inclusive, page-aligned user VA
+    u64 hi;              // exclusive, page-aligned
+    u64 pgoff;           // file page index that `lo` maps
+    u64 pte_flags;       // Present | User | [Writable] | [NoExecute] | [EverWritable]
+    PageCacheFile* file; // one reference per VMA
+    u32 flags;           // kFileVma*
+    u32 reserved;
+};
+inline constexpr u32 kFileVmaShared = 1u << 0;
+inline constexpr u32 kFileVmaDontFork = 1u << 1;
+// MAP_SHARED VMA that was writable-capable at mmap (read-write fd, the
+// process held kCapFsWrite, writable backend). mprotect may only grant
+// PROT_WRITE to a shared VMA carrying it (pinned by
+// tests/host/test_mm_fault_mprotect_wave26.cpp).
+inline constexpr u32 kFileVmaMayWrite = 1u << 2;
+inline constexpr u16 kMaxFileVmasPerAs = 4096;
+
 static_assert(sizeof(AddressSpaceUserRegion) == 24, "user-region ledger cost changed");
 static_assert(sizeof(AddressSpaceUserReservation) == 24, "user-reservation ledger cost changed");
 static_assert(sizeof(AddressSpaceWriteLeaseRow) == 24, "write-lease ledger cost changed");
@@ -347,6 +398,17 @@ struct AddressSpace
     // Never hold it across allocation/free, scheduling, page copying,
     // cross-subsystem calls, or a TLB-shootdown IPI wait.
     mutable sync::SpinLock regions_lock;
+
+    // File-backed lazy mappings. Protected by mutation_lock (the fault path
+    // reads them under it). Heap-allocated, grown on demand up to
+    // kMaxFileVmasPerAs, released (file references dropped) at exec and
+    // final teardown. `file_vma_generation` bumps on every table change so
+    // a fault that dropped the lock for file I/O can detect a racing
+    // munmap / mprotect / mmap.
+    u16 file_vma_count;
+    u16 file_vma_capacity;
+    u32 file_vma_generation;
+    AddressSpaceFileVma* file_vmas;
 };
 
 /// Allocate a fresh AS with a zeroed user half and the kernel half
@@ -450,6 +512,17 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
 /// `as` (and performed locally when this CPU uses it).
 bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt);
 
+/// [task context, thread-safe] Atomically unmap `virt` iff it is an ordinary
+/// (non-reserved, non-leased) owned user page whose region-ledger entry and
+/// present leaf PTE both name `expected_frame`. Performs the frame check,
+/// structural detach, TLB shootdown, and frame/table retirement inside one
+/// `mutation_lock` transaction — eliminating lookup-then-unmap TOCTOU races.
+/// Returns false without mutation if `as == nullptr`, `expected_frame` is
+/// `kNullFrame` or unaligned, `virt` is unmapped/reserved/leased, or the
+/// currently mapped frame differs from `expected_frame`. Panics on unaligned
+/// or non-user `virt`, matching `AddressSpaceUnmapUserPage`.
+bool AddressSpaceUnmapUserPageIfFrame(AddressSpace* as, u64 virt, PhysAddr expected_frame);
+
 /// Install a leaf PTE for a frame the AS does NOT own — the
 /// frame's lifetime is governed by some other ledger (e.g. a
 /// Win32 section pool). Same safety checks as MapUserPage
@@ -484,6 +557,34 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
 /// aligned. The returned frame is an unpinned snapshot: callers that
 /// dereference it must separately exclude concurrent unmap/release.
 PhysAddr AddressSpaceProbePte(const AddressSpace* as, u64 virt);
+
+/// Snapshot of a user VA's leaf-PTE physical frame and borrowed/shared
+/// classification. Intended strictly for futex / WaitOnAddress key
+/// derivation — the returned frame is NOT pinned and must NEVER be
+/// dereferenced through `PhysToVirt()`.
+struct UserPageFutexInfo
+{
+    PhysAddr phys_frame = kNullFrame;
+    bool present = false;
+    bool is_borrowed = false;
+};
+
+/// [any thread, bounded/IRQ-safe] Snapshot the physical frame and borrowed
+/// status of `user_va` in `as` under one `regions_lock` acquisition. Never
+/// panics on hostile or unaligned user VAs; returns `{kNullFrame, false, false}`
+/// when `as == nullptr`, `user_va` is outside the canonical user half, or the
+/// leaf PTE is absent / supervisor-only.
+UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va);
+
+/// [any thread, bounded/IRQ-safe] True iff `user_va` resolves to a present
+/// user-accessible borrowed mapping (e.g. a shared section view not recorded
+/// in the AS-owned `regions` ledger).
+bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va);
+
+/// [any thread, bounded/IRQ-safe] Resolve an arbitrary user VA to its exact
+/// physical byte address `(frame | (user_va & 0xFFF))`, or `kNullFrame` if
+/// unmapped/non-user. Unpinned snapshot — for keying/diagnostics only.
+PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va);
 
 /// Reverse of MapBorrowedPage: clear the leaf PTE at `virt`
 /// in `as` without touching the regions table and without
@@ -607,12 +708,19 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec);
 u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt);
 
 /// Duplicate `parent`'s user mappings into a fresh AS. Allocates
-/// a new AS via AddressSpaceCreate(parent->frame_budget), walks
-/// parent's regions ledger, allocates a fresh frame for each
-/// page in the child, copies contents through the kernel
-/// direct-map alias, and maps the new frame in the child with
-/// the SAME PTE flags the parent's leaf PTE carried (preserves
-/// W^X — code stays RX, data stays RW + NX). Returns
+/// a new AS via AddressSpaceCreate(parent->frame_budget) and walks
+/// parent's regions ledger. Copy-on-write: each private page's frame is
+/// SHARED (kernel/mm/page_ref.h) — writable pages lose W and gain
+/// kPageUserCow in BOTH address spaces, read-only pages are shared as-is,
+/// MAP_SHARED pages (kPageUserShared) stay writable in both, MADV_DONTFORK
+/// pages are skipped and MADV_WIPEONFORK pages get a fresh zero frame. JIT
+/// pages and pages pinned by a live write lease are deep-copied (they must
+/// keep W in the parent). If the sharer table is unavailable a page falls
+/// back to a deep copy. Every CPU running the parent is flushed before
+/// return. PTE protection bits are otherwise preserved (W^X — code stays
+/// RX, data stays RW + NX). File VMAs are inherited (each retains its
+/// page-cache file) unless marked MADV_DONTFORK. Although `parent` is
+/// const, its PTE W bits are downgraded; logical contents never change. Returns
 /// `Err{ErrorCode::InvalidArgument}` if `parent` is null or its owned
 /// region ledger disagrees with its page tables, or
 /// `Err{ErrorCode::OutOfMemory}` on allocation failure (and rolls
@@ -630,6 +738,14 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt);
 /// The caller owns the returned AS — must AddressSpaceRelease
 /// it when done.
 core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent);
+
+/// [task context] Same deep-copy semantics as `AddressSpaceFork`, for callers
+/// (such as multi-threaded `DoFork` with sibling quiescence) that already hold
+/// `parent->mutation_lock` (and `Process::vm_transaction_lock`). Preserves the
+/// lock order `vm_transaction_lock -> parent->mutation_lock -> g_sched_lock`
+/// without re-entering `parent->mutation_lock`. Asserts that the current Task
+/// owns `parent->mutation_lock`.
+core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* parent);
 
 /// Clear every user-region mapping in `as` without releasing
 /// the AS itself. Walks `regions[0..region_count)`, unmaps each
@@ -658,14 +774,49 @@ void AddressSpaceClearUserMappings(AddressSpace* as);
 
 /// Reverse of MapUserPage: given a user VA, return the physical
 /// frame backing its containing page, or kNullFrame if unmapped.
-/// Walks the AS's `regions` array (small N, linear scan). Used
-/// by the PE loader to patch IAT slots from the kernel side
-/// without touching page-table flags — the kernel's direct map
-/// is always writable, so `PhysToVirt(LookupUserFrame(...))` is
-/// the shortest path to "modify this page that's currently RO
-/// in the user's view." The returned frame is an unpinned snapshot;
-/// callers must separately exclude concurrent unmap/release.
+/// Walks the AS's `regions` array (small N, linear scan).
+///
+/// CALLER LIFETIME CLASSIFICATION (Wave 13 audit — DO NOT add new callers):
+///   The returned `PhysAddr` is an UNPINNED snapshot; dereferencing it
+///   through `PhysToVirt()` is ONLY sound under one of two proven invariants:
+///     - Category A (Pre-Publication Exclusive): `as` has never been published
+///       to any Process or Task (`AddressSpaceIsExclusivePrePublication(as)`
+///       holds: `refcount == 1 && active_cpu_mask == 0`).
+///     - Category B (Mutation-Locked Loader Patch): caller holds
+///       `as->mutation_lock` across both lookup and direct-map access AND owns
+///       either an active `AddressSpaceReservationToken` (runtime DLL load) or
+///       exclusive pre-publication ownership (PE/ELF spawn). Today
+///       `kernel/loader/image_patch.h` is the SOLE kernel caller.
+///   All live-process / cross-AS / rollback callers MUST use transaction APIs:
+///     - `AddressSpaceReadUserMemory` / `AddressSpaceWriteUserMemory`
+///     - `AddressSpaceCopyUserRegionPageByIndex` (debugger full-AS scan)
+///     - `AddressSpaceUnmapUserPageIfFrame` (exact-frame rollback unmap)
+///     - `AddressSpaceAcquireWriteLease` / `AddressSpaceCopyToWriteLease`
 PhysAddr AddressSpaceLookupUserFrame(const AddressSpace* as, u64 virt);
+
+/// True iff `as` is exclusively owned (`refcount == 1`) and not loaded in CR3
+/// on any CPU (`active_cpu_mask == 0`). Used by pre-publication loaders
+/// (Category A) to assert that no concurrent task can mutate or observe `as`.
+bool AddressSpaceIsExclusivePrePublication(const AddressSpace* as);
+
+enum class AddressSpaceRegionCopyStatus : u8
+{
+    Ok = 0,
+    EndOfTable,
+    InvalidArgument,
+    CorruptLedger,
+};
+
+/// [task context, thread-safe] Transactionally copy the 4 KiB contents of
+/// owned user-region entry `index` into `kernel_dst` and emit its page-aligned
+/// user VA in `vaddr_out`. Validates region-table bounds and verifies the leaf
+/// PTE matches the ledger frame under `mutation_lock -> regions_lock`, then
+/// copies via the direct map while `mutation_lock` keeps the backing frame
+/// pinned. No raw `PhysAddr` or region-table pointer escapes. Returns
+/// `EndOfTable` when `index >= region_count` and `CorruptLedger` on any
+/// ledger/PTE disagreement.
+AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace* as, u16 index, u64* vaddr_out,
+                                                                   void* kernel_dst);
 
 /// [task context, thread-safe] Copy one bounded range from `as`'s user
 /// mapping into a trusted kernel buffer. The range must stay within one
@@ -751,6 +902,111 @@ void AddressSpaceRetain(AddressSpace* as);
 /// AS is never released). A last-reference release requires task
 /// context because teardown takes mutation_lock and may sleep.
 void AddressSpaceRelease(AddressSpace* as);
+
+// ---------------------------------------------------------------------------
+// Copy-on-write fault resolution, shared frames and file-backed mappings.
+// ---------------------------------------------------------------------------
+
+/// Map a frame that some other owner keeps alive (e.g. the global vDSO vvar
+/// page) as an ordinary AS-owned page: takes one PageRefShare() reference
+/// that the AS drops on unmap/teardown, and fork shares it again. Same
+/// argument checks as AddressSpaceMapUserPage. Returns false (no reference
+/// taken) when the sharer table is unavailable or the map is refused.
+bool AddressSpaceMapSharedUserFrame(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags);
+
+enum class UserFaultResult : u8
+{
+    NotHandled = 0, // genuine fault: deliver/kill (user) or extable fixup (kernel)
+    Handled,        // PTE fixed (COW broken / page filled / spurious); retry
+    SigBus,         // file mapping access beyond EOF
+    OutOfMemory,    // the fix needed a frame and none was available
+};
+
+/// [task context, sleeps] Resolve a page fault at `user_va` in `as`:
+/// copy-on-write break for a write to a kPageUserCow page (reuse the frame
+/// in place when it is no longer shared), and demand fill of a file-backed
+/// VMA page from the page cache. `is_write` / `is_exec` describe the access.
+/// Never holds mutation_lock across file I/O.
+/// `allow_file_fill` false forbids the sleeping file demand-fill path (the
+/// caller owns a kernel mutex the page cache / filesystem / block driver may
+/// need): such a fault reports NotHandled. COW breaks stay allowed.
+UserFaultResult AddressSpaceResolveUserFault(AddressSpace* as, u64 user_va, bool is_write, bool is_exec,
+                                             bool allow_file_fill);
+
+/// Trap glue for #PF (vector 14) with error code `error_code` at `cr2`.
+/// Resolves against the current CPU's active AS only when the context may
+/// sleep (task context, no spinlock held, not inside a hard IRQ or critical
+/// section); otherwise returns NotHandled so the caller's normal policy
+/// (task kill / extable fixup) runs. Reserved-bit and protection-key faults
+/// are never handled. The resolver always runs with interrupts enabled
+/// (restored to the entry state on return): the #PF gate and the Linux
+/// SYSCALL entry (SFMASK) both clear IF, so a kernel copy inside a syscall
+/// faults with IF=0, yet block-device waits and TLB-shootdown IPIs inside the
+/// resolve need IRQs. Contexts that must not be preempted are excluded by
+/// the spinlock / critical-section / hard-IRQ checks, not by IF. While the
+/// task owns a kernel mutex the file fill is refused (it may need that
+/// mutex); COW breaks still resolve.
+UserFaultResult UserPageFaultTryResolve(u64 cr2, u64 error_code);
+
+/// Install a lazily-populated file mapping over [lo, hi). The caller must
+/// have cleared the range (no present PTE, no reservation, no file VMA).
+/// `pgoff` is the file page index mapped at `lo`; `pte_flags` the requested
+/// protection (Present | User | [Writable] | [NoExecute]). Retains `file`
+/// on success. False on a bad range, overlap, W^X violation, or OOM.
+/// `may_write` records whether a MAP_SHARED mapping was writable-capable at
+/// mmap (kFileVmaMayWrite); a shared mapping requested writable without it
+/// is refused. Ignored for private mappings (always COW-writable).
+bool AddressSpaceMapFileRange(AddressSpace* as, u64 lo, u64 hi, PageCacheFile* file, u64 pgoff, u64 pte_flags,
+                              bool shared, bool may_write);
+
+/// munmap / MAP_FIXED replacement of file mappings: unmap every present
+/// page inside a file VMA in [lo, hi) (dirty MAP_SHARED pages are noted to
+/// the page cache), trim/split the VMAs, write back each affected file
+/// after dropping the AS lock, and release the VMA references. Returns the
+/// number of pages unmapped, or a negative errno (-5) if a writeback failed.
+i64 AddressSpaceUnmapFileRange(AddressSpace* as, u64 lo, u64 hi);
+
+/// msync: harvest hardware dirty bits of MAP_SHARED file pages in [lo, hi)
+/// (clearing them and flushing every CPU running `as`), then write back
+/// the files. Returns 0, or -5 on a writeback failure.
+i64 AddressSpaceSyncFileRange(AddressSpace* as, u64 lo, u64 hi);
+
+/// mprotect of file VMAs, two-phase. Both phases validate every overlapping
+/// VMA part first and refuse (false, no protection change) to grant exec on
+/// an ever-writable VMA, or write on a MAP_SHARED VMA that was not
+/// writable-capable at mmap (no kFileVmaMayWrite) or whose file is
+/// read-only. `commit` false = validate and pre-split at lo/hi only (splits
+/// are semantically invisible), so the later commit needs no allocation;
+/// `commit` true = validate, split if still needed, and rewrite the stored
+/// protection of every part inside [lo, hi). mprotect validates, changes the
+/// present PTEs, then commits, so a failing PTE pass leaves the VMAs
+/// untouched. Present pages are NOT touched here (AddressSpaceProtectUserPage).
+bool AddressSpaceProtectFileRange(AddressSpace* as, u64 lo, u64 hi, u64 new_flags, bool commit);
+
+/// MADV_DONTNEED on file VMAs: unmap present pages inside file VMAs in
+/// [lo, hi) but keep the VMAs, so the next touch refills from the file
+/// (private COW copies are discarded). Returns pages dropped.
+u64 AddressSpaceDropFileRangePages(AddressSpace* as, u64 lo, u64 hi);
+
+/// True iff `va` lies inside a file VMA of `as`.
+bool AddressSpaceFileRangeCovers(const AddressSpace* as, u64 va);
+
+/// Highest page in [lo, hi) covered by a file VMA (present or not yet
+/// faulted in), or ~0 when no file VMA overlaps. mmap address selection
+/// combines this with its present-PTE probe.
+u64 AddressSpaceLastFileVmaPage(const AddressSpace* as, u64 lo, u64 hi);
+
+enum class ForkPolicy : u8
+{
+    DontFork = 0, // MADV_DONTFORK
+    DoFork,       // MADV_DOFORK
+    WipeOnFork,   // MADV_WIPEONFORK (private anonymous only)
+    KeepOnFork,   // MADV_KEEPONFORK
+};
+
+/// Apply a fork policy to every owned page and file VMA in [lo, hi).
+/// Returns 0, or -22 (EINVAL) for WIPEONFORK on a shared or file mapping.
+i64 AddressSpaceSetForkPolicy(AddressSpace* as, u64 lo, u64 hi, ForkPolicy policy);
 
 /// Diagnostics — cheap snapshots.
 struct AddressSpaceStats

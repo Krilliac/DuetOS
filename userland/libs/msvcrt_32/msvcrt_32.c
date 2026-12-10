@@ -259,12 +259,14 @@ __declspec(dllexport) void abort(void)
     exit(3);
 }
 
-/* _initterm walks a NULL-terminated array of function pointers,
- * calling each. MSVC CRT startup uses this to run static initialisers
- * and pre/post-main hooks. v0 walks the table and calls each
- * non-NULL entry; the cdecl convention means no register cleanup. */
+/* _initterm / _initterm_e walk a [start, end) table of function pointers
+ * (used for both EXE CRT startup and per-DLL static initialisers /
+ * __dllonexit teardown tables), calling each non-NULL entry in order.
+ * Explicit NULL/range guards keep empty or uninitialised per-DLL tables safe. */
 __declspec(dllexport) void _initterm(void (**start)(void), void (**end)(void))
 {
+    if (!start || !end || start >= end)
+        return;
     for (void (**p)(void) = start; p < end; ++p)
     {
         if (*p)
@@ -274,6 +276,8 @@ __declspec(dllexport) void _initterm(void (**start)(void), void (**end)(void))
 
 __declspec(dllexport) int _initterm_e(int (**start)(void), int (**end)(void))
 {
+    if (!start || !end || start >= end)
+        return 0;
     for (int (**p)(void) = start; p < end; ++p)
     {
         if (*p)

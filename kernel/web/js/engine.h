@@ -26,34 +26,33 @@ namespace duetos::web::js
 using duetos::core::ErrorCode;
 using duetos::core::Result;
 
-// Per-eval limits. Generous enough for the self-test battery, tight
-// enough that a hostile loop dies in well under a scheduler tick.
+// Per-eval limits. Generous enough for deep recursion and the self-test
+// battery, tight enough that a hostile loop dies in well under a schedule
+// tick. JS function calls run on an arena-backed iterative execution-frame
+// stack (O(1) native C++ stack depth), so kMaxCallDepth is enforced by the
+// VM and raises a catchable RangeError cleanly instead of smashing the
+// kernel stack.
 inline constexpr u64 kDefaultStepBudget = 5'000'000;
-inline constexpr u32 kMaxCallDepth = 200;
-// SEC-007: coarse parser-recursion backstop. The parser recurses on the
-// native C++ stack just like the interpreter; on a kstack-arena worker the
-// frame-address guard (kJsStackGuardMargin, below) is the true limit, but
-// boot-context threads run on a larger non-arena stack where that guard's
-// range check is false -- this cap bounds them. Shares the call-depth ceiling.
-inline constexpr u32 kMaxParseDepth = kMaxCallDepth;
+inline constexpr u32 kMaxCallDepth = 512;
+// SEC-007: coarse parser-recursion backstop. The parser still recurses on
+// the native C++ stack; on a kstack-arena worker the frame-address guard
+// (kJsStackGuardMargin, below) is the true limit, while boot-context
+// threads run on a larger non-arena stack bounded by kMaxParseDepth.
+inline constexpr u32 kMaxParseDepth = 200;
 
-// Native (kernel) stack-overflow guard margin (bytes). The interpreter
-// recurses on the C++ stack, so the kernel's 64 KiB arena stack — not
-// kMaxCallDepth — is the true recursion limit: each JS call level costs
-// several native frames (measured ~15 KiB in the debug build). When a JS
-// eval runs on a kstack-arena slot, CallFunction returns Overflow once the
-// current frame is within this many bytes of the slot's guard page, before
-// a deep recursion can smash it. Must exceed one JS level's descent so the
-// guard fires before the next check would land past the guard page.
-// GAP: this makes deep JS recursion return Overflow rather than run; the
-//      effective depth is shallow in debug (a few levels) and larger in
-//      release (smaller frames). A heap-allocated interpreter stack, or
-//      shrinking the per-level native frame, would lift the ceiling.
+// Native (kernel) stack-overflow guard margin (bytes) used by the parser
+// (SEC-007) and by C++-reentrant native callbacks (e.g. nested Array.map).
+// Pure JS-to-JS calls execute iteratively on the arena-backed dynamic
+// call-frame stack in interp.cpp and consume O(1) native stack, so deep
+// JS recursion (256..512+ frames) runs safely and raises a catchable
+// RangeError at EvalConfig::maxDepth without ever approaching the guard
+// page.
 inline constexpr u64 kJsStackGuardMargin = 24u * 1024u;
 
 // Total arena bytes the engine carves for one eval (tokens + AST +
-// runtime values + console buffer headroom). Caller may pass its own.
-inline constexpr u64 kDefaultArenaBytes = 512 * 1024;
+// dynamic call-frame stack + runtime values + console buffer headroom).
+// Caller may pass its own.
+inline constexpr u64 kDefaultArenaBytes = 1024 * 1024;
 
 struct EvalConfig
 {

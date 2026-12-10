@@ -1,8 +1,13 @@
 #include "net/tls.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/asn1.h"
 #include "crypto/hmac.h"
+#include "crypto/rsa.h"
 #include "crypto/sha256.h"
+#include "crypto/sha384.h"
+#include "crypto/wipe.h"
+#include "crypto/x25519.h"
 #include "duetos_tls.h"
 
 namespace duetos::net::tls
@@ -88,16 +93,25 @@ void TlsPrfSha256(const u8* secret, u32 secret_len, const char* label, const u8*
     }
 }
 
-void TlsMasterSecret(const u8 pms[kPreMasterSecretBytes], const u8 client_random[kClientRandomBytes],
-                     const u8 server_random[kServerRandomBytes], u8 master_secret[kMasterSecretBytes])
+void TlsMasterSecretEx(const u8* pms, u32 pms_len, const u8 client_random[kClientRandomBytes],
+                       const u8 server_random[kServerRandomBytes], u8 master_secret[kMasterSecretBytes])
 {
+    if (pms == nullptr || pms_len == 0 || client_random == nullptr || server_random == nullptr ||
+        master_secret == nullptr)
+        return;
     // seed = client_random || server_random
     u8 seed[kClientRandomBytes + kServerRandomBytes];
     for (u32 i = 0; i < kClientRandomBytes; ++i)
         seed[i] = client_random[i];
     for (u32 i = 0; i < kServerRandomBytes; ++i)
         seed[kClientRandomBytes + i] = server_random[i];
-    TlsPrfSha256(pms, kPreMasterSecretBytes, "master secret", seed, sizeof(seed), master_secret, kMasterSecretBytes);
+    TlsPrfSha256(pms, pms_len, "master secret", seed, sizeof(seed), master_secret, kMasterSecretBytes);
+}
+
+void TlsMasterSecret(const u8 pms[kPreMasterSecretBytes], const u8 client_random[kClientRandomBytes],
+                     const u8 server_random[kServerRandomBytes], u8 master_secret[kMasterSecretBytes])
+{
+    TlsMasterSecretEx(pms, kPreMasterSecretBytes, client_random, server_random, master_secret);
 }
 
 void TlsKeyBlock(const u8 master_secret[kMasterSecretBytes], const u8 server_random[kServerRandomBytes],
@@ -127,7 +141,7 @@ u32 TlsBuildClientHelloBody(const u8 client_random[kClientRandomBytes], u8* dst,
 
 u32 TlsBuildClientHelloBodyWithSni(const u8 client_random[kClientRandomBytes], const char* hostname, u8* dst, u32 cap)
 {
-    if (dst == nullptr || cap < 64)
+    if (dst == nullptr || client_random == nullptr)
         return 0;
     u32 host_len = 0;
     if (hostname != nullptr)
@@ -135,6 +149,25 @@ u32 TlsBuildClientHelloBodyWithSni(const u8 client_random[kClientRandomBytes], c
         while (hostname[host_len] != '\0' && host_len < 255)
             ++host_len;
     }
+
+    // Extensions offered for TLS 1.2 ECDHE (RFC 4492 / RFC 5246 / RFC 8422):
+    //   optional server_name (0x0000)
+    //   supported_groups     (0x000A): { x25519 (0x001D) }
+    //   ec_point_formats     (0x000B): { uncompressed (0x00) }
+    //   signature_algorithms (0x000D): { ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+    //                                    rsa_pss_rsae_sha256, rsa_pkcs1_sha256, rsa_pkcs1_sha384 }
+    const u32 sni_ext_data_len = (host_len > 0) ? (2u + 1u + 2u + host_len) : 0u;
+    const u32 sni_ext_wire_len = (host_len > 0) ? (4u + sni_ext_data_len) : 0u;
+    constexpr u32 kGroupsExtWireLen = 4u + 4u;
+    constexpr u32 kEcFormatsExtWireLen = 4u + 2u;
+    constexpr u32 kSigAlgsExtWireLen = 4u + 2u + 10u;
+    const u32 ext_block_len = sni_ext_wire_len + kGroupsExtWireLen + kEcFormatsExtWireLen + kSigAlgsExtWireLen;
+
+    // 2 (version) + 32 (random) + 1 (sid=0) + 2 (cs_len) + 6 (3 suites) + 2 (comp) + 2 (ext_len) + ext_block_len
+    const u32 total_len = 2u + kClientRandomBytes + 1u + 2u + 6u + 2u + 2u + ext_block_len;
+    if (cap < total_len)
+        return 0;
+
     u32 off = 0;
     // ClientVersion (TLS 1.2)
     StoreU16Be(dst + off, kVersionTls12);
@@ -145,57 +178,71 @@ u32 TlsBuildClientHelloBodyWithSni(const u8 client_random[kClientRandomBytes], c
     off += kClientRandomBytes;
     // SessionID (length 0 — fresh session)
     dst[off++] = 0;
-    // CipherSuites (one suite, 2 bytes -> length prefix 2)
-    StoreU16Be(dst + off, 2);
+    // CipherSuites: ECDHE-ECDSA, ECDHE-RSA, RSA (all AES-128-GCM-SHA256)
+    StoreU16Be(dst + off, 6);
+    off += 2;
+    StoreU16Be(dst + off, kCipherTlsEcdheEcdsaAes128GcmSha256);
+    off += 2;
+    StoreU16Be(dst + off, kCipherTlsEcdheRsaAes128GcmSha256);
     off += 2;
     StoreU16Be(dst + off, kCipherTlsRsaAes128GcmSha256);
     off += 2;
     // CompressionMethods (one method: null = 0, length prefix 1)
     dst[off++] = 1;
     dst[off++] = 0;
-    if (host_len == 0)
-    {
-        // RFC 5246 §7.4.1.2 allows omitting the extensions
-        // block entirely — preserve the pre-SNI shape so the
-        // existing self-tests don't need updating.
-        return off;
-    }
-    // Extensions block. Single extension: SNI (RFC 6066 §3).
-    //
-    //   extension_type   = 0 (server_name)
-    //   extension_data:
-    //     u16 server_name_list_length
-    //     u8  NameType = 0 (host_name)
-    //     u16 host_name_length
-    //     opaque host_name[host_name_length]
-    //
-    // Total extension_data size = 2 (list length)
-    //                           + 1 (name type)
-    //                           + 2 (host name length)
-    //                           + host_len
-    const u32 sni_ext_data_len = 2 + 1 + 2 + host_len;
-    const u32 ext_block_len = 2 + 2 + sni_ext_data_len; // type + len + data
-    if (off + 2 + ext_block_len > cap)
-        return 0;
+
+    // Extensions block
     StoreU16Be(dst + off, static_cast<u16>(ext_block_len));
     off += 2;
-    // Extension type = 0 (server_name)
-    StoreU16Be(dst + off, 0);
+    if (host_len > 0)
+    {
+        // server_name (RFC 6066 §3)
+        StoreU16Be(dst + off, 0x0000);
+        off += 2;
+        StoreU16Be(dst + off, static_cast<u16>(sni_ext_data_len));
+        off += 2;
+        StoreU16Be(dst + off, static_cast<u16>(1u + 2u + host_len));
+        off += 2;
+        dst[off++] = 0; // host_name
+        StoreU16Be(dst + off, static_cast<u16>(host_len));
+        off += 2;
+        for (u32 i = 0; i < host_len; ++i)
+            dst[off + i] = static_cast<u8>(hostname[i]);
+        off += host_len;
+    }
+    // supported_groups (0x000A): { x25519 = 0x001D }
+    StoreU16Be(dst + off, 0x000A);
     off += 2;
-    // Extension data length
-    StoreU16Be(dst + off, static_cast<u16>(sni_ext_data_len));
+    StoreU16Be(dst + off, 4);
     off += 2;
-    // server_name_list_length
-    StoreU16Be(dst + off, static_cast<u16>(1 + 2 + host_len));
+    StoreU16Be(dst + off, 2);
     off += 2;
-    // NameType = host_name
+    StoreU16Be(dst + off, 0x001D);
+    off += 2;
+    // ec_point_formats (0x000B): { uncompressed = 0x00 }
+    StoreU16Be(dst + off, 0x000B);
+    off += 2;
+    StoreU16Be(dst + off, 2);
+    off += 2;
+    dst[off++] = 1;
     dst[off++] = 0;
-    // host_name length + bytes
-    StoreU16Be(dst + off, static_cast<u16>(host_len));
+    // signature_algorithms (0x000D)
+    StoreU16Be(dst + off, 0x000D);
     off += 2;
-    for (u32 i = 0; i < host_len; ++i)
-        dst[off + i] = static_cast<u8>(hostname[i]);
-    off += host_len;
+    StoreU16Be(dst + off, 12);
+    off += 2;
+    StoreU16Be(dst + off, 10);
+    off += 2;
+    StoreU16Be(dst + off, kSigSchemeEcdsaSecp256r1Sha256);
+    off += 2;
+    StoreU16Be(dst + off, kSigSchemeEcdsaSecp384r1Sha384);
+    off += 2;
+    StoreU16Be(dst + off, kSigSchemeRsaPssRsaeSha256);
+    off += 2;
+    StoreU16Be(dst + off, kSigSchemeRsaPkcs1Sha256);
+    off += 2;
+    StoreU16Be(dst + off, kSigSchemeRsaPkcs1Sha384);
+    off += 2;
     return off;
 }
 
@@ -248,7 +295,7 @@ namespace
 
 inline u16 LoadU16Be(const u8* p)
 {
-    return (u16(p[0]) << 8) | u16(p[1]);
+    return static_cast<u16>((u16(p[0]) << 8) | u16(p[1]));
 }
 
 } // namespace
@@ -297,6 +344,23 @@ bool TlsParseServerHello(const u8* body, u32 len, u8 server_random[kServerRandom
     return duetos_tls_parse_server_hello(body, len, server_random, out_cipher);
 }
 
+bool TlsParseServerKeyExchange(const u8* body, u32 len, ServerKeyExchangeView* out)
+{
+    if (out == nullptr)
+        return false;
+    DuetosTlsServerKeyExchangeView raw{};
+    if (!duetos_tls_parse_server_key_exchange(body, len, &raw))
+        return false;
+    out->named_curve = raw.named_curve;
+    out->sig_scheme = raw.sig_scheme;
+    out->params_len = raw.params_len;
+    out->sig_len = raw.sig_len;
+    for (u32 i = 0; i < kX25519KeyBytes; ++i)
+        out->server_pubkey[i] = raw.server_pubkey[i];
+    out->signature = raw.signature;
+    return true;
+}
+
 bool TlsParseCertificateLeaf(const u8* body, u32 len, const u8** out_leaf_der, u32* out_leaf_len)
 {
     return duetos_tls_parse_certificate_leaf(body, len, out_leaf_der, out_leaf_len);
@@ -305,6 +369,34 @@ bool TlsParseCertificateLeaf(const u8* body, u32 len, const u8** out_leaf_der, u
 bool TlsParseServerHelloDone(const u8* body, u32 len)
 {
     return duetos_tls_parse_server_hello_done(body, len);
+}
+
+bool TlsParseCertificateStatus(const u8* body, u32 len, const u8** out_ocsp_der, u32* out_ocsp_len)
+{
+    if (out_ocsp_der == nullptr || out_ocsp_len == nullptr)
+        return false;
+    *out_ocsp_der = nullptr;
+    *out_ocsp_len = 0;
+    // struct { CertificateStatusType status_type = ocsp(1);
+    //          opaque OCSPResponse<1..2^24-1>; } - exactly filling the body.
+    if (body == nullptr || len < 1 + 3 + 1 || body[0] != 1)
+        return false;
+    const u32 ocsp_len = (static_cast<u32>(body[1]) << 16) | (static_cast<u32>(body[2]) << 8) | body[3];
+    if (ocsp_len == 0 || ocsp_len != len - 4)
+        return false;
+    *out_ocsp_der = body + 4;
+    *out_ocsp_len = ocsp_len;
+    return true;
+}
+
+u32 TlsBuildClientKeyExchangeEcdheBody(const u8 client_x25519_pub[kX25519KeyBytes], u8* dst, u32 cap)
+{
+    if (client_x25519_pub == nullptr || dst == nullptr || cap < 1u + kX25519KeyBytes)
+        return 0;
+    dst[0] = static_cast<u8>(kX25519KeyBytes);
+    for (u32 i = 0; i < kX25519KeyBytes; ++i)
+        dst[1 + i] = client_x25519_pub[i];
+    return 1u + kX25519KeyBytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +458,7 @@ void ConnectionFail(Connection* c, const char* msg)
 {
     c->state = State::Failed;
     c->err = msg;
+    ConnectionWipeSecrets(c);
 }
 
 // Slice the key_block into the four per-direction outputs.
@@ -381,13 +474,12 @@ void SplitKeyBlock(Connection* c, const u8 kb[kKeyBlockBytes])
     CopyBytes(c->server_iv_salt, kb + off, kAesGcmFixedIvBytes);
 }
 
-} // namespace
-
-u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
-                    const char* hostname, u8* out, u32 cap)
+// Shared first half of ConnectionStart / ConnectionStartWithClientHello:
+// reset every field of the connection and capture the caller's randomness
+// and hostname. Leaves the state at Init and the transcript empty.
+void ConnectionReset(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                     const char* hostname)
 {
-    if (c == nullptr || client_random == nullptr || pms == nullptr || out == nullptr)
-        return 0;
     // Zero everything except the things we're about to set.
     c->state = State::Init;
     CopyBytes(c->client_random, client_random, kClientRandomBytes);
@@ -401,16 +493,32 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
     c->client_seq = 0;
     c->server_seq = 0;
     TranscriptInit(&c->transcript);
+    c->negotiated_cipher = 0;
     crypto::BigIntZero(&c->server_rsa.n);
     crypto::BigIntZero(&c->server_rsa.e);
     c->server_rsa.n_bytes = 0;
+    c->server_ec_present = false;
+    c->server_ec_curve = ec::CurveId::P256;
+    crypto::BigIntZero(&c->server_ec_point.x);
+    crypto::BigIntZero(&c->server_ec_point.y);
+    c->server_ec_point.infinity = true;
     c->server_hello_seen = false;
     c->server_cert_seen = false;
+    c->server_key_exchange_seen = false;
+    ZeroBytes(c->server_x25519_pub, kX25519KeyBytes);
+    ZeroBytes(c->client_x25519_priv, kX25519KeyBytes);
+    c->client_x25519_priv_set = false;
+    c->check_tls13_downgrade = false;
     c->cert_verify_cb = nullptr;
     c->cert_verify_ctx = nullptr;
     c->server_flight_done = false;
     c->hs_reasm_len = 0;
     c->server_flight_consumed = 0;
+    c->status_request_offered = false;
+    c->server_status_request_acked = false;
+    c->cert_status_seen = false;
+    c->ocsp_staple_cb = nullptr;
+    c->ocsp_staple_ctx = nullptr;
     c->err = nullptr;
     // Capture the hostname for later cert-CN verification. Empty
     // hostname disables the check (some callers — internal tests,
@@ -427,12 +535,22 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
         }
         c->expected_hostname[i] = '\0';
     }
+}
+
+} // namespace
+
+u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                    const char* hostname, u8* out, u32 cap)
+{
+    if (c == nullptr || client_random == nullptr || pms == nullptr || out == nullptr)
+        return 0;
+    ConnectionReset(c, client_random, pms, hostname);
 
     // Build the ClientHello body, then the handshake-framed body
     // for transcript hashing, then the record-wrapped version
-    // for the wire. With SNI: 41-byte base + 9-byte SNI overhead
-    // + hostname length. 320 bytes covers any realistic FQDN.
-    u8 ch_body[320];
+    // for the wire. With SNI + ECDHE extensions: 77-byte base +
+    // 9-byte SNI overhead + up to 255-byte hostname = 341 bytes max.
+    u8 ch_body[384];
     const u32 ch_body_len = TlsBuildClientHelloBodyWithSni(c->client_random, hostname, ch_body, sizeof(ch_body));
     if (ch_body_len == 0)
     {
@@ -456,6 +574,61 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
     }
     c->state = State::SentClientHello;
     return record_len;
+}
+
+u32 ConnectionStartWithClientHello(Connection* c, const u8 client_random[kClientRandomBytes],
+                                   const u8 pms[kPreMasterSecretBytes], const char* hostname, const u8* ch_msg,
+                                   u32 ch_msg_len, u8* out, u32 cap)
+{
+    if (c == nullptr || client_random == nullptr || pms == nullptr || ch_msg == nullptr || out == nullptr)
+        return 0;
+    ConnectionReset(c, client_random, pms, hostname);
+    // The pre-built message must be exactly one ClientHello handshake
+    // message: type | u24 length | body, with nothing trailing.
+    if (ch_msg_len < 4 || ch_msg[0] != kHandshakeClientHello ||
+        4u + ((static_cast<u32>(ch_msg[1]) << 16) | (static_cast<u32>(ch_msg[2]) << 8) | ch_msg[3]) != ch_msg_len)
+    {
+        ConnectionFail(c, "pre-built ClientHello malformed");
+        return 0;
+    }
+    TranscriptUpdate(&c->transcript, ch_msg, ch_msg_len);
+    c->check_tls13_downgrade = true;
+    const u32 record_len = TlsWrapRecord(kContentHandshake, ch_msg, ch_msg_len, out, cap);
+    if (record_len == 0)
+    {
+        ConnectionFail(c, "ClientHello record wrap failed");
+        return 0;
+    }
+    c->state = State::SentClientHello;
+    return record_len;
+}
+
+void ConnectionSetEcdheKey(Connection* c, const u8 x25519_private[kX25519KeyBytes])
+{
+    if (c == nullptr || x25519_private == nullptr)
+        return;
+    CopyBytes(c->client_x25519_priv, x25519_private, kX25519KeyBytes);
+    c->client_x25519_priv_set = true;
+}
+
+void ConnectionWipeSecrets(Connection* c)
+{
+    if (c == nullptr)
+        return;
+    crypto::VolatileZero(c->pre_master_secret, sizeof(c->pre_master_secret));
+    crypto::VolatileZero(c->master_secret, sizeof(c->master_secret));
+    crypto::VolatileZero(c->client_write_key, sizeof(c->client_write_key));
+    crypto::VolatileZero(c->server_write_key, sizeof(c->server_write_key));
+    crypto::VolatileZero(c->client_iv_salt, sizeof(c->client_iv_salt));
+    crypto::VolatileZero(c->server_iv_salt, sizeof(c->server_iv_salt));
+    crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
+    c->client_x25519_priv_set = false;
+    crypto::VolatileZero(c->server_x25519_pub, sizeof(c->server_x25519_pub));
+    // The reassembly buffer holds raw server handshake bytes (public), but
+    // clear it so a stale flight cannot be replayed into a reused state.
+    crypto::VolatileZero(c->hs_reasm, sizeof(c->hs_reasm));
+    c->hs_reasm_len = 0;
+    c->server_flight_consumed = 0;
 }
 
 namespace
@@ -486,9 +659,300 @@ bool RecordIterNext(RecordIter* it, RecordView* out)
     return true;
 }
 
+// RFC 8446 §4.1.3 downgrade sentinels in server_random[24..32):
+// "DOWNGRD\x01" (TLS 1.2) or "DOWNGRD\x00" (TLS <= 1.1). Checked locally
+// here (without calling tls13.cpp) so fuzz_tls links without tls13.cpp.
+bool HasTls13DowngradeSentinel(const u8 server_random[kServerRandomBytes])
+{
+    static constexpr u8 kPrefix[7] = {0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44};
+    u8 diff = 0;
+    for (u32 i = 0; i < sizeof(kPrefix); ++i)
+        diff = static_cast<u8>(diff | (server_random[24 + i] ^ kPrefix[i]));
+    if (diff != 0)
+        return false;
+    return server_random[31] == 0x01 || server_random[31] == 0x00;
+}
+
+// Constant-time all-zero check (RFC 7748 §6.1 low-order X25519 rejection).
+bool IsAllZeroBytes(const u8* p, u32 n)
+{
+    u8 acc = 0;
+    for (u32 i = 0; i < n; ++i)
+        acc = static_cast<u8>(acc | p[i]);
+    return acc == 0;
+}
+
+// PKCS#1 v1.5 DigestInfo prefix for SHA-384 (RFC 8017 §9.2).
+constexpr u8 kPkcs1Sha384DigestPrefix[] = {0x30, 0x41, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+                                           0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30};
+
+// EC SPKI OIDs (DER body bytes):
+//   id-ecPublicKey      1.2.840.10045.2.1
+//   prime256v1 (P-256)  1.2.840.10045.3.1.7
+//   secp384r1  (P-384)  1.3.132.0.34
+constexpr u8 kOidEcPublicKey[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};
+constexpr u8 kOidPrime256v1[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
+constexpr u8 kOidSecp384r1[] = {0x2B, 0x81, 0x04, 0x00, 0x22};
+
+bool Asn1NextChild(const u8* base, u32 total, u32* off, crypto::asn1::Element* e)
+{
+    if (*off >= total)
+        return false;
+    if (crypto::asn1::Read(base + *off, total - *off, e) != crypto::asn1::Status::Ok)
+        return false;
+    const u32 span = e->header_len + e->len;
+    if (span > total - *off)
+        return false;
+    *off += span;
+    return true;
+}
+
+// Extract an EC public key (NIST P-256 or P-384, uncompressed 0x04 or
+// compressed 0x02/0x03 via ec::ParsePublicKey) from a DER leaf X.509 cert.
+bool ParseLeafEcPublicKey(const u8* leaf_der, u32 leaf_len, ec::CurveId* out_curve, ec::Point* out_point)
+{
+    namespace asn1 = crypto::asn1;
+    if (leaf_der == nullptr || leaf_len == 0 || out_curve == nullptr || out_point == nullptr)
+        return false;
+
+    asn1::Element cert{};
+    if (asn1::Read(leaf_der, leaf_len, &cert) != asn1::Status::Ok || cert.tag != asn1::kTagSequence ||
+        cert.header_len + cert.len != leaf_len)
+        return false;
+    asn1::Element tbs{};
+    if (asn1::Read(cert.value, cert.len, &tbs) != asn1::Status::Ok || tbs.tag != asn1::kTagSequence)
+        return false;
+
+    u32 off = 0;
+    asn1::Element e{};
+    if (!Asn1NextChild(tbs.value, tbs.len, &off, &e))
+        return false;
+    if (e.tag == 0xA0 && !Asn1NextChild(tbs.value, tbs.len, &off, &e)) // optional [0] version
+        return false;
+    if (e.tag != asn1::kTagInteger) // serialNumber
+        return false;
+    for (u32 i = 0; i < 4; ++i) // signature, issuer, validity, subject
+    {
+        if (!Asn1NextChild(tbs.value, tbs.len, &off, &e) || e.tag != asn1::kTagSequence)
+            return false;
+    }
+    asn1::Element spki{};
+    if (!Asn1NextChild(tbs.value, tbs.len, &off, &spki) || spki.tag != asn1::kTagSequence)
+        return false;
+
+    u32 soff = 0;
+    asn1::Element alg{};
+    asn1::Element bits{};
+    if (!Asn1NextChild(spki.value, spki.len, &soff, &alg) || alg.tag != asn1::kTagSequence)
+        return false;
+    if (!Asn1NextChild(spki.value, spki.len, &soff, &bits) || bits.tag != asn1::kTagBitString || soff != spki.len)
+        return false;
+
+    u32 aoff = 0;
+    asn1::Element oid{};
+    asn1::Element curve_oid{};
+    if (!Asn1NextChild(alg.value, alg.len, &aoff, &oid) || oid.tag != asn1::kTagOid ||
+        !asn1::OidEquals(oid, kOidEcPublicKey, sizeof(kOidEcPublicKey)))
+        return false;
+    if (!Asn1NextChild(alg.value, alg.len, &aoff, &curve_oid) || curve_oid.tag != asn1::kTagOid || aoff != alg.len)
+        return false;
+
+    ec::CurveId cid = ec::CurveId::P256;
+    if (asn1::OidEquals(curve_oid, kOidPrime256v1, sizeof(kOidPrime256v1)))
+        cid = ec::CurveId::P256;
+    else if (asn1::OidEquals(curve_oid, kOidSecp384r1, sizeof(kOidSecp384r1)))
+        cid = ec::CurveId::P384;
+    else
+        return false;
+
+    if (bits.len < 2 || bits.value[0] != 0x00)
+        return false;
+    ec::Curve curve{};
+    if (!ec::GetCurve(cid, &curve))
+        return false;
+    if (!ec::ParsePublicKey(curve, bits.value + 1, bits.len - 1, out_point))
+        return false;
+    *out_curve = cid;
+    return true;
+}
+
+bool DecodeUnsignedDerInt(const crypto::asn1::Element& e, const u8** out, u32* out_len)
+{
+    if (e.tag != crypto::asn1::kTagInteger || e.value == nullptr || e.len == 0)
+        return false;
+    const u8* v = e.value;
+    u32 n = e.len;
+    if ((v[0] & 0x80) != 0)
+        return false; // negative
+    if (n > 1 && v[0] == 0x00)
+    {
+        if ((v[1] & 0x80) == 0)
+            return false; // non-minimal
+        ++v;
+        --n;
+    }
+    *out = v;
+    *out_len = n;
+    return true;
+}
+
+// Verify RFC 5246 §7.4.3 / RFC 8422 §5.4 ServerKeyExchange signature over
+// `client_random[32] || server_random[32] || ServerECDHParams[params_len]`.
+// Strictly binds the signature algorithm to the negotiated cipher suite's key
+// type (ECDSA only for 0xC02B, RSA only for 0xC02F).
+bool VerifyServerKeyExchangeSignature(const Connection* c, const u8* ske_body, u32 ske_body_len,
+                                      const ServerKeyExchangeView& ske)
+{
+    if (ske_body == nullptr || ske.signature == nullptr || ske.sig_len == 0)
+        return false;
+    if (ske.params_len == 0 || ske.params_len > 64 || ske.params_len > ske_body_len)
+        return false;
+
+    u8 signed_msg[kClientRandomBytes + kServerRandomBytes + 64];
+    u32 msg_len = 0;
+    CopyBytes(signed_msg + msg_len, c->client_random, kClientRandomBytes);
+    msg_len += kClientRandomBytes;
+    CopyBytes(signed_msg + msg_len, c->server_random, kServerRandomBytes);
+    msg_len += kServerRandomBytes;
+    CopyBytes(signed_msg + msg_len, ske_body, ske.params_len);
+    msg_len += ske.params_len;
+
+    if (c->negotiated_cipher == kCipherTlsEcdheEcdsaAes128GcmSha256)
+    {
+        if (!c->server_ec_present)
+            return false;
+        namespace asn1 = crypto::asn1;
+        asn1::Element seq{};
+        if (asn1::Read(ske.signature, ske.sig_len, &seq) != asn1::Status::Ok || seq.tag != asn1::kTagSequence ||
+            seq.header_len + seq.len != ske.sig_len)
+            return false;
+        u32 off = 0;
+        asn1::Element re{};
+        asn1::Element se{};
+        if (!Asn1NextChild(seq.value, seq.len, &off, &re) || !Asn1NextChild(seq.value, seq.len, &off, &se) ||
+            off != seq.len)
+            return false;
+        const u8* r = nullptr;
+        const u8* s = nullptr;
+        u32 r_len = 0;
+        u32 s_len = 0;
+        if (!DecodeUnsignedDerInt(re, &r, &r_len) || !DecodeUnsignedDerInt(se, &s, &s_len))
+            return false;
+
+        if (ske.sig_scheme == kSigSchemeEcdsaSecp256r1Sha256)
+        {
+            if (c->server_ec_curve != ec::CurveId::P256)
+                return false;
+            u8 digest[crypto::kSha256DigestBytes];
+            crypto::Sha256Hash(signed_msg, msg_len, digest);
+            ec::Curve curve{};
+            if (!ec::GetCurve(ec::CurveId::P256, &curve))
+                return false;
+            return ec::EcdsaVerify(curve, c->server_ec_point, digest, sizeof(digest), r, r_len, s, s_len);
+        }
+        if (ske.sig_scheme == kSigSchemeEcdsaSecp384r1Sha384)
+        {
+            if (c->server_ec_curve != ec::CurveId::P384)
+                return false;
+            u8 digest[crypto::kSha384DigestBytes];
+            crypto::Sha384Hash(signed_msg, msg_len, digest);
+            ec::Curve curve{};
+            if (!ec::GetCurve(ec::CurveId::P384, &curve))
+                return false;
+            return ec::EcdsaVerify(curve, c->server_ec_point, digest, sizeof(digest), r, r_len, s, s_len);
+        }
+        return false; // reject RSA or unsupported signature schemes under 0xC02B
+    }
+
+    if (c->negotiated_cipher == kCipherTlsEcdheRsaAes128GcmSha256)
+    {
+        if (c->server_rsa.n_bytes == 0 || ske.sig_len != c->server_rsa.n_bytes)
+            return false;
+        if (ske.sig_scheme == kSigSchemeRsaPkcs1Sha256)
+        {
+            u8 digest[crypto::kSha256DigestBytes];
+            crypto::Sha256Hash(signed_msg, msg_len, digest);
+            return crypto::RsaPkcs1V15Verify(c->server_rsa, ske.signature, ske.sig_len,
+                                             crypto::kPkcs1Sha256DigestPrefix, crypto::kPkcs1Sha256DigestPrefixLen,
+                                             digest, sizeof(digest));
+        }
+        if (ske.sig_scheme == kSigSchemeRsaPkcs1Sha384)
+        {
+            u8 digest[crypto::kSha384DigestBytes];
+            crypto::Sha384Hash(signed_msg, msg_len, digest);
+            return crypto::RsaPkcs1V15Verify(c->server_rsa, ske.signature, ske.sig_len, kPkcs1Sha384DigestPrefix,
+                                             sizeof(kPkcs1Sha384DigestPrefix), digest, sizeof(digest));
+        }
+        if (ske.sig_scheme == kSigSchemeRsaPssRsaeSha256)
+        {
+            u8 digest[crypto::kSha256DigestBytes];
+            crypto::Sha256Hash(signed_msg, msg_len, digest);
+            return crypto::RsaPssSha256Verify(c->server_rsa, ske.signature, ske.sig_len, digest, sizeof(digest));
+        }
+        return false; // reject ECDSA or unsupported signature schemes under 0xC02F
+    }
+
+    return false;
+}
+
+// Result of scanning a TLS 1.2 ServerHello for the RFC 6066 status_request
+// echo.
+enum class StatusRequestEcho : u8
+{
+    Absent,
+    Present,   // extension 0x0005 with empty extension_data
+    Malformed, // extension block does not frame, duplicate 0x0005, or non-empty data
+};
+
+// Bounded walk of a TLS 1.2 ServerHello body (already accepted by
+// TlsParseServerHello) looking for status_request. Every length is checked
+// against the body; the body is attacker-controlled.
+StatusRequestEcho ServerHelloStatusRequestEcho(const u8* body, u32 len)
+{
+    // version(2) + random(32) + session_id<0..32> + cipher(2) + compression(1)
+    u32 off = 2 + kServerRandomBytes;
+    if (body == nullptr || off >= len)
+        return StatusRequestEcho::Malformed;
+    const u32 sid_len = body[off];
+    off += 1;
+    if (sid_len > 32 || sid_len > len - off)
+        return StatusRequestEcho::Malformed;
+    off += sid_len;
+    if (len - off < 3)
+        return StatusRequestEcho::Malformed;
+    off += 3;
+    if (off == len)
+        return StatusRequestEcho::Absent; // no extensions block
+    if (len - off < 2)
+        return StatusRequestEcho::Malformed;
+    const u32 ext_total = (static_cast<u32>(body[off]) << 8) | body[off + 1];
+    off += 2;
+    if (ext_total != len - off)
+        return StatusRequestEcho::Malformed;
+    StatusRequestEcho result = StatusRequestEcho::Absent;
+    while (off < len)
+    {
+        if (len - off < 4)
+            return StatusRequestEcho::Malformed;
+        const u32 type = (static_cast<u32>(body[off]) << 8) | body[off + 1];
+        const u32 elen = (static_cast<u32>(body[off + 2]) << 8) | body[off + 3];
+        off += 4;
+        if (elen > len - off)
+            return StatusRequestEcho::Malformed;
+        if (type == 0x0005)
+        {
+            if (result == StatusRequestEcho::Present || elen != 0)
+                return StatusRequestEcho::Malformed;
+            result = StatusRequestEcho::Present;
+        }
+        off += elen;
+    }
+    return result;
+}
+
 // Dispatch a single, fully-reassembled server handshake message
-// (ServerHello / Certificate / ServerHelloDone). The bytes have
-// already been mixed into the transcript by the caller; this only
+// (ServerHello / Certificate / ServerKeyExchange / ServerHelloDone). The
+// bytes have already been mixed into the transcript by the caller; this only
 // performs the per-type semantic parse + state update. Returns
 // false on a hard, unrecoverable error (and sets c->err).
 bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
@@ -497,7 +961,7 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
     {
     case kHandshakeServerHello:
     {
-        if (c->server_hello_seen || c->server_cert_seen || c->server_flight_done)
+        if (c->server_hello_seen || c->server_cert_seen || c->server_key_exchange_seen || c->server_flight_done)
         {
             ConnectionFail(c, "duplicate or out-of-order ServerHello");
             return false;
@@ -508,16 +972,32 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
             ConnectionFail(c, "ServerHello parse failed");
             return false;
         }
+        if (c->check_tls13_downgrade && HasTls13DowngradeSentinel(c->server_random))
+        {
+            ConnectionFail(c, "TLS 1.3 downgrade sentinel in ServerHello");
+            return false;
+        }
+        if (c->status_request_offered)
+        {
+            const StatusRequestEcho echo = ServerHelloStatusRequestEcho(hv.body, hv.length);
+            if (echo == StatusRequestEcho::Malformed)
+            {
+                ConnectionFail(c, "ServerHello status_request extension malformed");
+                return false;
+            }
+            c->server_status_request_acked = (echo == StatusRequestEcho::Present);
+        }
+        c->negotiated_cipher = cipher;
         c->server_hello_seen = true;
         return true;
     }
     case kHandshakeCertificate:
     {
         // RFC 5246 §7.4.2: Certificate must arrive once, strictly after
-        // ServerHello and before ServerHelloDone. Rejecting duplicates closes
-        // the split-view MITM where a second Certificate overwrites server_rsa
-        // after an outer verifier validated the first one.
-        if (!c->server_hello_seen || c->server_cert_seen || c->server_flight_done)
+        // ServerHello and before ServerKeyExchange / ServerHelloDone. Rejecting
+        // duplicates closes the split-view MITM where a second Certificate
+        // overwrites the leaf key after an outer verifier validated the first.
+        if (!c->server_hello_seen || c->server_cert_seen || c->server_key_exchange_seen || c->server_flight_done)
         {
             ConnectionFail(c, "duplicate or out-of-order Certificate");
             return false;
@@ -529,7 +1009,30 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
             ConnectionFail(c, "Certificate parse failed");
             return false;
         }
-        // Pull the server's RSA public key out of the leaf cert.
+
+        if (c->negotiated_cipher == kCipherTlsEcdheEcdsaAes128GcmSha256)
+        {
+            ec::CurveId ec_curve = ec::CurveId::P256;
+            ec::Point ec_point{};
+            if (!ParseLeafEcPublicKey(leaf_der, leaf_len, &ec_curve, &ec_point))
+            {
+                ConnectionFail(c, "leaf cert has no supported EC SPKI for ECDHE-ECDSA");
+                return false;
+            }
+            if (c->cert_verify_cb != nullptr &&
+                !c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
+            {
+                ConnectionFail(c, "certificate verifier rejected chain");
+                return false;
+            }
+            c->server_ec_curve = ec_curve;
+            c->server_ec_point = ec_point;
+            c->server_ec_present = true;
+            c->server_cert_seen = true;
+            return true;
+        }
+
+        // RSA key exchange (0x009C) or ECDHE-RSA (0xC02F): require an RSA SPKI.
         crypto::x509::Certificate parsed{};
         if (crypto::x509::Parse(leaf_der, leaf_len, &parsed) != crypto::x509::Status::Ok)
         {
@@ -538,14 +1041,12 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         }
         if (!parsed.subject_rsa_present)
         {
-            // GAP: RSA-key-exchange only — an ECDSA-leaf server (no RSA
-            // SPKI) needs ECDHE, which this v0 TLS doesn't negotiate yet.
             ConnectionFail(c, "leaf cert has no RSA SPKI");
             return false;
         }
         // Verify the exact reassembled Certificate body whose leaf RSA key is
-        // about to be committed to c->server_rsa before ClientKeyExchange can
-        // encrypt the PreMasterSecret under it.
+        // about to be committed to c->server_rsa before ServerKeyExchange
+        // verification or ClientKeyExchange PMS encryption can use it.
         if (c->cert_verify_cb != nullptr &&
             !c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
         {
@@ -556,11 +1057,73 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         c->server_cert_seen = true;
         return true;
     }
+    case kHandshakeCertificateStatus:
+    {
+        // RFC 6066 sec. 8: only after we offered status_request and the server
+        // echoed it; once; strictly between Certificate and
+        // ServerKeyExchange / ServerHelloDone.
+        if (!c->status_request_offered || !c->server_status_request_acked)
+        {
+            ConnectionFail(c, "unsolicited CertificateStatus");
+            return false;
+        }
+        if (!c->server_cert_seen || c->cert_status_seen || c->server_key_exchange_seen || c->server_flight_done)
+        {
+            ConnectionFail(c, "duplicate or out-of-order CertificateStatus");
+            return false;
+        }
+        const u8* ocsp_der = nullptr;
+        u32 ocsp_len = 0;
+        if (!TlsParseCertificateStatus(hv.body, hv.length, &ocsp_der, &ocsp_len))
+        {
+            ConnectionFail(c, "CertificateStatus parse failed");
+            return false;
+        }
+        if (c->ocsp_staple_cb != nullptr && !c->ocsp_staple_cb(ocsp_der, ocsp_len, c->ocsp_staple_ctx))
+        {
+            ConnectionFail(c, "stapled OCSP response rejected");
+            return false;
+        }
+        c->cert_status_seen = true;
+        return true;
+    }
+    case kHandshakeServerKeyExchange:
+    {
+        if (!IsEcdheCipher(c->negotiated_cipher))
+        {
+            ConnectionFail(c, "unexpected ServerKeyExchange for non-ECDHE cipher");
+            return false;
+        }
+        if (!c->server_hello_seen || !c->server_cert_seen || c->server_key_exchange_seen || c->server_flight_done)
+        {
+            ConnectionFail(c, "duplicate or out-of-order ServerKeyExchange");
+            return false;
+        }
+        ServerKeyExchangeView ske{};
+        if (!TlsParseServerKeyExchange(hv.body, hv.length, &ske))
+        {
+            ConnectionFail(c, "ServerKeyExchange parse failed");
+            return false;
+        }
+        if (!VerifyServerKeyExchangeSignature(c, hv.body, hv.length, ske))
+        {
+            ConnectionFail(c, "ServerKeyExchange signature invalid");
+            return false;
+        }
+        CopyBytes(c->server_x25519_pub, ske.server_pubkey, kX25519KeyBytes);
+        c->server_key_exchange_seen = true;
+        return true;
+    }
     case kHandshakeServerHelloDone:
     {
         if (!c->server_hello_seen || !c->server_cert_seen || c->server_flight_done)
         {
             ConnectionFail(c, "out-of-order ServerHelloDone");
+            return false;
+        }
+        if (IsEcdheCipher(c->negotiated_cipher) && !c->server_key_exchange_seen)
+        {
+            ConnectionFail(c, "missing ServerKeyExchange before ServerHelloDone");
             return false;
         }
         if (!TlsParseServerHelloDone(hv.body, hv.length))
@@ -577,10 +1140,7 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         return true;
     }
     default:
-        // CertificateRequest / ServerKeyExchange (for non-RSA
-        // suites) etc. show up here. v0 only negotiates TLS_RSA so
-        // we shouldn't see ServerKeyExchange; if we do, fail
-        // loudly.
+        // CertificateRequest or unknown handshake message: fail closed.
         ConnectionFail(c, "unexpected server handshake type");
         return false;
     }
@@ -653,20 +1213,64 @@ bool DrainServerHandshakes(Connection* c)
 // transitions to Failed.
 u32 EmitClientKeyAndFinish(Connection* c, RandomByteFn random_nonzero_byte, u8* out, u32 cap)
 {
-    if (!c->server_cert_seen || c->server_rsa.n_bytes == 0)
-    {
-        ConnectionFail(c, "no server cert before client key exchange");
-        return 0;
-    }
-    // CKE body
     u8 cke_body[crypto::kBigIntBits / 8 + 2];
-    const u32 cke_body_len = TlsBuildClientKeyExchangeBody(c->server_rsa, c->pre_master_secret, random_nonzero_byte,
-                                                           cke_body, sizeof(cke_body));
-    if (cke_body_len == 0)
+    u32 cke_body_len = 0;
+
+    if (IsEcdheCipher(c->negotiated_cipher))
     {
-        ConnectionFail(c, "ClientKeyExchange build failed");
-        return 0;
+        if (!c->server_cert_seen || !c->server_key_exchange_seen)
+        {
+            ConnectionFail(c, "missing server cert or ServerKeyExchange before ECDHE CKE");
+            return 0;
+        }
+        if (!c->client_x25519_priv_set)
+        {
+            ConnectionFail(c, "no client X25519 private key seeded for ECDHE");
+            return 0;
+        }
+        u8 client_pub[kX25519KeyBytes];
+        u8 shared_pms[kX25519KeyBytes];
+        crypto::X25519Base(client_pub, c->client_x25519_priv);
+        crypto::X25519(shared_pms, c->client_x25519_priv, c->server_x25519_pub);
+        // Ephemeral private scalar is spent immediately after computing pub + shared.
+        crypto::VolatileZero(c->client_x25519_priv, sizeof(c->client_x25519_priv));
+        c->client_x25519_priv_set = false;
+        // RFC 7748 §6.1: reject all-zero shared secret (low-order peer public key).
+        if (IsAllZeroBytes(shared_pms, sizeof(shared_pms)))
+        {
+            crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+            ConnectionFail(c, "all-zero X25519 shared secret");
+            return 0;
+        }
+        cke_body_len = TlsBuildClientKeyExchangeEcdheBody(client_pub, cke_body, sizeof(cke_body));
+        if (cke_body_len == 0)
+        {
+            crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+            ConnectionFail(c, "ECDHE ClientKeyExchange build failed");
+            return 0;
+        }
+        // Derive master_secret from the 32-byte X25519 shared secret (RFC 8422 §5.10).
+        TlsMasterSecretEx(shared_pms, sizeof(shared_pms), c->client_random, c->server_random, c->master_secret);
+        crypto::VolatileZero(shared_pms, sizeof(shared_pms));
     }
+    else
+    {
+        if (!c->server_cert_seen || c->server_rsa.n_bytes == 0)
+        {
+            ConnectionFail(c, "no server cert before client key exchange");
+            return 0;
+        }
+        cke_body_len = TlsBuildClientKeyExchangeBody(c->server_rsa, c->pre_master_secret, random_nonzero_byte, cke_body,
+                                                     sizeof(cke_body));
+        if (cke_body_len == 0)
+        {
+            ConnectionFail(c, "ClientKeyExchange build failed");
+            return 0;
+        }
+        // Derive master_secret from the 48-byte RSA PMS.
+        TlsMasterSecret(c->pre_master_secret, c->client_random, c->server_random, c->master_secret);
+    }
+
     // Mix the CKE handshake message into the transcript.
     u8 cke_hs_hdr[4];
     cke_hs_hdr[0] = kHandshakeClientKeyExchange;
@@ -676,12 +1280,10 @@ u32 EmitClientKeyAndFinish(Connection* c, RandomByteFn random_nonzero_byte, u8* 
     TranscriptUpdate(&c->transcript, cke_hs_hdr, 4);
     TranscriptUpdate(&c->transcript, cke_body, cke_body_len);
 
-    // Derive master_secret + key_block now that we have both
-    // randoms + the pms.
-    TlsMasterSecret(c->pre_master_secret, c->client_random, c->server_random, c->master_secret);
     u8 key_block[kKeyBlockBytes];
     TlsKeyBlock(c->master_secret, c->server_random, c->client_random, key_block);
     SplitKeyBlock(c, key_block);
+    crypto::VolatileZero(key_block, sizeof(key_block));
     // Sequence numbers reset to 0 each time CCS flips the
     // cipher (only happens once per direction in TLS 1.2).
     c->client_seq = 0;
@@ -1527,11 +2129,12 @@ void TlsSelfTest()
 
     // Test 4: ClientHello body has the right shape.
     //   2 (version) + 32 (random) + 1 (session-id len = 0) +
-    //   2 (cipher-suites len) + 2 (one suite) + 1 (compression
-    //   methods len) + 1 (null compression) = 41 bytes.
+    //   2 (cipher-suites len = 6) + 6 (0xC02B, 0xC02F, 0x009C) +
+    //   2 (compression = {1, 0}) + 2 (ext_len = 30) +
+    //   8 (supported_groups) + 6 (ec_point_formats) + 16 (sig_algs) = 77 bytes.
     u8 ch_body[128];
     const u32 ch_len = TlsBuildClientHelloBody(cr, ch_body, sizeof(ch_body));
-    if (ch_len != 41)
+    if (ch_len != 77)
     {
         SerialWrite("[tls] FAIL clienthello-len\n");
         return;
@@ -1542,8 +2145,9 @@ void TlsSelfTest()
         SerialWrite("[tls] FAIL clienthello-version\n");
         return;
     }
-    // Cipher-suite list: 2-byte length followed by 0x00 0x9C.
-    if (ch_body[35] != 0x00 || ch_body[36] != 0x02 || ch_body[37] != 0x00 || ch_body[38] != 0x9C)
+    // Cipher-suite list: 2-byte length (6) followed by 0xC02B, 0xC02F, 0x009C.
+    if (ch_body[35] != 0x00 || ch_body[36] != 0x06 || ch_body[37] != 0xC0 || ch_body[38] != 0x2B ||
+        ch_body[39] != 0xC0 || ch_body[40] != 0x2F || ch_body[41] != 0x00 || ch_body[42] != 0x9C)
     {
         SerialWrite("[tls] FAIL clienthello-cipher\n");
         return;
@@ -1619,13 +2223,71 @@ void TlsSelfTest()
             return;
         }
     }
+    // Also confirm ECDHE suites 0xC02B and 0xC02F parse cleanly.
+    sh_body[35] = 0xC0;
+    sh_body[36] = 0x2B;
+    if (!TlsParseServerHello(sh_body, si, parsed_sr, &parsed_cipher) ||
+        parsed_cipher != kCipherTlsEcdheEcdsaAes128GcmSha256)
+    {
+        SerialWrite("[tls] FAIL parse-serverhello-ecdhe-ecdsa\n");
+        return;
+    }
+    sh_body[35] = 0xC0;
+    sh_body[36] = 0x2F;
+    if (!TlsParseServerHello(sh_body, si, parsed_sr, &parsed_cipher) ||
+        parsed_cipher != kCipherTlsEcdheRsaAes128GcmSha256)
+    {
+        SerialWrite("[tls] FAIL parse-serverhello-ecdhe-rsa\n");
+        return;
+    }
     // Tampered: replace cipher with one we don't support.
     sh_body[35] = 0x00;
-    sh_body[36] = 0xFF; // not 0x009C
+    sh_body[36] = 0xFF; // unsupported
     if (TlsParseServerHello(sh_body, si, parsed_sr, &parsed_cipher))
     {
         SerialWrite("[tls] FAIL parse-serverhello-bad-cipher-accepted\n");
         return;
+    }
+
+    // Test 6b: ServerKeyExchange parser (X25519 valid + negative cases).
+    {
+        u8 ske_raw[36 + 4 + 4] = {};
+        ske_raw[0] = 0x03; // named_curve
+        ske_raw[1] = 0x00;
+        ske_raw[2] = 0x1D; // x25519
+        ske_raw[3] = 0x20; // 32 bytes
+        for (u32 i = 0; i < 32; ++i)
+            ske_raw[4 + i] = static_cast<u8>(0x20 + i);
+        ske_raw[36] = 0x04;
+        ske_raw[37] = 0x03; // ecdsa_secp256r1_sha256
+        ske_raw[38] = 0x00;
+        ske_raw[39] = 0x04;
+        ske_raw[40] = 0xDE;
+        ske_raw[41] = 0xAD;
+        ske_raw[42] = 0xBE;
+        ske_raw[43] = 0xEF;
+        ServerKeyExchangeView ske{};
+        if (!TlsParseServerKeyExchange(ske_raw, sizeof(ske_raw), &ske) || ske.named_curve != 0x001D ||
+            ske.sig_scheme != kSigSchemeEcdsaSecp256r1Sha256 || ske.params_len != 36 || ske.sig_len != 4 ||
+            ske.server_pubkey[0] != 0x20 || ske.signature[0] != 0xDE)
+        {
+            SerialWrite("[tls] FAIL parse-ske-valid\n");
+            return;
+        }
+        // Wrong curve -> reject.
+        ske_raw[2] = 0x17;
+        if (TlsParseServerKeyExchange(ske_raw, sizeof(ske_raw), &ske))
+        {
+            SerialWrite("[tls] FAIL parse-ske-bad-curve-accepted\n");
+            return;
+        }
+        // Truncated -> reject.
+        ske_raw[2] = 0x1D;
+        if (TlsParseServerKeyExchange(ske_raw, sizeof(ske_raw) - 1, &ske))
+        {
+            SerialWrite("[tls] FAIL parse-ske-trunc-accepted\n");
+            return;
+        }
     }
 
     // Test 7: Certificate message with one 5-byte fake "cert".

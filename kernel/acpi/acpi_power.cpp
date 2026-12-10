@@ -5,6 +5,7 @@
 
 #include "acpi/acpi_power.h"
 
+#include "acpi/acpi.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
 #include "arch/x86_64/serial.h"
@@ -86,7 +87,67 @@ bool MakePath(const char* dev, const char* leaf, char* out, u32 cap)
     return true;
 }
 
-constexpr u32 kUnknown32 = 0xFFFFFFFFu; // ACPI "unknown" sentinel
+bool HasNamespaceSuffix(const char* suffix, bool allow_name)
+{
+    const u32 n = AmlNamespaceCount();
+    for (u32 i = 0; i < n; ++i)
+    {
+        const AmlNamespaceEntry* e = AmlNamespaceEntryAt(i);
+        if (e == nullptr)
+            continue;
+        if (e->kind != AmlObjectKind::Method && (!allow_name || e->kind != AmlObjectKind::Name))
+            continue;
+        if (EndsWith(e->path, suffix))
+            return true;
+    }
+    return false;
+}
+
+constinit AcpiPowerEventRoutingStats g_power_routing_stats{};
+constinit AcpiPowerRouteCallbacks g_power_route_callbacks{};
+constinit bool g_power_has_custom_callbacks = false;
+
+void DefaultKernelOnBattery(u8 /*query_code*/, void*)
+{
+    AcpiBatteryReading reading{};
+    (void)AcpiReadBattery(&reading);
+}
+
+void DefaultKernelOnAc(u8 /*query_code*/, void*)
+{
+    bool online = false;
+    (void)AcpiReadAcOnline(&online);
+}
+
+void DefaultKernelOnLid(u8 /*query_code*/, void*)
+{
+    bool open = false;
+    (void)AcpiReadLid(&open);
+}
+
+void DefaultKernelOnThermal(u8 /*query_code*/, void*)
+{
+    u32 deci_k = 0u;
+    (void)AcpiReadThermalZoneDeciK(&deci_k);
+}
+
+const AcpiPowerRouteCallbacks g_default_kernel_power_callbacks{
+    &DefaultKernelOnBattery,
+    &DefaultKernelOnAc,
+    &DefaultKernelOnLid,
+    &DefaultKernelOnThermal,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+void AcpiPowerEcEventTrampoline(const EcQueryEvent& ev, void*)
+{
+    const AcpiPowerRouteCallbacks* cbs =
+        g_power_has_custom_callbacks ? &g_power_route_callbacks : &g_default_kernel_power_callbacks;
+    (void)AcpiPowerRouteEcEvent(ev, &g_power_routing_stats, cbs);
+}
 
 } // namespace
 
@@ -104,7 +165,7 @@ bool AcpiReadBattery(AcpiBatteryReading* out)
 
     char path[80];
 
-    // _STA: bit 4 (0x10) = battery present. Absent _STA ⇒ present.
+    // _STA: bit 4 (0x10) = battery present. Absent _STA => present.
     if (MakePath(dev, "_STA", path, sizeof(path)))
     {
         u64 sta = 0;
@@ -116,70 +177,54 @@ bool AcpiReadBattery(AcpiBatteryReading* out)
         }
     }
 
-    u64 bif[16] = {};
-    u32 bif_n = 0;
-    if (!MakePath(dev, "_BIF", path, sizeof(path)) || !AmlEvaluatePackageInts(path, bif, 16, &bif_n) || bif_n < 5)
+    // Try legacy `_BIF` first, then fall back to ACPI 5.0+ extended `_BIX`
+    // (many modern laptops expose only `_BIX`).
+    AcpiBatteryInfoDecoded info{};
+    bool have_info = false;
+    u64 info_pkg[24] = {};
+    u32 info_n = 0;
+    if (MakePath(dev, "_BIF", path, sizeof(path)) && AmlEvaluatePackageInts(path, info_pkg, 24, &info_n))
+        have_info = AcpiDecodeBatteryBif(info_pkg, info_n, &info);
+    if (!have_info)
+    {
+        info_n = 0;
+        if (MakePath(dev, "_BIX", path, sizeof(path)) && AmlEvaluatePackageInts(path, info_pkg, 24, &info_n))
+            have_info = AcpiDecodeBatteryBix(info_pkg, info_n, &info);
+    }
+    if (!have_info)
         return false;
-    const u64 power_unit = bif[0];        // 0 = mW(h), 1 = mA(h)
-    const u64 design_cap = bif[1];        // mWh or mAh
-    const u64 last_full = bif[2];         // mWh or mAh
-    const u64 design_voltage_mv = bif[4]; // mV
 
     u64 bst[8] = {};
     u32 bst_n = 0;
     if (!MakePath(dev, "_BST", path, sizeof(path)) || !AmlEvaluatePackageInts(path, bst, 8, &bst_n) || bst_n < 4)
         return false;
-    const u64 bst_state = bst[0];     // bit0 discharging, bit1 charging
-    const u64 bst_rate = bst[1];      // mW or mA
-    const u64 bst_remaining = bst[2]; // mWh or mAh
-    const u64 bst_voltage = bst[3];   // mV
 
-    const u32 volt_mv = (bst_voltage != 0 && bst_voltage != kUnknown32) ? u32(bst_voltage) : u32(design_voltage_mv);
-    out->voltage_mv = (volt_mv == kUnknown32) ? 0 : volt_mv;
+    return AcpiComposeBatteryReading(info, bst, bst_n, out);
+}
 
-    // Normalise capacity/rate to mW(h). For mA-based batteries scale
-    // by voltage (approximate — GAP noted in the header).
-    auto to_mwh = [&](u64 v) -> u32
+bool AcpiReadThermalZoneDeciK(u32* out_deci_k)
+{
+    if (out_deci_k == nullptr)
+        return false;
+
+    const u32 n = AmlNamespaceCount();
+    for (u32 i = 0; i < n; ++i)
     {
-        if (v == kUnknown32 || v == 0)
-            return 0;
-        if (power_unit == 1) // mAh → mWh
-            return u32((v * (volt_mv == kUnknown32 ? 0 : volt_mv)) / 1000);
-        return u32(v);
-    };
-    out->design_mwh = to_mwh(design_cap);
-    out->full_mwh = to_mwh(last_full);
-
-    const u32 rem_mwh = to_mwh(bst_remaining);
-    out->percent = out->full_mwh
-                       ? u8((u64(rem_mwh) * 100) / out->full_mwh > 100 ? 100 : (u64(rem_mwh) * 100) / out->full_mwh)
-                       : 255;
-
-    i64 rate_mw = 0;
-    if (bst_rate != kUnknown32)
-        rate_mw = (power_unit == 1) ? i64((bst_rate * (volt_mv == kUnknown32 ? 0 : volt_mv)) / 1000) : i64(bst_rate);
-
-    if (bst_state & 0x01) // discharging
-    {
-        out->status = AcpiBatStatus::Discharging;
-        out->rate_mw = i32(-rate_mw);
+        const AmlNamespaceEntry* e = AmlNamespaceEntryAt(i);
+        if (e == nullptr)
+            continue;
+        if (e->kind != AmlObjectKind::Method && e->kind != AmlObjectKind::Name)
+            continue;
+        if (!EndsWith(e->path, "._TMP"))
+            continue;
+        u64 raw_dk = 0;
+        if (AmlEvaluateInteger(e->path, &raw_dk) && AcpiThermalDeciKelvinValid(raw_dk))
+        {
+            *out_deci_k = static_cast<u32>(raw_dk);
+            return true;
+        }
     }
-    else if (bst_state & 0x02) // charging
-    {
-        out->status = AcpiBatStatus::Charging;
-        out->rate_mw = i32(rate_mw);
-    }
-    else if (out->percent != 255 && out->percent >= 95)
-    {
-        out->status = AcpiBatStatus::Full;
-        out->rate_mw = 0;
-    }
-    else
-    {
-        out->status = AcpiBatStatus::Unknown;
-        out->rate_mw = 0;
-    }
-    return true;
+    return false;
 }
 
 bool AcpiReadAcOnline(bool* online)
@@ -210,6 +255,51 @@ bool AcpiReadLid(bool* open)
         return false;
     *open = (v != 0);
     return true;
+}
+
+bool AcpiQueryPowerCapabilities(AcpiPowerCapabilities* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = AcpiPowerCapabilities{};
+
+    u64 fadt_phys = 0;
+    u32 fadt_len = 0;
+    if (AcpiFindTablePhys("FACP", &fadt_phys, &fadt_len) && fadt_len >= kAcpiFadtMinFlagsLen)
+    {
+        const void* mapped = AcpiMapTable(fadt_phys, fadt_len);
+        if (mapped != nullptr)
+        {
+            const bool pm1_evt_present = (Pm1aEventPort() != 0u) && (Pm1EventLen() >= 4u);
+            (void)AcpiDecodeFadtPowerFlags(static_cast<const u8*>(mapped), fadt_len, pm1_evt_present, out);
+        }
+    }
+
+    out->lid_method_present = HasNamespaceSuffix("._LID", /*allow_name=*/false);
+    out->thermal_zone_present = HasNamespaceSuffix("._TMP", /*allow_name=*/true);
+    out->battery_present = HasNamespaceSuffix("._BST", /*allow_name=*/false);
+    out->ac_adapter_present = HasNamespaceSuffix("._PSR", /*allow_name=*/false);
+
+    return out->fadt_valid || out->lid_method_present || out->thermal_zone_present || out->battery_present ||
+           out->ac_adapter_present;
+}
+
+bool AcpiIsS0ixCapable()
+{
+    AcpiPowerCapabilities caps{};
+    return AcpiQueryPowerCapabilities(&caps) && caps.fadt_valid && caps.s0ix_capable;
+}
+
+bool AcpiFixedPowerButtonReady()
+{
+    AcpiPowerCapabilities caps{};
+    return AcpiQueryPowerCapabilities(&caps) && caps.fadt_valid && caps.fixed_power_button_ready;
+}
+
+bool AcpiHasLidSwitch()
+{
+    AcpiPowerCapabilities caps{};
+    return AcpiQueryPowerCapabilities(&caps) && caps.lid_method_present;
 }
 
 bool AcpiBacklightLevels(u32* levels, u32 cap, u32* count)
@@ -262,19 +352,140 @@ bool AcpiBacklightSet(u32 level)
     return AmlEvaluate(path, &arg, 1, &r).has_value();
 }
 
+bool AcpiPowerInstallEcRouting(const AcpiPowerRouteCallbacks* callbacks)
+{
+    if (callbacks != nullptr)
+    {
+        g_power_route_callbacks = *callbacks;
+        g_power_has_custom_callbacks = true;
+    }
+    else
+    {
+        g_power_route_callbacks = AcpiPowerRouteCallbacks{};
+        g_power_has_custom_callbacks = false;
+    }
+    return AcpiEcRegisterEventHandler("acpi/power", EcQueryEventKind::Unknown, /*match_all=*/true,
+                                      &AcpiPowerEcEventTrampoline, nullptr);
+}
+
+bool AcpiPowerUninstallEcRouting()
+{
+    g_power_has_custom_callbacks = false;
+    g_power_route_callbacks = AcpiPowerRouteCallbacks{};
+    return AcpiEcUnregisterEventHandler("acpi/power");
+}
+
+AcpiPowerEventRoutingStats AcpiPowerGetRoutingStats()
+{
+    return g_power_routing_stats;
+}
+
+u32 AcpiPowerDrainEcWakeSources(u32 max_events, u8* out_last_query_code)
+{
+    u32 combined_mask = kAcpiPowerWakeNone;
+    u8 last_code = 0u;
+
+    auto consume_latched = [&]()
+    {
+        EcQueryEvent ev{};
+        if (AcpiEcConsumePendingWakeEvent(&ev))
+        {
+            const u32 mask = AcpiEcEventToWakeSourceMask(ev.kind);
+            if (mask != kAcpiPowerWakeNone)
+            {
+                combined_mask |= mask;
+                last_code = ev.query_code;
+            }
+        }
+    };
+
+    // First harvest any wake event already latched by an earlier EC drain.
+    consume_latched();
+
+    const u32 cap = (max_events == 0u) ? 1u : max_events;
+    if (AcpiEcPresent())
+    {
+        for (u32 i = 0u; i < cap; ++i)
+        {
+            if (!AcpiEcDispatchPendingQuery())
+            {
+                break;
+            }
+            consume_latched();
+        }
+    }
+
+    // Drain any queued/injected events in the EC router (one-by-one so every
+    // wake trigger in a burst contributes to `combined_mask`).
+    for (u32 i = 0u; i < cap; ++i)
+    {
+        if (AcpiEcDrainEventQueue(1u) == 0u)
+        {
+            break;
+        }
+        consume_latched();
+    }
+
+    if (out_last_query_code != nullptr)
+    {
+        *out_last_query_code = last_code;
+    }
+    return combined_mask;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void AcpiPowerResetRoutingForHostTest()
+{
+    (void)AcpiEcUnregisterEventHandler("acpi/power");
+    g_power_routing_stats = AcpiPowerEventRoutingStats{};
+    g_power_route_callbacks = AcpiPowerRouteCallbacks{};
+    g_power_has_custom_callbacks = false;
+}
+#endif
+
 void AcpiPowerSelfTest()
 {
-    // The decode path must run without faulting whether or not the
-    // firmware declares power devices. On QEMU all of these return
-    // false (no _BST/_PSR/_LID) and leave their outputs untouched.
+    // Verify pure _TMP deci-Kelvin and _BIX decode helpers deterministically.
+    i32 tmp_mc = 0;
+    if (!AcpiDeciKelvinToMilliC(3182ULL, &tmp_mc) || tmp_mc != 45000)
+        core::PanicWithValue("acpi/power", "selftest: _TMP deci-Kelvin decode mismatch", static_cast<u64>(tmp_mc));
+    if (AcpiDeciKelvinToMilliC(0ULL, &tmp_mc) || AcpiDeciKelvinToMilliC(0xFFFFFFFFULL, &tmp_mc))
+        core::PanicWithValue("acpi/power", "selftest: _TMP accepted sentinel value", 0);
+
+    const u64 bix_sample[9] = {0, 0, 50000, 45000, 1, 11400, 5000, 2000, 42};
+    AcpiBatteryInfoDecoded bix_info{};
+    if (!AcpiDecodeBatteryBix(bix_sample, 9u, &bix_info) || !bix_info.from_bix || bix_info.design_cap != 50000u ||
+        bix_info.last_full_cap != 45000u || bix_info.design_voltage_mv != 11400u || bix_info.cycle_count != 42u)
+    {
+        core::PanicWithValue("acpi/power", "selftest: _BIX decode mismatch", bix_info.design_cap);
+    }
+
+    // The live decode path must run without faulting whether or not the
+    // firmware declares power/thermal devices. On QEMU all of these return
+    // false (no _BST/_PSR/_LID/_TMP) and leave their outputs untouched.
     AcpiBatteryReading b{};
     const bool have_bat = AcpiReadBattery(&b);
     bool ac = false, lid = false;
     const bool have_ac = AcpiReadAcOnline(&ac);
     const bool have_lid = AcpiReadLid(&lid);
+    u32 tz_dk = 0;
+    const bool have_tz = AcpiReadThermalZoneDeciK(&tz_dk);
+    AcpiPowerCapabilities caps{};
+    (void)AcpiQueryPowerCapabilities(&caps);
 
     if (have_bat && b.percent != 255 && b.percent > 100)
         core::PanicWithValue("acpi/power", "selftest: battery percent out of range", b.percent);
+
+    // Verify EC _Qxx -> power-action routing deterministically.
+    AcpiPowerEventRoutingStats rt{};
+    if (AcpiPowerRouteEcEvent(EcQueryEvent{0x30u, EcQueryEventKind::BatteryThreshold, 1ULL, true}, &rt) !=
+            AcpiPowerActionKind::RefreshBattery ||
+        AcpiPowerRouteEcEvent(EcQueryEvent{0x11u, EcQueryEventKind::BrightnessUp, 2ULL, true}, &rt) !=
+            AcpiPowerActionKind::StepBrightnessUp ||
+        rt.battery_refreshes != 1ULL || rt.brightness_up != 1ULL || rt.total_routed != 2ULL)
+    {
+        core::PanicWithValue("acpi/power", "selftest: EC power routing mismatch", rt.total_routed);
+    }
 
     arch::SerialWrite("[acpi/power] selftest PASS (battery=");
     arch::SerialWrite(have_bat ? "read" : "absent");
@@ -282,6 +493,10 @@ void AcpiPowerSelfTest()
     arch::SerialWrite(have_ac ? "read" : "absent");
     arch::SerialWrite(" lid=");
     arch::SerialWrite(have_lid ? "read" : "absent");
+    arch::SerialWrite(" tz=");
+    arch::SerialWrite(have_tz ? "read" : "absent");
+    arch::SerialWrite(" s0ix=");
+    arch::SerialWrite(caps.s0ix_capable ? "yes" : "no");
     arch::SerialWrite(")\n");
     KLOG_INFO_V("acpi/power", "selftest PASS — battery readable?", have_bat ? 1 : 0);
 }

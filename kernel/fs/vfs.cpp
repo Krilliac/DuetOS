@@ -7,7 +7,13 @@
 #include "fs/tmpfs.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "net/nfs.h"
+#include "net/smb2.h"
+#include "fs/quota_bridge.h"
+#include "proc/credentials.h"
+#include "proc/process.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 #include "util/saturating.h"
 #include "util/compiler.h"
 
@@ -108,16 +114,12 @@ bool MountPrefixMatch(const char* path, u32 path_len, const char* mount_point, u
 // linear scan. The FAT32 path cache memoizes negatives for the
 // identical reason; this brings the ramfs layer to parity.
 //
-// CONTRACT — why negatives need no invalidation: the ramfs tree
-// *topology* (the set of child names reachable under any node) is
-// immutable for the kernel's lifetime. `RamfsInit` is a no-op and
-// `RamfsTeardown` only rewinds /proc · /sys snapshot file_size —
-// it never adds, removes, or renames a node. So a negative answer
-// for (parent, name) stays true forever and the cache needs no
-// generation counter. If a future slice makes the ramfs tree
-// mutable at runtime, it MUST flush this cache (add a generation
-// bump here and call it from the mutator) — a stale negative is a
-// correctness bug, not just a perf miss.
+// CONTRACT — cache coherence with mutable ramfs (`/scratch`):
+// `RamfsGeneration()` increments atomically on every `RamfsCreateFile`,
+// `RamfsUnlink`, or `RamfsTeardown`. Before every cache probe or insert
+// under `g_dentry_cache_lock`, we compare `g_dentry_cache_gen` against
+// `RamfsGeneration()` and flush the table when they diverge, so neither
+// stale positive nor stale negative entries can survive a topology change.
 //
 // Size: 128 slots × ~88 B = ~11 KiB. Single-bucket open
 // addressing — on collision the older entry is overwritten,
@@ -149,10 +151,24 @@ struct DentryCacheEntry
 // so concurrent lookups never observe torn (parent, child, neg_name) slots.
 constinit sync::SpinLock g_dentry_cache_lock = {};
 constinit DentryCacheEntry g_dentry_cache[kDentryCacheSize] = {};
+constinit u64 g_dentry_cache_gen = 0;
 // Lifetime cache stats — saturating per class BB. Reported by
 // inspect / shell; never used for modular arithmetic.
 constinit util::SatU64 g_dentry_cache_hits = 0;
 constinit util::SatU64 g_dentry_cache_misses = 0;
+
+void DentryCacheSyncGenLocked()
+{
+    const u64 cur_gen = RamfsGeneration();
+    if (g_dentry_cache_gen != cur_gen)
+    {
+        for (u32 i = 0; i < kDentryCacheSize; ++i)
+        {
+            g_dentry_cache[i] = DentryCacheEntry{};
+        }
+        g_dentry_cache_gen = cur_gen;
+    }
+}
 
 DUETOS_NO_SANITIZE_WRAP inline u32 DentryHash(const RamfsNode* parent, const char* name, u64 name_len)
 {
@@ -180,6 +196,7 @@ DentryProbe DentryCacheProbe(const RamfsNode* parent, const char* name, u64 name
 {
     const u32 hash = DentryHash(parent, name, name_len);
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
+    DentryCacheSyncGenLocked();
     const DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     DentryProbe verdict = DentryProbe::Miss;
     if (e.parent == parent && e.name_hash == hash)
@@ -214,6 +231,7 @@ void DentryCacheInsert(const RamfsNode* parent, const RamfsNode* child)
     const u64 name_len = CStrLen(child->name);
     const u32 hash = DentryHash(parent, child->name, name_len);
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
+    DentryCacheSyncGenLocked();
     DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     e.parent = parent;
     e.child = child;
@@ -229,6 +247,7 @@ void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 na
     }
     const u32 hash = DentryHash(parent, name, name_len);
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
+    DentryCacheSyncGenLocked();
     DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     e.parent = parent;
     e.child = nullptr; // negative marker
@@ -241,15 +260,20 @@ void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 na
     sync::SpinLockRelease(g_dentry_cache_lock, flags);
 }
 
-// Locate a child named [name, name+name_len) inside `dir`. Hits the
-// dentry cache first; falls through to an O(children) linear scan
-// on miss and seeds the cache with the result. Returns nullptr if
-// dir is null, not a directory, has no children, or no match.
+// Locate a child named [name, name+name_len) inside `dir`. Mutable `/scratch`
+// lookups bypass `g_dentry_cache` and execute under `g_ramfs_mut_lock` via
+// `RamfsFindWritableChild` (bounded to 32 slots), preventing SMP compaction
+// races and stale positive/negative cache poisoning. Immutable constinit
+// directories hit the dentry cache first, then fall through to linear scan.
 const RamfsNode* FindChild(const RamfsNode* dir, const char* name, u64 name_len)
 {
     if (!RamfsIsDir(dir) || dir->children == nullptr)
     {
         return nullptr;
+    }
+    if (dir == RamfsWritableDir())
+    {
+        return RamfsFindWritableChild(name, name_len);
     }
     const RamfsNode* hit = nullptr;
     switch (DentryCacheProbe(dir, name, name_len, &hit))
@@ -307,6 +331,10 @@ const RamfsNode* VfsLookup(const RamfsNode* root, const char* path, u64 path_max
             ++j;
         }
         const u64 component_len = j - i;
+        if (component_len > kVfsNameMax)
+        {
+            return nullptr;
+        }
 
         // "." — stay. ".." — REJECTED (would escape a jail; see
         // the header comment for rationale).
@@ -483,6 +511,119 @@ const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path
     return st.best;
 }
 
+namespace
+{
+
+constinit sync::SpinLock g_global_root_lock = {};
+constinit VfsNode g_global_root_override = {};
+constinit bool g_has_global_root_override = false;
+constinit bool g_global_root_allow_embedded_fallback = false;
+
+bool FsTypeForVfsBackend(VfsBackend b, FsType* out_ft)
+{
+    if (out_ft == nullptr)
+    {
+        return false;
+    }
+    switch (b)
+    {
+    case VfsBackend::Fat32:
+        *out_ft = FsType::Fat32;
+        return true;
+    case VfsBackend::DuetFs:
+        *out_ft = FsType::DuetFs;
+        return true;
+    case VfsBackend::RamVol:
+        *out_ft = FsType::RamVol;
+        return true;
+    case VfsBackend::Ext4:
+        *out_ft = FsType::Ext4;
+        return true;
+    case VfsBackend::Ntfs:
+        *out_ft = FsType::Ntfs;
+        return true;
+    case VfsBackend::Exfat:
+        *out_ft = FsType::Exfat;
+        return true;
+    case VfsBackend::Smb2:
+        *out_ft = FsType::Smb2;
+        return true;
+    case VfsBackend::Nfs3:
+        *out_ft = FsType::Nfs3;
+        return true;
+    case VfsBackend::Ramfs:
+    case VfsBackend::Invalid:
+    default:
+        return false;
+    }
+}
+
+bool FillTargetFromMount(const MountEntry* me, const char* sub, VfsBackendTarget* out_target)
+{
+    if (me == nullptr || sub == nullptr || out_target == nullptr)
+    {
+        return false;
+    }
+    *out_target = VfsBackendTarget{};
+    out_target->read_only = me->read_only;
+    out_target->custom_root = false;
+
+    switch (me->fs_type)
+    {
+    case FsType::Fat32:
+        out_target->backend = VfsBackend::Fat32;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::DuetFs:
+        out_target->backend = VfsBackend::DuetFs;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::RamVol:
+        out_target->backend = VfsBackend::RamVol;
+        out_target->handle = 0;
+        return VfsJoinSubtreePath(me->mount_point, sub, 4096u, out_target->backend_path,
+                                  sizeof(out_target->backend_path));
+    case FsType::Ext4:
+        out_target->backend = VfsBackend::Ext4;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Ntfs:
+        out_target->backend = VfsBackend::Ntfs;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Exfat:
+        if (me->block_handle == 0)
+        {
+            return false;
+        }
+        out_target->backend = VfsBackend::Exfat;
+        out_target->handle = me->block_handle - 1u;
+        out_target->read_only = true;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Smb2:
+        if (me->block_handle == net::smb2::kSmb2InvalidHandle)
+        {
+            return false;
+        }
+        out_target->backend = VfsBackend::Smb2;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Nfs3:
+        if (me->block_handle == net::nfs::kNfsInvalidHandle)
+        {
+            return false;
+        }
+        out_target->backend = VfsBackend::Nfs3;
+        out_target->handle = me->block_handle;
+        return VfsJoinSubtreePath("/", sub, 4096u, out_target->backend_path, sizeof(out_target->backend_path));
+    case FsType::Ramfs:
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
 // =====================================================
 // Generic VfsNode helpers + cross-mount resolver.
 // =====================================================
@@ -523,6 +664,14 @@ bool VfsNodeIsDir(const VfsNode& n)
     {
         return (n.exfat_entry.attributes & 0x10) != 0;
     }
+    if (n.backend == VfsBackend::Smb2)
+    {
+        return n.smb2_is_dir;
+    }
+    if (n.backend == VfsBackend::Nfs3)
+    {
+        return n.nfs_is_dir;
+    }
     return false;
 }
 
@@ -556,6 +705,14 @@ bool VfsNodeIsFile(const VfsNode& n)
     if (n.backend == VfsBackend::Exfat)
     {
         return (n.exfat_entry.attributes & 0x10) == 0;
+    }
+    if (n.backend == VfsBackend::Smb2)
+    {
+        return !n.smb2_is_dir;
+    }
+    if (n.backend == VfsBackend::Nfs3)
+    {
+        return !n.nfs_is_dir;
     }
     return false;
 }
@@ -591,7 +748,271 @@ u64 VfsNodeSize(const VfsNode& n)
     {
         return n.exfat_entry.size_bytes;
     }
+    if (n.backend == VfsBackend::Smb2)
+    {
+        return n.smb2_is_dir ? 0 : n.smb2_size_bytes;
+    }
+    if (n.backend == VfsBackend::Nfs3)
+    {
+        return n.nfs_is_dir ? 0 : n.nfs_size_bytes;
+    }
     return 0;
+}
+
+i32 VfsListDir(const VfsNode& dir_node, VfsDirEntry* out_entries, u32 max_entries)
+{
+    if (!VfsNodeIsValid(dir_node) || !VfsNodeIsDir(dir_node))
+    {
+        return -1;
+    }
+    if (max_entries > 0u && out_entries == nullptr)
+    {
+        return -1;
+    }
+    if (dir_node.backend == VfsBackend::Ramfs)
+    {
+        if (dir_node.ramfs == nullptr || dir_node.ramfs->children == nullptr)
+        {
+            return 0;
+        }
+        u32 written = 0u;
+        for (u32 i = 0; dir_node.ramfs->children[i] != nullptr && written < max_entries; ++i)
+        {
+            const RamfsNode* c = dir_node.ramfs->children[i];
+            VfsDirEntry& dst = out_entries[written++];
+            dst = VfsDirEntry{};
+            u32 k = 0u;
+            if (c->name != nullptr)
+            {
+                while (c->name[k] != '\0' && k < kVfsNameMax)
+                {
+                    dst.name[k] = c->name[k];
+                    ++k;
+                }
+            }
+            dst.name[k] = '\0';
+            dst.is_dir = RamfsIsDir(c);
+            dst.size_bytes = dst.is_dir ? 0u : c->file_size;
+        }
+        return static_cast<i32>(written);
+    }
+    if (dir_node.backend == VfsBackend::Smb2)
+    {
+        if (dir_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        const char* subpath = dir_node.backend_path;
+        struct Smb2CollectCtx
+        {
+            VfsDirEntry* out;
+            u32 cap;
+            u32 count;
+        };
+        Smb2CollectCtx ctx{out_entries, max_entries, 0u};
+        auto cb = [](const net::smb2::Smb2DirEntry& e, void* cookie) -> bool
+        {
+            auto* c = static_cast<Smb2CollectCtx*>(cookie);
+            if (c->count >= c->cap)
+            {
+                return false;
+            }
+            VfsDirEntry& dst = c->out[c->count++];
+            dst = VfsDirEntry{};
+            u32 k = 0u;
+            while (e.name[k] != '\0' && k < kVfsNameMax)
+            {
+                dst.name[k] = e.name[k];
+                ++k;
+            }
+            dst.name[k] = '\0';
+            dst.size_bytes = e.size_bytes;
+            dst.is_dir = e.is_dir;
+            return c->count < c->cap;
+        };
+        const i32 rc = net::smb2::Smb2ListDirStream(dir_node.smb2_mount_handle, subpath, cb, &ctx);
+        return (rc < 0) ? -1 : static_cast<i32>(ctx.count);
+    }
+    if (dir_node.backend == VfsBackend::Nfs3)
+    {
+        if (dir_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        const char* subpath = dir_node.backend_path;
+        struct NfsCollectCtx
+        {
+            VfsDirEntry* out;
+            u32 cap;
+            u32 count;
+        };
+        NfsCollectCtx ctx{out_entries, max_entries, 0u};
+        auto cb = [](const net::nfs::NfsDirEntry& e, void* cookie) -> bool
+        {
+            auto* c = static_cast<NfsCollectCtx*>(cookie);
+            if (c->count >= c->cap)
+            {
+                return false;
+            }
+            VfsDirEntry& dst = c->out[c->count++];
+            dst = VfsDirEntry{};
+            u32 k = 0u;
+            while (e.name[k] != '\0' && k < kVfsNameMax)
+            {
+                dst.name[k] = e.name[k];
+                ++k;
+            }
+            dst.name[k] = '\0';
+            dst.size_bytes = e.size_bytes;
+            dst.is_dir = e.is_dir;
+            return c->count < c->cap;
+        };
+        const i32 rc = net::nfs::NfsListDirStream(dir_node.nfs_mount_handle, subpath, cb, &ctx);
+        return (rc < 0) ? -1 : static_cast<i32>(ctx.count);
+    }
+    return -1;
+}
+
+i32 VfsListDir(const RamfsNode* root, const char* path, u64 path_max, VfsDirEntry* out_entries, u32 max_entries)
+{
+    const VfsNode node = VfsResolve(root, path, path_max);
+    return VfsListDir(node, out_entries, max_entries);
+}
+
+i64 VfsReadNode(const VfsNode& file_node, u64 offset, u8* out_buf, usize max_bytes)
+{
+    if (!VfsNodeIsValid(file_node) || !VfsNodeIsFile(file_node))
+    {
+        return -1;
+    }
+    if (max_bytes > 0u && out_buf == nullptr)
+    {
+        return -1;
+    }
+    if (file_node.backend == VfsBackend::Ramfs)
+    {
+        if (file_node.ramfs == nullptr)
+        {
+            return -1;
+        }
+        if (offset >= file_node.ramfs->file_size)
+        {
+            return 0;
+        }
+        const u64 avail = file_node.ramfs->file_size - offset;
+        const usize take = (max_bytes < avail) ? max_bytes : static_cast<usize>(avail);
+        if (take > 0u && file_node.ramfs->file_bytes == nullptr)
+        {
+            return -1;
+        }
+        for (usize i = 0; i < take; ++i)
+        {
+            out_buf[i] = file_node.ramfs->file_bytes[offset + i];
+        }
+        return static_cast<i64>(take);
+    }
+    if (file_node.backend == VfsBackend::Smb2)
+    {
+        if (file_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        return net::smb2::Smb2ReadFile(file_node.smb2_mount_handle, file_node.backend_path, offset, out_buf, max_bytes);
+    }
+    if (file_node.backend == VfsBackend::Nfs3)
+    {
+        if (file_node.backend_path[0] != '/')
+        {
+            return -1;
+        }
+        return net::nfs::NfsReadFile(file_node.nfs_mount_handle, file_node.backend_path, offset, out_buf, max_bytes);
+    }
+    return -1;
+}
+
+i64 VfsWriteNode(const VfsNode& file_node, u64 offset, const u8* data, usize len)
+{
+    if (!VfsNodeIsValid(file_node) || !VfsNodeIsFile(file_node))
+    {
+        return -1;
+    }
+    if (len > 0u && data == nullptr)
+    {
+        return -1;
+    }
+    const u64 ulen = static_cast<u64>(len);
+    if (ulen > (~0ULL - offset))
+    {
+        return -1;
+    }
+    u32 backend_handle = 0u;
+    if (file_node.backend == VfsBackend::Smb2)
+    {
+        if (file_node.backend_path[0] != '/' || file_node.smb2_read_only)
+        {
+            return -1;
+        }
+        backend_handle = file_node.smb2_mount_handle;
+    }
+    else if (file_node.backend == VfsBackend::Nfs3)
+    {
+        if (file_node.backend_path[0] != '/' || file_node.nfs_read_only)
+        {
+            return -1;
+        }
+        backend_handle = file_node.nfs_mount_handle;
+    }
+    else
+    {
+        return -1;
+    }
+
+    const u64 write_end = offset + ulen;
+    u32 q_bs = 0u;
+    bool q_enforced = false;
+    const u32 q_vol = quota::QuotaBridgeLookupVolumeId(file_node.backend, backend_handle, &q_bs, &q_enforced);
+    quota::QuotaReservation q_res{};
+    u64 old_sz = 0u;
+    u64 now_tick = 0u;
+    if (q_vol != quota::kQuotaInvalidVolumeId && q_enforced)
+    {
+        u32 uid = 0u;
+        if (const auto* proc = core::CurrentProcess(); proc != nullptr)
+        {
+            core::CredentialSnapshot cred{};
+            if (core::CredentialInspectExact(proc->credentials, &cred))
+            {
+                uid = cred.security.fs_uid;
+            }
+        }
+        now_tick = time::TickCount();
+        old_sz = VfsNodeSize(file_node);
+        const u64 end_sz = (write_end > old_sz) ? write_end : old_sz;
+        const auto qst = quota::QuotaPreWrite(q_vol, uid, old_sz, end_sz, q_bs, now_tick, &q_res);
+        if (qst != quota::QuotaStatus::Ok)
+        {
+            return quota::QuotaMapStatusToErr(qst);
+        }
+    }
+
+    const i64 rc =
+        (file_node.backend == VfsBackend::Smb2)
+            ? net::smb2::Smb2WriteFile(file_node.smb2_mount_handle, file_node.backend_path, offset, data, len, false)
+            : net::nfs::NfsWriteFile(file_node.nfs_mount_handle, file_node.backend_path, offset, data, len, false);
+    if (q_res.active)
+    {
+        if (rc < 0)
+        {
+            (void)quota::QuotaAbortWrite(&q_res);
+        }
+        else
+        {
+            const u64 actual_end = offset + static_cast<u64>(rc);
+            const u64 final_size = (actual_end > old_sz) ? actual_end : old_sz;
+            (void)quota::QuotaCommitWrite(&q_res, final_size, old_sz, q_bs, now_tick);
+        }
+    }
+    return rc;
 }
 
 VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
@@ -647,6 +1068,7 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
                         for (u32 i = 0; i <= w; ++i)
                         {
                             out.ramvol_path[i] = abspath[i];
+                            out.backend_path[i] = abspath[i];
                         }
                         return out;
                     }
@@ -659,6 +1081,14 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
             {
                 if (ops->lookup(me->block_handle, sub, &out))
                 {
+                    if (me->fs_type == FsType::Smb2 && out.backend == VfsBackend::Smb2)
+                    {
+                        out.smb2_read_only = out.smb2_read_only || me->read_only;
+                    }
+                    else if (me->fs_type == FsType::Nfs3 && out.backend == VfsBackend::Nfs3)
+                    {
+                        out.nfs_read_only = out.nfs_read_only || me->read_only;
+                    }
                     return out;
                 }
             }
@@ -670,6 +1100,28 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
         }
     }
 
+    // Global root pivot override (e.g. DuetFS root-boot): applies ONLY to
+    // the trusted global namespace (`RamfsTrustedRoot()`). Sandboxed and custom
+    // ramfs roots stay strictly confined to their own ramfs tree.
+    if (root == RamfsTrustedRoot())
+    {
+        VfsNode pivoted_root{};
+        bool allow_fallback = false;
+        if (VfsGetGlobalRootOverride(&pivoted_root, &allow_fallback))
+        {
+            VfsNode pivoted = VfsResolveFromNode(pivoted_root, path, path_max);
+            if (VfsNodeIsValid(pivoted))
+            {
+                return pivoted;
+            }
+            if (!(allow_fallback && VfsIsEmbeddedFallbackPath(path, path_max)))
+            {
+                out.backend = VfsBackend::Invalid;
+                return out;
+            }
+        }
+    }
+
     // Ramfs fall-through: the explicit `root` arg is authoritative.
     const RamfsNode* n = VfsLookup(root, path, path_max);
     if (n == nullptr)
@@ -678,7 +1130,407 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
     }
     out.backend = VfsBackend::Ramfs;
     out.ramfs = n;
+    (void)VfsJoinSubtreePath("/", path, path_max, out.backend_path, sizeof(out.backend_path));
     return out;
+}
+
+VfsNode VfsResolveFromNode(const VfsNode& root_node, const char* path, u64 path_max)
+{
+    VfsNode out{};
+    out.backend = VfsBackend::Invalid;
+    if (!VfsNodeIsValid(root_node) || !VfsNodeIsDir(root_node))
+    {
+        return out;
+    }
+    if (path == nullptr || path_max == 0 || VfsPathHasTraversal(path, path_max) ||
+        !VfsPathComponentsWithinMax(path, path_max))
+    {
+        return out;
+    }
+
+    if (root_node.backend == VfsBackend::Ramfs)
+    {
+        if (root_node.ramfs == nullptr)
+        {
+            return out;
+        }
+        // Only the trusted boot root consults the global mount table / pivot;
+        // every other ramfs root (sandbox or custom subdir) stays strictly inside
+        // its own ramfs subtree without traversing global mounts.
+        if (root_node.ramfs == RamfsTrustedRoot())
+        {
+            return VfsResolve(root_node.ramfs, path, path_max);
+        }
+        const RamfsNode* n = VfsLookup(root_node.ramfs, path, path_max);
+        if (n == nullptr)
+        {
+            return out;
+        }
+        out.backend = VfsBackend::Ramfs;
+        out.ramfs = n;
+        (void)VfsJoinSubtreePath("/", path, path_max, out.backend_path, sizeof(out.backend_path));
+        return out;
+    }
+
+    FsType ft = FsType::Ramfs;
+    if (!FsTypeForVfsBackend(root_node.backend, &ft))
+    {
+        return out;
+    }
+    const VfsBackendOps* ops = VfsBackendForFsType(ft);
+    if (ops == nullptr || ops->lookup_from_node == nullptr)
+    {
+        return out;
+    }
+    if (ops->lookup_from_node(&root_node, path, path_max, &out))
+    {
+        return out;
+    }
+    out.backend = VfsBackend::Invalid;
+    return out;
+}
+
+bool VfsRootForProcess(const core::Process* proc, VfsNode* out_node, const RamfsNode** out_ramfs)
+{
+    return core::ProcessSnapshotVfsRoot(proc, out_node, nullptr, out_ramfs);
+}
+
+VfsNode VfsResolveForProcess(const core::Process* proc, const char* path, u64 path_max)
+{
+    VfsNode out{};
+    out.backend = VfsBackend::Invalid;
+    if (proc == nullptr || path == nullptr || path_max == 0)
+    {
+        return out;
+    }
+    VfsNode root_node{};
+    bool has_custom = false;
+    const RamfsNode* ramfs_root = nullptr;
+    if (!core::ProcessSnapshotVfsRoot(proc, &root_node, &has_custom, &ramfs_root))
+    {
+        return out;
+    }
+    if (has_custom)
+    {
+        return VfsResolveFromNode(root_node, path, path_max);
+    }
+    return VfsResolve(ramfs_root, path, path_max);
+}
+
+bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max, VfsBackendTarget* out_target)
+{
+    if (out_target == nullptr || path == nullptr || path_max == 0)
+    {
+        return false;
+    }
+    *out_target = VfsBackendTarget{};
+    if (!VfsNodeIsValid(root_node) || !VfsNodeIsDir(root_node))
+    {
+        return false;
+    }
+    if (VfsPathHasTraversal(path, path_max) || !VfsPathComponentsWithinMax(path, path_max))
+    {
+        return false;
+    }
+
+    if (root_node.backend == VfsBackend::Ramfs)
+    {
+        if (root_node.ramfs == nullptr)
+        {
+            return false;
+        }
+        if (root_node.ramfs == RamfsTrustedRoot())
+        {
+            if (path[0] == '/')
+            {
+                const char* sub = nullptr;
+                const MountEntry* me = VfsMountResolveVisible(root_node.ramfs, path, path_max, &sub);
+                if (me != nullptr && sub != nullptr)
+                {
+                    return FillTargetFromMount(me, sub, out_target);
+                }
+            }
+            VfsNode pivoted_root{};
+            if (VfsGetGlobalRootOverride(&pivoted_root, nullptr))
+            {
+                if (!VfsMapPathFromNode(pivoted_root, path, path_max, out_target))
+                {
+                    return false;
+                }
+                out_target->custom_root = false;
+                return true;
+            }
+        }
+        out_target->backend = VfsBackend::Ramfs;
+        out_target->handle = 0;
+        out_target->read_only = true;
+        out_target->custom_root = (root_node.ramfs != RamfsTrustedRoot());
+        return VfsJoinSubtreePath("/", path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+
+    out_target->backend = root_node.backend;
+    out_target->custom_root = true;
+
+    if (root_node.backend == VfsBackend::RamVol)
+    {
+        if (root_node.ramvol_path[0] != '/')
+        {
+            return false;
+        }
+        out_target->handle = 0;
+        out_target->read_only = false;
+        return VfsJoinSubtreePath(root_node.ramvol_path, path, path_max, out_target->backend_path,
+                                  sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Fat32)
+    {
+        const fat32::Volume* vol = fat32::Fat32Volume(root_node.fat32_volume_idx);
+        if (vol == nullptr)
+        {
+            return false;
+        }
+        const char* base = (root_node.backend_path[0] == '/')
+                               ? root_node.backend_path
+                               : ((root_node.fat32_entry.first_cluster == vol->root_cluster) ? "/" : nullptr);
+        if (base == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.fat32_volume_idx;
+        out_target->read_only = fat32::Fat32VolumeIsReadOnly(vol);
+        return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::DuetFs)
+    {
+        const char* base = (root_node.backend_path[0] == '/')
+                               ? root_node.backend_path
+                               : ((root_node.duetfs_node_id == duetfs::kRootNodeId) ? "/" : nullptr);
+        if (base == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.duetfs_block_handle;
+        out_target->read_only = false;
+        return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Exfat)
+    {
+        const exfat::Volume* vol = exfat::ExfatVolumeByIndex(root_node.exfat_volume_idx);
+        if (vol == nullptr)
+        {
+            return false;
+        }
+        const char* base = (root_node.backend_path[0] == '/')
+                               ? root_node.backend_path
+                               : ((root_node.exfat_entry.first_cluster == vol->first_cluster_of_root) ? "/" : nullptr);
+        if (base == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.exfat_volume_idx;
+        out_target->read_only = true;
+        return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Ext4)
+    {
+        constexpr u32 kExt4RootInode = 2u;
+        const char* base = (root_node.backend_path[0] == '/')
+                               ? root_node.backend_path
+                               : ((root_node.ext4_inode == kExt4RootInode) ? "/" : nullptr);
+        if (base == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.ext4_block_handle;
+        out_target->read_only = true;
+        return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Ntfs)
+    {
+        constexpr u64 kNtfsRootMftRef = 5ull;
+        const char* base = (root_node.backend_path[0] == '/')
+                               ? root_node.backend_path
+                               : ((root_node.ntfs_mft_reference == kNtfsRootMftRef) ? "/" : nullptr);
+        if (base == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.ntfs_block_handle;
+        out_target->read_only = false;
+        return VfsJoinSubtreePath(base, path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Smb2)
+    {
+        if (root_node.backend_path[0] != '/')
+        {
+            return false;
+        }
+        const net::smb2::Smb2MountInfo* m = net::smb2::Smb2GetMount(root_node.smb2_mount_handle);
+        if (m == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.smb2_mount_handle;
+        out_target->read_only = root_node.smb2_read_only || m->read_only;
+        return VfsJoinSubtreePath(root_node.backend_path, path, path_max, out_target->backend_path,
+                                  sizeof(out_target->backend_path));
+    }
+    if (root_node.backend == VfsBackend::Nfs3)
+    {
+        if (root_node.backend_path[0] != '/')
+        {
+            return false;
+        }
+        const net::nfs::NfsMountInfo* m = net::nfs::NfsGetMount(root_node.nfs_mount_handle);
+        if (m == nullptr)
+        {
+            return false;
+        }
+        out_target->handle = root_node.nfs_mount_handle;
+        out_target->read_only = root_node.nfs_read_only || m->read_only;
+        return VfsJoinSubtreePath(root_node.backend_path, path, path_max, out_target->backend_path,
+                                  sizeof(out_target->backend_path));
+    }
+    return false;
+}
+
+bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target)
+{
+    if (proc == nullptr || path == nullptr || path_max == 0 || out_target == nullptr)
+    {
+        return false;
+    }
+    *out_target = VfsBackendTarget{};
+    if (VfsPathHasTraversal(path, path_max) || !VfsPathComponentsWithinMax(path, path_max))
+    {
+        return false;
+    }
+    VfsNode root_node{};
+    bool has_custom = false;
+    const RamfsNode* ramfs_root = nullptr;
+    if (!core::ProcessSnapshotVfsRoot(proc, &root_node, &has_custom, &ramfs_root))
+    {
+        return false;
+    }
+    if (has_custom)
+    {
+        if (!VfsMapPathFromNode(root_node, path, path_max, out_target))
+        {
+            return false;
+        }
+        if (!(root_node.backend == VfsBackend::Ramfs && root_node.ramfs == RamfsTrustedRoot()))
+        {
+            out_target->custom_root = true;
+        }
+        return true;
+    }
+
+    // Legacy ramfs-rooted process: check visible global mounts first.
+    if (path[0] == '/')
+    {
+        const char* sub = nullptr;
+        const MountEntry* me = VfsMountResolveVisible(ramfs_root, path, path_max, &sub);
+        if (me != nullptr && sub != nullptr)
+        {
+            return FillTargetFromMount(me, sub, out_target);
+        }
+    }
+
+    // Global root pivot override applies only to RamfsTrustedRoot().
+    if (ramfs_root == RamfsTrustedRoot())
+    {
+        VfsNode pivoted_root{};
+        if (VfsGetGlobalRootOverride(&pivoted_root, nullptr))
+        {
+            if (!VfsMapPathFromNode(pivoted_root, path, path_max, out_target))
+            {
+                return false;
+            }
+            out_target->custom_root = false;
+            return true;
+        }
+    }
+
+    out_target->backend = VfsBackend::Ramfs;
+    out_target->handle = 0;
+    out_target->read_only = true;
+    out_target->custom_root = false;
+    return VfsJoinSubtreePath("/", path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+}
+
+bool VfsPivotGlobalRoot(const VfsNode& new_root, bool allow_embedded_fallback)
+{
+    // Validate outside g_global_root_lock (VfsNodeIsDir on RamVol acquires its own lock).
+    if (!VfsNodeIsValid(new_root) || !VfsNodeIsDir(new_root))
+    {
+        return false;
+    }
+    if (new_root.backend == VfsBackend::Ramfs && new_root.ramfs == RamfsSandboxRoot())
+    {
+        return false;
+    }
+    if (new_root.backend == VfsBackend::Ramfs && new_root.ramfs == RamfsTrustedRoot())
+    {
+        VfsResetGlobalRoot();
+        return true;
+    }
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_global_root_lock);
+    g_global_root_override = new_root;
+    g_has_global_root_override = true;
+    g_global_root_allow_embedded_fallback = allow_embedded_fallback;
+    sync::SpinLockRelease(g_global_root_lock, flags);
+
+    KLOG_INFO_V("fs/vfs", "global root pivoted to backend", static_cast<u64>(new_root.backend));
+    return true;
+}
+
+void VfsResetGlobalRoot()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_global_root_lock);
+    g_global_root_override = VfsNode{};
+    g_has_global_root_override = false;
+    g_global_root_allow_embedded_fallback = false;
+    sync::SpinLockRelease(g_global_root_lock, flags);
+}
+
+bool VfsHasGlobalRootOverride()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_global_root_lock);
+    const bool active = g_has_global_root_override && VfsNodeIsValid(g_global_root_override);
+    sync::SpinLockRelease(g_global_root_lock, flags);
+    return active;
+}
+
+bool VfsGetGlobalRootOverride(VfsNode* out_root, bool* out_allow_embedded_fallback)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_global_root_lock);
+    const bool active = g_has_global_root_override && VfsNodeIsValid(g_global_root_override);
+    const VfsNode snap = g_global_root_override;
+    const bool fallback = g_global_root_allow_embedded_fallback;
+    sync::SpinLockRelease(g_global_root_lock, flags);
+
+    if (!active)
+    {
+        if (out_root != nullptr)
+        {
+            *out_root = VfsNode{};
+        }
+        if (out_allow_embedded_fallback != nullptr)
+        {
+            *out_allow_embedded_fallback = false;
+        }
+        return false;
+    }
+    if (out_root != nullptr)
+    {
+        *out_root = snap;
+    }
+    if (out_allow_embedded_fallback != nullptr)
+    {
+        *out_allow_embedded_fallback = fallback;
+    }
+    return true;
 }
 
 bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, const char* raw_path,
@@ -698,7 +1550,8 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
         max_depth = 8;
     }
 
-    char cur[256];
+    constexpr u32 kSymlinkPathBuf = 512;
+    char cur[kSymlinkPathBuf];
     if (!VfsCanonicalizePath(cwd, raw_path, cur, sizeof(cur)))
     {
         return false;
@@ -707,9 +1560,50 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
     auto probe_symlink = [&](const char* candidate, char* target_out, u64 target_cap) -> bool
     {
         const char* sub = nullptr;
-        const MountEntry* me = VfsMountResolveVisible(root, candidate, 256, &sub);
+        const MountEntry* me = VfsMountResolveVisible(root, candidate, kSymlinkPathBuf, &sub);
         if (me == nullptr || sub == nullptr)
         {
+            if (root == RamfsTrustedRoot())
+            {
+                VfsNode pivoted_root{};
+                if (VfsGetGlobalRootOverride(&pivoted_root, nullptr))
+                {
+                    VfsBackendTarget mapped{};
+                    if (!VfsMapPathFromNode(pivoted_root, candidate, kSymlinkPathBuf, &mapped))
+                    {
+                        return false;
+                    }
+                    if (mapped.backend == VfsBackend::RamVol)
+                    {
+                        return RamVolReadlink(mapped.backend_path, target_out, target_cap) >= 0;
+                    }
+                    if (mapped.backend == VfsBackend::DuetFs)
+                    {
+                        const VfsNode node = VfsResolveFromNode(pivoted_root, candidate, kSymlinkPathBuf);
+                        if (node.backend != VfsBackend::DuetFs || node.duetfs_kind != duetfs::kKindSymlink)
+                        {
+                            return false;
+                        }
+                        const auto dev = duetfs::DeviceForMountHandle(node.duetfs_block_handle);
+                        if (dev.read == nullptr)
+                        {
+                            return false;
+                        }
+                        usize copied = 0;
+                        if (duetfs_readlink(&dev, node.duetfs_node_id, target_out, target_cap - 1, &copied) !=
+                            duetfs::kStatusOk)
+                        {
+                            return false;
+                        }
+                        if (copied >= target_cap)
+                        {
+                            copied = target_cap - 1;
+                        }
+                        target_out[copied] = '\0';
+                        return true;
+                    }
+                }
+            }
             return false;
         }
         if (me->fs_type == FsType::RamVol)
@@ -724,7 +1618,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 return false;
             }
             u64 sub_len = 0;
-            while (sub[sub_len] != '\0' && sub_len < 256)
+            while (sub[sub_len] != '\0' && sub_len < kSymlinkPathBuf)
             {
                 ++sub_len;
             }
@@ -774,14 +1668,18 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
             {
                 break;
             }
-            char prefix[256];
+            if (pos >= kSymlinkPathBuf)
+            {
+                return false;
+            }
+            char prefix[kSymlinkPathBuf];
             for (u64 k = 0; k < pos; ++k)
             {
                 prefix[k] = cur[k];
             }
             prefix[pos] = '\0';
 
-            char target[256];
+            char target[kSymlinkPathBuf];
             if (probe_symlink(prefix, target, sizeof(target)))
             {
                 if (hops >= max_depth)
@@ -795,7 +1693,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 ++hops;
 
                 // Determine parent directory of `prefix` for relative symlink targets.
-                char parent[256];
+                char parent[kSymlinkPathBuf];
                 u64 last_slash = 0;
                 for (u64 k = 0; k < pos; ++k)
                 {
@@ -819,7 +1717,7 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 }
 
                 // Combine target + remaining suffix of `cur`.
-                char combined[512];
+                char combined[kSymlinkPathBuf];
                 u64 ci = 0;
                 for (u64 k = 0; target[k] != '\0' && ci + 1 < sizeof(combined); ++k)
                 {
@@ -835,7 +1733,200 @@ bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, con
                 }
                 combined[ci] = '\0';
 
-                char next[256];
+                char next[kSymlinkPathBuf];
+                if (!VfsCanonicalizePath((target[0] == '/') ? "/" : parent, combined, next, sizeof(next)))
+                {
+                    return false;
+                }
+                u64 ni = 0;
+                while (next[ni] != '\0' && ni + 1 < sizeof(cur))
+                {
+                    cur[ni] = next[ni];
+                    ++ni;
+                }
+                cur[ni] = '\0';
+                expanded = true;
+                break;
+            }
+            if (pos < cur_len && cur[pos] == '/')
+            {
+                ++pos;
+            }
+        }
+        if (!expanded)
+        {
+            break;
+        }
+    }
+
+    u64 final_len = 0;
+    while (cur[final_len] != '\0')
+    {
+        ++final_len;
+    }
+    if (final_len + 1 > resolved_path_cap)
+    {
+        return false;
+    }
+    for (u64 i = 0; i <= final_len; ++i)
+    {
+        resolved_path_out[i] = cur[i];
+    }
+    return true;
+}
+
+bool VfsResolvePathFollowingSymlinksForProcess(const core::Process* proc, const char* cwd, const char* raw_path,
+                                               char* resolved_path_out, u64 resolved_path_cap, bool follow_final,
+                                               u32 max_depth, bool* out_loop)
+{
+    if (out_loop != nullptr)
+    {
+        *out_loop = false;
+    }
+    if (proc == nullptr || raw_path == nullptr || resolved_path_out == nullptr || resolved_path_cap < 2)
+    {
+        return false;
+    }
+    if (!core::ProcessHasCustomVfsRoot(proc) && !VfsHasGlobalRootOverride())
+    {
+        return VfsResolvePathFollowingSymlinks(proc->root, cwd, raw_path, resolved_path_out, resolved_path_cap,
+                                               follow_final, max_depth, out_loop);
+    }
+    if (max_depth == 0 || max_depth > 8)
+    {
+        max_depth = 8;
+    }
+
+    constexpr u32 kSymlinkPathBuf = 512;
+    char cur[kSymlinkPathBuf];
+    if (!VfsCanonicalizePath(cwd, raw_path, cur, sizeof(cur)))
+    {
+        return false;
+    }
+
+    auto probe_symlink = [&](const char* candidate, char* target_out, u64 target_cap) -> bool
+    {
+        VfsBackendTarget mapped{};
+        if (!VfsMapPathForProcess(proc, candidate, kSymlinkPathBuf, &mapped))
+        {
+            return false;
+        }
+        if (mapped.backend == VfsBackend::RamVol)
+        {
+            return RamVolReadlink(mapped.backend_path, target_out, target_cap) >= 0;
+        }
+        if (mapped.backend == VfsBackend::DuetFs)
+        {
+            const VfsNode node = VfsResolveForProcess(proc, candidate, kSymlinkPathBuf);
+            if (node.backend != VfsBackend::DuetFs || node.duetfs_kind != duetfs::kKindSymlink)
+            {
+                return false;
+            }
+            const auto dev = duetfs::DeviceForMountHandle(node.duetfs_block_handle);
+            if (dev.read == nullptr)
+            {
+                return false;
+            }
+            usize copied = 0;
+            if (duetfs_readlink(&dev, node.duetfs_node_id, target_out, target_cap - 1, &copied) != duetfs::kStatusOk)
+            {
+                return false;
+            }
+            if (copied >= target_cap)
+            {
+                copied = target_cap - 1;
+            }
+            target_out[copied] = '\0';
+            return true;
+        }
+        return false;
+    };
+
+    u32 hops = 0;
+    while (true)
+    {
+        bool expanded = false;
+        u64 cur_len = 0;
+        while (cur[cur_len] != '\0' && cur_len < sizeof(cur))
+        {
+            ++cur_len;
+        }
+        u64 pos = 1;
+        while (pos < cur_len)
+        {
+            while (pos < cur_len && cur[pos] != '/')
+            {
+                ++pos;
+            }
+            const bool is_final = (pos == cur_len);
+            if (is_final && !follow_final)
+            {
+                break;
+            }
+            if (pos >= kSymlinkPathBuf)
+            {
+                return false;
+            }
+            char prefix[kSymlinkPathBuf];
+            for (u64 k = 0; k < pos; ++k)
+            {
+                prefix[k] = cur[k];
+            }
+            prefix[pos] = '\0';
+
+            char target[kSymlinkPathBuf];
+            if (probe_symlink(prefix, target, sizeof(target)))
+            {
+                if (hops >= max_depth)
+                {
+                    if (out_loop != nullptr)
+                    {
+                        *out_loop = true;
+                    }
+                    return false;
+                }
+                ++hops;
+
+                char parent[kSymlinkPathBuf];
+                u64 last_slash = 0;
+                for (u64 k = 0; k < pos; ++k)
+                {
+                    if (prefix[k] == '/')
+                    {
+                        last_slash = k;
+                    }
+                }
+                if (last_slash == 0)
+                {
+                    parent[0] = '/';
+                    parent[1] = '\0';
+                }
+                else
+                {
+                    for (u64 k = 0; k < last_slash; ++k)
+                    {
+                        parent[k] = prefix[k];
+                    }
+                    parent[last_slash] = '\0';
+                }
+
+                char combined[kSymlinkPathBuf];
+                u64 ci = 0;
+                for (u64 k = 0; target[k] != '\0' && ci + 1 < sizeof(combined); ++k)
+                {
+                    combined[ci++] = target[k];
+                }
+                for (u64 k = pos; k < cur_len && ci + 1 < sizeof(combined); ++k)
+                {
+                    combined[ci++] = cur[k];
+                }
+                if (ci + 1 >= sizeof(combined))
+                {
+                    return false;
+                }
+                combined[ci] = '\0';
+
+                char next[kSymlinkPathBuf];
                 if (!VfsCanonicalizePath((target[0] == '/') ? "/" : parent, combined, next, sizeof(next)))
                 {
                     return false;
@@ -1061,6 +2152,38 @@ void VfsSelfTest()
         Expect(VfsNodeIsDir(lock), "/run/lock is a directory");
         VfsNode miss = VfsResolve(trusted, "/run/definitely-absent", 64);
         Expect(!VfsNodeIsValid(miss), "VfsResolve /run miss returns invalid (no ramfs pierce-through)");
+
+        // Stage 6 subtree root confinement on RamVol (/run/lock):
+        // "/" resolves to /run/lock; ".." rejected; global /etc and /run cannot escape.
+        VfsNode sub_self = VfsResolveFromNode(lock, "/", 64);
+        Expect(VfsNodeIsValid(sub_self) && sub_self.backend == VfsBackend::RamVol,
+               "VfsResolveFromNode RamVol / resolves to jail root");
+        VfsNode sub_esc = VfsResolveFromNode(lock, "/../lock", 64);
+        Expect(!VfsNodeIsValid(sub_esc), "VfsResolveFromNode rejects .. escape");
+        VfsNode sub_etc = VfsResolveFromNode(lock, "/etc/version", 64);
+        Expect(!VfsNodeIsValid(sub_etc), "VfsResolveFromNode custom root does not see global /etc");
+
+        // Stage 6 global root pivot round-trip (strict mode + clean restore).
+        VfsNode invalid_node{};
+        Expect(!VfsPivotGlobalRoot(invalid_node), "VfsPivotGlobalRoot rejects invalid node");
+        Expect(!VfsPivotGlobalRoot(VfsNodeFromRamfs(version)), "VfsPivotGlobalRoot rejects regular file");
+        Expect(!VfsHasGlobalRootOverride(), "VfsHasGlobalRootOverride false before pivot");
+        Expect(VfsPivotGlobalRoot(run, false), "VfsPivotGlobalRoot accepts RamVol dir");
+        Expect(VfsHasGlobalRootOverride(), "VfsHasGlobalRootOverride true after pivot");
+        VfsNode piv_lock = VfsResolve(trusted, "/lock", 64);
+        Expect(VfsNodeIsValid(piv_lock) && piv_lock.backend == VfsBackend::RamVol,
+               "pivoted global root resolves /lock on /run");
+        VfsNode piv_miss = VfsResolve(trusted, "/etc/version", 64);
+        Expect(!VfsNodeIsValid(piv_miss), "strict global pivot blocks ramfs /etc/version pierce-through");
+        // Sandbox root MUST stay unaffected by global root pivot.
+        VfsNode sb_wel = VfsResolve(sandbox, "/welcome.txt", 64);
+        Expect(VfsNodeIsValid(sb_wel) && sb_wel.backend == VfsBackend::Ramfs,
+               "sandbox root unaffected by global root pivot");
+        VfsResetGlobalRoot();
+        Expect(!VfsHasGlobalRootOverride(), "VfsResetGlobalRoot clears override");
+        VfsNode restored = VfsResolve(trusted, "/etc/version", 64);
+        Expect(VfsNodeIsValid(restored) && restored.backend == VfsBackend::Ramfs,
+               "restored global root resolves /etc/version");
     }
 
     arch::SerialWrite("[fs/vfs] self-test OK (lookup + jail + .. + path_max + VfsResolve)\n");

@@ -18,7 +18,34 @@
  * Build: tools/build/build-stub-dll.sh (base 0x10140000).
  */
 
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+#endif
+
 #include "../dx_shared.h"
+
+#if defined(__clang__)
+#define D12_COLD __attribute__((noinline, minsize))
+#else
+#define D12_COLD
+#endif
+
+static D12_COLD DX_NO_BUILTIN void d12_memzero(void* p, SIZE_T n)
+{
+    volatile BYTE* d = (volatile BYTE*)p;
+    for (SIZE_T i = 0; i < n; ++i)
+        d[i] = 0;
+}
+static D12_COLD DX_NO_BUILTIN void d12_memcpy(void* dst, const void* src, SIZE_T n)
+{
+    volatile BYTE* d = (volatile BYTE*)dst;
+    const BYTE* s = (const BYTE*)src;
+    for (SIZE_T i = 0; i < n; ++i)
+        d[i] = s[i];
+}
+#define dx_memzero d12_memzero
+#define dx_memcpy d12_memcpy
+
 #include "../dx_raster.h"
 
 /* ---------------------------------------------------------------- *
@@ -713,7 +740,20 @@ typedef struct D12PsoImpl
     UINT color_offset;    /* 0xFFFF if no COLOR element */
     UINT color_slot;      /* InputSlot of the COLOR element (default 0) */
     UINT color_kind;      /* 0=R32G32B32A32_FLOAT, 1=B8G8R8A8_UNORM, 2=R8G8B8A8_UNORM */
-    UINT topology_type;   /* D3D12_PRIMITIVE_TOPOLOGY_TYPE: 0 undef, 1 point, 2 line, 3 tri */
+    UINT uv_offset;       /* 0xFFFF if no TEXCOORD element */
+    UINT uv_slot;
+    UINT normal_offset; /* 0xFFFF if no NORMAL element */
+    UINT normal_slot;
+    UINT topology_type; /* D3D12_PRIMITIVE_TOPOLOGY_TYPE: 0 undef, 1 point, 2 line, 3 tri */
+    BYTE* vs_bytecode;
+    SIZE_T vs_len;
+    DxbcProgram* vs_prog;
+    BYTE* ps_bytecode;
+    SIZE_T ps_len;
+    DxbcProgram* ps_prog;
+    DxrDepthState depth;
+    DxrBlendState blend;
+    int cull_mode;
 } D12PsoImpl;
 
 static void* g_pso_vtbl[PSO_VTBL_SLOTS];
@@ -819,6 +859,14 @@ static ULONG pso_Release(D12PsoImpl* self)
 {
     if (--self->refcount == 0)
     {
+        if (self->vs_prog)
+            dx_heap_free(self->vs_prog);
+        if (self->vs_bytecode)
+            dx_heap_free(self->vs_bytecode);
+        if (self->ps_prog)
+            dx_heap_free(self->ps_prog);
+        if (self->ps_bytecode)
+            dx_heap_free(self->ps_bytecode);
         dx_heap_free(self);
         return 0;
     }
@@ -869,6 +917,28 @@ static int pso_name_eq(const char* a, const char* b)
  *   UINT AlignedByteOffset         (4)
  *   D3D12_INPUT_CLASSIFICATION Cls (4)
  *   UINT InstanceDataStepRate      (4) — pads to 32 with align(8). */
+static D12_COLD void pso_attach_shader(const void* code, SIZE_T len, BYTE** out_buf, SIZE_T* out_len,
+                                       DxbcProgram** out_prog)
+{
+    if (!code || len < 32u || len > 262144u)
+        return;
+    BYTE* copy = (BYTE*)dx_heap_alloc(len);
+    if (!copy)
+        return;
+    dx_memcpy(copy, code, len);
+    DxbcProgram* prog = (DxbcProgram*)dx_heap_alloc(sizeof(*prog));
+    if (!prog || !dxbc_decode(copy, len, prog))
+    {
+        if (prog)
+            dx_heap_free(prog);
+        dx_heap_free(copy);
+        return;
+    }
+    *out_buf = copy;
+    *out_len = len;
+    *out_prog = prog;
+}
+
 static D12PsoImpl* pso_alloc_from_desc(const void* il_descs, UINT il_count, UINT topology_type)
 {
     pso_init_vtbl_once();
@@ -883,7 +953,18 @@ static D12PsoImpl* pso_alloc_from_desc(const void* il_descs, UINT il_count, UINT
     p->color_offset = 0xFFFF;
     p->color_slot = 0;
     p->color_kind = 0;
+    p->uv_offset = 0xFFFF;
+    p->uv_slot = 0;
+    p->normal_offset = 0xFFFF;
+    p->normal_slot = 0;
     p->topology_type = topology_type;
+    p->depth.func = DXR_CMP_LESS;
+    p->blend.src_blend = DXR_BLEND_SRC_ALPHA;
+    p->blend.dst_blend = DXR_BLEND_INV_SRC_ALPHA;
+    p->blend.blend_op = DXR_BLEND_OP_ADD;
+    p->blend.src_blend_alpha = DXR_BLEND_ONE;
+    p->blend.dst_blend_alpha = DXR_BLEND_INV_SRC_ALPHA;
+    p->blend.blend_op_alpha = DXR_BLEND_OP_ADD;
     if (il_descs)
     {
         const BYTE* q = (const BYTE*)il_descs;
@@ -909,6 +990,16 @@ static D12PsoImpl* pso_alloc_from_desc(const void* il_descs, UINT il_count, UINT
                     p->color_kind = 1;
                 else
                     p->color_kind = 2;
+            }
+            else if (pso_name_eq(name, "TEXCOORD") && p->uv_offset == 0xFFFFu)
+            {
+                p->uv_offset = offset;
+                p->uv_slot = input_slot;
+            }
+            else if (pso_name_eq(name, "NORMAL"))
+            {
+                p->normal_offset = offset;
+                p->normal_slot = input_slot;
             }
         }
     }
@@ -976,6 +1067,9 @@ struct D12ListImpl
     UINT current_ib_format; /* DXGI_FORMAT_R16_UINT = 57, R32_UINT = 42 */
     int viewport_x, viewport_y, viewport_w, viewport_h;
     D12ResImpl* current_rt;
+    D12ResImpl* current_dsv;
+    UINT64 root_cbv[DXBC_MAX_CB_SLOTS];
+    D12ResImpl* root_srv[DXBC_MAX_TEXTURES];
 
     /* Bumped by ResourceBarrier when a TRANSITION barrier's StateBefore
      * doesn't match the resource's recorded current_state. Read back via
@@ -1150,6 +1244,50 @@ static void list_SetGraphicsRootSignature(D12ListImpl* self, void* rootsig)
     (void)rootsig;
 }
 
+/* SetGraphicsRootDescriptorTable(rootParamIdx, baseDescriptor) — slot 32. */
+static void list_SetGraphicsRootDescriptorTable(D12ListImpl* self, UINT root_idx, UINT64 gpu_handle)
+{
+    if (!self || !gpu_handle)
+        return;
+    void** slot = (void**)(unsigned long long)gpu_handle;
+    D12ResImpl* res = (D12ResImpl*)(*slot);
+    if (!res || res->lpVtbl != g_res_vtbl)
+        return;
+    if (res->kind == 0u)
+    {
+        UINT tslot = root_idx < DXBC_MAX_TEXTURES ? root_idx : 0u;
+        self->root_srv[tslot] = res;
+    }
+    else if (res->kind == 1u && res->linear)
+    {
+        UINT cslot = root_idx < DXBC_MAX_CB_SLOTS ? root_idx : 0u;
+        self->root_cbv[cslot] = (UINT64)(unsigned long long)res->linear;
+    }
+}
+
+/* SetGraphicsRootConstantBufferView(rootParamIdx, bufferLocation) — slot 38. */
+static void list_SetGraphicsRootConstantBufferView(D12ListImpl* self, UINT root_idx, UINT64 gpu_va)
+{
+    if (!self || root_idx >= DXBC_MAX_CB_SLOTS)
+        return;
+    self->root_cbv[root_idx] = gpu_va;
+}
+
+/* SetGraphicsRootShaderResourceView(rootParamIdx, bufferLocation) — slot 40. */
+static void list_SetGraphicsRootShaderResourceView(D12ListImpl* self, UINT root_idx, UINT64 gpu_va)
+{
+    if (!self || root_idx >= DXBC_MAX_TEXTURES)
+        return;
+    if (!gpu_va)
+    {
+        self->root_srv[root_idx] = NULL;
+        return;
+    }
+    D12ResImpl* maybe = (D12ResImpl*)(unsigned long long)gpu_va;
+    if (maybe->lpVtbl == g_res_vtbl && maybe->kind == 0u)
+        self->root_srv[root_idx] = maybe;
+}
+
 /* IASetIndexBuffer(view) — slot 43. D3D12_INDEX_BUFFER_VIEW (16 B):
  *   UINT64 BufferLocation (0)
  *   UINT SizeInBytes (8)
@@ -1222,11 +1360,29 @@ static void list_IASetVertexBuffers(D12ListImpl* self, UINT start_slot, UINT n, 
 static void list_OMSetRenderTargets(D12ListImpl* self, UINT n, const void* cpu_handles, BOOL single_range,
                                     const void* dsv)
 {
-    (void)dsv;
-    if (!self || n == 0 || !cpu_handles)
+    if (!self)
+        return;
+    if (dsv)
     {
-        if (self)
-            self->current_rt = NULL;
+        SIZE_T dh = *(const SIZE_T*)dsv;
+        if (dh)
+        {
+            void** dslot = (void**)(unsigned long long)dh;
+            D12ResImpl* dres = (D12ResImpl*)(*dslot);
+            self->current_dsv = (dres && dres->lpVtbl == g_res_vtbl && dres->kind == 0u) ? dres : NULL;
+        }
+        else
+        {
+            self->current_dsv = NULL;
+        }
+    }
+    else
+    {
+        self->current_dsv = NULL;
+    }
+    if (n == 0 || !cpu_handles)
+    {
+        self->current_rt = NULL;
         return;
     }
     SIZE_T h0 = single_range ? *(const SIZE_T*)cpu_handles : ((const SIZE_T*)cpu_handles)[0];
@@ -1240,18 +1396,25 @@ static void list_OMSetRenderTargets(D12ListImpl* self, UINT n, const void* cpu_h
     self->current_rt = (res && res->lpVtbl == g_res_vtbl && res->kind == 0) ? res : NULL;
 }
 
-/* ClearDepthStencilView — slot 47. v0 has no depth buffer; success
- * is a no-op. */
+/* ClearDepthStencilView — slot 47. Clears the 32-bit float Z-buffer on the
+ * bound DSV resource and/or active render target. */
 static void list_ClearDepthStencilView(D12ListImpl* self, SIZE_T cpu_handle, UINT clear_flags, float depth,
                                        BYTE stencil, UINT n_rects, const void* rects)
 {
-    (void)self;
-    (void)cpu_handle;
-    (void)clear_flags;
-    (void)depth;
     (void)stencil;
     (void)n_rects;
     (void)rects;
+    if (!self || (clear_flags & 1u) == 0u)
+        return;
+    if (cpu_handle)
+    {
+        void** slot = (void**)(unsigned long long)cpu_handle;
+        D12ResImpl* dres = (D12ResImpl*)(*slot);
+        if (dres && dres->lpVtbl == g_res_vtbl && dres->kind == 0u && dres->bb)
+            dx_bb_clear_depth(dres->bb, depth);
+    }
+    if (self->current_rt && self->current_rt->bb)
+        dx_bb_clear_depth(self->current_rt->bb, depth);
 }
 
 /* Pull (x, y) screen-space from a vertex via the bound PSO's input
@@ -1381,8 +1544,190 @@ static int list_read_index(D12ListImpl* self, UINT idx, INT base_vertex, UINT* o
     return 1;
 }
 
+static D12_COLD int list_read_vm_vertex(D12ListImpl* self, UINT idx, const DxrPipelineState* pipe, DxrShaderVert* out)
+{
+    const D12PsoImpl* pso = self->current_pso;
+    if (!pso || pso->position_offset == 0xFFFFu || pso->position_slot >= 32u)
+        return 0;
+    UINT64 paddr = self->current_vb_address[pso->position_slot];
+    UINT psize = self->current_vb_size[pso->position_slot];
+    UINT pstride = self->current_vb_stride[pso->position_slot];
+    if (!paddr || !pstride)
+        return 0;
+    const BYTE* pbase = (const BYTE*)(unsigned long long)paddr;
+    SIZE_T poff = (SIZE_T)idx * pstride + pso->position_offset;
+    if (poff + 12u > psize)
+        return 0;
+
+    DxbcVec4 pos_v = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    dx_memcpy(pos_v.c, pbase + poff, 12u);
+
+    DxbcVec4 col_v = {{1.0f, 1.0f, 1.0f, 1.0f}};
+    if (pso->color_offset != 0xFFFFu && pso->color_slot < 32u)
+    {
+        UINT64 caddr = self->current_vb_address[pso->color_slot];
+        UINT csize = self->current_vb_size[pso->color_slot];
+        UINT cstride = self->current_vb_stride[pso->color_slot];
+        SIZE_T coff = (SIZE_T)idx * cstride + pso->color_offset;
+        if (caddr && cstride)
+        {
+            const BYTE* cbase = (const BYTE*)(unsigned long long)caddr;
+            if (pso->color_kind == 0u && coff + 16u <= csize)
+            {
+                dx_memcpy(col_v.c, cbase + coff, 16u);
+            }
+            else if (coff + 4u <= csize)
+            {
+                DWORD c = 0u;
+                dx_memcpy(&c, cbase + coff, 4u);
+                const float inv255 = 1.0f / 255.0f;
+                if (pso->color_kind == 1u)
+                {
+                    col_v.c[2] = (float)(c & 0xFFu) * inv255;
+                    col_v.c[1] = (float)((c >> 8) & 0xFFu) * inv255;
+                    col_v.c[0] = (float)((c >> 16) & 0xFFu) * inv255;
+                    col_v.c[3] = (float)((c >> 24) & 0xFFu) * inv255;
+                }
+                else
+                {
+                    col_v.c[0] = (float)(c & 0xFFu) * inv255;
+                    col_v.c[1] = (float)((c >> 8) & 0xFFu) * inv255;
+                    col_v.c[2] = (float)((c >> 16) & 0xFFu) * inv255;
+                    col_v.c[3] = (float)((c >> 24) & 0xFFu) * inv255;
+                }
+            }
+        }
+    }
+
+    DxbcVec4 uv_v = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    if (pso->uv_offset != 0xFFFFu && pso->uv_slot < 32u)
+    {
+        UINT64 uaddr = self->current_vb_address[pso->uv_slot];
+        UINT usize = self->current_vb_size[pso->uv_slot];
+        UINT ustride = self->current_vb_stride[pso->uv_slot];
+        SIZE_T uoff = (SIZE_T)idx * ustride + pso->uv_offset;
+        if (uaddr && ustride && uoff + 8u <= usize)
+            dx_memcpy(uv_v.c, (const BYTE*)(unsigned long long)uaddr + uoff, 8u);
+    }
+
+    DxbcVec4 nrm_v = {{0.0f, 0.0f, 1.0f, 0.0f}};
+    if (pso->normal_offset != 0xFFFFu && pso->normal_slot < 32u)
+    {
+        UINT64 naddr = self->current_vb_address[pso->normal_slot];
+        UINT nsize = self->current_vb_size[pso->normal_slot];
+        UINT nstride = self->current_vb_stride[pso->normal_slot];
+        SIZE_T noff = (SIZE_T)idx * nstride + pso->normal_offset;
+        if (naddr && nstride && noff + 12u <= nsize)
+            dx_memcpy(nrm_v.c, (const BYTE*)(unsigned long long)naddr + noff, 12u);
+    }
+
+    DxbcVec4 inputs[DXBC_MAX_INPUTS];
+    dx_memzero(inputs, sizeof(inputs));
+    UINT in_count = 4u;
+    if (pipe->vs && pipe->vs->input_count > 0u)
+    {
+        in_count = pipe->vs->input_count;
+        for (UINT k = 0u; k < pipe->vs->input_count; ++k)
+        {
+            UINT r = pipe->vs->inputs[k].reg_index;
+            if (r >= DXBC_MAX_INPUTS)
+                continue;
+            UINT sem = pipe->vs->inputs[k].semantic_kind;
+            if (sem == DXBC_SEM_POSITION || sem == DXBC_SEM_SV_POSITION)
+                inputs[r] = pos_v;
+            else if (sem == DXBC_SEM_COLOR)
+                inputs[r] = col_v;
+            else if (sem == DXBC_SEM_TEXCOORD)
+                inputs[r] = uv_v;
+            else if (sem == DXBC_SEM_NORMAL)
+                inputs[r] = nrm_v;
+        }
+    }
+    else
+    {
+        inputs[0] = pos_v;
+        inputs[1] = col_v;
+        inputs[2] = uv_v;
+        inputs[3] = nrm_v;
+    }
+    return dxr_run_vs(pipe, inputs, in_count, out);
+}
+
 static void list_emit_tri(D12ListImpl* self, UINT i0, UINT i1, UINT i2)
 {
+    if (!self->current_rt || !self->current_rt->bb)
+        return;
+    DxBackBuffer* bb = self->current_rt->bb;
+    D12PsoImpl* pso = self->current_pso;
+    if (pso && (pso->vs_prog || pso->ps_prog || pso->depth.enable || pso->blend.enable))
+    {
+        DxrPipelineState pipe;
+        dx_memzero(&pipe, sizeof(pipe));
+        pipe.vs = pso->vs_prog;
+        pipe.ps = pso->ps_prog;
+        pipe.depth = pso->depth;
+        pipe.blend = pso->blend;
+        pipe.cull_mode = pso->cull_mode;
+        for (UINT i = 0u; i < DXBC_MAX_CB_SLOTS; ++i)
+        {
+            if (self->root_cbv[i])
+            {
+                pipe.vs_cb[i].data = (const float*)(unsigned long long)self->root_cbv[i];
+                pipe.vs_cb[i].vec4_count = DXBC_MAX_CB_VECS;
+                pipe.ps_cb[i].data = (const float*)(unsigned long long)self->root_cbv[i];
+                pipe.ps_cb[i].vec4_count = DXBC_MAX_CB_VECS;
+            }
+        }
+        for (UINT i = 0u; i < DXBC_MAX_TEXTURES; ++i)
+        {
+            D12ResImpl* s = self->root_srv[i];
+            if (s && s->bb && s->bb->pixels)
+            {
+                pipe.ps_tex[i].pixels = s->bb->pixels;
+                pipe.ps_tex[i].width = s->bb->width;
+                pipe.ps_tex[i].height = s->bb->height;
+                pipe.ps_tex[i].pitch_bytes = s->bb->pitch_bytes;
+                pipe.ps_tex[i].format = s->format;
+            }
+            pipe.ps_samp[i].filter = DXBC_FILTER_BILINEAR;
+            pipe.ps_samp[i].addr_u = DXBC_ADDR_WRAP;
+            pipe.ps_samp[i].addr_v = DXBC_ADDR_WRAP;
+        }
+        if (self->viewport_w > 0 && self->viewport_h > 0)
+        {
+            pipe.vp_x = self->viewport_x;
+            pipe.vp_y = self->viewport_y;
+            pipe.vp_w = self->viewport_w;
+            pipe.vp_h = self->viewport_h;
+        }
+        else
+        {
+            pipe.vp_w = (int)bb->width;
+            pipe.vp_h = (int)bb->height;
+        }
+        DxBackBuffer target = *bb;
+        if (pipe.depth.enable)
+        {
+            if (self->current_dsv && self->current_dsv->bb && self->current_dsv->bb->width == bb->width &&
+                self->current_dsv->bb->height == bb->height && dx_bb_ensure_depth(self->current_dsv->bb))
+            {
+                target.depth = self->current_dsv->bb->depth;
+                target.depth_count = self->current_dsv->bb->depth_count;
+            }
+            else if (dx_bb_ensure_depth(bb))
+            {
+                target.depth = bb->depth;
+                target.depth_count = bb->depth_count;
+            }
+        }
+        DxrShaderVert v0, v1, v2;
+        if (!list_read_vm_vertex(self, i0, &pipe, &v0) || !list_read_vm_vertex(self, i1, &pipe, &v1) ||
+            !list_read_vm_vertex(self, i2, &pipe, &v2))
+            return;
+        dxr_raster_shader_tri(&target, &pipe, &v0, &v1, &v2);
+        return;
+    }
+
     int x0, y0, x1, y1, x2, y2;
     DWORD c0, c1, c2;
     if (!list_read_vertex(self, i0, &x0, &y0, &c0))
@@ -1391,13 +1736,7 @@ static void list_emit_tri(D12ListImpl* self, UINT i0, UINT i1, UINT i2)
         return;
     if (!list_read_vertex(self, i2, &x2, &y2, &c2))
         return;
-    if (!self->current_rt || !self->current_rt->bb)
-        return;
-    DxBackBuffer* bb = self->current_rt->bb;
-    if (c0 == c1 && c1 == c2)
-        dxr_fill_tri(bb, x0, y0, x1, y1, x2, y2, c0);
-    else
-        dxr_shade_tri(bb, x0, y0, x1, y1, x2, y2, c0, c1, c2);
+    dxr_shade_tri(bb, x0, y0, x1, y1, x2, y2, c0, c1, c2);
 }
 
 /* DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertex, StartInstance) — slot 12. */
@@ -1526,23 +1865,26 @@ static void list_init_vtbl_once(void)
      * Win SDK d3d12.h. Off-by-N slot drift in earlier versions of
      * this DLL was the reason real Win32 PE apps that didn't share
      * the smoke test's mistaken slot map could not call it. */
-    g_list_vtbl[8] = (void*)list_GetType;                   /* ID3D12CommandList::GetType */
-    g_list_vtbl[9] = (void*)list_Close;                     /* ID3D12GraphicsCommandList */
-    g_list_vtbl[10] = (void*)list_Reset;                    /* */
-    g_list_vtbl[12] = (void*)list_DrawInstanced;            /* */
-    g_list_vtbl[13] = (void*)list_DrawIndexedInstanced;     /* */
-    g_list_vtbl[20] = (void*)list_IASetPrimitiveTopology;   /* */
-    g_list_vtbl[21] = (void*)list_RSSetViewports;           /* */
-    g_list_vtbl[22] = (void*)DX_VSTUB;                      /* RSSetScissorRects */
-    g_list_vtbl[25] = (void*)list_SetPipelineState;         /* */
-    g_list_vtbl[26] = (void*)list_ResourceBarrier;          /* */
-    g_list_vtbl[29] = (void*)DX_VSTUB;                      /* SetComputeRootSignature */
-    g_list_vtbl[30] = (void*)list_SetGraphicsRootSignature; /* */
-    g_list_vtbl[43] = (void*)list_IASetIndexBuffer;         /* */
-    g_list_vtbl[44] = (void*)list_IASetVertexBuffers;       /* */
-    g_list_vtbl[46] = (void*)list_OMSetRenderTargets;       /* */
-    g_list_vtbl[47] = (void*)list_ClearDepthStencilView;    /* */
-    g_list_vtbl[48] = (void*)list_ClearRenderTargetView;    /* */
+    g_list_vtbl[8] = (void*)list_GetType;                            /* ID3D12CommandList::GetType */
+    g_list_vtbl[9] = (void*)list_Close;                              /* ID3D12GraphicsCommandList */
+    g_list_vtbl[10] = (void*)list_Reset;                             /* */
+    g_list_vtbl[12] = (void*)list_DrawInstanced;                     /* */
+    g_list_vtbl[13] = (void*)list_DrawIndexedInstanced;              /* */
+    g_list_vtbl[20] = (void*)list_IASetPrimitiveTopology;            /* */
+    g_list_vtbl[21] = (void*)list_RSSetViewports;                    /* */
+    g_list_vtbl[22] = (void*)DX_VSTUB;                               /* RSSetScissorRects */
+    g_list_vtbl[25] = (void*)list_SetPipelineState;                  /* */
+    g_list_vtbl[26] = (void*)list_ResourceBarrier;                   /* */
+    g_list_vtbl[29] = (void*)DX_VSTUB;                               /* SetComputeRootSignature */
+    g_list_vtbl[30] = (void*)list_SetGraphicsRootSignature;          /* */
+    g_list_vtbl[32] = (void*)list_SetGraphicsRootDescriptorTable;    /* */
+    g_list_vtbl[38] = (void*)list_SetGraphicsRootConstantBufferView; /* */
+    g_list_vtbl[40] = (void*)list_SetGraphicsRootShaderResourceView; /* */
+    g_list_vtbl[43] = (void*)list_IASetIndexBuffer;                  /* */
+    g_list_vtbl[44] = (void*)list_IASetVertexBuffers;                /* */
+    g_list_vtbl[46] = (void*)list_OMSetRenderTargets;                /* */
+    g_list_vtbl[47] = (void*)list_ClearDepthStencilView;             /* */
+    g_list_vtbl[48] = (void*)list_ClearRenderTargetView;             /* */
 }
 
 static D12ListImpl* list_alloc(UINT type)
@@ -1951,15 +2293,44 @@ static HRESULT d12dev_CreateGraphicsPipelineState(D12DeviceImpl* self, const voi
     if (!desc)
         return DX_E_INVALIDARG;
     const BYTE* d = (const BYTE*)desc;
-    /* InputLayout = D3D12_INPUT_LAYOUT_DESC at offset 348:
-     *   D3D12_INPUT_ELEMENT_DESC* pInputElementDescs (8)
-     *   UINT NumElements (4) — pads to 16 */
+    const void* vs_code = *(const void* const*)(d + 8);
+    SIZE_T vs_len = *(const SIZE_T*)(d + 16);
+    const void* ps_code = *(const void* const*)(d + 24);
+    SIZE_T ps_len = *(const SIZE_T*)(d + 32);
     const void* il_descs = *(const void* const*)(d + 348);
     UINT il_count = *(const UINT*)(d + 356);
     UINT topology_type = *(const UINT*)(d + 368);
     D12PsoImpl* p = pso_alloc_from_desc(il_descs, il_count, topology_type);
     if (!p)
         return DX_E_OUTOFMEMORY;
+    pso_attach_shader(vs_code, vs_len, &p->vs_bytecode, &p->vs_len, &p->vs_prog);
+    pso_attach_shader(ps_code, ps_len, &p->ps_bytecode, &p->ps_len, &p->ps_prog);
+    /* BlendState.RenderTarget[0] at +136 */
+    p->blend.enable = (*(const BOOL*)(d + 136)) ? 1 : 0;
+    if (*(const UINT*)(d + 144))
+        p->blend.src_blend = *(const UINT*)(d + 144);
+    if (*(const UINT*)(d + 148))
+        p->blend.dst_blend = *(const UINT*)(d + 148);
+    if (*(const UINT*)(d + 152))
+        p->blend.blend_op = *(const UINT*)(d + 152);
+    if (*(const UINT*)(d + 156))
+        p->blend.src_blend_alpha = *(const UINT*)(d + 156);
+    if (*(const UINT*)(d + 160))
+        p->blend.dst_blend_alpha = *(const UINT*)(d + 160);
+    if (*(const UINT*)(d + 164))
+        p->blend.blend_op_alpha = *(const UINT*)(d + 164);
+    /* RasterizerState.CullMode at +268 (1=NONE, 2=FRONT, 3=BACK) */
+    UINT cm = *(const UINT*)(d + 268);
+    if (cm == 3u)
+        p->cull_mode = 1;
+    else if (cm == 2u)
+        p->cull_mode = 2;
+    /* DepthStencilState at +304 */
+    p->depth.enable = (*(const BOOL*)(d + 304)) ? 1 : 0;
+    p->depth.write_enable = (*(const UINT*)(d + 308)) ? 1 : 0;
+    UINT df = *(const UINT*)(d + 312);
+    if (df >= DXR_CMP_NEVER && df <= DXR_CMP_ALWAYS)
+        p->depth.func = df;
     *out = p;
     return DX_S_OK;
 }
@@ -2036,7 +2407,9 @@ static void d12dev_init_vtbl_once(void)
     g_d12dev_vtbl[14] = (void*)d12dev_CreateDescriptorHeap;
     g_d12dev_vtbl[15] = (void*)d12dev_GetDescriptorHandleIncrementSize;
     g_d12dev_vtbl[16] = (void*)d12dev_CreateRootSignature;
+    g_d12dev_vtbl[18] = (void*)d12dev_CreateRenderTargetView; /* CreateShaderResourceView: store res in slot */
     g_d12dev_vtbl[20] = (void*)d12dev_CreateRenderTargetView;
+    g_d12dev_vtbl[21] = (void*)d12dev_CreateRenderTargetView; /* CreateDepthStencilView: store res in slot */
     g_d12dev_vtbl[27] = (void*)d12dev_CreateCommittedResource;
     g_d12dev_vtbl[36] = (void*)d12dev_CreateFence;
     g_d12dev_vtbl[37] = (void*)d12dev_GetDeviceRemovedReason;
@@ -2262,3 +2635,7 @@ __declspec(dllexport) UINT DuetOS_D3D12_PeekBarrierMismatchCount(void* list)
         return 0xFFFFFFFFu;
     return l->barrier_mismatch_count;
 }
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif

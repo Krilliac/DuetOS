@@ -34,6 +34,7 @@ inline constexpr u32 kTurboRatioLimit = 0x1AD;     // 1-core turbo ceiling
 inline constexpr u32 kIa32PmEnable = 0x770;        // bit 0 = HWP enabled
 inline constexpr u32 kIa32HwpCapabilities = 0x771; // part's own HWP window
 inline constexpr u32 kIa32HwpRequest = 0x774;      // min/max/desired perf
+inline constexpr u32 kIa32EnergyPerfBias = 0x1B0;  // EPB hint, bits 3:0 (CPUID.06H:ECX[3])
 
 // --- Both vendors: rate counters ---
 inline constexpr u32 kIa32Mperf = 0xE7;

@@ -1,24 +1,35 @@
 // DuetFS open-filesystem state.
 //
 // `Fs<'d, D>` borrows a block device and caches the superblock,
-// the free-block bitmap, and the per-block CRC table. v3 added
-// the CRC table; data-block writes go through write_data_block
-// so the CRC entry is updated in lockstep.
+// the validated on-disk `DiskLayout`, the free-block bitmap, and the
+// per-block CRC table. v3 added the CRC table; data-block writes go
+// through write_data_block so the CRC entry is updated in lockstep.
 //
-// Nothing here allocates dynamically — every buffer is on the stack.
+// Block buffers are on the stack; the only heap allocation is the
+// CRC table (<= 32 × 4 KiB), allocated fallibly in `Fs::open`.
+
+use alloc::vec::Vec;
 
 use crate::alloc_bitmap::BitmapAllocator;
-use crate::block_dev::BlockDevice;
+use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
-use crate::crc_table::CrcTable;
+use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
-    Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_TABLE_BLOCKS, CRC_TABLE_LBA, DATA_LBA, DIR_MAX_CHILDREN,
-    DUETOS_OWNER_GUID, INVALID_NODE_ID, JOURNAL_BLOCKS, JOURNAL_LBA, MAGIC, MAX_INLINE_EXTENTS, NAME_MAX,
-    NODES_PER_BLOCK, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE,
-    NODE_TABLE_BLOCKS, NODE_TABLE_LBA, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA,
+    is_valid_dirent_name, DiskLayout, Extent, IndirectExtentBlock, Node, Superblock, BITMAP_LBA, BLOCK_SIZE,
+    CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, DIRENT_SLOTS_PER_BLOCK, DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN,
+    DUETOS_OWNER_GUID, INVALID_NODE_ID, LEGACY_DIR_MAX_CHILDREN, MAGIC, MAX_CRC_TABLE_BLOCKS, MAX_INLINE_EXTENTS,
+    MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
+    NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES, SUPERBLOCK_LBA,
     SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
+
+// Invariant relied upon by `commit_node_and_bitmap`: BITMAP_LBA and every
+// node-table block always fall inside CRC-table block 0 (LBAs 0..1023),
+// leaving all higher CRC-table blocks strictly for data LBAs >= 1024.
+const _: () = assert!(BITMAP_LBA < CRC_ENTRIES_PER_BLOCK);
+const _: () = assert!(CRC_TABLE_LBA + MAX_CRC_TABLE_BLOCKS + NODE_TABLE_BLOCKS <= CRC_ENTRIES_PER_BLOCK);
+const _: () = assert!(MAX_JOURNAL_OPS >= 4);
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug))]
@@ -47,9 +58,54 @@ pub enum FsError {
 
 pub type FsResult<T> = Result<T, FsError>;
 
+pub(crate) fn crc_table_err(e: CrcTableError) -> FsError {
+    match e {
+        CrcTableError::Invalid => FsError::Corrupt,
+        CrcTableError::NoMemory | CrcTableError::Io => FsError::Io,
+    }
+}
+
+/// Read the superblock at LBA 0 and validate identity (magic,
+/// version, block size, owner GUID), size (`total_blocks` fits the
+/// device), every layout field against
+/// `DiskLayout::for_total_blocks(sb.total_blocks)`, and finally the
+/// superblock CRC. Shared by `Fs::open` and the FFI helpers that
+/// touch the journal without mounting, so no caller can operate on a
+/// superblock whose regions alias one another.
+pub(crate) fn read_validated_superblock<D: BlockDevice + ?Sized>(dev: &D) -> FsResult<(Superblock, DiskLayout)> {
+    let mut block = [0u8; BLOCK_SIZE];
+    dev.read_block(SUPERBLOCK_LBA, &mut block).map_err(|_| FsError::Io)?;
+    let sb = read_superblock(&block);
+    let layout = validate_superblock_layout(&sb, dev.block_count()).ok_or(FsError::Invalid)?;
+    if sb.sb_crc32 != compute_sb_crc(&sb) {
+        return Err(FsError::Corrupt);
+    }
+    Ok((sb, layout))
+}
+
+/// Identity + layout validation (no CRC). Returns the layout the
+/// superblock must describe, or `None` when any field disagrees.
+pub(crate) fn validate_superblock_layout(sb: &Superblock, device_blocks: u32) -> Option<DiskLayout> {
+    if sb.magic != MAGIC
+        || sb.version != VERSION
+        || sb.block_size as usize != BLOCK_SIZE
+        || sb.root_node != ROOT_NODE_ID
+        || sb.total_blocks > device_blocks
+        || sb.owner_guid != DUETOS_OWNER_GUID
+    {
+        return None;
+    }
+    DiskLayout::from_superblock(sb)
+}
+
 pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     pub(crate) dev: &'d mut D,
     pub(crate) sb: Superblock,
+    /// Region layout recomputed from `sb.total_blocks` and verified
+    /// field-for-field against `sb` in `open`. Every LBA-range
+    /// decision (journal, snapshot, CRC table, data region) reads
+    /// from here, never from compile-time constants.
+    pub(crate) layout: DiskLayout,
     pub(crate) bitmap: BitmapAllocator,
     pub(crate) crc_table: CrcTable,
     /// Next txn id to issue when wrapping a metadata write through
@@ -62,13 +118,23 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     pub(crate) next_txn_id: u32,
 }
 
-fn extent_is_valid(extent: Extent, data_lba: u32, total_blocks: u32) -> bool {
+pub(crate) fn extent_is_valid(extent: Extent, data_lba: u32, total_blocks: u32) -> bool {
     extent.blocks != 0
         && extent.block >= data_lba
         && extent
             .block
             .checked_add(extent.blocks)
             .is_some_and(|end| end <= total_blocks)
+}
+
+fn extent_covers_lba(extent: Extent, lba: u32) -> bool {
+    lba >= extent.block && lba < extent.block.saturating_add(extent.blocks)
+}
+
+fn extents_overlap(a: Extent, b: Extent) -> bool {
+    let a_end = a.block.saturating_add(a.blocks);
+    let b_end = b.block.saturating_add(b.blocks);
+    a.block < b_end && b.block < a_end
 }
 
 fn node_semantics_are_valid(
@@ -99,7 +165,8 @@ fn node_semantics_are_valid(
                 .iter()
                 .all(|extent| extent.block == 0 && extent.blocks == 0)
             && node.xattr_extent.block == 0
-            && node.xattr_extent.blocks == 0;
+            && node.xattr_extent.blocks == 0
+            && node.indirect_extent_block == 0;
     }
 
     if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR | NODE_KIND_SYMLINK)
@@ -108,6 +175,7 @@ fn node_semantics_are_valid(
         || (id == root_node && node.kind != NODE_KIND_DIR)
         || (id != root_node && node.name_len == 0)
         || (node.kind != NODE_KIND_DIR && node.child_count != 0)
+        || (!matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR) && node.indirect_extent_block != 0)
     {
         return false;
     }
@@ -117,65 +185,99 @@ fn node_semantics_are_valid(
         return false;
     }
 
-    let mut capacity_bytes = 0u64;
-    for extent in &node.extents[..node.extent_count as usize] {
-        if !extent_is_valid(*extent, data_lba, total_blocks) {
+    let xattr_lba = if node.xattr_extent.blocks == 0 {
+        if node.xattr_extent.block != 0 {
             return false;
         }
+        None
+    } else if node.xattr_extent.blocks == 1 && extent_is_valid(node.xattr_extent, data_lba, total_blocks) {
+        Some(node.xattr_extent.block)
+    } else {
+        return false;
+    };
+
+    if node.indirect_extent_block != 0
+        && (node.extent_count as usize != MAX_INLINE_EXTENTS
+            || node.indirect_extent_block < data_lba
+            || node.indirect_extent_block >= total_blocks
+            || xattr_lba == Some(node.indirect_extent_block))
+    {
+        return false;
+    }
+
+    let inline_n = node.extent_count as usize;
+    let mut total_inline_blocks = 0u64;
+    let mut capacity_bytes = 0u64;
+    for i in 0..inline_n {
+        let extent = node.extents[i];
+        if !extent_is_valid(extent, data_lba, total_blocks) {
+            return false;
+        }
+        if node.indirect_extent_block != 0 && extent_covers_lba(extent, node.indirect_extent_block) {
+            return false;
+        }
+        if xattr_lba.is_some_and(|xl| extent_covers_lba(extent, xl)) {
+            return false;
+        }
+        for prev in &node.extents[..i] {
+            if extents_overlap(*prev, extent) {
+                return false;
+            }
+        }
+        total_inline_blocks = match total_inline_blocks.checked_add(extent.blocks as u64) {
+            Some(blocks) => blocks,
+            None => return false,
+        };
         capacity_bytes = match capacity_bytes.checked_add((extent.blocks as u64) * (BLOCK_SIZE as u64)) {
             Some(capacity) => capacity,
             None => return false,
         };
     }
-    if node.size_bytes as u64 > capacity_bytes {
+
+    if node.indirect_extent_block == 0 && (node.size_bytes as u64) > capacity_bytes {
         return false;
     }
 
-    if node.kind == NODE_KIND_DIR
-        && (node.extent_count == 0 || node.size_bytes != node.child_count * core::mem::size_of::<u32>() as u32)
-    {
-        return false;
+    if node.kind == NODE_KIND_DIR {
+        if node.extent_count == 0 {
+            return false;
+        }
+        let ddir_size = node.child_count.checked_mul(DIRENT_SLOT_BYTES as u32);
+        let legacy_size = node.child_count.checked_mul(core::mem::size_of::<u32>() as u32);
+        let single_block = node.extent_count == 1 && node.extents[0].blocks == 1 && node.indirect_extent_block == 0;
+        if single_block {
+            let valid_ddir = node.child_count <= DIRENT_SLOTS_PER_BLOCK as u32 && ddir_size == Some(node.size_bytes);
+            let valid_legacy = node.child_count <= LEGACY_DIR_MAX_CHILDREN && legacy_size == Some(node.size_bytes);
+            if !valid_ddir && !valid_legacy {
+                return false;
+            }
+        } else {
+            if ddir_size != Some(node.size_bytes) {
+                return false;
+            }
+            if node.indirect_extent_block == 0
+                && (node.child_count as u64) > total_inline_blocks.saturating_mul(DIRENT_SLOTS_PER_BLOCK as u64)
+            {
+                return false;
+            }
+        }
     }
     if node.kind == NODE_KIND_SYMLINK && node.size_bytes > SYMLINK_TARGET_MAX {
         return false;
     }
 
-    if node.xattr_extent.blocks == 0 {
-        node.xattr_extent.block == 0
-    } else {
-        node.xattr_extent.blocks == 1 && extent_is_valid(node.xattr_extent, data_lba, total_blocks)
-    }
+    true
 }
 
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn open(dev: &'d mut D) -> FsResult<Self> {
-        let mut block = [0u8; BLOCK_SIZE];
-        dev.read_block(SUPERBLOCK_LBA, &mut block).map_err(|_| FsError::Io)?;
-        let sb = read_superblock(&block);
-        if sb.magic != MAGIC
-            || sb.version != VERSION
-            || sb.block_size as usize != BLOCK_SIZE
-            || sb.bitmap_lba != BITMAP_LBA
-            || sb.crc_table_lba != CRC_TABLE_LBA
-            || sb.crc_table_blocks != CRC_TABLE_BLOCKS
-            || sb.node_table_lba != NODE_TABLE_LBA
-            || sb.node_table_blocks != NODE_TABLE_BLOCKS
-            || sb.node_count != NODE_COUNT
-            || sb.journal_lba != JOURNAL_LBA
-            || sb.journal_blocks != JOURNAL_BLOCKS
-            || sb.snapshot_lba != SNAPSHOT_LBA
-            || sb.snapshot_blocks != SNAPSHOT_BLOCKS
-            || sb.data_lba != DATA_LBA
-            || sb.total_blocks > dev.block_count()
-            || sb.owner_guid != DUETOS_OWNER_GUID
-        {
-            return Err(FsError::Invalid);
-        }
-        let want_crc = sb.sb_crc32;
-        let got_crc = compute_sb_crc(&sb);
-        if want_crc != got_crc {
-            return Err(FsError::Corrupt);
-        }
+        let (mut sb, layout) = read_validated_superblock(&*dev)?;
+        // Legacy oversized single-CRC-block images (see
+        // DiskLayout::from_superblock) mount at their effective span:
+        // every in-memory bound (bitmap, extents, fsck sweeps, data
+        // reads) uses the layout's total_blocks. A later fsck repair
+        // persists that span; the blocks past it were never allocatable.
+        sb.total_blocks = layout.total_blocks;
         // Replay any committed-but-unfinished journal txn. Must run
         // BEFORE we load the bitmap / crc_table so a torn write to
         // either of those structures gets rolled forward first. On a
@@ -185,13 +287,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let next_txn_id = if dev.is_read_only() {
             1
         } else {
-            journal::replay(dev, JOURNAL_LBA, sb.total_blocks)?
+            journal::replay(dev, &layout)?
         };
         let bitmap = BitmapAllocator::load(dev, sb.total_blocks).map_err(|_| FsError::Io)?;
-        let crc_table = CrcTable::load(dev).map_err(|_| FsError::Io)?;
+        let crc_table = CrcTable::load(dev, layout.crc_table_blocks).map_err(crc_table_err)?;
         Ok(Self {
             dev,
             sb,
+            layout,
             bitmap,
             crc_table,
             next_txn_id,
@@ -201,6 +304,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     #[allow(dead_code)]
     pub fn superblock(&self) -> &Superblock {
         &self.sb
+    }
+
+    #[allow(dead_code)]
+    pub fn layout(&self) -> &DiskLayout {
+        &self.layout
     }
 
     #[allow(dead_code)]
@@ -223,8 +331,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         let lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
         let mut node = Node::unused();
         unsafe { core::slice::from_raw_parts_mut((&mut node) as *mut Node as *mut u8, NODE_SIZE) }
             .copy_from_slice(&block[off..off + NODE_SIZE]);
@@ -262,8 +370,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         let lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
         let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
-        let mut block = [0u8; BLOCK_SIZE];
-        self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+        let mut block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev.read_block(lba, &mut *block).map_err(|_| FsError::Io)?;
         block[off..off + NODE_SIZE]
             .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
         // Atomic via the journal: the node-table block + the matching
@@ -271,18 +379,287 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // between the two leaves the on-disk node valid but its CRC
         // entry stale (or vice versa) — fsck would flag it as
         // corruption when the FS is actually self-consistent.
-        let crc = crc32(&block);
+        //
+        // Every other CRC mutator flushes before returning, so the
+        // table is normally clean here; flush any leftover dirty
+        // blocks first (same non-journaled semantics they already had)
+        // so this txn carries exactly the node block + the single CRC
+        // block that covers it (node-table LBAs always sit in CRC
+        // block 0), well inside MAX_JOURNAL_OPS.
+        self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+        let crc = crc32(&*block);
         self.crc_table.set(lba, crc);
-        let crc_block = self.crc_table.materialise();
         let txn_id = self.next_txn_id;
         self.next_txn_id = txn_id.saturating_add(1).max(1);
-        journal::apply(
-            self.dev,
-            JOURNAL_LBA,
-            txn_id,
-            &[(lba, &block), (CRC_TABLE_LBA, &crc_block)],
-        )?;
+        let empty: &[u8] = &[];
+        let mut ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        ops[0] = (lba, &*block);
+        // `None` = more dirty CRC blocks than journal slots: refuse
+        // rather than drop a dirty block or overrun the journal.
+        let crc_ops = self
+            .crc_table
+            .materialise_dirty(&mut ops[1..])
+            .ok_or(FsError::Invalid)?;
+        journal::apply(self.dev, &self.layout, txn_id, &ops[..1 + crc_ops])?;
+        self.crc_table.mark_clean();
         Ok(())
+    }
+
+    /// Atomically commit an updated node block, the in-memory live bitmap, and
+    /// all dirty CRC-table blocks through the journal (strictly respecting
+    /// `MAX_JOURNAL_OPS = 7`).
+    ///
+    /// Used by Copy-on-Write file and directory updates after new data blocks
+    /// have already been written to unreferenced LBAs and their CRCs staged in
+    /// `self.crc_table`, and after replaced old LBAs have been freed in
+    /// `self.bitmap`.
+    ///
+    /// If a large write dirtied more high CRC-table blocks (`idx >= 1`, data
+    /// LBAs >= 1024) than fit alongside `(node_block, bitmap_block, crc_block_0)`
+    /// in a single 7-op journal transaction, the overflow high CRC blocks are
+    /// pre-committed in journaled batches of up to `MAX_JOURNAL_OPS` first.
+    /// Because those blocks only gained entries for newly allocated,
+    /// not-yet-referenced LBAs (never touching `BITMAP_LBA`, node-table LBAs,
+    /// or any live block's CRC), a power loss before the final commit still
+    /// leaves the pre-write filesystem 100% consistent and `fsck`-clean.
+    pub(crate) fn commit_node_and_bitmap(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        let res = self.commit_node_and_bitmap_inner(id, node);
+        if res.is_err() {
+            // Replay any committed-but-unapplied journal transaction first so
+            // the reloaded bitmap and CRC table match the post-commit disk
+            // state rather than a partially applied transaction.
+            if !self.dev.is_read_only() {
+                if let Ok(next) = journal::replay(self.dev, &self.layout) {
+                    self.next_txn_id = next;
+                }
+            }
+            // Reload on-disk bitmap and CRC table in place so a failed commit
+            // never leaves live `Fs` with uncommitted bitmap frees or dirty
+            // CRC entries that a later mutation could act on or flush.
+            if let Ok(reloaded_bm) = BitmapAllocator::load(self.dev, self.sb.total_blocks) {
+                self.bitmap = reloaded_bm;
+            }
+            let _ = self.crc_table.reload_from_disk(self.dev);
+        }
+        res
+    }
+
+    fn commit_node_and_bitmap_inner(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        if id >= self.sb.node_count {
+            return Err(FsError::Invalid);
+        }
+        if !node_semantics_are_valid(
+            id,
+            node,
+            self.sb.root_node,
+            self.sb.node_count,
+            self.sb.data_lba,
+            self.sb.total_blocks,
+        ) {
+            return Err(FsError::Invalid);
+        }
+        let node_lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
+        let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
+        let mut node_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev
+            .read_block(node_lba, &mut *node_block)
+            .map_err(|_| FsError::Io)?;
+        node_block[off..off + NODE_SIZE]
+            .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
+
+        self.crc_table.set(node_lba, crc32(&*node_block));
+        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
+
+        let dev = &mut *self.dev;
+        let layout = self.layout;
+        let next_txn_id = &mut self.next_txn_id;
+        let bitmap_bytes = self.bitmap.as_bytes();
+
+        let empty: &[u8] = &[];
+        let mut all_dirty: [(u32, &[u8]); MAX_CRC_TABLE_BLOCKS as usize] = [(0, empty); MAX_CRC_TABLE_BLOCKS as usize];
+        let dirty_n = self
+            .crc_table
+            .materialise_dirty(&mut all_dirty)
+            .ok_or(FsError::Invalid)?;
+
+        let (crc0_op, high_ops) = if dirty_n > 0 && all_dirty[0].0 == CRC_TABLE_LBA {
+            (Some(all_dirty[0]), &all_dirty[1..dirty_n])
+        } else {
+            (None, &all_dirty[..dirty_n])
+        };
+
+        let max_final_high = MAX_JOURNAL_OPS - 2 - usize::from(crc0_op.is_some());
+        let tail_high = if high_ops.len() > max_final_high {
+            let pre_len = high_ops.len() - max_final_high;
+            let mut cursor = 0usize;
+            while cursor < pre_len {
+                let end = (cursor + MAX_JOURNAL_OPS).min(pre_len);
+                let txn_id = *next_txn_id;
+                *next_txn_id = txn_id.saturating_add(1).max(1);
+                journal::apply(dev, &layout, txn_id, &high_ops[cursor..end])?;
+                cursor = end;
+            }
+            &high_ops[pre_len..]
+        } else {
+            high_ops
+        };
+
+        let mut final_ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        final_ops[0] = (node_lba, &*node_block);
+        final_ops[1] = (BITMAP_LBA, bitmap_bytes);
+        let mut op_count = 2usize;
+        if let Some(op) = crc0_op {
+            final_ops[op_count] = op;
+            op_count += 1;
+        }
+        for &op in tail_high {
+            final_ops[op_count] = op;
+            op_count += 1;
+        }
+        debug_assert!(op_count <= MAX_JOURNAL_OPS);
+
+        let txn_id = *next_txn_id;
+        *next_txn_id = txn_id.saturating_add(1).max(1);
+        journal::apply(dev, &layout, txn_id, &final_ops[..op_count])?;
+
+        self.bitmap.mark_clean();
+        self.crc_table.mark_clean();
+        Ok(())
+    }
+
+    /// Atomically commit up to 2 unpinned in-place data block writes alongside
+    /// an updated node block and all affected CRC-table blocks through a single
+    /// journal transaction. Used by the unpinned directory update fast path so
+    /// unpinned directory blocks stay in place (preserving root's initial LBA)
+    /// while still being atomic against torn writes.
+    pub(crate) fn commit_blocks_and_node(
+        &mut self,
+        id: u32,
+        node: &Node,
+        data_writes: &[(u32, &[u8; BLOCK_SIZE])],
+    ) -> FsResult<()> {
+        let res = self.commit_blocks_and_node_inner(id, node, data_writes);
+        if res.is_err() {
+            if !self.dev.is_read_only() {
+                if let Ok(next) = journal::replay(self.dev, &self.layout) {
+                    self.next_txn_id = next;
+                }
+            }
+            let _ = self.crc_table.reload_from_disk(self.dev);
+        }
+        res
+    }
+
+    fn commit_blocks_and_node_inner(
+        &mut self,
+        id: u32,
+        node: &Node,
+        data_writes: &[(u32, &[u8; BLOCK_SIZE])],
+    ) -> FsResult<()> {
+        if id >= self.sb.node_count || data_writes.len() > 2 {
+            return Err(FsError::Invalid);
+        }
+        if !node_semantics_are_valid(
+            id,
+            node,
+            self.sb.root_node,
+            self.sb.node_count,
+            self.sb.data_lba,
+            self.sb.total_blocks,
+        ) {
+            return Err(FsError::Invalid);
+        }
+        for &(lba, _) in data_writes {
+            if lba < self.sb.data_lba || lba >= self.sb.total_blocks {
+                return Err(FsError::Invalid);
+            }
+        }
+        self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+
+        let node_lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
+        let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
+        let mut node_block = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.dev
+            .read_block(node_lba, &mut *node_block)
+            .map_err(|_| FsError::Io)?;
+        node_block[off..off + NODE_SIZE]
+            .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
+
+        self.crc_table.set(node_lba, crc32(&*node_block));
+        for &(lba, buf) in data_writes {
+            self.crc_table.set(lba, crc32(buf.as_slice()));
+        }
+
+        let empty: &[u8] = &[];
+        let mut ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        let mut op_count = 0usize;
+        for &(lba, buf) in data_writes {
+            ops[op_count] = (lba, buf.as_slice());
+            op_count += 1;
+        }
+        ops[op_count] = (node_lba, &*node_block);
+        op_count += 1;
+        let crc_ops = self
+            .crc_table
+            .materialise_dirty(&mut ops[op_count..])
+            .ok_or(FsError::Invalid)?;
+        op_count += crc_ops;
+        debug_assert!(op_count <= MAX_JOURNAL_OPS);
+
+        let txn_id = self.next_txn_id;
+        self.next_txn_id = txn_id.saturating_add(1).max(1);
+        journal::apply(self.dev, &self.layout, txn_id, &ops[..op_count])?;
+        self.crc_table.mark_clean();
+        Ok(())
+    }
+
+    /// Restore in-memory CRC entries for every LBA in `runs` back to the
+    /// on-disk CRC table values (allocation-free). Returns `true` iff every
+    /// CRC-table block read succeeded; caller marks the CRC table clean only
+    /// after all rollbacks succeed.
+    pub(crate) fn rollback_crc_for_runs(&mut self, runs: &[Extent]) -> bool {
+        let mut cached_idx: Option<u32> = None;
+        let Ok(mut blk) = BlockBuf::new_zeroed() else {
+            return false;
+        };
+        for ext in runs {
+            for k in 0..ext.blocks {
+                let lba = ext.block + k;
+                let idx = lba / CRC_ENTRIES_PER_BLOCK;
+                if idx >= self.layout.crc_table_blocks {
+                    continue;
+                }
+                if cached_idx != Some(idx) {
+                    if self.dev.read_block(CRC_TABLE_LBA + idx, &mut *blk).is_err() {
+                        return false;
+                    }
+                    cached_idx = Some(idx);
+                }
+                let off = ((lba % CRC_ENTRIES_PER_BLOCK) as usize) * 4;
+                let orig = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+                self.crc_table.set(lba, orig);
+            }
+        }
+        true
+    }
+
+    /// Read the active snapshot's pinned-block bitmap if a snapshot is present.
+    pub(crate) fn read_pinned_bitmap_opt(&self) -> FsResult<Option<BlockBuf>> {
+        if self.sb.snapshot_present == SNAPSHOT_PRESENT_YES {
+            Ok(Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// True if an active snapshot pins `lba` (so modifying it in-place would
+    /// corrupt the frozen snapshot).
+    pub(crate) fn is_block_pinned_by_snapshot(&self, lba: u32) -> FsResult<bool> {
+        if self.sb.snapshot_present != SNAPSHOT_PRESENT_YES {
+            return Ok(false);
+        }
+        let pinned = crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?;
+        Ok(BitmapAllocator::is_pinned_bit(&pinned, lba))
     }
 
     pub(crate) fn alloc_node(&mut self) -> FsResult<u32> {
@@ -303,26 +680,25 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // snapshot captured. The read happens once per alloc — the
         // snapshot bitmap doesn't change during normal FS operation,
         // only on snapshot_create / restore.
-        let pinned_buf: Option<[u8; BLOCK_SIZE]> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
-            Some(crate::snapshot::read_pinned_bitmap(self.dev)?)
+        let pinned_buf: Option<BlockBuf> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
+            Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?)
         } else {
             None
         };
-        let lba = match pinned_buf.as_ref() {
+        let lba = match pinned_buf.as_deref() {
             Some(pinned) => self.bitmap.alloc_run_with_pinned(n, Some(pinned)),
             None => self.bitmap.alloc_run(n),
         }
         .ok_or(FsError::NoSpaceData)?;
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
-        // Update bitmap's own CRC entry.
-        let mut bm = [0u8; BLOCK_SIZE];
-        self.dev.read_block(BITMAP_LBA, &mut bm).map_err(|_| FsError::Io)?;
-        self.crc_table.set(BITMAP_LBA, crc32(&bm));
+        // Update bitmap's own CRC entry directly from the flushed in-memory bitmap.
+        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
         // Zero each newly-allocated data block + checksum.
-        let zero = [0u8; BLOCK_SIZE];
+        let zero = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        let zero_crc = crc32(&*zero);
         for i in 0..n {
-            self.dev.write_block(lba + i, &zero).map_err(|_| FsError::Io)?;
-            self.crc_table.set(lba + i, crc32(&zero));
+            self.dev.write_block(lba + i, &*zero).map_err(|_| FsError::Io)?;
+            self.crc_table.set(lba + i, zero_crc);
         }
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
         Ok(lba)
@@ -331,30 +707,183 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub(crate) fn free_run(&mut self, lba: u32, n: u32) -> FsResult<()> {
         self.bitmap.free_run(lba, n);
         self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
-        let mut bm = [0u8; BLOCK_SIZE];
-        self.dev.read_block(BITMAP_LBA, &mut bm).map_err(|_| FsError::Io)?;
-        self.crc_table.set(BITMAP_LBA, crc32(&bm));
+        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
         // Don't bother clearing the freed blocks' CRC entries; the
         // next alloc that takes them will overwrite. Saves one I/O.
         self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
         Ok(())
     }
 
-    pub(crate) fn free_node_extents(&mut self, node: &Node) -> FsResult<()> {
-        let n = (node.extent_count as usize).min(MAX_INLINE_EXTENTS);
-        for i in 0..n {
-            let e = node.extents[i];
-            if e.blocks > 0 && e.block != 0 {
-                self.free_run(e.block, e.blocks)?;
+    /// Load the full validated extent list (inline + optional indirect block)
+    /// for `node`. Rejects self-referencing indirect/xattr blocks, overlapping
+    /// extents, and total allocated blocks exceeding the volume data region.
+    /// Allocates fallibly on the kernel heap (at most `MAX_TOTAL_EXTENTS = 518`
+    /// entries).
+    pub(crate) fn load_node_extents(&self, node: &Node) -> FsResult<Vec<Extent>> {
+        let inline_n = node.extent_count as usize;
+        if inline_n > MAX_INLINE_EXTENTS {
+            return Err(FsError::Corrupt);
+        }
+        let max_data_blocks = self.sb.total_blocks.saturating_sub(self.sb.data_lba);
+        let xattr_lba = if node.xattr_extent.blocks == 0 {
+            if node.xattr_extent.block != 0 {
+                return Err(FsError::Corrupt);
+            }
+            None
+        } else if node.xattr_extent.blocks == 1
+            && extent_is_valid(node.xattr_extent, self.sb.data_lba, self.sb.total_blocks)
+        {
+            Some(node.xattr_extent.block)
+        } else {
+            return Err(FsError::Corrupt);
+        };
+
+        if node.indirect_extent_block == 0 {
+            let mut exts = Vec::new();
+            exts.try_reserve_exact(inline_n).map_err(|_| FsError::Io)?;
+            let mut total_blocks = 0u32;
+            let mut capacity_bytes = 0u64;
+            for i in 0..inline_n {
+                let e = node.extents[i];
+                if !extent_is_valid(e, self.sb.data_lba, self.sb.total_blocks)
+                    || xattr_lba.is_some_and(|xl| extent_covers_lba(e, xl))
+                {
+                    return Err(FsError::Corrupt);
+                }
+                for prev in &node.extents[..i] {
+                    if extents_overlap(*prev, e) {
+                        return Err(FsError::Corrupt);
+                    }
+                }
+                total_blocks = total_blocks.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+                if total_blocks > max_data_blocks {
+                    return Err(FsError::Corrupt);
+                }
+                capacity_bytes = capacity_bytes
+                    .checked_add((e.blocks as u64) * (BLOCK_SIZE as u64))
+                    .ok_or(FsError::Corrupt)?;
+                exts.push(e);
+            }
+            if (node.size_bytes as u64) > capacity_bytes {
+                return Err(FsError::Corrupt);
+            }
+            return Ok(exts);
+        }
+
+        if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR)
+            || inline_n != MAX_INLINE_EXTENTS
+            || xattr_lba == Some(node.indirect_extent_block)
+        {
+            return Err(FsError::Corrupt);
+        }
+
+        let mut ib_buf = BlockBuf::new_zeroed().map_err(|_| FsError::Io)?;
+        self.read_data_block(node.indirect_extent_block, &mut *ib_buf)?;
+        let ind_count = IndirectExtentBlock::parse_header(&ib_buf).ok_or(FsError::Corrupt)?;
+        if ind_count == 0 {
+            return Err(FsError::Corrupt);
+        }
+
+        let total_n = inline_n + (ind_count as usize);
+        let mut exts = Vec::new();
+        exts.try_reserve_exact(total_n).map_err(|_| FsError::Io)?;
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        ranges.try_reserve_exact(total_n).map_err(|_| FsError::Io)?;
+
+        let mut total_blocks = 0u32;
+        let mut capacity_bytes = 0u64;
+        for &e in &node.extents[..inline_n] {
+            if !extent_is_valid(e, self.sb.data_lba, self.sb.total_blocks)
+                || extent_covers_lba(e, node.indirect_extent_block)
+                || xattr_lba.is_some_and(|xl| extent_covers_lba(e, xl))
+            {
+                return Err(FsError::Corrupt);
+            }
+            total_blocks = total_blocks.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+            if total_blocks > max_data_blocks {
+                return Err(FsError::Corrupt);
+            }
+            capacity_bytes = capacity_bytes
+                .checked_add((e.blocks as u64) * (BLOCK_SIZE as u64))
+                .ok_or(FsError::Corrupt)?;
+            exts.push(e);
+            ranges.push((e.block, e.block + e.blocks));
+        }
+
+        for i in 0..(ind_count as usize) {
+            let e = IndirectExtentBlock::read_extent(&ib_buf, i);
+            if !extent_is_valid(e, self.sb.data_lba, self.sb.total_blocks)
+                || extent_covers_lba(e, node.indirect_extent_block)
+                || xattr_lba.is_some_and(|xl| extent_covers_lba(e, xl))
+            {
+                return Err(FsError::Corrupt);
+            }
+            total_blocks = total_blocks.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+            if total_blocks > max_data_blocks {
+                return Err(FsError::Corrupt);
+            }
+            capacity_bytes = capacity_bytes
+                .checked_add((e.blocks as u64) * (BLOCK_SIZE as u64))
+                .ok_or(FsError::Corrupt)?;
+            exts.push(e);
+            ranges.push((e.block, e.block + e.blocks));
+        }
+
+        if (node.size_bytes as u64) > capacity_bytes {
+            return Err(FsError::Corrupt);
+        }
+        if node.kind == NODE_KIND_DIR
+            && (node.child_count as u64) > (total_blocks as u64).saturating_mul(DIRENT_SLOTS_PER_BLOCK as u64)
+        {
+            return Err(FsError::Corrupt);
+        }
+
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(FsError::Corrupt);
             }
         }
-        // v8 — also free the per-node xattr block. The unlink path
-        // already calls this before recycling the node, so a node
-        // with xattrs released cleanly never leaks the block.
-        if node.xattr_extent.blocks > 0 && node.xattr_extent.block != 0 {
-            self.free_run(node.xattr_extent.block, node.xattr_extent.blocks)?;
+
+        Ok(exts)
+    }
+
+    /// Total allocated data blocks owned by `node` across inline + indirect
+    /// extents (excluding the indirect extent block itself and xattr block).
+    #[allow(dead_code)] // also exercised by hosted tests
+    pub(crate) fn node_total_blocks(&self, node: &Node) -> FsResult<u32> {
+        if node.indirect_extent_block == 0 {
+            return Ok(node.total_blocks());
         }
-        Ok(())
+        let exts = self.load_node_extents(node)?;
+        let mut total = 0u32;
+        for e in &exts {
+            total = total.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+        }
+        Ok(total)
+    }
+
+    /// Atomically free all data extents, any indirect extent block, and any
+    /// xattr block owned by `node`, then clear `node_id` to `Node::unused()`
+    /// through the journal. Any active snapshot bitmap still pins the freed
+    /// LBAs until restored.
+    pub(crate) fn free_node_and_extents(&mut self, node_id: u32, node: &Node, exts: &[Extent]) -> FsResult<()> {
+        self.sync()?;
+        for e in exts {
+            if e.blocks > 0 && e.block != 0 {
+                self.bitmap.free_run(e.block, e.blocks);
+            }
+        }
+        if node.indirect_extent_block != 0 {
+            self.bitmap.mark_free(node.indirect_extent_block);
+        }
+        // v8 — also free the per-node xattr block.
+        if node.xattr_extent.blocks > 0 && node.xattr_extent.block != 0 {
+            self.bitmap.free_run(node.xattr_extent.block, node.xattr_extent.blocks);
+        }
+        let mut zero = Node::unused();
+        zero.parent_id = INVALID_NODE_ID;
+        self.commit_node_and_bitmap(node_id, &zero)
     }
 
     /// Read a *data* block (LBA >= data_lba) and verify its
@@ -378,7 +907,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// table in lockstep. Use this for every file/dir-children
     /// block write so fsck can verify integrity later.
     pub(crate) fn write_data_block(&mut self, lba: u32, src: &[u8]) -> FsResult<()> {
-        if lba < self.sb.data_lba || src.len() != BLOCK_SIZE {
+        if lba < self.sb.data_lba || lba >= self.sb.total_blocks || src.len() != BLOCK_SIZE {
             return Err(FsError::Invalid);
         }
         self.dev.write_block(lba, src).map_err(|_| FsError::Io)?;
@@ -391,10 +920,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if name.is_empty() || name.len() > NAME_MAX {
             return Err(FsError::NameTooLong);
         }
-        for &b in name {
-            if b == 0 || b == b'/' || b == b':' {
-                return Err(FsError::Invalid);
-            }
+        if !is_valid_dirent_name(name) {
+            return Err(FsError::Invalid);
         }
         Ok(())
     }
@@ -455,6 +982,10 @@ pub(crate) fn compute_sb_crc(sb: &Superblock) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{
+        COMPAT_DATA_LBA as DATA_LBA, COMPAT_JOURNAL_LBA as JOURNAL_LBA, COMPAT_SNAPSHOT_LBA as SNAPSHOT_LBA, NODE_COUNT,
+    };
+    use crate::test_support::VecBlockDev;
 
     #[test]
     fn crafted_directory_child_count_is_rejected_before_indexing() {
@@ -483,51 +1014,6 @@ mod tests {
             DATA_LBA,
             DATA_LBA + 8,
         ));
-    }
-
-    struct VecBlockDev {
-        blocks: alloc::vec::Vec<[u8; BLOCK_SIZE]>,
-        read_only: bool,
-    }
-
-    impl VecBlockDev {
-        fn new(count: usize) -> Self {
-            Self {
-                blocks: alloc::vec![[0u8; BLOCK_SIZE]; count],
-                read_only: false,
-            }
-        }
-    }
-
-    impl BlockDevice for VecBlockDev {
-        fn block_count(&self) -> u32 {
-            self.blocks.len() as u32
-        }
-
-        fn is_read_only(&self) -> bool {
-            self.read_only
-        }
-
-        fn read_block(&self, lba: u32, dst: &mut [u8]) -> Result<(), crate::block_dev::BlockError> {
-            let idx = lba as usize;
-            if idx >= self.blocks.len() || dst.len() != BLOCK_SIZE {
-                return Err(crate::block_dev::BlockError::OutOfRange);
-            }
-            dst.copy_from_slice(&self.blocks[idx]);
-            Ok(())
-        }
-
-        fn write_block(&mut self, lba: u32, src: &[u8]) -> Result<(), crate::block_dev::BlockError> {
-            if self.read_only {
-                return Err(crate::block_dev::BlockError::ReadOnly);
-            }
-            let idx = lba as usize;
-            if idx >= self.blocks.len() || src.len() != BLOCK_SIZE {
-                return Err(crate::block_dev::BlockError::OutOfRange);
-            }
-            self.blocks[idx].copy_from_slice(src);
-            Ok(())
-        }
     }
 
     #[test]
@@ -630,14 +1116,15 @@ mod tests {
         assert!(crate::mkfs::format(&mut dev).is_ok());
 
         let hostile_payload = [0xAAu8; BLOCK_SIZE];
+        let layout = DiskLayout::for_total_blocks(64).expect("64-block layout");
         // Direct apply/inject APIs must refuse protected and OOB targets.
         for bad_target in [SUPERBLOCK_LBA, JOURNAL_LBA, JOURNAL_LBA + 1, SNAPSHOT_LBA, 64, u32::MAX] {
             assert!(matches!(
-                journal::apply(&mut dev, JOURNAL_LBA, 1, &[(bad_target, &hostile_payload)]),
+                journal::apply(&mut dev, &layout, 1, &[(bad_target, &hostile_payload)]),
                 Err(FsError::Invalid)
             ));
             assert!(matches!(
-                journal::inject_committed_for_test(&mut dev, JOURNAL_LBA, 1, &[(bad_target, &hostile_payload)]),
+                journal::inject_committed_for_test(&mut dev, &layout, 1, &[(bad_target, &hostile_payload)]),
                 Err(FsError::Invalid)
             ));
         }
@@ -785,5 +1272,19 @@ mod tests {
         assert_eq!(&buf[0..4], &[0xEEu8; 4]);
         assert_eq!(&buf[4..12], &[0u8; 8]);
         assert_eq!(&buf[12..16], b"TAIL");
+    }
+
+    #[test]
+    fn fs_struct_and_bitmap_allocator_stay_small_on_stack() {
+        assert!(
+            core::mem::size_of::<BitmapAllocator>() <= 64,
+            "BitmapAllocator must stay heap-backed (got {} bytes)",
+            core::mem::size_of::<BitmapAllocator>()
+        );
+        assert!(
+            core::mem::size_of::<Fs<'_, VecBlockDev>>() <= 512,
+            "Fs<'_, _> must stay small on the kernel stack (got {} bytes)",
+            core::mem::size_of::<Fs<'_, VecBlockDev>>()
+        );
     }
 }

@@ -3,22 +3,33 @@
 typedef unsigned long NTSTATUS;
 
 #define STATUS_SUCCESS 0x00000000UL
+#define STATUS_USER_APC 0x000000C0UL
+#define STATUS_ALERTED 0x00000101UL
 #define STATUS_PENDING 0x00000103UL
 #define STATUS_PROCESS_NOT_IN_JOB 0x00000123UL
 #define STATUS_PROCESS_IN_JOB 0x00000124UL
+
+#define WAIT_OBJECT_0_IO 0x00000000UL
+#define WAIT_IO_COMPLETION_IO 0x000000C0UL
+#define WAIT_TIMEOUT_IO 258UL
+#define WAIT_FAILED_IO 0xFFFFFFFFUL
 
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_PATH_NOT_FOUND 3UL
 #define ERROR_ACCESS_DENIED 5UL
 #define ERROR_INVALID_HANDLE 6UL
 #define ERROR_GEN_FAILURE 31UL
+#define ERROR_SHARING_VIOLATION 32UL
 #define ERROR_FILE_EXISTS 80UL
 #define ERROR_INVALID_PARAMETER 87UL
 #define ERROR_INSUFFICIENT_BUFFER 122UL
 #define ERROR_ALREADY_EXISTS 183UL
 #define ERROR_FILENAME_EXCED_RANGE 206UL
+#define ERROR_ABANDONED_WAIT_0 735UL
 #define ERROR_IO_INCOMPLETE 996UL
 #define ERROR_NOT_SUPPORTED 50UL
+
+#define IOCP_REMOVE_FLAG_ALERTABLE (1ULL << 62)
 
 #define JOB_OBJECT_ALL_ACCESS 0x001F001FUL
 
@@ -31,6 +42,9 @@ extern NTSTATUS NtQueryInformationJobObject(HANDLE JobHandle, ULONG JobObjectInf
                                             void* JobObjectInformation, ULONG JobObjectInformationLength,
                                             ULONG* ReturnLength);
 extern ULONG RtlNtStatusToDosError(NTSTATUS Status);
+extern unsigned int kernel32_drain_user_apcs(void);
+extern NTSTATUS kernel32_test_alert(void);
+extern __declspec(dllexport) DWORD WaitForSingleObjectEx(HANDLE h, DWORD timeout_ms, BOOL bAlertable);
 
 static BOOL kernel32_job_fail(NTSTATUS status)
 {
@@ -456,18 +470,17 @@ __declspec(dllexport) BOOL QueryInformationJobObject(HANDLE job, int info_class,
     return status == STATUS_SUCCESS ? 1 : kernel32_job_fail(status);
 }
 
-/* CreateIoCompletionPort — for v0 we keep an in-memory ring of
- * up to 32 pending completions per port. Single-threaded scope
- * matches the rest of the v0 kernel32 surface; matches the
- * smoke-test usage pattern of "post N, get N within the same
- * thread".
+/* CreateIoCompletionPort — backed by the real kernel `ipc::IocpPort` via
+ * SYS_IOCP_CREATE / SET / REMOVE / CLOSE / POST (with a small in-process
+ * fallback ring ONLY if SYS_IOCP_CREATE is denied in a cap-restricted
+ * sandbox).
  *
- * T7-03: file→IOCP binding table. CreateIoCompletionPort with
- * a non-INVALID hFile + non-NULL hExisting registers the
- * binding so subsequent overlapped ReadFile / WriteFile calls
- * post a completion packet to the bound port. Only positive,
- * generation-bearing handles with a low file-slot tag are valid
- * binding sources; others ignore the call and return the port.
+ * File handles (`kernel32_is_file_handle`) record bindings in `g_iocp_bindings`
+ * so overlapped ReadFile / WriteFile post to the port via SYS_IOCP_POST and
+ * signal `OVERLAPPED::hEvent`. Socket handles (`0..255`, kernel socket pool
+ * indices) bind directly in the kernel via SYS_SOCKET_OP (`kSockOpBindIocp`),
+ * so WSARecv / WSASend / WSARecvFrom post genuine `ipc::IocpCompletion`
+ * packets to the associated `IocpPort`.
  */
 #define DUETOS_IOCP_RING 32
 typedef struct
@@ -481,6 +494,7 @@ typedef struct
     DuetosIocpEntry ring[DUETOS_IOCP_RING];
     int head, tail;
     int in_use;
+    int refs;
 } DuetosIocp;
 
 #define DUETOS_IOCP_MAX 4
@@ -496,6 +510,95 @@ typedef struct
 } DuetosIocpBinding;
 static DuetosIocpBinding g_iocp_bindings[DUETOS_IOCP_BINDING_SLOTS];
 
+static BOOL kernel32_is_kernel_iocp_handle(unsigned long long raw)
+{
+    const unsigned long long tag = raw & 0xFFFULL;
+    const unsigned long long generation = raw >> 12;
+    return raw <= 0x7FFFFFFFULL && generation != 0 && tag >= 0xB00ULL && tag < 0xB40ULL;
+}
+
+static long long kernel32_iocp_create_kernel(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)159) /* SYS_IOCP_CREATE */ : "memory");
+    return rv;
+}
+
+static long long kernel32_iocp_post_kernel(HANDLE iocp, DWORD bytes, unsigned long long key, void* ov)
+{
+    register long long r10_ov __asm__("r10") = (long long)(unsigned long long)(UINT_PTR)ov;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)213) /* SYS_IOCP_POST */, "D"((long long)(unsigned long long)(UINT_PTR)iocp),
+                       "S"((long long)(unsigned long long)bytes), "d"((long long)key), "r"(r10_ov)
+                     : "memory");
+    return rv;
+}
+
+static long long kernel32_iocp_set_kernel(HANDLE iocp, unsigned long long key, void* ov, unsigned long status,
+                                          unsigned long long bytes)
+{
+    register long long r10_st __asm__("r10") = (long long)(unsigned long long)status;
+    register long long r8_inf __asm__("r8") = (long long)bytes;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)160) /* SYS_IOCP_SET */, "D"((long long)(unsigned long long)(UINT_PTR)iocp),
+                       "S"((long long)key), "d"((long long)(unsigned long long)(UINT_PTR)ov), "r"(r10_st), "r"(r8_inf)
+                     : "memory");
+    return rv;
+}
+
+static long long kernel32_iocp_remove_kernel(HANDLE iocp, unsigned long long* out_key, unsigned long long* out_ov,
+                                             unsigned long long out_iosb[2], unsigned long long timeout_arg)
+{
+    register long long r10_iosb __asm__("r10") = (long long)(unsigned long long)(UINT_PTR)out_iosb;
+    register long long r8_to __asm__("r8") = (long long)timeout_arg;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)161) /* SYS_IOCP_REMOVE */, "D"((long long)(unsigned long long)(UINT_PTR)iocp),
+                       "S"((long long)(unsigned long long)(UINT_PTR)out_key),
+                       "d"((long long)(unsigned long long)(UINT_PTR)out_ov), "r"(r10_iosb), "r"(r8_to)
+                     : "memory");
+    return rv;
+}
+
+static long long kernel32_iocp_close_kernel(HANDLE iocp)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)162) /* SYS_IOCP_CLOSE */, "D"((long long)(unsigned long long)(UINT_PTR)iocp)
+                     : "memory");
+    return rv;
+}
+
+static long long kernel32_sock_bind_iocp(unsigned long long sock_idx, HANDLE iocp, unsigned long long key)
+{
+    register long long r10_key __asm__("r10") = (long long)key;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)153) /* SYS_SOCKET_OP */, "D"((long long)17) /* kSockOpBindIocp */,
+                       "S"((long long)sock_idx), "d"((long long)(unsigned long long)(UINT_PTR)iocp), "r"(r10_key)
+                     : "memory");
+    return rv;
+}
+
+static void kernel32_event_set_raw(unsigned long long ev_raw)
+{
+    const unsigned long long clean = ev_raw & ~1ULL;
+    if (clean == 0ULL)
+        return;
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)clean)
+                     : "memory");
+}
+
 static int win32_iocp_slot_of_handle(HANDLE iocp)
 {
     unsigned long long h = (unsigned long long)(UINT_PTR)iocp;
@@ -507,9 +610,8 @@ static int win32_iocp_slot_of_handle(HANDLE iocp)
     return slot;
 }
 
-/* Push a completion packet onto a port. Drops on full ring
- * (matches PostQueuedCompletionStatus's behaviour). Returns 1
- * on enqueue, 0 on full/closed. */
+/* Push a completion packet onto a port (kernel IOCP or legacy fallback).
+ * Returns 1 on enqueue, 0 on full/closed. */
 static int win32_iocp_post_internal(int slot, DWORD bytes, unsigned long long key, void* ov)
 {
     if (slot < 0 || slot >= DUETOS_IOCP_MAX || !g_iocp[slot].in_use)
@@ -522,6 +624,36 @@ static int win32_iocp_post_internal(int slot, DWORD bytes, unsigned long long ke
     g_iocp[slot].ring[g_iocp[slot].tail].ov = ov;
     g_iocp[slot].tail = next;
     return 1;
+}
+
+static void win32_iocp_deliver_file_completion(HANDLE iocp_handle, DWORD bytes, unsigned long long key, void* ov,
+                                               unsigned long status)
+{
+    unsigned long long hevent = 0;
+    if (ov != (void*)0)
+    {
+        const unsigned char* p = (const unsigned char*)ov;
+        __builtin_memcpy(&hevent, p + 24 /* OVERLAPPED_OFF_HEVENT */, sizeof(hevent));
+    }
+    const int suppress_iocp = (hevent & 1ULL) != 0ULL;
+    if (!suppress_iocp && iocp_handle != (HANDLE)0)
+    {
+        const unsigned long long h_raw = (unsigned long long)(UINT_PTR)iocp_handle;
+        if (kernel32_is_kernel_iocp_handle(h_raw))
+        {
+            if (status == 0UL)
+                (void)kernel32_iocp_post_kernel(iocp_handle, bytes, key, ov);
+            else
+                (void)kernel32_iocp_set_kernel(iocp_handle, key, ov, status, (unsigned long long)bytes);
+        }
+        else
+        {
+            const int slot = win32_iocp_slot_of_handle(iocp_handle);
+            (void)win32_iocp_post_internal(slot, bytes, key, ov);
+        }
+    }
+    if (hevent != 0ULL)
+        kernel32_event_set_raw(hevent);
 }
 
 /* Look up a binding for a given file handle. Returns the
@@ -541,35 +673,84 @@ __declspec(dllexport) HANDLE CreateIoCompletionPort(HANDLE fileHandle, HANDLE ex
 {
     (void)numThreads;
     HANDLE iocp = existing;
+    int created_here = 0;
     if (iocp == (HANDLE)0)
     {
-        for (int i = 0; i < DUETOS_IOCP_MAX; ++i)
-            if (!g_iocp[i].in_use)
-            {
-                g_iocp[i].head = 0;
-                g_iocp[i].tail = 0;
-                g_iocp[i].in_use = 1;
-                iocp = (HANDLE)(unsigned long long)(0x8000 + i);
-                break;
-            }
-        if (iocp == (HANDLE)0)
-            return (HANDLE)0;
-    }
-    /* Win32 sentinel: INVALID_HANDLE_VALUE = (HANDLE)-1 means
-     * "create the port, no file binding". Only valid file
-     * handles establish a binding. */
-    const unsigned long long fh_raw = (unsigned long long)(UINT_PTR)fileHandle;
-    if (fileHandle != (HANDLE)0 && fileHandle != (HANDLE)(long long)-1 && kernel32_is_file_handle(fh_raw))
-    {
-        for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+        const long long kh = kernel32_iocp_create_kernel();
+        if (kh > 0)
         {
-            if (!g_iocp_bindings[i].in_use)
+            iocp = (HANDLE)(unsigned long long)kh;
+            created_here = 1;
+        }
+        else
+        {
+            for (int i = 0; i < DUETOS_IOCP_MAX; ++i)
+                if (!g_iocp[i].in_use)
+                {
+                    g_iocp[i].head = 0;
+                    g_iocp[i].tail = 0;
+                    g_iocp[i].in_use = 1;
+                    g_iocp[i].refs = 1;
+                    iocp = (HANDLE)(unsigned long long)(0x8000 + i);
+                    created_here = 1;
+                    break;
+                }
+            if (iocp == (HANDLE)0)
+                return (HANDLE)0;
+        }
+    }
+    /* Win32 sentinel: INVALID_HANDLE_VALUE = (HANDLE)-1 means "create the port,
+     * no binding". File handles register in `g_iocp_bindings`; Winsock SOCKET
+     * pool indices (0..255) bind directly in the kernel via kSockOpBindIocp.
+     * Note: socket pool index 0 == (HANDLE)0 is valid when `existing != NULL`. */
+    const unsigned long long fh_raw = (unsigned long long)(UINT_PTR)fileHandle;
+    if (fileHandle != (HANDLE)(long long)-1)
+    {
+        if (fileHandle != (HANDLE)0 && kernel32_is_file_handle(fh_raw))
+        {
+            /* Win32: a file handle is associated with one completion port
+             * once; a second association fails with ERROR_INVALID_PARAMETER
+             * and keeps the first. Kernel file handles are generation-tagged,
+             * so a closed handle's value is not reissued to another file. */
+            if (win32_iocp_lookup_binding(fileHandle) >= 0)
             {
-                g_iocp_bindings[i].in_use = 1;
-                g_iocp_bindings[i].file_handle = fileHandle;
-                g_iocp_bindings[i].iocp_handle = iocp;
-                g_iocp_bindings[i].completion_key = key;
-                break;
+                if (created_here)
+                {
+                    if (kernel32_is_kernel_iocp_handle((unsigned long long)(UINT_PTR)iocp))
+                        (void)kernel32_iocp_close_kernel(iocp);
+                    else
+                        g_iocp[(int)((unsigned long long)(UINT_PTR)iocp - 0x8000ULL)].in_use = 0;
+                }
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return (HANDLE)0;
+            }
+            int target = -1;
+            for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+            {
+                if (!g_iocp_bindings[i].in_use)
+                {
+                    target = i;
+                    break;
+                }
+            }
+            if (target >= 0)
+            {
+                g_iocp_bindings[target].in_use = 1;
+                g_iocp_bindings[target].file_handle = fileHandle;
+                g_iocp_bindings[target].iocp_handle = iocp;
+                g_iocp_bindings[target].completion_key = key;
+            }
+        }
+        else if (fh_raw < 256ULL && (existing != (HANDLE)0 || fileHandle != (HANDLE)0) &&
+                 kernel32_is_kernel_iocp_handle((unsigned long long)(UINT_PTR)iocp))
+        {
+            const long long bind_rv = kernel32_sock_bind_iocp(fh_raw, iocp, key);
+            if (bind_rv < 0)
+            {
+                if (created_here)
+                    (void)kernel32_iocp_close_kernel(iocp);
+                SetLastError(ERROR_INVALID_HANDLE);
+                return (HANDLE)0;
             }
         }
     }
@@ -578,6 +759,9 @@ __declspec(dllexport) HANDLE CreateIoCompletionPort(HANDLE fileHandle, HANDLE ex
 
 __declspec(dllexport) BOOL PostQueuedCompletionStatus(HANDLE iocp, DWORD bytes, unsigned long long key, void* ov)
 {
+    const unsigned long long h_raw = (unsigned long long)(UINT_PTR)iocp;
+    if (kernel32_is_kernel_iocp_handle(h_raw))
+        return kernel32_iocp_post_kernel(iocp, bytes, key, ov) == 0 ? 1 : 0;
     int slot = win32_iocp_slot_of_handle(iocp);
     if (slot < 0)
         return 0;
@@ -587,12 +771,53 @@ __declspec(dllexport) BOOL PostQueuedCompletionStatus(HANDLE iocp, DWORD bytes, 
 __declspec(dllexport) BOOL GetQueuedCompletionStatus(HANDLE iocp, DWORD* bytes, unsigned long long* key, void** ov,
                                                      DWORD timeout)
 {
-    (void)timeout;
+    const unsigned long long h_raw = (unsigned long long)(UINT_PTR)iocp;
+    if (kernel32_is_kernel_iocp_handle(h_raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        const long long rv = kernel32_iocp_remove_kernel(iocp, &out_key, &out_ov, iosb, (unsigned long long)timeout);
+        if (rv == 1)
+        {
+            if (bytes != (DWORD*)0)
+                *bytes = (DWORD)iosb[1];
+            if (key != (unsigned long long*)0)
+                *key = out_key;
+            if (ov != (void**)0)
+                *ov = (void*)(UINT_PTR)out_ov;
+            if (iosb[0] != 0ULL)
+            {
+                SetLastError((DWORD)RtlNtStatusToDosError((NTSTATUS)iosb[0]));
+                return 0;
+            }
+            return 1;
+        }
+        if (ov != (void**)0)
+            *ov = (void*)0;
+        if (rv == 0)
+            SetLastError(WAIT_TIMEOUT_IO);
+        else if (rv == -2)
+            SetLastError(ERROR_ABANDONED_WAIT_0);
+        else
+            SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     int slot = win32_iocp_slot_of_handle(iocp);
     if (slot < 0)
+    {
+        if (ov != (void**)0)
+            *ov = (void*)0;
+        SetLastError(ERROR_INVALID_HANDLE);
         return 0;
+    }
     if (g_iocp[slot].head == g_iocp[slot].tail)
-        return 0; /* empty — could also block, but v0 is non-blocking. */
+    {
+        if (ov != (void**)0)
+            *ov = (void*)0;
+        SetLastError(WAIT_TIMEOUT_IO);
+        return 0; /* empty — legacy fallback is non-blocking. */
+    }
     if (bytes != (DWORD*)0)
         *bytes = g_iocp[slot].ring[g_iocp[slot].head].bytes;
     if (key != (unsigned long long*)0)
@@ -601,6 +826,162 @@ __declspec(dllexport) BOOL GetQueuedCompletionStatus(HANDLE iocp, DWORD* bytes, 
         *ov = g_iocp[slot].ring[g_iocp[slot].head].ov;
     g_iocp[slot].head = (g_iocp[slot].head + 1) % DUETOS_IOCP_RING;
     return 1;
+}
+
+typedef struct
+{
+    UINT_PTR lpCompletionKey;
+    void* lpOverlapped;
+    UINT_PTR Internal;
+    DWORD dwNumberOfBytesTransferred;
+} DUETOS_OVERLAPPED_ENTRY;
+
+static void win32_iocp_store_entry(DUETOS_OVERLAPPED_ENTRY* dst, unsigned long long key, unsigned long long ov,
+                                   unsigned long long status, unsigned long long bytes)
+{
+    dst->lpCompletionKey = (UINT_PTR)key;
+    dst->lpOverlapped = (void*)(UINT_PTR)ov;
+    dst->Internal = (UINT_PTR)status;
+    dst->dwNumberOfBytesTransferred = (DWORD)bytes;
+}
+
+__declspec(dllexport) BOOL GetQueuedCompletionStatusEx(HANDLE CompletionPort,
+                                                       DUETOS_OVERLAPPED_ENTRY* lpCompletionPortEntries, ULONG ulCount,
+                                                       ULONG* ulNumEntriesRemoved, DWORD dwMilliseconds,
+                                                       BOOL fAlertable)
+{
+    if (ulNumEntriesRemoved != (ULONG*)0)
+        *ulNumEntriesRemoved = 0UL;
+    if (lpCompletionPortEntries == (DUETOS_OVERLAPPED_ENTRY*)0 || ulNumEntriesRemoved == (ULONG*)0 || ulCount == 0UL)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (CompletionPort == (HANDLE)0 || CompletionPort == (HANDLE)(long long)-1)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+
+    const unsigned long long h_raw = (unsigned long long)(UINT_PTR)CompletionPort;
+    if (kernel32_is_kernel_iocp_handle(h_raw))
+    {
+        unsigned long long out_key = 0;
+        unsigned long long out_ov = 0;
+        unsigned long long iosb[2] = {0, 0};
+        long long rv;
+
+        if (fAlertable)
+        {
+            /* Non-blocking probe first: validates the handle before any APC
+             * fires and dequeues an already-ready completion without parking. */
+            rv = kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0ULL);
+            if (rv == 0)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+                if (dwMilliseconds != 0u)
+                {
+                    const unsigned long long timeout_arg =
+                        IOCP_REMOVE_FLAG_ALERTABLE | (unsigned long long)dwMilliseconds;
+                    rv = kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, timeout_arg);
+                }
+            }
+        }
+        else
+        {
+            rv = kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb,
+                                             (unsigned long long)dwMilliseconds);
+        }
+
+        if (rv == 1)
+        {
+            ULONG filled = 1UL;
+            win32_iocp_store_entry(&lpCompletionPortEntries[0], out_key, out_ov, iosb[0], iosb[1]);
+            while (filled < ulCount)
+            {
+                out_key = 0;
+                out_ov = 0;
+                iosb[0] = 0;
+                iosb[1] = 0;
+                if (kernel32_iocp_remove_kernel(CompletionPort, &out_key, &out_ov, iosb, 0ULL) != 1)
+                    break;
+                win32_iocp_store_entry(&lpCompletionPortEntries[filled], out_key, out_ov, iosb[0], iosb[1]);
+                ++filled;
+            }
+            *ulNumEntriesRemoved = filled;
+            return 1;
+        }
+        if (rv == 2)
+        {
+            (void)kernel32_test_alert();
+            SetLastError(WAIT_IO_COMPLETION_IO);
+            return 0;
+        }
+        if (rv == 3)
+        {
+            (void)kernel32_drain_user_apcs();
+            SetLastError(WAIT_IO_COMPLETION_IO);
+            return 0;
+        }
+        if (rv == 0)
+        {
+            if (fAlertable)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+            }
+            SetLastError(WAIT_TIMEOUT_IO);
+            return 0;
+        }
+        if (rv == -2)
+        {
+            SetLastError(ERROR_ABANDONED_WAIT_0);
+            return 0;
+        }
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+
+    int slot = win32_iocp_slot_of_handle(CompletionPort);
+    if (slot < 0)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    ULONG filled = 0UL;
+    while (filled < ulCount && g_iocp[slot].head != g_iocp[slot].tail)
+    {
+        const DuetosIocpEntry* e = &g_iocp[slot].ring[g_iocp[slot].head];
+        win32_iocp_store_entry(&lpCompletionPortEntries[filled], e->key, (unsigned long long)(UINT_PTR)e->ov, 0ULL,
+                               (unsigned long long)e->bytes);
+        g_iocp[slot].head = (g_iocp[slot].head + 1) % DUETOS_IOCP_RING;
+        ++filled;
+    }
+    if (filled > 0UL)
+    {
+        *ulNumEntriesRemoved = filled;
+        return 1;
+    }
+    if (fAlertable)
+    {
+        const NTSTATUS alert_st = kernel32_test_alert();
+        if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+        {
+            SetLastError(WAIT_IO_COMPLETION_IO);
+            return 0;
+        }
+    }
+    SetLastError(WAIT_TIMEOUT_IO);
+    return 0;
 }
 
 /* OVERLAPPED layout (Microsoft SDK):
@@ -628,6 +1009,24 @@ static unsigned long long win32_overlapped_offset(const void* ov)
     return ((unsigned long long)hi << 32) | lo;
 }
 
+/* SYS_FILE_READ_AT (242) / SYS_FILE_WRITE_AT (243): positional transfer
+ * at `off` that neither uses nor moves the handle cursor. The offset
+ * travels as two 32-bit halves (r10 = low, r8 = high), the shape PE32
+ * callers can also produce. Returns the byte count or a negative value. */
+static long long win32_file_xfer_at(long long nr, unsigned long long h, const void* buf, unsigned long long n,
+                                    unsigned long long off)
+{
+    long long rv;
+    register long long r10_lo __asm__("r10") = (long long)(off & 0xFFFFFFFFULL);
+    register long long r8_hi __asm__("r8") = (long long)(off >> 32);
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"(nr), "D"((long long)h), "S"((long long)(UINT_PTR)buf), "d"((long long)n), "r"(r10_lo),
+                       "r"(r8_hi)
+                     : "memory");
+    return rv;
+}
+
 static void win32_overlapped_complete(void* ov, unsigned long long status, unsigned long long bytes)
 {
     if (ov == (void*)0)
@@ -637,13 +1036,23 @@ static void win32_overlapped_complete(void* ov, unsigned long long status, unsig
     __builtin_memcpy(p + OVERLAPPED_OFF_INTERNAL_HIGH, &bytes, sizeof(bytes));
 }
 
-/* DuetOS currently completes file OVERLAPPED operations synchronously.  Keep
- * the result APIs honest about the completion block nonetheless: callers get
- * the transferred byte count for terminal states, STATUS_PENDING remains
- * incomplete, and failures are translated through ntdll just like the other
- * kernel32 NTSTATUS facades.  Waiting is intentionally deferred until an
- * asynchronous backend can signal hEvent without polling. */
-static BOOL win32_get_overlapped_result(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred)
+static unsigned long long win32_overlapped_read_u64(const void* ov, unsigned int off)
+{
+    const volatile unsigned char* p = (const volatile unsigned char*)ov + off;
+    unsigned long long val = 0;
+    unsigned char* dst = (unsigned char*)&val;
+    for (unsigned int i = 0; i < sizeof(val); ++i)
+        dst[i] = p[i];
+    return val;
+}
+
+/* GetOverlappedResultEx — honours dwMilliseconds + bAlertable by waiting on
+ * OVERLAPPED::hEvent (masked for low-bit IOCP suppression) via
+ * WaitForSingleObjectEx when the operation is still STATUS_PENDING.
+ * Preserves the caller's prior LastError on STATUS_SUCCESS and keeps
+ * hEvent==NULL pending calls honest (ERROR_IO_INCOMPLETE after alert check). */
+__declspec(dllexport) BOOL GetOverlappedResultEx(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred,
+                                                 DWORD dwMilliseconds, BOOL bAlertable)
 {
     if (lpOverlapped == (void*)0 || lpNumberOfBytesTransferred == (DWORD*)0)
     {
@@ -656,19 +1065,72 @@ static BOOL win32_get_overlapped_result(HANDLE hFile, void* lpOverlapped, DWORD*
         return 0;
     }
 
-    const unsigned char* p = (const unsigned char*)lpOverlapped;
-    unsigned long long raw_status = 0;
-    unsigned long long raw_bytes = 0;
-    __builtin_memcpy(&raw_status, p + OVERLAPPED_OFF_INTERNAL, sizeof(raw_status));
-    __builtin_memcpy(&raw_bytes, p + OVERLAPPED_OFF_INTERNAL_HIGH, sizeof(raw_bytes));
-    const NTSTATUS status = (NTSTATUS)raw_status;
+    unsigned long long raw_status = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_INTERNAL);
+    NTSTATUS status = (NTSTATUS)raw_status;
 
     if (status == STATUS_PENDING)
     {
-        SetLastError(ERROR_IO_INCOMPLETE);
-        return 0;
+        const unsigned long long raw_event = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_HEVENT);
+        const HANDLE ev = (HANDLE)(UINT_PTR)(raw_event & ~1ULL);
+
+        if (dwMilliseconds == 0u)
+        {
+            if (bAlertable)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+            }
+            SetLastError(ERROR_IO_INCOMPLETE);
+            return 0;
+        }
+
+        if (ev != (HANDLE)0)
+        {
+            const DWORD w = WaitForSingleObjectEx(ev, dwMilliseconds, bAlertable);
+            if (w == WAIT_IO_COMPLETION_IO)
+            {
+                SetLastError(WAIT_IO_COMPLETION_IO);
+                return 0;
+            }
+            if (w == WAIT_TIMEOUT_IO)
+            {
+                SetLastError(WAIT_TIMEOUT_IO);
+                return 0;
+            }
+            if (w != WAIT_OBJECT_0_IO)
+            {
+                SetLastError(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            raw_status = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_INTERNAL);
+            status = (NTSTATUS)raw_status;
+            if (status == STATUS_PENDING)
+            {
+                SetLastError(ERROR_IO_INCOMPLETE);
+                return 0;
+            }
+        }
+        else
+        {
+            if (bAlertable)
+            {
+                const NTSTATUS alert_st = kernel32_test_alert();
+                if (alert_st == STATUS_USER_APC || alert_st == STATUS_ALERTED)
+                {
+                    SetLastError(WAIT_IO_COMPLETION_IO);
+                    return 0;
+                }
+            }
+            SetLastError(ERROR_IO_INCOMPLETE);
+            return 0;
+        }
     }
 
+    const unsigned long long raw_bytes = win32_overlapped_read_u64(lpOverlapped, OVERLAPPED_OFF_INTERNAL_HIGH);
     *lpNumberOfBytesTransferred = (DWORD)raw_bytes;
     if (status == STATUS_SUCCESS)
         return 1;
@@ -680,16 +1142,7 @@ static BOOL win32_get_overlapped_result(HANDLE hFile, void* lpOverlapped, DWORD*
 __declspec(dllexport) BOOL GetOverlappedResult(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred,
                                                BOOL bWait)
 {
-    (void)bWait;
-    return win32_get_overlapped_result(hFile, lpOverlapped, lpNumberOfBytesTransferred);
-}
-
-__declspec(dllexport) BOOL GetOverlappedResultEx(HANDLE hFile, void* lpOverlapped, DWORD* lpNumberOfBytesTransferred,
-                                                 DWORD dwMilliseconds, BOOL bAlertable)
-{
-    (void)dwMilliseconds;
-    (void)bAlertable;
-    return win32_get_overlapped_result(hFile, lpOverlapped, lpNumberOfBytesTransferred);
+    return GetOverlappedResultEx(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait ? 0xFFFFFFFFUL : 0UL, 0);
 }
 
 /* CreateTimerQueue / DeleteTimerQueue — sentinel handle. */
@@ -1552,14 +2005,25 @@ __declspec(dllexport) BOOL HeapWalk(HANDLE heap, void* entry)
     return 0;
 }
 
+extern int duetos_heap_info_recorded(HANDLE heap, DWORD* compat, DWORD* term_on_corrupt);
+
 __declspec(dllexport) BOOL HeapQueryInformation(HANDLE heap, int info_class, void* info, SIZE_T len, SIZE_T* ret_len)
 {
-    (void)heap;
-    if (info_class == 0 /* HeapCompatibilityInformation */ && info != (void*)0 && len >= sizeof(DWORD))
+    if (info_class == 0 /* HeapCompatibilityInformation */)
     {
-        *(DWORD*)info = 2; /* LFH */
+        /* A value recorded by HeapSetInformation wins; an untouched
+         * heap reports 2 (LFH), the Windows default for new heaps. */
+        DWORD compat = 2;
+        DWORD term = 0;
+        (void)duetos_heap_info_recorded(heap, &compat, &term);
         if (ret_len != (SIZE_T*)0)
             *ret_len = sizeof(DWORD);
+        if (info == (void*)0 || len < sizeof(DWORD))
+        {
+            SetLastError(122 /* ERROR_INSUFFICIENT_BUFFER */);
+            return 0;
+        }
+        *(DWORD*)info = compat;
         return 1;
     }
     SetLastError(87);
@@ -1594,6 +2058,16 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
                 return 0;
             }
             g_filemappings[slot].handle_refs += 1;
+        }
+        else if (src_raw >= 0x8000ULL && src_raw < 0x8000ULL + DUETOS_IOCP_MAX)
+        {
+            int slot = (int)(src_raw - 0x8000ULL);
+            if (!g_iocp[slot].in_use)
+            {
+                SetLastError(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            g_iocp[slot].refs += 1;
         }
         else if (kernel32_is_file_handle(src_raw))
         {
@@ -1655,19 +2129,37 @@ __declspec(dllexport) BOOL QueryThreadCycleTime(HANDLE t, unsigned long long* cy
     return 1;
 }
 
-/* GetFileTime — return canned epoch (Jan 1 2026). */
+/* SYS_WIN32_EXT_OP (240) ops 2 / 3: three u64 FILETIMEs {creation,
+ * access, write} against the kernel per-file timestamp overlay
+ * (kernel/fs/file_times.h). Shared by GetFileTime, SetFileTime (in
+ * kernel32_fs.c) and GetFileInformationByHandle. Returns 1 on success. */
+int kernel32_file_times_op(unsigned long long op, HANDLE f, unsigned long long times[3])
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240), /* SYS_WIN32_EXT_OP */
+                       "D"((long long)op), "S"((long long)(unsigned long long)f), "d"((long long)times)
+                     : "memory");
+    return rv == 0;
+}
+
+/* GetFileTime - the kernel answers with the stored overlay times, else
+ * the backend's own write time (FAT32), else a boot-stable default. */
 __declspec(dllexport) BOOL GetFileTime(HANDLE f, void* create, void* access, void* write)
 {
-    (void)f;
-    /* FILETIME = 100ns intervals since 1601-01-01.
-     * 2026-01-01 ≈ 13369248000000000. */
-    unsigned long long t = 13369248000000000ULL;
+    unsigned long long t[3] = {0, 0, 0};
+    if (!kernel32_is_file_handle_raw((unsigned long long)f) || !kernel32_file_times_op(2 /* FileGetTimes */, f, t))
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     if (create != (void*)0)
-        *(unsigned long long*)create = t;
+        *(unsigned long long*)create = t[0];
     if (access != (void*)0)
-        *(unsigned long long*)access = t;
+        *(unsigned long long*)access = t[1];
     if (write != (void*)0)
-        *(unsigned long long*)write = t;
+        *(unsigned long long*)write = t[2];
     return 1;
 }
 
@@ -1690,13 +2182,17 @@ __declspec(dllexport) BOOL GetFileInformationByHandle(HANDLE f, void* info)
     for (int i = 0; i < 52; ++i)
         b[i] = 0;
     *(DWORD*)(b + 0) = 0x80; /* FILE_ATTRIBUTE_NORMAL */
-    /* 2026-01-01T00:00:00Z FILETIME (0x01DC7AD0A8000000ULL). */
-    *(DWORD*)(b + 4) = 0xA8000000u;
-    *(DWORD*)(b + 8) = 0x01DC7AD0u;
-    *(DWORD*)(b + 12) = 0xA8000000u;
-    *(DWORD*)(b + 16) = 0x01DC7AD0u;
-    *(DWORD*)(b + 20) = 0xA8000000u;
-    *(DWORD*)(b + 24) = 0x01DC7AD0u;
+    /* Creation / access / write FILETIMEs from the kernel; a handle the
+     * kernel cannot time (pipe, pseudo-handle) keeps the fixed
+     * 2026-01-01T00:00:00Z stamp (0x01DC7AD0A8000000ULL). */
+    unsigned long long t[3] = {0x01DC7AD0A8000000ULL, 0x01DC7AD0A8000000ULL, 0x01DC7AD0A8000000ULL};
+    if (kernel32_is_file_handle_raw((unsigned long long)f))
+        (void)kernel32_file_times_op(2 /* FileGetTimes */, f, t);
+    for (int i = 0; i < 3; ++i)
+    {
+        *(DWORD*)(b + 4 + 8 * i) = (DWORD)(t[i] & 0xFFFFFFFFu);
+        *(DWORD*)(b + 8 + 8 * i) = (DWORD)(t[i] >> 32);
+    }
     *(DWORD*)(b + 28) = 0xCAFEBABE; /* volSerial */
     *(DWORD*)(b + 32) = (DWORD)((unsigned long long)size >> 32);
     *(DWORD*)(b + 36) = (DWORD)((unsigned long long)size & 0xFFFFFFFFu);
@@ -2730,20 +3226,14 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
      * surfaces the result. */
     if (kernel32_is_file_handle(h_raw))
     {
-        if (lpOverlapped != (void*)0)
-        {
-            const unsigned long long ov_off = win32_overlapped_offset(lpOverlapped);
-            if (ov_off != 0xFFFFFFFFFFFFFFFFULL)
-            {
-                long long seek_rv;
-                __asm__ volatile("int $0x80"
-                                 : "=a"(seek_rv)
-                                 : "a"((long long)23),                                              /* SYS_FILE_SEEK */
-                                   "D"((long long)h_raw), "S"((long long)ov_off), "d"((long long)0) /* SEEK_SET */
-                                 : "memory");
-                (void)seek_rv;
-            }
-        }
+        /* OVERLAPPED.Offset is read once, up front. ~0 is
+         * FILE_WRITE_TO_END_OF_FILE, not a position: cursor write. Any
+         * other offset goes through the positional SYS_FILE_WRITE_AT,
+         * which leaves the shared cursor alone, so concurrent overlapped
+         * writes on one handle never land at each other's offsets. */
+        const unsigned long long ov_off =
+            lpOverlapped != (void*)0 ? win32_overlapped_offset(lpOverlapped) : 0xFFFFFFFFFFFFFFFFULL;
+        const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
         const unsigned char* src_bytes = (const unsigned char*)buf;
         DWORD total_written = 0;
         int ok = 1;
@@ -2751,11 +3241,20 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         {
             DWORD chunk = n - total_written;
             long long rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(rv)
-                             : "a"((long long)43), /* SYS_FILE_WRITE */
-                               "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)), "d"((long long)chunk)
-                             : "memory");
+            if (positional)
+            {
+                rv = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */, h_raw, src_bytes + total_written, chunk,
+                                        ov_off + total_written);
+            }
+            else
+            {
+                __asm__ volatile("int $0x80"
+                                 : "=a"(rv)
+                                 : "a"((long long)43), /* SYS_FILE_WRITE */
+                                   "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)),
+                                   "d"((long long)chunk)
+                                 : "memory");
+            }
             if (rv < 0 || (unsigned long long)rv == ~0ULL)
             {
                 if (total_written == 0)
@@ -2771,13 +3270,12 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
             *lpWritten = bytes;
         if (lpOverlapped != (void*)0)
         {
-            win32_overlapped_complete(lpOverlapped, ok ? 0ULL : 0xC0000001ULL, (unsigned long long)bytes);
+            const unsigned long ov_status = ok ? 0UL : 0xC0000001UL;
+            win32_overlapped_complete(lpOverlapped, (unsigned long long)ov_status, (unsigned long long)bytes);
             const int bidx = win32_iocp_lookup_binding(hFile);
-            if (bidx >= 0)
-            {
-                const int slot = win32_iocp_slot_of_handle(g_iocp_bindings[bidx].iocp_handle);
-                win32_iocp_post_internal(slot, bytes, g_iocp_bindings[bidx].completion_key, lpOverlapped);
-            }
+            win32_iocp_deliver_file_completion(bidx >= 0 ? g_iocp_bindings[bidx].iocp_handle : (HANDLE)0, bytes,
+                                               bidx >= 0 ? g_iocp_bindings[bidx].completion_key : 0ULL, lpOverlapped,
+                                               ov_status);
         }
         return ok ? 1 : 0;
     }
@@ -2880,6 +3378,50 @@ static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
         *out_ok = 1;
         return 1;
     }
+    if (kernel32_is_kernel_iocp_handle(handle_v))
+    {
+        for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+        {
+            if (g_iocp_bindings[i].in_use && g_iocp_bindings[i].iocp_handle == h)
+                g_iocp_bindings[i].in_use = 0;
+        }
+        const long long close_rv = kernel32_iocp_close_kernel(h);
+        if (close_rv != 0)
+        {
+            SetLastError(ERROR_INVALID_HANDLE);
+            *out_ok = 0;
+            return 1;
+        }
+        *out_ok = 1;
+        return 1;
+    }
+    if (handle_v >= 0x8000ULL && handle_v < 0x8000ULL + DUETOS_IOCP_MAX)
+    {
+        int slot = (int)(handle_v - 0x8000ULL);
+        if (!g_iocp[slot].in_use)
+        {
+            SetLastError(ERROR_INVALID_HANDLE);
+            *out_ok = 0;
+            return 1;
+        }
+        if (g_iocp[slot].refs > 1)
+        {
+            g_iocp[slot].refs -= 1;
+            *out_ok = 1;
+            return 1;
+        }
+        g_iocp[slot].refs = 0;
+        g_iocp[slot].head = 0;
+        g_iocp[slot].tail = 0;
+        g_iocp[slot].in_use = 0;
+        for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+        {
+            if (g_iocp_bindings[i].in_use && g_iocp_bindings[i].iocp_handle == h)
+                g_iocp_bindings[i].in_use = 0;
+        }
+        *out_ok = 1;
+        return 1;
+    }
     if (kernel32_is_file_handle(handle_v))
     {
         int midx = file_meta_find(h);
@@ -2934,7 +3476,19 @@ static int win32_probe_is_directory(const char* path, int path_len)
     return (attrs & 0x10u) != 0u; /* FILE_ATTRIBUTE_DIRECTORY */
 }
 
-static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive)
+/* SYS_FILE_OPEN rsi bit 31: rdx carries dwDesiredAccess, which the
+ * kernel stores as the handle's granted-access mask and checks on every
+ * read / write / truncate / SetFileTime (kernel/fs/win32_file_access.h).
+ * rsi bit 30: r10 carries dwShareMode; a FAT32 file opened without
+ * FILE_SHARE_DELETE then refuses DeleteFile / MoveFile from anyone with a
+ * sharing violation until the handle closes. */
+#define WIN32_FILE_OPEN_ACCESS_PRESENT 0x80000000ULL
+#define WIN32_FILE_OPEN_SHARE_MODE_PRESENT 0x40000000ULL
+#define WIN32_FILE_OPEN_FLAGS (WIN32_FILE_OPEN_ACCESS_PRESENT | WIN32_FILE_OPEN_SHARE_MODE_PRESENT)
+#define WIN32_STATUS_SHARING_VIOLATION 0xC0000043ULL
+
+static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive,
+                                           DWORD desired_access, DWORD share_mode)
 {
     if (path_len == 0)
     {
@@ -2972,10 +3526,12 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
      * existing target and the create-or-open variants can report it. */
     if (disposition >= 1UL && disposition <= 5UL)
     {
+        register long long open_share __asm__("r10") = (long long)(unsigned long long)share_mode;
         __asm__ volatile("int $0x80"
                          : "=a"(opened)
                          : "a"((long long)20), /* SYS_FILE_OPEN */
-                           "D"((long long)path), "S"((long long)path_len)
+                           "D"((long long)path), "S"((long long)((unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS)),
+                           "d"((long long)(unsigned long long)desired_access), "r"(open_share)
                          : "memory");
         if (opened != -1)
         {
@@ -2984,10 +3540,13 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         }
         else if (disk_len > 0)
         {
+            register long long disk_share __asm__("r10") = (long long)(unsigned long long)share_mode;
             __asm__ volatile("int $0x80"
                              : "=a"(opened)
                              : "a"((long long)20), /* SYS_FILE_OPEN */
-                               "D"((long long)disk_path), "S"((long long)disk_len)
+                               "D"((long long)disk_path),
+                               "S"((long long)((unsigned long long)disk_len | WIN32_FILE_OPEN_FLAGS)),
+                               "d"((long long)(unsigned long long)desired_access), "r"(disk_share)
                              : "memory");
         }
         if (disposition == 1UL && opened != -1) /* CREATE_NEW */
@@ -3043,7 +3602,9 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
                          : "memory");
         if (unlink_status != 0)
         {
-            SetLastError(ERROR_ACCESS_DENIED);
+            /* Another handle holds the file without FILE_SHARE_DELETE. */
+            SetLastError((unsigned long long)unlink_status == WIN32_STATUS_SHARING_VIOLATION ? ERROR_SHARING_VIOLATION
+                                                                                             : ERROR_ACCESS_DENIED);
             return (HANDLE)(long long)-1;
         }
     }
@@ -3119,7 +3680,6 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
-    (void)dwShareMode;
     (void)lpSecurityAttributes;
     (void)dwFlagsAndAttributes;
     (void)hTemplateFile;
@@ -3137,7 +3697,7 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
         return (HANDLE)(long long)-1;
     }
-    HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive);
+    HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive, dwDesiredAccess, dwShareMode);
     if (h != (HANDLE)(long long)-1)
         file_meta_record(h, dwDesiredAccess);
     return h;
@@ -3243,20 +3803,13 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
      * lpOverlapped for kernel file handles — seek to
      * OVERLAPPED.Offset, read, stamp Internal/InternalHigh, and
      * post a completion packet if the file is IOCP-bound. */
-    if (kernel32_is_file_handle(h_raw) && lpOverlapped != (void*)0)
-    {
-        const unsigned long long ov_off = win32_overlapped_offset(lpOverlapped);
-        if (ov_off != 0xFFFFFFFFFFFFFFFFULL)
-        {
-            long long seek_rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(seek_rv)
-                             : "a"((long long)23),                                              /* SYS_FILE_SEEK */
-                               "D"((long long)h_raw), "S"((long long)ov_off), "d"((long long)0) /* SEEK_SET */
-                             : "memory");
-            (void)seek_rv;
-        }
-    }
+    /* OVERLAPPED.Offset is read once, up front; the read then goes
+     * through the positional SYS_FILE_READ_AT, which neither uses nor
+     * moves the shared cursor (no seek + read race between threads). */
+    const unsigned long long ov_off = (kernel32_is_file_handle(h_raw) && lpOverlapped != (void*)0)
+                                          ? win32_overlapped_offset(lpOverlapped)
+                                          : 0xFFFFFFFFFFFFFFFFULL;
+    const int positional = ov_off != 0xFFFFFFFFFFFFFFFFULL;
     int ok = 1;
     DWORD bytes = 0;
     if (kernel32_is_file_handle(h_raw))
@@ -3267,11 +3820,20 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
         {
             DWORD chunk = count - total_read;
             long long rv;
-            __asm__ volatile("int $0x80"
-                             : "=a"(rv)
-                             : "a"((long long)21), /* SYS_FILE_READ */
-                               "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)), "d"((long long)chunk)
-                             : "memory");
+            if (positional)
+            {
+                rv = win32_file_xfer_at(242 /* SYS_FILE_READ_AT */, h_raw, dst_bytes + total_read, chunk,
+                                        ov_off + total_read);
+            }
+            else
+            {
+                __asm__ volatile("int $0x80"
+                                 : "=a"(rv)
+                                 : "a"((long long)21), /* SYS_FILE_READ */
+                                   "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)),
+                                   "d"((long long)chunk)
+                                 : "memory");
+            }
             if (rv < 0)
             {
                 if (total_read == 0)
@@ -3299,14 +3861,12 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
         *lpRead = bytes;
     if (lpOverlapped != (void*)0)
     {
-        win32_overlapped_complete(lpOverlapped, ok ? 0ULL : 0xC0000011ULL /* STATUS_END_OF_FILE */,
-                                  (unsigned long long)bytes);
+        const unsigned long ov_status = ok ? 0UL : 0xC0000011UL /* STATUS_END_OF_FILE */;
+        win32_overlapped_complete(lpOverlapped, (unsigned long long)ov_status, (unsigned long long)bytes);
         const int bidx = win32_iocp_lookup_binding(h);
-        if (bidx >= 0)
-        {
-            const int slot = win32_iocp_slot_of_handle(g_iocp_bindings[bidx].iocp_handle);
-            win32_iocp_post_internal(slot, bytes, g_iocp_bindings[bidx].completion_key, lpOverlapped);
-        }
+        win32_iocp_deliver_file_completion(bidx >= 0 ? g_iocp_bindings[bidx].iocp_handle : (HANDLE)0, bytes,
+                                           bidx >= 0 ? g_iocp_bindings[bidx].completion_key : 0ULL, lpOverlapped,
+                                           ov_status);
     }
     return ok ? 1 : 0;
 }

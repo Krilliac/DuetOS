@@ -49,6 +49,66 @@ void RenderSoftShadowWithStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opaci
 void RenderSoftShadowWithRoundStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour,
                                      u32 corner_radius);
 
+// Preset shadow descriptor for multi-depth chrome styles (Duet Aero Studio
+// active/inactive deep soft shadows, 18px-28px bloom with subtle downward
+// light-source bias). Pure constexpr so host tests validate presets directly.
+struct ShadowProfile
+{
+    u32 radius;        // bloom distance in px (clamped to [4, 48] at render time)
+    i32 offset_y;      // subtle downward light-source bias in px
+    u8 opacity;        // peak shadow opacity (0..255)
+    u32 colour;        // 0x00RRGGBB shadow tint
+    u32 corner_radius; // default rounded focus-stroke radius
+};
+
+inline constexpr ShadowProfile kAeroActiveShadowProfile = {
+    .radius = 28U,
+    .offset_y = 4,
+    .opacity = 160U,
+    .colour = 0x00020612U,
+    .corner_radius = 10U,
+};
+
+inline constexpr ShadowProfile kAeroInactiveShadowProfile = {
+    .radius = 18U,
+    .offset_y = 2,
+    .opacity = 92U,
+    .colour = 0x00020612U,
+    .corner_radius = 10U,
+};
+
+inline constexpr ShadowProfile kAeroLightActiveShadowProfile = {
+    .radius = 26U,
+    .offset_y = 4,
+    .opacity = 88U,
+    .colour = 0x0014305CU,
+    .corner_radius = 10U,
+};
+
+inline constexpr ShadowProfile kAeroLightInactiveShadowProfile = {
+    .radius = 18U,
+    .offset_y = 2,
+    .opacity = 52U,
+    .colour = 0x0014305CU,
+    .corner_radius = 10U,
+};
+
+[[nodiscard]] constexpr ShadowProfile SelectAeroShadowProfile(bool active, bool light_surface) noexcept
+{
+    if (light_surface)
+    {
+        return active ? kAeroLightActiveShadowProfile : kAeroLightInactiveShadowProfile;
+    }
+    return active ? kAeroActiveShadowProfile : kAeroInactiveShadowProfile;
+}
+
+// Render a drop shadow using a `ShadowProfile` (applies `profile.offset_y` to
+// the shadow bloom while anchoring any optional `stroke_colour` outline
+// directly onto `(x, y, w, h)`). `theme_intensity` modulates `profile.opacity`
+// in [0, 255].
+void RenderShadowProfile(i32 x, i32 y, u32 w, u32 h, const ShadowProfile& profile, u8 theme_intensity = 255U,
+                         u32 stroke_colour = 0U) noexcept;
+
 // Boot self-test. Verifies atlas size invariant (must be 32),
 // opacity scales linearly (alpha at opacity=128 is ~half the
 // alpha at opacity=255 within ±2 LSB), and the corner curve is

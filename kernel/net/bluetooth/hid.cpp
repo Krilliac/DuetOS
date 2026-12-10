@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "drivers/input/hid_gamepad.h"
 #include "drivers/input/hid_keyboard.h"
 #include "log/klog.h"
 #include "sync/spinlock.h"
@@ -26,9 +27,9 @@ void CopyBytes(u8* dst, const u8* src, u32 n)
 // Normalise a HID Input report payload (after ATT/HIDP framing has
 // been stripped) into the 8-byte boot keyboard report. Accepts the
 // bare 8-byte boot report, or a 9-byte report whose leading byte is
-// a Report ID prefix (HOGP report maps commonly carry one). Any
-// other length is a non-boot report map this v0 does not decode
-// (GAP: report-descriptor parsing is out of scope).
+// a Report ID prefix (HOGP report maps commonly carry one). Other
+// lengths belong to report-protocol devices and are decoded through an
+// attached report descriptor instead (see MapDecodeLocked).
 bool NormaliseBootReport(const u8* value, u32 value_len, u8 out[8])
 {
     if (value == nullptr)
@@ -162,6 +163,34 @@ struct BtHidConnection
     bool reasm_active;
 
     u64 reports_seen;
+    bool battery_valid;
+    u8 battery_level;
+
+    // Report-protocol state (BtHidAttachReportMap).
+    bool map_valid;
+    bool gamepad_valid;
+    u32 handle_count;
+    u16 report_handles[kBtHidMaxReportHandles];
+    u8 report_ids[kBtHidMaxReportHandles];
+    HidReportMap map;
+    duetos::drivers::input::HidGamepadLayout gamepad;
+};
+
+// Work produced under g_hid_lock and delivered to a sink after it is
+// dropped (sinks may take other locks).
+enum class BtHidDeferredKind : u8
+{
+    None = 0,
+    Pointer,
+    Gamepad,
+};
+
+struct BtHidDeferred
+{
+    BtHidDeferredKind kind;
+    HidMouseInput mouse;
+    u32 len;
+    u8 report[kHidMaxReportBytes + 1u];
 };
 
 struct BtHidState
@@ -188,6 +217,45 @@ constinit u32 g_capture_count = 0;
 // confirmation path (pointer-aligned, set-once); writes go through
 // g_hid_lock for ordering against teardown.
 constinit BtHidAclSink g_acl_sink = nullptr;
+
+// Report-protocol sinks; written under g_hid_lock, snapshotted under it
+// by the delivery paths and invoked after release.
+constinit BtHidPointerSink g_pointer_sink = nullptr;
+constinit void* g_pointer_ctx = nullptr;
+constinit BtHidGamepadSink g_gamepad_sink = nullptr;
+constinit void* g_gamepad_ctx = nullptr;
+
+// Input authorization (BtHidSetRequireAuthorizedInput). Guarded by
+// g_hid_lock. Separate from the connection table: trust is decided at
+// pairing time, before GATT discovery registers the report handles.
+struct BtHidAuthEntry
+{
+    bool live;
+    u16 acl_handle;
+};
+constinit bool g_require_auth = false;
+constinit BtHidAuthEntry g_auth[kBtHidMaxConnections] = {};
+constinit u64 g_unauth_drops = 0u;
+
+BtHidAuthEntry* FindAuthLocked(u16 acl_handle)
+{
+    for (u32 i = 0; i < kBtHidMaxConnections; ++i)
+    {
+        if (g_auth[i].live && g_auth[i].acl_handle == acl_handle)
+            return &g_auth[i];
+    }
+    return nullptr;
+}
+
+// True if input from `acl_handle` may reach the input subsystem; counts
+// the drop otherwise. Caller holds g_hid_lock.
+bool InputAllowedLocked(u16 acl_handle)
+{
+    if (!g_require_auth || FindAuthLocked(acl_handle) != nullptr)
+        return true;
+    ++g_unauth_drops;
+    return false;
+}
 
 BtHidConnection* FindByHandleLocked(u16 acl_handle)
 {
@@ -235,11 +303,110 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
     ++c.reports_seen;
 }
 
+// Decode one Input report through the attached map. Returns true if the
+// map declares this Input report (it is then consumed here, decoded or
+// deliberately dropped), false if the caller may fall back to the boot
+// path. Caller holds g_hid_lock.
+bool MapDecodeLocked(BtHidConnection& c, u8 report_id, const u8* payload, u32 len, BtHidDeferred* d)
+{
+    if (!c.map_valid || HidReportBits(c.map, HidReportType::Input, report_id) == 0u)
+        return false;
+    switch (HidInputReportKind(c.map, report_id))
+    {
+    case HidAppKind::Keyboard:
+    {
+        u8 boot[8];
+        // ErrorRollOver / short report: keep the previous key state.
+        if (HidDecodeKeyboardInput(c.map, report_id, payload, len, boot, nullptr))
+            EmitReportLocked(c, boot);
+        return true;
+    }
+    case HidAppKind::Mouse:
+    {
+        HidMouseInput m{};
+        if (HidDecodeMouseInput(c.map, report_id, payload, len, &m))
+        {
+            d->kind = BtHidDeferredKind::Pointer;
+            d->mouse = m;
+            ++c.reports_seen;
+        }
+        return true;
+    }
+    case HidAppKind::Gamepad:
+    case HidAppKind::Joystick:
+    {
+        if (!c.gamepad_valid || c.gamepad.report_id != report_id || len > kHidMaxReportBytes)
+            return true;
+        if (static_cast<u64>(len) * 8u < c.gamepad.report_size_bits)
+            return true; // short report
+        u32 n = 0u;
+        if (c.map.uses_report_ids)
+            d->report[n++] = report_id;
+        CopyBytes(d->report + n, payload, len);
+        d->len = n + len;
+        d->kind = BtHidDeferredKind::Gamepad;
+        ++c.reports_seen;
+        return true;
+    }
+    default:
+        return true; // consumer / vendor collections: not routed
+    }
+}
+
+// LE HOGP: route a Handle Value Notification / Indication on a mapped
+// handle through the report map.
+bool LeMapDispatchLocked(BtHidConnection& c, const u8* sdu, u32 sdu_len, BtHidDeferred* d)
+{
+    if (!c.map_valid || sdu == nullptr || sdu_len < 3u)
+        return false;
+    if (sdu[0] != kAttHandleValueNotification && sdu[0] != kAttHandleValueIndication)
+        return false;
+    const u16 attr = ReadLeU16(sdu + 1);
+    for (u32 i = 0; i < c.handle_count && i < kBtHidMaxReportHandles; ++i)
+    {
+        if (c.report_handles[i] == attr)
+            return MapDecodeLocked(c, c.report_ids[i], sdu + 3, sdu_len - 3u, d);
+    }
+    return false;
+}
+
+// Classic HIDP: DATA/Input carries the Report ID byte in-band when the
+// map uses IDs. Returns true if consumed (a classic link with a map
+// never falls back to boot normalisation).
+bool ClassicMapDispatchLocked(BtHidConnection& c, const u8* sdu, u32 sdu_len, BtHidDeferred* d)
+{
+    if (!c.map_valid)
+        return false;
+    if (sdu == nullptr || sdu_len < 2u || sdu[0] != kHidpHdrDataInput)
+        return true;
+    const u8* p = sdu + 1;
+    u32 n = sdu_len - 1u;
+    u8 id = 0u;
+    if (c.map.uses_report_ids)
+    {
+        id = p[0];
+        ++p;
+        --n;
+    }
+    (void)MapDecodeLocked(c, id, p, n, d);
+    return true;
+}
+
+// Deliver deferred pointer / gamepad work. Caller does NOT hold g_hid_lock.
+void FlushDeferred(u16 acl_handle, const BtHidDeferred& d, BtHidPointerSink ps, void* pctx, BtHidGamepadSink gs,
+                   void* gctx)
+{
+    if (d.kind == BtHidDeferredKind::Pointer && ps != nullptr)
+        ps(pctx, acl_handle, d.mouse);
+    else if (d.kind == BtHidDeferredKind::Gamepad && gs != nullptr)
+        gs(gctx, acl_handle, d.report, d.len);
+}
+
 // Route one fully-reassembled L2CAP PDU for a connection. Caller
 // holds g_hid_lock. Returns true if an ATT Handle Value Confirmation
 // is owed for `c.acl_handle`. The caller emits the confirmation after
 // dropping g_hid_lock so the transport submit never runs under it.
-bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
+bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len, BtHidDeferred* d)
 {
     u16 cid = 0;
     const u8* sdu = nullptr;
@@ -261,9 +428,13 @@ bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
     // the server stalls all further indications until it arrives.
     const bool needs_confirm =
         (c.kind == BtHidKind::LeHogp && sdu != nullptr && sdu_len >= 1 && sdu[0] == kAttHandleValueIndication);
+    if (!InputAllowedLocked(c.acl_handle))
+        return needs_confirm; // unauthorized link: no report reaches input
 
+    const bool mapped = (c.kind == BtHidKind::LeHogp) ? LeMapDispatchLocked(c, sdu, sdu_len, d)
+                                                      : ClassicMapDispatchLocked(c, sdu, sdu_len, d);
     u8 report[8];
-    if (BtHidExtractBootReport(c.kind, c.att_report_handle, sdu, sdu_len, report))
+    if (!mapped && BtHidExtractBootReport(c.kind, c.att_report_handle, sdu, sdu_len, report))
         EmitReportLocked(c, report);
 
     return needs_confirm;
@@ -338,7 +509,61 @@ void BtHidUnregister(u16 acl_handle)
     BtHidConnection* c = FindByHandleLocked(acl_handle);
     if (c != nullptr)
         *c = {};
+    BtHidAuthEntry* a = FindAuthLocked(acl_handle);
+    if (a != nullptr)
+        *a = {}; // a reused handle starts untrusted
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+void BtHidSetRequireAuthorizedInput(bool require)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    g_require_auth = require;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+bool BtHidSetLinkAuthorized(u16 acl_handle, bool authorized)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidAuthEntry* a = FindAuthLocked(acl_handle);
+    bool ok = true;
+    if (!authorized)
+    {
+        if (a != nullptr)
+            *a = {};
+    }
+    else if (a == nullptr)
+    {
+        ok = false;
+        for (u32 i = 0; i < kBtHidMaxConnections; ++i)
+        {
+            if (!g_auth[i].live)
+            {
+                g_auth[i].live = true;
+                g_auth[i].acl_handle = acl_handle;
+                ok = true;
+                break;
+            }
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+bool BtHidLinkAuthorized(u16 acl_handle)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const bool ok = FindAuthLocked(acl_handle) != nullptr;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+u64 BtHidUnauthorizedDrops()
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const u64 n = g_unauth_drops;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return n;
 }
 
 void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
@@ -404,6 +629,11 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
     bool send_confirm = false;
     u16 confirm_handle = 0;
     BtHidAclSink sink = nullptr;
+    BtHidDeferred deferred{};
+    const BtHidPointerSink psink = g_pointer_sink;
+    void* const pctx = g_pointer_ctx;
+    const BtHidGamepadSink gsink = g_gamepad_sink;
+    void* const gctx = g_gamepad_ctx;
     if (c->reasm_active && c->reasm_len >= 4)
     {
         const u32 want = u32(4) + ReadLeU16(c->reasm);
@@ -414,7 +644,7 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
         }
         else if (c->reasm_len == want)
         {
-            send_confirm = DispatchL2capLocked(*c, c->reasm, want);
+            send_confirm = DispatchL2capLocked(*c, c->reasm, want, &deferred);
             confirm_handle = c->acl_handle;
             sink = g_acl_sink;
             c->reasm_len = 0;
@@ -422,6 +652,7 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
         }
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    FlushDeferred(hdr.handle, deferred, psink, pctx, gsink, gctx);
 
     // Emit the ATT Handle Value Confirmation outside g_hid_lock — the
     // transport's bulk-OUT submit may poll/block and must never run
@@ -440,6 +671,218 @@ void BtHidSetAclSink(BtHidAclSink sink)
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
     g_acl_sink = sink;
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+bool BtHidDeliverAttSdu(u16 acl_handle, const u8* sdu, u32 sdu_len, bool emit_confirm)
+{
+    if (sdu == nullptr || sdu_len == 0u)
+        return false;
+
+    bool decoded = false;
+    bool send_confirm = false;
+    BtHidAclSink sink = nullptr;
+    BtHidDeferred deferred{};
+
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidPointerSink psink = g_pointer_sink;
+    void* const pctx = g_pointer_ctx;
+    const BtHidGamepadSink gsink = g_gamepad_sink;
+    void* const gctx = g_gamepad_ctx;
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c != nullptr && c->kind == BtHidKind::LeHogp)
+    {
+        send_confirm = emit_confirm && (sdu[0] == kAttHandleValueIndication);
+        sink = g_acl_sink;
+    }
+    if (c != nullptr && c->kind == BtHidKind::LeHogp && InputAllowedLocked(acl_handle))
+    {
+        const u64 before = c->reports_seen;
+        u8 report[8];
+        if (LeMapDispatchLocked(*c, sdu, sdu_len, &deferred))
+        {
+            decoded = c->reports_seen != before;
+        }
+        else if (BtHidExtractBootReport(BtHidKind::LeHogp, c->att_report_handle, sdu, sdu_len, report))
+        {
+            EmitReportLocked(*c, report);
+            decoded = true;
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    FlushDeferred(acl_handle, deferred, psink, pctx, gsink, gctx);
+
+    if (send_confirm && sink != nullptr)
+    {
+        const u8 confirm = kAttHandleValueConfirmation;
+        u8 pkt[16];
+        const u32 n = BuildAcl(pkt, acl_handle, 2u /*start*/, kL2capCidAtt, &confirm, 1u);
+        sink(pkt, n);
+    }
+    return decoded;
+}
+
+bool BtHidDeliverHidpSdu(u16 acl_handle, u16 cid, const u8* sdu, u32 sdu_len)
+{
+    if (sdu == nullptr || sdu_len == 0u)
+        return false;
+
+    bool decoded = false;
+    BtHidDeferred deferred{};
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidPointerSink psink = g_pointer_sink;
+    void* const pctx = g_pointer_ctx;
+    const BtHidGamepadSink gsink = g_gamepad_sink;
+    void* const gctx = g_gamepad_ctx;
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c != nullptr && c->kind == BtHidKind::Classic && (c->interrupt_cid == 0u || c->interrupt_cid == cid) &&
+        InputAllowedLocked(acl_handle))
+    {
+        const u64 before = c->reports_seen;
+        u8 report[8];
+        if (ClassicMapDispatchLocked(*c, sdu, sdu_len, &deferred))
+        {
+            decoded = c->reports_seen != before;
+        }
+        else if (BtHidExtractBootReport(BtHidKind::Classic, 0u, sdu, sdu_len, report))
+        {
+            EmitReportLocked(*c, report);
+            decoded = true;
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    FlushDeferred(acl_handle, deferred, psink, pctx, gsink, gctx);
+    return decoded;
+}
+
+void BtHidL2capPsmDispatch(void*, u16 acl_handle, u16 local_cid, u16, const u8* sdu, u32 sdu_len)
+{
+    (void)BtHidDeliverHidpSdu(acl_handle, local_cid, sdu, sdu_len);
+}
+
+bool BtHidAttachReportMap(u16 acl_handle, const u8* desc, u32 len)
+{
+    if (desc == nullptr || len == 0u || len > kHidMaxDescriptorBytes)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c == nullptr)
+    {
+        duetos::sync::SpinLockRelease(g_hid_lock, flags);
+        return false;
+    }
+    c->map_valid = false;
+    c->gamepad_valid = false;
+    c->handle_count = 0u;
+    const bool ok = HidParseReportDescriptor(desc, len, &c->map);
+    if (ok)
+    {
+        c->map_valid = true;
+        c->gamepad = {};
+        c->gamepad_valid = HidBuildGamepadLayout(c->map, &c->gamepad);
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+bool BtHidMapReportHandle(u16 acl_handle, u16 att_handle, u8 report_id)
+{
+    if (att_handle == 0u)
+        return false;
+    bool ok = false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c != nullptr && c->kind == BtHidKind::LeHogp && c->map_valid)
+    {
+        for (u32 i = 0; i < c->handle_count; ++i)
+        {
+            if (c->report_handles[i] == att_handle)
+            {
+                c->report_ids[i] = report_id;
+                ok = true;
+            }
+        }
+        if (!ok && c->handle_count < kBtHidMaxReportHandles)
+        {
+            c->report_handles[c->handle_count] = att_handle;
+            c->report_ids[c->handle_count] = report_id;
+            ++c->handle_count;
+            ok = true;
+        }
+    }
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return ok;
+}
+
+bool BtHidHasReportMap(u16 acl_handle)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidConnection* c = FindByHandleLocked(acl_handle);
+    const bool has = c != nullptr && c->map_valid;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return has;
+}
+
+bool BtHidGetGamepadLayout(u16 acl_handle, drivers::input::HidGamepadLayout* out)
+{
+    if (out == nullptr)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    const BtHidConnection* c = FindByHandleLocked(acl_handle);
+    const bool has = c != nullptr && c->map_valid && c->gamepad_valid;
+    if (has)
+        *out = c->gamepad;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return has;
+}
+
+void BtHidSetPointerSink(BtHidPointerSink sink, void* ctx)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    g_pointer_sink = sink;
+    g_pointer_ctx = ctx;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+void BtHidSetGamepadSink(BtHidGamepadSink sink, void* ctx)
+{
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    g_gamepad_sink = sink;
+    g_gamepad_ctx = ctx;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+}
+
+bool BtHidUpdateBatteryLevel(u16 acl_handle, u8 level_pct)
+{
+    if (level_pct > 100u)
+        return false;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c == nullptr)
+    {
+        duetos::sync::SpinLockRelease(g_hid_lock, flags);
+        return false;
+    }
+    c->battery_level = level_pct;
+    c->battery_valid = true;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return true;
+}
+
+bool BtHidGetBatteryLevel(u16 acl_handle, u8* out_level_pct)
+{
+    if (out_level_pct == nullptr)
+        return false;
+    *out_level_pct = 0u;
+    auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
+    BtHidConnection* c = FindByHandleLocked(acl_handle);
+    if (c == nullptr || !c->battery_valid)
+    {
+        duetos::sync::SpinLockRelease(g_hid_lock, flags);
+        return false;
+    }
+    *out_level_pct = c->battery_level;
+    duetos::sync::SpinLockRelease(g_hid_lock, flags);
+    return true;
 }
 
 u32 BtHidConnectionCount()
@@ -467,6 +910,8 @@ BtHidConnectionInfo BtHidConnectionAt(u32 index)
         info.acl_handle = c.acl_handle;
         info.match_id = (c.kind == BtHidKind::Classic) ? c.interrupt_cid : c.att_report_handle;
         info.reports_seen = c.reports_seen;
+        info.battery_valid = c.battery_valid;
+        info.battery_level = c.battery_level;
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
     return info;
@@ -699,6 +1144,813 @@ void BtHidSelfTest()
     g_capture_count = 0;
 
     arch::SerialWrite("[bt-hid] selftest pass\n");
+}
+
+// ---------------------------------------------------------------------------
+// Classic HIDP Transaction Codecs (HID Profile 1.1.1 §7.4)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+i16 ReadLeI16(const u8* p)
+{
+    return static_cast<i16>(ReadLeU16(p));
+}
+
+bool IsValidHandshakeCode(u8 code)
+{
+    return code <= kHidpHandshakeErrInvalidParameter || code == kHidpHandshakeErrUnknown ||
+           code == kHidpHandshakeErrFatal;
+}
+
+bool IsValidHidReportType(u8 rt)
+{
+    return rt >= kHidpReportTypeInput && rt <= kHidpReportTypeFeature;
+}
+
+} // namespace
+
+bool HidpDecodeTransaction(const u8* buf, u32 len, HidpTransaction* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {};
+    if (buf == nullptr || len < 1u)
+        return false;
+    out->trans_type = static_cast<u8>(buf[0] & kHidpTransTypeMask);
+    out->param = static_cast<u8>(buf[0] & kHidpParamMask);
+    out->payload_len = len - 1u;
+    out->payload = (out->payload_len > 0u) ? (buf + 1u) : nullptr;
+    return true;
+}
+
+bool HidpEncodeHandshake(u8 result_code, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || out_cap < 1u || !IsValidHandshakeCode(result_code))
+        return false;
+    out[0] = static_cast<u8>(kHidpTransHandshake | (result_code & kHidpParamMask));
+    *out_len = 1u;
+    return true;
+}
+
+bool HidpDecodeHandshake(const u8* buf, u32 len, u8* out_result_code)
+{
+    if (out_result_code == nullptr || buf == nullptr || len != 1u)
+        return false;
+    if ((buf[0] & kHidpTransTypeMask) != kHidpTransHandshake)
+        return false;
+    const u8 code = static_cast<u8>(buf[0] & kHidpParamMask);
+    if (!IsValidHandshakeCode(code))
+        return false;
+    *out_result_code = code;
+    return true;
+}
+
+bool HidpEncodeHidControl(u8 ctrl_op, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || out_cap < 1u || ctrl_op > kHidpCtrlVirtualCableUnplug)
+        return false;
+    out[0] = static_cast<u8>(kHidpTransHidControl | (ctrl_op & kHidpParamMask));
+    *out_len = 1u;
+    return true;
+}
+
+bool HidpDecodeHidControl(const u8* buf, u32 len, u8* out_ctrl_op)
+{
+    if (out_ctrl_op == nullptr || buf == nullptr || len != 1u)
+        return false;
+    if ((buf[0] & kHidpTransTypeMask) != kHidpTransHidControl)
+        return false;
+    const u8 op = static_cast<u8>(buf[0] & kHidpParamMask);
+    if (op > kHidpCtrlVirtualCableUnplug)
+        return false;
+    *out_ctrl_op = op;
+    return true;
+}
+
+bool HidpEncodeGetReport(const HidpGetReportCmd& cmd, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || !IsValidHidReportType(cmd.report_type))
+        return false;
+    *out_len = 0u;
+    const u32 total = 1u + (cmd.has_report_id ? 1u : 0u) + (cmd.has_buffer_size ? 2u : 0u);
+    if (out_cap < total)
+        return false;
+    out[0] = static_cast<u8>(kHidpTransGetReport | (cmd.has_buffer_size ? kHidpGetReportSizeFlag : 0u) |
+                             (cmd.report_type & 0x03u));
+    u32 off = 1u;
+    if (cmd.has_report_id)
+        out[off++] = cmd.report_id;
+    if (cmd.has_buffer_size)
+    {
+        WriteLe16(out + off, cmd.buffer_size);
+        off += 2u;
+    }
+    *out_len = off;
+    return true;
+}
+
+bool HidpDecodeGetReport(const u8* buf, u32 len, bool expect_report_id, HidpGetReportCmd* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {};
+    if (buf == nullptr || len < 1u || (buf[0] & kHidpTransTypeMask) != kHidpTransGetReport)
+        return false;
+    const u8 param = static_cast<u8>(buf[0] & kHidpParamMask);
+    if ((param & 0x04u) != 0u)
+        return false; // reserved bit 2 must be 0
+    const u8 rt = static_cast<u8>(param & 0x03u);
+    if (!IsValidHidReportType(rt))
+        return false;
+    const bool has_size = (param & kHidpGetReportSizeFlag) != 0u;
+    const u32 expected = 1u + (expect_report_id ? 1u : 0u) + (has_size ? 2u : 0u);
+    if (len != expected)
+        return false;
+
+    out->report_type = rt;
+    out->has_report_id = expect_report_id;
+    out->has_buffer_size = has_size;
+    u32 off = 1u;
+    if (expect_report_id)
+        out->report_id = buf[off++];
+    if (has_size)
+        out->buffer_size = ReadLeU16(buf + off);
+    return true;
+}
+
+bool HidpEncodeSetReport(u8 report_type, const u8* data, u32 data_len, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || !IsValidHidReportType(report_type))
+        return false;
+    *out_len = 0u;
+    if (data_len > 0u && data == nullptr)
+        return false;
+    if (out_cap < 1u || data_len > out_cap - 1u)
+        return false;
+    out[0] = static_cast<u8>(kHidpTransSetReport | (report_type & 0x03u));
+    if (data_len > 0u)
+        CopyBytes(out + 1u, data, data_len);
+    *out_len = 1u + data_len;
+    return true;
+}
+
+bool HidpDecodeSetReport(const u8* buf, u32 len, u8* out_report_type, const u8** out_data, u32* out_data_len)
+{
+    if (out_report_type == nullptr || out_data == nullptr || out_data_len == nullptr)
+        return false;
+    *out_report_type = 0u;
+    *out_data = nullptr;
+    *out_data_len = 0u;
+    if (buf == nullptr || len < 1u || (buf[0] & kHidpTransTypeMask) != kHidpTransSetReport)
+        return false;
+    const u8 param = static_cast<u8>(buf[0] & kHidpParamMask);
+    if ((param & 0x0Cu) != 0u || !IsValidHidReportType(param))
+        return false;
+    *out_report_type = param;
+    *out_data_len = len - 1u;
+    *out_data = (*out_data_len > 0u) ? (buf + 1u) : nullptr;
+    return true;
+}
+
+bool HidpEncodeGetProtocol(u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || out_cap < 1u)
+        return false;
+    out[0] = kHidpTransGetProtocol;
+    *out_len = 1u;
+    return true;
+}
+
+bool HidpDecodeGetProtocol(const u8* buf, u32 len)
+{
+    return buf != nullptr && len == 1u && buf[0] == kHidpTransGetProtocol;
+}
+
+bool HidpEncodeSetProtocol(BtHidProtocolMode mode, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || out_cap < 1u)
+        return false;
+    const u8 m = static_cast<u8>(mode);
+    if (m > 1u)
+        return false;
+    out[0] = static_cast<u8>(kHidpTransSetProtocol | m);
+    *out_len = 1u;
+    return true;
+}
+
+bool HidpDecodeSetProtocol(const u8* buf, u32 len, BtHidProtocolMode* out_mode)
+{
+    if (out_mode == nullptr || buf == nullptr || len != 1u)
+        return false;
+    if ((buf[0] & kHidpTransTypeMask) != kHidpTransSetProtocol)
+        return false;
+    const u8 param = static_cast<u8>(buf[0] & kHidpParamMask);
+    if (param > 1u)
+        return false;
+    *out_mode = static_cast<BtHidProtocolMode>(param);
+    return true;
+}
+
+bool HidpEncodeData(u8 report_type, const u8* data, u32 data_len, u8* out, u32 out_cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || report_type > kHidpReportTypeFeature)
+        return false;
+    *out_len = 0u;
+    if (data_len > 0u && data == nullptr)
+        return false;
+    if (out_cap < 1u || data_len > out_cap - 1u)
+        return false;
+    out[0] = static_cast<u8>(kHidpTransData | (report_type & 0x03u));
+    if (data_len > 0u)
+        CopyBytes(out + 1u, data, data_len);
+    *out_len = 1u + data_len;
+    return true;
+}
+
+bool HidpDecodeData(const u8* buf, u32 len, u8* out_report_type, const u8** out_data, u32* out_data_len)
+{
+    if (out_report_type == nullptr || out_data == nullptr || out_data_len == nullptr)
+        return false;
+    *out_report_type = 0u;
+    *out_data = nullptr;
+    *out_data_len = 0u;
+    if (buf == nullptr || len < 1u || (buf[0] & kHidpTransTypeMask) != kHidpTransData)
+        return false;
+    const u8 param = static_cast<u8>(buf[0] & kHidpParamMask);
+    if (param > kHidpReportTypeFeature)
+        return false;
+    *out_report_type = param;
+    *out_data_len = len - 1u;
+    *out_data = (*out_data_len > 0u) ? (buf + 1u) : nullptr;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Extended HID Report Decoders (NKRO Keyboard, High-DPI Mouse, Gamepad)
+// ---------------------------------------------------------------------------
+
+bool BtHidNkroIsUsagePressed(const BtHidNkroReport& rep, u8 usage)
+{
+    const u32 byte_idx = static_cast<u32>(usage) >> 3u;
+    if (byte_idx >= rep.bitmap_bytes || byte_idx >= kBtHidNkroBitmapBytes)
+        return false;
+    return (rep.key_bitmap[byte_idx] & static_cast<u8>(1u << (usage & 7u))) != 0u;
+}
+
+bool BtHidDecodeNkroKeyboardReport(const u8* report, u32 len, bool has_report_id, BtHidNkroReport* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {};
+    if (report == nullptr)
+        return false;
+    const u32 hdr_bytes = has_report_id ? 2u : 1u;
+    if (len <= hdr_bytes)
+        return false;
+    const u32 bbytes = len - hdr_bytes;
+    if (bbytes > kBtHidNkroBitmapBytes)
+        return false;
+
+    out->has_report_id = has_report_id;
+    u32 off = 0u;
+    if (has_report_id)
+        out->report_id = report[off++];
+    out->modifiers = report[off++];
+    out->bitmap_bytes = static_cast<u8>(bbytes);
+    CopyBytes(out->key_bitmap, report + off, bbytes);
+
+    u16 count = 0u;
+    for (u32 usage = 0x04u; usage < bbytes * 8u; ++usage)
+    {
+        if (BtHidNkroIsUsagePressed(*out, static_cast<u8>(usage)))
+            ++count;
+    }
+    out->pressed_count = count;
+    return true;
+}
+
+u32 BtHidDiffNkroKeyboard(const BtHidNkroReport& prev, const BtHidNkroReport& curr, BtHidNkroKeyEdge* out_edges,
+                          u32 max_edges)
+{
+    if (out_edges == nullptr || max_edges == 0u)
+        return 0u;
+    u32 n = 0u;
+    if (prev.modifiers != curr.modifiers && n < max_edges)
+    {
+        out_edges[n++] = BtHidNkroKeyEdge{0u, curr.modifiers, false, true};
+    }
+    const u32 max_bytes = (prev.bitmap_bytes > curr.bitmap_bytes) ? prev.bitmap_bytes : curr.bitmap_bytes;
+    const u32 max_usage = (max_bytes <= kBtHidNkroBitmapBytes) ? (max_bytes * 8u) : (kBtHidNkroBitmapBytes * 8u);
+    for (u32 u = 0x04u; u < max_usage && n < max_edges; ++u)
+    {
+        const u8 usage = static_cast<u8>(u);
+        if (BtHidNkroIsUsagePressed(prev, usage) && !BtHidNkroIsUsagePressed(curr, usage))
+            out_edges[n++] = BtHidNkroKeyEdge{usage, curr.modifiers, true, false};
+    }
+    for (u32 u = 0x04u; u < max_usage && n < max_edges; ++u)
+    {
+        const u8 usage = static_cast<u8>(u);
+        if (!BtHidNkroIsUsagePressed(prev, usage) && BtHidNkroIsUsagePressed(curr, usage))
+            out_edges[n++] = BtHidNkroKeyEdge{usage, curr.modifiers, false, false};
+    }
+    return n;
+}
+
+bool BtHidDecodeHighDpiMouseReport(const u8* report, u32 len, bool has_report_id, BtHidMouseReport* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {};
+    if (report == nullptr)
+        return false;
+    u32 off = 0u;
+    if (has_report_id)
+    {
+        if (len < 1u)
+            return false;
+        out->has_report_id = true;
+        out->report_id = report[0];
+        off = 1u;
+    }
+    const u32 rem = len - off;
+    if (rem != 7u && rem != 9u)
+        return false;
+
+    const u8* p = report + off;
+    out->buttons = static_cast<u8>(p[0] & kBtHidMouseBtnMask);
+    out->dx = ReadLeI16(p + 1u);
+    out->dy = ReadLeI16(p + 3u);
+    if (rem == 7u)
+    {
+        out->wheel = static_cast<i16>(static_cast<i8>(p[5]));
+        out->ac_pan = static_cast<i16>(static_cast<i8>(p[6]));
+    }
+    else
+    {
+        out->wheel = ReadLeI16(p + 5u);
+        out->ac_pan = ReadLeI16(p + 7u);
+    }
+    return true;
+}
+
+bool BtHidDecodeGamepadReport(const u8* report, u32 len, bool has_report_id, BtHidGamepadReport* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = {};
+    if (report == nullptr)
+        return false;
+    u32 off = 0u;
+    if (has_report_id)
+    {
+        if (len < 1u)
+            return false;
+        out->has_report_id = true;
+        out->report_id = report[0];
+        off = 1u;
+    }
+    if (len - off != 13u)
+        return false;
+
+    const u8* p = report + off;
+    out->buttons = ReadLeU16(p);
+    out->hat = p[2];
+    switch (out->hat)
+    {
+    case 0u:
+        out->dpad_mask = kBtHidDpadUp;
+        break;
+    case 1u:
+        out->dpad_mask = static_cast<u8>(kBtHidDpadUp | kBtHidDpadRight);
+        break;
+    case 2u:
+        out->dpad_mask = kBtHidDpadRight;
+        break;
+    case 3u:
+        out->dpad_mask = static_cast<u8>(kBtHidDpadDown | kBtHidDpadRight);
+        break;
+    case 4u:
+        out->dpad_mask = kBtHidDpadDown;
+        break;
+    case 5u:
+        out->dpad_mask = static_cast<u8>(kBtHidDpadDown | kBtHidDpadLeft);
+        break;
+    case 6u:
+        out->dpad_mask = kBtHidDpadLeft;
+        break;
+    case 7u:
+        out->dpad_mask = static_cast<u8>(kBtHidDpadUp | kBtHidDpadLeft);
+        break;
+    default:
+        out->dpad_mask = 0u;
+        break;
+    }
+    out->left_trigger = p[3];
+    out->right_trigger = p[4];
+    out->thumb_lx = ReadLeI16(p + 5u);
+    out->thumb_ly = ReadLeI16(p + 7u);
+    out->thumb_rx = ReadLeI16(p + 9u);
+    out->thumb_ry = ReadLeI16(p + 11u);
+    return true;
+}
+
+i16 BtHidGamepadApplyDeadzone(i16 value, u16 deadzone)
+{
+    const i32 v = static_cast<i32>(value);
+    const u32 abs_v = (v < 0) ? static_cast<u32>(-v) : static_cast<u32>(v);
+    return (abs_v <= static_cast<u32>(deadzone)) ? static_cast<i16>(0) : value;
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Reconnect Backoff State Machine
+// ---------------------------------------------------------------------------
+
+void BtHidReconnectBackoff::Init(const BtHidReconnectConfig& cfg)
+{
+    cfg_.initial_delay_ms = (cfg.initial_delay_ms > 0u) ? cfg.initial_delay_ms : 500u;
+    cfg_.max_delay_ms = (cfg.max_delay_ms >= cfg_.initial_delay_ms) ? cfg.max_delay_ms : cfg_.initial_delay_ms;
+    cfg_.max_attempts = cfg.max_attempts;
+    Reset();
+}
+
+void BtHidReconnectBackoff::Reset()
+{
+    state_ = BtHidReconnectState::Idle;
+    attempts_ = 0u;
+    current_delay_ms_ = cfg_.initial_delay_ms;
+    next_retry_ms_ = 0u;
+}
+
+void BtHidReconnectBackoff::OnLinkLost(u64 now_ms)
+{
+    if (state_ == BtHidReconnectState::DisabledUnplugged)
+        return;
+    attempts_ = 1u;
+    current_delay_ms_ = cfg_.initial_delay_ms;
+    next_retry_ms_ = now_ms + static_cast<u64>(current_delay_ms_);
+    state_ = BtHidReconnectState::Scheduled;
+}
+
+bool BtHidReconnectBackoff::PollShouldReconnect(u64 now_ms)
+{
+    if (state_ != BtHidReconnectState::Scheduled || now_ms < next_retry_ms_)
+        return false;
+    state_ = BtHidReconnectState::Connecting;
+    return true;
+}
+
+void BtHidReconnectBackoff::OnReconnectFailed(u64 now_ms)
+{
+    if (state_ == BtHidReconnectState::DisabledUnplugged)
+        return;
+    if (cfg_.max_attempts > 0u && attempts_ >= cfg_.max_attempts)
+    {
+        state_ = BtHidReconnectState::Exhausted;
+        return;
+    }
+    ++attempts_;
+    if (current_delay_ms_ > cfg_.max_delay_ms / 2u)
+        current_delay_ms_ = cfg_.max_delay_ms;
+    else
+        current_delay_ms_ *= 2u;
+    next_retry_ms_ = now_ms + static_cast<u64>(current_delay_ms_);
+    state_ = BtHidReconnectState::Scheduled;
+}
+
+void BtHidReconnectBackoff::OnConnected()
+{
+    if (state_ == BtHidReconnectState::DisabledUnplugged)
+        return;
+    attempts_ = 0u;
+    current_delay_ms_ = cfg_.initial_delay_ms;
+    next_retry_ms_ = 0u;
+    state_ = BtHidReconnectState::Connected;
+}
+
+void BtHidReconnectBackoff::OnVirtualCableUnplug()
+{
+    state_ = BtHidReconnectState::DisabledUnplugged;
+    next_retry_ms_ = 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Classic HID Dual-Channel (PSM 0x0011 Control + PSM 0x0013 Interrupt)
+// ---------------------------------------------------------------------------
+
+void BtHidClassicSession::Init(u16 acl_handle, BtHidProtocolMode desired_protocol,
+                               const BtHidReconnectConfig& reconnect_cfg)
+{
+    Reset();
+    acl_handle_ = acl_handle;
+    desired_protocol_ = desired_protocol;
+    active_protocol_ = BtHidProtocolMode::Report;
+    pending_protocol_ = desired_protocol;
+    reconnect_.Init(reconnect_cfg);
+}
+
+void BtHidClassicSession::Reset()
+{
+    acl_handle_ = 0u;
+    control_cid_ = 0u;
+    interrupt_cid_ = 0u;
+    state_ = BtHidSessionState::Disconnected;
+    desired_protocol_ = BtHidProtocolMode::Report;
+    active_protocol_ = BtHidProtocolMode::Report;
+    pending_protocol_ = BtHidProtocolMode::Report;
+    pending_op_ = BtHidPendingControlOp::None;
+    last_handshake_ = kHidpHandshakeSuccessful;
+    tx_cb_ = nullptr;
+    tx_ctx_ = nullptr;
+    input_cb_ = nullptr;
+    input_ctx_ = nullptr;
+    last_get_report_len_ = 0u;
+    control_rx_ = 0u;
+    interrupt_rx_ = 0u;
+    reconnect_.Reset();
+}
+
+void BtHidClassicSession::SetTxCallback(BtHidChannelTxCallback cb, void* ctx)
+{
+    tx_cb_ = cb;
+    tx_ctx_ = ctx;
+}
+
+void BtHidClassicSession::SetInputCallback(BtHidInputReportCallback cb, void* ctx)
+{
+    input_cb_ = cb;
+    input_ctx_ = ctx;
+}
+
+bool BtHidClassicSession::OnChannelOpened(u16 psm, u16 local_cid)
+{
+    if (state_ == BtHidSessionState::Unplugged || local_cid < kL2capCidDynamicMin)
+        return false;
+    if (psm == kL2capPsmHidControl)
+    {
+        control_cid_ = local_cid;
+        if (interrupt_cid_ != 0u)
+        {
+            state_ = BtHidSessionState::Active;
+            reconnect_.OnConnected();
+        }
+        else
+        {
+            state_ = BtHidSessionState::ControlOpenOnly;
+        }
+        return true;
+    }
+    if (psm == kL2capPsmHidInterrupt)
+    {
+        interrupt_cid_ = local_cid;
+        if (control_cid_ != 0u)
+        {
+            state_ = BtHidSessionState::Active;
+            reconnect_.OnConnected();
+        }
+        return true;
+    }
+    return false;
+}
+
+void BtHidClassicSession::OnChannelClosed(u16 psm, u64 now_ms)
+{
+    if (psm == kL2capPsmHidControl)
+        control_cid_ = 0u;
+    else if (psm == kL2capPsmHidInterrupt)
+        interrupt_cid_ = 0u;
+    else
+        return;
+
+    pending_op_ = BtHidPendingControlOp::None;
+    if (state_ == BtHidSessionState::Unplugged)
+        return;
+    if (control_cid_ == 0u && interrupt_cid_ == 0u)
+    {
+        state_ = BtHidSessionState::Disconnected;
+        reconnect_.OnLinkLost(now_ms);
+    }
+    else if (control_cid_ != 0u)
+    {
+        state_ = BtHidSessionState::ControlOpenOnly;
+    }
+    else
+    {
+        state_ = BtHidSessionState::Disconnected;
+        reconnect_.OnLinkLost(now_ms);
+    }
+}
+
+bool BtHidClassicSession::SendControlPdu(const u8* pdu, u32 pdu_len)
+{
+    if (tx_cb_ == nullptr || control_cid_ == 0u || pdu == nullptr || pdu_len == 0u)
+        return false;
+    return tx_cb_(tx_ctx_, acl_handle_, control_cid_, kL2capPsmHidControl, pdu, pdu_len);
+}
+
+bool BtHidClassicSession::RequestGetProtocol()
+{
+    if (state_ != BtHidSessionState::Active && state_ != BtHidSessionState::ControlOpenOnly)
+        return false;
+    if (pending_op_ != BtHidPendingControlOp::None)
+        return false;
+    u8 pdu[4] = {};
+    u32 len = 0u;
+    if (!HidpEncodeGetProtocol(pdu, sizeof(pdu), &len))
+        return false;
+    pending_op_ = BtHidPendingControlOp::GetProtocol;
+    if (!SendControlPdu(pdu, len))
+    {
+        pending_op_ = BtHidPendingControlOp::None;
+        return false;
+    }
+    return true;
+}
+
+bool BtHidClassicSession::RequestSetProtocol(BtHidProtocolMode mode)
+{
+    if (state_ != BtHidSessionState::Active && state_ != BtHidSessionState::ControlOpenOnly)
+        return false;
+    if (pending_op_ != BtHidPendingControlOp::None)
+        return false;
+    u8 pdu[4] = {};
+    u32 len = 0u;
+    if (!HidpEncodeSetProtocol(mode, pdu, sizeof(pdu), &len))
+        return false;
+    pending_protocol_ = mode;
+    pending_op_ = BtHidPendingControlOp::SetProtocol;
+    if (!SendControlPdu(pdu, len))
+    {
+        pending_op_ = BtHidPendingControlOp::None;
+        return false;
+    }
+    return true;
+}
+
+bool BtHidClassicSession::RequestGetReport(const HidpGetReportCmd& cmd)
+{
+    if (state_ != BtHidSessionState::Active && state_ != BtHidSessionState::ControlOpenOnly)
+        return false;
+    if (pending_op_ != BtHidPendingControlOp::None)
+        return false;
+    u8 pdu[8] = {};
+    u32 len = 0u;
+    if (!HidpEncodeGetReport(cmd, pdu, sizeof(pdu), &len))
+        return false;
+    pending_op_ = BtHidPendingControlOp::GetReport;
+    if (!SendControlPdu(pdu, len))
+    {
+        pending_op_ = BtHidPendingControlOp::None;
+        return false;
+    }
+    return true;
+}
+
+bool BtHidClassicSession::RequestSetReport(u8 report_type, const u8* data, u32 data_len)
+{
+    if (state_ != BtHidSessionState::Active && state_ != BtHidSessionState::ControlOpenOnly)
+        return false;
+    if (pending_op_ != BtHidPendingControlOp::None || data_len > kBtHidMaxControlPayload)
+        return false;
+    u8 pdu[1u + kBtHidMaxControlPayload] = {};
+    u32 len = 0u;
+    if (!HidpEncodeSetReport(report_type, data, data_len, pdu, sizeof(pdu), &len))
+        return false;
+    pending_op_ = BtHidPendingControlOp::SetReport;
+    if (!SendControlPdu(pdu, len))
+    {
+        pending_op_ = BtHidPendingControlOp::None;
+        return false;
+    }
+    return true;
+}
+
+bool BtHidClassicSession::SendSuspend()
+{
+    if (state_ != BtHidSessionState::Active)
+        return false;
+    u8 pdu[4] = {};
+    u32 len = 0u;
+    if (!HidpEncodeHidControl(kHidpCtrlSuspend, pdu, sizeof(pdu), &len) || !SendControlPdu(pdu, len))
+        return false;
+    state_ = BtHidSessionState::Suspended;
+    return true;
+}
+
+bool BtHidClassicSession::SendExitSuspend()
+{
+    if (state_ != BtHidSessionState::Suspended)
+        return false;
+    u8 pdu[4] = {};
+    u32 len = 0u;
+    if (!HidpEncodeHidControl(kHidpCtrlExitSuspend, pdu, sizeof(pdu), &len) || !SendControlPdu(pdu, len))
+        return false;
+    state_ = BtHidSessionState::Active;
+    return true;
+}
+
+bool BtHidClassicSession::SendVirtualCableUnplug()
+{
+    if (control_cid_ == 0u || state_ == BtHidSessionState::Unplugged)
+        return false;
+    u8 pdu[4] = {};
+    u32 len = 0u;
+    if (!HidpEncodeHidControl(kHidpCtrlVirtualCableUnplug, pdu, sizeof(pdu), &len) || !SendControlPdu(pdu, len))
+        return false;
+    state_ = BtHidSessionState::Unplugged;
+    control_cid_ = 0u;
+    interrupt_cid_ = 0u;
+    pending_op_ = BtHidPendingControlOp::None;
+    reconnect_.OnVirtualCableUnplug();
+    return true;
+}
+
+bool BtHidClassicSession::HandleControlSdu(const u8* sdu, u32 sdu_len)
+{
+    if (control_cid_ == 0u || state_ == BtHidSessionState::Unplugged)
+        return false;
+    HidpTransaction tx{};
+    if (!HidpDecodeTransaction(sdu, sdu_len, &tx))
+        return false;
+    ++control_rx_;
+
+    if (tx.trans_type == kHidpTransHandshake)
+    {
+        u8 code = 0u;
+        if (!HidpDecodeHandshake(sdu, sdu_len, &code))
+            return false;
+        last_handshake_ = code;
+        if (pending_op_ == BtHidPendingControlOp::SetProtocol && code == kHidpHandshakeSuccessful)
+            active_protocol_ = pending_protocol_;
+        pending_op_ = BtHidPendingControlOp::None;
+        return true;
+    }
+
+    if (tx.trans_type == kHidpTransHidControl)
+    {
+        u8 op = 0u;
+        if (!HidpDecodeHidControl(sdu, sdu_len, &op))
+            return false;
+        if (op == kHidpCtrlSuspend && state_ == BtHidSessionState::Active)
+            state_ = BtHidSessionState::Suspended;
+        else if (op == kHidpCtrlExitSuspend && state_ == BtHidSessionState::Suspended)
+            state_ = BtHidSessionState::Active;
+        else if (op == kHidpCtrlVirtualCableUnplug)
+        {
+            state_ = BtHidSessionState::Unplugged;
+            control_cid_ = 0u;
+            interrupt_cid_ = 0u;
+            pending_op_ = BtHidPendingControlOp::None;
+            reconnect_.OnVirtualCableUnplug();
+        }
+        return true;
+    }
+
+    if (tx.trans_type == kHidpTransData)
+    {
+        u8 rt = 0u;
+        const u8* data = nullptr;
+        u32 dlen = 0u;
+        if (!HidpDecodeData(sdu, sdu_len, &rt, &data, &dlen))
+            return false;
+        if (pending_op_ == BtHidPendingControlOp::GetProtocol)
+        {
+            if (rt != kHidpReportTypeOther || dlen != 1u || data[0] > 1u)
+                return false;
+            active_protocol_ = static_cast<BtHidProtocolMode>(data[0]);
+            pending_op_ = BtHidPendingControlOp::None;
+            return true;
+        }
+        if (pending_op_ == BtHidPendingControlOp::GetReport)
+        {
+            if (!IsValidHidReportType(rt) || dlen > kBtHidMaxControlPayload)
+                return false;
+            if (dlen > 0u)
+                CopyBytes(last_get_report_, data, dlen);
+            last_get_report_len_ = dlen;
+            pending_op_ = BtHidPendingControlOp::None;
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+bool BtHidClassicSession::HandleInterruptSdu(const u8* sdu, u32 sdu_len)
+{
+    if (state_ != BtHidSessionState::Active || interrupt_cid_ == 0u)
+        return false;
+    u8 rt = 0u;
+    const u8* data = nullptr;
+    u32 dlen = 0u;
+    if (!HidpDecodeData(sdu, sdu_len, &rt, &data, &dlen) || rt != kHidpReportTypeInput || dlen == 0u)
+        return false;
+    ++interrupt_rx_;
+    if (input_cb_ != nullptr)
+        input_cb_(input_ctx_, acl_handle_, data, dlen);
+    return true;
 }
 
 } // namespace duetos::net::bluetooth

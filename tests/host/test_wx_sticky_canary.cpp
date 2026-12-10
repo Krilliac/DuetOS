@@ -16,6 +16,7 @@
 #include "mm/paging.h"
 #include "security/stack_canary.h"
 
+#include <bit>
 #include <cstdint>
 #include <fstream>
 #include <sstream>
@@ -176,7 +177,7 @@ void TestCanaryEntropyMixer()
         EXPECT_NE(next, kCanaryBootSeed);
         EXPECT_NE(next, prev);
         EXPECT_NE(next & 0xFFULL, 0ULL);
-        const int hamming = __builtin_popcountll(next ^ prev);
+        const int hamming = std::popcount(next ^ prev);
         EXPECT_TRUE(hamming >= 16);
         prev = next;
     }

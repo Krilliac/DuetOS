@@ -1,5 +1,6 @@
 /*
- * DuetOS — AMD GFX9 CP microcode upload. See amd_cp_ucode.h.
+ * DuetOS — AMD GFX9/GFX10 CP microcode upload & GFX11/GFX12 PSP
+ * mediation gate. See amd_cp_ucode.h.
  *
  * Halt-mask constants proven at COMPILE time. The upload sequence is
  * gated on a live AMD BAR5 and unverified on silicon (no AMD model in
@@ -23,6 +24,12 @@ static_assert(kAmdCeHalt == 0x01000000u, "CE_HALT");
 static_assert(kAmdPfpHalt == 0x04000000u, "PFP_HALT");
 static_assert(kAmdMeHalt == 0x10000000u, "ME_HALT");
 static_assert(kAmdCpHaltAll == 0x15000000u, "CP halt-all (ME|PFP|CE)");
+static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx9) == AmdCpFirmwarePath::kDirectHostUpload, "GFX9 direct ucode");
+static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx10_3) == AmdCpFirmwarePath::kDirectHostUpload,
+              "GFX10.3 direct ucode");
+static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx11) == AmdCpFirmwarePath::kPspMediated, "GFX11 PSP-gated");
+static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx12) == AmdCpFirmwarePath::kPspMediated, "GFX12 PSP-gated");
+static_assert(AmdCpFirmwarePathForAsic(AmdAsicGen::Unknown) == AmdCpFirmwarePath::kUnsupported, "Unknown unsupported");
 
 namespace
 {
@@ -49,12 +56,14 @@ bool HasPrefix(const char* value, const char* prefix)
 AmdCpFirmwarePath AmdCpFirmwarePathForFamily(const char* family)
 {
     // The family tags are deliberately coarse strings from AmdGenTag:
-    // gfx9-*, gfx10-* / gfx10.3-*, and gfx11-*. Keep this parser narrow
-    // so a future GFX generation cannot silently enter an old upload path.
+    // gfx9-*, gfx10-* / gfx10.3-*, gfx11-* (RDNA 3), and gfx12-* /
+    // gfx1200 / gfx1201 (RDNA 4 / RX 9060 XT). Keep this parser narrow
+    // so a future GFX generation cannot silently enter an old direct
+    // host MMIO upload path.
     if (HasPrefix(family, "gfx9") || HasPrefix(family, "gfx10"))
         return AmdCpFirmwarePath::kDirectHostUpload;
-    if (HasPrefix(family, "gfx11"))
-        return AmdCpFirmwarePath::kPspRequired;
+    if (HasPrefix(family, "gfx11") || HasPrefix(family, "gfx12"))
+        return AmdCpFirmwarePath::kPspMediated;
     return AmdCpFirmwarePath::kUnsupported;
 }
 
@@ -64,8 +73,8 @@ const char* AmdCpFirmwarePathName(AmdCpFirmwarePath path)
     {
     case AmdCpFirmwarePath::kDirectHostUpload:
         return "direct-host-upload";
-    case AmdCpFirmwarePath::kPspRequired:
-        return "psp-required";
+    case AmdCpFirmwarePath::kPspMediated:
+        return "psp-mediated";
     case AmdCpFirmwarePath::kUnsupported:
     default:
         return "unsupported";
@@ -146,6 +155,55 @@ bool LoadEngine(void* bar5, const char* basename, u64 addr_reg, u64 data_reg)
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
 }
 
+::duetos::core::Result<u32> AmdCpEmitPostUcodeInitPackets(Pm4RingBuffer* ring, AmdIpGfxGen gen, u64 fence_gpu_va,
+                                                          u64 fence_value, u64 ib_gpu_va, u32 ib_dwords)
+{
+    // Fail-closed generation gate: ONLY direct-host-upload generations
+    // (GFX9 / GFX10 / GFX10.3) may emit direct CP_RB0 post-ucode init packets.
+    // GFX11 / GFX12 remain PSP-gated until [hw-probe] recon validates offsets.
+    if (gen != AmdIpGfxGen::Gfx9 && gen != AmdIpGfxGen::Gfx10 && gen != AmdIpGfxGen::Gfx10_3)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    if (ring == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!ring->IsInitialized())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    if (fence_gpu_va == 0u || (fence_gpu_va & 0x7ULL) != 0u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const bool has_ib = (ib_gpu_va != 0u || ib_dwords != 0u);
+    if (has_ib)
+    {
+        if (ib_gpu_va == 0u || ib_dwords == 0u)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+        if (ib_dwords > kPm4IbSizeMask)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Overflow};
+    }
+
+    u32 bundle[12] = {};
+    u32 count = 0u;
+
+    // Leading single-dword PM4 NOP marker.
+    bundle[count++] = EncodePm4Nop();
+
+    // Optional IB1 kick for post-ucode constant/state initialization.
+    if (has_ib)
+    {
+        const Pm4IndirectBufferPacket ib =
+            EncodePm4IndirectBuffer(ib_gpu_va, ib_dwords, /*vmid=*/0u, /*chain=*/false, /*valid=*/true);
+        for (u32 i = 0u; i < 4u; ++i)
+            bundle[count++] = ib.dw[i];
+    }
+
+    // 64-bit EOP RELEASE_MEM fence with generation-appropriate cache flush/inv.
+    const Pm4ReleaseMemPacket rel =
+        EncodePm4ReleaseMem(gen, fence_gpu_va, fence_value, /*is_64bit=*/true, /*send_eop_irq=*/true);
+    for (u32 i = 0u; i < 7u; ++i)
+        bundle[count++] = rel.dw[i];
+
+    return ring->EmitRaw(bundle, count);
+}
+
 void AmdCpUcodeSelfTest()
 {
     const bool halt_masks_ok = kAmdCpHaltAll == 0x15000000u && kAmdCeHalt == 0x01000000u &&
@@ -154,16 +212,38 @@ void AmdCpUcodeSelfTest()
         AmdCpFirmwarePathForFamily("gfx9-raven") == AmdCpFirmwarePath::kDirectHostUpload &&
         AmdCpFirmwarePathForFamily("gfx10-navi1x") == AmdCpFirmwarePath::kDirectHostUpload &&
         AmdCpFirmwarePathForFamily("gfx10.3-navi2x") == AmdCpFirmwarePath::kDirectHostUpload &&
-        AmdCpFirmwarePathForFamily("gfx11-navi3x") == AmdCpFirmwarePath::kPspRequired &&
+        AmdCpFirmwarePathForFamily("gfx11-navi3x") == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForFamily("gfx12-navi4x") == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForFamily("gfx12-rdna4") == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForFamily("gfx1200") == AmdCpFirmwarePath::kPspMediated &&
         AmdCpFirmwarePathForFamily("amd-pre-gfx9-or-unknown") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily(nullptr) == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("g") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("gf") == AmdCpFirmwarePath::kUnsupported &&
         AmdCpFirmwarePathForFamily("gfx") == AmdCpFirmwarePath::kUnsupported &&
-        AmdCpFirmwarePathForFamily("gfx1") == AmdCpFirmwarePath::kUnsupported;
+        AmdCpFirmwarePathForFamily("gfx1") == AmdCpFirmwarePath::kUnsupported &&
+        AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx10_3) == AmdCpFirmwarePath::kDirectHostUpload &&
+        AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx11) == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForAsic(AmdAsicGen::Gfx12) == AmdCpFirmwarePath::kPspMediated &&
+        AmdCpFirmwarePathForAsic(AmdAsicGen::Unknown) == AmdCpFirmwarePath::kUnsupported;
 
-    if (halt_masks_ok && generation_gate_ok)
+    // Verify post-ucode PM4 ring packet wiring (NOP + IB + RELEASE_MEM) and
+    // strict fail-closed rejection on GFX11/GFX12.
+    u32 ring_storage[32] = {};
+    Pm4RingBuffer ring{};
+    bool pm4_wiring_ok = ring.Init(ring_storage, 32u).has_value();
+    const auto g12_rej = AmdCpEmitPostUcodeInitPackets(&ring, AmdIpGfxGen::Gfx12, 0x1000ULL, 1ULL);
+    const auto g11_rej = AmdCpEmitPostUcodeInitPackets(&ring, AmdIpGfxGen::Gfx11, 0x1000ULL, 1ULL);
+    pm4_wiring_ok = pm4_wiring_ok && !g12_rej.has_value() &&
+                    g12_rej.error() == ::duetos::core::ErrorCode::Unsupported && !g11_rej.has_value() &&
+                    g11_rej.error() == ::duetos::core::ErrorCode::Unsupported && ring.Wptr() == 0u;
+    const auto emit_ok = AmdCpEmitPostUcodeInitPackets(&ring, AmdIpGfxGen::Gfx10_3, 0x2000ULL, 0x42ULL, 0x8000ULL, 16u);
+    pm4_wiring_ok = pm4_wiring_ok && emit_ok.has_value() && emit_ok.value() == 12u && ring.Wptr() == 12u &&
+                    ring_storage[0] == EncodePm4Nop() && ring_storage[1] == EncodePacket3(kPacket3IndirectBuffer, 2u) &&
+                    ring_storage[5] == EncodePacket3(kPacket3ReleaseMem, 5u);
+
+    if (halt_masks_ok && generation_gate_ok && pm4_wiring_ok)
     {
         arch::SerialWrite("[gpu/amd/ucode] selftest PASS (CP halt masks + generation firmware gate)\n");
         return;
