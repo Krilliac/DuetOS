@@ -286,7 +286,7 @@ u32 g_image_upload_pixels = 0;
 u32 g_triangles_drawn = 0;
 u32 g_spirv_programs_built = 0;
 u32 g_spirv_program_build_failures = 0;
-u32 g_spirv_entry_point_executions = 0;
+u32 g_spirv_entry_point_executions = 0; // relaxed atomic (__atomic_*)
 u32 g_spirv_step_budget_exhausted = 0;
 u32 g_shader_raster_draws_painted = 0;
 u32 g_shader_raster_draws_skipped = 0;
@@ -4105,7 +4105,7 @@ GraphicsStats VkStatsSnapshot()
     s.vk_spirv_execution_modes_seen = g_spirv_execution_modes_seen;
     s.vk_spirv_programs_built = g_spirv_programs_built;
     s.vk_spirv_program_build_failures = g_spirv_program_build_failures;
-    s.vk_spirv_entry_point_executions = g_spirv_entry_point_executions;
+    s.vk_spirv_entry_point_executions = __atomic_load_n(&g_spirv_entry_point_executions, __ATOMIC_RELAXED);
     s.vk_spirv_step_budget_exhausted = g_spirv_step_budget_exhausted;
     s.vk_shader_raster_draws_painted = g_shader_raster_draws_painted;
     s.vk_shader_raster_draws_skipped = g_shader_raster_draws_skipped;

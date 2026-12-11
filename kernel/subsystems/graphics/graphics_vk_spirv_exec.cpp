@@ -2469,7 +2469,7 @@ bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_kill
 
     if (!ok)
         return false;
-    ++::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions;
+    __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, 1u, __ATOMIC_RELAXED);
     if (out_killed != nullptr)
         *out_killed = killed;
     return true;
@@ -2594,7 +2594,8 @@ bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_work
     }
     ::duetos::mm::KFree(ctxs);
 
-    ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
+    __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, completed,
+                       __ATOMIC_RELAXED);
     return (completed == inv_count) && !any_failed;
 }
 
@@ -2745,7 +2746,8 @@ bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInpu
     }
     ::duetos::mm::KFree(lanes);
 
-    ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
+    __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, completed,
+                       __ATOMIC_RELAXED);
     return completed > 0;
 }
 

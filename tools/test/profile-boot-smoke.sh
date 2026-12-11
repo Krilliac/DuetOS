@@ -99,6 +99,18 @@ fi
 SERIAL_LOG="${BIN_DIR}/smoke-${PROFILE}.log"
 rm -f "${SERIAL_LOG}"
 
+# Concurrent smoke runs must not share run.sh's default COM2 gdb port
+# (1234): run.sh's probe-then-bind has a long window (ISO regeneration)
+# in which two runs both see 1234 free. Unless the caller pinned
+# DUETOS_GDB_PORT, claim an ephemeral port here so the window is only
+# the python bind -> qemu bind gap. DUETOS_GDB_TRANSPORT != tcp needs no port.
+if [[ -z "${DUETOS_GDB_PORT:-}" && "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
+    SMOKE_GDB_PORT="$("${PYTHON_BIN}" -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()' 2> /dev/null || true)"
+    if [[ -n "${SMOKE_GDB_PORT}" ]]; then
+        export DUETOS_GDB_PORT="${SMOKE_GDB_PORT}"
+    fi
+fi
+
 # Boot via run.sh with the smoke-profile env var. The script
 # regenerates a per-profile ISO with `smoke=<profile>` baked into
 # the grub cmdline + adds the isa-debug-exit device. QEMU exits

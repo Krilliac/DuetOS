@@ -666,7 +666,7 @@ extern u32 g_image_clear_pixels;
 // graphics_vk_shaderraster.cpp (per draw routed through shaders).
 extern u32 g_spirv_programs_built;         // VkCreateShaderModule that produced a parseable Program
 extern u32 g_spirv_program_build_failures; // VkCreateShaderModule that rejected at the v1 parse
-extern u32 g_spirv_entry_point_executions; // total ExecuteEntryPoint successes
+extern u32 g_spirv_entry_point_executions; // total ExecuteEntryPoint successes (__atomic_*, relaxed)
 extern u32 g_spirv_step_budget_exhausted;  // ExecuteEntryPoint runs that hit kStepBudget
 extern u32 g_shader_raster_draws_painted;  // ShaderRasterizeDraw calls that actually painted
 extern u32 g_shader_raster_draws_skipped;  // ShaderRasterizeDraw calls that fell back to fixed-function
