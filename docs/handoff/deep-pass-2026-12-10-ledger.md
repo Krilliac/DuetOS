@@ -58,6 +58,8 @@ These are approximate. Counts are confirmed + plausible.
 | DP-16 | net | Native winsock is end-to-end on bare metal only; QEMU smoke skips DNS |
 | DP-17 | virtio | C-B4: wrong sector units when blk_size is 4096 |
 | DP-18 | tests | No ring-3 runtime probe of the return-RIP gate, because any `[task-kill]` line fails the boot verdict |
+| DP-19 | virtio | Review of 0a2a6b49 (PASS with IMPORTANT items): (a) the host test covers only VirtioBlkDecideWait, not QuiesceDevice ordering, so the C-B3 fix is proven only by the manual QMP throttle run; (b) after a quiesce the device stays down until a re-probe, so one 60 s stall makes the root disk return -1 until reboot (the old quarantine lost one slot); (c) polling mode busy-waits under req_lock for up to 60 s; (d) the self-test join budget of 90 s does not cover 16 sequential requests at 7 s; (e) Design-Decisions.md still describes the quarantine. Fix: re-init after quiesce, sleep-wait in polling mode, a host seam for QuiesceDevice ordering |
+| DP-24 | tests | e5abbc59 picks the gdb port before run.sh builds the ISO, and a pinned port collision now exits 2 instead of falling back. Better in practice; CI is unchanged |
 
 ## Design decisions (Nathan, 2026-12-10), not yet implemented
 
