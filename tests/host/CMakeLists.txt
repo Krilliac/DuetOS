@@ -5552,3 +5552,20 @@ set_property(
     TARGET test_tcp_w2i_close_mss_accept
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# w2h (U7): HPET disable paths zero the period with the MMIO window, and the
+# bounded TSC calibration loop (time/tsc_calibrate.h) ends on a dead, frozen,
+# backwards or jumping reference instead of hanging boot.
+add_host_test(hpet_tsc_calibrate_w2h)
+target_compile_definitions(test_hpet_tsc_calibrate_w2h PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_hpet_tsc_calibrate_w2h PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/hpet.cpp")
+
+# w2h (B9): a failed final page-cache writeback retains the dirty data
+# (reopen / later-release retry, bounded loud drop) instead of destroying it.
+add_host_test(mm_page_cache_retain_w2h)
+target_compile_definitions(test_mm_page_cache_retain_w2h PRIVATE DUETOS_HOST_TEST=1)
+
+# w2h (B21): MADV_WIPEONFORK of a COW page gives the child a writable private
+# zero page (mm/cow.h CowChildFlagsForFork).
+add_host_test(mm_cow_wipeonfork_w2h)
+target_compile_definitions(test_mm_cow_wipeonfork_w2h PRIVATE DUETOS_HOST_TEST=1)

@@ -26,6 +26,10 @@ constexpr u64 kCapPeriodShift = 32;
 // 1 KiB MMIO window — the HPET spec reserves this amount per block.
 constexpr u64 kHpetWindowBytes = 0x400;
 
+// IA-PC HPET spec 1.0a, General Capabilities COUNTER_CLK_PERIOD: nonzero and
+// at most 0x05F5E100 fs (100 ns, i.e. a counter of at least 10 MHz).
+constexpr u32 kMaxPeriodFs = 0x05F5E100u;
+
 constinit volatile u8* g_mmio = nullptr;
 constinit u32 g_period_fs = 0;
 
@@ -39,6 +43,18 @@ void HpetResetAndEnableCounter()
     Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) & ~kConfigEnableCnf;
     Reg(kRegMainCounter) = 0;
     Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) | kConfigEnableCnf;
+}
+
+// The single "no usable HPET" transition. Every consumer gates on
+// HpetPeriodFemtoseconds() != 0 (timekeeper, LAPIC calibration, AHCI/NVMe
+// deadlines, pcspk), and HpetReadCounter() returns 0 once g_mmio is null, so
+// the two must drop TOGETHER: a period left set over a null window reads as
+// a counter frozen at 0, and every "wait N ticks" loop above spins forever
+// (deep-pass U7).
+void HpetDisable()
+{
+    g_mmio = nullptr;
+    g_period_fs = 0;
 }
 
 } // namespace
@@ -63,26 +79,36 @@ void HpetInit()
         // null g_mmio before bailing — without this, a previous
         // (re-)init attempt could leave a stale pointer the
         // fallback layer would then poke.
-        g_mmio = nullptr;
+        HpetDisable();
         core::DebugPanicOrWarn("arch/hpet", "MapMmio failed for HPET block");
         return;
     }
     g_mmio = static_cast<volatile u8*>(mmio);
 
     const u64 cap = Reg(kRegCap);
-    g_period_fs = static_cast<u32>(cap >> kCapPeriodShift);
+    const u32 period_fs = static_cast<u32>(cap >> kCapPeriodShift);
 
     if ((cap & kCapCounterSize64) == 0)
     {
         // 32-bit HPETs are vanishingly rare on x86_64 but the spec
         // allows them. Debug: panic loudly so the unsupported-hw
-        // bug report writes itself. Release: drop g_mmio and skip
+        // bug report writes itself. Release: disable HPET and skip
         // — same fallback story as the MapMmio-failure case
         // above.
+        HpetDisable();
         core::DebugPanicOrWarn("arch/hpet", "32-bit HPET counter unsupported — file a bug");
-        g_mmio = nullptr;
         return;
     }
+    if (period_fs == 0 || period_fs > kMaxPeriodFs)
+    {
+        // Out-of-spec period (often all-ones from a decoded-but-absent
+        // block): every tick-to-time conversion would be garbage.
+        HpetDisable();
+        KLOG_WARN("arch/hpet", "capabilities report an out-of-spec counter period; HPET disabled");
+        KLOG_DEBUG_V("arch/hpet", "  rejected period fs", static_cast<u64>(period_fs));
+        return;
+    }
+    g_period_fs = period_fs;
 
     // Halt the counter before writing configuration or the counter
     // itself. Reset it to 0 so all deltas are relative to init.
@@ -111,8 +137,7 @@ void HpetResume()
 #if defined(DUETOS_HOST_TEST)
 void HpetResetForHostTest()
 {
-    g_mmio = nullptr;
-    g_period_fs = 0;
+    HpetDisable();
 }
 #endif
 
@@ -153,7 +178,7 @@ void HpetSelfTest()
         // instead so the timekeeper layer transparently degrades.
         core::Log(core::LogLevel::Warn, "arch/hpet",
                   "self-test: counter did not advance — disabling HPET, falling back to LAPIC/TSC timing");
-        g_mmio = nullptr;
+        HpetDisable();
         return;
     }
     if (after < before)
@@ -164,7 +189,7 @@ void HpetSelfTest()
         // panicking here would refuse to boot on a buggy laptop.
         core::LogWithValue(core::LogLevel::Warn, "arch/hpet", "self-test: counter went backwards — disabling HPET",
                            after);
-        g_mmio = nullptr;
+        HpetDisable();
         return;
     }
 

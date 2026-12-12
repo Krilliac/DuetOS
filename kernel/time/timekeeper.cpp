@@ -10,6 +10,7 @@
 
 #include "time/timekeeper.h"
 
+#include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
@@ -18,6 +19,7 @@
 #include "log/klog.h"
 #include "time/clocksource.h"
 #include "time/hpet_scale.h"
+#include "time/tsc_calibrate.h"
 #include "util/types.h"
 
 namespace duetos::time
@@ -133,41 +135,20 @@ bool CpuHasInvariantTsc()
 }
 
 // Calibrate TSC frequency by counting TSC ticks across a known
-// HPET-derived window. ~50 ms is enough to swamp scheduler-tick
-// noise without stalling boot. Returns 0 on failure.
-u64 CalibrateTscFreqHz()
+// HPET-derived window (~50 ms). Every exit is bounded (see
+// time/tsc_calibrate.h): an HPET that stopped counting, went backwards or
+// was disabled after HpetInit ends the loop with a failure status instead
+// of hanging boot (deep-pass U7). freq_hz == 0 on failure.
+TscCalibrationResult CalibrateTscFreqHz()
 {
     if (arch::HpetPeriodFemtoseconds() == 0)
     {
-        return 0;
+        return TscCalibrationResult{0, TscCalibrationStatus::ReferenceStalled, 0};
     }
-    const u64 hpet_start = HpetClocksourceReadNs();
-    const u64 tsc_start = ReadTsc();
-
-    // Spin until ~50 ms of HPET time has passed. The loop reads
-    // HPET each iteration; that's the sole synchronization with
-    // wall time.
-    constexpr u64 kCalibrationNs = 50'000'000ULL;
-    while (HpetClocksourceReadNs() - hpet_start < kCalibrationNs)
-    {
-        // Empty body — the read serves as the spin. asm volatile
-        // is implicit in HpetClocksourceReadNs's MMIO load.
-    }
-
-    const u64 tsc_end = ReadTsc();
-    const u64 hpet_end = HpetClocksourceReadNs();
-    const u64 tsc_delta = tsc_end - tsc_start;
-    const u64 ns_elapsed = hpet_end - hpet_start;
-    if (ns_elapsed == 0)
-    {
-        return 0;
-    }
-    // freq_hz = tsc_delta / (ns_elapsed / 1e9) = tsc_delta * 1e9 / ns_elapsed
-    // tsc_delta * 1e9 overflows u64 around tsc_delta ~ 1.8e10 →
-    // for 50 ms at any plausible frequency (< 100 GHz) we have
-    // tsc_delta < 5e9 so the multiply is safe.
-    constexpr u64 kNsPerSec = 1'000'000'000ULL;
-    return (tsc_delta * kNsPerSec) / ns_elapsed;
+    return TscCalibrateAgainstReference([]() { return HpetClocksourceReadNs(); }, []() { return ReadTsc(); },
+                                        []() {
+                                            asm volatile("pause" ::: "memory");
+                                        });
 }
 
 } // namespace
@@ -199,32 +180,50 @@ bool TscCalibrated()
 
 void TimekeeperInit()
 {
-    if (arch::HpetPeriodFemtoseconds() == 0)
+    const bool hpet_ok = arch::HpetPeriodFemtoseconds() != 0;
+    if (hpet_ok)
     {
-        // HPET wasn't initialised (no ACPI HPET table or HpetInit
-        // hasn't run yet). Don't register a stub source — the
-        // caller's MonotonicNs() will return 0, which is the
-        // correct "not available" signal.
-        KLOG_WARN("time", "TimekeeperInit: HPET not available, no clocksource registered");
-        return;
-    }
-
-    auto r = ClocksourceRegister(&g_hpet_clocksource);
-    if (!r.has_value())
-    {
-        KLOG_ERROR_V("time", "ClocksourceRegister(hpet) failed", static_cast<u64>(r.error()));
-        return;
+        auto r = ClocksourceRegister(&g_hpet_clocksource);
+        if (!r.has_value())
+        {
+            KLOG_ERROR_V("time", "ClocksourceRegister(hpet) failed", static_cast<u64>(r.error()));
+            return;
+        }
     }
 
     // TSC clocksource (plan A2-followup). Registered only if the
-    // CPU advertises the invariant-TSC bit AND the calibration
-    // produced a non-zero frequency. Rating 300 outranks HPET so
-    // a successful registration causes ClocksourceSelectBest to
-    // pick TSC; falling back to HPET on older silicon is
-    // automatic.
+    // CPU advertises the invariant-TSC bit AND a frequency is known.
+    // Rating 300 outranks HPET so a successful registration causes
+    // ClocksourceSelectBest to pick TSC; falling back to HPET on
+    // older silicon is automatic. The frequency comes from a bounded
+    // HPET calibration; without a working HPET it falls back to the
+    // CPUID 0x15 (crystal ratio) / 0x16 (base MHz) rate CpuInfoProbe
+    // derived, so a no-HPET box still gets a monotonic clock.
     if (CpuHasInvariantTsc())
     {
-        const u64 freq_hz = CalibrateTscFreqHz();
+        u64 freq_hz = 0;
+        if (hpet_ok)
+        {
+            const TscCalibrationResult cal = CalibrateTscFreqHz();
+            if (cal.status == TscCalibrationStatus::Ok)
+            {
+                freq_hz = cal.freq_hz;
+            }
+            else
+            {
+                KLOG_WARN("time", "TSC calibration against HPET failed; trying the CPUID TSC rate");
+                KLOG_DEBUG_V("time", "  calibration status", static_cast<u64>(cal.status));
+                KLOG_DEBUG_V("time", "  calibration iterations", cal.iterations);
+            }
+        }
+        if (freq_hz == 0)
+        {
+            freq_hz = arch::CpuInfoGet().tsc_hz_cpuid;
+            if (freq_hz != 0)
+            {
+                KLOG_WARN_V("time", "TSC rate taken from CPUID 0x15/0x16 (uncalibrated), freq_hz", freq_hz);
+            }
+        }
         if (freq_hz > 0)
         {
             g_tsc_freq_hz = freq_hz;
@@ -245,12 +244,22 @@ void TimekeeperInit()
         }
         else
         {
-            KLOG_WARN("time", "TSC calibration failed; staying on HPET");
+            KLOG_WARN("time", "no TSC frequency available; TSC clocksource not registered");
         }
     }
-    else
+    else if (hpet_ok)
     {
         KLOG_INFO("time", "no invariant TSC; staying on HPET");
+    }
+
+    if (!hpet_ok && g_tsc_freq_hz == 0)
+    {
+        // Neither HPET (no ACPI table, or disabled by HpetInit /
+        // HpetSelfTest) nor a known TSC rate. Don't register a stub
+        // source: MonotonicNs() returning 0 is the "not available"
+        // signal.
+        KLOG_WARN("time", "TimekeeperInit: HPET not available, no clocksource registered");
+        return;
     }
 
     ClocksourceRefreshCurrent();

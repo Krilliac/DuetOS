@@ -84,7 +84,13 @@ PageCacheFile* PageCacheFileOpen(const PageCacheFileIdentity& id, u64 size, cons
 void PageCacheFileRetain(PageCacheFile* file);
 
 /// Drop a reference. The last one writes back dirty pages, releases the
-/// cached frames and destroys the ctx.
+/// cached frames and destroys the ctx. If the writeback fails (pages stay
+/// dirty), the file object is RETAINED instead -- frames, dirty data and ctx
+/// kept, identity still "in use" -- and retried: a reopen of the same
+/// identity resurrects it, and each later last release of any file retries
+/// one retained file. After a bounded number of failed retries the dirty
+/// pages are dropped with a KLOG_ERROR and PageCacheStats::
+/// dropped_dirty_pages counts them. Also retries one retained file.
 void PageCacheFileRelease(PageCacheFile* file);
 
 u64 PageCacheFileSize(const PageCacheFile* file);
@@ -146,6 +152,8 @@ struct PageCacheStats
     u64 evictions;
     u64 writebacks;
     u64 writeback_errors;
+    u64 retained_files;      // released files kept for a writeback retry (current)
+    u64 dropped_dirty_pages; // dirty pages dropped after the retry budget ran out (total)
 };
 PageCacheStats PageCacheStatsRead();
 

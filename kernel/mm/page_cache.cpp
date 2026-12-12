@@ -18,6 +18,15 @@
  *   - Each occupied core slot holds exactly one page_ref reference on its
  *     frame. Removing a slot transfers that reference to the remover, who
  *     PageRefRelease()s it after dropping g_lock.
+ *   - Retained files (`retained`): a teardown never removes a DIRTY slot. If
+ *     the last release's flush failed (or left pages dirty), the file stays
+ *     on g_files with refcount 0, its frames and ctx intact, and is retried:
+ *     a reopen of the same identity resurrects it, and every later last
+ *     release retries one retained file. After kMaxRetainRounds retries
+ *     with dirty pages left the teardown drops them with a KLOG_ERROR and a
+ *     stats count -- never silently (deep-pass B9). The bound keeps a file
+ *     whose backend can no longer take writes (unlinked, device gone) from
+ *     pinning cache slots forever.
  *
  * Hot path (fault hit): one mutex acquire, one hash probe sequence, one
  * PageRefShare CAS. No allocation. Miss: one AllocateFrame + one file read
@@ -50,7 +59,9 @@ struct PageCacheFile
     void* ctx;
     PageCacheFile* next;
     bool dying;        // last release in progress (writeback running)
+    bool retained;     // refcount 0, dirty pages kept for a retry; under g_lock
     u32 teardown_pins; // writebacks in flight + the active teardown; under g_lock
+    u32 retain_rounds; // teardowns that met dirty pages since the last open; under g_lock
     char name[kPageCacheNameMax];
 };
 
@@ -63,6 +74,9 @@ constexpr u32 kWritebackBatch = 32;
 // Eviction examines this many slots past the clock hand before settling on
 // the least recently used eligible one (a full sweep only when none is).
 constexpr u32 kVictimWindow = 64;
+// Teardowns of one released file that may meet dirty pages (and keep the
+// file for a retry) before the last one drops them loudly.
+constexpr u32 kMaxRetainRounds = 8;
 
 constinit sched::Mutex g_lock = {};
 constinit bool g_core_ready = false;
@@ -70,6 +84,7 @@ constinit pagecache::Core g_core = {};
 constinit PageCacheFile* g_files = nullptr;
 constinit u64 g_next_file_id = 1;
 constinit PageCacheStats g_stats = {};
+constinit u64 g_retained_files = 0; // files with `retained` set; under g_lock
 
 class CacheLock
 {
@@ -191,6 +206,16 @@ PageCacheFile* PageCacheFileOpen(const PageCacheFileIdentity& id, u64 size, cons
         {
             ++existing->refcount;
             existing->dying = false;
+            // Resurrecting a retained file: its dirty pages (a failed final
+            // flush) belong to the new reference now; its last release
+            // retries them with a fresh retry budget.
+            if (existing->retained)
+            {
+                existing->retained = false;
+                --g_retained_files;
+                g_stats.retained_files = g_retained_files;
+            }
+            existing->retain_rounds = 0;
             // An open's size comes from its own description snapshot, which
             // can be stale (another description wrote or extended the file
             // since). Never LOWER the shared size here: only the write(2)
@@ -282,11 +307,14 @@ void TeardownPinned(PageCacheFile* file)
 {
     u32 slots[kWritebackBatch];
     PhysAddr frames[kWritebackBatch];
+    u64 dropped_dirty = 0;
     for (;;)
     {
         u32 n = 0;
         bool hand_over = false;
         bool inflight = false;
+        bool retained_now = false;
+        u32 rounds = 0;
         u64 file_id = 0;
         {
             CacheLock lock;
@@ -297,6 +325,7 @@ void TeardownPinned(PageCacheFile* file)
             else
             {
                 const u32 found = pagecache::CoreCollectFile(g_core, file->id, slots, kWritebackBatch);
+                bool has_dirty = false;
                 for (u32 i = 0; i < found; ++i)
                 {
                     // Every writeback holds a pin, so with ours the only one
@@ -308,6 +337,23 @@ void TeardownPinned(PageCacheFile* file)
                         file_id = file->id;
                         break;
                     }
+                    has_dirty = has_dirty || g_core.slots[slots[i]].dirty != 0;
+                }
+                if (!hand_over && has_dirty && file->retain_rounds < kMaxRetainRounds)
+                {
+                    // The only copy of this data: keep the file (frames and
+                    // ctx) for a retry instead of destroying it (B9).
+                    ++file->retain_rounds;
+                    if (!file->retained)
+                    {
+                        file->retained = true;
+                        ++g_retained_files;
+                        g_stats.retained_files = g_retained_files;
+                    }
+                    hand_over = true;
+                    retained_now = true;
+                    rounds = file->retain_rounds;
+                    file_id = file->id;
                 }
                 if (!hand_over)
                 {
@@ -315,9 +361,15 @@ void TeardownPinned(PageCacheFile* file)
                     for (u32 i = 0; i < n; ++i)
                     {
                         frames[i] = g_core.slots[slots[i]].frame;
-                        if (g_core.slots[slots[i]].dirty != 0 && g_stats.dirty_pages != 0)
+                        if (g_core.slots[slots[i]].dirty != 0)
                         {
-                            --g_stats.dirty_pages;
+                            // Retry budget spent: counted and logged below.
+                            ++dropped_dirty;
+                            ++g_stats.dropped_dirty_pages;
+                            if (g_stats.dirty_pages != 0)
+                            {
+                                --g_stats.dirty_pages;
+                            }
                         }
                         pagecache::CoreRemove(g_core, slots[i]);
                         if (g_stats.pages != 0)
@@ -328,6 +380,12 @@ void TeardownPinned(PageCacheFile* file)
                     if (n == 0)
                     {
                         UnlinkLocked(file);
+                        if (file->retained)
+                        {
+                            file->retained = false;
+                            --g_retained_files;
+                            g_stats.retained_files = g_retained_files;
+                        }
                         if (g_stats.files != 0)
                         {
                             --g_stats.files;
@@ -350,6 +408,12 @@ void TeardownPinned(PageCacheFile* file)
             {
                 KLOG_WARN_V("mm/pagecache", "teardown met an in-flight slot; deferred, file id", file_id);
             }
+            if (retained_now)
+            {
+                KLOG_WARN_V("mm/pagecache", "released file still has dirty pages; retained for retry, file id",
+                            file_id);
+                KLOG_DEBUG_V("mm/pagecache", "  retain round", static_cast<u64>(rounds));
+            }
             return;
         }
         for (u32 i = 0; i < n; ++i)
@@ -360,6 +424,11 @@ void TeardownPinned(PageCacheFile* file)
         {
             break;
         }
+    }
+    if (dropped_dirty != 0)
+    {
+        KLOG_ERROR_2V("mm/pagecache", "writeback retries exhausted; dirty pages dropped", "file id", file->id, "pages",
+                      dropped_dirty);
     }
     // Unlinked under g_lock with refcount 0 and ours the only pin: nothing
     // can reach `file` any more.
@@ -388,6 +457,41 @@ void DropTeardownPin(PageCacheFile* file)
     }
 }
 
+// Retry the final flush of one retained file other than `skip_id` (the file
+// whose release just retained it: retrying it at once would fail the same
+// way). Bounded: one file, one WritebackPinned pass per call.
+void RetryOneRetained(u64 skip_id)
+{
+    PageCacheFile* pick = nullptr;
+    {
+        CacheLock lock;
+        if (g_retained_files == 0)
+        {
+            return;
+        }
+        for (PageCacheFile* f = g_files; f != nullptr; f = f->next)
+        {
+            if (f->retained && f->id != skip_id && f->refcount == 0 && f->dying && f->teardown_pins == 0)
+            {
+                f->retained = false;
+                --g_retained_files;
+                g_stats.retained_files = g_retained_files;
+                ++f->teardown_pins; // held across the unlocked flush below
+                pick = f;
+                break;
+            }
+        }
+    }
+    if (pick == nullptr)
+    {
+        return;
+    }
+    // Success tears the file down; dirty pages left retain it again (one
+    // more round of its budget).
+    (void)WritebackPinned(pick);
+    DropTeardownPin(pick);
+}
+
 } // namespace
 
 void PageCacheFileRelease(PageCacheFile* file)
@@ -396,6 +500,7 @@ void PageCacheFileRelease(PageCacheFile* file)
     {
         return;
     }
+    u64 file_id = 0;
     {
         CacheLock lock;
         KASSERT(file->refcount != 0, "mm/pagecache", "release of dead page-cache file");
@@ -404,15 +509,20 @@ void PageCacheFileRelease(PageCacheFile* file)
             return;
         }
         file->dying = true;
+        file_id = file->id;
         ++file->teardown_pins; // held across the unlocked flush below
     }
 
     // No mapping references the file any more; flush what the mappings
     // dirtied. A concurrent open may resurrect the object meanwhile, and a
     // second last-release may start its own flush: the pins make the last
-    // one out do the teardown.
+    // one out do the teardown. A failed flush leaves its pages dirty, and
+    // the teardown keeps a file with dirty pages (retained) instead of
+    // destroying the only copy of the data.
     (void)WritebackPinned(file);
     DropTeardownPin(file);
+    // `file` may be freed now; only its id is used.
+    RetryOneRetained(file_id);
 }
 
 PageCacheGetStatus PageCacheGetPage(PageCacheFile* file, u64 index, bool require_cached, PhysAddr* out_frame,
