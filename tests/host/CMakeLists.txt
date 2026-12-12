@@ -5322,3 +5322,21 @@ add_host_test(linux_memfd_lifetime_deep)
 target_compile_definitions(test_linux_memfd_lifetime_deep PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_memfd_lifetime_deep subsystems/linux/syscall_fs_mut.cpp "i64 TryFtruncateMemfd" lmd_try_ftruncate_memfd)
 host_kernel_function(linux_memfd_lifetime_deep subsystems/linux/extra_syscalls.cpp "bool MemfdPagesForSize" lmd_memfd_pages_for_size)
+
+# Deep-pass wave 2, lane w2b (E-S5, E-S5b, E-S3): Task Manager and
+# live-update kill by process PID (not task TID); live-update reload-all
+# respawns the recorded source and writable-store images never spawn with
+# trusted caps. Production functions compiled verbatim against fakes.
+add_host_test(w2b_kill_and_live_update)
+host_kernel_function(w2b_kill_and_live_update apps/taskman.cpp "void OnKillConfirm" w2b_taskman_on_kill_confirm)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void CopyName" w2b_lu_copy_name)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool NamesEqual" w2b_lu_names_equal)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "const char* Basename" w2b_lu_basename)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "LiveSlot* FindSlot" w2b_lu_find_slot)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "LiveSlot* GetOrAllocSlot" w2b_lu_get_or_alloc_slot)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void RetirePriorPid" w2b_lu_retire_prior_pid)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool ResolveImage" w2b_lu_resolve_image)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool LooksLikeElf64" w2b_lu_looks_like_elf64)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool LooksLikePe" w2b_lu_looks_like_pe)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void SubcmdReload" w2b_lu_subcmd_reload)
+host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void SubcmdReloadAll" w2b_lu_subcmd_reload_all)

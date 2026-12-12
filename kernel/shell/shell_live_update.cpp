@@ -16,11 +16,27 @@
  *
  *   live-update reload <path>
  *       Re-spawn the userland image at `<path>` (tmpfs or ramfs).
- *       If a previous reload registered a pid for this slot, the
- *       old task is signalled for kill via SchedKillByPid before
- *       the new spawn runs. The new pid is recorded so the next
- *       reload retires it cleanly. ELF and PE/COFF images are
- *       both accepted; the dispatcher picks by header magic.
+ *       If a previous reload registered a pid for this slot, every
+ *       task of that process is signalled for kill via
+ *       SchedKillProcessByPid before the new spawn runs (the slot
+ *       records a process PID, which is NOT a task TID). The new
+ *       pid is recorded so the next reload retires it cleanly. ELF
+ *       and PE/COFF images are both accepted; the dispatcher picks
+ *       by header magic.
+ *
+ *       Trust follows the image's ORIGIN. Only bytes from an
+ *       immutable constinit ramfs node (e.g. /bin/...) spawn with
+ *       CapSetTrusted(). Bytes from a writable store (tmpfs
+ *       /tmp/<leaf>, or a dynamic ramfs /scratch file) can be
+ *       planted by any shell user, so they spawn with
+ *       CapSetUserLaunch() + RamfsSandboxRoot() instead.
+ *
+ *   live-update reload-all
+ *       Re-run `reload` for every live slot from the exact source
+ *       path that slot was last loaded from. It never substitutes
+ *       a different path (an earlier version rebuilt every slot as
+ *       /tmp/<basename>, which let a guest-planted tmpfs file be
+ *       respawned as trusted).
  *
  *   live-update restart-required [reason]
  *       Emit the canonical "[live-update] RESTART REQUIRED" line
@@ -79,12 +95,18 @@ using duetos::drivers::video::ConsoleWriteln;
 constexpr u32 kLiveSlotCount = 8;
 constexpr u32 kLiveSlotNameMax = duetos::fs::kTmpFsNameMax;
 
+// Longest source path a slot remembers for reload-all. Matches the
+// VfsLookup depth bound ResolveImage uses for ramfs paths; a longer
+// path is still reloadable explicitly but is not recorded.
+constexpr u32 kLiveSlotSourceMax = 128;
+
 struct LiveSlot
 {
     bool in_use;
-    char name[kLiveSlotNameMax]; // basename of the most recent reload path
-    u64 last_pid;                // 0 if no spawn ever, or last spawn already retired
-    u64 reload_count;            // monotonic — for ops to confirm the slot has been touched
+    char name[kLiveSlotNameMax];          // basename of the most recent reload path
+    char source_path[kLiveSlotSourceMax]; // exact path of the last successful spawn; "" if none
+    u64 last_pid;                         // process PID (not a TID); 0 if none or already retired
+    u64 reload_count;                     // monotonic - for ops to confirm the slot has been touched
 };
 
 LiveSlot g_live[kLiveSlotCount];
@@ -154,6 +176,7 @@ LiveSlot* GetOrAllocSlot(const char* name)
         {
             g_live[i].in_use = true;
             CopyName(g_live[i].name, name, kLiveSlotNameMax);
+            g_live[i].source_path[0] = '\0';
             g_live[i].last_pid = 0;
             g_live[i].reload_count = 0;
             return &g_live[i];
@@ -162,19 +185,23 @@ LiveSlot* GetOrAllocSlot(const char* name)
     return nullptr;
 }
 
-// Best-effort kill of the slot's prior pid. Doesn't block — the
-// scheduler retires the task asynchronously. Prints the result
-// so the operator sees why the slot wasn't reaped (Protected /
-// Blocked / AlreadyDead are all non-fatal for the reload).
+// Best-effort kill of the slot's prior process. Doesn't block -
+// the scheduler retires the tasks asynchronously. `last_pid` is the
+// PROCESS pid SpawnElfFile/SpawnPeFile returned; process PIDs and
+// task TIDs are independent counters, so this must go through the
+// process-kill API (SchedKillByPid takes a TID and would signal an
+// unrelated task that happens to share the number). Prints how many
+// tasks accepted the request; 0 means the process already exited.
 void RetirePriorPid(LiveSlot* slot)
 {
     if (slot->last_pid == 0)
         return;
-    const auto r = duetos::sched::SchedKillByPid(slot->last_pid);
+    const u64 tasks = duetos::sched::SchedKillProcessByPid(slot->last_pid);
     ConsoleWrite("[live-update] retire prior pid=");
     WriteU64Dec(slot->last_pid);
-    ConsoleWrite(" -> ");
-    ConsoleWriteln(duetos::sched::KillResultName(r));
+    ConsoleWrite(" -> tasks signalled=");
+    WriteU64Dec(tasks);
+    ConsoleWriteChar('\n');
     slot->last_pid = 0;
 }
 
@@ -184,11 +211,20 @@ void RetirePriorPid(LiveSlot* slot)
 // caller picks the buffer it owns; we return the live (ptr, len)
 // the spawn path will see.
 //
+// `*immutable_out` is true only for a constinit ramfs file, whose
+// bytes are baked into the kernel image. tmpfs and dynamic ramfs
+// (/scratch) files are writable by ungated shell commands and are
+// reported as mutable; the caller must not grant them trusted caps.
+// Mutable ramfs bytes are copied out under the ramfs lock into the
+// same scratch buffer so a concurrent unlink cannot tear the image.
+//
 // Returns false if the path doesn't resolve.
-bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** bytes_out, u64* len_out)
+bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** bytes_out, u64* len_out,
+                  bool* immutable_out)
 {
     *bytes_out = nullptr;
     *len_out = 0;
+    *immutable_out = false;
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
         const char* src = nullptr;
@@ -206,8 +242,16 @@ bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** b
     const auto* node = duetos::fs::VfsLookup(root, path, 128);
     if (node == nullptr || node->type != duetos::fs::RamfsNodeType::kFile)
         return false;
+    if (duetos::fs::RamfsIsNodeMutable(node))
+    {
+        const u64 n = duetos::fs::RamfsCopyFileBytes(node, 0, tmp_scratch, tmp_cap);
+        *bytes_out = reinterpret_cast<const u8*>(tmp_scratch);
+        *len_out = n;
+        return true;
+    }
     *bytes_out = node->file_bytes;
     *len_out = node->file_size;
+    *immutable_out = true;
     return true;
 }
 
@@ -289,7 +333,8 @@ void SubcmdReload(u32 argc, char** argv)
     char scratch[duetos::fs::kTmpFsContentMax];
     const u8* bytes = nullptr;
     u64 len = 0;
-    if (!ResolveImage(path, scratch, sizeof(scratch), &bytes, &len))
+    bool immutable_origin = false;
+    if (!ResolveImage(path, scratch, sizeof(scratch), &bytes, &len, &immutable_origin))
     {
         ConsoleWrite("[live-update] no such path: ");
         ConsoleWriteln(path);
@@ -306,6 +351,21 @@ void SubcmdReload(u32 argc, char** argv)
     // async; the scheduler reaps on next slot.
     RetirePriorPid(slot);
 
+    // Trust follows the image's origin. Immutable (constinit ramfs)
+    // images keep the historical trusted profile. Bytes from a
+    // writable store get the SEC-008 user-launch profile PEEXEC,
+    // Files and the Start menu use: no kCapDebug / kCapDiag /
+    // kCapFsWrite / kCapNet*, and the sandbox ramfs root.
+    const duetos::core::CapSet caps =
+        immutable_origin ? duetos::core::CapSetTrusted() : duetos::core::CapSetUserLaunch();
+    const duetos::fs::RamfsNode* root =
+        immutable_origin ? duetos::fs::RamfsTrustedRoot() : duetos::fs::RamfsSandboxRoot();
+    if (!immutable_origin)
+    {
+        ConsoleWrite("[live-update] writable source, spawning untrusted (user-launch caps): ");
+        ConsoleWriteln(path);
+    }
+
     u64 new_pid = 0;
     if (LooksLikeElf64(bytes, len))
     {
@@ -316,9 +376,8 @@ void SubcmdReload(u32 argc, char** argv)
             ConsoleWriteln(duetos::core::ElfStatusName(st));
             return;
         }
-        new_pid =
-            duetos::core::SpawnElfFile(leaf, bytes, len, duetos::core::CapSetTrusted(), duetos::fs::RamfsTrustedRoot(),
-                                       duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted);
+        new_pid = duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, duetos::mm::kFrameBudgetTrusted,
+                                             duetos::core::kTickBudgetTrusted);
     }
     else if (LooksLikePe(bytes, len))
     {
@@ -329,9 +388,8 @@ void SubcmdReload(u32 argc, char** argv)
             ConsoleWriteln(duetos::core::PeStatusName(st));
             return;
         }
-        new_pid =
-            duetos::core::SpawnPeFile(leaf, bytes, len, duetos::core::CapSetTrusted(), duetos::fs::RamfsTrustedRoot(),
-                                      duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted);
+        new_pid = duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, duetos::mm::kFrameBudgetTrusted,
+                                            duetos::core::kTickBudgetTrusted);
     }
     else
     {
@@ -347,6 +405,17 @@ void SubcmdReload(u32 argc, char** argv)
     }
     slot->last_pid = new_pid;
     slot->reload_count = slot->reload_count + 1;
+    // Remember the exact source so reload-all respawns from it and
+    // never from a substitute path. A path too long to record leaves
+    // the slot without a reload-all source rather than truncating it
+    // into a different path.
+    u32 path_len = 0;
+    while (path_len < kLiveSlotSourceMax && path[path_len] != '\0')
+        ++path_len;
+    if (path_len < kLiveSlotSourceMax)
+        CopyName(slot->source_path, path, kLiveSlotSourceMax);
+    else
+        slot->source_path[0] = '\0';
     ConsoleWrite("[live-update] reloaded ");
     ConsoleWrite(leaf);
     ConsoleWrite("  pid=");
@@ -562,21 +631,21 @@ void SubcmdReloadAll()
         if (!g_live[i].in_use)
             continue;
         ++attempted;
-        // We need a source path to reload from. v0 LiveSlot
-        // tracks only the basename, so we try /tmp/<basename>.
-        // This works for the common workflow ("operator wrote
-        // the new image to /tmp/<name> with the same basename
-        // the slot already tracks") but doesn't recover slots
-        // that originally loaded from an arbitrary ramfs path
-        // — those need an explicit `live-update reload <path>`.
-        char path_scratch[kLiveSlotNameMax + 8];
-        u32 pi = 0;
-        const char tmp_prefix[] = "/tmp/";
-        for (u32 k = 0; k < sizeof(tmp_prefix) - 1; ++k)
-            path_scratch[pi++] = tmp_prefix[k];
-        for (u32 k = 0; k < kLiveSlotNameMax && g_live[i].name[k] != '\0'; ++k)
-            path_scratch[pi++] = g_live[i].name[k];
-        path_scratch[pi] = '\0';
+        // Reload strictly from the path this slot was last spawned
+        // from. Never synthesise /tmp/<basename>: tmpfs is writable
+        // by ungated shell commands, so a substitute path would let a
+        // guest choose the bytes an admin's reload-all respawns.
+        // SubcmdReload re-derives trust from the origin each time.
+        if (g_live[i].source_path[0] == '\0')
+        {
+            ConsoleWrite("[live-update] reload-all: slot ");
+            ConsoleWrite(g_live[i].name);
+            ConsoleWriteln(" has no recorded source; use `live-update reload <path>`");
+            ++failed;
+            continue;
+        }
+        char path_scratch[kLiveSlotSourceMax];
+        CopyName(path_scratch, g_live[i].source_path, kLiveSlotSourceMax);
 
         const u64 prev_pid = g_live[i].last_pid;
         char* argv2[3] = {const_cast<char*>("live-update"), const_cast<char*>("reload"), path_scratch};
@@ -604,7 +673,7 @@ void SubcmdHelp()
     ConsoleWriteln("  live-update version                           running kernel hash + commit subject");
     ConsoleWriteln("  live-update status                            slot table + classes");
     ConsoleWriteln("  live-update reload <path>                     respawn a userland image");
-    ConsoleWriteln("  live-update reload-all                        respawn every live slot from /tmp/<name>");
+    ConsoleWriteln("  live-update reload-all                        respawn every live slot from its source");
     ConsoleWriteln("  live-update restart-required [reason]         emit canonical RESTART REQUIRED");
     ConsoleWriteln("  live-update kernel-patch <target> <repl>      JMP rel32 redirect (kernel .text)");
     ConsoleWriteln("  live-update kernel-revert <handle>            restore prior bytes for a patch");

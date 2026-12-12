@@ -2309,8 +2309,12 @@ SortMode HitTestColHeader(duetos::u32 px, duetos::u32 py, duetos::u32 client_x, 
 // ---------------------------------------------------------------
 
 // Kill-confirm callback. Fires from the kbd-reader after the
-// user resolves the dialog. On Ok we hand the recorded PID to
-// SchedKillByPid; on Cancel we drop the request.
+// user resolves the dialog. On Ok we hand the recorded PROCESS pid
+// (Row::owner_pid) to SchedKillProcessByPid, which signals every task
+// of that process; on Cancel we drop the request. SchedKillByPid is
+// NOT usable here: despite its name it resolves a task TID, and TIDs
+// and process PIDs are independent counters, so it would kill
+// whichever unrelated task happens to carry the same number.
 void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
 {
     duetos::drivers::video::CompositorLock();
@@ -2319,9 +2323,9 @@ void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/,
     duetos::drivers::video::CompositorUnlock();
     if (r != duetos::drivers::video::DialogResult::Ok || target_pid == 0)
         return;
-    const auto kr = duetos::sched::SchedKillByPid(target_pid);
+    const duetos::u64 tasks = duetos::sched::SchedKillProcessByPid(target_pid);
     duetos::drivers::video::CompositorLock();
-    duetos::drivers::video::NotifyShow(duetos::sched::KillResultName(kr));
+    duetos::drivers::video::NotifyShow(tasks != 0 ? "taskman: process killed" : "taskman: no killable tasks");
     duetos::drivers::video::CompositorUnlock();
 }
 
