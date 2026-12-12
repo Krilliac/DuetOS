@@ -695,6 +695,9 @@ void TestEchoCommandCode()
     EXPECT_EQ(Le16(mitm.client_pkts.back().data() + 12u), 0x000Du); // MS-SMB2 2.2.1.2 SMB2 ECHO
     // NEGOTIATE does not claim SMB2_GLOBAL_CAP_ENCRYPTION.
     EXPECT_EQ(Le32(mitm.client_pkts[0].data() + 64u + 8u) & kGlobalCapEncryption, 0u);
+    // Nothing unimplemented is advertised (DFS, leasing, large MTU, multichannel,
+    // persistent handles, directory leasing): Capabilities is 0.
+    EXPECT_EQ(Le32(mitm.client_pkts[0].data() + 64u + 8u), 0u);
 }
 
 // FSCTL_VALIDATE_NEGOTIATE_INFO on an honest connection.
@@ -775,10 +778,10 @@ void TestDialectListDowngrade()
     EXPECT_EQ(srv->negotiated_dialect, kDialectSmb210);
 }
 
-void TestValidateNegotiateUnsupported(u16 dialect, bool expect_ok)
+void TestValidateNegotiateUnsupported(u16 dialect, u32 status, bool expect_ok)
 {
     auto srv = MakeServer(dialect);
-    srv->validate_negotiate_unsupported = true;
+    srv->validate_negotiate_reject_status = status;
     Mitm mitm{};
     mitm.srv = srv.get();
     Smb2Client cli{};
@@ -894,6 +897,109 @@ void TestOplockBreakSkipped()
     EXPECT_EQ(mitm.hits, 1u);
 }
 
+// A final response or interim that does not match the pending AsyncId means
+// the stream is out of step: the read fails and the connection is dead.
+void TestAsyncIdMismatch(u8 skew)
+{
+    auto srv = MakeServer(kDialectSmb311);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    Smb2CreateResult cr{};
+    EXPECT_TRUE(OpenHello(&cli, &cr));
+    srv->interim_command = kCmdRead;
+    srv->interim_count = 2u;
+    srv->interim_async_skew = skew;
+    u8 buf[64] = {};
+    u32 got = 0u;
+    EXPECT_FALSE(Smb2Read(&cli, cr.file_id, 0u, buf, sizeof(buf), &got));
+    EXPECT_EQ(cli.last_error, Smb2Error::kConnectionDesync);
+    EXPECT_FALSE(cli.signing_active);
+    EXPECT_FALSE(cli.negotiated);
+    EXPECT_EQ(cli.session_id, 0u);
+    srv->interim_count = 0u;
+    EXPECT_FALSE(Smb2Read(&cli, cr.file_id, 0u, buf, sizeof(buf), &got)); // dead stays dead
+}
+
+void TestInterimFloodKillsConnection()
+{
+    auto srv = MakeServer(kDialectSmb300);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    Smb2CreateResult cr{};
+    EXPECT_TRUE(OpenHello(&cli, &cr));
+    srv->interim_command = kCmdRead;
+    srv->interim_count = static_cast<u8>(kSmb2MaxInterimResponses + 1u);
+    u8 buf[64] = {};
+    u32 got = 0u;
+    EXPECT_FALSE(Smb2Read(&cli, cr.file_id, 0u, buf, sizeof(buf), &got));
+    EXPECT_EQ(cli.last_error, Smb2Error::kConnectionDesync);
+    EXPECT_FALSE(cli.signing_active || cli.authenticated || cli.tree_connected);
+    EXPECT_EQ(cli.session_id, 0u);
+}
+
+// An encrypt-data share is refused and the granted tree is released.
+void TestEncryptedShareDisconnected()
+{
+    auto srv = MakeServer(kDialectSmb300);
+    srv->encrypt_data_share = true;
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    EXPECT_FALSE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
+    EXPECT_EQ(cli.last_error, Smb2Error::kEncryptionRequired);
+    EXPECT_EQ(mitm.CountCmd(kCmdTreeDisconnect), 1u);
+    EXPECT_FALSE(cli.tree_connected);
+    EXPECT_FALSE(srv->tree_connected);
+}
+
+// Smb2RegisterMount moves the session into the mount slot: exactly one live
+// copy of the keys remains, and the mount still works.
+void TestRegisterMountTakesOwnership()
+{
+    Smb2ResetMounts();
+    auto srv = MakeServer(kDialectSmb311);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    EXPECT_TRUE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
+    u8 key_before[16];
+    std::memcpy(key_before, cli.signing_key, 16u);
+    const u32 h = Smb2RegisterMount("own", "/smb/own", "filesrv", "share", cli, false);
+    EXPECT_TRUE(h != kSmb2InvalidHandle);
+
+    static const u8 kZero16[16] = {};
+    static const u8 kZero64[64] = {};
+    crypto::AesCmac128Key zero_cmac{};
+    std::memset(&zero_cmac, 0, sizeof(zero_cmac));
+    EXPECT_TRUE(BytesEq(cli.signing_key, kZero16, 16u));
+    EXPECT_TRUE(BytesEq(cli.session_key, kZero16, 16u));
+    EXPECT_TRUE(BytesEq(cli.preauth_hash, kZero64, 64u));
+    EXPECT_EQ(std::memcmp(&cli.signing_cmac, &zero_cmac, sizeof(zero_cmac)), 0);
+    EXPECT_FALSE(cli.signing_active);
+    EXPECT_FALSE(cli.authenticated);
+    EXPECT_FALSE(cli.tree_connected);
+    EXPECT_EQ(cli.session_id, 0u);
+
+    const Smb2MountInfo* m = Smb2GetMount(h);
+    EXPECT_TRUE(m != nullptr && m->client.signing_active && BytesEq(m->client.signing_key, key_before, 16u));
+    u8 buf[64] = {};
+    EXPECT_EQ(Smb2ReadFile(h, "/hello.txt", 0u, buf, sizeof(buf)), static_cast<i64>(sizeof(kSeed) - 1u));
+    // The moved-from client cannot be used.
+    Smb2CreateResult cr{};
+    EXPECT_FALSE(Smb2Create(&cli, "hello.txt", kAccessFileReadData, 0u, kShareAccessRead, kDispositionOpen, 0u, &cr));
+    EXPECT_TRUE(Smb2UnregisterMount(h));
+}
+
 } // namespace
 
 int main()
@@ -923,14 +1029,23 @@ int main()
     TestNegotiateResponseRewrite(kDialectSmb300, kSmb2HeaderBytes + 24u, 0x04u); // Capabilities
     TestNegotiateResponseRewrite(kDialectSmb302, kSmb2HeaderBytes + 8u, 0x01u);  // ServerGuid
     TestDialectListDowngrade();
-    TestValidateNegotiateUnsupported(kDialectSmb210, true);
-    TestValidateNegotiateUnsupported(kDialectSmb202, true);
-    TestValidateNegotiateUnsupported(kDialectSmb300, false);
-    TestValidateNegotiateUnsupported(kDialectSmb302, false);
+    for (u32 st : {kStatusNotSupported, kStatusInvalidDeviceRequest, kStatusFileClosed})
+    {
+        TestValidateNegotiateUnsupported(kDialectSmb210, st, true);
+        TestValidateNegotiateUnsupported(kDialectSmb202, st, true);
+        TestValidateNegotiateUnsupported(kDialectSmb300, st, false);
+        TestValidateNegotiateUnsupported(kDialectSmb302, st, false);
+    }
+    TestAsyncIdMismatch(1u); // final AsyncId differs from the interim's
+    TestAsyncIdMismatch(2u); // second interim switches AsyncId
+    TestAsyncIdMismatch(3u); // interim, then a sync final response
+    TestInterimFloodKillsConnection();
+    TestEncryptedShareDisconnected();
     TestValidateResponseUnsigned();
     TestEncryptionRequired();
     TestInterimThenTamperedFinal();
     TestOplockBreakSkipped();
+    TestRegisterMountTakesOwnership();
 
     // Final SESSION_SETUP response: 3.1.1 must be signed and valid.
     TestTamperedFinalSessionSetup(kDialectSmb311, Tamper::kStripSignature, false, Smb2Error::kUnsignedResponse);

@@ -45,8 +45,11 @@ Policy (client side, all dialects):
   `SMB2_FLAGS_SIGNED` and a valid signature, checked before the status or
   body is used. There is no unsigned fallback, even when the server
   does not require signing.
-- The final SESSION_SETUP response must be signed on every dialect (the
-  client required signing, so the server's `Session.SigningRequired` is set).
+- The final SESSION_SETUP response must be signed on every dialect
+  (MS-SMB2 sec. 3.3.5.5.3 step 12: the server MUST sign it unless the
+  session is guest or anonymous). Interop note: a server tested only
+  against Linux cifs, which never checks this signature, may leave it
+  unsigned; such a server is refused here.
 - Exempt by spec and skipped without trusting their content: async
   interim responses (`SMB2_FLAGS_ASYNC_COMMAND` + `STATUS_PENDING`; the
   final response must carry the same AsyncId and verify) and unsolicited
@@ -65,8 +68,11 @@ Capabilities, ServerGuid, SecurityMode and Dialect the client saw. On a
 mismatch, an unsigned reply or any error, the session is logged off and
 wiped and the call fails with `Smb2Error::kNegotiateValidationFailed`.
 A signed `STATUS_NOT_SUPPORTED` / `INVALID_DEVICE_REQUEST` / `FILE_CLOSED`
-is accepted only on 2.0.2 / 2.1 (genuine pre-3.0 servers). It cannot be
-forged without the session key.
+is accepted only on 2.0.2 / 2.1 (genuine pre-3.0 servers), per Microsoft's
+"SMB3 Secure Dialect Negotiation" guidance. It cannot be forged without the
+session key. This is stricter than Linux cifs, which accepts
+`STATUS_NOT_SUPPORTED` on 3.0 for some NetApp filers: such servers fail to
+mount here.
 
 ## Refusals (`Smb2Client::last_error`)
 
@@ -77,7 +83,12 @@ forged without the session key.
 | `kUnsignedResponse` | unsigned response on a signed session |
 | `kBadSignature` | response signature did not verify |
 | `kNegotiateValidationFailed` | validate-negotiate mismatch or failure |
+| `kConnectionDesync` | more than 4 interim / break messages, or an AsyncId change mid-request: the stream is out of step, the session is dropped (no LOGOFF) |
 | `kEncryptionRequired` | `SMB2_SESSION_FLAG_ENCRYPT_DATA`, `SMB2_SHAREFLAG_ENCRYPT_DATA`, or a transform-header (`0xFD 'SMB'`) frame |
+
+`Smb2RegisterMount` takes ownership of the client: on success the session
+moves into the mount slot and the caller's copy is wiped, so exactly one
+live copy of the session and signing keys exists.
 
 `last_error` is sticky until the next NEGOTIATE / SESSION_SETUP, so a
 later successful CLOSE does not hide why a READ failed. A session refused
@@ -111,11 +122,12 @@ covers protocol, NTLMv2 and mount-registry behaviour.
   implemented. 3.0 needs AES-128-CCM (absent from `kernel/crypto`), and
   3.1.1 needs the encryption negotiate context plus per-direction cipher
   keys and nonces. The capability bit (`SMB2_GLOBAL_CAP_ENCRYPTION`) is not
-  advertised and encryption-required sessions or shares are refused.
+  advertised and encryption-required sessions or shares are refused (a
+  refused share gets a TREE_DISCONNECT).
+- NEGOTIATE advertises no capabilities (Capabilities = 0): DFS, leasing,
+  large MTU, multichannel, persistent handles and directory leasing are
+  not implemented.
 - No Kerberos, no multichannel, no compounding, no credits beyond 1.
-- `Smb2RegisterMount` copies the client (keys included) into the mount
-  slot. The caller's copy is still live until it calls
-  `Smb2ClientWipeKeys`.
 
 ## Related Pages
 

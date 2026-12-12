@@ -270,6 +270,19 @@ bool SendSmb2Packet(Smb2Client* client, u8* pkt, usize pkt_len, bool update_prea
     return true;
 }
 
+// The response stream can no longer be trusted to line up with requests:
+// drop the session (no LOGOFF, the stream is out of step) so callers cannot
+// reuse the connection.
+void MarkConnectionDead(Smb2Client* client, const char* why)
+{
+    LogSigningFailure(why, 0u);
+    Smb2ClientWipeKeys(client);
+    client->negotiated = false;
+    client->session_id = 0u;
+    client->tree_id = 0u;
+    client->last_error = Smb2Error::kConnectionDesync;
+}
+
 // Reads one response for `expected_message_id`. Interim async responses
 // (SMB2_FLAGS_ASYNC_COMMAND + STATUS_PENDING, unsigned by spec, MS-SMB2
 // sec. 3.3.4.2) are skipped (at most kSmb2MaxInterimResponses) and the final
@@ -324,6 +337,7 @@ bool RecvSmb2Packet(Smb2Client* client, u64 expected_message_id, u8* rx_buf, usi
             // requests oplocks or leases, so it is dropped, bounded like interims.
             if (++interims > kSmb2MaxInterimResponses)
             {
+                MarkConnectionDead(client, "too many interim/break messages; connection marked dead");
                 return false;
             }
             continue;
@@ -339,6 +353,8 @@ bool RecvSmb2Packet(Smb2Client* client, u64 expected_message_id, u8* rx_buf, usi
             // Interim response: nothing in it is used, so it needs no signature.
             if (++interims > kSmb2MaxInterimResponses || (have_async_id && out_hdr->async_id != async_id))
             {
+                // The real final response is still queued behind this: out of step.
+                MarkConnectionDead(client, "interim flood or AsyncId change; connection marked dead");
                 return false;
             }
             have_async_id = true;
@@ -347,6 +363,8 @@ bool RecvSmb2Packet(Smb2Client* client, u64 expected_message_id, u8* rx_buf, usi
         }
         if (have_async_id && (!is_async || out_hdr->async_id != async_id))
         {
+            // Final response does not belong to the pending async operation.
+            MarkConnectionDead(client, "final response AsyncId mismatch; connection marked dead");
             return false;
         }
         // Integrity check before anything (including NTSTATUS) is trusted.
@@ -1381,12 +1399,12 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
         return false;
     }
 
-    // Verify the final response before parsing it, on every dialect. This client
-    // sends SecurityMode = SIGNING_REQUIRED, so the server's
-    // Session.SigningRequired is TRUE and it signs the final response
-    // (MS-SMB2 sec. 3.3.5.5.3); 3.1.1 servers sign it unconditionally, since it
-    // authenticates the preauth hash. Only a guest/anonymous session (no key)
-    // legitimately comes back unsigned, and that is refused below anyway.
+    // Verify the final response before parsing it, on every dialect. MS-SMB2
+    // sec. 3.3.5.5.3 step 12: the server MUST sign the final SESSION_SETUP
+    // response unless the session is guest (IS_GUEST) or anonymous. Only those
+    // legitimately come back unsigned, and they are refused below anyway.
+    // (Servers tested only against Linux cifs, which never checks this
+    // signature, may leave it unsigned; they fail here by design.)
     const bool rx2_signed = (rx2_hdr.flags & kSmb2FlagSigned) != 0u;
     if (!rx2_signed)
     {
@@ -1615,6 +1633,14 @@ bool Smb2TreeConnect(Smb2Client* client, const char* unc_path)
         // GAP: SMB3 encryption - see the session-flag refusal in SESSION_SETUP.
         client->last_error = Smb2Error::kEncryptionRequired;
         LogSigningFailure("share requires SMB3 encryption (unsupported); refusing", kCmdTreeConnect);
+        // Release the tree the server just granted (best effort, signed).
+        client->tree_id = rx_hdr.tree_id;
+        client->tree_connected = true;
+        if (!Smb2TreeDisconnect(client))
+        {
+            client->tree_id = 0u;
+            client->tree_connected = false;
+        }
         return false;
     }
 
@@ -2236,7 +2262,7 @@ bool Smb2QueryStandardInfo(Smb2Client* client, const Smb2FileId& file_id, Smb2St
 // ===========================================================================
 
 u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* server, const char* share,
-                      const Smb2Client& client, bool read_only)
+                      Smb2Client& client, bool read_only)
 {
     if (name == nullptr || name[0] == '\0' || mount_point == nullptr || mount_point[0] != '/' || !client.tree_connected)
     {
@@ -2262,6 +2288,12 @@ u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* ser
             CopyStrCapped(g_smb2_mounts[i].server, sizeof(g_smb2_mounts[i].server), server);
             CopyStrCapped(g_smb2_mounts[i].share, sizeof(g_smb2_mounts[i].share), share);
             g_smb2_mounts[i].client = client;
+            // Move semantics: the mount slot now owns the session; retire the
+            // caller's copy so no second live copy of the keys remains.
+            Smb2ClientWipeKeys(&client);
+            client.session_id = 0u;
+            client.tree_id = 0u;
+            client.negotiated = false;
             ++g_smb2_mount_count;
             return i + 1u;
         }
@@ -2599,7 +2631,7 @@ void LoopbackQueueResponse(Smb2LoopbackServer* srv, const Smb2Header& req_hdr, u
             ih.credits = 1u;
             ih.flags = kSmb2FlagServerToRedir | kSmb2FlagAsyncCommand;
             ih.message_id = req_hdr.message_id;
-            ih.async_id = async_id;
+            ih.async_id = (srv->interim_async_skew == 2u && i == 1u) ? async_id + 1u : async_id;
             ih.session_id = session_id;
             u8* ipkt = iframe + kSmb2NetbiosHeaderBytes;
             (void)Smb2EncodeHeader(ih, ipkt, kInterimLen);
@@ -2618,11 +2650,12 @@ void LoopbackQueueResponse(Smb2LoopbackServer* srv, const Smb2Header& req_hdr, u
     resp.status = status;
     resp.command = req_hdr.command;
     resp.credits = 1u;
-    resp.flags = kSmb2FlagServerToRedir | (go_async ? kSmb2FlagAsyncCommand : 0u);
+    const bool final_async = go_async && srv->interim_async_skew != 3u;
+    resp.flags = kSmb2FlagServerToRedir | (final_async ? kSmb2FlagAsyncCommand : 0u);
     resp.message_id = req_hdr.message_id;
     resp.process_id = req_hdr.process_id;
     resp.tree_id = tree_id;
-    resp.async_id = async_id;
+    resp.async_id = (final_async && srv->interim_async_skew == 1u) ? async_id + 1u : async_id;
     resp.session_id = session_id;
     (void)Smb2EncodeHeader(resp, pkt, pkt_len);
     if (body_len > 0u && body != nullptr)
@@ -2915,9 +2948,9 @@ SMB2_NOINLINE void LoopbackHandleIoctl(Smb2LoopbackServer* srv, const Smb2Header
                               false, false);
         return;
     }
-    if (srv->validate_negotiate_unsupported)
+    if (srv->validate_negotiate_reject_status != 0u)
     {
-        LoopbackSendError(srv, hdr, kStatusNotSupported); // signed, like a real pre-3.0 server
+        LoopbackSendError(srv, hdr, srv->validate_negotiate_reject_status); // signed, like a real pre-3.0 server
         return;
     }
     const u32 in_off = LoadLe32(body + 24u);
@@ -3018,6 +3051,12 @@ SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize 
             return;
         }
         srv->negotiated_dialect = chosen;
+        // A NEGOTIATE starts a new connection: drop the previous session.
+        srv->authenticated = false;
+        srv->tree_connected = false;
+        srv->signing_active = false;
+        srv->signing_alg = Smb2SigningAlg::kNone;
+        VolatileZero(srv->signing_key, sizeof(srv->signing_key));
         srv->client_security_mode = LoadLe16(body + 4u);
         srv->client_capabilities = LoadLe32(body + 8u);
         CopyBytes(srv->client_guid, body + 12u, 16u);

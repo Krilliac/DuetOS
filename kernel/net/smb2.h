@@ -42,7 +42,7 @@ inline constexpr u32 kSmb2MaxNameBytes = 256u;
 inline constexpr u16 kDialectSmb202 = 0x0202u;
 inline constexpr u16 kDialectSmb210 = 0x0210u;
 inline constexpr u16 kDialectSmb300 = 0x0300u;
-inline constexpr u16 kDialectSmb302 = 0x0302u; // signing supported; not offered by default
+inline constexpr u16 kDialectSmb302 = 0x0302u; // offered by default; 3.0 signing path
 inline constexpr u16 kDialectSmb311 = 0x0311u;
 
 // Negotiate Context Types (MS-SMB2 §2.2.3.1)
@@ -74,10 +74,11 @@ inline constexpr u32 kSmb2FlagSigned = 0x00000008u;
 // Interim (STATUS_PENDING) responses tolerated per request before giving up.
 inline constexpr u32 kSmb2MaxInterimResponses = 4u;
 
-// Client NEGOTIATE Capabilities (MS-SMB2 sec. 2.2.3). SMB2_GLOBAL_CAP_ENCRYPTION
-// (0x40) is deliberately NOT advertised: SMB3 encryption is not implemented.
+// Client NEGOTIATE Capabilities (MS-SMB2 sec. 2.2.3): only what is implemented,
+// which is none of DFS, LEASING, LARGE_MTU, MULTI_CHANNEL, PERSISTENT_HANDLES,
+// DIRECTORY_LEASING or ENCRYPTION (0x40, SMB3 encryption is not implemented).
 inline constexpr u32 kGlobalCapEncryption = 0x00000040u;
-inline constexpr u32 kSmb2ClientCapabilities = 0x0000003Fu;
+inline constexpr u32 kSmb2ClientCapabilities = 0x00000000u;
 
 // FSCTL_VALIDATE_NEGOTIATE_INFO (MS-SMB2 sec. 2.2.31.4 / 2.2.32.6)
 inline constexpr u32 kFsctlValidateNegotiateInfo = 0x00140204u;
@@ -269,6 +270,7 @@ enum class Smb2Error : u8
     kBadSignature = 4,              // response signature did not verify
     kNegotiateValidationFailed = 5, // FSCTL_VALIDATE_NEGOTIATE_INFO mismatch / failure
     kEncryptionRequired = 6,        // session/share requires SMB3 encryption (not implemented)
+    kConnectionDesync = 7,          // response stream out of step (interim flood / AsyncId mismatch); dead
 };
 
 /// Signing policy (client side, every dialect):
@@ -379,8 +381,12 @@ struct Smb2MountInfo
 
 /// Register an already-connected SMB2 client in the bounded mount table.
 /// Returns mount handle in `1..kSmb2MaxMounts`, or `kSmb2InvalidHandle` (0) on error.
+/// Takes ownership on success: the session moves into the mount slot and the
+/// caller's `client` is wiped (keys zeroed, not authenticated / tree-connected,
+/// session_id 0), so exactly one live copy of the session/signing keys exists.
+/// On failure the caller's client is left untouched.
 u32 Smb2RegisterMount(const char* name, const char* mount_point, const char* server, const char* share,
-                      const Smb2Client& client, bool read_only = false);
+                      Smb2Client& client, bool read_only = false);
 
 /// Unregister an SMB2 mount slot (wipes stored session keys).
 bool Smb2UnregisterMount(u32 handle);
@@ -456,11 +462,12 @@ struct Smb2LoopbackServer
     u16 client_dialects[16] = {};
     u16 client_dialect_count = 0u;
     // Test knobs.
-    bool validate_negotiate_unsupported = false; // answer the FSCTL with STATUS_NOT_SUPPORTED
-    bool encrypt_data_session = false;           // set SMB2_SESSION_FLAG_ENCRYPT_DATA
-    bool encrypt_data_share = false;             // set SMB2_SHAREFLAG_ENCRYPT_DATA
-    u16 interim_command = 0xFFFFu;               // command answered async ...
-    u8 interim_count = 0u;                       // ... after this many STATUS_PENDING interims
+    u32 validate_negotiate_reject_status = 0u; // nonzero: answer the FSCTL (signed) with this NTSTATUS
+    u8 interim_async_skew = 0u;                // 1: final AsyncId differs, 2: 2nd interim's differs, 3: final sent sync
+    bool encrypt_data_session = false;         // set SMB2_SESSION_FLAG_ENCRYPT_DATA
+    bool encrypt_data_share = false;           // set SMB2_SHAREFLAG_ENCRYPT_DATA
+    u16 interim_command = 0xFFFFu;             // command answered async ...
+    u8 interim_count = 0u;                     // ... after this many STATUS_PENDING interims
     u64 next_async_id = 1u;
     Smb2LoopbackFile files[kLoopbackMaxFiles] = {};
     Smb2LoopbackHandle handles[8] = {};
