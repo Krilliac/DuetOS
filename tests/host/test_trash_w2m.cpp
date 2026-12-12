@@ -11,6 +11,9 @@
 //         created. Only a destination this operation created may go.
 //   E-B9: TrashMove must act on the file at the full path it is given
 //         ("/SUB/A.TXT"), not on a same-named root file.
+//   Lock rule (fat32.cpp): no diagnostic output while a FAT32 volume
+//         mutex is held. The SerialWrite shim probes the volume lock and
+//         counts every line written under it.
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
@@ -21,6 +24,7 @@
 #include "apps/trash.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -139,9 +143,29 @@ void KFree(void* ptr)
 }
 } // namespace duetos::mm
 
+namespace
+{
+// Volume whose lock the SerialWrite shim probes (set by FreshVolume).
+const duetos::fs::fat32::Volume* g_probe_vol = nullptr;
+int g_logged_under_hold = 0;
+} // namespace
+
 namespace duetos::arch
 {
-void SerialWrite(const char*) {}
+void SerialWrite(const char* s)
+{
+    if (g_probe_vol == nullptr)
+        return;
+    // BestEffort refuses (false) when THIS thread already holds the
+    // volume mutex; otherwise it takes it, and we give it straight back.
+    if (duetos::fs::fat32::Fat32BeginBestEffortForVolume(g_probe_vol, 0))
+    {
+        duetos::fs::fat32::Fat32EndBestEffortForVolume(g_probe_vol);
+        return;
+    }
+    ++g_logged_under_hold;
+    std::fprintf(stderr, "logged under FAT32 volume hold: %s", s);
+}
 } // namespace duetos::arch
 
 namespace duetos::core
@@ -167,6 +191,7 @@ namespace trash = duetos::apps::trash;
 
 const Volume* FreshVolume()
 {
+    g_probe_vol = nullptr;
     (void)Fat32Shutdown();
     g_disk.assign(static_cast<std::size_t>(kFormatSectors) * kSectorBytes, 0u);
     g_sectors = kFormatSectors;
@@ -175,6 +200,7 @@ const Volume* FreshVolume()
     EXPECT_TRUE(Fat32Probe(0u, &idx));
     const Volume* v = Fat32Volume(idx);
     EXPECT_TRUE(v != nullptr);
+    g_probe_vol = v;
     return v;
 }
 
@@ -347,5 +373,7 @@ int main()
     TestSubdirectoryPathMovesThatFile();
     TestCorruptedCopyKeepsSourceAndDropsCopy();
     TestIdentityMismatchRefusesSiblingFile();
+    // Every failure path above logs; none of it may run under the hold.
+    EXPECT_EQ(g_logged_under_hold, 0);
     return ::duetos_host_test::finish_main("trash_w2m");
 }

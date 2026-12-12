@@ -28,6 +28,7 @@
  */
 
 #include "shell/shell.h"
+#include "shell/shell_depth.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/rtc.h"
@@ -505,9 +506,18 @@ void CmdTime(u32 argc, char** argv)
 // CmdSource recurses via Dispatch (declared cross-TU above).
 void CmdSource(u32 argc, char** argv)
 {
-    static constinit u32 s_source_depth = 0;
+    // Per invocation chain, like Dispatch's caps (shell_depth.h): joins
+    // the chain of the Dispatch that ran this command.
+    DispatchChain chain;
+    if (!chain.Ok())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SOURCE: TOO MANY CONCURRENT SHELL COMMANDS");
+        return;
+    }
+    u32& source_depth = chain.Depths().source;
     constexpr u32 kMaxSourceDepth = 8;
-    if (s_source_depth >= kMaxSourceDepth)
+    if (source_depth >= kMaxSourceDepth)
     {
         ShellSetExit(1);
         ConsoleWriteln("SOURCE: MAX NESTING DEPTH EXCEEDED");
@@ -542,7 +552,7 @@ void CmdSource(u32 argc, char** argv)
         u32& depth;
         explicit SourceDepthGuard(u32& d) : depth(d) { ++depth; }
         ~SourceDepthGuard() { --depth; }
-    } depth_guard(s_source_depth);
+    } depth_guard(source_depth);
 
     char script_lines[kScriptMaxLines][kScriptLineMax];
     const u32 lc = ScriptSplitLines(scratch, n, script_lines, kScriptMaxLines);
@@ -1396,6 +1406,19 @@ void Prompt()
 
 void Dispatch(char* line)
 {
+    // Recursion caps (history / pipe / source) are per invocation chain:
+    // Dispatch runs concurrently on several tasks (keyboard / serial /
+    // terminal / OSK ShellSubmit, drsh), so a shared counter could wrap.
+    // Nested calls on this task join this chain (shell_depth.h).
+    DispatchChain chain;
+    if (!chain.Ok())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: TOO MANY CONCURRENT SHELL COMMANDS");
+        return;
+    }
+    DispatchDepths& depth = chain.Depths();
+
     // Dispatch never writes past the caller's NUL: callers hand in
     // buffers of every size (a script line is kScriptLineMax = 64
     // bytes, g_input is kInputMax). History recall and alias
@@ -1407,20 +1430,13 @@ void Dispatch(char* line)
     // if the user had typed it. Echo the recalled text first so
     // the user can see what they ran. HistoryRecallInto never
     // yields a line starting with '!', so the recalled line itself
-    // cannot expand again; s_history_depth is the explicit cap on
-    // top of that property (a recalled `source` may legitimately
-    // run a script that holds its own `!` reference, hence > 1).
+    // cannot expand again; depth.history is the explicit cap on top
+    // of that property (a recalled `source` may legitimately run a
+    // script that holds its own `!` reference, hence > 1).
     if (line[0] == '!')
     {
-        // Shared static, like s_pipe_depth below: Dispatch is single-consumer.
-        // ShellExecuteInSession's only caller is ShellSelfTest, which runs on
-        // the boot task before kbd-reader / serial input start (main.cpp), so
-        // no second session dispatches concurrently. Input tasks calling
-        // ShellSubmit concurrently is the separate E-B3 race (one shell input
-        // lock fixes every shell global, these counters included).
-        static constinit u32 s_history_depth = 0;
         constexpr u32 kMaxHistoryDepth = 4;
-        if (s_history_depth >= kMaxHistoryDepth)
+        if (depth.history >= kMaxHistoryDepth)
         {
             ShellSetExit(1);
             ConsoleWriteln("SHELL: HISTORY RECALL TOO DEEP");
@@ -1436,9 +1452,9 @@ void Dispatch(char* line)
             return;
         }
         ConsoleWriteln(recalled);
-        ++s_history_depth;
+        ++depth.history;
         Dispatch(recalled);
-        --s_history_depth;
+        --depth.history;
         return;
     }
 
@@ -1451,7 +1467,6 @@ void Dispatch(char* line)
     // only thing to skip. A whole-pipeline recursion keeps
     // the implementation self-contained.
     {
-        static constinit u32 s_pipe_depth = 0; // single-consumer: see s_history_depth
         constexpr u32 kMaxPipeDepth = 8;
         u32 pipe_at = 0;
         bool have_pipe = false;
@@ -1466,7 +1481,7 @@ void Dispatch(char* line)
         }
         if (have_pipe)
         {
-            if (s_pipe_depth >= kMaxPipeDepth)
+            if (depth.pipe >= kMaxPipeDepth)
             {
                 ShellSetExit(1);
                 ConsoleWriteln("SHELL: MAX PIPE DEPTH EXCEEDED");
@@ -1477,7 +1492,7 @@ void Dispatch(char* line)
                 u32& depth;
                 explicit PipeDepthGuard(u32& d) : depth(d) { ++depth; }
                 ~PipeDepthGuard() { --depth; }
-            } pipe_guard(s_pipe_depth);
+            } pipe_guard(depth.pipe);
 
             // Multi-ABI process pipelines (`linuxexec` / `peexec` stages, mixed
             // optionally with builtin producers/consumers) run concurrently

@@ -5759,3 +5759,15 @@ host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" 
 # w2j review follow-up: DuetFS truncate errnos and ftruncate in w2j_rename_fswatch.
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" w2j_duetfs_truncate_errno)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" w2j_do_ftruncate)
+# w2m: Dispatch recursion caps are per invocation chain, not shared statics
+# (Dispatch runs on several tasks: ShellSubmit input paths and drsh).
+add_host_test(shell_depth_w2m)
+target_sources(test_shell_depth_w2m PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
+target_compile_definitions(test_shell_depth_w2m PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_shell_depth_w2m PRIVATE Threads::Threads)
+# w2m: Files builds volume paths only from exactly-known names (a 127-byte
+# decoded LFN may be cut) and refuses overflow instead of cutting.
+add_host_test(files_path_w2m)
+
+# w2m: session restore accepts the saved volume path of a subdirectory image.
+add_host_test(session_image_path_w2m)

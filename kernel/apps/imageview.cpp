@@ -1717,6 +1717,14 @@ bool ImageViewSelectByName(const char* name)
 {
     if (name == nullptr || name[0] == '\0')
         return false;
+    // A volume path ("/SUB/A.BMP": an image opened from a subdirectory,
+    // e.g. restored from SESSION.CFG) opens that exact file.
+    char path[kDropPathCap];
+    if (ResolveDropPath(name, path, sizeof(path)))
+    {
+        OpenDropPathLocked(path);
+        return true;
+    }
     RescanRoot();
     return SelectByNameLocked(name);
 }
@@ -1913,10 +1921,13 @@ void ImageViewSelfTest()
     // Drop by volume path: a Files drag from a subdirectory sends
     // "/SUB/NAME.BMP". Plant a real 4x4 BMP in a subdirectory, resolve the
     // payload, open it and decode it end to end; a root-only resolver
-    // (the pre-fix drop target) cannot open it. SKIPs without FAT32.
+    // (the pre-fix drop target) cannot open it. SKIPs without FAT32 --
+    // which is the case at the boot call (the UI self-tests run before
+    // storage is probed), so the PASS line says whether it ran.
     namespace fat = fs::fat32;
     const fat::Volume* fv = fat::Fat32Volume(0);
-    if (fv != nullptr)
+    const bool drop_ran = fv != nullptr;
+    if (drop_ran)
     {
         constexpr const char kDir[] = "IVDROPSB";
         constexpr const char kFile[] = "IVDROPSB/IVDROP.BMP";
@@ -1971,8 +1982,8 @@ void ImageViewSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite("[image] self-test OK (BMP + PNG web-decode + JPEG web-decode + aspect-fit math + widget-click + "
-                    "drop-path)\n");
+        SerialWrite("[image] self-test OK (BMP + PNG web-decode + JPEG web-decode + aspect-fit math + widget-click + ");
+        SerialWrite(drop_ran ? "drop-path)\n" : "drop-path SKIP: no FAT32 volume)\n");
         SerialWrite("[imageview-selftest] PASS\n");
     }
     else

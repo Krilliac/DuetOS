@@ -36,7 +36,9 @@
  *   tz.minutes=-330   ; signed UTC offset in minutes
  *   calc.mem=42       ; calculator M register (only emitted when set)
  *   calc.memset=1     ; matching memset flag
- *   imageview.last=PHOTO.BMP  ; 8.3 filename of last-loaded image
+ *   imageview.last=PHOTO.BMP  ; last-loaded image: root name, or a
+ *                             ; volume path ("/PICS/A.BMP") when it was
+ *                             ; opened from a subdirectory
  *
  * Unknown / malformed lines are skipped silently — the file
  * format is meant to absorb future fields without breaking old
@@ -279,6 +281,52 @@ inline constexpr i32 kSessionTzMinutesMax = 14 * 60;
         return false;
     }
     return true;
+}
+
+/// Validate a volume path persisted in `imageview.last=` for an image that was
+/// opened from a subdirectory (ImageViewCurrentName returns "/PICS/A.BMP"):
+/// leading '/', shorter than kSessionMaxImageNameLen, every segment non-empty,
+/// not "." / "..", printable ASCII without '\\' or ':'.
+[[nodiscard]] inline bool SessionImagePathValid(const char* path)
+{
+    if (path == nullptr || path[0] != '/')
+    {
+        return false;
+    }
+    u32 seg_len = 0u;
+    bool seg_dots_only = true;
+    for (u32 i = 1u;; ++i)
+    {
+        if (i >= kSessionMaxImageNameLen)
+        {
+            return false;
+        }
+        const char c = path[i];
+        if (c == '\0' || c == '/')
+        {
+            if (seg_len == 0u || (seg_dots_only && seg_len <= 2u))
+            {
+                return false;
+            }
+            if (c == '\0')
+            {
+                return true;
+            }
+            seg_len = 0u;
+            seg_dots_only = true;
+            continue;
+        }
+        const u8 uc = static_cast<u8>(c);
+        if (uc < 0x20u || uc >= 0x7Fu || c == '\\' || c == ':')
+        {
+            return false;
+        }
+        if (c != '.')
+        {
+            seg_dots_only = false;
+        }
+        ++seg_len;
+    }
 }
 
 /// Split a SESSION.CFG payload into `key=value` pairs and invoke `on_pair(key, val)`.

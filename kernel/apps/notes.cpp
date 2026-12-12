@@ -1905,9 +1905,12 @@ void NotesSelfTest()
     // Drop by volume path: a Files drag from a subdirectory sends
     // "/SUB/NAME.TXT", and NotesOnDrop hands payload.text unchanged to
     // StageLoadFromPath. Plant a file in a subdirectory and load it by
-    // that exact payload. SKIPs without FAT32.
+    // that exact payload. SKIPs without FAT32 -- which is the case at the
+    // boot call (the UI self-tests run before storage is probed), so the
+    // PASS line says whether it ran.
+    namespace fat = duetos::fs::fat32;
+    const bool drop_ran = fat::Fat32Volume(0) != nullptr;
     {
-        namespace fat = duetos::fs::fat32;
         const fat::Volume* fv = fat::Fat32Volume(0);
         if (fv != nullptr)
         {
@@ -1946,8 +1949,8 @@ void NotesSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite("[notes] self-test OK (insert + nav + dirty flag + status counts + new-doc + widget-click + "
-                    "drop-path)\n");
+        SerialWrite("[notes] self-test OK (insert + nav + dirty flag + status counts + new-doc + widget-click + ");
+        SerialWrite(drop_ran ? "drop-path)\n" : "drop-path SKIP: no FAT32 volume)\n");
         SerialWrite("[notes-selftest] PASS\n");
     }
     else

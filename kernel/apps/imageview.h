@@ -769,7 +769,9 @@ void ImageViewOnWheel(duetos::i32 dz, duetos::u8 modifiers);
 
 /// Re-scan the FAT32 root, find an image whose 8.3 name matches
 /// `name` (case-insensitive, supports `.BMP` and `.TGA`), and
-/// select it as the current image. Used by the Files app's
+/// select it as the current image. A volume path ("/SUB/A.BMP",
+/// what ImageViewCurrentName returns for an image opened from a
+/// subdirectory) opens that exact file instead. Used by the Files app's
 /// "open with ImageView" hand-off when a user hits Enter on a
 /// `.BMP` or `.TGA` entry — the caller still has to raise the
 /// ImageView window separately (e.g. via

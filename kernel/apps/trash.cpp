@@ -218,7 +218,7 @@ bool DigestChunkCb(const u8* data, u64 len, void* ctx_v)
 // file that appears meanwhile makes the create fail). On any
 // failure removes only a destination THIS call created (identity-
 // checked) and returns false; the source is never touched.
-bool StreamCopy(const fat::Volume* v, const fat::DirEntry& src, const char* dst_path)
+bool StreamCopy(const fat::Volume* v, const fat::DirEntry& src, const char* dst_path, bool* verify_failed)
 {
     if ((src.attributes & 0x10) != 0)
         return false; // refuse directory copy
@@ -257,7 +257,7 @@ bool StreamCopy(const fat::Volume* v, const fat::DirEntry& src, const char* dst_
                  check.digest == ctx.digest;
         }
         if (!ok)
-            arch::SerialWrite("[trash] copy verify FAILED (size / content mismatch)\n");
+            *verify_failed = true; // logged by the caller after the volume hold is released
     }
 
     if (!ok && ctx.created)
@@ -265,29 +265,147 @@ bool StreamCopy(const fat::Volume* v, const fat::DirEntry& src, const char* dst_
     return ok;
 }
 
-// Copy `src_path` to `dst_path` and, only once the copy verified,
-// delete the source incarnation that was copied. Returns Ok, or
-// Failed with the source intact (a source-delete failure after a
-// verified copy leaves both copies live, never neither).
-MoveResult CopyThenDeleteSource(const fat::Volume* v, const fat::DirEntry& src, const char* src_path,
-                                const char* dst_path)
+// Why a move / restore ended the way it did. Everything that runs under
+// the VolumeHold only records this; the log line is written after the
+// hold is released (fat32.cpp: no SerialWrite / klog inside a FAT32
+// mutex scope).
+enum class Why : u8
+{
+    Busy,
+    NoTrashDir,
+    SourceMissing,
+    NotRegularFile,
+    IdentityMismatch,
+    PathTooLong,
+    Collision,
+    CopyFailed,
+    VerifyFailed,
+    SourceDeleteFailed,
+    OkRename,
+    OkStream,
+};
+
+const char* WhyText(Why w)
+{
+    switch (w)
+    {
+    case Why::Busy:
+        return "FAT32 volume busy";
+    case Why::NoTrashDir:
+        return "cannot ensure /TRASH";
+    case Why::SourceMissing:
+        return "source not found";
+    case Why::NotRegularFile:
+        return "source is not a regular file";
+    case Why::IdentityMismatch:
+        return "path names a different file than the listed entry";
+    case Why::PathTooLong:
+        return "path too long";
+    case Why::Collision:
+        return "name collision";
+    case Why::CopyFailed:
+        return "stream copy FAILED, source kept";
+    case Why::VerifyFailed:
+        return "copy verify FAILED (size / content mismatch), source kept";
+    case Why::SourceDeleteFailed:
+        return "copy verified but source delete FAILED (both live)";
+    case Why::OkRename:
+        return "OK (rename)";
+    case Why::OkStream:
+        return "OK (stream)";
+    }
+    return "?";
+}
+
+void LogOutcome(const char* op, Why why, const char* subject)
 {
     using arch::SerialWrite;
-    if (!StreamCopy(v, src, dst_path))
-    {
-        SerialWrite("[trash] stream copy FAILED, source kept: ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
-        return MoveResult::Failed;
-    }
+    // Success keeps the historical "[trash] move OK (rename): X" shape.
+    const bool ok = why == Why::OkRename || why == Why::OkStream;
+    SerialWrite("[trash] ");
+    SerialWrite(op);
+    SerialWrite(ok ? " " : ": ");
+    SerialWrite(WhyText(why));
+    SerialWrite(": ");
+    SerialWrite(subject);
+    SerialWrite("\n");
+}
+
+// Copy `src_path` to `dst_path` and, only once the copy verified,
+// delete the source incarnation that was copied. Caller holds the
+// VolumeHold. A source-delete failure after a verified copy leaves both
+// copies live, never neither.
+Why CopyThenDeleteSource(const fat::Volume* v, const fat::DirEntry& src, const char* src_path, const char* dst_path)
+{
+    bool verify_failed = false;
+    if (!StreamCopy(v, src, dst_path, &verify_failed))
+        return verify_failed ? Why::VerifyFailed : Why::CopyFailed;
     if (!DeleteIfSame(v, src_path, FileIdentity{src.slot_pos, src.slot_gen}))
-    {
-        SerialWrite("[trash] copy verified but source delete FAILED (both live): ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
-        return MoveResult::Failed;
-    }
-    return MoveResult::Ok;
+        return Why::SourceDeleteFailed;
+    return Why::OkStream;
+}
+
+Why TrashMoveHeld(const fat::Volume* v, const char* src_path, const char* leaf, const fat::DirEntry* expect)
+{
+    if (!TrashEnsureDir(v))
+        return Why::NoTrashDir;
+
+    // Source must exist + be a regular file.
+    fat::DirEntry src;
+    if (!fat::Fat32LookupPath(v, src_path, &src))
+        return Why::SourceMissing;
+    if ((src.attributes & 0x10) != 0)
+        return Why::NotRegularFile;
+    if (expect != nullptr && expect->slot_pos != 0 &&
+        (src.slot_pos != expect->slot_pos || src.slot_gen != expect->slot_gen))
+        return Why::IdentityMismatch;
+
+    char dst_path[kPathCap];
+    if (!BuildTrashPath(dst_path, leaf))
+        return Why::PathTooLong;
+
+    // Collision check -- an existing trash entry with the same name is
+    // the v0 "user must empty first" case.
+    fat::DirEntry dst_probe;
+    if (fat::Fat32LookupPath(v, dst_path, &dst_probe))
+        return Why::Collision;
+
+    // Cheap path first: Fat32RenameAtPath uses a 64 KiB bounce buffer.
+    if (src.size_bytes <= 64 * 1024 && fat::Fat32RenameAtPath(v, src_path, dst_path))
+        return Why::OkRename;
+
+    // Streaming path. Required for files > 64 KiB (e.g. 1024x768
+    // screenshots ~ 3 MiB) and as a fallback when the rename path's
+    // bounce-buffer alloc fails. The source is deleted only after the
+    // trash copy verified.
+    return CopyThenDeleteSource(v, src, src_path, dst_path);
+}
+
+Why TrashRestoreHeld(const fat::Volume* v, const char* name)
+{
+    char src_path[kPathCap];
+    if (!BuildTrashPath(src_path, name))
+        return Why::PathTooLong;
+
+    fat::DirEntry src;
+    if (!fat::Fat32LookupPath(v, src_path, &src))
+        return Why::SourceMissing;
+    if ((src.attributes & 0x10) != 0)
+        return Why::NotRegularFile;
+
+    // Refuse if a file with the same name already exists in the root --
+    // restore must be unambiguous.
+    // GAP: no original-path record -- an item trashed from a
+    // subdirectory restores into the volume root; revisit when /TRASH
+    // grows a sidecar index of original paths.
+    fat::DirEntry root_probe;
+    if (fat::Fat32LookupPath(v, name, &root_probe))
+        return Why::Collision;
+
+    // Cheap path: small file -> rename.
+    if (src.size_bytes <= 64 * 1024 && fat::Fat32RenameAtPath(v, src_path, name))
+        return Why::OkRename;
+    return CopyThenDeleteSource(v, src, src_path, name);
 }
 
 } // namespace
@@ -307,140 +425,35 @@ bool TrashEnsureDir(const fat::Volume* v)
 
 MoveResult TrashMove(const fat::Volume* v, const char* src_path, const fat::DirEntry* expect)
 {
-    using arch::SerialWrite;
     if (v == nullptr || src_path == nullptr || src_path[0] == '\0')
         return MoveResult::Failed;
     const char* const leaf = LeafOf(src_path);
     if (leaf[0] == '\0')
         return MoveResult::Failed;
-    const VolumeHold hold(v);
-    if (!hold.Held())
+    Why why = Why::Busy;
     {
-        SerialWrite("[trash] move: FAT32 volume busy\n");
-        return MoveResult::Failed;
+        const VolumeHold hold(v);
+        if (hold.Held())
+            why = TrashMoveHeld(v, src_path, leaf, expect);
     }
-    if (!TrashEnsureDir(v))
-    {
-        SerialWrite("[trash] move: cannot ensure /TRASH\n");
-        return MoveResult::Failed;
-    }
-
-    // Source must exist + be a regular file.
-    fat::DirEntry src;
-    if (!fat::Fat32LookupPath(v, src_path, &src))
-    {
-        SerialWrite("[trash] move: source not found: ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
-        return MoveResult::Failed;
-    }
-    if ((src.attributes & 0x10) != 0)
-        return MoveResult::Failed;
-    if (expect != nullptr && expect->slot_pos != 0 &&
-        (src.slot_pos != expect->slot_pos || src.slot_gen != expect->slot_gen))
-    {
-        SerialWrite("[trash] move: path names a different file than the listed entry: ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
-        return MoveResult::Failed;
-    }
-
-    char dst_path[kPathCap];
-    if (!BuildTrashPath(dst_path, leaf))
-    {
-        SerialWrite("[trash] move: trash path too long for ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
-        return MoveResult::Failed;
-    }
-
-    // Collision check — existing trash entry with the same name
-    // is the v0 "user must empty first" case.
-    fat::DirEntry dst_probe;
-    if (fat::Fat32LookupPath(v, dst_path, &dst_probe))
-    {
-        SerialWrite("[trash] move: collision in /TRASH for ");
-        SerialWrite(leaf);
-        SerialWrite("\n");
-        return MoveResult::Collision;
-    }
-
-    // Try the cheap path first — Fat32RenameAtPath uses a
-    // 64 KiB bounce buffer. Skips an extra read+write pass for
-    // small files.
-    if (src.size_bytes <= 64 * 1024 && fat::Fat32RenameAtPath(v, src_path, dst_path))
-    {
-        SerialWrite("[trash] move OK (rename): ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
+    LogOutcome("move", why, src_path); // after the hold is released
+    if (why == Why::OkRename || why == Why::OkStream)
         return MoveResult::Ok;
-    }
-
-    // Streaming path. Required for files > 64 KiB (e.g. 1024x768
-    // screenshots ~ 3 MiB) and as a fallback when the rename
-    // path's bounce-buffer alloc fails. The source is deleted only
-    // after the trash copy verified.
-    const MoveResult r = CopyThenDeleteSource(v, src, src_path, dst_path);
-    if (r == MoveResult::Ok)
-    {
-        SerialWrite("[trash] move OK (stream): ");
-        SerialWrite(src_path);
-        SerialWrite("\n");
-    }
-    return r;
+    return why == Why::Collision ? MoveResult::Collision : MoveResult::Failed;
 }
 
 bool TrashRestore(const fat::Volume* v, const char* name)
 {
-    using arch::SerialWrite;
     if (v == nullptr || name == nullptr || name[0] == '\0')
         return false;
-    const VolumeHold hold(v);
-    if (!hold.Held())
+    Why why = Why::Busy;
     {
-        SerialWrite("[trash] restore: FAT32 volume busy\n");
-        return false;
+        const VolumeHold hold(v);
+        if (hold.Held())
+            why = TrashRestoreHeld(v, name);
     }
-
-    char src_path[kPathCap];
-    if (!BuildTrashPath(src_path, name))
-        return false;
-
-    fat::DirEntry src;
-    if (!fat::Fat32LookupPath(v, src_path, &src))
-        return false;
-    if ((src.attributes & 0x10) != 0)
-        return false;
-
-    // Refuse if a file with the same name already exists in the
-    // root — restore must be unambiguous.
-    // GAP: no original-path record -- an item trashed from a
-    // subdirectory restores into the volume root; revisit when
-    // /TRASH grows a sidecar index of original paths.
-    fat::DirEntry root_probe;
-    if (fat::Fat32LookupPath(v, name, &root_probe))
-    {
-        SerialWrite("[trash] restore: name collision in root: ");
-        SerialWrite(name);
-        SerialWrite("\n");
-        return false;
-    }
-
-    // Cheap path: small file -> rename.
-    if (src.size_bytes <= 64 * 1024 && fat::Fat32RenameAtPath(v, src_path, name))
-    {
-        SerialWrite("[trash] restore OK (rename): ");
-        SerialWrite(name);
-        SerialWrite("\n");
-        return true;
-    }
-
-    if (CopyThenDeleteSource(v, src, src_path, name) != MoveResult::Ok)
-        return false;
-    SerialWrite("[trash] restore OK (stream): ");
-    SerialWrite(name);
-    SerialWrite("\n");
-    return true;
+    LogOutcome("restore", why, name); // after the hold is released
+    return why == Why::OkRename || why == Why::OkStream;
 }
 
 bool TrashPermDelete(const fat::Volume* v, const char* name)
