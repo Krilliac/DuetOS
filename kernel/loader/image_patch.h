@@ -36,6 +36,7 @@
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "mm/uaccess_bounds.h"
 #include "util/types.h"
 
 namespace duetos::loader
@@ -44,7 +45,7 @@ namespace duetos::loader
 namespace detail
 {
 
-inline constexpr u64 kImagePatchUserMax = 0x00007FFFFFFFFFFFULL;
+inline constexpr u64 kImagePatchUserMax = ::duetos::mm::kUserVaMax;
 
 class ImagePatchMutationGuard final
 {

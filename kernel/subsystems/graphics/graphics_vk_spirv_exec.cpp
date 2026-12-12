@@ -402,11 +402,26 @@ const TypeRecord* TypeOf(const Program* p, u32 type_id)
     return &p->types[idx];
 }
 
+// Matches the parser's type-nesting cap (graphics_vk_spirv_parse.cpp
+// kMaxTypeDepth). Parse() rejects cyclic types and deeper nesting, so this
+// guard only matters for a Program that did not come from Parse().
+constexpr u32 kMaxTypeWalkDepth = 16;
+
+u32 SaturateU32(u64 n)
+{
+    return (n > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(n);
+}
+
 // Decompose any composite type into its scalar-component count
 // (vec3 = 3, mat4 = 16, struct of {float, vec3} = 4). Used by
-// the heap allocator and by extract/insert.
-u32 ComponentCount(const Program* p, u32 type_id)
+// the heap allocator and by extract/insert. u64 arithmetic,
+// saturating at 0xFFFFFFFF: a huge array count must never wrap
+// to a small count (AllocComposite then rejects it against the
+// SSA heap cap).
+u32 ComponentCount(const Program* p, u32 type_id, u32 depth = 0)
 {
+    if (depth > kMaxTypeWalkDepth)
+        return 0;
     const TypeRecord* t = TypeOf(p, type_id);
     if (t == nullptr)
         return 0;
@@ -422,13 +437,14 @@ u32 ComponentCount(const Program* p, u32 type_id)
         return t->component_count;
     case TypeKind::Matrix:
     case TypeKind::Array:
-        return ComponentCount(p, t->component_id) * t->component_count;
+        return SaturateU32(static_cast<u64>(ComponentCount(p, t->component_id, depth + 1u)) *
+                           static_cast<u64>(t->component_count));
     case TypeKind::Struct:
     {
-        u32 sum = 0;
+        u64 sum = 0;
         for (u32 i = 0; i < t->member_count; ++i)
-            sum += ComponentCount(p, t->members[i]);
-        return sum;
+            sum += ComponentCount(p, t->members[i], depth + 1u);
+        return SaturateU32(sum);
     }
     case TypeKind::Pointer:
     case TypeKind::Function:
@@ -453,31 +469,33 @@ u32 TypeByteSize(const Program* p, u32 type_id, u32 depth = 0)
     {
     case TypeKind::Bool:
         return 4u;
+    // u64 arithmetic saturating at 0xFFFFFFFF (callers range-check the
+    // resulting offsets against kInvalidPtrOffset / storage bounds).
     case TypeKind::Int:
     case TypeKind::Float:
     {
-        const u32 b = (t->width + 7u) / 8u;
-        return (b < 4u) ? 4u : b;
+        const u64 b = (static_cast<u64>(t->width) + 7u) / 8u;
+        return SaturateU32((b < 4u) ? 4u : b);
     }
     case TypeKind::Vector:
-        return TypeByteSize(p, t->component_id, depth + 1) * t->component_count;
     case TypeKind::Matrix:
-        return TypeByteSize(p, t->component_id, depth + 1) * t->component_count;
+        return SaturateU32(static_cast<u64>(TypeByteSize(p, t->component_id, depth + 1)) *
+                           static_cast<u64>(t->component_count));
     case TypeKind::Array:
     {
         const u32 es = (t->array_stride != 0) ? t->array_stride : TypeByteSize(p, t->component_id, depth + 1);
-        return es * t->component_count;
+        return SaturateU32(static_cast<u64>(es) * static_cast<u64>(t->component_count));
     }
     case TypeKind::Struct:
     {
-        u32 sz = 0;
+        u64 sz = 0;
         for (u32 i = 0; i < t->member_count; ++i)
         {
-            const u32 ms = TypeByteSize(p, t->members[i], depth + 1);
-            const u32 end = (t->member_offsets[i] != 0) ? (t->member_offsets[i] + ms) : (sz + ms);
+            const u64 ms = TypeByteSize(p, t->members[i], depth + 1);
+            const u64 end = (t->member_offsets[i] != 0) ? (t->member_offsets[i] + ms) : (sz + ms);
             sz = (end > sz) ? end : (sz + ms);
         }
-        return (sz + 3u) & ~3u;
+        return SaturateU32((sz + 3u) & ~3ull);
     }
     default:
         return 4u;
@@ -499,12 +517,14 @@ bool AllocComposite(ExecContext& ec, u32 id, u32 type_id, u32* out_offset, u32* 
         *out_count = n;
         return true;
     }
-    const u32 bytes = n * 4u;
+    // u64: `n * 4u` in u32 wraps for n >= 0x40000000 and would hand back
+    // a 4-byte slot that callers then fill with `n` words.
+    const u64 bytes = static_cast<u64>(n) * 4u;
     if (bytes > ec.heap_cap || ec.heap_used > ec.heap_cap - bytes)
         return false;
     *out_offset = ec.heap_used;
     *out_count = n;
-    ec.heap_used += bytes;
+    ec.heap_used += static_cast<u32>(bytes);
     ec.composite_offset[id] = *out_offset + 1u; // bias so 0 = unset
     ec.type_of[id] = type_id;
     return true;
@@ -1018,11 +1038,14 @@ void DoLoad(ExecContext& ec, u32 type_id, u32 result_id, u32 ptr_id)
                 ec.sampled_binding[result_id] = kSampledBindingValidBit | kSampledBindingInvalidBit;
         }
     }
-    const u32 n = ComponentCount(p, type_id);
+    // `buf` holds at most 16 words; StoreResultComponents copies `count`
+    // words out of it, so the count passed must not exceed that.
+    const u32 total = ComponentCount(p, type_id);
+    const u32 n = (total < 16u) ? total : 16u;
     u32 buf[16]{};
     if (rp.read_ptr != nullptr)
     {
-        for (u32 i = 0; i < n && i < 16; ++i)
+        for (u32 i = 0; i < n; ++i)
         {
             const u32 b = i * 4u;
             if (b + 4u > rp.avail_bytes)
@@ -1288,7 +1311,8 @@ void DoMatrixTimesVector(ExecContext& ec, u32 type_id, u32 result_id, u32 mat_id
     if (v_n == 0 || m_n == 0)
         return;
     const u32 cols = v_n;
-    const u32 rows = m_n / cols;
+    // At most 4 rows: `r` below is 4 words and is passed with `rows` as its count.
+    const u32 rows = (m_n / cols < 4u) ? m_n / cols : 4u;
     u32 r[4]{};
     for (u32 row = 0; row < rows && row < 4; ++row)
     {
@@ -1971,8 +1995,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
         }
         case kOpKill:
             // Fragment discard. Sets both `killed` and `returned`;
-            // the shader rasterizer's per-pixel loop reads
-            // ExecuteEntryPointWasKilled() after the call and skips
+            // the shader rasterizer's per-pixel loop reads the
+            // ExecuteEntryPointReportKill() out-flag and skips
             // the pixel write when set. Without the killed bit the
             // hook can't distinguish "shader chose discard" from
             // "shader returned normally with output_color=0".
@@ -2417,15 +2441,14 @@ bool ReadOutputLocationFromBuf(const Program* prog, const u8* buf, u32 cap, u32 
 
 } // namespace
 
-// Sticky bit captured from the last completed `ExecuteEntryPoint`
-// call. The shader rasterizer reads it via
-// `ExecuteEntryPointWasKilled()` immediately after running an FS
-// to decide whether to write or drop the pixel.
-static bool g_last_killed = false;
-
-bool ExecuteEntryPoint(Program* prog, const char* name)
+// The OpKill result is returned per call through `out_killed`. It used to
+// be a file-scope `g_last_killed` read back by `ExecuteEntryPointWasKilled()`,
+// which a fragment shader on another CPU (or a task that preempted this one
+// between the run and the read) could overwrite.
+bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_killed)
 {
-    g_last_killed = false;
+    if (out_killed != nullptr)
+        *out_killed = false;
     const FunctionRecord* f = FindEntryFunction(prog, name);
     if (f == nullptr)
         return false;
@@ -2446,9 +2469,15 @@ bool ExecuteEntryPoint(Program* prog, const char* name)
 
     if (!ok)
         return false;
-    ++::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions;
-    g_last_killed = killed;
+    __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, 1u, __ATOMIC_RELAXED);
+    if (out_killed != nullptr)
+        *out_killed = killed;
     return true;
+}
+
+bool ExecuteEntryPoint(Program* prog, const char* name)
+{
+    return ExecuteEntryPointReportKill(prog, name, nullptr);
 }
 
 bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_workgroups[3], const u32 workgroup_id[3],
@@ -2565,7 +2594,8 @@ bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_work
     }
     ::duetos::mm::KFree(ctxs);
 
-    ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
+    __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, completed,
+                       __ATOMIC_RELAXED);
     return (completed == inv_count) && !any_failed;
 }
 
@@ -2716,13 +2746,9 @@ bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInpu
     }
     ::duetos::mm::KFree(lanes);
 
-    ::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions += completed;
+    __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, completed,
+                       __ATOMIC_RELAXED);
     return completed > 0;
-}
-
-bool ExecuteEntryPointWasKilled()
-{
-    return g_last_killed;
 }
 
 } // namespace duetos::subsystems::graphics::spirv

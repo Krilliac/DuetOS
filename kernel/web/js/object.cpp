@@ -162,6 +162,33 @@ JsObject* ObjNew(Arena& a, bool isArray)
     return o;
 }
 
+// ---------------- host objects ----------------
+
+bool ObjSetHost(JsObject* o, JsHostKind kind, void* data, JsHostGet hostGet, JsHostSet hostSet)
+{
+    if (!o || !data || kind == JsHostKind::None)
+        return false;
+    o->hostData = data;
+    o->hostKind = kind;
+    o->hostGet = hostGet;
+    o->hostSet = hostSet;
+    return true;
+}
+
+void* ObjHostData(const JsObject* o, JsHostKind kind)
+{
+    if (!o || kind == JsHostKind::None || o->hostKind != kind)
+        return nullptr;
+    return o->hostData;
+}
+
+void* JsValueHostData(const JsValue& v, JsHostKind kind)
+{
+    if (v.type != JsType::Object)
+        return nullptr;
+    return ObjHostData(v.as.obj, kind);
+}
+
 bool ObjGet(const JsObject* o, const char* key, u32 keyLen, JsValue& out)
 {
     if (!o)

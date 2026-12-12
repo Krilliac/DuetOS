@@ -305,7 +305,7 @@ bool CopyToUser(void* user_dst, const void* kernel_src, u64 len);
 // CopyToUser already build on, so callers outside this TU (e.g. the debug
 // SYS_BP_INSTALL handler) can refuse a ring-3-supplied kernel VA up front.
 /// True if [addr, addr+len) lies wholly inside the active process's user
-/// address limit (0x00007FFFFFFFFFFF for 64-bit native processes,
+/// address limit (mm::kUserVaMax = 0x00007FFFFFFFEFFF for 64-bit native processes,
 /// 0x00000000FFFFFFFF for PE32 compat-mode processes) — strict on both ends
 /// (no overflow, no boundary crossing). A `len == 0` range is trivially valid.
 /// Pointer accessibility (a present, correctly-flagged PTE) is a separate check;

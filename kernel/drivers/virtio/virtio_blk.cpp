@@ -77,25 +77,78 @@
  * config_generation protocol and publishes a grow/shrink through
  * BlockDeviceUpdateCapacity (IRQ-safe). GAP: polling mode (no MSI-X)
  * and devices whose MSI-X table has a single entry still miss runtime
- * resizes. A request that times out abandons its slot;
- * the slot is quarantined until the device's late completion
- * arrives (ClaimSlot then reclaims it) so a stalled device
- * degrades capacity instead of corrupting a successor request.
+ * resizes.
+ *
+ * Slow and failed requests: a waiter that passes the soft budget logs
+ * once and keeps waiting, because the descriptor still points at the
+ * caller's buffer. Only at the hard ceiling (or when the device vanished)
+ * does the request fail, and then only after QuiesceDevice has cleared
+ * bus mastering and reset the device, so no late completion can DMA into
+ * a buffer the caller has already reused or freed. A quiesced device stays
+ * down; every later request fails fast.
  */
 
 namespace duetos::drivers::virtio
 {
 
-// Completion budget at the 100 Hz scheduler tick (FL-03):
+// Completion budgets at the 100 Hz scheduler tick (FL-03).
+//
+// Soft budget: past it the waiter logs one "slow completion" warning and
+// keeps waiting.
 //   - Bare metal: 200 ticks (2 s).
-//   - Emulator (QEMU TCG / KVM under host I/O pressure): 600 ticks (6 s)
-//     so host scheduling stalls never trip false write timeouts.
+//   - Emulator: 600 ticks (6 s).
+// Hard ceiling: past it the request fails, and the device is quiesced first
+// (bus mastering off + reset) because the descriptor still points at the
+// caller's buffer and the device may DMA into it at any later time.
+//   - Bare metal: 3000 ticks (30 s).
+//   - Emulator: 6000 ticks (60 s). QEMU/TCG on a loaded host has been seen
+//     to finish writes more than 6 s after submission (the host's pwritev
+//     or the QEMU main loop stalls), so the soft budget must not fail them.
 inline constexpr u64 kBlkBudgetTicks = 200u;
 inline constexpr u64 kBlkEmulatorBudgetTicks = 600u;
+inline constexpr u64 kBlkHardBudgetTicks = 3000u;
+inline constexpr u64 kBlkEmulatorHardBudgetTicks = 6000u;
 
 constexpr u64 VirtioBlkEffectiveBudgetTicks(bool is_emulator)
 {
     return is_emulator ? kBlkEmulatorBudgetTicks : kBlkBudgetTicks;
+}
+
+constexpr u64 VirtioBlkHardBudgetTicks(bool is_emulator)
+{
+    return is_emulator ? kBlkEmulatorHardBudgetTicks : kBlkHardBudgetTicks;
+}
+
+// Boot self-test join budget: one request's hard ceiling plus slack for the
+// remaining rounds, so a lane still inside a slow-but-live request is never
+// declared wedged.
+constexpr u64 VirtioBlkSelfTestJoinTicks(bool is_emulator)
+{
+    return VirtioBlkHardBudgetTicks(is_emulator) + (is_emulator ? 3000u : 1000u);
+}
+
+enum class VirtioBlkWaitAction : u8
+{
+    Complete,    // the slot's completion landed
+    KeepWaiting, // block another chunk
+    ReportSlow,  // soft budget passed: log once, then keep waiting
+    FailQuiesce, // give up; quiesce the device before releasing the buffer
+};
+
+// One step of a completion wait. `device_usable` is false once the device
+// vanished or another waiter started a quiesce; the request then fails at
+// once, still through the quiesce step so no buffer is released while the
+// device could still reach it.
+constexpr VirtioBlkWaitAction VirtioBlkDecideWait(bool slot_done, bool device_usable, u64 elapsed_ticks,
+                                                  bool slow_reported, bool is_emulator)
+{
+    if (slot_done)
+        return VirtioBlkWaitAction::Complete;
+    if (!device_usable || elapsed_ticks >= VirtioBlkHardBudgetTicks(is_emulator))
+        return VirtioBlkWaitAction::FailQuiesce;
+    if (!slow_reported && elapsed_ticks >= VirtioBlkEffectiveBudgetTicks(is_emulator))
+        return VirtioBlkWaitAction::ReportSlow;
+    return VirtioBlkWaitAction::KeepWaiting;
 }
 
 // Pure disk-write safety contract (`no-disk-write` / `hw-safe=1`):
@@ -210,15 +263,14 @@ static_assert(kBlkSlots * kBlkSlotStride <= 4096, "slot scratch regions must fit
 // enqueue) to one chunk.
 constexpr u64 kBlkWaitChunkTicks = 2;
 
-// One in-flight request slot. `in_use`/`abandoned` are guarded by
-// vq_lock; `done` is written by the ISR (under vq_lock) and read
-// lock-free by the waiter.
+// One in-flight request slot. `in_use` is guarded by vq_lock; `done`
+// is written by the ISR (under vq_lock) and read lock-free by the
+// waiter.
 struct ReqSlot
 {
     volatile u8 done;
-    volatile u8 abandoned;
     u8 in_use;
-    u8 _pad;
+    u8 _pad[2];
 };
 
 struct DeviceState
@@ -231,6 +283,12 @@ struct DeviceState
     u8 num_slots;         // usable slots: min(kBlkSlots, queue_size / 3)
     bool irq_path_logged; // one-shot "irq-completion path active" sentinel
     u8 config_vector;     // bound config-change MSI-X IDT vector; 0 = none
+    // QuiesceDevice state (atomics): `quiesce_started` elects the one
+    // caller that parks the device; `quiesced` is published once bus
+    // mastering is off and the reset completed, i.e. once no in-flight
+    // descriptor can reach memory any more.
+    bool quiesce_started;
+    bool quiesced;
 
     VirtioPciLayout layout;
     VirtioQueue q;
@@ -355,14 +413,12 @@ void VirtioBlkConfigIrqHandler()
 }
 
 // Claim a free request slot, blocking (bounded) when all are in
-// flight. Returns the slot index, or -1 on timeout. A slot whose
-// waiter abandoned it (completion timeout) is reclaimed once the
-// device's late completion finally lands (`done` flips) — before
-// that, its scratch region may still be a DMA target and must not
-// be reused.
+// flight. Returns the slot index, or -1 on timeout or once the device
+// is down. The bound is the hard ceiling: a busy slot frees only when its
+// request completes, which may legitimately take that long.
 i32 ClaimSlot(DeviceState* dev)
 {
-    const u64 budget_ticks = VirtioBlkEffectiveBudgetTicks(duetos::arch::IsEmulator());
+    const u64 budget_ticks = VirtioBlkHardBudgetTicks(duetos::arch::IsEmulator());
     const u64 deadline = duetos::arch::TimerTicks() + budget_ticks;
     for (;;)
     {
@@ -371,10 +427,9 @@ i32 ClaimSlot(DeviceState* dev)
             for (u32 s = 0; s < dev->num_slots; ++s)
             {
                 ReqSlot& sl = dev->slots[s];
-                if (sl.in_use == 0 || (sl.abandoned != 0 && __atomic_load_n(&sl.done, __ATOMIC_ACQUIRE) != 0))
+                if (sl.in_use == 0)
                 {
                     sl.in_use = 1;
-                    sl.abandoned = 0;
                     __atomic_store_n(&sl.done, 0u, __ATOMIC_RELEASE);
                     sync::SpinLockRelease(dev->vq_lock, flags);
                     return static_cast<i32>(s);
@@ -382,7 +437,7 @@ i32 ClaimSlot(DeviceState* dev)
             }
             sync::SpinLockRelease(dev->vq_lock, flags);
         }
-        if (duetos::arch::TimerTicks() >= deadline)
+        if (duetos::arch::TimerTicks() >= deadline || !__atomic_load_n(&dev->up, __ATOMIC_ACQUIRE))
             return -1;
         // Every slot busy: park until a release. WaitQueueBlockTimeout owns
         // g_sched_lock IRQ-save/restore internally; the chunked timeout bounds
@@ -391,28 +446,42 @@ i32 ClaimSlot(DeviceState* dev)
     }
 }
 
-// Release a slot after its completion was consumed (`abandoned ==
-// false`) or quarantine it after a timeout (`abandoned == true` —
-// see ClaimSlot for the reclaim).
-void ReleaseSlot(DeviceState* dev, u32 slot, bool abandoned)
+// Release a slot once its completion was consumed, or once the device
+// was quiesced (the reset retired every descriptor, so the slot's
+// scratch region is no longer a DMA target).
+void ReleaseSlot(DeviceState* dev, u32 slot)
 {
     {
         auto flags = sync::SpinLockAcquire(dev->vq_lock);
-        if (abandoned)
-        {
-            dev->slots[slot].abandoned = 1;
-        }
-        else
-        {
-            dev->slots[slot].in_use = 0;
-            dev->slots[slot].abandoned = 0;
-        }
+        dev->slots[slot].in_use = 0;
         sync::SpinLockRelease(dev->vq_lock, flags);
     }
-    if (!abandoned)
+    duetos::sched::WaitQueueWakeOne(&dev->slot_free_wait);
+}
+
+// Stop the device from touching memory before a failed request hands its
+// buffer back: clear PCI bus mastering, reset the function
+// (VirtioPciParkUnclaimed), mark the device down, and wake every waiter.
+// The first caller does the work. A later caller that is about to release
+// a request buffer passes `wait_for_quiesced` and blocks until `quiesced`
+// is published, because returning earlier would hand back a buffer the
+// device can still reach; that wait makes it task context only. Detach
+// passes false: it releases no request buffer, and it skips the queue
+// teardown while any slot is still in use. Idempotent.
+void QuiesceDevice(DeviceState* dev, bool wait_for_quiesced)
+{
+    if (!__atomic_exchange_n(&dev->quiesce_started, true, __ATOMIC_ACQ_REL))
     {
-        duetos::sched::WaitQueueWakeOne(&dev->slot_free_wait);
+        __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
+        VirtioPciParkUnclaimed(&dev->layout);
+        __atomic_store_n(&dev->quiesced, true, __ATOMIC_RELEASE);
+        KLOG_WARN("drivers/virtio/blk", "device quiesced after a failed request; virtio-blk is down");
+        duetos::sched::WaitQueueWakeAll(&dev->cq_wait);
+        duetos::sched::WaitQueueWakeAll(&dev->slot_free_wait);
+        return;
     }
+    while (wait_for_quiesced && !__atomic_load_n(&dev->quiesced, __ATOMIC_ACQUIRE))
+        (void)duetos::sched::WaitQueueBlockTimeout(&dev->cq_wait, kBlkWaitChunkTicks);
 }
 
 struct FinalSweepCtx
@@ -445,30 +514,47 @@ u32 FinalSweepLockedDrain(void* raw_ctx, u8* out_slot_done)
 // chunk wakeup by sweeping the used ring under vq_lock if an MSI-X
 // edge was coalesced or missed under KVM/SMP load; polling mode
 // drains the used ring inline. Returns true once `slots[slot].done`
-// is set, false on budget exhaustion.
-bool WaitForSlot(DeviceState* dev, u32 slot)
+// is set. Past the soft budget it logs once and keeps waiting (see
+// VirtioBlkDecideWait). Returns false only when the request failed: hard
+// ceiling, device vanished, or device already quiesced by another waiter.
+// On false the caller must QuiesceDevice before releasing the buffer.
+bool WaitForSlot(DeviceState* dev, u32 slot, u32 hdr_type)
 {
-    const u64 budget_ticks = VirtioBlkEffectiveBudgetTicks(duetos::arch::IsEmulator());
-    const u64 deadline = duetos::arch::TimerTicks() + budget_ticks;
+    const bool is_emulator = duetos::arch::IsEmulator();
+    const u64 start = duetos::arch::TimerTicks();
+    bool slow_reported = false;
     for (;;)
     {
         const bool done_now = (__atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0);
-        const bool expired = (duetos::arch::TimerTicks() >= deadline);
-        const auto action = virtio_irq_contract::EvaluateChunkWake(done_now, expired);
-        if (action == virtio_irq_contract::ChunkWakeAction::Complete)
+        bool usable = __atomic_load_n(&dev->up, __ATOMIC_ACQUIRE);
+        if (!done_now && usable && VirtioPciDeviceGone(&dev->layout))
+        {
+            KLOG_WARN("drivers/virtio/blk", "device vanished during I/O wait; failing fast");
+            usable = false;
+        }
+        const u64 elapsed = duetos::arch::TimerTicks() - start;
+        const VirtioBlkWaitAction action = VirtioBlkDecideWait(done_now, usable, elapsed, slow_reported, is_emulator);
+        if (action == VirtioBlkWaitAction::FailQuiesce && !usable)
+            return false;
+        if (action == VirtioBlkWaitAction::ReportSlow)
+        {
+            slow_reported = true;
+            KLOG_WARN_2V("drivers/virtio/blk", "request past soft budget; still waiting", "type",
+                         static_cast<u64>(hdr_type), "slot", static_cast<u64>(slot));
+        }
+        // The hard ceiling is the chunk-wake deadline: before failing, one
+        // last vq_lock-guarded sweep in case the completion landed as the
+        // tick counter rolled over.
+        const bool hard_expired = (action == VirtioBlkWaitAction::FailQuiesce);
+        const auto chunk = virtio_irq_contract::EvaluateChunkWake(done_now, hard_expired);
+        if (chunk == virtio_irq_contract::ChunkWakeAction::Complete)
             return true;
-        if (action == virtio_irq_contract::ChunkWakeAction::FinalSweepBeforeTimeout)
+        if (chunk == virtio_irq_contract::ChunkWakeAction::FinalSweepBeforeTimeout)
         {
             FinalSweepCtx sweep_ctx{dev, slot};
             const VirtioBlkExpiryRecoveryResult recovery =
-                VirtioBlkWaitExpiryRecovery(done_now, expired, &FinalSweepLockedDrain, &sweep_ctx);
+                VirtioBlkWaitExpiryRecovery(done_now, hard_expired, &FinalSweepLockedDrain, &sweep_ctx);
             return recovery.completed;
-        }
-        if (VirtioPciDeviceGone(&dev->layout))
-        {
-            __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
-            KLOG_WARN("drivers/virtio/blk", "device vanished during I/O wait; failing fast");
-            return false;
         }
         if (dev->irq_vector != 0)
         {
@@ -581,7 +667,7 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
         sync::SpinLockRelease(dev->vq_lock, flags);
     }
 
-    const bool completed = WaitForSlot(dev, slot);
+    const bool completed = WaitForSlot(dev, slot, sub.hdr_type);
     i32 rc = -1;
     if (completed)
     {
@@ -598,11 +684,15 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
     }
     else
     {
-        KLOG_WARN_2V("drivers/virtio/blk", "request wait timed out", "type", static_cast<u64>(sub.hdr_type), "slot",
-                     static_cast<u64>(slot));
+        KLOG_WARN_2V("drivers/virtio/blk", "request failed; quiescing device", "type", static_cast<u64>(sub.hdr_type),
+                     "slot", static_cast<u64>(slot));
+        // The data descriptor still names the caller's buffer. Stop the
+        // device before returning it, so a late completion cannot DMA
+        // into memory the caller reuses or frees.
+        QuiesceDevice(dev, /*wait_for_quiesced=*/true);
     }
 
-    ReleaseSlot(dev, slot, /*abandoned=*/!completed);
+    ReleaseSlot(dev, slot);
     if (poll_mode)
         duetos::sched::MutexUnlock(&dev->req_lock);
     return rc;
@@ -724,9 +814,8 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
 {
     if (!VirtioBlkIsAttached(addr))
         return false;
-    __atomic_store_n(&g_blk.up, false, __ATOMIC_RELEASE);
+    QuiesceDevice(&g_blk, /*wait_for_quiesced=*/false);
     __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
-    VirtioPciParkUnclaimed(&g_blk.layout);
     if (g_blk.irq_vector != 0u)
     {
         duetos::arch::IrqInstall(g_blk.irq_vector, nullptr);
@@ -893,6 +982,10 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     g_blk.irq_vector = irq_vector;
     g_blk.config_vector = config_vector;
     g_blk.num_slots = num_slots;
+    // A re-probe after a detach or quiesce starts with a live device: the
+    // next failed request must park it again, not see the old latch.
+    __atomic_store_n(&g_blk.quiesced, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_blk.quiesce_started, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_blk.attached, true, __ATOMIC_RELEASE);
     __atomic_store_n(&g_blk.up, true, __ATOMIC_RELEASE);
 
@@ -1132,9 +1225,9 @@ void VirtioBlkSelfTest()
     }
 
     // Join with a generous budget (the lanes sleep on the IRQ wait
-    // queue, not the CPU). 1000 ticks (~10 s) on bare metal; 3000 ticks
-    // (~30 s) under emulator/TCG so host I/O stalls never trip StFail(7).
-    const u64 join_ticks = duetos::arch::IsEmulator() ? 3000u : 1000u;
+    // queue, not the CPU): one request's hard ceiling plus slack, so a
+    // lane inside a slow-but-live request never trips StFail(7).
+    const u64 join_ticks = VirtioBlkSelfTestJoinTicks(duetos::arch::IsEmulator());
     const u64 deadline = duetos::arch::TimerTicks() + join_ticks;
     bool all_done = false;
     while (!all_done)

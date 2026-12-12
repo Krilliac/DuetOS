@@ -15,6 +15,7 @@
  *     socketpair, filesystem & abstract namespace paths, SCM_RIGHTS FD passing)
  */
 
+#include "subsystems/linux/scm_rights_queue.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_socket.h"
 
@@ -116,13 +117,12 @@ struct LinuxCmsghdr
     i32 cmsg_type;
 };
 
-struct ScmRightsSlot
-{
-    u32 count;
-    core::LinuxFdTransfer fds[kScmMaxFdsPerMsg];
-};
-
-ScmRightsSlot g_scm_rights[::duetos::net::kSocketPoolCap]{};
+// In-flight SCM_RIGHTS descriptors, keyed by target socket incarnation
+// (slot + generation) so a transfer can never land in a closed target or in
+// a recycled slot's new socket. See scm_rights_queue.h. Zero-initialized
+// static storage (trivial type): no dynamic initializer.
+using ScmRightsQueue = ScmRightsTable<core::LinuxFdTransfer, ::duetos::net::kSocketPoolCap, kScmMaxFdsPerMsg>;
+ScmRightsQueue g_scm_rights;
 constinit sync::SpinLock g_scm_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
@@ -131,75 +131,66 @@ void EnsureSocketPollWakeRegistered()
     ::duetos::net::SocketRegisterPollWakeCallback(&LinuxPollEventWake);
 }
 
-void DrainScmRightsForSocket(u32 idx)
+// The last KFile holder of `ref` is closing. Marking the incarnation closed
+// and draining it is one g_scm_lock transaction, so an EnqueueScmRights that
+// resolved this target before blocking in its send is refused afterwards.
+void DrainScmRightsForSocket(::duetos::net::SocketRef ref)
 {
-    if (idx >= ::duetos::net::kSocketPoolCap)
+    if (!::duetos::net::SocketRefIsValid(ref))
         return;
     core::LinuxFdTransfer dropped[kScmMaxFdsPerMsg]{};
     u32 count = 0;
     {
         sync::SpinLockGuard guard(g_scm_lock);
-        ScmRightsSlot& slot = g_scm_rights[idx];
-        count = slot.count;
-        for (u32 i = 0; i < count && i < kScmMaxFdsPerMsg; ++i)
-        {
-            dropped[i] = slot.fds[i];
-            slot.fds[i] = {};
-        }
-        slot.count = 0;
+        count = g_scm_rights.Close(ref.idx, ref.generation, dropped);
     }
-    for (u32 i = 0; i < count && i < kScmMaxFdsPerMsg; ++i)
+    for (u32 i = 0; i < count; ++i)
         core::LinuxFdTransferRelease(&dropped[i]);
 }
 
-void EnqueueScmRights(u32 target_idx, core::LinuxFdTransfer* transfers, u32 count)
+// Queue `transfers` for the exact target incarnation `target` captured before
+// the (possibly blocking) send. Returns false when the target closed or its
+// slot was reused meanwhile; every transfer not queued is released.
+bool EnqueueScmRights(::duetos::net::SocketRef target, core::LinuxFdTransfer* transfers, u32 count)
 {
-    if (target_idx >= ::duetos::net::kSocketPoolCap || transfers == nullptr || count == 0)
-        return;
+    if (transfers == nullptr || count == 0)
+        return false;
     if (count > kScmMaxFdsPerMsg)
         count = kScmMaxFdsPerMsg;
-    core::LinuxFdTransfer overflow[kScmMaxFdsPerMsg]{};
-    u32 overflow_count = 0;
+    core::LinuxFdTransfer refused[ScmRightsQueue::kRefusedCap]{};
+    u32 refused_count = 0;
+    bool queued = false;
     {
         sync::SpinLockGuard guard(g_scm_lock);
-        ScmRightsSlot& slot = g_scm_rights[target_idx];
-        for (u32 i = 0; i < count; ++i)
-        {
-            if (slot.count < kScmMaxFdsPerMsg)
-            {
-                slot.fds[slot.count++] = transfers[i];
-                transfers[i] = {};
-            }
-            else
-            {
-                overflow[overflow_count++] = transfers[i];
-                transfers[i] = {};
-            }
-        }
+        const u32 before = g_scm_rights.QueuedFor(target.idx, target.generation);
+        refused_count = ::duetos::net::SocketRefIsValid(target)
+                            ? g_scm_rights.Enqueue(target.idx, target.generation, transfers, count, refused)
+                            : 0;
+        queued = g_scm_rights.QueuedFor(target.idx, target.generation) > before;
     }
-    for (u32 i = 0; i < overflow_count; ++i)
-        core::LinuxFdTransferRelease(&overflow[i]);
+    for (u32 i = 0; i < refused_count; ++i)
+        core::LinuxFdTransferRelease(&refused[i]);
+    if (!::duetos::net::SocketRefIsValid(target))
+    {
+        for (u32 i = 0; i < count; ++i)
+            core::LinuxFdTransferRelease(&transfers[i]);
+    }
+    return queued;
 }
 
-u32 DequeueScmRights(u32 idx, core::LinuxFdTransfer* out, u32 max_count)
+u32 DequeueScmRights(::duetos::net::SocketRef self, core::LinuxFdTransfer* out, u32 max_count)
 {
-    if (idx >= ::duetos::net::kSocketPoolCap || out == nullptr || max_count == 0)
+    if (!::duetos::net::SocketRefIsValid(self) || out == nullptr || max_count == 0)
         return 0;
-    sync::SpinLockGuard guard(g_scm_lock);
-    ScmRightsSlot& slot = g_scm_rights[idx];
-    const u32 n = (slot.count < max_count) ? slot.count : max_count;
-    for (u32 i = 0; i < n; ++i)
+    core::LinuxFdTransfer stale[kScmMaxFdsPerMsg]{};
+    u32 stale_count = 0;
+    u32 n = 0;
     {
-        out[i] = slot.fds[i];
-        slot.fds[i] = {};
+        sync::SpinLockGuard guard(g_scm_lock);
+        n = g_scm_rights.Dequeue(self.idx, self.generation, out, max_count, stale, &stale_count);
     }
-    const u32 remain = slot.count - n;
-    for (u32 i = 0; i < remain; ++i)
-    {
-        slot.fds[i] = slot.fds[i + n];
-        slot.fds[i + n] = {};
-    }
-    slot.count = remain;
+    for (u32 i = 0; i < stale_count; ++i)
+        core::LinuxFdTransferRelease(&stale[i]);
     return n;
 }
 
@@ -411,7 +402,10 @@ i64 DoSocket(u64 domain, u64 type, u64 protocol)
     const i32 sock = ::duetos::net::SocketAlloc(static_cast<u16>(domain), static_cast<u16>(base_type));
     if (sock < 0)
         return kENFILE;
-    ::duetos::net::SocketSetOwner(static_cast<u32>(sock), p->pid);
+    // No SocketSetOwner: the creation reference belongs to the KFile that
+    // BindSocket wraps it in, and is released only when the last fd holder
+    // (including a fork-inherited child's) closes it — never by a process
+    // exit sweep keyed on the creating PID.
     const i64 fd = BindSocket(p, static_cast<u32>(sock), type);
     if (fd < 0)
         return fd;
@@ -519,7 +513,7 @@ i64 DoAccept4(u64 fd, u64 user_addr, u64 user_addrlen, u64 flags)
         return kEAGAIN;
     if (new_sock < 0)
         return kEINVAL;
-    ::duetos::net::SocketSetOwner(static_cast<u32>(new_sock), p->pid);
+    // Held by the KFile BindSocket creates (see DoSocket); no native owner.
     ::duetos::core::LinuxFdAcquired accepted{};
     const i64 new_fd = BindSocket(p, static_cast<u32>(new_sock), flags, &accepted);
     if (new_fd < 0)
@@ -777,7 +771,9 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
     // Parse optional SCM_RIGHTS ancillary FDs on AF_UNIX sockets.
     core::LinuxFdTransfer scm_transfers[kScmMaxFdsPerMsg]{};
     u32 scm_count = 0;
-    i32 scm_target = -1;
+    // Target incarnation, captured with its generation in one pool-lock
+    // transaction before the send below (which can block).
+    ::duetos::net::SocketRef scm_target = ::duetos::net::kInvalidSocketRef;
     const u16 family = ::duetos::net::SocketFamilyOf(idx);
     if (family == kAfUnix && mh.msg_control != 0 && mh.msg_controllen >= sizeof(LinuxCmsghdr))
     {
@@ -812,11 +808,11 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
                 char upath[::duetos::net::kSocketUnixPathCap];
                 u32 ulen = 0;
                 if (ReadSockaddrUn(mh.msg_name, mh.msg_namelen, upath, &ulen))
-                    scm_target = ::duetos::net::SocketFindUnixBound(upath, ulen, ::duetos::net::SocketTypeOf(idx));
+                    scm_target = ::duetos::net::SocketFindUnixBoundRef(upath, ulen, ::duetos::net::SocketTypeOf(idx));
             }
             else
             {
-                scm_target = ::duetos::net::SocketUnixPeerOf(idx);
+                scm_target = ::duetos::net::SocketUnixPeerRef(idx);
             }
         }
     }
@@ -830,13 +826,10 @@ static i64 SendMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
     }
     if (scm_count > 0)
     {
-        if (scm_target >= 0)
-            EnqueueScmRights(static_cast<u32>(scm_target), scm_transfers, scm_count);
-        else
-        {
-            for (u32 j = 0; j < scm_count; ++j)
-                core::LinuxFdTransferRelease(&scm_transfers[j]);
-        }
+        // A target that closed (or whose slot was reused) while the send
+        // blocked refuses the transfers; EnqueueScmRights releases them.
+        // The payload is already gone with the dead receiver either way.
+        (void)EnqueueScmRights(scm_target, scm_transfers, scm_count);
     }
     return sent;
 }
@@ -930,7 +923,8 @@ static i64 RecvMsgSocket(core::Process* p, u32 idx, u64 user_msg, u64 flags, boo
     if (family == kAfUnix)
     {
         core::LinuxFdTransfer transfers[kScmMaxFdsPerMsg]{};
-        const u32 nfds = DequeueScmRights(idx, transfers, kScmMaxFdsPerMsg);
+        // The caller's fd holds this socket, so its incarnation is stable.
+        const u32 nfds = DequeueScmRights(::duetos::net::SocketRefOf(idx), transfers, kScmMaxFdsPerMsg);
         if (nfds > 0)
         {
             const u64 need = sizeof(LinuxCmsghdr) + nfds * sizeof(i32);
@@ -1249,8 +1243,7 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv)
     i32 sock_b = -1;
     if (!::duetos::net::SocketPairUnix(static_cast<u16>(base_type), &sock_a, &sock_b))
         return kENFILE;
-    ::duetos::net::SocketSetOwner(static_cast<u32>(sock_a), p->pid);
-    ::duetos::net::SocketSetOwner(static_cast<u32>(sock_b), p->pid);
+    // Both ends are held by their KFiles (see DoSocket); no native owner.
 
     auto kf_a = ::duetos::ipc::KFileCreate(::duetos::ipc::KFileKind::Socket, static_cast<u32>(sock_a), &SocketFdRelease,
                                            nullptr, 0);
@@ -1382,7 +1375,10 @@ i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
 
 void SocketFdRelease(u32 idx)
 {
-    DrainScmRightsForSocket(idx);
+    // The KFile still holds its reference here, so SocketRefOf names this
+    // KFile's incarnation; closing it in the SCM table before the release
+    // makes drain + close atomic with respect to a concurrent enqueue.
+    DrainScmRightsForSocket(::duetos::net::SocketRefOf(idx));
     ::duetos::net::SocketRelease(idx);
 }
 

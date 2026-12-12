@@ -242,10 +242,13 @@ bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, 
 // executes the entry point; reads the Location 0 vec4 colour into
 // `color_bits_out[4]` (Sf32 RGBA). If `varyings` is non-null, writes
 // the interpolated values to each matching FS Input Location before
-// executing.
+// executing. `*killed_out` reports whether this invocation hit OpKill
+// (the colour is then zeroed and must not be written).
 bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingSnapshot* varyings, u32 varying_n,
-                       const VaryingDerivs* derivs, u32 color_bits_out[4])
+                       const VaryingDerivs* derivs, u32 color_bits_out[4], bool* killed_out)
 {
+    if (killed_out != nullptr)
+        *killed_out = false;
     if (fs == nullptr || color_bits_out == nullptr)
         return false;
     spirv::ResetIO(fs);
@@ -261,9 +264,12 @@ bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingS
         if (derivs != nullptr)
             spirv::WriteInputLocationDerivatives(fs, varyings[i].location, derivs[i].ddx, derivs[i].ddy);
     }
-    if (!spirv::ExecuteEntryPoint(fs, "main"))
+    bool killed = false;
+    if (!spirv::ExecuteEntryPointReportKill(fs, "main", &killed))
         return false;
-    if (spirv::ExecuteEntryPointWasKilled())
+    if (killed_out != nullptr)
+        *killed_out = killed;
+    if (killed)
     {
         color_bits_out[0] = 0u;
         color_bits_out[1] = 0u;
@@ -885,9 +891,10 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
                 }
             }
             u32 color_bits[4]{};
-            if (!RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits))
+            bool killed = false;
+            if (!RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits, &killed))
                 continue;
-            if (spirv::ExecuteEntryPointWasKilled())
+            if (killed)
                 continue;
             if (depth_test && st.depth_write)
                 dsurf->data[zi] = z_new;

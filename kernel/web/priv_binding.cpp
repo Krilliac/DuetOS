@@ -556,7 +556,7 @@ Result<JsValue> MKernelRead(Interp& I, const JsValue&, const JsValue*, duetos::u
 
 Result<JsValue> FsHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 kl)
 {
-    PrivBind* b = static_cast<PrivBind*>(self->hostData);
+    PrivBind* b = static_cast<PrivBind*>(ObjHostData(self, JsHostKind::PrivBinding));
     if (KeyIs(k, kl, "writeFile"))
         return MakeMethod(I, MFsWrite, "writeFile", b);
     if (KeyIs(k, kl, "readFile"))
@@ -565,21 +565,21 @@ Result<JsValue> FsHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 
 }
 Result<JsValue> ProcHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 kl)
 {
-    PrivBind* b = static_cast<PrivBind*>(self->hostData);
+    PrivBind* b = static_cast<PrivBind*>(ObjHostData(self, JsHostKind::PrivBinding));
     if (KeyIs(k, kl, "spawn"))
         return MakeMethod(I, MProcSpawn, "spawn", b);
     return JsValue::Undefined();
 }
 Result<JsValue> NetHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 kl)
 {
-    PrivBind* b = static_cast<PrivBind*>(self->hostData);
+    PrivBind* b = static_cast<PrivBind*>(ObjHostData(self, JsHostKind::PrivBinding));
     if (KeyIs(k, kl, "fetch"))
         return MakeMethod(I, MNetFetch, "fetch", b);
     return JsValue::Undefined();
 }
 Result<JsValue> KernelHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 kl)
 {
-    PrivBind* b = static_cast<PrivBind*>(self->hostData);
+    PrivBind* b = static_cast<PrivBind*>(ObjHostData(self, JsHostKind::PrivBinding));
     if (KeyIs(k, kl, "read"))
         return MakeMethod(I, MKernelRead, "read", b);
     // installHandler is intentionally ABSENT (spec §13.6 — not built in v1).
@@ -589,10 +589,8 @@ Result<JsValue> KernelHostGet(Interp& I, JsObject* self, const char* k, duetos::
 JsValue MakeSub(Interp& I, PrivBind* b, JsHostGet hg)
 {
     JsObject* o = ObjNew(I.arena, false);
-    if (o == nullptr)
+    if (o == nullptr || !ObjSetHost(o, JsHostKind::PrivBinding, b, hg, nullptr))
         return JsValue::Undefined();
-    o->hostData = b;
-    o->hostGet = hg;
     return JsValue::Obj(o);
 }
 
@@ -623,7 +621,7 @@ JsValue BuildScope(Interp& I, PrivBind* b)
 
 Result<JsValue> DuetosHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 kl)
 {
-    PrivBind* b = static_cast<PrivBind*>(self->hostData);
+    PrivBind* b = static_cast<PrivBind*>(ObjHostData(self, JsHostKind::PrivBinding));
     if (KeyIs(k, kl, "armed"))
         return JsValue::Bool(b != nullptr && b->tab != nullptr && b->tab->IsArmed());
     if (KeyIs(k, kl, "origin"))
@@ -648,7 +646,7 @@ Result<JsValue> DuetosHostGet(Interp& I, JsObject* self, const char* k, duetos::
 
 Result<JsValue> WindowHostGet(Interp& I, JsObject* self, const char* k, duetos::u32 kl)
 {
-    PrivBind* b = static_cast<PrivBind*>(self->hostData);
+    PrivBind* b = static_cast<PrivBind*>(ObjHostData(self, JsHostKind::PrivBinding));
     if (KeyIs(k, kl, "duetos"))
         return BuildDuetosObject(I, b);
     return JsValue::Undefined();
@@ -663,10 +661,8 @@ void PrivBindingFormatIso8601(char* out, duetos::u32 cap)
 JsValue BuildDuetosObject(Interp& I, PrivBind* bind)
 {
     JsObject* o = ObjNew(I.arena, false);
-    if (o == nullptr)
+    if (o == nullptr || !ObjSetHost(o, JsHostKind::PrivBinding, bind, DuetosHostGet, nullptr))
         return JsValue::Undefined();
-    o->hostData = bind;
-    o->hostGet = DuetosHostGet;
     return JsValue::Obj(o);
 }
 
@@ -676,10 +672,8 @@ bool PrivBindingInstall(Interp& I, PrivBind* bind)
         return false;
     EnvDefine(I.global, I.arena, "duetos", 6, BuildDuetosObject(I, bind));
     JsObject* win = ObjNew(I.arena, false);
-    if (win != nullptr)
+    if (win != nullptr && ObjSetHost(win, JsHostKind::PrivBinding, bind, WindowHostGet, nullptr))
     {
-        win->hostData = bind;
-        win->hostGet = WindowHostGet;
         EnvDefine(I.global, I.arena, "window", 6, JsValue::Obj(win));
     }
     return true;

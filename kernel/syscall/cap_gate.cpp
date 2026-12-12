@@ -12,6 +12,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
+#include "proc/authorization_lease_probe.h"
 #include "proc/process.h"
 #include "security/cap_audit.h"
 #include "time/timekeeper.h"
@@ -163,17 +164,28 @@ void SyscallGateSelfTest()
 
         static Process expiring{};
         ResetSyntheticAuthorization(expiring, CapSetEmpty(), CapSetTrusted());
+        // Generations 0xCA506.. are this row's; the probe uses one per attempt.
         constexpr u64 kExpiringGeneration = 0xCA506;
-        const u64 lease_start = duetos::time::MonotonicNs();
-        const u64 lease_deadline = lease_start + 1000000ull;
-        if (lease_deadline <= lease_start ||
-            !ProcessCapsGrantLease(&expiring, kCapDebug, lease_deadline, kExpiringGeneration))
+        constexpr u64 kExpiringWindowNs = 1000000ull;
+        constexpr u32 kExpiringAttempts = 8; // windows 1, 2, 4 ... 128 ms
+        constexpr u32 kExpiryStalledReads = 1000000;
+        // The grant re-reads the clock after the deadline is chosen; a vCPU
+        // stalled for over 1 ms in between (QEMU/TCG on a loaded host) makes
+        // it refuse an already-expired lease. The probe retries those
+        // timing refusals with a wider window and still reports any refusal
+        // that happened before the deadline.
+        const auto clock = [] { return duetos::time::MonotonicNs(); };
+        const auto grant = [](u64 deadline_ns, u64 generation)
+        { return ProcessCapsGrantLease(&expiring, kCapDebug, deadline_ns, generation); };
+        const AuthorizationLeaseProbeResult lease =
+            AuthorizationGrantShortLease(clock, grant, kExpiringWindowNs, kExpiringAttempts, kExpiringGeneration);
+        if (!lease.granted)
             Panic("cap-gate", "lazy-expiry lease setup failed");
-        u32 expiry_spins = 0;
-        while (duetos::time::MonotonicNs() <= lease_deadline && expiry_spins < 1000000)
-            ++expiry_spins;
-        if (duetos::time::MonotonicNs() <= lease_deadline || ProcessHasCap(&expiring, kCapDebug) ||
-            ProcessCapsRevokeLease(&expiring, kCapDebug, kExpiringGeneration))
+        if (lease.attempts > 1)
+            KLOG_WARN_V("cap-gate", "lazy-expiry lease probe widened its window after a clock stall; attempts",
+                        static_cast<u64>(lease.attempts));
+        if (!AuthorizationWaitPastDeadline(clock, lease.deadline_ns, kExpiryStalledReads) ||
+            ProcessHasCap(&expiring, kCapDebug) || ProcessCapsRevokeLease(&expiring, kCapDebug, lease.generation))
             Panic("cap-gate", "effective snapshot did not lazily expire lease");
         ReleaseSyntheticAuthorization(expiring);
         ReleaseSyntheticAuthorization(renewed);

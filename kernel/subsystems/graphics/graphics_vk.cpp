@@ -72,6 +72,16 @@ constexpr u64 kMaxUserVkBytesPerProcess = 64ull * 1024 * 1024;                  
 constexpr u64 kMaxUserVkBytesGlobal = 128ull * 1024 * 1024;                           // 128 MiB
 constexpr u64 kMaxKernelDeviceMemoryBytes = mm::kKernelHeapBytes;                     // 128 MiB
 
+// Shader-module kheap quotas. Each module keeps a code copy (up to 1 MiB)
+// plus a spirv::Program in the kernel heap, and g_shader_pool is global:
+// without an owner bound one process could hold 256 x (1 MiB + Program),
+// far past the 128 MiB kheap. Charged per owner pid (user callers only,
+// like VkAllocateMemory; kernel-internal pid 0 modules are uncharged) by
+// summing ShaderRecord::charged_bytes over live slots under g_vk_lock.
+constexpr u32 kMaxShaderModulesPerProcess = 64;
+constexpr u64 kMaxShaderBytesPerProcess = 16ull * 1024 * 1024; // 16 MiB
+constexpr u64 kMaxShaderBytesGlobal = 48ull * 1024 * 1024;     // 48 MiB, all user owners
+
 struct MemoryTeardownPayload
 {
     bool active;
@@ -276,7 +286,7 @@ u32 g_image_upload_pixels = 0;
 u32 g_triangles_drawn = 0;
 u32 g_spirv_programs_built = 0;
 u32 g_spirv_program_build_failures = 0;
-u32 g_spirv_entry_point_executions = 0;
+u32 g_spirv_entry_point_executions = 0; // relaxed atomic (__atomic_*)
 u32 g_spirv_step_budget_exhausted = 0;
 u32 g_shader_raster_draws_painted = 0;
 u32 g_shader_raster_draws_skipped = 0;
@@ -1986,6 +1996,33 @@ ShaderModuleInfo ParseSpirv(const u32* code, u64 byte_size)
     return info;
 }
 
+// Would one more shader module charging `charge` bytes fit the quotas of
+// `owner`? Pid 0 (kernel-internal callers) is uncharged. Caller holds
+// g_vk_lock; O(kPoolCapacity) scan, no allocation. Modules parked in
+// `pending_destroy` (still pinned by a pipeline) keep counting: their
+// memory is still held.
+bool ShaderChargeFitsLocked(u64 owner, u64 charge)
+{
+    if (owner == 0)
+        return true;
+    u32 owner_modules = 0;
+    u64 owner_bytes = 0;
+    u64 user_bytes = 0;
+    for (u32 s = 0; s < kPoolCapacity; ++s)
+    {
+        if (!PoolIsLive(g_shader_pool, s) || g_shader_pool.owner_pid[s] == 0)
+            continue;
+        user_bytes += g_shader_data[s].charged_bytes;
+        if (g_shader_pool.owner_pid[s] == owner)
+        {
+            ++owner_modules;
+            owner_bytes += g_shader_data[s].charged_bytes;
+        }
+    }
+    return owner_modules < kMaxShaderModulesPerProcess && charge <= kMaxShaderBytesPerProcess &&
+           owner_bytes <= kMaxShaderBytesPerProcess - charge && user_bytes <= kMaxShaderBytesGlobal - charge;
+}
+
 } // namespace internal
 
 VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes, VkShaderModule* out)
@@ -2001,6 +2038,18 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
         ++g_invalid_spirv_rejections;
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInvalidShaderNV;
+    }
+
+    const u64 caller = CurrentOwnerPid();
+    // Quota pre-check before any KMalloc, against the worst-case charge
+    // (code copy + Program). Re-checked with the real charge under the
+    // same lock hold that allocates the slot, below.
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const bool fits = ShaderChargeFitsLocked(caller, code_size_bytes + sizeof(spirv::Program));
+        sync::SpinLockRelease(g_vk_lock, flags);
+        if (!fits)
+            return VkResult::ErrorOutOfHostMemory;
     }
 
     const ShaderModuleInfo info = ParseSpirv(code, code_size_bytes);
@@ -2033,8 +2082,16 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
             }
         }
     }
+    // The code copy only backs a built Program (`Program::words` borrows
+    // it); without one it is dead weight in the kernel heap.
+    if (built_prog == nullptr && code_copy != nullptr)
+    {
+        mm::KFree(code_copy);
+        code_copy = nullptr;
+        code_words = 0;
+    }
+    const u64 charge = code_words * 4u + ((built_prog != nullptr) ? sizeof(spirv::Program) : 0u);
 
-    const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
     {
@@ -2046,7 +2103,7 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
         return VkResult::ErrorInitializationFailed;
     }
     u32 slot = 0;
-    if (!PoolAlloc(g_shader_pool, &slot, caller))
+    if (!ShaderChargeFitsLocked(caller, charge) || !PoolAlloc(g_shader_pool, &slot, caller))
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         if (built_prog != nullptr)
@@ -2061,6 +2118,7 @@ VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes
     g_shader_data[slot].code_copy = code_copy;
     g_shader_data[slot].code_word_count = code_words;
     g_shader_data[slot].spirv_program = built_prog;
+    g_shader_data[slot].charged_bytes = charge;
     if (info.valid)
     {
         ++g_spirv_modules_parsed;
@@ -4047,7 +4105,7 @@ GraphicsStats VkStatsSnapshot()
     s.vk_spirv_execution_modes_seen = g_spirv_execution_modes_seen;
     s.vk_spirv_programs_built = g_spirv_programs_built;
     s.vk_spirv_program_build_failures = g_spirv_program_build_failures;
-    s.vk_spirv_entry_point_executions = g_spirv_entry_point_executions;
+    s.vk_spirv_entry_point_executions = __atomic_load_n(&g_spirv_entry_point_executions, __ATOMIC_RELAXED);
     s.vk_spirv_step_budget_exhausted = g_spirv_step_budget_exhausted;
     s.vk_shader_raster_draws_painted = g_shader_raster_draws_painted;
     s.vk_shader_raster_draws_skipped = g_shader_raster_draws_skipped;

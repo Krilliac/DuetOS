@@ -20,9 +20,16 @@
  * JsFunctions (nativeId == kNativeCallback) whose nativeCtx carries the
  * DomCtx so they can allocate fresh DOM nodes out of the DOM arena.
  *
- * One wrapper is cached per Node (DomCtx::wrapCache) so identity holds:
- * `document.body === document.body`, and a node walked twice yields the
- * same JS object.
+ * Every host object is tagged with its js::JsHostKind (DomNode, DomClassList,
+ * DomEvent). Page JS can hand any object to any method as `this` or as an
+ * argument (.call / .apply / bind), so a method reads a payload only through
+ * the checked accessors (NodeOf / ClassListOf / EventOf / DocCtxOf), which
+ * also require the object to belong to the method's own DomCtx, and throws
+ * a TypeError on a mismatch.
+ *
+ * One wrapper is cached per Node (DomCtx::wrapSlots, an uncapped hash map)
+ * so identity holds: `document.body === document.body`, and a node walked
+ * twice yields the same JS object.
  */
 
 namespace duetos::web
@@ -80,12 +87,17 @@ struct DomCtx
     // a handler's change reaches the screen. Read-and-cleared, not latched.
     bool domMutated = false;
 
-    // Per-Node wrapper cache for identity. Linear is fine: a script
-    // touches a handful of distinct nodes.
-    static constexpr u32 kMaxWrappers = 256;
-    Node* cacheNode[kMaxWrappers] = {};
-    JsObject* cacheObj[kMaxWrappers] = {};
-    u32 cacheCount = 0;
+    // Node -> wrapper identity map (D-S21), so `x === x` holds for every
+    // node a script touches, not just the first few hundred. Open-addressed
+    // with linear probing; each slot holds the wrapper JsObject* and the key
+    // is the Node* in its NodeBind. The table lives in the JS arena next to
+    // the wrappers it indexes and doubles at half load; an outgrown table is
+    // abandoned in the bump arena, so the waste is bounded by the live
+    // table's size. Single-threaded: owned by one context, touched only by
+    // that context's eval / dispatch / timer pump.
+    JsObject** wrapSlots = nullptr; // JS-arena array of wrapCap entries (null = empty)
+    u32 wrapCap = 0;                // 0 before the first wrap, else a power of two
+    u32 wrapCount = 0;
 
     // Event-listener registry. A flat table is fine: dispatch walks the
     // ancestor chain and scans this list per node, and the cap bounds a
@@ -128,12 +140,40 @@ DomCtx* CtxOf(void* nativeCtx)
     return static_cast<DomCtx*>(nativeCtx);
 }
 
-// Pull the NodeBind backing a receiver host object.
-NodeBind* BindOf(const JsValue& recv)
+// ---------------------------------------------------------------------------
+// Checked host-object accessors (D-S1).
+//
+// A DOM native gets its `this` and its arguments from page JS, which can pass
+// any object through .call / .apply / bind / Reflect.apply. Each accessor
+// returns the payload only when the value is a host object of the expected
+// JsHostKind AND belongs to the DomCtx the native was created for (its
+// nativeCtx), else nullptr; the native then throws a TypeError. Never cast
+// `hostData` of a caller-supplied value directly.
+// ---------------------------------------------------------------------------
+
+// The NodeBind of an element / text / document wrapper of context `nctx`.
+NodeBind* NodeOf(const JsValue& v, const void* nctx)
 {
-    if (recv.type != JsType::Object || !recv.as.obj)
-        return nullptr;
-    return static_cast<NodeBind*>(recv.as.obj->hostData);
+    auto* nb = static_cast<NodeBind*>(js::JsValueHostData(v, js::JsHostKind::DomNode));
+    return (nb && nb->ctx == nctx) ? nb : nullptr;
+}
+
+// The owner element's NodeBind behind a classList facade of context `nctx`.
+NodeBind* ClassListOf(const JsValue& v, const void* nctx)
+{
+    auto* nb = static_cast<NodeBind*>(js::JsValueHostData(v, js::JsHostKind::DomClassList));
+    return (nb && nb->ctx == nctx) ? nb : nullptr;
+}
+
+// Wrong-object errors, as a browser reports them.
+Result<JsValue> IllegalInvocation(Interp& I)
+{
+    return js::ThrowTypeError(I, "Illegal invocation");
+}
+
+Result<JsValue> NotANode(Interp& I)
+{
+    return js::ThrowTypeError(I, "parameter is not of type 'Node'");
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +214,16 @@ const char* JsCopyStr(js::Arena& a, const char* s, u32 n)
 {
     js::JsString* js = js::MakeString(a, s, n);
     return js ? js->data : nullptr;
+}
+
+// A scratch char buffer of `need` bytes: the caller's stack buffer when it
+// fits, else a JS-arena block (left behind in the bump arena, so only an
+// oversized input costs arena space). nullptr on JS-arena exhaustion.
+char* ScratchChars(DomCtx& ctx, char* stackBuf, u32 stackCap, u32 need)
+{
+    if (need <= stackCap)
+        return stackBuf;
+    return static_cast<char*>(ctx.js->Alloc(need, 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -218,8 +268,10 @@ Node* FindById(Node* root, const char* id)
     return nullptr;
 }
 
-// Iterative tag collection into a flat list (snapshot, document order).
-void CollectByTag(Node* root, const char* tag, Node** out, u32 cap, u32& count)
+// Iterative tag walk: calls `visit(node)` for every descendant element of
+// `root` named `tag` ("*" = all), in document order, until `visit` returns
+// false. No result cap (D-S20): the caller decides where hits go.
+template <typename Visit> void ForEachByTag(Node* root, const char* tag, Visit&& visit)
 {
     if (!root || !tag)
         return;
@@ -229,9 +281,8 @@ void CollectByTag(Node* root, const char* tag, Node** out, u32 cap, u32& count)
     {
         if (c->kind == NodeKind::Element && (all || (c->tag && duetos::core::StrEqual(c->tag, tag))))
         {
-            if (count < cap)
-                out[count] = c;
-            ++count;
+            if (!visit(c))
+                return;
         }
     }
 }
@@ -267,8 +318,10 @@ bool TokenListHas(const char* list, const char* tok, u32 tokLen)
     return false;
 }
 
-// Iterative class collection into a flat list (snapshot, document order).
-void CollectByClass(Node* root, const char* cls, Node** out, u32 cap, u32& count)
+// Iterative class walk: calls `visit(node)` for every descendant element of
+// `root` whose class list holds `cls`, in document order, until `visit`
+// returns false.
+template <typename Visit> void ForEachByClass(Node* root, const char* cls, Visit&& visit)
 {
     if (!root || !cls)
         return;
@@ -278,9 +331,8 @@ void CollectByClass(Node* root, const char* cls, Node** out, u32 cap, u32& count
     {
         if (c->kind == NodeKind::Element && TokenListHas(c->GetAttr("class"), cls, ln))
         {
-            if (count < cap)
-                out[count] = c;
-            ++count;
+            if (!visit(c))
+                return;
         }
     }
 }
@@ -310,8 +362,9 @@ Node* QueryFindFirst(Node* root, const char* sel, u32 selLen)
     return nullptr;
 }
 
-// Collect every descendant of `root` matching CSS selector list `sel` (snapshot, doc order).
-void QueryCollect(Node* root, const char* sel, u32 selLen, Node** out, u32 cap, u32& count)
+// Calls `visit(node)` for every descendant of `root` matching CSS selector
+// list `sel`, in document order, until `visit` returns false.
+template <typename Visit> void ForEachQueryMatch(Node* root, const char* sel, u32 selLen, Visit&& visit)
 {
     if (!root || !sel || selLen == 0)
         return;
@@ -325,9 +378,8 @@ void QueryCollect(Node* root, const char* sel, u32 selLen, Node** out, u32 cap, 
     {
         if (c->kind == NodeKind::Element && MatchesSelector(parsed, c))
         {
-            if (count < cap)
-                out[count] = c;
-            ++count;
+            if (!visit(c))
+                return;
         }
     }
 }
@@ -411,7 +463,7 @@ void RemoveAttribute(Node* el, const char* name)
 // the cycle from the document, so RelayoutFromDoc happens not to reach it,
 // but JS still holds a live reference and every element-scoped recursive
 // walker takes it as a ROOT: a.querySelector() -> LiteFindFirst,
-// a.querySelectorAll() / getElementsByTagName() -> LiteCollect / CollectByTag.
+// a.querySelectorAll() / getElementsByTagName() -> LiteCollect / ForEachByTag.
 // Those recurse INFINITELY — not to some node cap — for a guaranteed
 // guard-page kernel stack overflow from three lines of page JS.
 bool AppendChild(Node* parent, Node* child)
@@ -752,15 +804,91 @@ Result<JsValue> SerializeInnerHtml(Interp& I, const Node* node)
 Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyLen);
 Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen, const JsValue& v);
 
+// ---- wrapper identity map (DomCtx::wrapSlots) ----
+
+// Node pointer -> slot index. A 64-bit finalizer mix, because arena nodes
+// share their low (alignment) bits and their high bits.
+u32 WrapHash(const Node* node, u32 mask)
+{
+    u64 x = static_cast<u64>(reinterpret_cast<uptr>(node));
+    x ^= x >> 33;
+    x *= 0xFF51AFD7ED558CCDull;
+    x ^= x >> 33;
+    return static_cast<u32>(x) & mask;
+}
+
+// Key of an occupied slot. Every slot holds a wrapper WrapNode built, so it
+// is always a DomNode host object.
+const Node* WrapKey(const JsObject* o)
+{
+    return static_cast<const NodeBind*>(o->hostData)->node;
+}
+
+JsObject* WrapCacheFind(const DomCtx& ctx, const Node* node)
+{
+    if (ctx.wrapCap == 0)
+        return nullptr;
+    const u32 mask = ctx.wrapCap - 1;
+    u32 i = WrapHash(node, mask);
+    for (u32 probes = 0; probes < ctx.wrapCap; ++probes, i = (i + 1) & mask)
+    {
+        JsObject* o = ctx.wrapSlots[i];
+        if (!o)
+            return nullptr;
+        if (WrapKey(o) == node)
+            return o;
+    }
+    return nullptr;
+}
+
+// Place `o` in the first free slot of its probe run. The caller guarantees
+// at least one empty slot (the table never fills past half, or past
+// cap - 1 when growth failed).
+void WrapSlotPlace(JsObject** slots, u32 cap, JsObject* o)
+{
+    const u32 mask = cap - 1;
+    u32 i = WrapHash(WrapKey(o), mask);
+    while (slots[i])
+        i = (i + 1) & mask;
+    slots[i] = o;
+}
+
+// Record `o` (not already present). Doubles the table at half load. If the
+// JS arena cannot hold a bigger table the old one keeps filling until one
+// empty slot is left; past that the wrapper is simply not cached, so
+// identity is lost only once the arena is already exhausted.
+void WrapCacheInsert(DomCtx& ctx, JsObject* o)
+{
+    constexpr u32 kInitialCap = 64;
+    constexpr u32 kMaxCap = 1u << 30;
+    if (u64(ctx.wrapCount + 1) * 2 > ctx.wrapCap && ctx.wrapCap < kMaxCap)
+    {
+        const u32 newCap = ctx.wrapCap ? ctx.wrapCap * 2 : kInitialCap;
+        JsObject** fresh = ctx.js->NewArray<JsObject*>(newCap);
+        if (fresh)
+        {
+            for (u32 i = 0; i < ctx.wrapCap; ++i)
+                if (ctx.wrapSlots[i])
+                    WrapSlotPlace(fresh, newCap, ctx.wrapSlots[i]);
+            ctx.wrapSlots = fresh;
+            ctx.wrapCap = newCap;
+        }
+    }
+    if (ctx.wrapCount + 1 >= ctx.wrapCap)
+        return; // no table, or only the probe-terminating empty slot left
+    WrapSlotPlace(ctx.wrapSlots, ctx.wrapCap, o);
+    ++ctx.wrapCount;
+}
+
 // Make (or fetch the cached) JS host object wrapping `node`. Identity is
-// preserved per eval so `document.body === document.body`.
+// preserved for the context's lifetime so `document.body === document.body`
+// and a node walked twice yields the same JS object.
 JsValue WrapNode(DomCtx& ctx, Node* node)
 {
     if (!node)
         return JsValue::Null();
-    for (u32 i = 0; i < ctx.cacheCount; ++i)
-        if (ctx.cacheNode[i] == node)
-            return JsValue::Obj(ctx.cacheObj[i]);
+    if (JsObject* cached = WrapCacheFind(ctx, node))
+        return JsValue::Obj(cached);
 
     JsObject* o = js::ObjNew(*ctx.js, false);
     if (!o)
@@ -770,16 +898,8 @@ JsValue WrapNode(DomCtx& ctx, Node* node)
         return JsValue::Undefined();
     nb->node = node;
     nb->ctx = &ctx;
-    o->hostData = nb;
-    o->hostGet = ElemHostGet;
-    o->hostSet = ElemHostSet;
-
-    if (ctx.cacheCount < DomCtx::kMaxWrappers)
-    {
-        ctx.cacheNode[ctx.cacheCount] = node;
-        ctx.cacheObj[ctx.cacheCount] = o;
-        ++ctx.cacheCount;
-    }
+    js::ObjSetHost(o, js::JsHostKind::DomNode, nb, ElemHostGet, ElemHostSet);
+    WrapCacheInsert(ctx, o);
     return JsValue::Obj(o);
 }
 
@@ -796,16 +916,37 @@ JsValue Method(DomCtx& ctx, js::JsNativeCall cb, const char* name)
     return JsValue::Fn(fn);
 }
 
-// A JS array of wrapped nodes (snapshot).
-JsValue WrapNodeList(DomCtx& ctx, Node** nodes, u32 count)
+// Snapshot node list (D-S20): wraps each node straight into a JS array as a
+// walk finds it, so a result is never capped by a fixed stack buffer. On
+// JS-arena exhaustion `ok` drops and Finish() fails the call with
+// OutOfMemory instead of returning a silently short list. Lives on the
+// caller's stack for one native call; the array it builds is JS-arena owned.
+struct NodeListBuilder
 {
-    JsObject* arr = js::ObjNew(*ctx.js, true);
-    if (!arr)
-        return JsValue::Undefined();
-    for (u32 i = 0; i < count; ++i)
-        js::ArrPush(arr, *ctx.js, WrapNode(ctx, nodes[i]));
-    return JsValue::Obj(arr);
-}
+    DomCtx& ctx;
+    JsObject* arr;
+    bool ok;
+
+    explicit NodeListBuilder(DomCtx& c) : ctx(c), arr(js::ObjNew(*c.js, true)), ok(arr != nullptr) {}
+
+    // Append one node; returns false (stop walking) once the arena is full.
+    bool Add(Node* n)
+    {
+        if (!ok)
+            return false;
+        JsValue w = WrapNode(ctx, n);
+        if (w.type != JsType::Object || !js::ArrPush(arr, *ctx.js, w))
+            ok = false;
+        return ok;
+    }
+
+    Result<JsValue> Finish() const
+    {
+        if (!ok)
+            return Err{ErrorCode::OutOfMemory};
+        return JsValue::Obj(arr);
+    }
+};
 
 // Convenience: arg or undefined.
 JsValue ArgOr(const JsValue* a, u32 c, u32 i)
@@ -817,11 +958,11 @@ JsValue ArgOr(const JsValue* a, u32 c, u32 i)
 // Element methods (recv = the element host object).
 // ---------------------------------------------------------------------------
 
-Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Null();
+        return IllegalInvocation(I);
     char name[128];
     ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
     const char* v = nb->node->GetAttr(name);
@@ -830,47 +971,51 @@ Result<JsValue> MGetAttribute(Interp& I, const JsValue& recv, const JsValue* arg
     return JsValue::Str(js::MakeString(I.arena, v, Slen(v)));
 }
 
-Result<JsValue> MSetAttribute(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MSetAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
+    NodeBind* nb = NodeOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
         return JsValue::Undefined();
     char name[128];
-    char val[512];
     u32 nl = ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
-    u32 vl = ValToCStr(ArgOr(args, argc, 1), val, sizeof(val));
-    if (!SetAttribute(*nb->ctx, nb->node, name, nl, val, vl))
+    // The value is taken at full length (no fixed buffer, D-S20).
+    JS_TRY_ASSIGN(js::JsString * val, js::ToJsStringResult(I, ArgOr(args, argc, 1)));
+    if (!val || !SetAttribute(*nb->ctx, nb->node, name, nl, val->data, val->len))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Undefined();
 }
 
-Result<JsValue> MHasAttribute(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MHasAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Bool(false);
+        return IllegalInvocation(I);
     char name[128];
     ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
     return JsValue::Bool(nb->node->GetAttr(name) != nullptr);
 }
 
-Result<JsValue> MRemoveAttribute(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MRemoveAttribute(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     char name[128];
     ValToCStr(ArgOr(args, argc, 0), name, sizeof(name));
     RemoveAttribute(nb->node, name);
     return JsValue::Undefined();
 }
 
-Result<JsValue> MAppendChild(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MAppendChild(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* parent = BindOf(recv);
-    NodeBind* child = BindOf(ArgOr(args, argc, 0));
-    if (!parent || !child)
-        return Err{ErrorCode::BadState};
+    NodeBind* parent = NodeOf(recv, nctx);
+    if (!parent)
+        return IllegalInvocation(I);
+    NodeBind* child = NodeOf(ArgOr(args, argc, 0), nctx);
+    if (!child)
+        return NotANode(I);
     // A refused append is the DOM's HierarchyRequestError — surface it as a
     // JS error rather than silently no-op'ing, matching the spec's throw.
     if (!AppendChild(parent->node, child->node))
@@ -879,12 +1024,14 @@ Result<JsValue> MAppendChild(Interp&, const JsValue& recv, const JsValue* args, 
     return args[0]; // DOM appendChild returns the appended node
 }
 
-Result<JsValue> MRemoveChild(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MRemoveChild(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* parent = BindOf(recv);
-    NodeBind* child = BindOf(ArgOr(args, argc, 0));
-    if (!parent || !child)
-        return Err{ErrorCode::BadState};
+    NodeBind* parent = NodeOf(recv, nctx);
+    if (!parent)
+        return IllegalInvocation(I);
+    NodeBind* child = NodeOf(ArgOr(args, argc, 0), nctx);
+    if (!child)
+        return NotANode(I);
     if (!RemoveChild(parent->node, child->node))
         return Err{ErrorCode::NotFound};
     parent->ctx->domMutated = true;
@@ -924,19 +1071,21 @@ bool InsertBefore(Node* parent, Node* child, Node* ref)
     return false;
 }
 
-Result<JsValue> MInsertBefore(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MInsertBefore(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* parent = BindOf(recv);
-    NodeBind* child = BindOf(ArgOr(args, argc, 0));
-    if (!parent || !child)
-        return Err{ErrorCode::BadState};
+    NodeBind* parent = NodeOf(recv, nctx);
+    if (!parent)
+        return IllegalInvocation(I);
+    NodeBind* child = NodeOf(ArgOr(args, argc, 0), nctx);
+    if (!child)
+        return NotANode(I);
     JsValue refVal = ArgOr(args, argc, 1);
     Node* refNode = nullptr;
     if (refVal.type != JsType::Null && refVal.type != JsType::Undefined)
     {
-        NodeBind* rb = BindOf(refVal);
+        NodeBind* rb = NodeOf(refVal, nctx);
         if (!rb)
-            return Err{ErrorCode::BadState};
+            return NotANode(I);
         refNode = rb->node;
     }
     if (!InsertBefore(parent->node, child->node, refNode))
@@ -945,13 +1094,15 @@ Result<JsValue> MInsertBefore(Interp&, const JsValue& recv, const JsValue* args,
     return args[0];
 }
 
-Result<JsValue> MReplaceChild(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MReplaceChild(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* parent = BindOf(recv);
-    NodeBind* newChild = BindOf(ArgOr(args, argc, 0));
-    NodeBind* oldChild = BindOf(ArgOr(args, argc, 1));
-    if (!parent || !newChild || !oldChild)
-        return Err{ErrorCode::BadState};
+    NodeBind* parent = NodeOf(recv, nctx);
+    if (!parent)
+        return IllegalInvocation(I);
+    NodeBind* newChild = NodeOf(ArgOr(args, argc, 0), nctx);
+    NodeBind* oldChild = NodeOf(ArgOr(args, argc, 1), nctx);
+    if (!newChild || !oldChild)
+        return NotANode(I);
     if (oldChild->node->parent != parent->node)
         return Err{ErrorCode::NotFound};
     if (newChild->node == oldChild->node)
@@ -963,10 +1114,12 @@ Result<JsValue> MReplaceChild(Interp&, const JsValue& recv, const JsValue* args,
     return args[1];
 }
 
-Result<JsValue> MRemove(Interp&, const JsValue& recv, const JsValue*, u32, void*)
+Result<JsValue> MRemove(Interp& I, const JsValue& recv, const JsValue*, u32, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || !nb->node->parent)
+    NodeBind* nb = NodeOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (!nb->node->parent)
         return JsValue::Undefined();
     if (RemoveChild(nb->node->parent, nb->node))
         nb->ctx->domMutated = true;
@@ -1001,11 +1154,11 @@ Node* CloneSingleNode(DomCtx& ctx, const Node* src)
     return el;
 }
 
-Result<JsValue> MCloneNode(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MCloneNode(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Null();
+        return IllegalInvocation(I);
     const bool deep = js::ToBoolean(ArgOr(args, argc, 0));
     const bool prevDirty = nb->ctx->domMutated;
     Node* rootClone = CloneSingleNode(*nb->ctx, nb->node);
@@ -1047,17 +1200,17 @@ Result<JsValue> MCloneNode(Interp&, const JsValue& recv, const JsValue* args, u3
     return WrapNode(*nb->ctx, rootClone);
 }
 
-Result<JsValue> MContains(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MContains(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Bool(false);
+        return IllegalInvocation(I);
     JsValue otherVal = ArgOr(args, argc, 0);
     if (otherVal.type == JsType::Null || otherVal.type == JsType::Undefined)
         return JsValue::Bool(false);
-    NodeBind* ob = BindOf(otherVal);
+    NodeBind* ob = NodeOf(otherVal, nctx);
     if (!ob)
-        return JsValue::Bool(false);
+        return NotANode(I);
     u32 hops = 0;
     for (Node* cur = ob->node; cur && hops <= Arena::kMaxNodes; cur = cur->parent, ++hops)
     {
@@ -1069,34 +1222,34 @@ Result<JsValue> MContains(Interp&, const JsValue& recv, const JsValue* args, u32
 
 // ---- element-scoped query methods (subtree rooted at the receiver) ----
 
-Result<JsValue> MQuerySelector(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MQuerySelector(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Null();
+        return IllegalInvocation(I);
     char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
     return WrapNode(*nb->ctx, QueryFindFirst(nb->node, sel, sl));
 }
 
-Result<JsValue> MQuerySelectorAll(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
-    Node* hits[256];
-    u32 count = 0;
-    QueryCollect(nb->node, sel, sl, hits, 256, count);
-    u32 n = count < 256 ? count : 256;
-    return WrapNodeList(*nb->ctx, hits, n);
+    NodeListBuilder list(*nb->ctx);
+    ForEachQueryMatch(nb->node, sel, sl, [&](Node* n) { return list.Add(n); });
+    return list.Finish();
 }
 
-Result<JsValue> MMatches(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MMatches(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
+    NodeBind* nb = NodeOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
         return JsValue::Bool(false);
     char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
@@ -1105,10 +1258,12 @@ Result<JsValue> MMatches(Interp&, const JsValue& recv, const JsValue* args, u32 
     return JsValue::Bool(MatchesSelectorList(sel, sl, nb->node, selArena));
 }
 
-Result<JsValue> MClosest(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MClosest(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
+    NodeBind* nb = NodeOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
         return JsValue::Null();
     char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
@@ -1129,35 +1284,31 @@ Result<JsValue> MClosest(Interp&, const JsValue& recv, const JsValue* args, u32 
     return JsValue::Null();
 }
 
-Result<JsValue> MGetElementsByTagName(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MGetElementsByTagName(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     char tag[64];
     u32 tl = ValToCStr(ArgOr(args, argc, 0), tag, sizeof(tag));
     for (u32 i = 0; i < tl; ++i)
         if (tag[i] >= 'A' && tag[i] <= 'Z')
             tag[i] = char(tag[i] + 32);
-    Node* hits[256];
-    u32 count = 0;
-    CollectByTag(nb->node, tag, hits, 256, count);
-    u32 n = count < 256 ? count : 256;
-    return WrapNodeList(*nb->ctx, hits, n);
+    NodeListBuilder list(*nb->ctx);
+    ForEachByTag(nb->node, tag, [&](Node* n) { return list.Add(n); });
+    return list.Finish();
 }
 
-Result<JsValue> MGetElementsByClassName(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MGetElementsByClassName(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     char cls[128];
     ValToCStr(ArgOr(args, argc, 0), cls, sizeof(cls));
-    Node* hits[256];
-    u32 count = 0;
-    CollectByClass(nb->node, cls, hits, 256, count);
-    u32 n = count < 256 ? count : 256;
-    return WrapNodeList(*nb->ctx, hits, n);
+    NodeListBuilder list(*nb->ctx);
+    ForEachByClass(nb->node, cls, [&](Node* n) { return list.Add(n); });
+    return list.Finish();
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,14 +1318,20 @@ Result<JsValue> MGetElementsByClassName(Interp&, const JsValue& recv, const JsVa
 
 // Rebuild a `class` attribute from the element's current tokens, with one
 // token added or removed. `add` true => ensure `tok` present; false =>
-// ensure absent. Writes the result back via SetAttribute. Returns whether
-// the token is present AFTER the operation.
+// ensure absent. Writes the result back via SetAttribute. Returns false
+// only on arena exhaustion (the caller reports OutOfMemory).
 bool ClassListWrite(DomCtx& ctx, Node* el, const char* tok, u32 tokLen, bool add)
 {
-    char buf[1024];
-    u32 o = 0;
     const char* cur = el->GetAttr("class");
     u32 total = Slen(cur);
+    // Output is at most the old list plus a separator and the token (D-S20:
+    // no fixed 1 KiB cap; a long list spills from the stack to the JS arena).
+    char stackBuf[1024];
+    const u32 cap = total + tokLen + 1;
+    char* buf = ScratchChars(ctx, stackBuf, sizeof(stackBuf), cap);
+    if (!buf)
+        return false;
+    u32 o = 0;
     u32 i = 0;
     bool present = false;
     while (i < total)
@@ -1198,51 +1355,56 @@ bool ClassListWrite(DomCtx& ctx, Node* el, const char* tok, u32 tokLen, bool add
                 continue; // drop this token
         }
         // Keep this token.
-        if (o > 0 && o < sizeof(buf))
+        if (o > 0 && o < cap)
             buf[o++] = ' ';
-        for (u32 k = 0; k < wl && o < sizeof(buf); ++k)
+        for (u32 k = 0; k < wl && o < cap; ++k)
             buf[o++] = cur[s + k];
     }
     if (add && !present)
     {
-        if (o > 0 && o < sizeof(buf))
+        if (o > 0 && o < cap)
             buf[o++] = ' ';
-        for (u32 k = 0; k < tokLen && o < sizeof(buf); ++k)
+        for (u32 k = 0; k < tokLen && o < cap; ++k)
             buf[o++] = tok[k];
     }
-    SetAttribute(ctx, el, "class", 5, buf, o);
-    return add; // present-after: true for add, false for remove
+    if (!SetAttribute(ctx, el, "class", 5, buf, o))
+        return false;
+    return true;
 }
 
-Result<JsValue> MClassListAdd(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MClassListAdd(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
-        return JsValue::Undefined();
-    char tok[128];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
-    if (tl > 0)
-        ClassListWrite(*nb->ctx, nb->node, tok, tl, true);
-    return JsValue::Undefined();
-}
-
-Result<JsValue> MClassListRemove(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
-{
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
-        return JsValue::Undefined();
-    char tok[128];
-    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
-    if (tl > 0)
-        ClassListWrite(*nb->ctx, nb->node, tok, tl, false);
-    return JsValue::Undefined();
-}
-
-Result<JsValue> MClassListContains(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
-{
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = ClassListOf(recv, nctx);
     if (!nb)
-        return JsValue::Bool(false);
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
+        return JsValue::Undefined();
+    char tok[128];
+    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
+    if (tl > 0 && !ClassListWrite(*nb->ctx, nb->node, tok, tl, true))
+        return Err{ErrorCode::OutOfMemory};
+    return JsValue::Undefined();
+}
+
+Result<JsValue> MClassListRemove(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
+{
+    NodeBind* nb = ClassListOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
+        return JsValue::Undefined();
+    char tok[128];
+    u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
+    if (tl > 0 && !ClassListWrite(*nb->ctx, nb->node, tok, tl, false))
+        return Err{ErrorCode::OutOfMemory};
+    return JsValue::Undefined();
+}
+
+Result<JsValue> MClassListContains(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
+{
+    NodeBind* nb = ClassListOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
     char tok[128];
     u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
     return JsValue::Bool(TokenListHas(nb->node->GetAttr("class"), tok, tl));
@@ -1250,10 +1412,12 @@ Result<JsValue> MClassListContains(Interp&, const JsValue& recv, const JsValue* 
 
 // toggle(tok[, force]): if force given, behaves like add/remove; else
 // flips membership. Returns the present-after-state as a JS bool.
-Result<JsValue> MClassListToggle(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MClassListToggle(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
+    NodeBind* nb = ClassListOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
         return JsValue::Bool(false);
     char tok[128];
     u32 tl = ValToCStr(ArgOr(args, argc, 0), tok, sizeof(tok));
@@ -1261,14 +1425,17 @@ Result<JsValue> MClassListToggle(Interp&, const JsValue& recv, const JsValue* ar
         return JsValue::Bool(false);
     bool has = TokenListHas(nb->node->GetAttr("class"), tok, tl);
     bool add = (argc >= 2) ? js::ToBoolean(args[1]) : !has;
-    ClassListWrite(*nb->ctx, nb->node, tok, tl, add);
+    if (!ClassListWrite(*nb->ctx, nb->node, tok, tl, add))
+        return Err{ErrorCode::OutOfMemory};
     return JsValue::Bool(add);
 }
 
-Result<JsValue> MClassListReplace(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MClassListReplace(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
-    if (!nb || nb->node->kind != NodeKind::Element)
+    NodeBind* nb = ClassListOf(recv, nctx);
+    if (!nb)
+        return IllegalInvocation(I);
+    if (nb->node->kind != NodeKind::Element)
         return JsValue::Bool(false);
     char oldTok[128];
     char newTok[128];
@@ -1281,9 +1448,16 @@ Result<JsValue> MClassListReplace(Interp&, const JsValue& recv, const JsValue* a
     if (!TokenListHas(cur, oldTok, oldLen))
         return JsValue::Bool(false);
 
-    char buf[1024];
-    u32 o = 0;
+    // Output is at most the old list plus one copy of the new token (every
+    // old/new occurrence collapses into a single new token). D-S20: no fixed
+    // 1 KiB cap; a long list spills from the stack to the JS arena.
     u32 total = Slen(cur);
+    char stackBuf[1024];
+    const u32 cap = total + newLen + 1;
+    char* buf = ScratchChars(*nb->ctx, stackBuf, sizeof(stackBuf), cap);
+    if (!buf)
+        return Err{ErrorCode::OutOfMemory};
+    u32 o = 0;
     u32 i = 0;
     bool emittedNew = false;
     while (i < total)
@@ -1310,28 +1484,29 @@ Result<JsValue> MClassListReplace(Interp&, const JsValue& recv, const JsValue* a
             if (emittedNew)
                 continue;
             emittedNew = true;
-            if (o > 0 && o < sizeof(buf))
+            if (o > 0 && o < cap)
                 buf[o++] = ' ';
-            for (u32 k = 0; k < newLen && o < sizeof(buf); ++k)
+            for (u32 k = 0; k < newLen && o < cap; ++k)
                 buf[o++] = newTok[k];
         }
         else
         {
-            if (o > 0 && o < sizeof(buf))
+            if (o > 0 && o < cap)
                 buf[o++] = ' ';
-            for (u32 k = 0; k < wl && o < sizeof(buf); ++k)
+            for (u32 k = 0; k < wl && o < cap; ++k)
                 buf[o++] = cur[s + k];
         }
     }
-    SetAttribute(*nb->ctx, nb->node, "class", 5, buf, o);
+    if (!SetAttribute(*nb->ctx, nb->node, "class", 5, buf, o))
+        return Err{ErrorCode::OutOfMemory};
     return JsValue::Bool(true);
 }
 
-Result<JsValue> MClassListItem(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MClassListItem(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = ClassListOf(recv, nctx);
     if (!nb)
-        return JsValue::Null();
+        return IllegalInvocation(I);
     i64 idxI = 0;
     if (!js::NumberAsI64(ArgOr(args, argc, 0), idxI) || idxI < 0)
         return JsValue::Null();
@@ -1384,14 +1559,13 @@ JsValue MakeClassList(DomCtx& ctx, NodeBind* owner)
     JsObject* o = js::ObjNew(*ctx.js, false);
     if (!o)
         return JsValue::Undefined();
-    o->hostData = owner;
-    o->hostGet = ClassListHostGet;
+    js::ObjSetHost(o, js::JsHostKind::DomClassList, owner, ClassListHostGet, nullptr);
     return JsValue::Obj(o);
 }
 
 Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 keyLen)
 {
-    NodeBind* nb = static_cast<NodeBind*>(self->hostData);
+    auto* nb = static_cast<NodeBind*>(js::ObjHostData(self, js::JsHostKind::DomClassList));
     if (!nb)
         return JsValue::Undefined();
     DomCtx& ctx = *nb->ctx;
@@ -1454,20 +1628,29 @@ struct EventState
     bool inPassiveListener = false;
 };
 
-Result<JsValue> MEventPreventDefault(Interp&, const JsValue& recv, const JsValue*, u32, void*)
+// The EventState behind an event object of context `nctx` (D-S1).
+EventState* EventOf(const JsValue& v, const void* nctx)
 {
-    if (recv.type == JsType::Object && recv.as.obj)
-        if (auto* ev = static_cast<EventState*>(recv.as.obj->hostData))
-            if (!ev->inPassiveListener)
-                ev->defaultPrevented = true;
+    auto* ev = static_cast<EventState*>(js::JsValueHostData(v, js::JsHostKind::DomEvent));
+    return (ev && ev->ctx == nctx) ? ev : nullptr;
+}
+
+Result<JsValue> MEventPreventDefault(Interp& I, const JsValue& recv, const JsValue*, u32, void* nctx)
+{
+    EventState* ev = EventOf(recv, nctx);
+    if (!ev)
+        return IllegalInvocation(I);
+    if (!ev->inPassiveListener)
+        ev->defaultPrevented = true;
     return JsValue::Undefined();
 }
 
-Result<JsValue> MEventStopPropagation(Interp&, const JsValue& recv, const JsValue*, u32, void*)
+Result<JsValue> MEventStopPropagation(Interp& I, const JsValue& recv, const JsValue*, u32, void* nctx)
 {
-    if (recv.type == JsType::Object && recv.as.obj)
-        if (auto* ev = static_cast<EventState*>(recv.as.obj->hostData))
-            ev->propagationStopped = true;
+    EventState* ev = EventOf(recv, nctx);
+    if (!ev)
+        return IllegalInvocation(I);
+    ev->propagationStopped = true;
     return JsValue::Undefined();
 }
 
@@ -1476,7 +1659,7 @@ Result<JsValue> MEventStopPropagation(Interp&, const JsValue& recv, const JsValu
 // preventDefault / stopPropagation as bound methods.
 Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 keyLen)
 {
-    auto* ev = static_cast<EventState*>(self->hostData);
+    auto* ev = static_cast<EventState*>(js::ObjHostData(self, js::JsHostKind::DomEvent));
     if (!ev)
         return JsValue::Undefined();
     if (KeyIs(key, keyLen, "type"))
@@ -1506,8 +1689,7 @@ JsValue MakeEventObject(DomCtx& ctx, EventState* ev)
     JsObject* o = js::ObjNew(*ctx.js, false);
     if (!o)
         return JsValue::Undefined();
-    o->hostData = ev;
-    o->hostGet = EventHostGet;
+    js::ObjSetHost(o, js::JsHostKind::DomEvent, ev, EventHostGet, nullptr);
     return JsValue::Obj(o);
 }
 
@@ -1742,11 +1924,11 @@ Result<JsValue> MClearTimer(Interp&, const JsValue&, const JsValue* args, u32 ar
     return JsValue::Undefined();
 }
 
-Result<JsValue> MAddEventListener(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MAddEventListener(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     JsValue typeArg = ArgOr(args, argc, 0);
     JsValue fnArg = ArgOr(args, argc, 1);
     if (!fnArg.IsCallable())
@@ -1779,11 +1961,11 @@ Result<JsValue> MAddEventListener(Interp&, const JsValue& recv, const JsValue* a
     return JsValue::Undefined();
 }
 
-Result<JsValue> MRemoveEventListener(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MRemoveEventListener(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     JsValue fnArg = ArgOr(args, argc, 1);
     if (!fnArg.IsCallable())
         return JsValue::Undefined();
@@ -1805,11 +1987,11 @@ Result<JsValue> MRemoveEventListener(Interp&, const JsValue& recv, const JsValue
     return JsValue::Undefined();
 }
 
-Result<JsValue> MDispatchEvent(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void*)
+Result<JsValue> MDispatchEvent(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Bool(false);
+        return IllegalInvocation(I);
     DomCtx& ctx = *nb->ctx;
     // The event argument may be a string ("click") or an event-like
     // object exposing a `type`. Pull the type out; default to the empty
@@ -1822,12 +2004,16 @@ Result<JsValue> MDispatchEvent(Interp& I, const JsValue& recv, const JsValue* ar
         JsValue t{};
         if (js::ObjGet(arg.as.obj, "type", 4, t))
             tl = ValToCStr(t, tbuf, sizeof(tbuf));
-        else if (arg.as.obj->hostGet)
+        else if (const EventState* src = EventOf(arg, nctx))
         {
-            // A host event object: read its `type` through the hook.
-            Result<JsValue> tv = arg.as.obj->hostGet(I, arg.as.obj, "type", 4);
-            if (tv)
-                tl = ValToCStr(tv.value(), tbuf, sizeof(tbuf));
+            // A host event object (re-dispatch): read its type directly.
+            // Only a tag-checked event is read; other host objects have no
+            // `type` and dispatch the empty type.
+            const u32 n = Slen(src->type);
+            tl = n < sizeof(tbuf) - 1 ? n : u32(sizeof(tbuf) - 1);
+            for (u32 k = 0; k < tl; ++k)
+                tbuf[k] = src->type[k];
+            tbuf[tl] = '\0';
         }
     }
     else
@@ -1844,11 +2030,11 @@ Result<JsValue> MDispatchEvent(Interp& I, const JsValue& recv, const JsValue* ar
     return JsValue::Bool(!prevented);
 }
 
-Result<JsValue> MClick(Interp& I, const JsValue& recv, const JsValue*, u32, void*)
+Result<JsValue> MClick(Interp& I, const JsValue& recv, const JsValue*, u32, void* nctx)
 {
-    NodeBind* nb = BindOf(recv);
+    NodeBind* nb = NodeOf(recv, nctx);
     if (!nb)
-        return JsValue::Undefined();
+        return IllegalInvocation(I);
     DomCtx& ctx = *nb->ctx;
     const char* type = JsCopyStr(*ctx.js, "click", 5);
     if (!type)
@@ -1862,69 +2048,84 @@ Result<JsValue> MClick(Interp& I, const JsValue& recv, const JsValue*, u32, void
 // document methods (recv = the document host object; ctx via nativeCtx).
 // ---------------------------------------------------------------------------
 
-Result<JsValue> DGetElementById(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+// The DomCtx of a document-method call, or nullptr when `this` is not this
+// context's document wrapper (D-S1: `document.getElementById.call(x, ...)`
+// with any other `this` is an illegal invocation, as in a browser).
+DomCtx* DocCtxOf(const JsValue& recv, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
+    NodeBind* nb = NodeOf(recv, ctxp);
+    return (nb && nb->node->kind == NodeKind::Document) ? nb->ctx : nullptr;
+}
+
+Result<JsValue> DGetElementById(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
+{
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
     char id[128];
     ValToCStr(ArgOr(args, argc, 0), id, sizeof(id));
     Node* hit = FindById(ctx->doc, id);
     return WrapNode(*ctx, hit); // Null when not found
 }
 
-Result<JsValue> DGetElementsByTagName(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+Result<JsValue> DGetElementsByTagName(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
     char tag[64];
     u32 tl = ValToCStr(ArgOr(args, argc, 0), tag, sizeof(tag));
     for (u32 i = 0; i < tl; ++i)
         if (tag[i] >= 'A' && tag[i] <= 'Z')
             tag[i] = char(tag[i] + 32);
-    Node* hits[256];
-    u32 count = 0;
-    CollectByTag(ctx->doc, tag, hits, 256, count);
-    u32 n = count < 256 ? count : 256;
-    return WrapNodeList(*ctx, hits, n);
+    NodeListBuilder list(*ctx);
+    ForEachByTag(ctx->doc, tag, [&](Node* n) { return list.Add(n); });
+    return list.Finish();
 }
 
-Result<JsValue> DGetElementsByClassName(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+Result<JsValue> DGetElementsByClassName(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
     char cls[128];
     ValToCStr(ArgOr(args, argc, 0), cls, sizeof(cls));
-    Node* hits[256];
-    u32 count = 0;
-    CollectByClass(ctx->doc, cls, hits, 256, count);
-    u32 n = count < 256 ? count : 256;
-    return WrapNodeList(*ctx, hits, n);
+    NodeListBuilder list(*ctx);
+    ForEachByClass(ctx->doc, cls, [&](Node* n) { return list.Add(n); });
+    return list.Finish();
 }
 
 // querySelector: first descendant matching any CSS selector (including
 // combinators, multi-class, attribute, structural/relational pseudos, and
 // comma-separated selector lists).
-Result<JsValue> DQuerySelector(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+Result<JsValue> DQuerySelector(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
     char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
     return WrapNode(*ctx, QueryFindFirst(ctx->doc, sel, sl));
 }
 
 // querySelectorAll: a JS array of every descendant matching the selector.
-Result<JsValue> DQuerySelectorAll(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+Result<JsValue> DQuerySelectorAll(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
     char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
-    Node* hits[256];
-    u32 count = 0;
-    QueryCollect(ctx->doc, sel, sl, hits, 256, count);
-    u32 n = count < 256 ? count : 256;
-    return WrapNodeList(*ctx, hits, n);
+    NodeListBuilder list(*ctx);
+    ForEachQueryMatch(ctx->doc, sel, sl, [&](Node* n) { return list.Add(n); });
+    return list.Finish();
 }
 
-Result<JsValue> DCreateElement(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+Result<JsValue> DCreateElement(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
     char tag[64];
     u32 tl = ValToCStr(ArgOr(args, argc, 0), tag, sizeof(tag));
     Node* el = MakeElement(*ctx, tag, tl);
@@ -1933,12 +2134,16 @@ Result<JsValue> DCreateElement(Interp&, const JsValue&, const JsValue* args, u32
     return WrapNode(*ctx, el);
 }
 
-Result<JsValue> DCreateTextNode(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
+Result<JsValue> DCreateTextNode(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void* ctxp)
 {
-    DomCtx* ctx = CtxOf(ctxp);
-    char buf[512];
-    u32 n = ValToCStr(ArgOr(args, argc, 0), buf, sizeof(buf));
-    Node* t = MakeTextNode(*ctx, buf, n);
+    DomCtx* ctx = DocCtxOf(recv, ctxp);
+    if (!ctx)
+        return IllegalInvocation(I);
+    // Full-length text (no fixed buffer, D-S20).
+    JS_TRY_ASSIGN(js::JsString * text, js::ToJsStringResult(I, ArgOr(args, argc, 0)));
+    if (!text)
+        return Err{ErrorCode::OutOfMemory};
+    Node* t = MakeTextNode(*ctx, text->data, text->len);
     if (!t)
         return Err{ErrorCode::OutOfMemory};
     return WrapNode(*ctx, t);
@@ -1973,10 +2178,14 @@ Node* DocumentBody(Node* doc)
         if (body)
             return body;
     }
-    Node* hits[1];
-    u32 count = 0;
-    CollectByTag(doc, "body", hits, 1, count);
-    return count > 0 ? hits[0] : nullptr;
+    Node* first = nullptr;
+    ForEachByTag(doc, "body",
+                 [&](Node* n)
+                 {
+                     first = n;
+                     return false; // first match only
+                 });
+    return first;
 }
 
 Node* PrevSibling(Node* node)
@@ -2038,9 +2247,41 @@ Node* PrevElemSibling(Node* node)
     return nullptr;
 }
 
+// textContent getter body (D-S20): the concatenated text of `node` and its
+// descendants, in document order, at full length. Measure, then copy into an
+// exactly-sized JS-arena string. Comment nodes contribute nothing, matching
+// web::CollectText; OutOfMemory when the JS arena cannot hold the result.
+Result<JsValue> TextContentOf(Interp& I, Node* node)
+{
+    u64 need = 0;
+    u32 guard = 0;
+    for (Node* c = node; c && guard <= Arena::kMaxNodes; c = NextInSubtree(node, c), ++guard)
+        if (c->kind == NodeKind::Text && c->text)
+            need += Slen(c->text);
+    if (need >= 0xFFFFFFFFull)
+        return Err{ErrorCode::OutOfMemory};
+    char* buf = static_cast<char*>(I.arena.Alloc(need + 1, 1));
+    js::JsString* str = I.arena.New<js::JsString>();
+    if (!buf || !str)
+        return Err{ErrorCode::OutOfMemory};
+    u64 o = 0;
+    guard = 0;
+    for (Node* c = node; c && guard <= Arena::kMaxNodes; c = NextInSubtree(node, c), ++guard)
+    {
+        if (c->kind != NodeKind::Text || !c->text)
+            continue;
+        for (const char* p = c->text; *p && o < need; ++p)
+            buf[o++] = *p;
+    }
+    buf[o] = '\0';
+    str->data = buf;
+    str->len = static_cast<u32>(o);
+    return JsValue::Str(str);
+}
+
 Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyLen)
 {
-    NodeBind* nb = static_cast<NodeBind*>(self->hostData);
+    auto* nb = static_cast<NodeBind*>(js::ObjHostData(self, js::JsHostKind::DomNode));
     if (!nb)
         return JsValue::Undefined();
     DomCtx& ctx = *nb->ctx;
@@ -2092,19 +2333,15 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         return WrapNode(ctx, PrevElemSibling(node));
     if (KeyIs(key, keyLen, "childNodes"))
     {
-        // Snapshot of all child nodes (text + element).
-        Node* kids[256];
-        u32 c = 0;
-        for (Node* k = node->firstChild; k && c < 256; k = k->nextSibling)
-            kids[c++] = k;
-        return WrapNodeList(ctx, kids, c);
+        // Snapshot of all child nodes (text + element), uncapped (D-S20).
+        NodeListBuilder list(ctx);
+        u32 guard = 0;
+        for (Node* k = node->firstChild; k && guard < Arena::kMaxNodes && list.Add(k); k = k->nextSibling)
+            ++guard;
+        return list.Finish();
     }
     if (KeyIs(key, keyLen, "textContent"))
-    {
-        char buf[1024];
-        u32 n = web::CollectText(node, buf, sizeof(buf));
-        return JsValue::Str(js::MakeString(I.arena, buf, n));
-    }
+        return TextContentOf(I, node);
     if (KeyIs(key, keyLen, "cloneNode"))
         return Method(ctx, MCloneNode, "cloneNode");
     if (KeyIs(key, keyLen, "contains"))
@@ -2148,13 +2385,13 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         }
         if (KeyIs(key, keyLen, "children"))
         {
-            // Element children only (skip text nodes).
-            Node* kids[256];
-            u32 c = 0;
-            for (Node* k = node->firstChild; k && c < 256; k = k->nextSibling)
-                if (k->kind == NodeKind::Element)
-                    kids[c++] = k;
-            return WrapNodeList(ctx, kids, c);
+            // Element children only (skip text nodes), uncapped (D-S20).
+            NodeListBuilder list(ctx);
+            u32 guard = 0;
+            for (Node* k = node->firstChild; k && guard < Arena::kMaxNodes; k = k->nextSibling, ++guard)
+                if (k->kind == NodeKind::Element && !list.Add(k))
+                    break;
+            return list.Finish();
         }
         if (KeyIs(key, keyLen, "innerHTML"))
         {
@@ -2197,29 +2434,32 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
     return JsValue::Undefined(); // miss → fall through to plain props
 }
 
-Result<bool> ElemHostSet(Interp&, JsObject* self, const char* key, u32 keyLen, const JsValue& v)
+Result<bool> ElemHostSet(Interp& I, JsObject* self, const char* key, u32 keyLen, const JsValue& v)
 {
-    NodeBind* nb = static_cast<NodeBind*>(self->hostData);
+    auto* nb = static_cast<NodeBind*>(js::ObjHostData(self, js::JsHostKind::DomNode));
     if (!nb || nb->node->kind != NodeKind::Element)
         return false;
     DomCtx& ctx = *nb->ctx;
     Node* node = nb->node;
 
-    char buf[1024];
-    if (KeyIs(key, keyLen, "id"))
+    // id / className / textContent take the assigned value at full length
+    // (D-S20: no fixed 1 KiB buffer); non-strings go through JS ToString.
+    const bool isId = KeyIs(key, keyLen, "id");
+    const bool isClass = !isId && KeyIs(key, keyLen, "className");
+    const bool isText = !isId && !isClass && KeyIs(key, keyLen, "textContent");
+    if (isId || isClass || isText)
     {
-        u32 n = ValToCStr(v, buf, sizeof(buf));
-        return SetAttribute(ctx, node, "id", 2, buf, n) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
-    }
-    if (KeyIs(key, keyLen, "className"))
-    {
-        u32 n = ValToCStr(v, buf, sizeof(buf));
-        return SetAttribute(ctx, node, "class", 5, buf, n) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
-    }
-    if (KeyIs(key, keyLen, "textContent"))
-    {
-        u32 n = ValToCStr(v, buf, sizeof(buf));
-        return SetTextContent(ctx, node, buf, n) ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
+        JS_TRY_ASSIGN(js::JsString * str, js::ToJsStringResult(I, v));
+        if (!str)
+            return Err{ErrorCode::OutOfMemory};
+        bool ok = false;
+        if (isId)
+            ok = SetAttribute(ctx, node, "id", 2, str->data, str->len);
+        else if (isClass)
+            ok = SetAttribute(ctx, node, "class", 5, str->data, str->len);
+        else
+            ok = SetTextContent(ctx, node, str->data, str->len);
+        return ok ? Result<bool>{true} : Err{ErrorCode::OutOfMemory};
     }
     if (KeyIs(key, keyLen, "innerHTML"))
     {

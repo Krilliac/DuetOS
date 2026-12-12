@@ -377,6 +377,29 @@ isr_common:
     mov     [rsp + 72], r12     /* restore rdi slot */
 91:
 
+    /* Ring-3 return gate. A 64-bit iretq to a non-canonical RIP raises
+     * #GP at CPL0 after the swapgs below: a kernel crash any user could
+     * trigger (an `int 0x80`, `int3` or single-step trap ending at 2^47
+     * saves RIP = 0x800000000000). The user VA ceiling
+     * (mm/uaccess_bounds.h) keeps the saved RIP canonical; re-check it
+     * anyway (bits 63..47 must be clear) so no frame writer in
+     * TrapDispatch can reopen the hole. Ring-3 returns only; a compat
+     * (CS 0x3B) RIP is below 4 GiB and always passes. rax is free scratch
+     * (pop-all reloads it); r15d (swapgs-recovery flag) is callee-saved
+     * across the slow-path call; the stack is aligned exactly as for the
+     * TrapDispatch call. The slow path delivers SIGSEGV or cancels the
+     * task and returns only with a canonical RIP. */
+    test    qword ptr [rsp + 144], 3
+    jz      95f
+94:
+    mov     rax, [rsp + 136]    /* frame->rip */
+    shr     rax, 47
+    jz      95f
+    mov     rdi, rsp
+    call    UserReturnNonCanonicalRip
+    jmp     94b
+95:
+
     /* Mirror of the entry swapgs gate. Do this before pop-all while
      * callee-saved r15d still records whether Ring-0 entry performed a
      * defensive swapgs recovery. Keep IF=0 across swapgs..iretq (iretq

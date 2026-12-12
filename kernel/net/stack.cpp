@@ -2891,6 +2891,9 @@ constinit u32 g_dns_iface_index = kInvalidNetInterfaceIndex;
 constinit u64 g_dns_binding_generation = 0;
 constinit u64 g_dns_transaction = 0;
 constinit u64 g_dns_next_transaction = 0;
+// Owner tag of the current transaction (PID or kDnsOwnerKernel); a receipt
+// only reads the answer when its owner matches.
+constinit u64 g_dns_owner = kDnsOwnerKernel;
 constinit UdpBindingReceipt g_dns_udp_binding = kInvalidUdpBindingReceipt;
 // Protects the one DNS transaction/result record. UDP binding changes, ARP
 // resolution, parsing, TX, and interface generation checks run unlocked.
@@ -2919,6 +2922,7 @@ struct DnsStateSnapshot
     bool pending;
     bool resolved;
     u64 transaction;
+    u64 owner;
     NetInterfaceBinding binding;
     u16 xid;
     Ipv4Address result_ip;
@@ -2935,6 +2939,7 @@ DnsStateSnapshot DnsStateReadLocked()
                           .pending = g_dns_pending,
                           .resolved = g_dns_resolved,
                           .transaction = g_dns_transaction,
+                          .owner = g_dns_owner,
                           .binding = NetInterfaceBinding{g_dns_iface_index, g_dns_binding_generation},
                           .xid = g_dns_xid,
                           .result_ip = g_dns_result_ip,
@@ -3173,7 +3178,7 @@ u32 EncodeDnsName(const char* name, u8* out, u32 cap)
 
 } // namespace
 
-bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt)
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, u64 owner, DnsQueryReceipt* out_receipt)
 {
     if (out_receipt == nullptr)
         return false;
@@ -3247,6 +3252,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, Dn
     g_dns_iface_index = iface_index;
     g_dns_binding_generation = operation.generation;
     g_dns_transaction = transaction;
+    g_dns_owner = owner;
     g_dns_resolver_ip = resolver_ip;
     g_dns_src_port = sport;
     g_dns_udp_binding = kInvalidUdpBindingReceipt;
@@ -3319,43 +3325,55 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, Dn
     state_flags = sync::SpinLockAcquire(g_dns_lock);
     const DnsStateSnapshot accepted = DnsStateReadLocked();
     const bool still_current =
-        accepted.transaction == transaction &&
+        accepted.transaction == transaction && accepted.owner == owner &&
         NetInterfaceBindingEqual(accepted.binding, NetInterfaceBinding{iface_index, operation.generation}) &&
         (accepted.pending || accepted.resolved);
     sync::SpinLockRelease(g_dns_lock, state_flags);
     if (!still_current)
         return false;
-    *out_receipt =
-        DnsQueryReceipt{.binding = NetInterfaceBinding{iface_index, operation.generation}, .transaction = transaction};
+    const NetInterfaceBinding receipt_binding{iface_index, operation.generation};
+    *out_receipt = DnsQueryReceipt{.binding = receipt_binding, .transaction = transaction, .owner = owner};
     return true;
+}
+
+bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, DnsQueryReceipt* out_receipt)
+{
+    return NetDnsQueryA(iface_index, resolver_ip, name, kDnsOwnerKernel, out_receipt);
 }
 
 bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name)
 {
     DnsQueryReceipt receipt = kInvalidDnsQueryReceipt;
-    return NetDnsQueryA(iface_index, resolver_ip, name, &receipt);
+    return NetDnsQueryA(iface_index, resolver_ip, name, kDnsOwnerKernel, &receipt);
 }
 
 DnsResult NetDnsResultRead(DnsQueryReceipt receipt)
 {
     if (!DnsQueryReceiptIsValid(receipt))
         return DnsResult{};
+    // Another transaction (or no transaction) now owns the single DNS record:
+    // this receipt's answer can never be published.
+    constexpr DnsResult kSuperseded{.resolved = false, .ip = {}, .superseded = true};
     sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
     const DnsStateSnapshot snapshot = DnsStateReadLocked();
     sync::SpinLockRelease(g_dns_lock, flags);
-    if (!snapshot.resolved || snapshot.transaction != receipt.transaction ||
-        !NetInterfaceBindingEqual(snapshot.binding, receipt.binding))
+    if (snapshot.transaction != receipt.transaction || !NetInterfaceBindingEqual(snapshot.binding, receipt.binding))
+        return kSuperseded;
+    // A receipt naming another principal is never answered, even for the
+    // current transaction.
+    if (snapshot.owner != receipt.owner || !snapshot.resolved)
         return DnsResult{};
     const InterfaceOperationGuard interface_guard(receipt.binding.iface_index, receipt.binding.generation);
     if (!interface_guard)
-        return DnsResult{};
+        return kSuperseded;
 
     flags = sync::SpinLockAcquire(g_dns_lock);
     const DnsStateSnapshot current = DnsStateReadLocked();
-    const DnsResult result = current.resolved && current.transaction == receipt.transaction &&
-                                     NetInterfaceBindingEqual(current.binding, receipt.binding)
-                                 ? DnsResult{.resolved = true, .ip = current.result_ip}
-                                 : DnsResult{};
+    DnsResult result{};
+    if (current.transaction != receipt.transaction || !NetInterfaceBindingEqual(current.binding, receipt.binding))
+        result = kSuperseded;
+    else if (current.resolved && current.owner == receipt.owner)
+        result = DnsResult{.resolved = true, .ip = current.result_ip, .superseded = false};
     sync::SpinLockRelease(g_dns_lock, flags);
     return result;
 }
@@ -3364,7 +3382,8 @@ DnsResult NetDnsResultRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dns_lock);
     const DnsStateSnapshot snapshot = DnsStateReadLocked();
-    const DnsQueryReceipt receipt{.binding = snapshot.binding, .transaction = snapshot.transaction};
+    const DnsQueryReceipt receipt{
+        .binding = snapshot.binding, .transaction = snapshot.transaction, .owner = snapshot.owner};
     sync::SpinLockRelease(g_dns_lock, flags);
     return NetDnsResultRead(receipt);
 }

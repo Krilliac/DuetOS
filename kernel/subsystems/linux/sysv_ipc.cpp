@@ -35,6 +35,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -576,7 +577,7 @@ i64 DoShmat(u64 shmid, u64 shmaddr, u64 shmflg)
     // attacker holding a SysV shm key can pass shmaddr =
     // 0xFFFFFFFF80000000 and drive AddressSpaceMapBorrowedRange past
     // its kUserMax PanicAs gate (kernel DoS via mm/address_space.cpp).
-    constexpr u64 kShmUserMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kShmUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (base >= kShmUserMaxExclusive)
         return -22; // -EINVAL
 

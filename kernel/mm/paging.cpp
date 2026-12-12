@@ -521,7 +521,8 @@ void PagingInit()
 
 bool IsUserAddressRange(u64 addr, u64 len)
 {
-    // Canonical low half ends at 0x00007FFF_FFFFFFFF on x86_64; compat-mode
+    // 64-bit user memory ends at mm::kUserVaMax (0x00007FFF_FFFFEFFF: the last
+    // canonical page is reserved, see uaccess_bounds.h); compat-mode
     // PE32 processes (user_is_pe32) are confined to the 32-bit range ending at
     // 0x00000000_FFFFFFFF so a 32-bit caller cannot supply a >4 GiB or
     // wrap-around pointer. Guarded with cpu::BspInstalled() because

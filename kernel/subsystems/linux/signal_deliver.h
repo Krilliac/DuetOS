@@ -26,6 +26,7 @@
  */
 
 #include "util/types.h"
+#include "mm/uaccess_bounds.h"
 
 #ifndef DUETOS_HOST_TEST
 #include "arch/x86_64/traps.h"
@@ -39,7 +40,7 @@ namespace duetos::subsystems::linux::internal
 // ([0x0000000000000000, 0x0000800000000000)). Anything at or above
 // kLinuxUserHalfLimit is either non-canonical (causing #GP(0) in ring 0
 // during iretq after swapgs) or kernel-half memory.
-inline constexpr u64 kLinuxUserHalfLimit = 0x0000800000000000ULL;
+inline constexpr u64 kLinuxUserHalfLimit = ::duetos::mm::kUserCanonicalTopExclusive;
 inline constexpr u64 kLinuxSaRestorerFlag = 0x04000000ULL;
 inline constexpr u64 kLinuxVmspliceMaxSegs = 1024ULL;
 inline constexpr u64 kLinuxVmspliceMaxBytes = 64ULL * 1024ULL;
@@ -343,6 +344,7 @@ inline constexpr void LinuxSiginfoApplyQueued(LinuxSiginfoT* out, i32 code, i32 
 
 // Synchronous fault codes (asm-generic/siginfo.h) raised by the kernel.
 inline constexpr u32 kLinuxSigbus = 7;
+inline constexpr u32 kLinuxSigsegv = 11;
 inline constexpr i32 kLinuxBusAdrerr = 2; // BUS_ADRERR: nonexistent physical address (file page past EOF)
 
 // Render one claimed queued instance into the user-visible siginfo. A

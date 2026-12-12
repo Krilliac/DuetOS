@@ -12,18 +12,52 @@ namespace
 {
 
 using duetos::u64;
+using duetos::mm::IsCanonicalUserReturnRip;
 using duetos::mm::IsUserAddressRangeForLimit;
 using duetos::mm::IsUserAddressRangeForMode;
-using duetos::mm::kCanonicalUserMax;
 using duetos::mm::kPe32UserMax;
+using duetos::mm::kUserCanonicalMax;
+using duetos::mm::kUserCanonicalTopExclusive;
+using duetos::mm::kUserVaLastPage;
+using duetos::mm::kUserVaMax;
+using duetos::mm::kUserVaTopExclusive;
 using duetos::mm::UserMaxAddressForMode;
 
 void TestModeLimits()
 {
     EXPECT_EQ(kPe32UserMax, 0x00000000FFFFFFFFULL);
-    EXPECT_EQ(kCanonicalUserMax, 0x00007FFFFFFFFFFFULL);
     EXPECT_EQ(UserMaxAddressForMode(true), kPe32UserMax);
-    EXPECT_EQ(UserMaxAddressForMode(false), kCanonicalUserMax);
+    EXPECT_EQ(UserMaxAddressForMode(false), kUserVaMax);
+}
+
+// S1: the last canonical page (0x7FFFFFFFF000..0x7FFFFFFFFFFF) is never user
+// memory, as Linux keeps TASK_SIZE_MAX = 2^47 - PAGE_SIZE. A `syscall` at
+// 0x7FFFFFFFFFFE would otherwise return to RIP 0x800000000000, and iretq
+// faults at CPL0 on a non-canonical RIP.
+void TestTopUserPageIsReserved()
+{
+    EXPECT_EQ(kUserCanonicalTopExclusive, 0x0000800000000000ULL);
+    EXPECT_EQ(kUserCanonicalMax, 0x00007FFFFFFFFFFFULL);
+    EXPECT_EQ(kUserVaTopExclusive, 0x00007FFFFFFFF000ULL);
+    EXPECT_EQ(kUserVaMax, 0x00007FFFFFFFEFFFULL);
+    EXPECT_EQ(kUserVaLastPage, 0x00007FFFFFFFE000ULL);
+
+    // mmap(MAP_FIXED) / VirtualAlloc of the top page is refused...
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFF000ULL, 0x1000, false));
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFF000ULL, 1, false));
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFFFFEULL, 2, false));
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFE000ULL, 0x2000, false));
+    // ...while the page below it stays fully usable.
+    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFE000ULL, 0x1000, false));
+    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFEFFFULL, 1, false));
+
+    // Return-stub predicate: bits 63..47 clear.
+    EXPECT_TRUE(IsCanonicalUserReturnRip(0));
+    EXPECT_TRUE(IsCanonicalUserReturnRip(0x00007FFFFFFFF000ULL)); // fall-through from the last usable page
+    EXPECT_TRUE(IsCanonicalUserReturnRip(0x00007FFFFFFFFFFFULL));
+    EXPECT_FALSE(IsCanonicalUserReturnRip(0x0000800000000000ULL)); // RCX after syscall at 0x7FFFFFFFFFFE
+    EXPECT_FALSE(IsCanonicalUserReturnRip(0xFFFF800000000000ULL));
+    EXPECT_FALSE(IsCanonicalUserReturnRip(0xFFFFFFFFFFFFFFFFULL));
 }
 
 void TestPe32ValidRanges()
@@ -59,14 +93,15 @@ void TestPe32RejectsAbove4GiBAndBoundaryCrossing()
 
 void Test64BitPreservesHighUserPointersAndRejectsNonCanonical()
 {
-    // 64-bit native process retains full 47-bit low-half canonical range.
+    // 64-bit native process keeps the 47-bit low half minus the reserved top page.
     EXPECT_TRUE(IsUserAddressRangeForMode(0x0000004000000000ULL, 4096, false));
-    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFFFFFULL, 1, false));
-    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFF000ULL, 0x1000, false));
+    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFEFFFULL, 1, false));
+    EXPECT_TRUE(IsUserAddressRangeForMode(0x00007FFFFFFFE000ULL, 0x1000, false));
     EXPECT_TRUE(IsUserAddressRangeForMode(0x0000000100000000ULL, 4096, false));
 
     // Rejects canonical-hole, boundary crossing, wraparound, and kernel-half pointers.
-    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFFFFFULL, 2, false));
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFEFFFULL, 2, false));
+    EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFFFFFULL, 1, false));
     EXPECT_FALSE(IsUserAddressRangeForMode(0x00007FFFFFFFF000ULL, 0x2000, false));
     EXPECT_FALSE(IsUserAddressRangeForMode(0x0000800000000000ULL, 1, false));
     EXPECT_FALSE(IsUserAddressRangeForMode(0xFFFF800000000000ULL, 8, false));
@@ -104,6 +139,7 @@ void TestPe32CompatContextValidationPatterns()
 int main()
 {
     TestModeLimits();
+    TestTopUserPageIsReserved();
     TestPe32ValidRanges();
     TestPe32RejectsAbove4GiBAndBoundaryCrossing();
     Test64BitPreservesHighUserPointersAndRejectsNonCanonical();

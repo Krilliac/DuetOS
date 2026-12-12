@@ -18,6 +18,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "sched/sched.h"
 #include "subsystems/win32/thunks.h"
 #include "util/nospec.h"
@@ -204,7 +205,7 @@ constexpr u64 kTebOffTlsPtr = 0x58;
 // SEH guard commit (`guard_taken`).
 constexpr u64 kThreadStackInitialCommitBytes = core::kUserStackCommitMinPages * mm::kPageSize;
 
-constexpr u64 kUserMaxExclusive = 0x0000800000000000ULL;
+constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
 
 bool UserRangeIsValid(u64 user_va, u64 len)
 {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "mm/uaccess_bounds.h"
 
 // Forward-declare mm::AddressSpace — ElfLoad takes one without
 // pulling address_space.h into every consumer of this header.
@@ -197,7 +198,7 @@ inline bool ElfReadInterp(const u8* file, u64 file_len, char* out_path, u64 out_
 /// Returns 0 if the program headers are not mapped into memory.
 inline u64 ElfComputePhdrVa(const u8* file, u64 file_len, u64 load_bias)
 {
-    constexpr u64 kUserTopExclusive = 0x0000'8000'0000'0000ULL;
+    constexpr u64 kUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (file == nullptr || file_len < 64)
         return 0;
     const u64 e_phoff = detail::ElfHeaderLeU64(file + 32);

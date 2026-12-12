@@ -678,6 +678,65 @@ void TestFl03VirtioBlkBudgetAndExpiryRecovery()
     BootSafetyPolicyInit("");
 }
 
+// Under QEMU/TCG on a loaded host a virtio-blk write can complete later than
+// the 6 s emulator budget; the boot self-test then failed sub-check 3 and the
+// abandoned request left the caller's buffer in a live descriptor. The wait
+// policy must keep waiting past the soft budget (reporting it once), fail only
+// at the hard ceiling, and route every failure through a device quiesce so the
+// caller's buffer is never handed back while the device can still DMA into it.
+void TestVirtioBlkSlowCompletionPolicy()
+{
+    using A = VirtioBlkWaitAction;
+    const u64 soft_emu = VirtioBlkEffectiveBudgetTicks(/*is_emulator=*/true);
+    const u64 hard_emu = VirtioBlkHardBudgetTicks(/*is_emulator=*/true);
+    const u64 soft_hw = VirtioBlkEffectiveBudgetTicks(/*is_emulator=*/false);
+    const u64 hard_hw = VirtioBlkHardBudgetTicks(/*is_emulator=*/false);
+    EXPECT_TRUE(hard_emu > soft_emu);
+    EXPECT_TRUE(hard_hw > soft_hw);
+    // The self-test join must outlast one request's hard ceiling, or it
+    // declares a lane wedged while that lane is still legitimately waiting.
+    EXPECT_TRUE(VirtioBlkSelfTestJoinTicks(/*is_emulator=*/true) > hard_emu);
+    EXPECT_TRUE(VirtioBlkSelfTestJoinTicks(/*is_emulator=*/false) > hard_hw);
+
+    // Replay the observed failure: the device completes a write 8 s (800
+    // ticks) after submission, past the 600-tick emulator budget.
+    constexpr u64 kLandsAt = 800;
+    bool reported = false;
+    bool completed = false;
+    bool failed = false;
+    u32 reports = 0;
+    for (u64 t = 0; t <= hard_emu && !completed && !failed; t += 2)
+    {
+        const A action = VirtioBlkDecideWait(t >= kLandsAt, /*device_usable=*/true, t, reported, true);
+        if (action == A::Complete)
+            completed = true;
+        else if (action == A::FailQuiesce)
+            failed = true;
+        else if (action == A::ReportSlow)
+        {
+            reported = true;
+            ++reports;
+        }
+    }
+    EXPECT_TRUE(completed);
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(reports, 1u);
+
+    // A device that never completes fails at the hard ceiling, not before.
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, soft_emu, false, true) == A::ReportSlow);
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, soft_emu, true, true) == A::KeepWaiting);
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, hard_emu - 1, true, true) == A::KeepWaiting);
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, hard_emu, true, true) == A::FailQuiesce);
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, soft_hw - 1, false, false) == A::KeepWaiting);
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, soft_hw, false, false) == A::ReportSlow);
+    EXPECT_TRUE(VirtioBlkDecideWait(false, true, hard_hw, true, false) == A::FailQuiesce);
+
+    // A device that vanished or was quiesced by another waiter fails now,
+    // still through the quiesce step; a landed completion always wins.
+    EXPECT_TRUE(VirtioBlkDecideWait(false, /*device_usable=*/false, 0, false, true) == A::FailQuiesce);
+    EXPECT_TRUE(VirtioBlkDecideWait(true, /*device_usable=*/false, hard_emu * 2, true, true) == A::Complete);
+}
+
 // ===========================================================================
 // 3. `userland/shell/shell.c` PTY Arg/Env Parsing & Default Console Boot
 // ===========================================================================
@@ -1214,6 +1273,7 @@ int main()
 {
     TestFl05LinuxCgroupWriteKernel();
     TestFl03VirtioBlkBudgetAndExpiryRecovery();
+    TestVirtioBlkSlowCompletionPolicy();
     TestUsershellPtyArgParsingAndConsoleDefault();
     TestTerminalUsershellAttachResizeNoDoubleEchoAndDetach();
     return duetos_host_test::finish_main("shell_pty_fl03_fl05_wave23");

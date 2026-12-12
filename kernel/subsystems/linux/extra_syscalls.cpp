@@ -211,6 +211,20 @@ i32 MemfdAlloc(const char* name, u64 page_count)
     return slot_idx;
 }
 
+// Backing pages for a memfd of `size` bytes (at least one). The size cap is
+// checked BEFORE rounding up: `(size + kPage - 1) / kPage` wraps for sizes
+// within a page of 2^64, which used to yield 0 pages and let MemfdResize
+// record a near-2^64 size_bytes over a one-page frame vector.
+bool MemfdPagesForSize(u64 size, u32* out_pages)
+{
+    constexpr u64 kMemfdMaxBytes = static_cast<u64>(kMemfdMaxPages) * kPage;
+    if (out_pages == nullptr || size > kMemfdMaxBytes)
+        return false;
+    const u64 pages = (size == 0) ? 1ull : ((size + kPage - 1) / kPage);
+    *out_pages = static_cast<u32>(pages);
+    return true;
+}
+
 } // namespace
 
 void MemfdRetain(u32 idx)
@@ -289,10 +303,9 @@ bool MemfdResize(u32 idx, u64 new_size)
     MemfdReapExitedOwners();
     if (idx >= kMemfdPoolCap)
         return false;
-    const u64 needed_pages_u64 = (new_size == 0) ? 1ull : ((new_size + kPage - 1) / kPage);
-    if (needed_pages_u64 > kMemfdMaxPages)
+    u32 needed_pages = 0;
+    if (!MemfdPagesForSize(new_size, &needed_pages))
         return false;
-    const u32 needed_pages = static_cast<u32>(needed_pages_u64);
 
     u32 old_pages = 0;
     {

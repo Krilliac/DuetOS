@@ -51,6 +51,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "security/guard.h"
 #include "subsystems/win32/proc_env.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
@@ -513,7 +514,7 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
     if (!loader::ImageRangeInBounds(virt_addr, in_mem, image_size))
         return false;
 
-    constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+    constexpr u64 kPeUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     if ((image_base & kPageMask) != 0 || image_base >= kPeUserTopExclusive ||
         u64(virt_addr) > kPeUserTopExclusive - image_base)
         return false;
@@ -633,7 +634,7 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
                 LoaderUnwindGuard& guard)
 {
     using namespace duetos::mm;
-    constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+    constexpr u64 kPeUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (sizeof_headers == 0)
         return true;
     if ((image_base & kPageMask) != 0 || image_base >= kPeUserTopExclusive ||
@@ -915,7 +916,7 @@ void StagedMissAppend(u64 slot_va, const char* name)
 // setup avoid raw frame snapshots.
 bool ReadUserSpan(duetos::mm::AddressSpace* as, u64 va, void* dst, u64 len)
 {
-    constexpr u64 kUserTop = 0x0000800000000000ULL;
+    constexpr u64 kUserTop = ::duetos::mm::kUserVaTopExclusive;
     if (len == 0)
         return true;
     if (as == nullptr || dst == nullptr || va >= kUserTop || len > kUserTop - va)
@@ -937,7 +938,7 @@ bool ReadUserSpan(duetos::mm::AddressSpace* as, u64 va, void* dst, u64 len)
 
 bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 len)
 {
-    constexpr u64 kUserTop = 0x0000800000000000ULL;
+    constexpr u64 kUserTop = ::duetos::mm::kUserVaTopExclusive;
     if (len == 0)
         return true;
     if (as == nullptr || src == nullptr || va >= kUserTop || len > kUserTop - va)
@@ -965,7 +966,7 @@ bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 le
 bool ParseMappedTlsDirectory(const u8* file, u64 file_len, const PeHeaders& h, u64 mod_base, u64 mod_size,
                              duetos::mm::AddressSpace* as, bool* out_present, TlsModuleDesc* out_desc)
 {
-    const u64 kUserTop = h.is_pe32 ? 0x100000000ULL : 0x0000800000000000ULL;
+    const u64 kUserTop = h.is_pe32 ? 0x100000000ULL : ::duetos::mm::kUserVaTopExclusive;
     *out_present = false;
     *out_desc = TlsModuleDesc{};
 
@@ -3294,7 +3295,7 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
     u32 active_secs = 0;
     u64 max_copy_end = 0;
 
-    constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+    constexpr u64 kPeUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     for (u16 idx = 0; idx < h.section_count; ++idx)
     {
         const u64 sec_off = u64(h.section_base) + u64(idx) * kSectionHeaderSize;
@@ -4332,7 +4333,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     // Re-validate page alignment, overflow, and page-rounded upper bound so
     // we never reach AddressSpaceMapUserPage with a kernel-half VA.
     {
-        constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+        constexpr u64 kPeUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
         if ((preferred_base & kPageMask) != 0 || (aslr_delta & kPageMask) != 0 ||
             preferred_base >= kPeUserTopExclusive || aslr_delta >= kPeUserTopExclusive - preferred_base)
         {

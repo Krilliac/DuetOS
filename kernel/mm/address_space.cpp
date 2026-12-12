@@ -41,6 +41,7 @@
 #include "mm/page.h"
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
+#include "mm/uaccess_bounds.h"
 #include "util/string.h"
 
 namespace duetos::mm
@@ -770,8 +771,7 @@ void ReleaseRetiredRangeTables(RetiredPageTableRange& range)
 // first and returns these frames to the allocator afterward.
 RetiredPageTables PruneEmptyTablePathLocked(AddressSpace* as, u64 virt)
 {
-    KASSERT_WITH_VALUE(virt <= 0x00007FFFFFFFFFFFULL, "mm/as", "attempted to prune outside the canonical user half",
-                       virt);
+    KASSERT_WITH_VALUE(virt <= kUserCanonicalMax, "mm/as", "attempted to prune outside the canonical user half", virt);
     RetiredPageTables retired{};
     const u64 i4 = IndexPml4(virt);
     const u64 i3 = IndexPdpt(virt);
@@ -864,8 +864,7 @@ constexpr u16 kNoReservation = u16(-1);
 
 bool UserReservationRangeValid(u64 lo, u64 hi)
 {
-    constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
-    if (lo >= hi || hi > kUserTopExclusive || ((lo | hi) & (kPageSize - 1)) != 0)
+    if (lo >= hi || hi > kUserVaTopExclusive || ((lo | hi) & (kPageSize - 1)) != 0)
     {
         return false;
     }
@@ -904,12 +903,11 @@ bool RangeOverlapsReservation(const AddressSpace* as, u64 lo, u64 hi)
 
 bool WriteLeaseRangeValid(u64 lo, u64 len, u64* hi_out)
 {
-    constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
     if (hi_out != nullptr)
     {
         *hi_out = 0;
     }
-    if (len == 0 || lo >= kUserTopExclusive || len > kUserTopExclusive - lo)
+    if (len == 0 || lo >= kUserVaTopExclusive || len > kUserVaTopExclusive - lo)
     {
         return false;
     }
@@ -1395,10 +1393,19 @@ bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64
     // shared kernel tables (corrupting every other AS's view of the
     // kernel) or hit the panic in the boot direct map. Refusing here
     // turns "obvious bug" into a named one.
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (virt > kUserMax)
+    if (virt > kUserCanonicalMax)
     {
         PanicAs("AddressSpaceMapUserPage: virt outside canonical low half", virt);
+    }
+    // The last canonical page is never mappable (uaccess_bounds.h): an
+    // instruction ending at 2^47 leaves a non-canonical return RIP. This is
+    // the single chokepoint every user mapping funnels through, so refuse
+    // (not panic) -- a caller that skipped its own bound check must fail the
+    // request, not hand ring 3 a kernel-crash primitive or a panic.
+    if (virt > kUserVaMax)
+    {
+        KLOG_WARN_V("mm/as", "MapUserPage: refusing the reserved top user page", virt);
+        return false;
     }
     if ((flags & kPageUser) == 0)
     {
@@ -1728,8 +1735,7 @@ bool UnmapOwnedUserPageInternal(AddressSpace* as, u64 virt, PhysAddr expected_fr
     {
         PanicAs("AddressSpaceUnmapUserPage: unaligned virt", virt);
     }
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (virt > kUserMax)
+    if (virt > kUserCanonicalMax)
     {
         PanicAs("AddressSpaceUnmapUserPage: virt outside canonical low half", virt);
     }
@@ -1880,11 +1886,15 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
     {
         return false;
     }
-    constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+    constexpr u64 kCanonicalLastPage = kUserCanonicalTopExclusive - kPageSize;
     const u64 last_page_offset = (count - 1) * kPageSize;
-    if (virt > kUserLastPage || last_page_offset > kUserLastPage - virt)
+    if (virt > kCanonicalLastPage || last_page_offset > kCanonicalLastPage - virt)
     {
         PanicAs("AddressSpaceMapBorrowedRange: range outside canonical low half", virt);
+    }
+    if (virt > kUserVaLastPage || last_page_offset > kUserVaLastPage - virt)
+    {
+        return false; // the reserved top user page is never mappable
     }
     if ((flags & kPageUser) == 0)
     {
@@ -1981,8 +1991,7 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
 {
     UserPageFutexInfo out{};
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (as == nullptr || user_va > kUserMax)
+    if (as == nullptr || user_va > kUserVaMax)
         return out;
     const u64 page_va = user_va & ~(kPageSize - 1);
     sync::SpinLockGuard guard(as->regions_lock);
@@ -2028,7 +2037,7 @@ PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va)
 namespace
 {
 
-constexpr u64 kUserVaEnd = 0x0000800000000000ULL;
+constexpr u64 kUserVaEnd = kUserVaTopExclusive;
 constexpr u16 kNoFileVma = 0xFFFF;
 
 bool UserPageRangeValid(u64 lo, u64 hi)
@@ -3231,8 +3240,7 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
         return false;
     if ((virt & 0xFFF) != 0)
         PanicAs("AddressSpaceProtectUserPage: unaligned virt", virt);
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (virt > kUserMax)
+    if (virt > kUserCanonicalMax)
         PanicAs("AddressSpaceProtectUserPage: virt outside canonical low half", virt);
     if ((new_flags & kPageUser) == 0)
         PanicAs("AddressSpaceProtectUserPage: flags missing kPageUser", new_flags);
@@ -3316,8 +3324,7 @@ bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt)
 {
     if (as == nullptr || (virt & 0xFFF) != 0)
         return false;
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (virt > kUserMax)
+    if (virt > kUserVaMax)
         return false;
 
     AddressSpaceMutationGuard mutation(*as);
@@ -3361,8 +3368,7 @@ bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec)
 {
     if (as == nullptr || (virt & 0xFFF) != 0)
         return false;
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (virt > kUserMax)
+    if (virt > kUserVaMax)
         return false;
 
     AddressSpaceMutationGuard mutation(*as);
@@ -3417,9 +3423,9 @@ bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_fra
     {
         return false;
     }
-    constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+    constexpr u64 kCanonicalLastPage = kUserCanonicalTopExclusive - kPageSize;
     const u64 last_page_offset = (count - 1) * kPageSize;
-    if (virt > kUserLastPage || last_page_offset > kUserLastPage - virt)
+    if (virt > kCanonicalLastPage || last_page_offset > kCanonicalLastPage - virt)
     {
         PanicAs("AddressSpaceUnmapBorrowedRange: range outside canonical low half", virt);
     }
@@ -3572,8 +3578,8 @@ AddressSpaceRegionCopyStatus AddressSpaceCopyUserRegionPageByIndex(AddressSpace*
             return AddressSpaceRegionCopyStatus::EndOfTable;
         }
         const AddressSpaceUserRegion& region = as->regions[index];
-        constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
-        if ((region.vaddr & (kPageSize - 1)) != 0 || region.vaddr > kUserLastPage || region.frame == kNullFrame ||
+        constexpr u64 kCanonicalLastPage = kUserCanonicalTopExclusive - kPageSize;
+        if ((region.vaddr & (kPageSize - 1)) != 0 || region.vaddr > kCanonicalLastPage || region.frame == kNullFrame ||
             (region.frame & (kPageSize - 1)) != 0)
         {
             return AddressSpaceRegionCopyStatus::CorruptLedger;
@@ -3629,12 +3635,12 @@ bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace* as, AddressSpa
         return true;
     }
 
-    constexpr u64 kUserLastPage = 0x00007FFFFFFFF000ULL;
+    constexpr u64 kCanonicalLastPage = kUserCanonicalTopExclusive - kPageSize;
     summary.min_vaddr = ~u64{0};
     for (u16 index = 0; index < count; ++index)
     {
         const u64 vaddr = as->regions[index].vaddr;
-        if ((vaddr & (kPageSize - 1)) != 0 || vaddr > kUserLastPage)
+        if ((vaddr & (kPageSize - 1)) != 0 || vaddr > kCanonicalLastPage)
         {
             return false;
         }
@@ -3708,9 +3714,8 @@ bool CopyUserMemoryTransaction(AddressSpace* as, u64 user_va, void* kernel_buffe
     {
         return true;
     }
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
     const u64 page_offset = user_va & (kPageSize - 1);
-    if (as == nullptr || kernel_buffer == nullptr || user_va > kUserMax || len > (kPageSize - page_offset))
+    if (as == nullptr || kernel_buffer == nullptr || user_va > kUserVaMax || len > (kPageSize - page_offset))
     {
         return false;
     }
@@ -4734,6 +4739,37 @@ void AddressSpaceSelfTest()
             PanicAs("self-test: COW page unmap failed", kCowVa);
         }
         arch::SerialWrite("[mm/as] COW fork self-test OK\n");
+    }
+
+    // User VA ceiling (mm/uaccess_bounds.h): the last canonical page is never
+    // mappable, so no user instruction can end at 2^47 and hand iretq a
+    // non-canonical return RIP. The mapping chokepoint refuses it without
+    // panicking, and the page just below it stays mappable.
+    {
+        auto ceiling_r = AllocateFrame();
+        if (!ceiling_r)
+        {
+            PanicAs("self-test: AllocateFrame failed for user-VA ceiling check", kUserVaLastPage);
+        }
+        const PhysAddr ceiling_frame = ceiling_r.value();
+        if (AddressSpaceMapUserPage(a, kUserVaTopExclusive, ceiling_frame, kPagePresent | kPageUser))
+        {
+            PanicAs("self-test: reserved top user page was mappable", kUserVaTopExclusive);
+        }
+        if ((AddressSpaceProbePteRaw(a, kUserVaTopExclusive) & kPagePresent) != 0)
+        {
+            PanicAs("self-test: refused top-page map left a present PTE", kUserVaTopExclusive);
+        }
+        if (!AddressSpaceMapUserPage(a, kUserVaLastPage, ceiling_frame, kPagePresent | kPageUser | kPageNoExecute))
+        {
+            FreeFrame(ceiling_frame);
+            PanicAs("self-test: last user page below the ceiling was refused", kUserVaLastPage);
+        }
+        if (!AddressSpaceUnmapUserPage(a, kUserVaLastPage))
+        {
+            PanicAs("self-test: last user page unmap failed", kUserVaLastPage);
+        }
+        arch::SerialWrite("[mm/as] user-va-ceiling self-test OK\n");
     }
 
     AddressSpaceRelease(a);

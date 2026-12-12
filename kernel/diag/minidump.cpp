@@ -742,6 +742,35 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
 namespace
 {
 constinit u64 g_last_dump_bytes = 0;
+
+// Set while one CPU builds g_buf (and the scratch buffers) and persists it.
+// Two CPUs crashing in ring 3 at once would otherwise rebuild g_buf while the
+// first dump is still being written to disk.
+constinit bool g_emit_busy = false;
+
+// Claim g_buf for one dump. Returns false (skip this dump) when another dump
+// is in progress, except during a real kernel panic: the panic CPU has
+// NMI-halted the others (or is itself the CPU whose dump faulted), so it takes
+// g_buf over. *owner tells the caller whether MinidumpEmitRelease must clear
+// the claim. Lock-free: callable in trap context with IF=0.
+bool MinidumpEmitClaim(bool* owner)
+{
+    *owner = !__atomic_exchange_n(&g_emit_busy, true, __ATOMIC_ACQ_REL);
+    if (*owner || arch::PanicInProgress())
+    {
+        return true;
+    }
+    arch::SerialWrite("[minidump] another dump is in progress; this dump skipped\n");
+    return false;
+}
+
+void MinidumpEmitRelease(bool owner)
+{
+    if (owner)
+    {
+        __atomic_store_n(&g_emit_busy, false, __ATOMIC_RELEASE);
+    }
+}
 } // namespace
 
 // Persist the freshly-built minidump bytes to the reserved
@@ -810,6 +839,11 @@ void PersistToDisk(u64 bytes)
 
 void EmitMinidump(u64 rip, u64 rsp, u64 rbp, u32 exception_code)
 {
+    bool owner = false;
+    if (!MinidumpEmitClaim(&owner))
+    {
+        return;
+    }
     const ContextRegs regs = RegsFromSoftPanic(rip, rsp, rbp);
     const u64 bytes = BuildMinidumpInto(regs, exception_code);
     g_last_dump_bytes = bytes;
@@ -819,6 +853,7 @@ void EmitMinidump(u64 rip, u64 rsp, u64 rbp, u32 exception_code)
     debugcon::Write(g_buf, bytes);
     PersistToDisk(bytes);
     arch::SerialWrite("[minidump] done\n");
+    MinidumpEmitRelease(owner);
 }
 
 void EmitMinidumpFromTrapFrame(const arch::TrapFrame* frame, u32 exception_code)
@@ -832,6 +867,11 @@ void EmitMinidumpFromTrapFrame(const arch::TrapFrame* frame, u32 exception_code)
                      exception_code);
         return;
     }
+    bool owner = false;
+    if (!MinidumpEmitClaim(&owner))
+    {
+        return;
+    }
     const ContextRegs regs = RegsFromTrapFrame(frame);
     const u64 bytes = BuildMinidumpInto(regs, exception_code);
     g_last_dump_bytes = bytes;
@@ -841,6 +881,7 @@ void EmitMinidumpFromTrapFrame(const arch::TrapFrame* frame, u32 exception_code)
     debugcon::Write(g_buf, bytes);
     PersistToDisk(bytes);
     arch::SerialWrite("[minidump] done\n");
+    MinidumpEmitRelease(owner);
 }
 
 bool AccessLastMinidump(const u8** out_bytes, u64* out_len)
@@ -942,6 +983,13 @@ void DiskPersistSelfTest()
         arch::SerialWrite("[minidump] disk-persist self-test SKIP (no DuetOS crash-dump reservation)\n");
         return;
     }
+    // g_buf and the panic writers are shared with a concurrent crash dump.
+    bool owner = false;
+    if (!MinidumpEmitClaim(&owner))
+    {
+        arch::SerialWrite("[minidump] disk-persist self-test SKIP (crash dump in progress)\n");
+        return;
+    }
     ContextRegs synth{};
     synth.rip = 0xFFFFFFFF80100000ULL;
     synth.rsp = 0xFFFFFFFFE0001000ULL;
@@ -993,6 +1041,7 @@ void DiskPersistSelfTest()
     g_last_dump_bytes = 0;
     Cursor c;
     c.Reset();
+    MinidumpEmitRelease(owner);
 }
 
 } // namespace duetos::diag::minidump

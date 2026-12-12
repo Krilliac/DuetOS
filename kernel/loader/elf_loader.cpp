@@ -11,6 +11,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "security/guard.h"
 #include "log/klog.h"
 
@@ -180,7 +181,7 @@ namespace
 // p_memsz driving a multi-megabyte unwind-tracker KMalloc before the
 // mapping walk ever runs.
 constexpr u64 kMaxSegmentSpanBytes = 256ULL * 1024 * 1024;
-constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
+constexpr u64 kUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
 constexpr u64 kMaxStackPages = 512; // 2 MiB hard cap
 
 // Allocation-ladder unwind for ElfLoad. PT_LOAD segments and the

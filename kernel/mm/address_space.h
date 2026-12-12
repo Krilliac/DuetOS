@@ -433,9 +433,11 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget);
 ///
 /// Panics on malformed arguments (virt in kernel half or unaligned, an
 /// unaligned frame, missing kPageUser, W^X violation, or kPageGlobal).
-/// Returns false for an already-mapped VA or recoverable resource refusal
-/// (frame-budget exhaustion, region-table growth OOM, or page-table-walker
-/// OOM); on false, ownership of `frame` remains with the caller.
+/// Returns false for an already-mapped VA, for the reserved top user page
+/// (`virt > kUserVaMax`, see mm/uaccess_bounds.h), or recoverable resource
+/// refusal (frame-budget exhaustion, region-table growth OOM, or
+/// page-table-walker OOM); on false, ownership of `frame` remains with the
+/// caller.
 ///
 /// IMPORTANT: this writes into `as`'s PML4 directly via the direct-
 /// map alias — `as` does NOT need to be the active AS. That's how

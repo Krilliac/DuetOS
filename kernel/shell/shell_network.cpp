@@ -489,7 +489,8 @@ void CmdNslookup(u32 argc, char** argv)
     }
     if (argc < 3)
         resolver = config.dns;
-    if (!duetos::net::NetDnsQueryA(iface_index, resolver, argv[1]))
+    duetos::net::DnsQueryReceipt receipt = duetos::net::kInvalidDnsQueryReceipt;
+    if (!duetos::net::NetDnsQueryA(iface_index, resolver, argv[1], &receipt))
     {
         ConsoleWriteln("NSLOOKUP: send failed (ARP miss, name too long, or no iface)");
         return;
@@ -497,7 +498,12 @@ void CmdNslookup(u32 argc, char** argv)
     for (u32 i = 0; i < 200; ++i) // wait up to ~2 seconds
     {
         duetos::sched::SchedSleepTicks(1);
-        const auto r = duetos::net::NetDnsResultRead();
+        const auto r = duetos::net::NetDnsResultRead(receipt);
+        if (r.superseded)
+        {
+            ConsoleWriteln("NSLOOKUP: query superseded by another lookup; retry");
+            return;
+        }
         if (r.resolved)
         {
             ConsoleWrite("NSLOOKUP: ");
@@ -1554,7 +1560,8 @@ void CmdNet(u32 argc, char** argv)
         ConsoleWriteln("");
 
         ConsoleWrite("NET TEST: dns ... ");
-        if (Ipv4IsZero(config.dns) || !duetos::net::NetDnsQueryA(iface_index, config.dns, "example.com"))
+        duetos::net::DnsQueryReceipt dns_receipt = duetos::net::kInvalidDnsQueryReceipt;
+        if (Ipv4IsZero(config.dns) || !duetos::net::NetDnsQueryA(iface_index, config.dns, "example.com", &dns_receipt))
         {
             ConsoleWriteln("FAIL (send rejected)");
             return;
@@ -1563,8 +1570,8 @@ void CmdNet(u32 argc, char** argv)
         for (u32 i = 0; i < 300; ++i)
         {
             duetos::sched::SchedSleepTicks(1);
-            dr = duetos::net::NetDnsResultRead();
-            if (dr.resolved)
+            dr = duetos::net::NetDnsResultRead(dns_receipt);
+            if (dr.resolved || dr.superseded)
                 break;
         }
         if (!dr.resolved)

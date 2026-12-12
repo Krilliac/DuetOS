@@ -176,11 +176,14 @@ i64 TryFtruncateMemfd(core::Process* p, u32 fd, u64 length)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, fd, 14, &acquired))
         return 1;
+    // The acquired fd's KFile reference keeps its memfd reference — and so
+    // the pool slot — alive. Hold it across the resize: releasing it first
+    // let a concurrent final close free the slot and a new memfd_create
+    // reuse it, so the stale index resized another owner's memfd.
     const u32 memfd_idx = acquired.snapshot.first_cluster;
+    const bool resized = MemfdResize(memfd_idx, length);
     core::LinuxFdAcquiredRelease(&acquired);
-    if (!MemfdResize(memfd_idx, length))
-        return kEINVAL;
-    return 0;
+    return resized ? 0 : kEINVAL;
 }
 
 i64 UnlinkCanonical(core::Process* p, const char* canon)

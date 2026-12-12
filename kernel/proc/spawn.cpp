@@ -46,6 +46,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "mm/vdso_vvar.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -632,7 +633,7 @@ u64 ComputeLinuxBrkBase(const ElfLoadResult& r)
 {
     constexpr u64 kDefaultStaticBrkBase = 0x0000'0000'1000'0000ULL; // 256 MiB
     constexpr u64 kBrkAlign = 0x0000'0000'0010'0000ULL;             // 1 MiB
-    constexpr u64 kUserTopExclusive = 0x0000'8000'0000'0000ULL;
+    constexpr u64 kUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
     u64 brk = kDefaultStaticBrkBase;
     if (r.max_vaddr_end != 0 && r.max_vaddr_end < kUserTopExclusive - kBrkAlign)
     {

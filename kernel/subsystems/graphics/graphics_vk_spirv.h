@@ -450,12 +450,8 @@ struct QuadFragmentOutputs
 bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInputs inputs[4],
                          QuadFragmentOutputs outputs[4]);
 
-/// Did the most recent ExecuteEntryPoint invocation hit OpKill?
-/// The shader rasterizer's per-pixel fragment loop reads this
-/// immediately after the FS runs to decide whether to skip the
-/// pixel write. Sticky across the entire ExecuteEntryPoint call;
-/// reset to false at the top of each new call.
-bool ExecuteEntryPointWasKilled();
+/// OpKill is reported per call through ExecuteEntryPointReportKill()
+/// (graphics_vk_internal.h); there is no global "last call was killed" flag.
 
 // Public SPIR-V BuiltIn enum values that the interpreter
 // recognises and the rasterizer hook needs to reference.

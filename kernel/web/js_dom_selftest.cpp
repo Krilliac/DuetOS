@@ -614,6 +614,41 @@ void JsDomSelfTest()
         run(JsDomContextLiveCount() == 0u && JsDomContextActive() == nullptr);
     }
 
+    // 35. Host-object kind checks (D-S1): page JS hands a DOM native the
+    // wrong kind of host object as `this` through .call. Each call must
+    // throw a catchable TypeError instead of reinterpreting the payload
+    // (an event's EventState as an element's NodeBind, and the reverse),
+    // and the document must be unchanged afterwards.
+    {
+        const char* prelude = "var f=null; var b=document.body;"
+                              "b.addEventListener('click', function(e){ f=e; });"
+                              "b.click(); var r='none';";
+        const char* probes[] = {
+            "try { b.appendChild.call(f, document.getElementById('box')); } catch (x) { r=x.name; }",
+            "try { f.stopPropagation.call(b); } catch (x) { r=x.name; }",
+            "try { b.getAttribute.call({}, 'id'); } catch (x) { r=x.name; }",
+            "try { document.getElementById.call(b, 'box'); } catch (x) { r=x.name; }",
+        };
+        for (const char* probe : probes)
+        {
+            char script[512];
+            u32 o = 0;
+            for (const char* s = prelude; *s && o + 1 < sizeof(script); ++s)
+                script[o++] = *s;
+            for (const char* s = probe; *s && o + 1 < sizeof(script); ++s)
+                script[o++] = *s;
+            const char* tail = " console.log(r);";
+            for (const char* s = tail; *s && o + 1 < sizeof(script); ++s)
+                script[o++] = *s;
+            script[o] = 0;
+            run(RunExpectConsole(doc, dom, script, "TypeError\n"));
+        }
+        // The probes changed nothing: #box is still in place under <body>.
+        Node* box = FindElementById(doc, "box");
+        run(box != nullptr && box->parent != nullptr && box->parent->tag != nullptr &&
+            duetos::core::StrEqual(box->parent->tag, "body"));
+    }
+
     char numBuf[12];
     if (failIdx >= 0)
     {

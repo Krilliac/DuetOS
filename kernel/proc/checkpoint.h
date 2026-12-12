@@ -1,6 +1,7 @@
 #pragma once
 
 #include "util/types.h"
+#include "mm/uaccess_bounds.h"
 
 /*
  * DuetOS — Process Checkpoint / Restore Binary Image Codec.
@@ -45,7 +46,9 @@ inline constexpr u32 kMaxMemChunkBytes = 65536u;
 
 inline constexpr u64 kPageSize = 4096ULL;
 inline constexpr u64 kUserVaMin = 0x0000000000001000ULL;
-inline constexpr u64 kUserVaLimit = 0x0000800000000000ULL;
+// Wire-format bound only: restore never maps, and every live mapping is
+// refused above mm::kUserVaTopExclusive by the AddressSpace chokepoint.
+inline constexpr u64 kUserVaLimit = ::duetos::mm::kUserCanonicalTopExclusive;
 
 // Fixed wire sizes (little-endian).
 inline constexpr usize kCheckpointHeaderWireSize = 64u;

@@ -2691,6 +2691,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             return true;
         };
+        // The native ABI hands userland the raw pool index. Every op below
+        // that names an existing socket resolves it against the caller first
+        // (SocketOwnedPin: live + native handle owned by this pid, pinned in
+        // one pool-lock transaction) and fails -EBADF otherwise, so one
+        // process can never read, write, accept on, or close another
+        // process's — or a kernel-owned, or a Linux-fd-held — socket.
+        const u64 caller_pid = caller->pid;
+        constexpr i64 kSockEbadf = -9;
         i64 rv = -22; // -EINVAL default
         switch (op)
         {
@@ -2710,17 +2718,23 @@ void SyscallDispatch(arch::TrapFrame* frame)
             const i32 idx = ::duetos::net::SocketAlloc(alloc_dom, static_cast<u16>(frame->rdx));
             if (idx >= 0)
             {
-                // Stamp the owning PID so process teardown reclaims this
-                // socket if the process exits without closing it.
-                const Process* cur_proc = CurrentProcess();
-                ::duetos::net::SocketSetOwner(static_cast<u32>(idx), (cur_proc != nullptr) ? cur_proc->pid : 0);
+                // The creation reference becomes this process's native
+                // handle: later ops resolve against it, and process teardown
+                // drops it if the process exits without closing.
+                ::duetos::net::SocketSetOwner(static_cast<u32>(idx), caller_pid);
             }
             rv = (idx < 0) ? -23 /* -ENFILE */ : static_cast<i64>(idx);
             break;
         }
         case kSockOpBind:
         {
-            const u32 idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
             ParsedSockaddr sa{};
             if (!read_sa(frame->rdx, frame->r10, sa))
             {
@@ -2749,7 +2763,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpConnect:
         {
-            const u32 idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
             ParsedSockaddr sa{};
             if (!read_sa(frame->rdx, frame->r10, sa))
             {
@@ -2777,11 +2797,25 @@ void SyscallDispatch(arch::TrapFrame* frame)
             break;
         }
         case kSockOpListen:
-            rv = ::duetos::net::SocketListen(static_cast<u32>(frame->rsi), static_cast<u32>(frame->rdx)) ? 0 : -22;
+        {
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            rv = ::duetos::net::SocketListen(owned.index(), static_cast<u32>(frame->rdx)) ? 0 : -22;
             break;
+        }
         case kSockOpAccept:
         {
-            const u32 listen_idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 listen_idx = owned.index();
             const bool is_v6 = (::duetos::net::SocketFamilyOf(listen_idx) == ::duetos::net::kSocketDomainInet6);
             ParsedSockaddr peer{};
             peer.is_v6 = is_v6;
@@ -2792,14 +2826,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -22;
                 break;
             }
+            // The accepted child's creation reference becomes the accepting
+            // process's native handle, so a server's connections resolve
+            // only for it and are reclaimed on its exit.
+            ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), caller_pid);
             (void)write_sa(frame->rdx, frame->r10, peer);
-            // The accepted child socket belongs to the accepting process
-            // too — stamp it so a server's connections are reclaimed on
-            // its exit, not just the listener.
-            {
-                const Process* cur_proc = CurrentProcess();
-                ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), (cur_proc != nullptr) ? cur_proc->pid : 0);
-            }
             rv = static_cast<i64>(accepted);
             break;
         }
@@ -2826,11 +2857,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 }
                 has_dst = true;
             }
-            const u32 idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
             const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
             if (socket_type == 0)
             {
-                rv = -9; // -EBADF
+                rv = kSockEbadf;
                 break;
             }
             if (socket_type == ::duetos::net::kSocketTypeDgram)
@@ -2867,11 +2904,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (cap > kStageCap)
                 cap = kStageCap;
             u8 stage[kStageCap];
-            const u32 idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
             const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
             if (socket_type == 0)
             {
-                rv = -9;
+                rv = kSockEbadf;
                 break;
             }
             if (socket_type == ::duetos::net::kSocketTypeDgram)
@@ -2900,15 +2943,30 @@ void SyscallDispatch(arch::TrapFrame* frame)
             break;
         }
         case kSockOpShutdown:
-            rv = ::duetos::net::SocketShutdown(static_cast<u32>(frame->rsi), static_cast<u32>(frame->rdx)) ? 0 : -22;
+        {
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            rv = ::duetos::net::SocketShutdown(owned.index(), static_cast<u32>(frame->rdx)) ? 0 : -22;
             break;
+        }
         case kSockOpClose:
-            ::duetos::net::SocketRelease(static_cast<u32>(frame->rsi));
-            rv = 0;
+            // Drops only this caller's own native-handle reference; a foreign
+            // or repeated close is refused instead of stealing someone else's.
+            rv = ::duetos::net::SocketReleaseOwned(static_cast<u32>(frame->rsi), caller_pid) ? 0 : kSockEbadf;
             break;
         case kSockOpGetSock:
         {
-            const u32 idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
             ParsedSockaddr sa{};
             sa.is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
             if (sa.is_v6)
@@ -2920,7 +2978,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpGetPeer:
         {
-            const u32 idx = static_cast<u32>(frame->rsi);
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            if (!owned)
+            {
+                rv = kSockEbadf;
+                break;
+            }
+            const u32 idx = owned.index();
             ParsedSockaddr sa{};
             sa.is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
             if (sa.is_v6)
@@ -2946,18 +3010,41 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -100;
                 break;
             }
-            if (!::duetos::net::NetDnsQueryA(iface_index, config.dns, host))
+            // Each query carries a receipt (transaction id + this caller's
+            // PID) and only that receipt's answer is accepted, so a resolver
+            // racing in another process can never hand us its IP. When a
+            // later query supersedes ours, re-query (bounded) instead of
+            // waiting out the timeout for an answer that will never land.
+            constexpr u32 kResolveTickBudget = 300;
+            constexpr u32 kResolveMaxAttempts = 4;
+            ::duetos::net::DnsResult dns{};
+            bool started = false;
+            u32 ticks = 0;
+            for (u32 attempt = 0; attempt < kResolveMaxAttempts && !dns.resolved && ticks < kResolveTickBudget;
+                 ++attempt)
+            {
+                ::duetos::net::DnsQueryReceipt receipt = ::duetos::net::kInvalidDnsQueryReceipt;
+                if (!::duetos::net::NetDnsQueryA(iface_index, config.dns, host, caller_pid, &receipt))
+                {
+                    // Another query is mid-publication; give it a tick.
+                    ::duetos::sched::SchedSleepTicks(1);
+                    ++ticks;
+                    continue;
+                }
+                started = true;
+                while (ticks < kResolveTickBudget)
+                {
+                    ::duetos::sched::SchedSleepTicks(1);
+                    ++ticks;
+                    dns = ::duetos::net::NetDnsResultRead(receipt);
+                    if (dns.resolved || dns.superseded)
+                        break;
+                }
+            }
+            if (!started)
             {
                 rv = -22;
                 break;
-            }
-            ::duetos::net::DnsResult dns{};
-            for (u32 i = 0; i < 300; ++i)
-            {
-                ::duetos::sched::SchedSleepTicks(1);
-                dns = ::duetos::net::NetDnsResultRead();
-                if (dns.resolved)
-                    break;
             }
             if (!dns.resolved)
             {
@@ -3036,9 +3123,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpPollEvents:
         {
-            // rsi = sock idx. Returns FD_* bitmask, 0 on dead idx.
-            const u32 sock_idx = static_cast<u32>(frame->rsi);
-            rv = static_cast<i64>(::duetos::net::SocketPollEvents(sock_idx));
+            // rsi = sock idx. Returns FD_* bitmask, 0 on a dead idx or one
+            // whose native handle is not the caller's (no foreign readiness
+            // leaks; the ABI has no error return for this op).
+            const ::duetos::net::SocketOwnedPin owned(static_cast<u32>(frame->rsi), caller_pid);
+            rv = owned ? static_cast<i64>(::duetos::net::SocketPollEvents(owned.index())) : 0;
             break;
         }
         default:

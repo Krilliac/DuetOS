@@ -61,6 +61,27 @@ nt_syscall_entry:
     cld
     call    NtSyscallEntryDispatch
 
+    /* Ring-3 return gate (ring-3 returns only). A 64-bit iretq to a
+     * non-canonical RIP raises #GP at CPL0 after the swapgs below: a
+     * kernel crash any user could trigger (an `int 0x2E` ending at 2^47
+     * saves RIP = 0x800000000000). The user VA ceiling
+     * (mm/uaccess_bounds.h) keeps the saved RIP canonical; re-check
+     * frame->rip anyway (bits 63..47 must be clear) so no later frame
+     * writer can reopen the hole. rax is free scratch: the pop sequence
+     * reloads it from the frame. The slow path delivers SIGSEGV or
+     * cancels the task and returns only with a canonical RIP; the stack
+     * is aligned exactly as for the dispatcher call. */
+    test    qword ptr [rsp + 144], 3    /* frame->cs RPL */
+    jz      4f
+3:
+    mov     rax, [rsp + 136]            /* frame->rip: 15 GPRs + vector + error_code */
+    shr     rax, 47
+    jz      4f
+    mov     rdi, rsp
+    call    UserReturnNonCanonicalRip
+    jmp     3b
+4:
+
     pop     r15
     pop     r14
     pop     r13

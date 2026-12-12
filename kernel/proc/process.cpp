@@ -24,6 +24,7 @@
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
+#include "mm/uaccess_bounds.h"
 #include "net/socket.h"
 #include "proc/job.h"
 #include "util/string.h"
@@ -2580,12 +2581,15 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     if (observable_exit)
         arch::SerialWrite("[proc] release: post-HandleTableDrain\n");
 
-    // Reclaim any kernel sockets this process left bound/open. Without
-    // this, a networked process that exits (or crashes) leaks its pool
-    // slot and leaves its listener port bound — which would make a
-    // restart=Always service (e.g. netd) fail to re-bind on respawn
-    // with EADDRINUSE. Kernel-owned sockets (owner_pid 0, e.g. DRSH)
-    // are not touched.
+    // Drop the native (SYS_SOCKET_OP) socket handles this process left
+    // open. Without this, a networked process that exits (or crashes)
+    // leaks its pool slot and leaves its listener port bound — which
+    // would make a restart=Always service (e.g. netd) fail to re-bind on
+    // respawn with EADDRINUSE. Only this process's own handle reference
+    // is dropped: Linux sockets are released through their KFiles by the
+    // LinuxFdClose loop above (a fork-inherited child still holding the
+    // KFile keeps the socket alive), and kernel-owned sockets (DRSH)
+    // have no native owner and are not touched.
     if (observable_exit)
     {
         ::duetos::subsystems::win32::SockIocpDetachProcess(p->pid);
@@ -3345,7 +3349,7 @@ void ProcessLinuxCpuTimes(const Process* process, LinuxCpuTimes* out)
 
 bool ProcessReserveMmapRange(Process* process, u64 size_bytes, u64* base_out)
 {
-    constexpr u64 kUserMaxExclusive = 0x0000800000000000ULL;
+    constexpr u64 kUserMaxExclusive = ::duetos::mm::kUserVaTopExclusive;
     if (process == nullptr || base_out == nullptr || size_bytes == 0 || (size_bytes & (mm::kPageSize - 1)) != 0)
     {
         return false;
@@ -4702,11 +4706,11 @@ void ProcessHandleLifetimeSelfTest()
     Expect(!ProcessReserveMmapRange(owner, 0, &second_mmap_base), "zero-length mmap reservation rejected");
     Expect(!ProcessReserveMmapRange(owner, mm::kPageSize + 1, &second_mmap_base),
            "unaligned mmap reservation rejected");
-    __atomic_store_n(&owner->linux_mmap_cursor, 0x00007FFFFFFFF000ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&owner->linux_mmap_cursor, ::duetos::mm::kUserVaLastPage, __ATOMIC_RELEASE);
     Expect(ProcessReserveMmapRange(owner, mm::kPageSize, &second_mmap_base),
            "terminal user page can be reserved exactly once");
     Expect(!ProcessReserveMmapRange(owner, mm::kPageSize, &second_mmap_base),
-           "mmap cursor cannot cross into kernel half");
+           "mmap cursor cannot reach the reserved top user page");
 
     owner->abi_flavor = kAbiNative;
     __atomic_store_n(&owner->linux_mmap_cursor, 0, __ATOMIC_RELEASE);

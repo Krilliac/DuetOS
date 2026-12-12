@@ -77,7 +77,8 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_bt_hci $(BIN)/fuzz_nfs $(BIN)/fuzz_touchpad \
              $(BIN)/fuzz_ipp $(BIN)/fuzz_rdp \
              $(BIN)/fuzz_kpatch $(BIN)/fuzz_vmm \
-             $(BIN)/fuzz_sdhci $(BIN)/fuzz_usb4
+             $(BIN)/fuzz_sdhci $(BIN)/fuzz_usb4 \
+             $(BIN)/fuzz_spirv
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -659,6 +660,14 @@ $(BIN)/fuzz_usb4: fuzz_usb4.cpp $(KERNEL)/drivers/usb/usb4.cpp \
 		$(KERNEL)/drivers/usb/usb4_pci.cpp \
 		$(KERNEL)/drivers/storage/sdhci.cpp \
 		$(KERNEL)/drivers/storage/sdhci_blk.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
+
+# Kernel SPIR-V module parser + interpreter (VkCreateShaderModule input).
+# Real kernel headers (no host_shim/); fuzz_spirv.cpp defines the few
+# kernel symbols the two TUs reach. Seeds: seeds/gen_spirv_seeds.py.
+SPIRV_SRC := $(KERNEL)/subsystems/graphics
+$(BIN)/fuzz_spirv: fuzz_spirv.cpp $(SPIRV_SRC)/graphics_vk_spirv_parse.cpp \
+		$(SPIRV_SRC)/graphics_vk_spirv_exec.cpp $(UTIL)/soft_float.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS_NO_SHIM) $^ -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
