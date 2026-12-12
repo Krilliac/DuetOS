@@ -64,6 +64,13 @@ constexpr duetos::u32 kCookiePathCap = 256;
 //                   "sid=abc; Domain=.example.com; Path=/; Secure".
 //   now_unix      — current UNIX timestamp (seconds since epoch).
 //                   Used to evaluate Max-Age and Expires.
+//   is_secure     - true only when the response arrived over a secure
+//                   transport (HTTPS/TLS). RFC 6265bis section 5.4 step 12: an
+//                   insecure (plain HTTP) response may neither create a
+//                   Secure / __Secure- / __Host- cookie nor overwrite or
+//                   delete an existing Secure cookie. There is deliberately
+//                   no overload that defaults this: a default of "secure"
+//                   let every plain-HTTP response bypass the guard (D-S4).
 //
 // Behaviour:
 //   - An existing cookie with the same (name, domain, path) triple
@@ -73,13 +80,26 @@ constexpr duetos::u32 kCookiePathCap = 256;
 //   - If the jar is full, the oldest (lowest slot index) entry is
 //     evicted before the new one is inserted.
 // -----------------------------------------------------------------
-void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix);
-
-// Transport-aware overload (RFC 6265bis §5.4 step 12): when `is_secure` is
-// false, the caller is an insecure (plain HTTP) origin and may neither create
-// a Secure cookie nor overwrite/delete an existing Secure cookie.
 void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
                          bool is_secure);
+
+// Request-context-aware overload (RFC 6265bis section 5.7, D-S8). `is_same_site` and
+// `is_top_level_nav` describe the request the response answers, exactly as for
+// the 8-argument CookieBuildHeader. A response to a cross-site request that is
+// not a top-level navigation may not set a SameSite=Lax/Strict (or attribute-
+// less, i.e. Lax) cookie; only SameSite=None; Secure survives. The 5-argument
+// overload above is this one with a same-site top-level context, for callers
+// that are not acting for a web page (self-tests, tools).
+void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
+                         bool is_secure, bool is_same_site, bool is_top_level_nav);
+
+// RFC 6265bis section 5.2 schemeful same-site test: true iff both URLs use the same
+// scheme (`a_https == b_https`) and their hosts share a registrable domain
+// (eTLD+1 by CookieIsPublicSuffix). A host with no registrable domain (an IP
+// literal, or a host that is itself a public suffix) is same-site only with an
+// identical host. Hosts compare ASCII case-insensitively, ignoring one
+// trailing dot. Null or empty hosts are never same-site.
+bool CookieIsSameSite(bool a_https, const char* a_host, bool b_https, const char* b_host);
 
 // Clear all entries from the in-memory cookie jar (thread-safe).
 void CookieJarClear();
@@ -107,8 +127,16 @@ void CookieJarClear();
 //
 // The 6-argument overload assumes a same-site top-level safe navigation
 // (is_same_site=true, is_top_level_safe_nav=true). Callers issuing
-// cross-site or subresource requests should use the 8-argument overload
-// so SameSite=Strict and SameSite=Lax are enforced.
+// cross-site or subresource requests MUST use the 8-argument overload
+// so SameSite=Strict and SameSite=Lax are enforced (the browser does:
+// it derives both flags from the request's initiator, D-S8):
+//   is_same_site          - the request's initiator (the page that
+//                           caused it; none for a browser-initiated
+//                           navigation) is CookieIsSameSite with the
+//                           target. Gates Strict and Lax cookies.
+//   is_top_level_safe_nav - the request is a top-level navigation with
+//                           a safe method (GET). Lets Lax cookies ride
+//                           a cross-site navigation; never Strict ones.
 // -----------------------------------------------------------------
 duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, char* out,
                               duetos::u32 cap);

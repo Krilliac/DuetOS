@@ -8,6 +8,7 @@
 #include "time/timekeeper.h"
 #include "web/js/builtins.h"
 #include "web/js/object.h"
+#include "web/priv_fs_write.h"
 
 namespace duetos::web::priv
 {
@@ -146,20 +147,15 @@ JsValue MakeReadResult(Interp& I, const char* data, duetos::u32 dataLen)
     return JsValue::Obj(o);
 }
 
-// Execute the validated fs.write of `canon`: delete-then-create (the proven
-// SaveBookmarks pattern). `data`/`dataLen` are the bounded content bytes.
-JsValue ExecFsWrite(Interp& I, const char* canon, const char* data, duetos::u32 dataLen)
+// Execute the validated fs.write of `canon`: stage-verify-replace under the
+// volume lock (web/priv_fs_write.h, D-S14), so a failed create never loses the
+// old contents. `data`/`dataLen` are the bounded content bytes; `roots` must
+// also contain the staging name.
+JsValue ExecFsWrite(Interp& I, const char* canon, const sp::Roots& roots, const char* data, duetos::u32 dataLen)
 {
-    namespace fat = duetos::fs::fat32;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-        return MakeResult(I, false, "EIO: no volume");
-    fat::DirEntry probe;
-    if (fat::Fat32LookupPath(v, canon, &probe))
-        fat::Fat32DeleteAtPath(v, canon);
-    const duetos::i64 rc = fat::Fat32CreateAtPath(v, canon, data, dataLen);
-    if (rc < 0)
-        return MakeResult(I, false, "EIO: write failed");
+    const PrivFsWriteStatus st = PrivFsWriteReplace(duetos::fs::fat32::Fat32Volume(0), canon, roots, data, dataLen);
+    if (st != PrivFsWriteStatus::Ok)
+        return MakeResult(I, false, PrivFsWriteError(st));
     return MakeResult(I, true, nullptr);
 }
 
@@ -256,7 +252,7 @@ JsValue FsValidate(Interp& I, sp::Cap cap, const JsValue* args, duetos::u32 argc
 
     JsValue result = JsValue::Undefined();
     if (cap == sp::Cap::FsWrite)
-        result = ExecFsWrite(I, recheck, (data != nullptr) ? data : "", byteLen);
+        result = ExecFsWrite(I, recheck, b->roots, (data != nullptr) ? data : "", byteLen);
     else
         result = ExecFsRead(I, recheck);
 

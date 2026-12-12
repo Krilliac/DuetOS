@@ -5459,3 +5459,42 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         ${_w2e_smb2_sign_srcs}
 )
+
+# w2f (D-S11): web JPEG decoder signed-overflow hardening (saturated DC
+# predictor + dequantisation, i64 IDCT). halt_on_error makes any leftover UB
+# fail the test in the sanitizer lane instead of only printing a report.
+add_host_test(web_jpeg_overflow_w2f)
+target_sources(
+    test_web_jpeg_overflow_w2f
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/jpeg.cpp"
+)
+set_tests_properties(
+    web_jpeg_overflow_w2f
+    PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
+)
+
+# Deep-pass wave 2, lane w2g (A-S8, A-S9): image guard boot mode resolution,
+# gate decision table and block_unsigned fail-closed. Header-only
+# (security/guard_boot_policy.h, security/guard_mitigations.h).
+add_host_test(w2g_guard_policy)
+target_compile_definitions(test_w2g_guard_policy PRIVATE DUETOS_HOST_TEST=1)
+
+# w2f (D-S14): privileged fs.write executor replaces via a verified staging
+# copy under the volume lock instead of delete-then-create.
+add_host_test(web_priv_fs_write_w2f)
+target_compile_definitions(test_web_priv_fs_write_w2f PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_web_priv_fs_write_w2f
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_fs_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/scope.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_web_priv_fs_write_w2f PRIVATE Threads::Threads)

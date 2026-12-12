@@ -199,6 +199,10 @@ struct State
     // runs, then clears the in_flight flag. DrawFn checks
     // `fetch_in_flight` to decide what to paint.
     char fetch_url[kUrlCap];
+    // Page that initiated the navigation in `fetch_url` (a followed link),
+    // or "" for a browser-initiated one. Written with `fetch_url` by
+    // StartFetch before the worker starts; read only by that worker (D-S8).
+    char fetch_initiator[kUrlCap];
     volatile bool fetch_in_flight;
     // Stop request for the in-flight navigation (the toolbar's stop X).
     // CompositorLock-protected: set by ClickReload, cleared by StartFetch,
@@ -272,6 +276,10 @@ struct ImageCache
 };
 
 constinit ImageCache g_images = {};
+
+// SameSite initiator StartFetchFromPage hands to StartFetch (D-S8). Set and
+// consumed within one CompositorLock-held call; nullptr otherwise.
+constinit const char* g_nav_initiator_pending = nullptr;
 
 // ---------------------------------------------------------------
 // Pass D chrome: AppToolbar (back) + 7 AppButton entries
@@ -835,6 +843,7 @@ bool TryParseDottedQuad(const char* host, net::Ipv4Address* out);
 void ResolveUrl(const char* base, const char* ref, char* out, u32 cap);
 void BuildLinkRects(const char* page_url);
 void StartFetch(const char* url);
+void StartFetchFromPage(const char* url, const char* initiator_url);
 
 // ---------------------------------------------------------------
 // String helpers — kept self-contained so the browser doesn't
@@ -2135,18 +2144,49 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
 }
 
 // Set-Cookie hook: feed every response header value into the jar,
-// keyed by the request host + path the cookie ctx carries.
+// keyed by the request host + path the cookie ctx carries, with the
+// request's transport security and SameSite context (D-S4, D-S8).
+// Every hop that reaches this hook is same-origin with the first
+// (http.cpp clears on_set_cookie on a cross-origin or scheme-changing
+// redirect), so the first hop's context holds for all of them.
 struct CookieCtx
 {
     const char* host;
     const char* path;
     i64 now;
+    bool https;         // response arrived over TLS
+    bool same_site;     // initiator is same-site with the target
+    bool top_level_nav; // top-level GET navigation
 };
 
 void OnSetCookie(const char* header_value, void* ctx)
 {
     CookieCtx* cc = static_cast<CookieCtx*>(ctx);
-    net::CookieSetFromHeader(cc->host, cc->path, header_value, cc->now);
+    net::CookieSetFromHeader(cc->host, cc->path, header_value, cc->now, cc->https, cc->same_site, cc->top_level_nav);
+}
+
+// SameSite request context for FetchUrl (RFC 6265bis section 5.2, D-S8).
+struct FetchSite
+{
+    // URL of the page that caused this request, or nullptr / "" for a
+    // browser-initiated navigation (typed URL, bookmark, history, reload,
+    // start-page tile), which is same-site by definition.
+    const char* initiator_url;
+    // True for a top-level navigation (FetchUrl only issues GET); false
+    // for a subresource the page pulls in (image, favicon).
+    bool top_level_nav;
+};
+
+constexpr FetchSite kBrowserNav{nullptr, true};
+
+// Is the request to `target` same-site with its initiator? An initiator
+// that does not parse as an http(s) URL is treated as cross-site.
+bool FetchIsSameSite(const FetchSite& site, const ParsedUrl& target)
+{
+    if (site.initiator_url == nullptr || site.initiator_url[0] == '\0')
+        return true;
+    const ParsedUrl init = ParseUrl(site.initiator_url);
+    return init.ok && net::CookieIsSameSite(init.scheme_https, init.host, target.scheme_https, target.host);
 }
 
 // ---------------------------------------------------------------
@@ -2163,12 +2203,12 @@ void OnSetCookie(const char* header_value, void* ctx)
 // Content-Type / Content-Disposition header values (copied out of the
 // short-lived `result`). They are emptied first so a missing header
 // reads as "". `ct_cap` / `cd_cap` are their buffer capacities.
-FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u16* status_out, bool* truncated_out,
-                     net::http::HttpTransport* injected, net::http::HttpConnect injected_connect = nullptr,
-                     void* injected_connect_ctx = nullptr, char* ct_out = nullptr, u32 ct_cap = 0,
-                     char* cd_out = nullptr, u32 cd_cap = 0, bool* redirected_out = nullptr,
-                     char* final_url_out = nullptr, u32 final_url_cap = 0, priv::SpkiPin* leaf_spki_out = nullptr,
-                     bool* has_spki_out = nullptr)
+FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 raw_cap, u32* raw_len, u16* status_out,
+                     bool* truncated_out, net::http::HttpTransport* injected,
+                     net::http::HttpConnect injected_connect = nullptr, void* injected_connect_ctx = nullptr,
+                     char* ct_out = nullptr, u32 ct_cap = 0, char* cd_out = nullptr, u32 cd_cap = 0,
+                     bool* redirected_out = nullptr, char* final_url_out = nullptr, u32 final_url_cap = 0,
+                     priv::SpkiPin* leaf_spki_out = nullptr, bool* has_spki_out = nullptr)
 {
     *raw_len = 0;
     *status_out = 0;
@@ -2208,11 +2248,15 @@ FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u1
             return st;
     }
 
-    // Build the Cookie request header from the jar.
+    // Build the Cookie request header from the jar. Secure cookies ride
+    // only over TLS; Strict/Lax cookies only same-site (Lax also on a
+    // cross-site top-level navigation).
+    const bool same_site = FetchIsSameSite(site, p);
     char cookie_hdr[768];
-    const u32 cookie_n = net::CookieBuildHeader(p.host, p.path, p.scheme_https, now, cookie_hdr, sizeof(cookie_hdr));
+    const u32 cookie_n = net::CookieBuildHeader(p.host, p.path, p.scheme_https, now, same_site, site.top_level_nav,
+                                                cookie_hdr, sizeof(cookie_hdr));
 
-    CookieCtx cookie_ctx{p.host, p.path, now};
+    CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav};
     RedirectTracker redirects{};
 
     net::http::HttpRequestSpec spec{};
@@ -2613,7 +2657,8 @@ const ImageCacheEntry* ImageCacheFind(const char* abs)
 // Fetch + decode the image at `url` into `arena`, returning its PaintImage
 // (rgba==nullptr on failure; pixels are w*h*4 RGBA8888 bytes inside `arena`).
 // Sniffs PNG vs JPEG by magic. Network I/O: never call under CompositorLock.
-duetos::web::PaintImage DecodeImage(const char* url, duetos::web::PngArena& arena)
+// `initiator_url` is the page that embeds the image (its SameSite initiator).
+duetos::web::PaintImage DecodeImageFrom(const char* url, const char* initiator_url, duetos::web::PngArena& arena)
 {
     duetos::web::PaintImage out{};
     u8* raw = static_cast<u8*>(mm::KMalloc(kHttpResponseCap));
@@ -2623,7 +2668,8 @@ duetos::web::PaintImage DecodeImage(const char* url, duetos::web::PngArena& aren
     u32 got = 0;
     u16 code = 0;
     bool trunc = false;
-    const FetchStatus st = FetchUrl(url, raw, kHttpResponseCap, &got, &code, &trunc, /*injected=*/nullptr);
+    const FetchStatus st = FetchUrl(url, FetchSite{initiator_url, /*top_level_nav=*/false}, raw, kHttpResponseCap, &got,
+                                    &code, &trunc, /*injected=*/nullptr);
     if (st != FetchStatus::Ok || got < 4)
     {
         mm::KFree(raw);
@@ -2676,7 +2722,7 @@ duetos::web::PaintImage ImageProviderFn(const char* src, u32 /*srcLen*/, void* /
 
     ImageCacheEntry& e = g_images.entries[g_images.count++];
     StrCopyCap(e.url, sizeof(e.url), abs);
-    e.img = DecodeImage(abs, g_images.arena);
+    e.img = DecodeImageFrom(abs, g_images.page_url, g_images.arena);
     e.used = true;
     return e.img;
 }
@@ -2716,6 +2762,9 @@ struct ImageFetchQueue
 };
 constinit ImageFetchQueue g_img_queue = {};
 constinit ImageFetchQueue g_img_job = {};
+// Page URL g_img_job's images belong to (their SameSite initiator, D-S8).
+// Written with g_img_job by KickImageFetch; owned by the worker after.
+constinit char g_img_job_page_url[kUrlCap] = {};
 bool g_img_arrived = false;   // CompositorLock-protected
 bool g_img_in_flight = false; // CompositorLock-protected: image-worker ownership token
 u32 g_img_gen = 0;            // CompositorLock-protected: bumped by navigation / cache reset
@@ -2779,6 +2828,14 @@ ImageJobVerdict ImageJobCheckLocked(const char* url)
     if (g_img_job_gen != g_img_gen || g_images.count >= kImageCacheCap)
         return ImageJobVerdict::Stop;
     return (ImageCacheFind(url) == nullptr) ? ImageJobVerdict::Fetch : ImageJobVerdict::Skip;
+}
+
+// Image-worker form of DecodeImageFrom: the batch's page
+// (g_img_job_page_url, owned by the worker while g_img_in_flight) is the
+// SameSite initiator.
+duetos::web::PaintImage DecodeImage(const char* url, duetos::web::PngArena& arena)
+{
+    return DecodeImageFrom(url, g_img_job_page_url, arena);
 }
 
 void ImageFetchWorker(void* /*arg*/)
@@ -2857,6 +2914,7 @@ void KickImageFetch()
     g_img_job.count = n;
     if (n == 0)
         return;
+    StrCopyCap(g_img_job_page_url, kUrlCap, g_images.page_url);
     g_img_in_flight = true;
     g_img_job_gen = g_img_gen;
     if (!sched::SchedCreate(ImageFetchWorker, nullptr, "browser-img").created)
@@ -3342,6 +3400,11 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
 
 void DoFetch(const char* url)
 {
+    // Snapshot the navigation's SameSite initiator (StartFetch wrote it
+    // before this worker started; nothing rewrites it while we own
+    // fetch_in_flight).
+    char initiator[kUrlCap];
+    StrCopyCap(initiator, kUrlCap, g_state.fetch_initiator);
     const bool is_history_replay = g_state.history_replay;
     g_state.history_replay = false;
     g_state.body_len = 0;
@@ -3410,7 +3473,8 @@ void DoFetch(const char* url)
     priv::SpkiPin leaf_spki{};
     bool has_spki = false;
     const FetchStatus st =
-        FetchUrl(url, raw, kHttpResponseCap, &got, &code, &truncated, /*injected=*/nullptr,
+        FetchUrl(url, FetchSite{initiator, /*top_level_nav=*/true}, raw, kHttpResponseCap, &got, &code, &truncated,
+                 /*injected=*/nullptr,
                  /*injected_connect=*/nullptr, /*injected_connect_ctx=*/nullptr, content_type, sizeof(content_type),
                  content_disp, sizeof(content_disp), &redirected, final_url, sizeof(final_url), &leaf_spki, &has_spki);
 
@@ -3598,7 +3662,8 @@ void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 h
     u32 got = 0u;
     u16 code = 0u;
     bool trunc = false;
-    const FetchStatus st = FetchUrl(icon_url, raw, kFaviconMaxInputBytes, &got, &code, &trunc, nullptr);
+    const FetchStatus st = FetchUrl(icon_url, FetchSite{page_url, /*top_level_nav=*/false}, raw, kFaviconMaxInputBytes,
+                                    &got, &code, &trunc, nullptr);
     if (st == FetchStatus::Ok && code >= 200u && code < 300u && got >= 4u)
     {
         TabFavicon decoded{};
@@ -5324,8 +5389,15 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
 
 void StartFetch(const char* url)
 {
+    // SameSite initiator for the worker's cookie context (D-S8): only a
+    // page-initiated navigation (StartFetchFromPage) hands one over; every
+    // other caller navigates browser-initiated. Consumed here, first,
+    // before anything below can touch the caller's page state.
+    const char* initiator_url = g_nav_initiator_pending;
+    g_nav_initiator_pending = nullptr;
     if (g_state.fetch_in_flight)
         return;
+    StrCopyCap(g_state.fetch_initiator, kUrlCap, (initiator_url != nullptr) ? initiator_url : "");
     // Per-navigation privilege lifetime (spec §13.10): EVERY navigation
     // funnels through here (URL submit, link click, back/forward, reload,
     // history/bookmark load, tab select, start-page tile). If the target
@@ -5367,6 +5439,17 @@ void StartFetch(const char* url)
     }
 }
 
+// Page-initiated navigation (a followed link): StartFetch with the page at
+// `initiator_url` as the SameSite initiator. Same lock contract as
+// StartFetch (callers hold CompositorLock), which is what makes the
+// g_nav_initiator_pending handoff race-free.
+void StartFetchFromPage(const char* url, const char* initiator_url)
+{
+    g_nav_initiator_pending = initiator_url;
+    StartFetch(url);
+    g_nav_initiator_pending = nullptr;
+}
+
 // ---------------------------------------------------------------
 // Link navigation: follow a hit-tested / focused link, and cycle the
 // keyboard focus across the page's visible links.
@@ -5384,7 +5467,7 @@ void FollowLink(u32 idx)
     StrCopyCap(g_state.url, kUrlCap, tmp);
     g_state.url_len = StrLen(g_state.url);
     g_state.mode = Mode::View;
-    StartFetch(tmp);
+    StartFetchFromPage(tmp, g_images.page_url);
 }
 
 // Follow a RAW (un-resolved) href, resolving it against the current
@@ -5404,7 +5487,7 @@ void FollowHref(const char* raw_href)
     StrCopyCap(g_state.url, kUrlCap, abs);
     g_state.url_len = StrLen(g_state.url);
     g_state.mode = Mode::View;
-    StartFetch(abs);
+    StartFetchFromPage(abs, g_images.page_url);
 }
 
 // Compute the content viewport height (device px) inside the body band, so
@@ -5919,6 +6002,32 @@ i64 CannedRespCaptureWrite(char* cap, const u8* buf, u32 len)
         cap[n] = '\0';
     }
     return static_cast<i64>(len);
+}
+
+// Self-test helper: FetchUrl `url` with SameSite context `site` over the
+// canned response `resp`, capturing the request bytes into `req` (2048 B,
+// NUL-terminated). True iff the fetch returned 200.
+bool SelfTestCaptureFetch(const char* url, const FetchSite& site, const char* resp, char* req)
+{
+    struct Combined
+    {
+        CannedResp* resp;
+        char* cap;
+    };
+    CannedResp canned{resp, StrLen(resp), 0};
+    req[0] = '\0';
+    Combined combined{&canned, req};
+    net::http::HttpTransport t{};
+    t.read = [](void* ctx, u8* buf, u32 len) -> i64
+    { return CannedRespRead(static_cast<Combined*>(ctx)->resp, buf, len); };
+    t.write = [](void* ctx, const u8* buf, u32 len) -> i64
+    { return CannedRespCaptureWrite(static_cast<Combined*>(ctx)->cap, buf, len); };
+    t.ctx = &combined;
+    u8 raw[64];
+    u32 got = 0;
+    u16 code = 0;
+    bool trunc = false;
+    return FetchUrl(url, site, raw, sizeof(raw), &got, &code, &trunc, &t) == FetchStatus::Ok && code == 200;
 }
 
 struct SelfTestRedirectHarness
@@ -7066,7 +7175,8 @@ void BrowserSelfTest()
         u32 got = 0;
         u16 code = 0;
         bool trunc = false;
-        const FetchStatus st = FetchUrl(urlbuf, raw, sizeof(raw), &got, &code, &trunc, &t1, SelfTestRedirect, &harness);
+        const FetchStatus st =
+            FetchUrl(urlbuf, kBrowserNav, raw, sizeof(raw), &got, &code, &trunc, &t1, SelfTestRedirect, &harness);
         if (st != FetchStatus::Ok || code != 200)
             pass = false;
         // Final body must be hop-2's payload.
@@ -7128,7 +7238,7 @@ void BrowserSelfTest()
         u32 got2 = 0;
         u16 code2 = 0;
         bool trunc2 = false;
-        const FetchStatus st2 = FetchUrl(urlbuf, raw2, sizeof(raw2), &got2, &code2, &trunc2, &t2);
+        const FetchStatus st2 = FetchUrl(urlbuf, kBrowserNav, raw2, sizeof(raw2), &got2, &code2, &trunc2, &t2);
         if (st2 != FetchStatus::Ok || code2 != 200)
             pass = false;
         // The captured request must carry "Cookie: sid=abc".
@@ -7156,8 +7266,82 @@ void BrowserSelfTest()
         // don't see the synthetic cookie, and re-persist so the
         // delete reaches disk (FetchUrl already saved it with sid
         // present).
-        net::CookieSetFromHeader(kHost, "/", "sid=; Max-Age=0; Path=/", now);
+        net::CookieSetFromHeader(kHost, "/", "sid=; Max-Age=0; Path=/", now, /*is_secure=*/false);
         net::CookieJarSave();
+    }
+
+    // Test C (D-S4 / D-S8): the cookie context FetchUrl hands the jar.
+    // C1: a plain-http response may neither overwrite a Secure cookie nor
+    // create one, and the Secure cookie never rides an http request.
+    // C2: SameSite. Strict/Lax cookies stay off cross-site subresource
+    // requests (Lax still rides a cross-site top-level navigation), a
+    // cross-site subresource response cannot set a Lax cookie, and
+    // same-site is schemeful.
+    {
+        static const char kHost[] = "selftest.duetos.local";
+        static const char kUrl[] = "http://selftest.duetos.local/c";
+        static const char kRespC1[] = "HTTP/1.1 200 OK\r\n"
+                                      "Set-Cookie: w2fsec=evil; Path=/\r\n"
+                                      "Set-Cookie: w2fnewsec=1; Secure; Path=/\r\n"
+                                      "Content-Length: 2\r\n"
+                                      "\r\n"
+                                      "ok";
+        static const char kRespC2[] = "HTTP/1.1 200 OK\r\n"
+                                      "Set-Cookie: w2fxs=1; Path=/\r\n"
+                                      "Content-Length: 2\r\n"
+                                      "\r\n"
+                                      "ok";
+        static const char kRespPlainC[] = "HTTP/1.1 200 OK\r\n"
+                                          "Content-Length: 2\r\n"
+                                          "\r\n"
+                                          "ok";
+        const i64 now = NowUnix();
+        char req[2048];
+        char jar[512];
+        bool c1_ok = true;
+        bool c2_ok = true;
+
+        net::CookieSetFromHeader(kHost, "/", "w2fsec=good; Secure; Path=/", now, /*is_secure=*/true);
+        if (!SelfTestCaptureFetch(kUrl, kBrowserNav, kRespC1, req) || StrContainsI(req, "w2fsec="))
+            c1_ok = false;
+        net::CookieBuildHeader(kHost, "/", /*secure=*/true, now, jar, sizeof(jar));
+        if (!StrContainsI(jar, "w2fsec=good") || StrContainsI(jar, "w2fsec=evil") || StrContainsI(jar, "w2fnewsec="))
+            c1_ok = false;
+
+        net::CookieSetFromHeader(kHost, "/", "w2fstrict=1; SameSite=Strict; Path=/", now, /*is_secure=*/false);
+        net::CookieSetFromHeader(kHost, "/", "w2flax=1; Path=/", now, /*is_secure=*/false);
+        // Cross-site subresource (an icon a page on other.test embeds).
+        if (!SelfTestCaptureFetch(kUrl, FetchSite{"http://other.test/page", false}, kRespC2, req) ||
+            StrContainsI(req, "w2fstrict=") || StrContainsI(req, "w2flax="))
+            c2_ok = false;
+        // Cross-site top-level navigation (a link on other.test).
+        if (!SelfTestCaptureFetch(kUrl, FetchSite{"http://other.test/page", true}, kRespPlainC, req) ||
+            StrContainsI(req, "w2fstrict=") || !StrContainsI(req, "w2flax=1"))
+            c2_ok = false;
+        // Same-site subresource (a page on a.duetos.local): both ride, and
+        // the cross-site response's w2fxs was never stored.
+        if (!SelfTestCaptureFetch(kUrl, FetchSite{"http://a.duetos.local/page", false}, kRespPlainC, req) ||
+            !StrContainsI(req, "w2fstrict=1") || !StrContainsI(req, "w2flax=1") || StrContainsI(req, "w2fxs="))
+            c2_ok = false;
+        // Schemeful: an https page is cross-site to this http URL.
+        if (!SelfTestCaptureFetch(kUrl, FetchSite{"https://selftest.duetos.local/", false}, kRespPlainC, req) ||
+            StrContainsI(req, "w2flax="))
+            c2_ok = false;
+
+        // Drop every synthetic cookie (including any a failed check let in)
+        // and re-persist, as Test A does.
+        static const char* const kDrop[] = {"w2fsec=; Max-Age=0; Path=/", "w2fnewsec=; Max-Age=0; Path=/",
+                                            "w2fstrict=; Max-Age=0; Path=/", "w2flax=; Max-Age=0; Path=/",
+                                            "w2fxs=; Max-Age=0; Path=/"};
+        for (const char* drop : kDrop)
+            net::CookieSetFromHeader(kHost, "/", drop, now, /*is_secure=*/true);
+        net::CookieJarSave();
+        if (!c1_ok)
+            SerialWrite("[browser] cookie check C1 (D-S4 secure-over-http) did not hold\n");
+        if (!c2_ok)
+            SerialWrite("[browser] cookie check C2 (D-S8 samesite) did not hold\n");
+        if (!c1_ok || !c2_ok)
+            pass = false;
     }
 
     // Test E: file downloads.
@@ -7219,8 +7403,9 @@ void BrowserSelfTest()
         bool dltrunc = false;
         char ct[128] = {};
         char cd[256] = {};
-        const FetchStatus dlst = FetchUrl("http://selftest.duetos.local/file", dlraw, sizeof(dlraw), &dlgot, &dlcode,
-                                          &dltrunc, &tdl, nullptr, nullptr, ct, sizeof(ct), cd, sizeof(cd));
+        const FetchStatus dlst =
+            FetchUrl("http://selftest.duetos.local/file", kBrowserNav, dlraw, sizeof(dlraw), &dlgot, &dlcode, &dltrunc,
+                     &tdl, nullptr, nullptr, ct, sizeof(ct), cd, sizeof(cd));
         if (dlst != FetchStatus::Ok || dlcode != 200 || dlgot != StrLen(kDlBody))
             pass = false;
         // The headers must have been captured and classified as a

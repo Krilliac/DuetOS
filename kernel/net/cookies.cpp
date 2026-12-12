@@ -723,13 +723,88 @@ void CookieJarClear()
     sync::SpinLockRelease(g_jar_lock, flags);
 }
 
-void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix)
+namespace
 {
-    CookieSetFromHeader(host, req_path, set_cookie_hv, now_unix, /*is_secure=*/true);
+
+// Registrable domain (eTLD+1) of `host` as a slice of it, ignoring one
+// trailing dot. Hosts with no registrable domain (IP literals, a host that is
+// itself a public suffix, malformed empty labels) yield the whole host, which
+// then only compares equal to an identical host.
+void RegistrableDomainSlice(const char* host, const char** start_out, duetos::u32* len_out)
+{
+    duetos::u32 len = static_cast<duetos::u32>(StrLen(host));
+    if (len > 0 && host[len - 1] == '.')
+    {
+        --len;
+    }
+    *start_out = host;
+    *len_out = len;
+    if (len == 0 || IsIpLiteral(host))
+    {
+        return;
+    }
+    // Walk label boundaries left to right; the first (longest) suffix that
+    // is a public suffix decides. CookieIsPublicSuffix trims the trailing dot
+    // itself, and every suffix of `host` is NUL-terminated.
+    duetos::u32 prev_label = 0;
+    bool have_prev = false;
+    for (duetos::u32 i = 0; i < len; ++i)
+    {
+        if (i != 0 && host[i - 1] != '.')
+        {
+            continue;
+        }
+        if (CookieIsPublicSuffix(host + i))
+        {
+            if (have_prev)
+            {
+                *start_out = host + prev_label;
+                *len_out = len - prev_label;
+            }
+            return; // i == 0: the host is itself a public suffix
+        }
+        prev_label = i;
+        have_prev = true;
+    }
+}
+
+} // namespace
+
+bool CookieIsSameSite(bool a_https, const char* a_host, bool b_https, const char* b_host)
+{
+    if (a_https != b_https || a_host == nullptr || b_host == nullptr || a_host[0] == '\0' || b_host[0] == '\0')
+    {
+        return false;
+    }
+    const char* a = nullptr;
+    const char* b = nullptr;
+    duetos::u32 alen = 0;
+    duetos::u32 blen = 0;
+    RegistrableDomainSlice(a_host, &a, &alen);
+    RegistrableDomainSlice(b_host, &b, &blen);
+    if (alen == 0 || alen != blen)
+    {
+        return false;
+    }
+    for (duetos::u32 i = 0; i < alen; ++i)
+    {
+        if (ToLower(a[i]) != ToLower(b[i]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
                          bool is_secure)
+{
+    CookieSetFromHeader(host, req_path, set_cookie_hv, now_unix, is_secure, /*is_same_site=*/true,
+                        /*is_top_level_nav=*/true);
+}
+
+void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
+                         bool is_secure, bool is_same_site, bool is_top_level_nav)
 {
     if (host == nullptr || req_path == nullptr || set_cookie_hv == nullptr)
     {
@@ -888,6 +963,14 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
 
     // RFC 6265bis §5.4.7: SameSite=None MUST also carry the Secure attribute.
     if (same_site == CookieSameSite::None && !secure)
+    {
+        return;
+    }
+
+    // RFC 6265bis section 5.7 storage model (same-site-flag step): a response to a
+    // cross-site request that is not a top-level navigation may not set a
+    // Lax or Strict cookie (an absent SameSite attribute counts as Lax).
+    if (same_site != CookieSameSite::None && !is_same_site && !is_top_level_nav)
     {
         return;
     }
@@ -1462,14 +1545,15 @@ void CookieSelfTest()
     } while (0)
 
     // Test 1: basic set + exact domain/path match.
-    CookieSetFromHeader("example.com", "/app/page.html", "session=abc123; Path=/app; HttpOnly", kNow);
+    CookieSetFromHeader("example.com", "/app/page.html", "session=abc123; Path=/app; HttpOnly", kNow,
+                        /*is_secure=*/true);
     if (get("example.com", "/app/subdir", false) == 0 || !StrEqual(out, "session=abc123"))
     {
         STFAIL("basic-set-match");
     }
 
     // Test 2: Secure cookie — omitted over HTTP, present over HTTPS.
-    CookieSetFromHeader("example.com", "/", "token=xyz; Secure; Path=/", kNow);
+    CookieSetFromHeader("example.com", "/", "token=xyz; Secure; Path=/", kNow, /*is_secure=*/true);
     get("example.com", "/", false);
     if (contains(out, "token="))
     {
@@ -1481,7 +1565,7 @@ void CookieSelfTest()
     }
 
     // Test 3: Max-Age=0 → deleted immediately, not returned.
-    CookieSetFromHeader("example.com", "/", "dead=1; Max-Age=0; Path=/", kNow);
+    CookieSetFromHeader("example.com", "/", "dead=1; Max-Age=0; Path=/", kNow, /*is_secure=*/true);
     get("example.com", "/", false);
     if (contains(out, "dead="))
     {
@@ -1489,7 +1573,8 @@ void CookieSelfTest()
     }
 
     // Test 4: past Expires → not returned.
-    CookieSetFromHeader("example.com", "/", "stale=old; Expires=Thu, 01 Jan 2015 00:00:00 GMT; Path=/", kNow);
+    CookieSetFromHeader("example.com", "/", "stale=old; Expires=Thu, 01 Jan 2015 00:00:00 GMT; Path=/", kNow,
+                        /*is_secure=*/true);
     get("example.com", "/", false);
     if (contains(out, "stale="))
     {
@@ -1497,7 +1582,8 @@ void CookieSelfTest()
     }
 
     // Test 5: future Expires → returned.
-    CookieSetFromHeader("example.com", "/", "future=ok; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Path=/", kNow);
+    CookieSetFromHeader("example.com", "/", "future=ok; Expires=Wed, 01 Jan 2031 00:00:00 GMT; Path=/", kNow,
+                        /*is_secure=*/true);
     if (get("example.com", "/", false) == 0 || !contains(out, "future=ok"))
     {
         STFAIL("future-expires-returned");
@@ -1505,8 +1591,8 @@ void CookieSelfTest()
 
     // Test 6: same-name overwrite (same domain + path).
     JarClear();
-    CookieSetFromHeader("example.com", "/", "counter=1; Path=/", kNow);
-    CookieSetFromHeader("example.com", "/", "counter=2; Path=/", kNow);
+    CookieSetFromHeader("example.com", "/", "counter=1; Path=/", kNow, /*is_secure=*/true);
+    CookieSetFromHeader("example.com", "/", "counter=2; Path=/", kNow, /*is_secure=*/true);
     get("example.com", "/", false);
     if (contains(out, "counter=1") || !contains(out, "counter=2"))
     {
@@ -1515,7 +1601,7 @@ void CookieSelfTest()
 
     // Test 7: domain suffix match (.example.com → sub.example.com).
     JarClear();
-    CookieSetFromHeader("example.com", "/", "shared=yes; Domain=.example.com; Path=/", kNow);
+    CookieSetFromHeader("example.com", "/", "shared=yes; Domain=.example.com; Path=/", kNow, /*is_secure=*/true);
     if (get("sub.example.com", "/", false) == 0 || !contains(out, "shared=yes"))
     {
         STFAIL("domain-suffix-match");
@@ -1533,7 +1619,7 @@ void CookieSelfTest()
     // Domain=bank.com must be dropped at parse time, not merely filtered on
     // read, or evil.com can plant a session cookie on bank.com.
     JarClear();
-    CookieSetFromHeader("evil.com", "/", "planted=1; Domain=bank.com; Path=/", kNow);
+    CookieSetFromHeader("evil.com", "/", "planted=1; Domain=bank.com; Path=/", kNow, /*is_secure=*/true);
     get("bank.com", "/", false);
     if (contains(out, "planted="))
     {
@@ -1547,7 +1633,7 @@ void CookieSelfTest()
     }
     // A legitimate parent-domain set from a subdomain still works.
     JarClear();
-    CookieSetFromHeader("app.example.com", "/", "ok=1; Domain=example.com; Path=/", kNow);
+    CookieSetFromHeader("app.example.com", "/", "ok=1; Domain=example.com; Path=/", kNow, /*is_secure=*/true);
     get("app.example.com", "/", false);
     if (!contains(out, "ok=1"))
     {
@@ -1556,9 +1642,9 @@ void CookieSelfTest()
 
     // Test 9: longest-path-first ordering.
     JarClear();
-    CookieSetFromHeader("example.com", "/", "a=root; Path=/", kNow);
-    CookieSetFromHeader("example.com", "/", "b=app; Path=/app", kNow);
-    CookieSetFromHeader("example.com", "/", "c=deep; Path=/app/deep", kNow);
+    CookieSetFromHeader("example.com", "/", "a=root; Path=/", kNow, /*is_secure=*/true);
+    CookieSetFromHeader("example.com", "/", "b=app; Path=/app", kNow, /*is_secure=*/true);
+    CookieSetFromHeader("example.com", "/", "c=deep; Path=/app/deep", kNow, /*is_secure=*/true);
     if (get("example.com", "/app/deep/x", false) == 0)
     {
         STFAIL("ordering-empty");
@@ -1585,7 +1671,7 @@ void CookieSelfTest()
 
     // Test 10: host-only — NOT sent to subdomain, IS sent to exact host.
     JarClear();
-    CookieSetFromHeader("exact.com", "/", "ho=1; Path=/", kNow); // no Domain → host-only
+    CookieSetFromHeader("exact.com", "/", "ho=1; Path=/", kNow, /*is_secure=*/true); // no Domain → host-only
     get("sub.exact.com", "/", false);
     if (contains(out, "ho="))
     {
@@ -1666,6 +1752,38 @@ void CookieSelfTest()
         STFAIL("samesite-same-site");
     }
 
+    // Test 14: schemeful same-site classifier the browser feeds into the
+    // 8-argument CookieBuildHeader (D-S8).
+    if (!CookieIsSameSite(true, "a.example.com", true, "B.Example.COM.") ||
+        !CookieIsSameSite(false, "example.com", false, "www.example.com") ||
+        !CookieIsSameSite(true, "x.app.co.uk", true, "app.co.uk") ||
+        !CookieIsSameSite(true, "10.0.0.1", true, "10.0.0.1"))
+    {
+        STFAIL("same-site-positive");
+    }
+    if (CookieIsSameSite(true, "example.com", false, "example.com") || // scheme differs
+        CookieIsSameSite(true, "a.test", true, "b.test") || CookieIsSameSite(true, "a.co.uk", true, "b.co.uk") ||
+        CookieIsSameSite(true, "alice.github.io", true, "bob.github.io") ||
+        CookieIsSameSite(true, "10.0.0.1", true, "10.0.0.2") || CookieIsSameSite(true, "", true, "") ||
+        CookieIsSameSite(true, nullptr, true, "a.test"))
+    {
+        STFAIL("same-site-negative");
+    }
+    // A cross-site subresource response may only set SameSite=None; Secure.
+    JarClear();
+    CookieSetFromHeader("example.com", "/", "xs_lax=1; Path=/", kNow, true, /*is_same_site=*/false,
+                        /*is_top_level_nav=*/false);
+    CookieSetFromHeader("example.com", "/", "xs_strict=1; SameSite=Strict; Path=/", kNow, true, false, false);
+    CookieSetFromHeader("example.com", "/", "xs_none=1; SameSite=None; Secure; Path=/", kNow, true, false, false);
+    // ... while a cross-site top-level navigation may set Lax / Strict.
+    CookieSetFromHeader("example.com", "/", "nav_lax=1; Path=/", kNow, true, false, /*is_top_level_nav=*/true);
+    get("example.com", "/", true);
+    if (contains(out, "xs_lax=") || contains(out, "xs_strict=") || !contains(out, "xs_none=1") ||
+        !contains(out, "nav_lax=1"))
+    {
+        STFAIL("same-site-set-gate");
+    }
+
     // Persistence round-trip through memory: the exact serializer / parser
     // CookieJarSave / CookieJarLoad use, without the FAT32 calls (so the
     // user's COOKIES.TXT is never touched at boot).
@@ -1738,9 +1856,10 @@ void CookieSelfTest()
 
     JarClear();
 
-    SerialWrite("[cookie-selftest] PASS (set+match, secure-gate, expiry, overwrite, "
-                "domain-suffix, ordering, host-only, psl+ip, prefixes, samesite all verified; "
-                "disk round-trip GAP'd)\n");
+    SerialWrite(
+        "[cookie-selftest] PASS (set+match, secure-gate, expiry, overwrite, "
+        "domain-suffix, ordering, host-only, psl+ip, prefixes, samesite, same-site classify+set-gate all verified; "
+        "disk round-trip GAP'd)\n");
 }
 
 } // namespace duetos::net
