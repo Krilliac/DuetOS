@@ -613,11 +613,58 @@ i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, b
     return FinishRegularIo(&guard, acquired, wrote);
 }
 
+// Gate for every Linux path that writes guest bytes to COM1 (the
+// reserved-tty fd 1/2 and sendfile to fd 1/2). COM1 is the kernel log
+// and audit channel, so this is the same policy as native SYS_WRITE
+// (kernel/syscall/syscall.cpp DoWrite): kCapSerialConsole is required,
+// and a denial is counted toward the sandbox-denial threshold and logged
+// at the shared rate limit. Without it a sandboxed ELF could forge
+// kernel log lines or flood the serial port.
+bool LinuxTtySerialWriteAllowed(const core::Process* p)
+{
+    if (p != nullptr && core::ProcessHasCap(p, core::kCapSerialConsole))
+        return true;
+    const u64 denial_index = core::RecordSandboxDenial(core::kCapSerialConsole);
+    if (p != nullptr && core::ShouldLogDenial(denial_index))
+    {
+        arch::SerialWrite("[linux] denied tty-write pid=");
+        arch::SerialWriteHex(p->pid);
+        arch::SerialWrite(" cap=");
+        arch::SerialWrite(core::CapName(core::kCapSerialConsole));
+        arch::SerialWrite(" denial_idx=");
+        arch::SerialWriteHex(denial_index);
+        arch::SerialWrite("\n");
+    }
+    return false;
+}
+
+// Reserved-tty (state 1) stdout/stderr write: copy up to kLinuxIoMax
+// bytes from the user buffer and emit them on COM1, behind the serial
+// console cap gate. The caller has already rejected fd 0.
+i64 LinuxTtyWriteToSerial(core::Process* p, u64 user_buf, u64 len)
+{
+    if (!LinuxTtySerialWriteAllowed(p))
+        return kEACCES;
+    const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+    if (to_copy == 0)
+        return 0;
+    u8 kbuf[kLinuxIoMax];
+    if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io",
+                     "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
+        return kEFAULT;
+    }
+    arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+    return static_cast<i64>(to_copy);
+}
+
 } // namespace
 
 // Linux: write(fd, buf, count).
-//   fd 0/1/2 start in state 1 (reserved-tty): fd 1/2 write to COM1, fd 0
-//   returns -EBADF. When redirected (dup2/dup3 or spawn-time stdio pipe
+//   fd 0/1/2 start in state 1 (reserved-tty): fd 1/2 write to COM1 (only
+//   with kCapSerialConsole, else -EACCES), fd 0 returns -EBADF. When
+//   redirected (dup2/dup3 or spawn-time stdio pipe
 //   attachment), the slot holds a non-TTY kind (e.g. state 4 = PipeWrite)
 //   and dispatches through the normal fd table below.
 i64 DoWrite(u64 fd, u64 user_buf, u64 len)
@@ -657,18 +704,7 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
             KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "write: tty stdin -> EBADF; fd", fd);
             return kEBADF;
         }
-        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
-        if (to_copy == 0)
-            return 0;
-        u8 kbuf[kLinuxIoMax];
-        if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io",
-                         "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
-            return kEFAULT;
-        }
-        arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
-        return static_cast<i64>(to_copy);
+        return LinuxTtyWriteToSerial(p, user_buf, len);
     }
     // Pipe-write end → dispatch to kernel pipe pool.
     if (state == 4)
@@ -1441,6 +1477,8 @@ i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64
 {
     if (fd == 1 || fd == 2)
     {
+        if (!LinuxTtySerialWriteAllowed(process))
+            return kEACCES;
         const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
         if (to_copy > 0)
             arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
@@ -1505,6 +1543,11 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
         return kEBADF;
     if (count == 0)
         return 0;
+    // fd 1/2 output goes to COM1 (SendfileWriteChunk). Gate it before the
+    // first read so a denied caller does not consume input bytes it can
+    // never write.
+    if ((out_fd == 1 || out_fd == 2) && !LinuxTtySerialWriteAllowed(p))
+        return kEACCES;
 
     i64 off = 0;
     if (user_offset != 0)

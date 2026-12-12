@@ -117,9 +117,24 @@ void DoAudioWrite(arch::TrapFrame* frame)
     frame->rax = frames_accepted; // frames accepted
 }
 
+// SYS_AUDIO_READ is a Dynamic syscall with a zero gate mask, so this handler
+// is the only policy point. Microphone capture is the audio twin of global
+// keyboard/mouse polling (an eavesdropping surface), so it requires
+// kCapInput, the cap that already gates the keylogger-class input syscalls.
+// The check runs before CaptureStart: a capless caller must never switch the
+// microphone on or drain the shared capture ring. The denial returns 0 frames,
+// the same shape as "no capture device", and is counted toward the sandbox
+// denial threshold.
 void DoAudioRead(arch::TrapFrame* frame)
 {
     namespace ab = ::duetos::subsystems::audio;
+    const Process* proc = CurrentProcess();
+    if (proc == nullptr || !ProcessHasCap(proc, kCapInput))
+    {
+        (void)RecordSandboxDenial(kCapInput);
+        frame->rax = 0;
+        return;
+    }
     const auto user_dst = reinterpret_cast<void*>(frame->rdi);
     u64 len = frame->rsi;
     if (user_dst == nullptr || len < ab::kBytesPerFrame || !ab::CaptureIsActive())

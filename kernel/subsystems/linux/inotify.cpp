@@ -20,6 +20,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "fs/fs_watch.h"
+#include "fs/vfs.h"
 #include "ipc/kfile.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -53,10 +54,17 @@ struct InotifyEvent
     char name[kInotifyPathCap];
 };
 
+// `path` is the watch key in the publishers' namespace: the backend path
+// the caller's own open() would reach (VfsMapPathForProcess), never the raw
+// string the caller passed. `matchable` is false when that path lies in the
+// immutable embedded ramfs, which publishes no events: such a watch must
+// never match, because its namespace-relative spelling ("/tmp" inside a
+// sandbox root) can collide with a global backend path.
 struct InotifyWatch
 {
     bool in_use;
-    u8 _pad[3];
+    bool matchable;
+    u8 _pad[2];
     i32 wd;
     u32 mask;
     char path[kInotifyPathCap];
@@ -184,6 +192,38 @@ bool PathHasParentTraversal(const char* path)
         }
     }
     return false;
+}
+
+// Resolve an inotify_add_watch path exactly the way the caller's open()
+// does (syscall_file.cpp DoOpenat): canonicalize against its cwd and
+// expand symlinks inside its namespace root (CopyAndCanonicalizeLinuxPath),
+// then map through its root / visible mounts (VfsMapPathForProcess). The
+// result is the backend path FS-mutation publishers emit, so a sandboxed
+// watcher of "/tmp" is keyed on its own jail's backend path and no longer
+// matches global "/tmp/..." events. IN_DONT_FOLLOW keeps a final symlink
+// unexpanded, as on Linux. Returns 0 or a negative Linux errno.
+i64 ResolveWatchPath(core::Process* p, u64 user_path, u32 mask, char (&out)[kInotifyPathCap], bool* out_matchable)
+{
+    constexpr u32 kInDontFollow = 0x02000000;
+    out[0] = '\0';
+    *out_matchable = false;
+    char canon[256];
+    const i64 rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, (mask & kInDontFollow) == 0);
+    if (rc < 0)
+        return rc;
+    fs::VfsBackendTarget target{};
+    if (!fs::VfsMapPathForProcess(p, canon, sizeof(canon), &target))
+        return kENOENT;
+    u32 len = 0;
+    while (len < sizeof(target.backend_path) && target.backend_path[len] != '\0')
+        ++len;
+    if (len == 0 || len >= sizeof(target.backend_path))
+        return kEINVAL;
+    if (len >= kInotifyPathCap)
+        return kENAMETOOLONG;
+    CopyPath(target.backend_path, out);
+    *out_matchable = (target.backend != fs::VfsBackend::Ramfs && target.backend != fs::VfsBackend::Invalid);
+    return 0;
 }
 
 i32 InotifyAlloc(u64 owner_pid)
@@ -321,7 +361,7 @@ void InotifyPublish(const char* path, u32 watch_mask)
         for (u32 w = 0; w < kInotifyWatchCap; ++w)
         {
             InotifyWatch& watch = inst.watches[w];
-            if (!watch.in_use)
+            if (!watch.in_use || !watch.matchable)
                 continue;
             if ((watch.mask & mask) == 0)
                 continue;
@@ -594,18 +634,16 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
         return kEINVAL;
     }
     char path[kInotifyPathCap];
-    const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+    bool matchable = false;
+    const i64 resolve_rc = ResolveWatchPath(p, user_path, static_cast<u32>(mask), path, &matchable);
+    if (resolve_rc < 0)
     {
         core::LinuxFdAcquiredRelease(&acquired);
-        return kEFAULT;
+        return resolve_rc;
     }
-    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
-    {
-        core::LinuxFdAcquiredRelease(&acquired);
-        return kENAMETOOLONG;
-    }
-    if (path[0] == '\0' || PathHasParentTraversal(path))
+    // Defence in depth: the resolved key is canonical, so a ".." component
+    // here means a resolver bug; never store it as a watch key.
+    if (PathHasParentTraversal(path))
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEINVAL;
@@ -625,7 +663,7 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
     constexpr u32 kInMaskAdd = 0x20000000;
     for (u32 w = 0; w < kInotifyWatchCap; ++w)
     {
-        if (inst.watches[w].in_use && PathEqual(inst.watches[w].path, path))
+        if (inst.watches[w].in_use && inst.watches[w].matchable == matchable && PathEqual(inst.watches[w].path, path))
         {
             if ((mask & kInMaskAdd) != 0)
                 inst.watches[w].mask |= static_cast<u32>(mask);
@@ -640,6 +678,7 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
         if (!inst.watches[w].in_use)
         {
             inst.watches[w].in_use = true;
+            inst.watches[w].matchable = matchable;
             inst.watches[w].wd = inst.next_wd++;
             inst.watches[w].mask = static_cast<u32>(mask);
             CopyPath(path, inst.watches[w].path);

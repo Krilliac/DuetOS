@@ -5398,3 +5398,22 @@ if(NOT MSVC)
         add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
     endforeach()
 endif()
+
+# Deep-pass wave 2 lane w2c: capability / credential / namespace gates.
+# A-S7/B-S4: SYS_AUDIO_READ requires kCapInput before CaptureStart.
+add_host_test(audio_capture_cap_deep)
+target_compile_definitions(test_audio_capture_cap_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(audio_capture_cap_deep syscall/audio_syscall.cpp "void DoAudioRead" audio_read_handler)
+# B-S9: Linux credential setters refuse changes they cannot apply.
+add_host_test(linux_cred_setters_deep)
+target_compile_definitions(test_linux_cred_setters_deep PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_cred_setters_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_cred.cpp")
+# B-S19: Linux tty fd 1/2 writes to COM1 require kCapSerialConsole.
+add_host_test(linux_tty_serial_cap_deep)
+target_compile_definitions(test_linux_tty_serial_cap_deep PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxTtySerialWriteAllowed" lts_tty_gate)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 LinuxTtyWriteToSerial" lts_tty_write)
+# B-S15: inotify watches resolve through the caller's namespace.
+add_host_test(linux_inotify_namespace_deep)
+target_compile_definitions(test_linux_inotify_namespace_deep PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_linux_inotify_namespace_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp")
