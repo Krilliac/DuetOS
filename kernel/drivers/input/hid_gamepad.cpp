@@ -890,7 +890,9 @@ bool GamepadExtractLayout(const u8* desc, u32 len, HidGamepadLayout* out)
                 report_id = static_cast<u8>(value);
                 break;
             case 9:
-                report_count = value;
+                // Clamp like the Rust first pass: an uncapped count drives
+                // the per-field loops below for up to 2^32 iterations.
+                report_count = (value > kGamepadHidMaxReportCount) ? kGamepadHidMaxReportCount : value;
                 break;
             }
         }
@@ -923,7 +925,19 @@ bool GamepadExtractLayout(const u8* desc, u32 len, HidGamepadLayout* out)
                     input_id_set = true;
                 }
                 const bool is_constant = (value & 0x01) != 0;
-                const u32 field_bits = report_size * report_count;
+                // Widen before multiplying: report_size is an arbitrary
+                // u32 from the device. Reject a layout whose Input items
+                // exceed any deliverable report; past this check every
+                // field offset below (bit_offset + i * report_size, with
+                // i < report_count) stays under kGamepadMaxInputReportBits,
+                // so the u32 arithmetic cannot wrap.
+                const u64 field_bits_64 = static_cast<u64>(report_size) * static_cast<u64>(report_count);
+                if (static_cast<u64>(bit_offset) + field_bits_64 > kGamepadMaxInputReportBits)
+                {
+                    *out = {};
+                    return false;
+                }
+                const u32 field_bits = static_cast<u32>(field_bits_64);
 
                 if (!is_constant && usage_page == kUsagePageGeneric)
                 {

@@ -53,9 +53,15 @@ mm::DmaBuffer g_rcs_ring = {};
 // the value the engine was told to store.
 mm::DmaBuffer g_rcs_scratch = {};
 
-// Hand-rolled remembered (driver, info) pointer used by the
-// store-imm probe so it doesn't re-walk `gpu.cpp`'s GpuInfo
-// records each time. Set by Bringup; consulted by the probe.
+// Driver-owned snapshot of the GpuInfo Bringup ran against, and the
+// pointer the ring consumers dereference. Bringup's argument is a
+// caller-owned object (GpuInit probes a stack-local record before
+// copying it into its table), so retaining `&g` left every later ring
+// submission reading a dead stack frame for `mmio_virt`. The copy lives
+// for the boot, like the RCS ring it describes; the MMIO mapping it
+// names is never unmapped (GpuShutdown retains mappings). Written once
+// by Bringup during single-threaded GpuInit; read-only afterwards.
+GpuInfo g_intel_info_storage = {};
 const GpuInfo* g_intel_info = nullptr;
 
 // One cached GGTT mapping is enough for the first consumer: the
@@ -703,7 +709,8 @@ void Probe(GpuInfo& g)
     }
 
     g_brought_up = true;
-    g_intel_info = &g;
+    g_intel_info_storage = g;
+    g_intel_info = &g_intel_info_storage;
     arch::SerialWrite("[gpu/intel/rcs] ring online head=tail=");
     arch::SerialWriteHex(head);
     arch::SerialWrite(" ctl=");

@@ -128,6 +128,33 @@ def high_dpi_mouse() -> bytes:
     ])
 
 
+
+def huge_report_count_mouse() -> bytes:
+    # Regression seed: boot-style mouse whose Wheel Input item declares a
+    # 4-byte Report Count of 0xFFFFFFFF. The mouse-layout pass walks one
+    # iteration per declared field, so an uncapped count stalls the
+    # harness for ~4.3e9 iterations (libFuzzer -timeout fires); with the
+    # shared 4096 cap the walk is bounded.
+    return bytes([
+        0x05, 0x01,        # Usage Page (Generic Desktop)
+        0x09, 0x02,        # Usage (Mouse)
+        0xA1, 0x01,        # Collection (Application)
+        0x09, 0x01,        #   Usage (Pointer)
+        0xA1, 0x00,        #   Collection (Physical)
+        0x09, 0x30,        #     Usage (X)
+        0x09, 0x31,        #     Usage (Y)
+        0x15, 0x81,        #     Logical Minimum (-127)
+        0x25, 0x7F,        #     Logical Maximum (127)
+        0x75, 0x08,        #     Report Size (8)
+        0x95, 0x02,        #     Report Count (2)
+        0x81, 0x06,        #     Input (Data, Var, Rel)
+        0x09, 0x38,        #     Usage (Wheel)
+        0x97, 0xFF, 0xFF, 0xFF, 0xFF,  # Report Count (0xFFFFFFFF)
+        0x81, 0x06,        #     Input (Data, Var, Rel)
+        0xC0,              #   End Collection
+        0xC0,              # End Collection
+    ])
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/usbhid"
     os.makedirs(out, exist_ok=True)
@@ -135,6 +162,7 @@ def main():
     open(os.path.join(out, "boot_keyboard.bin"), "wb").write(boot_keyboard())
     open(os.path.join(out, "boot_mouse.bin"), "wb").write(boot_mouse())
     open(os.path.join(out, "high_dpi_mouse.bin"), "wb").write(high_dpi_mouse())
+    open(os.path.join(out, "huge_report_count_mouse.bin"), "wb").write(huge_report_count_mouse())
 
     print(f"seeded {out}: {len(os.listdir(out))} files")
 

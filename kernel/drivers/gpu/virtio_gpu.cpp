@@ -354,6 +354,11 @@ struct ControlQ
 constinit ControlQ g_cq = {};
 constinit VirtioDisplayInfo g_last_display = {};
 
+#if defined(DUETOS_HOST_TEST)
+constinit VirtioGpuTestResponder g_test_responder = nullptr;
+alignas(4) constinit u16 g_test_notify_sink = 0;
+#endif
+
 u8 ReadStatus()
 {
     return *reinterpret_cast<volatile u8*>(g_last.common_cfg + kCcDeviceStatus);
@@ -637,6 +642,22 @@ bool SubmitControlq(u32 req_len, u32 resp_len, u32* resp_bytes_out)
     asm volatile("mfence" ::: "memory");
     *reinterpret_cast<volatile u16*>(g_cq.notify_reg) = 0;
 
+#if defined(DUETOS_HOST_TEST)
+    // Fake device: complete the chain synchronously, like a host that
+    // services the notify before the first poll.
+    if (g_test_responder != nullptr)
+    {
+        const u32 written = g_test_responder(g_cq.req_buf, req_len, g_cq.resp_buf, resp_len);
+        if (written != 0)
+        {
+            const u16 used_slot_fake = g_cq.last_used_idx % g_cq.queue_size;
+            g_cq.used_ring[used_slot_fake].id = 0;
+            g_cq.used_ring[used_slot_fake].len = written;
+            g_cq.used_hdr->idx = static_cast<u16>(g_cq.last_used_idx + 1);
+        }
+    }
+#endif
+
     u64 spins = 0;
     while (g_cq.used_hdr->idx == g_cq.last_used_idx)
     {
@@ -907,6 +928,10 @@ constinit GpuResourceHandle g_scanout_vram = kInvalidGpuResource;
 struct PendingResourceCleanup
 {
     bool active;
+    // False when the backing is not ours to free on UNREF ACK: the
+    // previous-mode recovery in VirtioGpuResetScanout reattaches the
+    // backing the CPU framebuffer still maps, which stays retained.
+    bool free_backing;
     u32 resource_id;
     ::duetos::mm::PhysAddr backing_phys;
     u64 backing_bytes;
@@ -981,15 +1006,19 @@ bool TryReleasePendingResource()
     if (SubmitHeaderCommandResultFor(sizeof(ResUnref), "RESOURCE_UNREF(cleanup)") != HeaderCommandResult::kOk)
         return false;
 
-    FreeScanoutBacking(g_pending_cleanup.backing_phys, g_pending_cleanup.backing_bytes);
+    const bool free_backing = g_pending_cleanup.free_backing;
+    if (free_backing)
+        FreeScanoutBacking(g_pending_cleanup.backing_phys, g_pending_cleanup.backing_bytes);
     g_pending_cleanup = {};
-    arch::SerialWrite("[virtio-gpu] resource-lifecycle: cleanup ACKed; backing released\n");
+    arch::SerialWrite(free_backing ? "[virtio-gpu] resource-lifecycle: cleanup ACKed; backing released\n"
+                                   : "[virtio-gpu] resource-lifecycle: cleanup ACKed; backing retained (CPU-mapped)\n");
     return true;
 }
 
-void RememberPendingResource(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes)
+void RememberPendingResource(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes, bool free_backing)
 {
     g_pending_cleanup.active = true;
+    g_pending_cleanup.free_backing = free_backing;
     g_pending_cleanup.resource_id = kScanoutResourceId;
     g_pending_cleanup.backing_phys = backing_phys;
     g_pending_cleanup.backing_bytes = backing_bytes;
@@ -997,15 +1026,16 @@ void RememberPendingResource(::duetos::mm::PhysAddr backing_phys, u64 backing_by
 }
 
 bool CleanupFailedSetup(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes, bool resource_may_exist,
-                        const char* stage)
+                        bool owns_backing, const char* stage)
 {
     if (!resource_may_exist)
     {
-        FreeScanoutBacking(backing_phys, backing_bytes);
+        if (owns_backing)
+            FreeScanoutBacking(backing_phys, backing_bytes);
         return false;
     }
 
-    RememberPendingResource(backing_phys, backing_bytes);
+    RememberPendingResource(backing_phys, backing_bytes, owns_backing);
     if (!TryReleasePendingResource())
     {
         arch::SerialWrite("[virtio-gpu] setup-scanout: ");
@@ -1015,9 +1045,16 @@ bool CleanupFailedSetup(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes, 
     return false;
 }
 
-} // namespace
+// Backing supplied by the caller instead of freshly allocated. The
+// caller keeps ownership on failure: no setup failure path frees it.
+struct ExistingBacking
+{
+    ::duetos::mm::PhysAddr phys;
+    u64 bytes;
+    void* va;
+};
 
-bool VirtioGpuSetupScanout(u32 width, u32 height)
+bool SetupScanoutOn(u32 width, u32 height, const ExistingBacking* existing)
 {
     if (g_scanout.ready && g_scanout.width == width && g_scanout.height == height)
         return true;
@@ -1046,21 +1083,39 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
 
     const u64 pitch = static_cast<u64>(width) * 4;
     const u64 bytes = pitch * height;
-    const u64 pages = (bytes + kPageSize - 1) / kPageSize;
-    auto base_r = ::duetos::mm::AllocateContiguousFrames(pages);
-    if (!base_r)
+    const bool owns_backing = (existing == nullptr);
+    ::duetos::mm::PhysAddr base = 0;
+    void* backing_va = nullptr;
+    if (existing != nullptr)
     {
-        arch::SerialWrite("[virtio-gpu] setup-scanout: could not allocate ");
-        arch::SerialWriteHex(pages);
-        arch::SerialWrite(" contiguous frames for backing\n");
-        return false;
+        // Reattach a backing the caller still owns (and the CPU
+        // framebuffer may still map). Keep its pixels.
+        if (existing->va == nullptr || existing->bytes < bytes)
+        {
+            arch::SerialWrite("[virtio-gpu] setup-scanout: supplied backing too small\n");
+            return false;
+        }
+        base = existing->phys;
+        backing_va = existing->va;
     }
-    const ::duetos::mm::PhysAddr base = base_r.value();
-    void* backing_va = ::duetos::mm::PhysToVirt(base);
-    // Zero the backing so the first flush shows a predictable colour
-    // rather than stale kernel memory.
-    for (u64 i = 0; i < bytes; ++i)
-        static_cast<u8*>(backing_va)[i] = 0;
+    else
+    {
+        const u64 pages = (bytes + kPageSize - 1) / kPageSize;
+        auto base_r = ::duetos::mm::AllocateContiguousFrames(pages);
+        if (!base_r)
+        {
+            arch::SerialWrite("[virtio-gpu] setup-scanout: could not allocate ");
+            arch::SerialWriteHex(pages);
+            arch::SerialWrite(" contiguous frames for backing\n");
+            return false;
+        }
+        base = base_r.value();
+        backing_va = ::duetos::mm::PhysToVirt(base);
+        // Zero the backing so the first flush shows a predictable colour
+        // rather than stale kernel memory.
+        for (u64 i = 0; i < bytes; ++i)
+            static_cast<u8*>(backing_va)[i] = 0;
+    }
 
     bool resource_may_exist = false;
 
@@ -1075,7 +1130,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
         req->height = height;
         const HeaderCommandResult result = SubmitHeaderCommandResultFor(sizeof(ResCreate2d), "RESOURCE_CREATE_2D");
         if (result != HeaderCommandResult::kOk)
-            return CleanupFailedSetup(base, bytes, result == HeaderCommandResult::kTransportFailure,
+            return CleanupFailedSetup(base, bytes, result == HeaderCommandResult::kTransportFailure, owns_backing,
                                       "RESOURCE_CREATE_2D");
         resource_may_exist = true;
     }
@@ -1092,7 +1147,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
         req->entries[0].padding = 0;
         if (SubmitHeaderCommandResultFor(sizeof(ResourceAttachBacking), "RESOURCE_ATTACH_BACKING") !=
             HeaderCommandResult::kOk)
-            return CleanupFailedSetup(base, bytes, resource_may_exist, "RESOURCE_ATTACH_BACKING");
+            return CleanupFailedSetup(base, bytes, resource_may_exist, owns_backing, "RESOURCE_ATTACH_BACKING");
     }
 
     // 3) SET_SCANOUT
@@ -1107,7 +1162,7 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
         req->scanout_id = kScanoutId;
         req->resource_id = kScanoutResourceId;
         if (SubmitHeaderCommandResultFor(sizeof(SetScanout), "SET_SCANOUT") != HeaderCommandResult::kOk)
-            return CleanupFailedSetup(base, bytes, resource_may_exist, "SET_SCANOUT");
+            return CleanupFailedSetup(base, bytes, resource_may_exist, owns_backing, "SET_SCANOUT");
     }
 
     g_scanout.ready = true;
@@ -1149,6 +1204,13 @@ bool VirtioGpuSetupScanout(u32 width, u32 height)
     return true;
 }
 
+} // namespace
+
+bool VirtioGpuSetupScanout(u32 width, u32 height)
+{
+    return SetupScanoutOn(width, height, nullptr);
+}
+
 bool VirtioGpuResetScanout(u32 width, u32 height)
 {
     if (g_scanout.ready && g_scanout.width == width && g_scanout.height == height)
@@ -1166,12 +1228,17 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
         return false;
     }
 
-    // Remember the live geometry so that if the new-size setup fails
-    // AFTER we've torn the old resource down (a device-command failure
-    // the feasibility probe below can't predict), we can rebuild the
-    // PREVIOUS mode instead of leaving the screen bound to freed memory.
+    // Remember the live geometry AND backing so that if the new-size
+    // setup fails AFTER we've torn the old resource down (a device-command
+    // failure the feasibility probe below can't predict), we can rebuild
+    // the PREVIOUS mode on the very same frames. The CPU framebuffer
+    // (framebuffer.cpp) maps this backing until the caller rebinds it, so
+    // the frames are not returned to the allocator unless a replacement
+    // scanout on DIFFERENT frames is committed.
     const u32 old_width = g_scanout.width;
     const u32 old_height = g_scanout.height;
+    const ExistingBacking old_backing = {static_cast<::duetos::mm::PhysAddr>(g_scanout.backing_phys),
+                                         g_scanout.backing_bytes, g_scanout.backing_va};
 
     // Feasibility probe: confirm the new backing run is allocatable
     // BEFORE tearing the live scanout down. If the contiguous frames
@@ -1207,8 +1274,9 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
             return false;
     }
 
-    // RESOURCE_UNREF the old 2D resource. The host drops its backing
-    // reference; we then return the guest frames to the allocator.
+    // RESOURCE_UNREF the old 2D resource. Its ACK means the host dropped
+    // its backing reference (UNREF detaches backing), so the device no
+    // longer reads these frames; the CPU framebuffer still may.
     {
         ClearIoBuffers(sizeof(ResUnref), sizeof(GpuCtrlHdr));
         auto* req = reinterpret_cast<volatile ResUnref*>(g_cq.req_buf);
@@ -1219,10 +1287,9 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
             return false;
     }
 
-    // Return the old backing frames + retire the resource-accountant
-    // handles so the leak detector's snapshot stays honest.
-    const u64 old_pages = (g_scanout.backing_bytes + kPageSize - 1) / kPageSize;
-    ::duetos::mm::FreeContiguousFrames(static_cast<::duetos::mm::PhysAddr>(g_scanout.backing_phys), old_pages);
+    // Retire the resource-accountant handles so the leak detector's
+    // snapshot stays honest; whichever scanout is rebuilt below
+    // registers fresh ones.
     if (g_scanout_surface != kInvalidGpuResource)
         GpuSurfaceRelease(g_scanout_surface);
     if (g_scanout_vram != kInvalidGpuResource)
@@ -1241,22 +1308,42 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
     arch::SerialWrite("x");
     arch::SerialWriteHex(height);
     arch::SerialWrite("\n");
-    if (VirtioGpuSetupScanout(width, height))
+    if (SetupScanoutOn(width, height, nullptr))
+    {
+        // The new scanout lives on fresh frames and the device dropped the
+        // old ones at the UNREF ACK. The caller (DisplaySetMode, under the
+        // compositor lock, so no compose is mid-flight) rebinds the
+        // framebuffer to the new backing before anything writes again.
+        FreeScanoutBacking(old_backing.phys, old_backing.bytes);
         return true;
+    }
 
-    // New-size setup failed on a device command AFTER teardown — the old
-    // backing is already freed, so there is no previous scanout left to
-    // fall back to passively. Best-effort: rebuild the PREVIOUS mode from
-    // scratch (its frames were just returned to the allocator, so the
-    // contiguous run is available again) so the display recovers rather
-    // than going dark. Return false either way: the REQUESTED mode was
-    // not applied. The caller rebinds the framebuffer to whatever scanout
-    // is live (recovered old mode, or none) by checking `ready`.
+    // New-size setup failed on a device command AFTER teardown. Best
+    // effort: rebuild the PREVIOUS mode on the SAME frames, which the CPU
+    // framebuffer still maps, so the display recovers with its pixels
+    // intact. Return false either way: the REQUESTED mode was not applied.
+    // The caller rebinds the framebuffer to whatever scanout is live
+    // (recovered old mode, or none) by checking `ready`.
     arch::SerialWrite("[virtio-gpu] reset-scanout: new-mode setup failed; restoring previous mode\n");
-    if (old_width != 0 && old_height != 0 && VirtioGpuSetupScanout(old_width, old_height))
+    if (old_width != 0 && old_height != 0 && SetupScanoutOn(old_width, old_height, &old_backing))
+    {
         arch::SerialWrite("[virtio-gpu] reset-scanout: previous mode restored\n");
-    else
-        arch::SerialWrite("[virtio-gpu] reset-scanout: RECOVERY FAILED — scanout is down\n");
+        return false;
+    }
+
+    // Nothing could be rebuilt. The framebuffer still points at the old
+    // frames and there is no live scanout to repoint it at, so keep them
+    // allocated for the boot: returning them would let the compositor's
+    // blits land in whatever the allocator hands out next. Nothing in this
+    // TU can observe a later framebuffer rebind, so the run is never
+    // reclaimed; it is bounded to one framebuffer on a path that already
+    // left the display dark.
+    arch::SerialWrite("[virtio-gpu] reset-scanout: RECOVERY FAILED — scanout is down; old backing retained "
+                      "(framebuffer still maps it) phys=");
+    arch::SerialWriteHex(old_backing.phys);
+    arch::SerialWrite("/");
+    arch::SerialWriteHex(old_backing.bytes);
+    arch::SerialWrite("\n");
     return false;
 }
 
@@ -1363,5 +1450,23 @@ bool VirtioGpuSetScanoutEnabled(bool enable)
         (void)VirtioGpuFlushScanout(0, 0, g_scanout.width, g_scanout.height);
     return true;
 }
+
+#if defined(DUETOS_HOST_TEST)
+bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder)
+{
+    g_cq = {};
+    g_scanout = {};
+    g_pending_cleanup = {};
+    g_scanout_enabled = true;
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    if (!AllocateQueueRings(g_cq))
+        return false;
+    g_cq.notify_reg = reinterpret_cast<volatile u8*>(&g_test_notify_sink);
+    g_cq.up = true;
+    g_test_responder = responder;
+    return true;
+}
+#endif
 
 } // namespace duetos::drivers::gpu

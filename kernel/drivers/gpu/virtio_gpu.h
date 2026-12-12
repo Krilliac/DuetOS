@@ -202,4 +202,19 @@ bool VirtioGpuFlushScanout(u32 x, u32 y, u32 w, u32 h);
 /// three low-power DPMS targets map to the same disable command.
 bool VirtioGpuSetScanoutEnabled(bool enable);
 
+#if defined(DUETOS_HOST_TEST)
+/// Host-test seam only (never built into the kernel). A synchronous fake
+/// controlq device: called at every notify with the request bytes, it
+/// writes the response and returns its length, or returns 0 to model a
+/// device that never completes (the submit then times out and faults the
+/// queue, exactly as on hardware).
+using VirtioGpuTestResponder = u32 (*)(const u8* req, u32 req_len, u8* resp, u32 resp_cap);
+
+/// Reset every scanout/controlq global to its boot state (without freeing
+/// anything) and arm a controlq whose rings come from the frame-allocator
+/// stubs, as if VirtioGpuBringUp had succeeded. Returns false if a ring
+/// page could not be allocated.
+bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder);
+#endif
+
 } // namespace duetos::drivers::gpu

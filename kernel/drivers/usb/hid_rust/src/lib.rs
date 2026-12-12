@@ -56,6 +56,17 @@ const KIND_OTHER: u8 = 9;
 const GLOBAL_STACK_MAX: usize = 4;
 const LOCAL_USAGE_MAX_COUNT: usize = 8;
 
+// Cap on a declared Report Count. Real HID reports never exceed a few
+// hundred fields per item; 4096 is far past anything legitimate. Every
+// pass over the descriptor clamps through `cap_report_count` so a
+// malicious `report_count = u32::MAX` cannot drive a per-field loop into
+// a multi-billion-iteration stall during enumeration.
+const MAX_REPORT_COUNT: u32 = 4096;
+
+fn cap_report_count(data: u32) -> u32 {
+    data.min(MAX_REPORT_COUNT)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DuetosUsbHidReportSummary {
@@ -314,21 +325,7 @@ pub unsafe extern "C" fn duetos_usbhid_parse_descriptor(
                     }
                 }
                 GLOBAL_REPORT_SIZE => gs.report_size = data,
-                GLOBAL_REPORT_COUNT => {
-                    // Cap at a generous-but-bounded value so a malicious
-                    // HID descriptor declaring `report_count = u32::MAX`
-                    // cannot drive the downstream
-                    // `for field_index in 0..gs.report_count` loop into
-                    // a multi-billion-iteration DoS in IRQ context. Real
-                    // HID reports never exceed a few hundred fields per
-                    // collection; 4096 is far past anything legitimate.
-                    const MAX_REPORT_COUNT: u32 = 4096;
-                    gs.report_count = if data > MAX_REPORT_COUNT {
-                        MAX_REPORT_COUNT
-                    } else {
-                        data
-                    };
-                }
+                GLOBAL_REPORT_COUNT => gs.report_count = cap_report_count(data),
                 GLOBAL_REPORT_ID => {
                     gs.report_id = data;
                     // HID Report IDs are one-byte, non-zero values. Keep the
@@ -480,7 +477,7 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
                 GLOBAL_USAGE_PAGE => gs.usage_page = data_u as u16,
                 GLOBAL_LOGICAL_MIN => logical_min = data_s,
                 GLOBAL_REPORT_SIZE => gs.report_size = data_u,
-                GLOBAL_REPORT_COUNT => gs.report_count = data_u,
+                GLOBAL_REPORT_COUNT => gs.report_count = cap_report_count(data_u),
                 GLOBAL_REPORT_ID => {
                     gs.report_id = data_u;
                     if out.report_id == 0 && data_u != 0 && data_u <= 0xFF {
@@ -603,4 +600,77 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
 
     out.valid = out.x.present && out.y.present;
     out.valid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Boot-style mouse: X/Y as two signed 8-bit fields, then a Wheel
+    // Input item whose 4-byte Report Count is `count`.
+    fn mouse_with_wheel_count(count: u32) -> [u8; 35] {
+        let c = count.to_le_bytes();
+        [
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x02, // Usage (Mouse)
+            0xA1, 0x01, // Collection (Application)
+            0x09, 0x01, // Usage (Pointer)
+            0xA1, 0x00, // Collection (Physical)
+            0x09, 0x30, // Usage (X)
+            0x09, 0x31, // Usage (Y)
+            0x15, 0x81, // Logical Minimum (-127)
+            0x25, 0x7F, // Logical Maximum (127)
+            0x75, 0x08, // Report Size (8)
+            0x95, 0x02, // Report Count (2)
+            0x81, 0x06, // Input (Data, Var, Rel)
+            0x09, 0x38, // Usage (Wheel)
+            0x97, c[0], c[1], c[2], c[3], // Report Count (4-byte)
+            0x81, 0x06, // Input (Data, Var, Rel)
+            0xC0, // End Collection
+            0xC0, // End Collection
+        ]
+    }
+
+    fn extract(desc: &[u8]) -> (bool, DuetosUsbHidMouseLayout) {
+        let mut out = DuetosUsbHidMouseLayout::default();
+        // SAFETY: `desc` is a live slice for the whole call and `out` is
+        // a uniquely borrowed local; neither aliases the other.
+        let ok = unsafe { duetos_usbhid_extract_mouse_layout(desc.as_ptr(), desc.len() as u32, &mut out) };
+        (ok, out)
+    }
+
+    #[test]
+    fn mouse_pass_caps_report_count_like_summary_pass() {
+        // 0x10000 fields: above the cap, small enough that an uncapped
+        // walk still finishes, so the observable is the bit total.
+        let desc = mouse_with_wheel_count(0x1_0000);
+        let (ok, out) = extract(&desc);
+        assert!(ok);
+        assert!(out.x.present && out.y.present && out.wheel.present);
+        assert_eq!(out.wheel.bit_offset, 16);
+        assert_eq!(out.report_size_bits, 16 + 8 * MAX_REPORT_COUNT);
+
+        let mut summary = DuetosUsbHidReportSummary::default();
+        // SAFETY: as in `extract`.
+        let parsed = unsafe { duetos_usbhid_parse_descriptor(desc.as_ptr(), desc.len() as u32, &mut summary) };
+        assert!(parsed);
+        assert_eq!(summary.input_bits_total, out.report_size_bits);
+    }
+
+    #[test]
+    fn mouse_pass_bounds_u32_max_report_count() {
+        // Uncapped, this walks about 4.3e9 fields during enumeration.
+        let desc = mouse_with_wheel_count(u32::MAX);
+        let (ok, out) = extract(&desc);
+        assert!(ok);
+        assert_eq!(out.report_size_bits, 16 + 8 * MAX_REPORT_COUNT);
+    }
+
+    #[test]
+    fn report_count_cap_boundaries() {
+        assert_eq!(cap_report_count(0), 0);
+        assert_eq!(cap_report_count(MAX_REPORT_COUNT), MAX_REPORT_COUNT);
+        assert_eq!(cap_report_count(MAX_REPORT_COUNT + 1), MAX_REPORT_COUNT);
+        assert_eq!(cap_report_count(u32::MAX), MAX_REPORT_COUNT);
+    }
 }

@@ -5340,3 +5340,43 @@ host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool 
 host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "bool LooksLikePe" w2b_lu_looks_like_pe)
 host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void SubcmdReload" w2b_lu_subcmd_reload)
 host_kernel_function(w2b_kill_and_live_update shell/shell_live_update.cpp "void SubcmdReloadAll" w2b_lu_subcmd_reload_all)
+
+# w2d (C-S7): HID Report Count cap in the gamepad layout walk. Links the
+# real hid_gamepad.cpp; a 0xFFFFFFFF count must stay bounded and a layout
+# whose Input bits wrap u32 or exceed any deliverable report is rejected.
+add_host_test(hid_report_count_cap)
+target_compile_definitions(test_hid_report_count_cap PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(test_hid_report_count_cap PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_gamepad.cpp")
+
+# w2d (C-S1): Intel RCS ring consumers must not retain the caller-owned
+# GpuInfo Bringup ran against (GpuInit's stack record). Links the real
+# intel_gpu.cpp; the probe's record is freed before a ring submission.
+add_host_test(intel_info_lifetime)
+target_compile_definitions(test_intel_info_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_intel_info_lifetime
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_gpu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/intel_guc.cpp"
+)
+
+# w2d (C-S5): virtio-gpu mode reset must not free the scanout backing the CPU
+# framebuffer still maps. Links the real virtio_gpu.cpp against a fake
+# controlq (VirtioGpuInstallTestControlq seam) and a never-reusing fake frame
+# allocator that frees host memory on release.
+add_host_test(virtio_gpu_scanout_lifetime)
+target_compile_definitions(test_virtio_gpu_scanout_lifetime PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_gpu_scanout_lifetime
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/virtio_gpu.cpp"
+)
+
+# w2d (C-S4): virtio-balloon PFN batches the device never acknowledged keep
+# their frames held (no FreeFrame, no reuse of desc 0 / the PFN page) until a
+# device reset. Links the real virtio_balloon.cpp against fake transport.
+add_host_test(virtio_balloon_inflight)
+target_compile_definitions(test_virtio_balloon_inflight PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_virtio_balloon_inflight
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/virtio/virtio_balloon.cpp"
+)

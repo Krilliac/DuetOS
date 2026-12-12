@@ -95,11 +95,23 @@ void VirtioBalloonIrqHandler()
     sync::SpinLockRelease(g_balloon.vq_lock, flags);
 }
 
-bool SubmitPfnBatch(VirtioQueue* q, u32 count)
+// Outcome of one PFN batch. Only kNotPublished means the device never
+// saw the list; after publication the device may read the PFNs (and, on
+// inflate, discard those pages' contents) at any point until it returns
+// the chain, so a batch that was not acknowledged is kInFlight and its
+// frames must stay held.
+enum class PfnSubmit : u8
+{
+    kAcked,
+    kNotPublished,
+    kInFlight,
+};
+
+PfnSubmit SubmitPfnBatch(VirtioQueue* q, u32 count)
 {
     if (!g_balloon.up || q == nullptr || !q->up || count == 0 || count > virtio_irq_contract::kBalloonMaxStepPages ||
         g_balloon.pfn_buf_virt == nullptr)
-        return false;
+        return PfnSubmit::kNotPublished;
 
     {
         auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
@@ -118,11 +130,11 @@ bool SubmitPfnBatch(VirtioQueue* q, u32 count)
     for (u32 spin = 0; spin < 1000000; ++spin)
     {
         if (__atomic_load_n(&g_balloon.q_done, __ATOMIC_ACQUIRE) != 0)
-            return true;
+            return PfnSubmit::kAcked;
         if ((spin & 0xFFu) == 0u && VirtioPciDeviceGone(&g_balloon.layout))
         {
             g_balloon.up = false;
-            return false;
+            return PfnSubmit::kInFlight;
         }
         {
             auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
@@ -130,11 +142,16 @@ bool SubmitPfnBatch(VirtioQueue* q, u32 count)
             sync::SpinLockRelease(g_balloon.vq_lock, flags);
         }
         if (__atomic_load_n(&g_balloon.q_done, __ATOMIC_ACQUIRE) != 0)
-            return true;
+            return PfnSubmit::kAcked;
         asm volatile("pause" ::: "memory");
     }
-    KLOG_WARN("drivers/virtio/balloon", "PFN batch completion timed out");
-    return false;
+    // The device may still own descriptor 0, the PFN scratch page and
+    // every frame it lists. Stop the balloon (no later submit reuses
+    // desc 0 / pfn_buf, no reconcile runs) and leave the frames held;
+    // VirtioBalloonQuiesce returns them only after it resets the device.
+    g_balloon.up = false;
+    KLOG_WARN("drivers/virtio/balloon", "PFN batch completion timed out; balloon stopped, frames held until reset");
+    return PfnSubmit::kInFlight;
 }
 
 void WriteActualPages(u32 actual)
@@ -186,7 +203,10 @@ u32 VirtioBalloonReconcile()
         }
         if (allocated > 0)
         {
-            if (!SubmitPfnBatch(&g_balloon.inflateq, allocated))
+            // Only a batch the device never saw goes straight back to the
+            // allocator. An in-flight (timed-out) batch stays in
+            // held_frames: the host may already have taken those pages.
+            if (SubmitPfnBatch(&g_balloon.inflateq, allocated) == PfnSubmit::kNotPublished)
             {
                 for (u32 i = 0; i < allocated; ++i)
                 {
@@ -205,7 +225,10 @@ u32 VirtioBalloonReconcile()
             const mm::PhysAddr phys = g_balloon.held_frames[g_balloon.held_count - 1 - i];
             g_balloon.pfn_buf_virt[i] = static_cast<u32>(phys >> mm::kPageSizeLog2);
         }
-        if (count > 0 && SubmitPfnBatch(&g_balloon.deflateq, count))
+        // Frames return to the allocator only once the device has
+        // acknowledged the deflate (virtio 1.x 5.5.6); otherwise they stay
+        // held until a device reset.
+        if (count > 0 && SubmitPfnBatch(&g_balloon.deflateq, count) == PfnSubmit::kAcked)
         {
             for (u32 i = 0; i < count; ++i)
             {

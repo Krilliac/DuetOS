@@ -19,6 +19,7 @@ set -euo pipefail
 HOST_TEST_CRATES=(
     "kernel/net/parsers_rust"
     "kernel/drivers/usb/msc_scsi_rust"
+    "kernel/drivers/usb/hid_rust"
     "kernel/util/img_meta_rust"
     "kernel/loader/exec_meta_rust"
     "kernel/fs/ntfs_rust"
