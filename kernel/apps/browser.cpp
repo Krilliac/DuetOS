@@ -7336,10 +7336,17 @@ void BrowserSelfTest()
         for (const char* drop : kDrop)
             net::CookieSetFromHeader(kHost, "/", drop, now, /*is_secure=*/true);
         net::CookieJarSave();
+        // Probe value: 0xC1 / 0xC2 names the failed sub-check.
         if (!c1_ok)
+        {
             SerialWrite("[browser] cookie check C1 (D-S4 secure-over-http) did not hold\n");
+            KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xC1u);
+        }
         if (!c2_ok)
+        {
             SerialWrite("[browser] cookie check C2 (D-S8 samesite) did not hold\n");
+            KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xC2u);
+        }
         if (!c1_ok || !c2_ok)
             pass = false;
     }

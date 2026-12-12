@@ -1,11 +1,15 @@
 // w2f (D-S14): the privileged `duetos.fs.write` executor must replace, never
-// delete-first (kernel/web/priv_fs_write.cpp).
+// delete-first, and must survive a crash at any point (kernel/web/priv_fs_write.cpp).
 //
 // Before the fix ExecFsWrite deleted the existing file (ignoring the result)
 // and then created the new one, so a create that failed (disk full, I/O error,
-// out of memory) lost the old contents. The executor now stages and verifies
-// the new bytes beside the target, under the volume lock, before touching the
-// old name, and the staging name must itself lie inside the armed roots.
+// out of memory) lost the old contents. The executor now writes a header-
+// verified staging copy beside the target, under the volume lock, before
+// touching the old name; the next write (or PrivFsRecover) rolls an
+// interrupted replace forward from that copy, and an unverifiable copy with no
+// target is quarantined, never deleted. TestCrashAtEveryWrite cuts the power
+// after every disk write (and again inside the recovery) and requires old-or-
+// new contents afterwards.
 //
 // Runs against a real FAT32 image (fat32*.cpp) on a hosted RAM disk.
 
@@ -20,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -35,6 +40,38 @@ constexpr duetos::u64 kFormatSectors = 70000ull; // >= 65525 data clusters (FAT3
 
 std::vector<duetos::u8> g_disk;
 duetos::u64 g_sectors = 0;
+
+// Crash model: g_write_budget < 0 is unlimited; otherwise it is the number of
+// BlockDeviceWrite calls still allowed to reach the disk, after which every
+// write and flush fails. The disk then holds exactly the first N writes of an
+// uninterrupted run: what a power cut after write N leaves behind (writes are
+// treated as atomic per call; the driver's directory entries and FAT entries
+// are single-sector writes). Every applied sector is undo-logged, so a test
+// can rewind the image to any earlier checkpoint cheaply.
+long g_write_budget = -1;
+duetos::u64 g_write_calls = 0;
+struct UndoSector
+{
+    duetos::u64 lba;
+    std::vector<duetos::u8> old;
+};
+std::vector<UndoSector> g_undo;
+int g_warn_logs = 0;
+
+std::size_t Checkpoint()
+{
+    return g_undo.size();
+}
+
+void Rewind(std::size_t cp)
+{
+    while (g_undo.size() > cp)
+    {
+        const UndoSector& u = g_undo.back();
+        std::memcpy(&g_disk[static_cast<std::size_t>(u.lba) * kSectorBytes], u.old.data(), kSectorBytes);
+        g_undo.pop_back();
+    }
+}
 
 } // namespace
 
@@ -70,13 +107,23 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 {
     if (handle != 0u || buf == nullptr || lba > g_sectors || count > g_sectors - lba)
         return -1;
+    if (g_write_budget == 0)
+        return -1;
+    if (g_write_budget > 0)
+        --g_write_budget;
+    ++g_write_calls;
+    for (u32 i = 0; i < count; ++i)
+    {
+        u8* sector = &g_disk[static_cast<std::size_t>(lba + i) * kSectorBytes];
+        g_undo.push_back(UndoSector{lba + i, std::vector<u8>(sector, sector + kSectorBytes)});
+    }
     std::memcpy(&g_disk[static_cast<std::size_t>(lba) * kSectorBytes], buf,
                 static_cast<std::size_t>(count) * kSectorBytes);
     return 0;
 }
 i32 BlockDeviceFlush(u32 handle)
 {
-    return handle == 0u ? 0 : -1;
+    return (handle == 0u && g_write_budget != 0) ? 0 : -1;
 }
 bool BlockDeviceSupportsDiscard(u32)
 {
@@ -104,7 +151,11 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
-void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogWithString(LogLevel level, const char*, const char*, const char*, const char*, const char*, u32)
+{
+    if (level == LogLevel::Warn)
+        ++g_warn_logs;
+}
 void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
 void LogA(LogLevel, LogArea, const char*, const char*, const char*, u32) {}
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
@@ -119,14 +170,18 @@ namespace
 
 using namespace duetos;
 using namespace duetos::fs::fat32;
+using duetos::web::priv::PrivFsRecover;
+using duetos::web::priv::PrivFsRecoverStatus;
 using duetos::web::priv::PrivFsWriteReplace;
 using duetos::web::priv::PrivFsWriteStatus;
 
 const Volume* Mount()
 {
     (void)Fat32Shutdown();
+    g_write_budget = -1;
     g_sectors = kFormatSectors;
     g_disk.assign(static_cast<std::size_t>(kFormatSectors) * kSectorBytes, 0u);
+    g_undo.clear();
     EXPECT_TRUE(Fat32Format(0u, kFormatSectors));
     u32 idx = 99u;
     EXPECT_TRUE(Fat32Probe(0u, &idx));
@@ -252,27 +307,173 @@ void TestDirectoryTargetRefused()
     EXPECT_FALSE(Exists(v, "/data/sub.~pwtmp"));
 }
 
-// A stale staging file next to a live target (left by an interrupted
-// earlier write) is dropped and the write commits.
+// An unverified staging file next to a live target (a write interrupted in
+// step 1) is removed - and the removal is logged - before the write commits.
 void TestStaleStagingBesideLiveTarget()
 {
     const Volume* v = Mount();
     const auto roots = DataRoot();
     EXPECT_TRUE(Write(v, kTarget, roots, "live") == PrivFsWriteStatus::Ok);
     EXPECT_EQ(Fat32CreateAtPath(v, kStaging, "stale!", 6), 6);
+    const int warns = g_warn_logs;
     EXPECT_TRUE(Write(v, kTarget, roots, "fresh") == PrivFsWriteStatus::Ok);
     EXPECT_EQ(ReadAll(v, kTarget), std::string("fresh"));
     EXPECT_FALSE(Exists(v, kStaging));
+    EXPECT_TRUE(g_warn_logs > warns);
 }
 
-// With no live target a non-matching staging file may be the only copy of
-// the previous write: it is never clobbered.
-void TestOrphanStagingNotClobbered()
+// Write a staging file the way step 1 does (header + payload).
+void PlantVerifiedStaging(const Volume* v, const std::string& payload)
+{
+    std::vector<u8> file(duetos::web::priv::kPrivFsStagingHeaderBytes + payload.size());
+    EXPECT_TRUE(
+        duetos::web::priv::PrivFsEncodeStagingHeader(payload.data(), static_cast<u32>(payload.size()), file.data()));
+    std::memcpy(file.data() + duetos::web::priv::kPrivFsStagingHeaderBytes, payload.data(), payload.size());
+    EXPECT_EQ(Fat32CreateAtPath(v, kStaging, file.data(), file.size()), static_cast<i64>(file.size()));
+}
+
+// With no target an unverifiable staging file may be all that is left: it is
+// never deleted, only renamed aside, and later writes are not blocked.
+void TestOrphanUnverifiedStagingQuarantined()
 {
     const Volume* v = Mount();
     EXPECT_EQ(Fat32CreateAtPath(v, kStaging, "recovery", 8), 8);
-    EXPECT_TRUE(Write(v, kTarget, DataRoot(), "other bytes") == PrivFsWriteStatus::Failed);
-    EXPECT_EQ(ReadAll(v, kStaging), std::string("recovery"));
+    EXPECT_TRUE(Write(v, kTarget, DataRoot(), "other bytes") == PrivFsWriteStatus::Ok);
+    EXPECT_EQ(ReadAll(v, kTarget), std::string("other bytes"));
+    EXPECT_EQ(ReadAll(v, "/data/cfg.txt.~pwbad0"), std::string("recovery"));
+    EXPECT_FALSE(Exists(v, kStaging));
+    // A second orphan takes the next quarantine slot.
+    EXPECT_TRUE(Fat32DeleteAtPath(v, kTarget));
+    EXPECT_EQ(Fat32CreateAtPath(v, kStaging, "again", 5), 5);
+    EXPECT_TRUE(PrivFsRecover(v, kTarget, DataRoot()) == PrivFsRecoverStatus::Quarantined);
+    EXPECT_EQ(ReadAll(v, "/data/cfg.txt.~pwbad1"), std::string("again"));
+}
+
+// A verified staging copy is promoted whether the target is missing (crash
+// after step 2) or still holds other bytes (crash before step 2 completed),
+// and removed when the target already matches it (crash before step 4).
+void TestVerifiedStagingRecovery()
+{
+    const Volume* v = Mount();
+    const auto roots = DataRoot();
+    PlantVerifiedStaging(v, "promoted bytes");
+    EXPECT_TRUE(PrivFsRecover(v, kTarget, roots) == PrivFsRecoverStatus::Promoted);
+    EXPECT_EQ(ReadAll(v, kTarget), std::string("promoted bytes"));
+    EXPECT_FALSE(Exists(v, kStaging));
+
+    PlantVerifiedStaging(v, "newer");
+    EXPECT_TRUE(PrivFsRecover(v, kTarget, roots) == PrivFsRecoverStatus::Promoted);
+    EXPECT_EQ(ReadAll(v, kTarget), std::string("newer"));
+
+    PlantVerifiedStaging(v, "newer");
+    EXPECT_TRUE(PrivFsRecover(v, kTarget, roots) == PrivFsRecoverStatus::StaleRemoved);
+    EXPECT_EQ(ReadAll(v, kTarget), std::string("newer"));
+    EXPECT_FALSE(Exists(v, kStaging));
+    EXPECT_TRUE(PrivFsRecover(v, kTarget, roots) == PrivFsRecoverStatus::Clean);
+
+    // A later write of different bytes is no longer blocked by a staging copy.
+    PlantVerifiedStaging(v, "pending");
+    EXPECT_TRUE(Fat32DeleteAtPath(v, kTarget));
+    EXPECT_TRUE(Write(v, kTarget, roots, "latest") == PrivFsWriteStatus::Ok);
+    EXPECT_EQ(ReadAll(v, kTarget), std::string("latest"));
+}
+
+// Power cut: the disk keeps what reached it, the driver's memory is lost.
+const Volume* Remount()
+{
+    g_write_budget = 0; // nothing the shutdown path writes may land
+    (void)Fat32Shutdown();
+    g_write_budget = -1;
+    u32 idx = 99u;
+    if (!Fat32Probe(0u, &idx))
+        return nullptr;
+    return Fat32Volume(idx);
+}
+
+// Run fn with a budget of `budget` disk writes (-1 = unlimited) and return
+// how many writes it issued.
+template <typename Fn> u64 WithBudget(long budget, Fn fn)
+{
+    const u64 before = g_write_calls;
+    g_write_budget = budget;
+    fn();
+    g_write_budget = -1;
+    return g_write_calls - before;
+}
+
+// Cut the power after every disk write of a replace (and again after every
+// write of the recovery that follows), remount, recover, and require the
+// target to hold the old bytes or the new bytes - never neither - with no
+// staging copy left behind. Old and new span several clusters so the torn
+// cluster-chain states are exercised too.
+void TestCrashAtEveryWrite(bool target_exists)
+{
+    const std::string old_bytes = target_exists ? std::string(9000, 'o') : std::string("<absent>");
+    const std::string new_bytes(6000, 'n');
+    const auto roots = DataRoot();
+    const Volume* v = Mount();
+    if (target_exists)
+        EXPECT_TRUE(Write(v, kTarget, roots, old_bytes) == PrivFsWriteStatus::Ok);
+    (void)Fat32Shutdown();
+    const std::size_t base = Checkpoint();
+
+    v = Remount();
+    const u64 total =
+        WithBudget(-1, [&] { EXPECT_TRUE(Write(v, kTarget, roots, new_bytes) == PrivFsWriteStatus::Ok); });
+    EXPECT_TRUE(total > 4u);
+
+    u32 bad = 0;
+    u64 cases = 0;
+    for (u64 n = 0; n < total; ++n)
+    {
+        Rewind(base);
+        v = Remount();
+        (void)WithBudget(static_cast<long>(n), [&] { (void)Write(v, kTarget, roots, new_bytes); });
+        const std::size_t crashed = Checkpoint();
+
+        // Measure the clean recovery, then cut it after each of its writes.
+        v = Remount();
+        const u64 rec_writes = WithBudget(-1, [&] { (void)PrivFsRecover(v, kTarget, roots); });
+        for (u64 m = 0; m <= rec_writes; ++m)
+        {
+            Rewind(crashed);
+            v = Remount();
+            if (m < rec_writes)
+            {
+                (void)WithBudget(static_cast<long>(m), [&] { (void)PrivFsRecover(v, kTarget, roots); });
+                v = Remount();
+            }
+            const PrivFsRecoverStatus rs = PrivFsRecover(v, kTarget, roots);
+            const std::string got = ReadAll(v, kTarget);
+            ++cases;
+            if ((got != old_bytes && got != new_bytes) || Exists(v, kStaging) || rs == PrivFsRecoverStatus::Failed ||
+                PrivFsRecover(v, kTarget, roots) != PrivFsRecoverStatus::Clean)
+            {
+                if (bad++ < 4)
+                    std::fprintf(stderr, "crash after write %llu (recovery cut at %llu): target=%s staging=%d\n",
+                                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(m),
+                                 got.size() > 16 ? got.substr(0, 16).c_str() : got.c_str(), Exists(v, kStaging));
+            }
+        }
+        // A later write of the same bytes always succeeds from any crash state.
+        Rewind(crashed);
+        v = Remount();
+        EXPECT_TRUE(Write(v, kTarget, roots, new_bytes) == PrivFsWriteStatus::Ok);
+        EXPECT_EQ(ReadAll(v, kTarget), new_bytes);
+    }
+    std::fprintf(stderr, "crash matrix (target_exists=%d): %llu writes, %llu cases, %u bad\n", target_exists,
+                 static_cast<unsigned long long>(total), static_cast<unsigned long long>(cases), bad);
+    EXPECT_EQ(bad, 0u);
+    Rewind(base);
+}
+
+// fs.write may not forge a staging copy or overwrite a quarantined one.
+void TestReservedNamesRefused()
+{
+    const Volume* v = Mount();
+    EXPECT_TRUE(Write(v, kStaging, DataRoot(), "forged") == PrivFsWriteStatus::BadPath);
+    EXPECT_TRUE(Write(v, "/data/cfg.txt.~pwbad0", DataRoot(), "x") == PrivFsWriteStatus::BadPath);
+    EXPECT_FALSE(Exists(v, kStaging));
 }
 
 // The sequence runs under the volume lock: while another thread holds it the
@@ -357,7 +558,11 @@ int main()
     TestStagingMustBeInScope();
     TestDirectoryTargetRefused();
     TestStaleStagingBesideLiveTarget();
-    TestOrphanStagingNotClobbered();
+    TestOrphanUnverifiedStagingQuarantined();
+    TestVerifiedStagingRecovery();
+    TestReservedNamesRefused();
+    TestCrashAtEveryWrite(/*target_exists=*/true);
+    TestCrashAtEveryWrite(/*target_exists=*/false);
     TestHeldVolumeLockReportsBusy();
     TestDiskFullKeepsOldContents();
     (void)Fat32Shutdown();

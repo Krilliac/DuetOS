@@ -147,10 +147,12 @@ JsValue MakeReadResult(Interp& I, const char* data, duetos::u32 dataLen)
     return JsValue::Obj(o);
 }
 
-// Execute the validated fs.write of `canon`: stage-verify-replace under the
-// volume lock (web/priv_fs_write.h, D-S14), so a failed create never loses the
-// old contents. `data`/`dataLen` are the bounded content bytes; `roots` must
-// also contain the staging name.
+// Execute the validated fs.write of `canon`: recover any interrupted earlier
+// write, then stage-verify-replace under the volume lock (web/priv_fs_write.h,
+// D-S14), so neither a failed create nor a crash loses both contents.
+// `data`/`dataLen` are the bounded content bytes; `roots` must also contain
+// the staging name. fs.read does not run recovery: it holds only the read
+// capability, so a pending roll-forward waits for the next fs.write.
 JsValue ExecFsWrite(Interp& I, const char* canon, const sp::Roots& roots, const char* data, duetos::u32 dataLen)
 {
     const PrivFsWriteStatus st = PrivFsWriteReplace(duetos::fs::fat32::Fat32Volume(0), canon, roots, data, dataLen);

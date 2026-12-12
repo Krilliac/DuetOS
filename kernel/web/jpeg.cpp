@@ -8,8 +8,10 @@
  * -mno-sse -mno-80387, so no float/double may appear on any code
  * path. The inverse DCT is the integer AAN (Arai-Agui-Nakajima)
  * variant with fixed-point constants, and the YCbCr->RGB convert
- * uses fixed-point coefficients with rounding — both standard
- * 32-bit-integer formulations.
+ * uses fixed-point coefficients with rounding. Dequantised
+ * coefficients saturate to [-32768, 32767] (SatCoef) and the IDCT
+ * computes in 64-bit integers, so no hostile quantiser or DC
+ * predictor run can overflow a signed intermediate.
  */
 
 namespace duetos::web
@@ -1242,15 +1244,12 @@ bool FinishProgressive(Decoder& d)
                 i32 coeff[64];
                 for (u32 k = 0; k < 64; ++k)
                 {
-                    // Natural-order slot; clamp the product so a hostile
-                    // quantiser cannot push the fixed-point IDCT past i32.
+                    // Natural-order slot. Saturate the product to the same
+                    // [kCoefMin, kCoefMax] range as the baseline path: a
+                    // hostile quantiser (u16) times an i16 coefficient
+                    // overflows i32, and the i64 IDCT is sized for this range.
                     const u32 zz = kZigZag[k];
-                    i64 v = static_cast<i64>(blk[k]) * static_cast<i64>(q[zz]);
-                    if (v > 16384)
-                        v = 16384;
-                    else if (v < -16384)
-                        v = -16384;
-                    coeff[zz] = static_cast<i32>(v);
+                    coeff[zz] = SatCoef(static_cast<i64>(blk[k]) * static_cast<i64>(q[zz]));
                 }
                 IDCT8x8(coeff, c.plane + (by * 8) * c.planeW + bx * 8, c.planeW);
             }
