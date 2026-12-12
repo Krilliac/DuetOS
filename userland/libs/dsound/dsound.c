@@ -302,11 +302,62 @@ static HRESULT dsb_SetFormat(DsBufferImpl* self, const void* fmt)
     duet_audio_parse_waveformat(fmt, &self->format_code, &self->channels, &self->freq, &self->bits, &self->block_align);
     return DX_S_OK;
 }
+/* DSBCAPS per dsound.h: five DWORDs, 20 bytes on x86 and x64. */
+typedef struct DsBCapsC
+{
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwBufferBytes;
+    DWORD dwUnlockTransferRate;
+    DWORD dwPlayCpuOverhead;
+} DsBCapsC;
+_Static_assert(sizeof(DsBCapsC) == 20, "DSBCAPS size");
+_Static_assert(__builtin_offsetof(DsBCapsC, dwBufferBytes) == 8, "DSBCAPS::dwBufferBytes");
+
+/* DSCAPS per dsound.h: 24 DWORDs (dwSize .. dwReserved2), 96 bytes. */
+typedef struct DsCapsC
+{
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwMinSecondarySampleRate;
+    DWORD dwMaxSecondarySampleRate;
+    DWORD dwPrimaryBuffers;
+    DWORD dwMaxHwMixingAllBuffers;
+    DWORD dwMaxHwMixingStaticBuffers;
+    DWORD dwMaxHwMixingStreamingBuffers;
+    DWORD dwFreeHwMixingAllBuffers;
+    DWORD dwFreeHwMixingStaticBuffers;
+    DWORD dwFreeHwMixingStreamingBuffers;
+    DWORD dwMaxHw3DAllBuffers;
+    DWORD dwMaxHw3DStaticBuffers;
+    DWORD dwMaxHw3DStreamingBuffers;
+    DWORD dwFreeHw3DAllBuffers;
+    DWORD dwFreeHw3DStaticBuffers;
+    DWORD dwFreeHw3DStreamingBuffers;
+    DWORD dwTotalHwMemBytes;
+    DWORD dwFreeHwMemBytes;
+    DWORD dwMaxContigFreeHwMemBytes;
+    DWORD dwUnlockTransferRateHwBuffers;
+    DWORD dwPlayCpuOverheadSwBuffers;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+} DsCapsC;
+_Static_assert(sizeof(DsCapsC) == 96, "DSCAPS size");
+_Static_assert(__builtin_offsetof(DsCapsC, dwPrimaryBuffers) == 16, "DSCAPS::dwPrimaryBuffers");
+_Static_assert(__builtin_offsetof(DsCapsC, dwReserved2) == 92, "DSCAPS::dwReserved2");
+
+/* DSERR_INVALIDPARAM is E_INVALIDARG. Like DirectSound, the caller's
+ * dwSize must equal sizeof(DSBCAPS); we write exactly that many bytes. */
 static HRESULT dsb_GetCaps(DsBufferImpl* self, void* caps)
 {
-    (void)self;
-    if (caps)
-        dx_memzero(caps, 32); /* DSBCAPS */
+    if (!caps)
+        return DX_E_INVALIDARG;
+    DsBCapsC* c = (DsBCapsC*)caps;
+    if (c->dwSize != sizeof(DsBCapsC))
+        return DX_E_INVALIDARG;
+    dx_memzero(c, sizeof(*c));
+    c->dwSize = sizeof(DsBCapsC);
+    c->dwBufferBytes = self ? self->bytes : 0u;
     return DX_S_OK;
 }
 static HRESULT dsb_GetFormat(DsBufferImpl* self, void* fmt, DWORD size, DWORD* size_written)
@@ -460,8 +511,13 @@ static HRESULT ds_SetCooperativeLevel(DsImpl* self, HWND hwnd, DWORD level)
 static HRESULT ds_GetCaps(DsImpl* self, void* caps)
 {
     (void)self;
-    if (caps)
-        dx_memzero(caps, 64);
+    if (!caps)
+        return DX_E_INVALIDARG;
+    DsCapsC* c = (DsCapsC*)caps;
+    if (c->dwSize != sizeof(DsCapsC))
+        return DX_E_INVALIDARG;
+    dx_memzero(c, sizeof(*c));
+    c->dwSize = sizeof(DsCapsC);
     return DX_S_OK;
 }
 static HRESULT ds_Initialize(DsImpl* self, const void* guid)

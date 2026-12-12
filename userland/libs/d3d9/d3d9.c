@@ -787,7 +787,112 @@ static UINT d9d_GetAvailableTextureMem(D9DeviceImpl* self)
     return 256u * 1024u * 1024u;
 }
 
-/* GetDeviceCaps — slot 7. Fill D3DCAPS9 (496 bytes) with v0
+/* D3DCAPS9 per the Win SDK (d3d9caps.h). Every member is a DWORD/UINT/float
+ * and the two shader-cap sub-structs are DWORD arrays, so the size is 304
+ * bytes on both x86 and x64. */
+typedef struct D9VsCaps20C
+{
+    DWORD Caps;
+    INT DynamicFlowControlDepth;
+    INT NumTemps;
+    INT StaticFlowControlDepth;
+} D9VsCaps20C;
+typedef struct D9PsCaps20C
+{
+    DWORD Caps;
+    INT DynamicFlowControlDepth;
+    INT NumTemps;
+    INT StaticFlowControlDepth;
+    INT NumInstructionSlots;
+} D9PsCaps20C;
+typedef struct D9Caps9C
+{
+    DWORD DeviceType;
+    UINT AdapterOrdinal;
+    DWORD Caps;
+    DWORD Caps2;
+    DWORD Caps3;
+    DWORD PresentationIntervals;
+    DWORD CursorCaps;
+    DWORD DevCaps;
+    DWORD PrimitiveMiscCaps;
+    DWORD RasterCaps;
+    DWORD ZCmpCaps;
+    DWORD SrcBlendCaps;
+    DWORD DestBlendCaps;
+    DWORD AlphaCmpCaps;
+    DWORD ShadeCaps;
+    DWORD TextureCaps;
+    DWORD TextureFilterCaps;
+    DWORD CubeTextureFilterCaps;
+    DWORD VolumeTextureFilterCaps;
+    DWORD TextureAddressCaps;
+    DWORD VolumeTextureAddressCaps;
+    DWORD LineCaps;
+    DWORD MaxTextureWidth;
+    DWORD MaxTextureHeight;
+    DWORD MaxVolumeExtent;
+    DWORD MaxTextureRepeat;
+    DWORD MaxTextureAspectRatio;
+    DWORD MaxAnisotropy;
+    float MaxVertexW;
+    float GuardBandLeft;
+    float GuardBandTop;
+    float GuardBandRight;
+    float GuardBandBottom;
+    float ExtentsAdjust;
+    DWORD StencilCaps;
+    DWORD FVFCaps;
+    DWORD TextureOpCaps;
+    DWORD MaxTextureBlendStages;
+    DWORD MaxSimultaneousTextures;
+    DWORD VertexProcessingCaps;
+    DWORD MaxActiveLights;
+    DWORD MaxUserClipPlanes;
+    DWORD MaxVertexBlendMatrices;
+    DWORD MaxVertexBlendMatrixIndex;
+    float MaxPointSize;
+    DWORD MaxPrimitiveCount;
+    DWORD MaxVertexIndex;
+    DWORD MaxStreams;
+    DWORD MaxStreamStride;
+    DWORD VertexShaderVersion;
+    DWORD MaxVertexShaderConst;
+    DWORD PixelShaderVersion;
+    float PixelShader1xMaxValue;
+    DWORD DevCaps2;
+    float MaxNpatchTessellationLevel;
+    DWORD Reserved5;
+    UINT MasterAdapterOrdinal;
+    UINT AdapterOrdinalInGroup;
+    UINT NumberOfAdaptersInGroup;
+    DWORD DeclTypes;
+    DWORD NumSimultaneousRTs;
+    DWORD StretchRectFilterCaps;
+    D9VsCaps20C VS20Caps;
+    D9PsCaps20C PS20Caps;
+    DWORD VertexTextureFilterCaps;
+    DWORD MaxVShaderInstructionsExecuted;
+    DWORD MaxPShaderInstructionsExecuted;
+    DWORD MaxVertexShader30InstructionSlots;
+    DWORD MaxPixelShader30InstructionSlots;
+} D9Caps9C;
+_Static_assert(sizeof(D9Caps9C) == 304, "D3DCAPS9 size");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxTextureWidth) == 88, "D3DCAPS9::MaxTextureWidth");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxTextureHeight) == 92, "D3DCAPS9::MaxTextureHeight");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxStreams) == 188, "D3DCAPS9::MaxStreams");
+_Static_assert(__builtin_offsetof(D9Caps9C, VertexShaderVersion) == 196, "D3DCAPS9::VertexShaderVersion");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxVertexShaderConst) == 200, "D3DCAPS9::MaxVertexShaderConst");
+_Static_assert(__builtin_offsetof(D9Caps9C, PixelShaderVersion) == 204, "D3DCAPS9::PixelShaderVersion");
+_Static_assert(__builtin_offsetof(D9Caps9C, DevCaps2) == 212, "D3DCAPS9::DevCaps2");
+_Static_assert(__builtin_offsetof(D9Caps9C, NumSimultaneousRTs) == 240, "D3DCAPS9::NumSimultaneousRTs");
+_Static_assert(__builtin_offsetof(D9Caps9C, VS20Caps) == 248, "D3DCAPS9::VS20Caps");
+_Static_assert(__builtin_offsetof(D9Caps9C, PS20Caps) == 264, "D3DCAPS9::PS20Caps");
+_Static_assert(__builtin_offsetof(D9Caps9C, VertexTextureFilterCaps) == 284, "D3DCAPS9::VertexTextureFilterCaps");
+_Static_assert(__builtin_offsetof(D9Caps9C, MaxPixelShader30InstructionSlots) == 300,
+               "D3DCAPS9::MaxPixelShader30InstructionSlots");
+
+/* GetDeviceCaps — slot 7. Fill D3DCAPS9 (304 bytes) with v0
  * pixel-shader-2.0 / vertex-shader-2.0 caps. Real GPUs report
  * a richer cap set; v0 reports the minimum that most games
  * accept as "fixed-function + PS2". */
@@ -796,15 +901,15 @@ static HRESULT d9d_GetDeviceCaps(D9DeviceImpl* self, void* caps)
     (void)self;
     if (!caps)
         return DX_E_POINTER;
-    dx_memzero(caps, 496);
-    BYTE* c = (BYTE*)caps;
-    *(DWORD*)(c + 0) = 1;        /* DeviceType = D3DDEVTYPE_HAL */
-    *(DWORD*)(c + 4) = 0;        /* AdapterOrdinal */
-    *(DWORD*)(c + 76) = 8192;    /* MaxTextureWidth */
-    *(DWORD*)(c + 80) = 8192;    /* MaxTextureHeight */
-    *(DWORD*)(c + 392) = 0x0200; /* VertexShaderVersion = vs_2_0 */
-    *(DWORD*)(c + 396) = 256;    /* MaxVertexShaderConst */
-    *(DWORD*)(c + 400) = 0x0200; /* PixelShaderVersion = ps_2_0 */
+    D9Caps9C* c = (D9Caps9C*)caps;
+    dx_memzero(c, sizeof(*c));
+    c->DeviceType = 1; /* D3DDEVTYPE_HAL */
+    c->AdapterOrdinal = 0;
+    c->MaxTextureWidth = 8192;
+    c->MaxTextureHeight = 8192;
+    c->VertexShaderVersion = 0xFFFE0200u; /* D3DVS_VERSION(2, 0) */
+    c->MaxVertexShaderConst = 256;
+    c->PixelShaderVersion = 0xFFFF0200u; /* D3DPS_VERSION(2, 0) */
     return DX_S_OK;
 }
 

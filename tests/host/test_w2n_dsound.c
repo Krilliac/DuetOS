@@ -1,0 +1,77 @@
+/* w2n E-B15: IDirectSoundBuffer::GetCaps must honour the caller's dwSize
+ * (DSERR_INVALIDPARAM when it is not sizeof(DSBCAPS) = 20) and write only 20
+ * bytes; IDirectSound::GetCaps likewise for DSCAPS (96 bytes). Includes the
+ * shipping dsound.c verbatim; no syscall is executed. */
+#include "w2a_c_check.h"
+
+#include <stdlib.h>
+
+#define __declspec(x)
+#include "../../userland/libs/dsound/dsound.c"
+#undef __declspec
+
+#define GUARD 64
+
+int main(void)
+{
+    DsBufferImpl buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.bytes = 4096;
+
+    struct
+    {
+        unsigned char caps[20];
+        unsigned char guard[GUARD];
+    } s;
+    memset(&s, 0xA5, sizeof(s));
+    unsigned int sz = 20;
+    memcpy(s.caps, &sz, 4);
+    W2A_EXPECT(dsb_GetCaps(&buf, s.caps) == DX_S_OK);
+    for (int i = 0; i < GUARD; ++i)
+        W2A_EXPECT(s.guard[i] == 0xA5);
+
+    unsigned char* c = (unsigned char*)malloc(20);
+    memset(c, 0xCC, 20);
+    memcpy(c, &sz, 4);
+    W2A_EXPECT(dsb_GetCaps(&buf, c) == DX_S_OK);
+    unsigned int u;
+    memcpy(&u, c + 0, 4);
+    W2A_EXPECT(u == 20); /* dwSize preserved */
+    memcpy(&u, c + 8, 4);
+    W2A_EXPECT(u == 4096); /* dwBufferBytes */
+    memcpy(&u, c + 16, 4);
+    W2A_EXPECT(u == 0); /* dwPlayCpuOverhead zeroed */
+    free(c);
+
+    /* Wrong dwSize: refused, and nothing is written. */
+    unsigned char bad[32];
+    memset(bad, 0xEE, sizeof(bad));
+    unsigned int wrong = 32;
+    memcpy(bad, &wrong, 4);
+    W2A_EXPECT(dsb_GetCaps(&buf, bad) == DX_E_INVALIDARG);
+    memcpy(&u, bad + 4, 4);
+    W2A_EXPECT(u == 0xEEEEEEEEu);
+    W2A_EXPECT(dsb_GetCaps(&buf, NULL) == DX_E_INVALIDARG);
+
+    /* IDirectSound::GetCaps / DSCAPS = 96 bytes. */
+    DsImpl ds;
+    memset(&ds, 0, sizeof(ds));
+    struct
+    {
+        unsigned char caps[96];
+        unsigned char guard[GUARD];
+    } d;
+    memset(&d, 0xA5, sizeof(d));
+    unsigned int dsz = 96;
+    memcpy(d.caps, &dsz, 4);
+    W2A_EXPECT(ds_GetCaps(&ds, d.caps) == DX_S_OK);
+    for (int i = 0; i < GUARD; ++i)
+        W2A_EXPECT(d.guard[i] == 0xA5);
+    memcpy(&u, d.caps, 4);
+    W2A_EXPECT(u == 96);
+    memcpy(&u, d.caps + 92, 4);
+    W2A_EXPECT(u == 0);
+    memcpy(d.caps, &sz, 4); /* 20 is not a DSCAPS size */
+    W2A_EXPECT(ds_GetCaps(&ds, d.caps) == DX_E_INVALIDARG);
+    return w2a_finish("w2n_dsound");
+}

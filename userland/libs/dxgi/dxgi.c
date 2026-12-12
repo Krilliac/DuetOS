@@ -280,22 +280,62 @@ static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, voi
     return DX_S_OK;
 }
 
+/* Win SDK layouts (dxgi.h / dxgitype.h), x64 (the only ABI this DLL is built
+ * for). DXGI_SWAP_CHAIN_DESC is 72 bytes: BufferDesc(28) SampleDesc@28
+ * BufferUsage@36 BufferCount@40 OutputWindow@48 Windowed@56 SwapEffect@60
+ * Flags@64. DXGI_SWAP_CHAIN_FULLSCREEN_DESC is 20 bytes (Windowed@16). */
+typedef struct DxgiSwapChainDescC
+{
+    UINT Width;
+    UINT Height;
+    UINT RefreshNumerator;
+    UINT RefreshDenominator;
+    UINT Format;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    UINT SampleCount;
+    UINT SampleQuality;
+    UINT BufferUsage;
+    UINT BufferCount;
+    HWND OutputWindow;
+    BOOL Windowed;
+    UINT SwapEffect;
+    UINT Flags;
+} DxgiSwapChainDescC;
+typedef struct DxgiFullscreenDescC
+{
+    UINT RefreshNumerator;
+    UINT RefreshDenominator;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    BOOL Windowed;
+} DxgiFullscreenDescC;
+_Static_assert(sizeof(void*) == 8, "x64-only DLL");
+_Static_assert(sizeof(DxgiSwapChainDescC) == 72, "DXGI_SWAP_CHAIN_DESC size");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, SampleCount) == 28, "SampleDesc offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferUsage) == 36, "BufferUsage offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, BufferCount) == 40, "BufferCount offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, OutputWindow) == 48, "OutputWindow offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Windowed) == 56, "Windowed offset");
+_Static_assert(__builtin_offsetof(DxgiSwapChainDescC, Flags) == 64, "Flags offset");
+_Static_assert(sizeof(DxgiFullscreenDescC) == 20, "DXGI_SWAP_CHAIN_FULLSCREEN_DESC size");
+
 static HRESULT sc_GetDesc(IDXGISwapChainImpl* self, void* desc)
 {
     if (desc)
     {
-        BYTE* d = (BYTE*)desc;
-        dx_memzero(d, 120);
+        DxgiSwapChainDescC* d = (DxgiSwapChainDescC*)desc;
+        dx_memzero(d, sizeof(*d));
         if (self && self->bb)
         {
-            *(UINT*)(d + 0) = self->bb->width;
-            *(UINT*)(d + 4) = self->bb->height;
-            *(UINT*)(d + 16) = 87; /* B8G8R8A8_UNORM */
-            *(UINT*)(d + 28) = 1;  /* SampleCount */
-            *(UINT*)(d + 36) = 0x20;
-            *(UINT*)(d + 40) = 2;
-            *(HWND*)(d + 48) = self->bb->hwnd;
-            *(BOOL*)(d + 56) = 1;
+            d->Width = self->bb->width;
+            d->Height = self->bb->height;
+            d->Format = 87; /* B8G8R8A8_UNORM */
+            d->SampleCount = 1;
+            d->BufferUsage = 0x20; /* DXGI_USAGE_RENDER_TARGET_OUTPUT */
+            d->BufferCount = 2;
+            d->OutputWindow = self->bb->hwnd;
+            d->Windowed = 1;
         }
     }
     return DX_S_OK;
@@ -363,12 +403,12 @@ static HRESULT sc_GetFullscreenDesc(IDXGISwapChainImpl* self, void* desc)
     (void)self;
     if (!desc)
         return DX_E_POINTER;
-    /* DXGI_SWAP_CHAIN_FULLSCREEN_DESC (24 bytes): Windowed at +20. */
-    BYTE* d = (BYTE*)desc;
-    dx_memzero(d, 24);
-    *(UINT*)(d + 0) = 60;
-    *(UINT*)(d + 4) = 1;
-    *(BOOL*)(d + 20) = 1;
+    /* DXGI_SWAP_CHAIN_FULLSCREEN_DESC (20 bytes): Windowed at +16. */
+    DxgiFullscreenDescC* d = (DxgiFullscreenDescC*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->RefreshNumerator = 60;
+    d->RefreshDenominator = 1;
+    d->Windowed = 1;
     return DX_S_OK;
 }
 

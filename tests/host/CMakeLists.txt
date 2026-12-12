@@ -5598,3 +5598,21 @@ host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" w2j_rename_canonical)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteFits" w2j_regular_write_fits)
+
+# w2n (E-B14/B15/B26/B27/B28): the DX/DirectSound userland DLLs compiled
+# verbatim into C host tests that check caller-struct sizes and offsets
+# (guard bytes + exact-size heap buffers under ASan). GNU inline asm in the
+# DLL TUs keeps them off MSVC; production code is LLP64 Win32 C, so the strict
+# host conversion/pedantic warnings are relaxed as for the w2a targets.
+if(NOT MSVC)
+    foreach(_w2n dxgi d3d11 d3d9 d3d12 dsound)
+        add_executable(test_w2n_${_w2n} test_w2n_${_w2n}.c)
+        target_compile_options(
+            test_w2n_${_w2n}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter
+        )
+        add_test(NAME w2n_${_w2n} COMMAND test_w2n_${_w2n})
+    endforeach()
+endif()

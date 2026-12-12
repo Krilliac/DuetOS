@@ -151,31 +151,63 @@ static ULONG res_Release(D12ResImpl* self)
     return self->refcount;
 }
 
-/* GetDesc — slot 10. D3D12_RESOURCE_DESC is 72 bytes. */
+/* D3D12_RESOURCE_DESC per the Win SDK (d3d12.h), x64: Dimension@0 (4-byte
+ * enum, then pad), Alignment@8 (UINT64), Width@16 (UINT64), Height@24,
+ * DepthOrArraySize@28, MipLevels@30, Format@32, SampleDesc@36 (Count,
+ * Quality), Layout@44, Flags@48 = 56 bytes. */
+typedef struct D12ResourceDescC
+{
+    UINT Dimension;
+    UINT64 Alignment;
+    UINT64 Width;
+    UINT Height;
+    WORD DepthOrArraySize;
+    WORD MipLevels;
+    UINT Format;
+    UINT SampleCount;
+    UINT SampleQuality;
+    UINT Layout;
+    UINT Flags;
+} D12ResourceDescC;
+_Static_assert(sizeof(D12ResourceDescC) == 56, "D3D12_RESOURCE_DESC size");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Alignment) == 8, "D3D12_RESOURCE_DESC::Alignment");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Width) == 16, "D3D12_RESOURCE_DESC::Width");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Height) == 24, "D3D12_RESOURCE_DESC::Height");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, DepthOrArraySize) == 28, "D3D12_RESOURCE_DESC::DepthOrArraySize");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, MipLevels) == 30, "D3D12_RESOURCE_DESC::MipLevels");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Format) == 32, "D3D12_RESOURCE_DESC::Format");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, SampleCount) == 36, "D3D12_RESOURCE_DESC::SampleDesc");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Layout) == 44, "D3D12_RESOURCE_DESC::Layout");
+_Static_assert(__builtin_offsetof(D12ResourceDescC, Flags) == 48, "D3D12_RESOURCE_DESC::Flags");
+
+/* D3D12_RESOURCE_DIMENSION: 0 UNKNOWN, 1 BUFFER, 2 TEXTURE1D, 3 TEXTURE2D, 4 TEXTURE3D. */
+#define D12_DIM_BUFFER 1u
+#define D12_DIM_TEXTURE2D 3u
+
+/* GetDesc — slot 10. D3D12_RESOURCE_DESC is 56 bytes. */
 static void res_GetDesc(D12ResImpl* self, void* desc)
 {
     if (!desc)
         return;
-    BYTE* d = (BYTE*)desc;
-    dx_memzero(d, 72);
+    D12ResourceDescC* d = (D12ResourceDescC*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->DepthOrArraySize = 1;
+    d->MipLevels = 1;
+    d->SampleCount = 1;
     if (self->kind == 1)
     {
-        *(UINT*)(d + 0) = 1;                    /* Dimension = BUFFER */
-        *(UINT64*)(d + 8) = self->linear_bytes; /* Width = byte count */
-        *(UINT*)(d + 16) = 1;                   /* Height */
-        *(WORD*)(d + 20) = 1;                   /* DepthOrArraySize */
-        *(WORD*)(d + 22) = 1;                   /* MipLevels */
-        *(UINT*)(d + 24) = 0;                   /* Format = UNKNOWN */
+        d->Dimension = D12_DIM_BUFFER;
+        d->Width = self->linear_bytes; /* byte count */
+        d->Height = 1;
+        d->Format = 0; /* DXGI_FORMAT_UNKNOWN */
+        d->Layout = 1; /* D3D12_TEXTURE_LAYOUT_ROW_MAJOR (required for buffers) */
     }
     else
     {
-        *(UINT*)(d + 0) = 4;             /* Dimension = TEXTURE2D */
-        *(UINT*)(d + 4) = 0;             /* Alignment */
-        *(UINT64*)(d + 8) = self->width; /* Width */
-        *(UINT*)(d + 16) = self->height; /* Height */
-        *(WORD*)(d + 20) = 1;            /* DepthOrArraySize */
-        *(WORD*)(d + 22) = 1;            /* MipLevels */
-        *(UINT*)(d + 24) = self->format;
+        d->Dimension = D12_DIM_TEXTURE2D;
+        d->Width = self->width;
+        d->Height = self->height;
+        d->Format = self->format;
     }
 }
 
@@ -2176,12 +2208,11 @@ static HRESULT d12dev_GetDeviceRemovedReason(D12DeviceImpl* self)
 
 /* CreateCommittedResource(heapProps, heapFlags, desc, initialState,
  *   optimizedClear, riid, ppResource).
- * D3D12_RESOURCE_DESC: Dimension(0,4B), Alignment(4,4B), Width(8,8B),
- *   Height(16,4B), DepthOrArraySize(20,2B), MipLevels(22,2B),
- *   Format(24,4B), ...
+ * desc is a D3D12_RESOURCE_DESC (D12ResourceDescC above: Width at +16,
+ *   Height at +24, Format at +32).
  *
  * D3D12_RESOURCE_DIMENSION: 0 UNKNOWN, 1 BUFFER, 2 TEXTURE1D,
- *   3 TEXTURE2D (legacy), 4 TEXTURE2D, 5 TEXTURE3D. We treat 1 as
+ *   3 TEXTURE2D, 4 TEXTURE3D. We treat 1 as
  *   buffer (linear bytes = Width); everything else as a 2D texture. */
 static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* heap_props, UINT heap_flags,
                                               const void* desc, UINT initial_state, const void* opt_clear, REFIID riid,
@@ -2197,11 +2228,11 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
     *out = NULL;
     if (!desc)
         return DX_E_INVALIDARG;
-    const BYTE* d = (const BYTE*)desc;
-    UINT dim = *(const UINT*)(d + 0);
-    UINT64 w64 = *(const UINT64*)(d + 8);
-    UINT h = *(const UINT*)(d + 16);
-    UINT fmt = *(const UINT*)(d + 24);
+    const D12ResourceDescC* d = (const D12ResourceDescC*)desc;
+    UINT dim = d->Dimension;
+    UINT64 w64 = d->Width;
+    UINT h = d->Height;
+    UINT fmt = d->Format;
     /* Width is a 64-bit field. Truncating it to 32 bits silently
      * under-allocates: a caller passing Width = 0x1_0000_0040 would
      * get a 64-byte buffer, then overflow the userland heap when it
@@ -2210,7 +2241,7 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
     if (w64 > 0xFFFFFFFFu)
         return DX_E_OUTOFMEMORY;
     UINT w = (UINT)(w64 & 0xFFFFFFFFu);
-    if (dim == 1)
+    if (dim == D12_DIM_BUFFER)
     {
         D12ResImpl* r = res_alloc_buffer(w, initial_state);
         if (!r)
