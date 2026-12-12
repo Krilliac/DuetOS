@@ -88,9 +88,13 @@ it has returned, `g_mono_high_water`. It is updated by CAS at a 1 ms
 granularity, so there is at most one CAS per step system-wide, not one per
 read. Every value returned is below mark + 1 ms. The replacement source
 starts at max(mark + 1 ms, last watchdog sample). On the Backwards path,
-readers may have seen up to a second more than the sample. `MonotonicNs()`
-also clamps its result to the mark, so a reader still finishing a read of
-the dead source steps back by less than 1 ms, not by the counter's jump.
+readers may have seen up to a second more than the sample. That start is
+recorded as a floor. Only a read of the demoted source is clamped to it:
+a reader that loaded the HPET pointer before the switch and finished after
+it. Steady-state reads are never clamped, because clamping to the mark would
+turn one forward glitch into a clock frozen at the glitch. The HPET counter
+read itself is tear-safe: hi-lo-hi 32-bit reads, retried if the high half
+moved.
 
 ## Timekeeper API
 
@@ -173,7 +177,8 @@ within 10% of programmed HPET cadence).
   flight.
 - The clocksource backend's read is hardware-defined: HPET is an aligned
   MMIO load; `rdtsc` is one instruction. No locks on the fast path; the
-  high-water mark adds one shared, read-mostly load per `MonotonicNs()`.
+  high-water mark adds one shared, read-mostly load per `MonotonicNs()`,
+  plus a load of the source's `monotonic` flag (the demoted-source test).
 - The clocksource registry (`g_registry`, `g_registry_count`) is guarded by
   an irqsave spinlock, `g_registry_lock`. Registration happens at boot and
   from the watchdog's IRQ-context cyclic on any CPU. Lock order:

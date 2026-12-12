@@ -15,7 +15,9 @@
 // MonotonicNs() returned -- also on the Backwards path, where readers saw
 // up to a second more than the watchdog's last sample. Built twice:
 // test_timekeeper_hpet_backwards_w2h2.cpp defines W2H2_HPET_BACKWARDS and
-// includes this file (the demotion is one-way per process).
+// includes this file (the demotion is one-way per process), and so does
+// test_timekeeper_hpet_glitch_w2h2.cpp (W2H2_HPET_GLITCH: one forward
+// glitch of the counter must not freeze MonotonicNs()).
 
 #include "host_test_helper.h"
 
@@ -50,7 +52,11 @@ using Clock = std::chrono::steady_clock;
 const Clock::time_point g_t0 = Clock::now();
 bool g_hpet_frozen = false;
 u64 g_hpet_frozen_count = 0;
-u64 g_hpet_rewind = 0; // counts subtracted from the HPET (Backwards scenario)
+u64 g_hpet_rewind = 0;       // counts subtracted from the HPET (Backwards scenario)
+u32 g_hpet_glitch_reads = 0; // next N reads run 300 s ahead (Glitch scenario)
+// Backwards scenario: the next counter read runs the watchdog cyclic first,
+// so the HPET is demoted while a MonotonicNs() reader is mid-read of it.
+bool g_hpet_demote_during_read = false;
 u64 g_ticks = 1000;
 time::CyclicFn g_cyclic_fn = nullptr;
 time::CyclicLevel g_cyclic_level = time::CyclicLevel::Low;
@@ -71,6 +77,18 @@ namespace duetos::arch
 {
 u64 HpetReadCounter()
 {
+    if (g_hpet_demote_during_read)
+    {
+        g_hpet_demote_during_read = false;
+        g_ticks += 100;
+        if (g_cyclic_fn != nullptr)
+            g_cyclic_fn(nullptr);
+    }
+    if (g_hpet_glitch_reads != 0)
+    {
+        --g_hpet_glitch_reads;
+        return RealHpetCount() + 30'000'000'000ULL; // +300 s at 10 ns per count
+    }
     return g_hpet_frozen ? g_hpet_frozen_count : RealHpetCount() - g_hpet_rewind;
 }
 u32 HpetPeriodFemtoseconds()
@@ -310,6 +328,7 @@ void BootOnHealthyHpet()
     EXPECT_EQ(g_probe_fires, 0u);
 }
 
+#if !defined(W2H2_HPET_GLITCH)
 // After the demotion: the tick clock keeps time, deadlines expire, and
 // later periods change nothing (one-way, one probe).
 void ExpectTickClockTakesOver(u64 seen_ns, time::TscCalibrationStatus status)
@@ -333,7 +352,31 @@ void ExpectTickClockTakesOver(u64 seen_ns, time::TscCalibrationStatus status)
     EXPECT_EQ(g_probe_fires, 1u);
 }
 
-#if !defined(W2H2_HPET_BACKWARDS)
+#endif
+
+#if defined(W2H2_HPET_GLITCH)
+// One bad read 300 s ahead (a torn counter read, say) is one bad value,
+// not a clock frozen at it until the counter catches up.
+void TestForwardGlitchDoesNotFreezeTime()
+{
+    BootOnHealthyHpet();
+    const u64 before = time::MonotonicNs();
+    g_hpet_glitch_reads = 1;
+    const u64 glitched = time::MonotonicNs();
+    EXPECT_TRUE(glitched > before + 299'000'000'000ULL);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const u64 a = time::MonotonicNs();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const u64 b = time::MonotonicNs();
+    EXPECT_TRUE(b > a);                          // still advancing
+    EXPECT_TRUE(a < before + 10'000'000'000ULL); // back on the real counter
+    // The healthy HPET is left alone (the watchdog samples the raw counter).
+    RunWatchdogPeriod();
+    const time::Clocksource* cs = time::ClocksourceCurrent();
+    EXPECT_TRUE(cs != nullptr && std::strcmp(cs->name, "hpet") == 0);
+    EXPECT_EQ(g_probe_fires, 0u);
+}
+#elif !defined(W2H2_HPET_BACKWARDS)
 void TestRuntimeHpetStallDemotes()
 {
     BootOnHealthyHpet();
@@ -358,9 +401,12 @@ void TestRuntimeHpetBackwardsNeverStepsBack()
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     const u64 seen_ns = time::MonotonicNs(); // ~0.4 s past the last sample
     g_hpet_rewind = RealHpetCount() - 1;     // the counter jumps back to ~0
-    // A reader racing the demotion is clamped to the mark (within a step).
-    EXPECT_TRUE(time::MonotonicNs() + 1'000'000ULL /* the mark's 1 ms step */ > seen_ns);
-    RunWatchdogPeriod();
+    // A reader that loaded the HPET pointer and is mid-read when the
+    // watchdog demotes it gets the floor, never the rewound counter.
+    g_hpet_demote_during_read = true;
+    const u64 racing = time::MonotonicNs();
+    EXPECT_FALSE(g_hpet_demote_during_read);
+    EXPECT_TRUE(racing > seen_ns);
     ExpectTickClockTakesOver(seen_ns, time::TscCalibrationStatus::ReferenceBackwards);
 }
 #endif
@@ -376,7 +422,10 @@ int main()
     TestVerdictShortWindowsAccumulate();
     TestVerdictFastReferenceNeverFlagsHealthyClock();
     TestVerdictTicksOnly();
-#if defined(W2H2_HPET_BACKWARDS)
+#if defined(W2H2_HPET_GLITCH)
+    TestForwardGlitchDoesNotFreezeTime();
+    return duetos_host_test::finish_main("timekeeper_hpet_glitch_w2h2");
+#elif defined(W2H2_HPET_BACKWARDS)
     TestRuntimeHpetBackwardsNeverStepsBack();
     return duetos_host_test::finish_main("timekeeper_hpet_backwards_w2h2");
 #else

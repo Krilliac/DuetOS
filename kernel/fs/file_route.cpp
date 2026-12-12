@@ -1539,12 +1539,17 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         if (init_len > 0 && init_bytes != nullptr)
         {
-            const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len);
+            // RamVolCreate keeps an existing file, which may be mmapped:
+            // note the write by the node it reached.
+            duetos::u64 ram_node = 0;
+            const i64 wrote = duetos::fs::RamVolWrite(rv_abs, 0, init_bytes, init_len, &ram_node);
             if (wrote < 0 || static_cast<u64>(wrote) != init_len)
             {
                 (void)duetos::fs::RamVolUnlink(rv_abs);
                 return u64(-1);
             }
+            PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), rv_abs, 0,
+                                      init_bytes, init_len);
         }
         Process::Win32FileHandle rh{};
         rh.named_pipe_registry_slot = -1;

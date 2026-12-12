@@ -842,6 +842,7 @@ void SaveAllowlist()
         }
     }
     duetos::fs::RamVolCreate(kAllowlistPath);
+    // No page-cache note: /run/guard-allowed is kernel-private (fs::routing::IsKernelPrivateRamVolPath), never mmapped.
     // Truncate first: a shorter list must not leave a stale tail
     // behind, which would resurrect a revoked exception on reload.
     duetos::fs::RamVolTruncate(kAllowlistPath, 0);

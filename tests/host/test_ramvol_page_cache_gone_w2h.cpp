@@ -47,7 +47,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <thread>
 
 using namespace duetos;
@@ -228,18 +227,35 @@ u32 PageRefSharers(PhysAddr frame)
 #include "../../kernel/fs/tmpfs.cpp"
 #include "../../kernel/mm/page_cache.cpp"
 
+// FileCtxDestroy's FAT32 reap leg (never taken here: RamVol contexts only).
+namespace duetos::fs::fat32
+{
+const Volume* Fat32Volume(u32)
+{
+    return nullptr;
+}
+void Fat32ReapUnreferenced(const Volume*) {}
+} // namespace duetos::fs::fat32
+
+// The page-cache context and its REAL destroy callback from
+// subsystems/linux/linux_file_mmap.cpp (extracted verbatim at configure
+// time): the last release of a mapping goes through FileCtxDestroy, which
+// drops the mapping's RamVol node reference.
+namespace duetos::subsystems::linux::internal
+{
+struct FileCtx
+{
+    core::Process::LinuxFd snap;
+};
+#include "w2h_file_ctx_destroy.inc"
+} // namespace duetos::subsystems::linux::internal
+
 namespace
 {
 
 using namespace duetos::mm;
-
-// linux_file_mmap.cpp's RamVol backend shape: the ctx names the file (by
-// node id after the fix, by path before it).
-struct RamCtx
-{
-    std::string path;
-    u64 node;
-};
+using duetos::subsystems::linux::internal::FileCtx;
+using duetos::subsystems::linux::internal::FileCtxDestroy;
 
 // Window-2 hook: runs once, inside the next backend write, before it
 // touches the RamVol.
@@ -247,15 +263,15 @@ thread_local std::function<void()> t_before_backend_write;
 
 i64 RamRead(void* ctx, u64 off, void* dst, u64 len, u64)
 {
-    const auto* c = static_cast<const RamCtx*>(ctx);
+    const auto& c = static_cast<const FileCtx*>(ctx)->snap;
 #if defined(DUETOS_RAMVOL_NODE_REFS)
-    const i64 got = fs::RamVolReadNode(c->path.c_str(), c->node, off, dst, len); // gone: an error, never zeros
+    const i64 got = fs::RamVolReadNode(c.path, c.vfs_object, off, dst, len); // gone: an error, never zeros
 #elif defined(DUETOS_RAMVOL_NODE_IDS)
-    const i64 got = fs::RamVolReadNode(c->path.c_str(), c->node, off, dst, len);
+    const i64 got = fs::RamVolReadNode(c.path, c.vfs_object, off, dst, len);
     if (got == fs::kRamVolNodeGone)
         return 0; // unlinked: zero-fill
 #else
-    const i64 got = fs::RamVolRead(c->path.c_str(), off, dst, len);
+    const i64 got = fs::RamVolRead(c.path, off, dst, len);
 #endif
     return got < 0 ? -5 : got;
 }
@@ -268,34 +284,41 @@ i64 RamWrite(void* ctx, u64 off, const void* src, u64 len, u64 file_size)
         t_before_backend_write = nullptr;
         hook();
     }
-    const auto* c = static_cast<const RamCtx*>(ctx);
+    const auto& c = static_cast<const FileCtx*>(ctx)->snap;
     if (off >= file_size)
         return 0;
     if (len > file_size - off)
         len = file_size - off;
-#if defined(DUETOS_RAMVOL_NODE_IDS)
-    const i64 wrote = fs::RamVolWriteNode(c->path.c_str(), c->node, off, src, len);
+#if defined(DUETOS_RAMVOL_NODE_REFS)
+    // As FileCtxWrite: the mapping's node reference makes "gone"
+    // unreachable; it would be an I/O error.
+    const i64 wrote = fs::RamVolWriteNode(c.path, c.vfs_object, off, src, len);
+    if (wrote == fs::kRamVolNodeSealed)
+        return -30; // EROFS
+#elif defined(DUETOS_RAMVOL_NODE_IDS)
+    const i64 wrote = fs::RamVolWriteNode(c.path, c.vfs_object, off, src, len);
     if (wrote == fs::kRamVolNodeGone)
         return -2; // ENOENT
     if (wrote == fs::kRamVolNodeSealed)
         return -30; // EROFS
 #else
-    const i64 wrote = fs::RamVolWrite(c->path.c_str(), off, src, len);
+    const i64 wrote = fs::RamVolWrite(c.path, off, src, len);
 #endif
     return wrote < 0 ? -5 : wrote;
 }
 
-void RamDestroy(void* ctx)
-{
-    auto* c = static_cast<RamCtx*>(ctx);
-#if defined(DUETOS_RAMVOL_NODE_REFS)
-    if (c->node != 0)
-        fs::RamVolNodeRelease(c->node); // FileCtxDestroy's release
-#endif
-    delete c;
-}
+constexpr PageCacheFileOps kRamOps = {&RamRead, &RamWrite, &FileCtxDestroy};
 
-constexpr PageCacheFileOps kRamOps = {&RamRead, &RamWrite, &RamDestroy};
+// The context LinuxMmapFilePageCached builds (KMalloc'd: FileCtxDestroy
+// frees it with KFree).
+FileCtx* NewRamCtx(const char* path, u64 node)
+{
+    auto* ctx = static_cast<FileCtx*>(mm::KMalloc(sizeof(FileCtx)));
+    ctx->snap.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    ctx->snap.vfs_object = node;
+    std::strncpy(ctx->snap.path, path, sizeof(ctx->snap.path) - 1);
+    return ctx;
+}
 
 void CreateFilled(const char* path, u8 value)
 {
@@ -331,7 +354,7 @@ PageCacheFile* OpenMapped(const char* path)
     const PageCacheFileIdentity id =
         fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), path);
 #endif
-    return PageCacheFileOpen(id, size, &kRamOps, new RamCtx{path, node});
+    return PageCacheFileOpen(id, size, &kRamOps, NewRamCtx(path, node));
 }
 
 // write(2) / truncate of `path` plus the page-cache note, as the callers

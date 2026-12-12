@@ -10,8 +10,8 @@
 // must reap the volume (fs/fat32 Fat32ReapUnreferenced) after the context
 // is gone. RamVol (w2h2): a mapping fills and writes back by node id, so an
 // unlinked / replaced file is never read from or written to through its old
-// name (ENOENT on write, EIO -- SIGBUS -- on read, never zeros: the mapping
-// holds a node reference, so "gone" means the fill cannot be served), and
+// name (EIO on write and on read -- SIGBUS, never zeros: the mapping holds
+// a node reference, so "gone" means the page cannot be served), and
 // FileCtxDestroy drops that reference (RamVolNodeRelease).
 
 #include "host_test_helper.h"
@@ -213,7 +213,7 @@ bool IsKernelPrivateRamVolPathFake(const char*)
 namespace duetos::subsystems::linux::internal
 {
 
-constexpr i64 kENOENT = -2;
+[[maybe_unused]] constexpr i64 kENOENT = -2;
 constexpr i64 kEIO = -5;
 constexpr i64 kEACCES = -13;
 constexpr i64 kEROFS = -30;
@@ -392,9 +392,9 @@ void TestRamVolWritebackNeverRegrowsTruncatedFile()
 }
 
 // The mapping's file was unlinked and the name reused by a new file (a new
-// node id): the writeback reports ENOENT (the page cache marks the object
-// gone) and never touches the new file; a fill is an I/O error (SIGBUS),
-// never zeros.
+// node id; unreachable while the mapping holds its reference): the
+// writeback is an I/O error and never touches the new file; a fill is an
+// I/O error (SIGBUS), never zeros.
 void TestRamVolRetiredNodeIsNeverTouched()
 {
     g_ramvol = FakeRamVol{};
@@ -408,7 +408,7 @@ void TestRamVolRetiredNodeIsNeverTouched()
     EXPECT_EQ(page[0], 0x77u);
     g_ramvol.node = 42; // unlink + create under the same name
     std::memset(page, 0x12, sizeof(page));
-    EXPECT_EQ(Write(&ctx, 0, page, 4096, 4096), -2);
+    EXPECT_EQ(Write(&ctx, 0, page, 4096, 4096), -5); // EIO
     EXPECT_EQ(g_ramvol.data[0], 0x77u);
     EXPECT_EQ(g_ramvol.node_writes, 0);
     std::memset(page, 0xAB, sizeof(page));

@@ -272,13 +272,21 @@ void ReportCalibrationFailure(const char* msg, u64 reference, const TscCalibrati
 // High-water mark of the time MonotonicNs() has handed out. Published at
 // kMonoHighWaterStepNs granularity (a CAS at most about once per step
 // system-wide, not one per read), so every value ever returned is below
-// g_mono_high_water + kMonoHighWaterStepNs. A clocksource switch starts
-// the new source at or above that bound; MonotonicNs() also clamps to the
-// mark, so a reader still finishing a read of a dead source (pointer
-// loaded before the switch) steps back by less than one step at most,
-// never by the dead counter's jump.
+// g_mono_high_water + kMonoHighWaterStepNs. A demotion starts the new
+// source at or above that bound and records it as g_mono_floor_ns.
+//
+// Steady-state reads are never clamped: a clamp to the mark would turn one
+// forward glitch (a torn or bad counter read >= 1 ms ahead) into a clock
+// frozen at the glitch until the source caught up. Only a read of a
+// DEMOTED source -- a reader that loaded the pointer before the switch and
+// finished reading the dead counter after it -- is clamped to the floor,
+// so it never returns the dead counter's jump. Every runtime source switch
+// is a demotion, which clears the old source's `monotonic` flag (release)
+// after publishing the floor; that flag is the "this source was replaced"
+// test (no extra seqlock read on the hot path).
 constexpr u64 kMonoHighWaterStepNs = 1'000'000; // 1 ms
 constinit u64 g_mono_high_water = 0;
+constinit u64 g_mono_floor_ns = 0; // start of the replacement source (set once, before the switch)
 
 constexpr u64 kClockWatchdogIntervalTicks = 100; // 1 s at the 100 Hz tick
 constinit ClockWatchdog g_hpet_watchdog = {};
@@ -296,6 +304,9 @@ void DemoteHpetClocksource(ClockWatchdogVerdict verdict)
     {
         base_ns = g_hpet_watchdog.last_clock_ns;
     }
+    // Readers still on the HPET clamp to this once they see it demoted
+    // (published by the release store of `monotonic` below).
+    __atomic_store_n(&g_mono_floor_ns, base_ns, __ATOMIC_RELAXED);
     if (ClocksourceFind(g_tick_clocksource.name) == nullptr)
     {
         g_tick_base_ns = base_ns;
@@ -556,23 +567,23 @@ u64 MonotonicNs()
         return 0;
     }
     const u64 now = cs->read_ns();
-    // High-water mark (see g_mono_high_water): one shared, read-mostly load
-    // per call; a CAS only when `now` passed the mark by a full step.
-    u64 mark = __atomic_load_n(&g_mono_high_water, __ATOMIC_RELAXED);
-    if (now < mark)
+    if (!__atomic_load_n(&cs->monotonic, __ATOMIC_ACQUIRE))
     {
-        return mark; // a reader of a just-replaced source: at most one step back
+        // This source was demoted while we read it: never hand out the dead
+        // counter's value below where its replacement starts.
+        const u64 floor = __atomic_load_n(&g_mono_floor_ns, __ATOMIC_RELAXED);
+        return now < floor ? floor : now;
     }
-    while (now - mark >= kMonoHighWaterStepNs)
+    // High-water mark (see g_mono_high_water): one shared, read-mostly load
+    // per call; a CAS only when `now` passed the mark by a full step. Never
+    // a clamp: a read below the mark is returned as is.
+    u64 mark = __atomic_load_n(&g_mono_high_water, __ATOMIC_RELAXED);
+    while (now >= mark && now - mark >= kMonoHighWaterStepNs)
     {
         if (__atomic_compare_exchange_n(&g_mono_high_water, &mark, now, /*weak=*/true, __ATOMIC_RELEASE,
                                         __ATOMIC_RELAXED))
         {
             break;
-        }
-        if (now < mark)
-        {
-            break; // another CPU published a later value
         }
     }
     return now;

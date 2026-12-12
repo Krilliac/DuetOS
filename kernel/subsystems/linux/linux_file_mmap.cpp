@@ -194,10 +194,10 @@ i64 FileCtxWrite(void* opaque, u64 offset, const void* src, u64 len, u64 file_si
         // By node id: the id check and the write happen under the RamVol
         // lock, so the data lands in the mapped file wherever it is now
         // (renamed, or unlinked but still mapped) and never in a file
-        // created later under its name.
+        // created later under its name. The mapping's node reference keeps
+        // the node alive, so kRamVolNodeGone cannot happen here; like the
+        // read path, it would be an I/O error (kEIO below).
         const i64 wrote = fs::RamVolWriteNode(snap.path, snap.vfs_object, offset, src, len);
-        if (wrote == fs::kRamVolNodeGone)
-            return kENOENT; // the page cache marks the object gone (not an I/O error)
         if (wrote == fs::kRamVolNodeSealed)
             return kEROFS;
         return (wrote < 0) ? kEIO : wrote;

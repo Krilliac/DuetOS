@@ -38,6 +38,16 @@ inline volatile u64& Reg(u64 offset)
     return *reinterpret_cast<volatile u64*>(g_mmio + offset);
 }
 
+inline volatile u32& Reg32(u64 offset)
+{
+    return *reinterpret_cast<volatile u32*>(g_mmio + offset);
+}
+
+// Rounds of the hi-lo-hi read before giving up on a consistent pair. The
+// high half moves once per 2^32 counts (~300 s at 14.318 MHz), so a second
+// round is already rare; four only fail on a broken counter.
+constexpr u32 kCounterReadRounds = 4;
+
 void HpetResetAndEnableCounter()
 {
     Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) & ~kConfigEnableCnf;
@@ -202,7 +212,24 @@ u64 HpetReadCounter()
     {
         return 0;
     }
-    return Reg(kRegMainCounter);
+    // Tear-safe 64-bit read: the spec does not promise a 64-bit MMIO load
+    // is atomic, and a torn read (low half wrapped between the halves) is
+    // off by 2^32 counts -- minutes of time in one read. Read hi, lo, hi
+    // and accept the pair only if the high half did not move.
+    u32 hi = Reg32(kRegMainCounter + 4);
+    for (u32 round = 0; round < kCounterReadRounds; ++round)
+    {
+        const u32 lo = Reg32(kRegMainCounter);
+        const u32 hi_again = Reg32(kRegMainCounter + 4);
+        if (hi_again == hi)
+        {
+            return (static_cast<u64>(hi) << 32) | lo;
+        }
+        hi = hi_again;
+    }
+    // The high half kept moving: the start of its latest epoch is a value
+    // the counter has certainly passed, and never ahead of it.
+    return static_cast<u64>(hi) << 32;
 }
 
 u32 HpetPeriodFemtoseconds()

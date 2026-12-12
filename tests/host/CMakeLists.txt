@@ -5878,3 +5878,9 @@ target_link_libraries(test_fat32_mount_scan_w2f2 PRIVATE Threads::Threads)
 add_host_test(timekeeper_hpet_backwards_w2h2)
 target_compile_definitions(test_timekeeper_hpet_backwards_w2h2 PRIVATE DUETOS_HOST_TEST=1)
 target_link_libraries(test_timekeeper_hpet_backwards_w2h2 PRIVATE Threads::Threads)
+# w2h2: the gone test runs the real FileCtxDestroy from linux_file_mmap.cpp.
+host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap.cpp "void FileCtxDestroy" w2h_file_ctx_destroy)
+# w2h2: ...and one forward glitch of the counter never freezes MonotonicNs().
+add_host_test(timekeeper_hpet_glitch_w2h2)
+target_compile_definitions(test_timekeeper_hpet_glitch_w2h2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_hpet_glitch_w2h2 PRIVATE Threads::Threads)
