@@ -63,5 +63,18 @@ int main(void)
     memcpy(&u, fex + 16, 4);
     W2A_EXPECT(u == 1); /* Windowed */
     free(fex);
+    unsigned char d1[312 + GUARD], d2[320 + GUARD];
+    memset(d1, 0xA5, sizeof(d1));
+    memset(d2, 0xA5, sizeof(d2));
+    W2A_EXPECT(d11_dxgi_ad_GetDesc1(NULL, d1) == DX_S_OK);
+    W2A_EXPECT(d11_dxgi_ad_GetDesc2(NULL, d2) == DX_S_OK);
+    memcpy(&u, d1 + 304, 4);
+    W2A_EXPECT(u == 0);
+    memcpy(&u, d2 + 304, 4);
+    W2A_EXPECT(u == 0);
+    for (int i = 312; i < 312 + GUARD; ++i)
+        W2A_EXPECT(d1[i] == 0xA5);
+    for (int i = 320; i < 320 + GUARD; ++i)
+        W2A_EXPECT(d2[i] == 0xA5);
     return w2a_finish("w2n_d3d11");
 }

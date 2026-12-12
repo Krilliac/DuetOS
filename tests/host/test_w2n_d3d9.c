@@ -44,6 +44,14 @@ int main(void)
     W2A_EXPECT(rd(c, 180) >= 65535);       /* MaxPrimitiveCount */
     W2A_EXPECT(rd(c, 184) >= 65535);       /* MaxVertexIndex */
     W2A_EXPECT(rd(c, 208) == 0x3F800000u); /* PixelShader1xMaxValue = 1.0f */
+    /* Shader 2.0 minimums that match the advertised versions. */
+    W2A_EXPECT(rd(c, 248 + 8) >= 12);  /* VS20Caps.NumTemps */
+    W2A_EXPECT(rd(c, 248 + 12) >= 1);  /* VS20Caps.StaticFlowControlDepth */
+    W2A_EXPECT(rd(c, 264 + 8) >= 12);  /* PS20Caps.NumTemps */
+    W2A_EXPECT(rd(c, 264 + 16) >= 96); /* PS20Caps.NumInstructionSlots */
+    W2A_EXPECT(rd(c, 152) >= 1);       /* MaxSimultaneousTextures */
+    W2A_EXPECT(rd(c, 148) >= 1);       /* MaxTextureBlendStages */
+    W2A_EXPECT(rd(c, 232) == 1);       /* NumberOfAdaptersInGroup */
     free(c);
     /* IDirect3D9::GetDeviceCaps fills the same 304 bytes. */
     {
@@ -53,8 +61,12 @@ int main(void)
         W2A_EXPECT(rd(gb, 88) == 8192);
         for (int i = 304; i < 304 + GUARD; ++i)
             W2A_EXPECT(gb[i] == 0xA5);
-        W2A_EXPECT(d9_GetDeviceCaps(NULL, 1, 1, gb) != DX_S_OK);
+        W2A_EXPECT(d9_GetDeviceCaps(NULL, 1, 1, gb) == 0x8876086cUL);
+        W2A_EXPECT(d9_GetDeviceCaps(NULL, 0, 9, gb) == 0x8876086cUL); /* bad device type */
+        W2A_EXPECT(d9_GetDeviceCaps(NULL, 0, 2, NULL) == 0x8876086cUL);
+        W2A_EXPECT(d9_GetDeviceCaps(NULL, 0, 2, gb) == DX_S_OK);
+        W2A_EXPECT(rd(gb, 0) == 2); /* REF reported back */
     }
-    W2A_EXPECT(d9d_GetDeviceCaps(NULL, NULL) == DX_E_POINTER);
+    W2A_EXPECT(d9d_GetDeviceCaps(NULL, NULL) == 0x8876086cUL);
     return w2a_finish("w2n_d3d9");
 }

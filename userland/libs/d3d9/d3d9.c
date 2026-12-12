@@ -896,42 +896,55 @@ _Static_assert(__builtin_offsetof(D9Caps9C, MaxPixelShader30InstructionSlots) ==
  * pixel-shader-2.0 / vertex-shader-2.0 caps. Real GPUs report
  * a richer cap set; v0 reports the minimum that most games
  * accept as "fixed-function + PS2". */
-static HRESULT d9_fill_caps(void* caps)
+#define D9_D3DERR_INVALIDCALL 0x8876086cUL
+#define D9_DEVTYPE_HAL 1u
+#define D9_DEVTYPE_REF 2u
+#define D9_DEVTYPE_SW 3u
+
+static HRESULT d9_fill_caps(void* caps, DWORD dev_type)
 {
-    if (!caps)
-        return DX_E_POINTER;
+    if (!caps || (dev_type != D9_DEVTYPE_HAL && dev_type != D9_DEVTYPE_REF && dev_type != D9_DEVTYPE_SW))
+        return D9_D3DERR_INVALIDCALL;
     D9Caps9C* c = (D9Caps9C*)caps;
     dx_memzero(c, sizeof(*c));
-    c->DeviceType = 1; /* D3DDEVTYPE_HAL */
+    c->DeviceType = dev_type;
     c->AdapterOrdinal = 0;
     c->MaxTextureWidth = 8192;
     c->MaxTextureHeight = 8192;
-    c->MaxStreams = 16;             /* D3D9 requires >= 1 (16 on every SM2+ part) */
-    c->MaxPrimitiveCount = 0xFFFFF; /* D3D9 minimum for a HAL device */
+    c->MaxStreams = 16;
+    c->MaxPrimitiveCount = 0xFFFFF;
     c->MaxVertexIndex = 0xFFFFF;
     c->MaxStreamStride = 255;
+    c->MaxSimultaneousTextures = 8;
+    c->MaxTextureBlendStages = 8;
     c->NumSimultaneousRTs = 1;
+    c->NumberOfAdaptersInGroup = 1;
     c->PixelShader1xMaxValue = 1.0f;
     c->VertexShaderVersion = 0xFFFE0200u; /* D3DVS_VERSION(2, 0) */
     c->MaxVertexShaderConst = 256;
     c->PixelShaderVersion = 0xFFFF0200u; /* D3DPS_VERSION(2, 0) */
+    /* Shader 2.0 minimum limits that go with the versions above. */
+    c->VS20Caps.NumTemps = 12;
+    c->VS20Caps.StaticFlowControlDepth = 1;
+    c->PS20Caps.NumTemps = 12;
+    c->PS20Caps.StaticFlowControlDepth = 1;
+    c->PS20Caps.NumInstructionSlots = 96;
     return DX_S_OK;
 }
 
 static HRESULT d9d_GetDeviceCaps(D9DeviceImpl* self, void* caps)
 {
     (void)self;
-    return d9_fill_caps(caps);
+    return d9_fill_caps(caps, D9_DEVTYPE_HAL);
 }
 
 /* IDirect3D9::GetDeviceCaps(adapter, devType, D3DCAPS9*) — slot 14. */
 static HRESULT d9_GetDeviceCaps(void* self, UINT adapter, DWORD dev_type, void* caps)
 {
     (void)self;
-    (void)dev_type;
     if (adapter != 0)
-        return 0x8876086cUL; /* D3DERR_INVALIDCALL */
-    return d9_fill_caps(caps);
+        return D9_D3DERR_INVALIDCALL;
+    return d9_fill_caps(caps, dev_type);
 }
 
 /* GetDisplayMode — slot 8. Fill D3DDISPLAYMODE (16 bytes):

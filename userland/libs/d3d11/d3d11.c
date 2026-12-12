@@ -4472,6 +4472,9 @@ static HRESULT d11_dxgi_ad_GetDesc(D11DxgiObj* self, void* desc)
     *(UINT*)(d + 296) = 0xD0E50001;
     return DX_S_OK;
 }
+/* DXGI_ADAPTER_DESC1::Flags: 0 = hardware adapter (the GPU path); apps often skip SOFTWARE adapters. */
+#define DXGI_ADAPTER_FLAG_NONE_C 0u
+
 /* DXGI_ADAPTER_DESC1 = DXGI_ADAPTER_DESC (304 B) + UINT Flags @304 = 312 B. */
 static HRESULT d11_dxgi_ad_GetDesc1(D11DxgiObj* self, void* desc)
 {
@@ -4479,7 +4482,7 @@ static HRESULT d11_dxgi_ad_GetDesc1(D11DxgiObj* self, void* desc)
         return DX_E_POINTER;
     dx_memzero(desc, 312);
     d11_dxgi_ad_GetDesc(self, desc);
-    *(UINT*)((BYTE*)desc + 304) = 2u; /* DXGI_ADAPTER_FLAG_SOFTWARE */
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
     return DX_S_OK;
 }
 static HRESULT d11_dxgi_ad_GetDesc2(D11DxgiObj* self, void* desc)
@@ -4487,7 +4490,9 @@ static HRESULT d11_dxgi_ad_GetDesc2(D11DxgiObj* self, void* desc)
     if (!desc)
         return DX_E_POINTER;
     dx_memzero(desc, 320);
-    return d11_dxgi_ad_GetDesc(self, desc);
+    HRESULT hr = d11_dxgi_ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return hr;
 }
 static HRESULT d11_dxgi_ad_QueryVideoMemoryInfo(D11DxgiObj* self, UINT node_idx, UINT seg_group, void* info)
 {

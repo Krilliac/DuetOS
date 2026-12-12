@@ -85,8 +85,27 @@ static void check_fullscreen_desc(void)
     free(exact);
 }
 
+static void check_adapter_flags(void)
+{
+    unsigned char d1[312 + GUARD], d2[320 + GUARD];
+    memset(d1, 0xA5, sizeof(d1));
+    memset(d2, 0xA5, sizeof(d2));
+    W2A_EXPECT(ad_GetDesc1(NULL, d1) == DX_S_OK);
+    W2A_EXPECT(ad_GetDesc2(NULL, d2) == DX_S_OK);
+    unsigned int f;
+    memcpy(&f, d1 + 304, 4);
+    W2A_EXPECT(f == 0);
+    memcpy(&f, d2 + 304, 4);
+    W2A_EXPECT(f == 0);
+    for (int i = 312; i < 312 + GUARD; ++i)
+        W2A_EXPECT(d1[i] == 0xA5);
+    for (int i = 320; i < 320 + GUARD; ++i)
+        W2A_EXPECT(d2[i] == 0xA5);
+}
+
 int main(void)
 {
+    check_adapter_flags();
     check_swapchain_desc();
     check_fullscreen_desc();
     return w2a_finish("w2n_dxgi");

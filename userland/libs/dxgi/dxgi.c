@@ -799,13 +799,18 @@ static HRESULT ad_GetDesc(IDXGIAdapterImpl* self, void* desc)
     return DX_S_OK;
 }
 
+/* DXGI_ADAPTER_DESC1::Flags: 0 = hardware adapter (the GPU path); apps often skip SOFTWARE adapters. */
+#define DXGI_ADAPTER_FLAG_NONE_C 0u
+
 static HRESULT ad_GetDesc1(IDXGIAdapterImpl* self, void* desc)
 {
     /* DXGI_ADAPTER_DESC1 = DXGI_ADAPTER_DESC (304 B) + UINT Flags (4 B, padded to 312 B). */
     if (!desc)
         return DX_E_POINTER;
     dx_memzero(desc, 312);
-    return ad_GetDesc(self, desc);
+    HRESULT hr = ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return hr;
 }
 
 static HRESULT ad_GetDesc2(IDXGIAdapterImpl* self, void* desc)
@@ -814,7 +819,9 @@ static HRESULT ad_GetDesc2(IDXGIAdapterImpl* self, void* desc)
     if (!desc)
         return DX_E_POINTER;
     dx_memzero(desc, 320);
-    return ad_GetDesc(self, desc);
+    HRESULT hr = ad_GetDesc(self, desc);
+    *(UINT*)((BYTE*)desc + 304) = DXGI_ADAPTER_FLAG_NONE_C;
+    return hr;
 }
 
 static HRESULT ad_QueryVideoMemoryInfo(IDXGIAdapterImpl* self, UINT node_idx, UINT seg_group, void* info)
