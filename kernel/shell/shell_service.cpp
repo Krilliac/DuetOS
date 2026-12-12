@@ -22,7 +22,8 @@
  * is process liveness only), then the authenticated boot services with
  * their readiness (DP-23): `ready` means serving, `dormant` means healthy
  * but intentionally not serving, `blocked` means never started because a
- * dependency is not serving. REASON says why.
+ * dependency failed, never declared readiness, or was itself not started.
+ * REASON says why.
  */
 
 namespace duetos::core::shell::internal
