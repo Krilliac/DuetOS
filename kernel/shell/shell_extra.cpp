@@ -27,6 +27,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/smp.h"
+#include "crypto/wipe.h"
 #include "drivers/storage/block.h"
 #include "drivers/video/console.h"
 #include "fs/tmpfs.h"
@@ -661,14 +662,24 @@ void CmdAssert(u32 argc, char** argv)
         ConsoleWriteln("ASSERT: USAGE: ASSERT CMD [ARGS...]");
         return;
     }
+    // Dispatch tokenises `buf` in place, so the verdict echoes a copy
+    // taken first. argv is already $VAR-expanded: the echo masks secret
+    // arguments, and both copies are wiped on the way out.
     char buf[kInputMax];
+    char shown[kInputMax];
+    duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
+    duetos::crypto::ScopeWipe wipe_shown{shown, sizeof(shown)};
     JoinArgsToBuf(argc, argv, 1, buf, sizeof(buf));
+    for (u32 i = 0; i < sizeof(buf); ++i)
+    {
+        shown[i] = buf[i];
+    }
     Dispatch(buf);
     const i32 inner = ShellLastExit();
     if (inner == 0)
     {
         ConsoleWrite("ASSERT PASS: ");
-        ConsoleWriteln(buf);
+        ShellWriteMaskedLine(shown);
         ShellSetExit(0);
     }
     else
@@ -676,7 +687,7 @@ void CmdAssert(u32 argc, char** argv)
         ConsoleWrite("ASSERT FAIL (exit=");
         WriteI64Dec(inner);
         ConsoleWrite("): ");
-        ConsoleWriteln(buf);
+        ShellWriteMaskedLine(shown);
         ShellSetExit(1);
     }
 }

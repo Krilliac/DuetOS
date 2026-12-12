@@ -104,7 +104,9 @@
 #include "diag/runtime_checker.h"
 #include "apps/terminal.h"
 #include "crypto/wipe.h"
+#include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_pipe.h"
 #include "shell/shell_secret_line.h"
 
 namespace duetos::core
@@ -234,24 +236,6 @@ void ShellRedrawRearm()
     g_redraw_suppressed = false;
 }
 
-// Alias lookup for the secret-line masking (shell_secret_line.h): the
-// expansion of the alias named by word[0..len), or nullptr.
-static const char* SecretAliasLookup(const char* word, u32 len)
-{
-    char name[kEnvNameMax];
-    if (len == 0 || len >= sizeof(name))
-    {
-        return nullptr;
-    }
-    for (u32 i = 0; i < len; ++i)
-    {
-        name[i] = word[i];
-    }
-    name[len] = '\0';
-    const AliasSlot* a = AliasFind(name);
-    return a != nullptr ? a->expansion : nullptr;
-}
-
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
@@ -265,7 +249,7 @@ void ShellFeedChar(char c)
     g_input[g_len++] = c;
     // Password / key arguments echo as `*`, so the plaintext never reaches
     // the console grid, the mux session scrollback or the COM1 mirror.
-    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len, &SecretAliasLookup) ? '*' : c);
+    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup) ? '*' : c);
     // Do NOT re-arm g_redraw_suppressed here — re-arming on every
     // keystroke caused a prompt-prefix to leak into echo whenever
     // a background klog line fires (which is continuous in DuetOS).
@@ -307,7 +291,7 @@ void ShellSubmit()
             Prompt();
             return;
         }
-        ConsoleWriteln(recalled);
+        ShellWriteMaskedLine(recalled);
         u32 n = 0;
         for (; recalled[n] != '\0'; ++n)
         {
@@ -315,8 +299,9 @@ void ShellSubmit()
         }
         g_input[n] = '\0';
         g_len = n;
+        duetos::crypto::VolatileZero(recalled, sizeof(recalled));
     }
-    if (!ShellLineHasSecret(g_input, &SecretAliasLookup))
+    if (!ShellLineHasSecret(g_input, &ShellSecretLookup))
     {
         HistoryPush(g_input);
     }
@@ -364,7 +349,7 @@ void ShellRedrawAfterLogLine()
 
 void shell::internal::ShellEchoInputMasked()
 {
-    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &SecretAliasLookup);
+    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup);
     for (u32 i = 0; i < g_len; ++i)
     {
         ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
@@ -610,6 +595,42 @@ void ShellSelfTest()
             arch::SerialWrite("[shell-selftest] FAIL (alias-bound)\n");
             ok = false;
         }
+
+        // A builtin pipe runs end to end through this chain's private
+        // pipe file (shell_pipe.h) and leaves no pipe file behind.
+        char pipe_out[64] = {};
+        u32 pipe_len = 0u;
+        char pipe_line[] = "echo w2s-pipe-ok | cat";
+        const bool pipe_capturing =
+            duetos::drivers::video::ConsoleBeginCapture(pipe_out, static_cast<u32>(sizeof(pipe_out)), &pipe_len);
+        if (pipe_capturing)
+        {
+            Dispatch(pipe_line);
+        }
+        duetos::drivers::video::ConsoleEndCapture();
+        const char* const pipe_want = "w2s-pipe-ok";
+        bool pipe_ok = false;
+        for (u32 i = 0u; pipe_capturing && !pipe_ok && i + 11u <= pipe_len; ++i)
+        {
+            u32 k = 0u;
+            while (k < 11u && pipe_out[i + k] == pipe_want[k])
+            {
+                ++k;
+            }
+            pipe_ok = k == 11u;
+        }
+        pipe_ok = pipe_ok && ShellLastExit() == 0;
+        for (u32 c = 0u; pipe_ok && c < kDispatchChainSlots; ++c)
+        {
+            char pipe_name[kPipeFileNameMax];
+            PipeFileName(c, pipe_name);
+            pipe_ok = !duetos::fs::TmpFsRead(pipe_name, nullptr, nullptr);
+        }
+        if (!pipe_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (builtin-pipe)\n");
+            ok = false;
+        }
         ok &= ShellSwitchSession(saved_sid);
 
         ok &= ConsoleMuxCloseSession(sid);
@@ -639,7 +660,8 @@ void ShellSelfTest()
     g_shell_self_test_passed = ok;
     if (ok)
     {
-        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, secret-verbs)\n");
+        arch::SerialWrite(
+            "[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, secret-verbs)\n");
     }
     else
     {

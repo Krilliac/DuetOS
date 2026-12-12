@@ -1,0 +1,93 @@
+/*
+ * DuetOS kernel shell: the builtin pipe stage. See shell_pipe.h.
+ */
+
+#include "shell/shell_pipe.h"
+
+#include "crypto/wipe.h"
+#include "drivers/video/console.h"
+#include "fs/tmpfs.h"
+#include "shell/shell_depth.h"
+#include "shell/shell_internal.h"
+
+namespace duetos::core::shell::internal
+{
+
+static_assert(kDispatchChainSlots <= 100, "PipeFileName formats the chain index as two digits");
+static_assert(kPipeFileNameMax <= duetos::fs::kTmpFsNameMax, "pipe file name must fit a tmpfs name");
+
+void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax])
+{
+    const char prefix[] = "__pipe";
+    u32 n = 0;
+    for (u32 i = 0; prefix[i] != '\0'; ++i)
+    {
+        out[n++] = prefix[i];
+    }
+    const u32 idx = chain_index % 100u;
+    out[n++] = static_cast<char>('0' + idx / 10u);
+    out[n++] = static_cast<char>('0' + idx % 10u);
+    out[n++] = '_';
+    out[n++] = '_';
+    out[n] = '\0';
+}
+
+PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_index, ShellRunFn run)
+{
+    // Captured output may hold anything a command prints (keys included):
+    // wipe this frame's copies on every exit.
+    char captured_buf[duetos::fs::kTmpFsContentMax];
+    char combined[kInputMax];
+    duetos::crypto::ScopeWipe wipe_captured{captured_buf, sizeof(captured_buf)};
+    duetos::crypto::ScopeWipe wipe_combined{combined, sizeof(combined)};
+
+    // Build "<right> /tmp/<name>" (the previous stage's output as the last
+    // arg) before anything runs: a line that cannot hold the whole path is
+    // refused, never run with a cut-off path.
+    char name[kPipeFileNameMax];
+    PipeFileName(chain_index, name);
+    const char path_prefix[] = " /tmp/";
+    const char* const parts[] = {right, path_prefix, name};
+    u32 ci = 0;
+    for (const char* part : parts)
+    {
+        for (u32 i = 0; part[i] != '\0'; ++i)
+        {
+            if (ci + 1 >= sizeof(combined))
+            {
+                return PipeStageResult::LineTooLong;
+            }
+            combined[ci++] = part[i];
+        }
+    }
+    combined[ci] = '\0';
+
+    u32 captured = 0;
+    const bool capturing = duetos::drivers::video::ConsoleBeginCapture(captured_buf, sizeof(captured_buf), &captured);
+    if (capturing)
+    {
+        run(left);
+    }
+    duetos::drivers::video::ConsoleEndCapture();
+    if (!capturing)
+    {
+        // Running the left half uncaptured would print its output to the
+        // console (or another capture) and feed the right half nothing.
+        return PipeStageResult::CaptureBusy;
+    }
+
+    if (!duetos::fs::TmpFsWrite(name, captured_buf, captured))
+    {
+        return PipeStageResult::PublishFailed;
+    }
+
+    // The right half may itself be a pipe: it recurses on this chain and
+    // reuses (then unlinks) the same file, one stage after another.
+    run(combined);
+
+    // Drop the temp file so `ls /tmp` stays clean.
+    duetos::fs::TmpFsUnlink(name);
+    return PipeStageResult::Ran;
+}
+
+} // namespace duetos::core::shell::internal

@@ -71,6 +71,11 @@ DispatchDepths& DispatchChain::Depths()
     return m_slot->depths;
 }
 
+u32 DispatchChain::Index() const
+{
+    return static_cast<u32>(m_slot - g_slots);
+}
+
 u32 DispatchChainSlotsInUse()
 {
     u32 n = 0;

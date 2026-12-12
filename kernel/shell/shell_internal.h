@@ -206,6 +206,18 @@ enum class HistoryRecallResult : u8
 };
 HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap);
 
+// Secret masking after expansion (shell_secret_line.h). ShellSecretLookup
+// is the ShellAliasLookupFn every masking / history-exclusion call passes:
+// for a word naming an alias it returns the alias expansion, for a `$NAME`
+// word the env value Dispatch would substitute for it, else nullptr. So
+// `set X login` + `time $X alice pw` masks and drops from history like the
+// literal `time login alice pw`. Definitions live in shell_state.cpp.
+const char* ShellSecretLookup(const char* word, u32 len);
+// Console-write `line` and a newline with its secret arguments shown as
+// `*`. Every path that echoes a whole command line (history recall, the
+// `assert` verdict, script diagnostics) goes through this.
+void ShellWriteMaskedLine(const char* line);
+
 // ---------------------------------------------------------------
 // Live input edit buffer (g_input + g_len) and the latched
 // Ctrl+C interrupt flag (g_interrupt). Definitions live in

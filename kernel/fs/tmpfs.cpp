@@ -87,6 +87,19 @@ TmpFsSlot* Find(const char* name)
     return nullptr;
 }
 
+// Guards every field of every g_slots entry. Callers: the shell (several
+// tasks at once: console input tasks, drsh, scripts; per-chain pipe files)
+// and the klog line sink (boot_bringup.cpp appends each log line to
+// /tmp/boot.log from whatever context logged it, possibly with IRQs off
+// and other locks held). Hence an irqsave spinlock, and a LEAF lock:
+// nothing is called while it is held (no klog, no callback), so it can
+// never be taken twice on one CPU or in an inverted order. Critical
+// sections are bounded: a 16-slot scan plus at most a 512-byte copy.
+constinit sync::SpinLock g_flat_lock{};
+
+// Lock held. nullptr when the table is full (the caller warns after
+// releasing the lock: a warning logged here would re-enter through the
+// klog line sink).
 TmpFsSlot* AllocSlot(const char* name)
 {
     for (u32 i = 0; i < kTmpFsSlotCount; ++i)
@@ -100,11 +113,27 @@ TmpFsSlot* AllocSlot(const char* name)
             return &g_slots[i];
         }
     }
-    // Slot table exhausted (16 slots). Once-per-boot warn so we don't
-    // flood under sustained pressure; the caller's nullptr return is
-    // the actionable signal.
-    KLOG_ONCE_WARN("fs/tmpfs", "slot table full; cannot allocate more files");
     return nullptr;
+}
+
+// Lock held: the named file, created when absent; nullptr (and *full set)
+// when the slot table is exhausted.
+TmpFsSlot* FindOrAlloc(const char* name, bool* full)
+{
+    TmpFsSlot* s = Find(name);
+    if (s == nullptr)
+    {
+        s = AllocSlot(name);
+        *full = s == nullptr;
+    }
+    return s;
+}
+
+void WarnSlotTableFull()
+{
+    // Once per boot so sustained pressure does not flood; the caller's
+    // false return is the actionable signal.
+    KLOG_ONCE_WARN("fs/tmpfs", "slot table full; cannot allocate more files");
 }
 
 } // namespace
@@ -115,11 +144,17 @@ bool TmpFsTouch(const char* name)
     {
         return false;
     }
-    if (Find(name) != nullptr)
+    bool full = false;
     {
-        return true; // already present — no-op, matches coreutils touch
+        sync::SpinLockGuard guard(g_flat_lock);
+        // Already present is a no-op success, matching coreutils touch.
+        (void)FindOrAlloc(name, &full);
     }
-    return AllocSlot(name) != nullptr;
+    if (full)
+    {
+        WarnSlotTableFull();
+    }
+    return !full;
 }
 
 bool TmpFsWrite(const char* name, const char* bytes, u32 len)
@@ -134,25 +169,28 @@ bool TmpFsWrite(const char* name, const char* bytes, u32 len)
     {
         return false;
     }
-    TmpFsSlot* s = Find(name);
-    if (s == nullptr)
-    {
-        s = AllocSlot(name);
-        if (s == nullptr)
-        {
-            return false;
-        }
-    }
     if (len > kTmpFsContentMax)
     {
         len = kTmpFsContentMax; // truncate — matches fs write semantics on a full device
     }
-    for (u32 i = 0; i < len; ++i)
+    bool full = false;
     {
-        s->content[i] = bytes[i];
+        sync::SpinLockGuard guard(g_flat_lock);
+        TmpFsSlot* s = FindOrAlloc(name, &full);
+        if (s != nullptr)
+        {
+            for (u32 i = 0; i < len; ++i)
+            {
+                s->content[i] = bytes[i];
+            }
+            s->length = len;
+        }
     }
-    s->length = len;
-    return true;
+    if (full)
+    {
+        WarnSlotTableFull();
+    }
+    return !full;
 }
 
 bool TmpFsAppend(const char* name, const char* bytes, u32 len)
@@ -165,25 +203,26 @@ bool TmpFsAppend(const char* name, const char* bytes, u32 len)
     {
         return false;
     }
-    TmpFsSlot* s = Find(name);
-    if (s == nullptr)
+    bool full = false;
+    u32 written = 0;
     {
-        s = AllocSlot(name);
-        if (s == nullptr)
+        sync::SpinLockGuard guard(g_flat_lock);
+        TmpFsSlot* s = FindOrAlloc(name, &full);
+        while (s != nullptr && written < len && s->length < kTmpFsContentMax)
         {
-            return false;
+            s->content[s->length++] = bytes[written++];
         }
     }
-    u32 written = 0;
-    while (written < len && s->length < kTmpFsContentMax)
+    if (full)
     {
-        s->content[s->length++] = bytes[written++];
+        WarnSlotTableFull();
     }
     return written > 0;
 }
 
 bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out)
 {
+    sync::SpinLockGuard guard(g_flat_lock);
     TmpFsSlot* s = Find(name);
     if (s == nullptr)
     {
@@ -200,8 +239,29 @@ bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out)
     return true;
 }
 
+bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
+{
+    sync::SpinLockGuard guard(g_flat_lock);
+    const TmpFsSlot* s = Find(name);
+    if (s == nullptr)
+    {
+        return false;
+    }
+    const u32 n = (out == nullptr) ? 0u : ((s->length < out_cap) ? s->length : out_cap);
+    for (u32 i = 0; i < n; ++i)
+    {
+        out[i] = s->content[i];
+    }
+    if (len_out != nullptr)
+    {
+        *len_out = n;
+    }
+    return true;
+}
+
 bool TmpFsUnlink(const char* name)
 {
+    sync::SpinLockGuard guard(g_flat_lock);
     TmpFsSlot* s = Find(name);
     if (s == nullptr)
     {
@@ -219,6 +279,7 @@ bool TmpFsRename(const char* src, const char* dst)
     {
         return false;
     }
+    sync::SpinLockGuard guard(g_flat_lock);
     if (Find(dst) != nullptr)
     {
         return false; // refuse implicit overwrite
@@ -228,11 +289,10 @@ bool TmpFsRename(const char* src, const char* dst)
     {
         return false;
     }
-    // Stamp the new name into the slot in place. No content
-    // copy, no metadata fix-ups — tmpfs has neither parent
-    // pointers nor link counts. The single store flips the
-    // slot's identity atomically from the perspective of any
-    // other tmpfs caller (tmpfs has no IRQ-side mutators).
+    // Stamp the new name into the slot in place. No content copy, no
+    // metadata fix-ups: tmpfs has neither parent pointers nor link counts.
+    // The dst check and the stamp are one critical section, so two
+    // renames to the same dst cannot both succeed.
     u32 i = 0;
     for (; i + 1 < kTmpFsNameMax && dst[i] != '\0'; ++i)
     {
@@ -248,12 +308,26 @@ void TmpFsEnumerate(TmpFsEnumCb cb, void* cookie)
     {
         return;
     }
-    for (u32 i = 0; i < kTmpFsSlotCount; ++i)
+    // Snapshot under the lock, call back outside it (the callbacks print
+    // to the console, which must not run under a leaf irqsave lock).
+    char names[kTmpFsSlotCount][kTmpFsNameMax];
+    u32 lengths[kTmpFsSlotCount];
+    u32 count = 0;
     {
-        if (g_slots[i].in_use)
+        sync::SpinLockGuard guard(g_flat_lock);
+        for (u32 i = 0; i < kTmpFsSlotCount; ++i)
         {
-            cb(g_slots[i].name, g_slots[i].length, cookie);
+            if (g_slots[i].in_use)
+            {
+                CopyName(g_slots[i].name, names[count]);
+                lengths[count] = g_slots[i].length;
+                ++count;
+            }
         }
+    }
+    for (u32 i = 0; i < count; ++i)
+    {
+        cb(names[i], lengths[i], cookie);
     }
 }
 
@@ -268,12 +342,15 @@ void TmpFsSelfTest()
     // a repeated self-test call shouldn't wedge the system.
     bool pre_in_use[kTmpFsSlotCount];
     u32 pre_live = 0;
-    for (u32 i = 0; i < kTmpFsSlotCount; ++i)
     {
-        pre_in_use[i] = g_slots[i].in_use;
-        if (g_slots[i].in_use)
+        sync::SpinLockGuard guard(g_flat_lock);
+        for (u32 i = 0; i < kTmpFsSlotCount; ++i)
         {
-            ++pre_live;
+            pre_in_use[i] = g_slots[i].in_use;
+            if (g_slots[i].in_use)
+            {
+                ++pre_live;
+            }
         }
     }
 
@@ -433,19 +510,20 @@ void TmpFsSelfTest()
     if (pass)
     {
         u32 post_live = 0;
-        for (u32 i = 0; i < kTmpFsSlotCount; ++i)
+        bool pre_kept = true;
         {
-            if (g_slots[i].in_use)
-                ++post_live;
+            sync::SpinLockGuard guard(g_flat_lock);
+            for (u32 i = 0; i < kTmpFsSlotCount; ++i)
+            {
+                if (g_slots[i].in_use)
+                    ++post_live;
+                // Every pre-existing slot must still be in use.
+                if (pre_in_use[i] && !g_slots[i].in_use)
+                    pre_kept = false;
+            }
         }
-        if (post_live != pre_live)
+        if (post_live != pre_live || !pre_kept)
             mark_fail(10);
-        // Every pre-existing slot must still be in use.
-        for (u32 i = 0; i < kTmpFsSlotCount && pass; ++i)
-        {
-            if (pre_in_use[i] && !g_slots[i].in_use)
-                mark_fail(10);
-        }
     }
 
     if (pass)

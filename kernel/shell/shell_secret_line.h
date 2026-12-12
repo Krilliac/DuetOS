@@ -29,7 +29,13 @@
  * spaces), wrappers that re-dispatch the rest of the line (`time`,
  * `repeat N`, `watch S`, `script F`), and lines that merely mention one
  * (`alias x=login a b`, over-masked, harmless). A word that names an alias
- * whose expansion mentions a secret verb masks everything after it.
+ * whose expansion mentions a secret verb masks everything after it. The
+ * lookup also maps `$NAME` words to their env value (Dispatch substitutes
+ * them before a wrapper re-dispatches), and an expansion is searched again
+ * for aliases / `$NAME`s it names (`alias t=time a` with `alias a=login`),
+ * kSecretLookupDepth levels deep within kSecretLookupBudget lookups per
+ * word. Running out of lookups counts as secret (fails closed); a chain
+ * deeper than kSecretLookupDepth is not followed.
  * Matching is case-insensitive and ignores one pair of surrounding quotes.
  *
  * Pure, freestanding, no state: safe from any context. Header-only so the
@@ -56,8 +62,15 @@ inline constexpr ShellSecretVerb kShellSecretVerbs[] = {
 };
 
 /// Alias lookup supplied by the shell: the expansion of the alias named by
-/// `word[0..len)`, or nullptr. May be nullptr (no aliases).
+/// `word[0..len)` (the kernel shell also maps `$NAME` to its env value), or
+/// nullptr. May be nullptr (no aliases).
 using ShellAliasLookupFn = const char* (*)(const char* word, u32 len);
+
+/// Expansion levels searched below a top-level word's own expansion, and
+/// the lookups one top-level word may spend doing so (worst case per
+/// keystroke: 128 words x kSecretLookupBudget lookups of 8-slot tables).
+inline constexpr u32 kSecretLookupDepth = 3;
+inline constexpr u32 kSecretLookupBudget = 64;
 
 namespace secret_line_detail
 {
@@ -108,8 +121,13 @@ constexpr const ShellSecretVerb* VerbAt(const char* line, u32 b, u32 e)
     return nullptr;
 }
 
-// True when NUL-terminated `text` contains a secret verb as a word.
-constexpr bool TextMentionsSecretVerb(const char* text)
+// True when NUL-terminated `text` (an alias expansion or env value)
+// contains a secret verb as a word, or a word that `alias` expands to text
+// that does, following at most `depth` further levels. Every lookup spends
+// one unit of `budget`; an exhausted budget answers true (fails closed, as
+// over-masking is harmless). A chain deeper than `depth` is not followed:
+// that also ends self-referencing aliases (`alias ls=ls -la`) as not secret.
+constexpr bool TextMentionsSecretVerb(const char* text, ShellAliasLookupFn alias, u32 depth, u32& budget)
 {
     u32 i = 0;
     while (text[i] != '\0')
@@ -123,12 +141,43 @@ constexpr bool TextMentionsSecretVerb(const char* text)
         {
             ++i;
         }
-        if (i > b && VerbAt(text, b, i) != nullptr)
+        if (i == b)
+        {
+            continue;
+        }
+        if (VerbAt(text, b, i) != nullptr)
+        {
+            return true;
+        }
+        if (alias == nullptr || depth == 0)
+        {
+            continue;
+        }
+        if (budget == 0)
+        {
+            return true;
+        }
+        --budget;
+        const char* next = alias(text + b, i - b);
+        if (next != nullptr && TextMentionsSecretVerb(next, alias, depth - 1, budget))
         {
             return true;
         }
     }
     return false;
+}
+
+// True when the expansion `alias` gives the top-level word line[b..e)
+// mentions a secret verb (directly or through further expansions).
+constexpr bool WordExpandsToSecret(const char* line, u32 b, u32 e, ShellAliasLookupFn alias)
+{
+    if (alias == nullptr)
+    {
+        return false;
+    }
+    const char* expansion = alias(line + b, e - b);
+    u32 budget = kSecretLookupBudget;
+    return expansion != nullptr && TextMentionsSecretVerb(expansion, alias, kSecretLookupDepth, budget);
 }
 
 } // namespace secret_line_detail
@@ -209,13 +258,9 @@ constexpr bool TextMentionsSecretVerb(const char* text)
                 start = after(w + v->first_secret_word - 1u);
             }
         }
-        else if (alias != nullptr)
+        else if (WordExpandsToSecret(line, wb[w], we[w], alias))
         {
-            const char* expansion = alias(line + wb[w], we[w] - wb[w]);
-            if (expansion != nullptr && TextMentionsSecretVerb(expansion))
-            {
-                start = after(w);
-            }
+            start = after(w);
         }
         if (start < best)
         {
@@ -254,13 +299,9 @@ constexpr bool TextMentionsSecretVerb(const char* text)
         {
             return true;
         }
-        if (alias != nullptr)
+        if (WordExpandsToSecret(line, b, i, alias))
         {
-            const char* expansion = alias(line + b, i - b);
-            if (expansion != nullptr && TextMentionsSecretVerb(expansion))
-            {
-                return true;
-            }
+            return true;
         }
     }
     return false;

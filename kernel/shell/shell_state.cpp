@@ -16,12 +16,22 @@
  */
 
 #include "shell/shell_internal.h"
+#include "shell/shell_secret_line.h"
 
 #include "drivers/video/console.h"
 
 namespace duetos::core::shell::internal
 {
 
+// The env and alias tables are ONE shell configuration shared by every
+// session (console, drsh, scripts; /etc/profile fills them for all).
+// Their strings stay NUL-bounded inside their arrays at every instant
+// (EnvCopy never writes a non-NUL into the last byte), so a concurrent
+// reader cannot run off a slot.
+// GAP: no lock — a reader racing `set` / `unset` / `alias` / `unalias` on
+// another task can see a torn value; locking needs every pointer-returning
+// EnvFind / AliasFind reader turned into copy-out — revisit when a
+// per-session shell state lands.
 constinit EnvSlot g_env[kEnvSlotCount] = {};
 
 EnvSlot* EnvFind(const char* name)
@@ -241,20 +251,80 @@ constinit bool g_interrupt = false;
 // substitution. The value is u8 in spirit (0..255 like POSIX) but
 // stored as i32 so handlers can use ordinary -1/+N math without
 // noise; the substitution path clamps + decimals it.
+//
+// Dispatch runs on several tasks at once (console input tasks, drsh,
+// scripts), so the slot is accessed atomically (relaxed: it orders
+// nothing else). It stays one system-wide value:
+// GAP: `$?` is the exit code of the most recent command on ANY task, so a
+// command finishing on another session between two lines of a script can
+// change what the second line reads — revisit with per-session shell state.
 constinit i32 g_last_exit = 0;
 
 i32 ShellLastExit()
 {
-    return g_last_exit;
+    return __atomic_load_n(&g_last_exit, __ATOMIC_RELAXED);
 }
 
 void ShellSetExit(i32 code)
 {
-    g_last_exit = code;
+    __atomic_store_n(&g_last_exit, code, __ATOMIC_RELAXED);
+}
+
+const char* ShellSecretLookup(const char* word, u32 len)
+{
+    char name[kEnvNameMax];
+    if (word == nullptr || len == 0)
+    {
+        return nullptr;
+    }
+    // `$NAME` is what Dispatch substitutes with the env value (`$?` is
+    // the exit code, never a verb, and EnvFind("?") finds nothing).
+    const bool is_var = word[0] == '$';
+    const char* src = is_var ? word + 1 : word;
+    const u32 n = is_var ? len - 1 : len;
+    if (n == 0 || n >= sizeof(name))
+    {
+        return nullptr;
+    }
+    for (u32 i = 0; i < n; ++i)
+    {
+        name[i] = src[i];
+    }
+    name[n] = '\0';
+    if (is_var)
+    {
+        const EnvSlot* e = EnvFind(name);
+        return e != nullptr ? e->value : nullptr;
+    }
+    const AliasSlot* a = AliasFind(name);
+    return a != nullptr ? a->expansion : nullptr;
+}
+
+void ShellWriteMaskedLine(const char* line)
+{
+    using duetos::drivers::video::ConsoleWriteChar;
+    if (line == nullptr)
+    {
+        return;
+    }
+    u32 len = 0;
+    while (line[len] != '\0')
+    {
+        ++len;
+    }
+    const u32 secret_from = ShellSecretArgsStart(line, len, &ShellSecretLookup);
+    for (u32 i = 0; i < len; ++i)
+    {
+        ConsoleWriteChar(i >= secret_from ? '*' : line[i]);
+    }
+    ConsoleWriteChar('\n');
 }
 
 // Wipe the visible line (echo '\b' g_len times) and load `text`
-// into the edit buffer. `nullptr` just clears the line.
+// into the edit buffer. `nullptr` just clears the line. The echo masks
+// secret arguments like typed input does: history never stores a secret
+// line, but an alias or env var defined after an entry was stored can
+// turn it into one.
 void ReplaceLine(const char* text)
 {
     using duetos::drivers::video::ConsoleWriteChar;
@@ -271,10 +341,14 @@ void ReplaceLine(const char* text)
     for (u32 i = 0; text[i] != '\0' && g_len + 1 < kInputMax; ++i)
     {
         g_input[g_len] = text[i];
-        ConsoleWriteChar(text[i]);
         ++g_len;
     }
     g_input[g_len] = '\0';
+    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &ShellSecretLookup);
+    for (u32 i = 0; i < g_len; ++i)
+    {
+        ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
+    }
 }
 
 // Resolve a `!` history-expansion token. Returns the string to

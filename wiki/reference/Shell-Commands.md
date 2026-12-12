@@ -62,8 +62,16 @@ the dispatcher (`RequireAdmin`).
   polled by `seq`, `sort`, `grep`, `sleep`, `pause`, `yes`, …).
 - `cmd >  /tmp/out` and `cmd >> /tmp/out` redirect to a tmpfs file.
 - `a | b` pipes the captured stdout of `a` as a trailing path arg to
-  `b`. Multi-stage pipes recurse.
-- `$VAR` substitutes a whole token from the env table.
+  `b`. Multi-stage pipes recurse. The capture buffer is per call and the
+  temp file is per invocation chain (`/tmp/__pipeNN__`, `NN` = the
+  caller's Dispatch-chain slot, `kernel/shell/shell_pipe.{h,cpp}`), so the
+  console shell, drsh and scripts can pipe at the same time without
+  reading each other's output. A pipe whose capture cannot start, or
+  whose right half cannot hold the appended path, is refused (`$?` = 1).
+- `$VAR` substitutes a whole token from the env table. The env and alias
+  tables and `$?` are one shell-wide state shared by every session (`$?`
+  is the most recent command on any task; see the GAP notes in
+  `kernel/shell/shell_state.cpp`).
 - `!N` recalls history entry N; `!!` repeats the last command.
 - `alias name = expansion` registers a one-level alias (no recursion).
 

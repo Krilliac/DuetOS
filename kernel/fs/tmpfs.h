@@ -23,8 +23,12 @@
  * network mount) will plug into the VFS instead of the shell's
  * direct dispatch.
  *
- * Context: kernel. All operations are task-safe only — NOT
- * IRQ-safe; the name + content buffers have no synchronisation.
+ * Context: kernel, any task, any IRQ state. One irqsave leaf
+ * spinlock (tmpfs.cpp g_flat_lock) guards the slot table: shells on
+ * several tasks (console, drsh, scripts) and the klog boot.log sink
+ * use it concurrently. TmpFsRead's content pointer is NOT covered
+ * once the call returns (see there); TmpFsEnumerate calls back
+ * outside the lock with snapshot names.
  */
 
 namespace duetos::fs
@@ -54,8 +58,18 @@ bool TmpFsAppend(const char* name, const char* bytes, u32 len);
 
 /// Look up a file by name. On success, writes a pointer to the
 /// content + its length to the out params and returns true.
-/// Returns false if the file doesn't exist.
+/// Returns false if the file doesn't exist. The flat API is locked
+/// (any task, any IRQ state), but the content pointer outlives the
+/// lock: another task can rewrite or unlink the file while the
+/// caller reads through it. Use it for existence / length only and
+/// TmpFsReadCopy for content.
 bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out);
+
+/// Copy up to `out_cap` bytes of the named file into `out` under the
+/// lock (a consistent snapshot) and store the count copied in
+/// `*len_out`. kTmpFsContentMax bytes always suffice. Returns false if
+/// the file doesn't exist.
+bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out);
 
 /// Remove a file by name. Returns true if it was present.
 bool TmpFsUnlink(const char* name);
@@ -66,9 +80,8 @@ bool TmpFsUnlink(const char* name);
 ///     returns false.
 ///   - Both names must pass the same validation TmpFsTouch
 ///     uses (length, charset).
-/// Atomic with respect to other tmpfs callers because tmpfs
-/// has no concurrent IRQ-side mutators — the slot's name field
-/// flips in one store. Returns true on success.
+/// Atomic with respect to other tmpfs callers: the dst check and
+/// the name stamp are one critical section. Returns true on success.
 bool TmpFsRename(const char* src, const char* dst);
 
 /// Enumerate the live slots in allocation order. The callback

@@ -196,6 +196,10 @@ bool DecodeSyscall(const CleanroomTraceEntry& e)
     return true;
 }
 
+// shell::command (kernel/shell/shell_dispatch.cpp TraceShellCommand):
+// a = hash of the command name (0 when the word is not a known command),
+// b = argc, c = 0. No argument content is recorded: a password argument's
+// hash in the ring would be cheap to brute-force.
 bool DecodeShell(const CleanroomTraceEntry& e)
 {
     if (!SubEq(e.event, "command"))
@@ -204,8 +208,6 @@ bool DecodeShell(const CleanroomTraceEntry& e)
     WriteHex(e.a);
     arch::SerialWrite(" argc=");
     WriteDec(e.b);
-    arch::SerialWrite(" arg1_hash=");
-    WriteHex(e.c);
     return true;
 }
 

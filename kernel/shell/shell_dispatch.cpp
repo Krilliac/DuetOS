@@ -33,6 +33,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
@@ -51,6 +52,7 @@
 #include "power/reboot.h"
 #include "security/exploit_regression.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_pipe.h"
 #include "shell/shell_pkg_rdp.h"
 
 namespace duetos::core::shell::internal
@@ -824,7 +826,8 @@ void ExpandStageAlias(char (&stage)[kInputMax])
 
 void FormatShellLastExit(char (&out)[16])
 {
-    i32 v = ShellLastExit();
+    // i64: negating INT32_MIN in i32 would overflow.
+    i64 v = ShellLastExit();
     u32 n = 0;
     if (v < 0)
     {
@@ -1067,8 +1070,12 @@ void WaitForPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* p
     }
 }
 
-void ExecuteMultiAbiPipeline(const char* line)
+// `chain_index` names this chain's private tmpfs pipe file (shell_pipe.h)
+// for builtin stages fed by a process stage.
+void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 {
+    char pipe_name[kPipeFileNameMax];
+    PipeFileName(chain_index, pipe_name);
     auto* ws = static_cast<PipelineScratch*>(duetos::mm::KMalloc(sizeof(PipelineScratch)));
     if (ws == nullptr)
     {
@@ -1221,11 +1228,13 @@ void ExecuteMultiAbiPipeline(const char* line)
                     }
                     break;
                 }
-                duetos::fs::TmpFsWrite("__pipe__", ws->capture_buf, drained);
+                duetos::fs::TmpFsWrite(pipe_name, ws->capture_buf, drained);
                 have_tmp_pipe = true;
-                const char suffix[] = " /tmp/__pipe__";
+                const char suffix[] = " /tmp/";
                 for (u32 k = 0; suffix[k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
                     builtin_cmd[bw++] = suffix[k];
+                for (u32 k = 0; pipe_name[k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
+                    builtin_cmd[bw++] = pipe_name[k];
             }
             builtin_cmd[bw] = '\0';
 
@@ -1233,7 +1242,7 @@ void ExecuteMultiAbiPipeline(const char* line)
             {
                 Dispatch(builtin_cmd);
                 if (have_tmp_pipe)
-                    duetos::fs::TmpFsUnlink("__pipe__");
+                    duetos::fs::TmpFsUnlink(pipe_name);
                 final_was_builtin = true;
                 break;
             }
@@ -1243,7 +1252,7 @@ void ExecuteMultiAbiPipeline(const char* line)
             Dispatch(builtin_cmd);
             duetos::drivers::video::ConsoleEndCapture();
             if (have_tmp_pipe)
-                duetos::fs::TmpFsUnlink("__pipe__");
+                duetos::fs::TmpFsUnlink(pipe_name);
 
             const u32 to_push = (captured < ::duetos::ipc::kPipeBufBytes) ? captured : ::duetos::ipc::kPipeBufBytes;
             if (to_push > 0)
@@ -1380,6 +1389,31 @@ constinit const char* const kCommandSet[] = {
 };
 constinit const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
 
+namespace
+{
+
+// The crash-trace record of one dispatched command: (hash of the command
+// name, argc, 0). No argument content is recorded, for any command: a
+// password argument (the kShellSecretVerbs table in shell_secret_line.h)
+// would otherwise sit in the trace ring as an FNV hash that is cheap to
+// brute-force, and an argv hash has no consumer (tools/cleanroom/
+// decode_hash.py reverses command names only). The name is hashed only
+// when it is a known command (kCommandSet), so a password typed at the
+// prompt by mistake ("command not found") records 0, not its hash. The
+// lookup is a linear scan of kCommandSet once per command: not a hot path.
+void TraceShellCommand(u32 argc, char** argv)
+{
+    bool known = false;
+    for (u32 i = 0; i < kCommandCount && !known; ++i)
+    {
+        known = StrEq(kCommandSet[i], argv[0]);
+    }
+    duetos::core::CleanroomTraceRecord("shell", "command", known ? duetos::core::CleanroomTraceHashToken(argv[0]) : 0,
+                                       argc, 0);
+}
+
+} // namespace
+
 void Prompt()
 {
     // Re-arm the log-line redraw suppressor so the first async klog
@@ -1451,10 +1485,11 @@ void Dispatch(char* line)
                                                               : "SHELL: NO SUCH HISTORY ENTRY");
             return;
         }
-        ConsoleWriteln(recalled);
+        ShellWriteMaskedLine(recalled);
         ++depth.history;
         Dispatch(recalled);
         --depth.history;
+        duetos::crypto::VolatileZero(recalled, sizeof(recalled));
         return;
     }
 
@@ -1500,7 +1535,7 @@ void Dispatch(char* line)
             // `SpawnAttachPipeStdio`) with immediate parent-end release.
             if (PipelineHasExternalStage(line))
             {
-                ExecuteMultiAbiPipeline(line);
+                ExecuteMultiAbiPipeline(line, chain.Index());
                 return;
             }
 
@@ -1529,45 +1564,31 @@ void Dispatch(char* line)
             }
             right[ri] = '\0';
 
-            // Run the LEFT half with output captured.
-            static constexpr u32 kPipeBufMax = duetos::fs::kTmpFsContentMax;
-            static char g_pipe_buf[kPipeBufMax];
-            u32 captured = 0;
-            duetos::drivers::video::ConsoleBeginCapture(g_pipe_buf, kPipeBufMax, &captured);
-            Dispatch(left);
-            duetos::drivers::video::ConsoleEndCapture();
-
-            // Stash captured output in a reserved tmpfs slot.
-            // Use a well-known name so nested pipes share the
-            // space — each level overwrites as it unwinds.
-            constexpr const char* kPipeName = "__pipe__";
-            duetos::fs::TmpFsWrite(kPipeName, g_pipe_buf, captured);
-
-            // Append "/tmp/__pipe__" to the right command so it
-            // receives the prior stage's output as its final arg.
-            // Works for any command that takes a path last:
-            // cat, grep, head, tail, wc, sort, uniq, find (for
-            // find the needle is arg1 and the pipe-file becomes
-            // a spurious extra arg it ignores — fine).
-            char combined[kInputMax];
-            u32 ci = 0;
-            for (u32 i = 0; right[i] != '\0' && ci + 1 < sizeof(combined); ++i)
+            // Run the LEFT half captured, publish its output as this
+            // chain's private tmpfs pipe file and run the RIGHT half with
+            // that path appended (shell_pipe.h). Works for any command
+            // that takes a path last: cat, grep, head, tail, wc, sort,
+            // uniq, find (for find the needle is arg1 and the pipe file
+            // becomes a spurious extra arg it ignores). The right half
+            // recurses here when it holds another pipe.
+            const PipeStageResult pr = RunBuiltinPipeStage(left, right, chain.Index(), &Dispatch);
+            duetos::crypto::VolatileZero(left, sizeof(left));
+            duetos::crypto::VolatileZero(right, sizeof(right));
+            if (pr == PipeStageResult::LineTooLong)
             {
-                combined[ci++] = right[i];
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE LINE TOO LONG");
             }
-            const char suffix[] = " /tmp/__pipe__";
-            for (u32 i = 0; suffix[i] != '\0' && ci + 1 < sizeof(combined); ++i)
+            else if (pr == PipeStageResult::CaptureBusy)
             {
-                combined[ci++] = suffix[i];
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
             }
-            combined[ci] = '\0';
-
-            // Recurse — the right half may itself contain
-            // another pipe. Final stage writes to the console.
-            Dispatch(combined);
-
-            // Drop the temp file so `ls /tmp` stays clean.
-            duetos::fs::TmpFsUnlink(kPipeName);
+            else if (pr == PipeStageResult::PublishFailed)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: PIPE FILE COULD NOT BE WRITTEN");
+            }
             return;
         }
     }
@@ -1583,6 +1604,8 @@ void Dispatch(char* line)
     // line that would not fit is rejected, not truncated, so a
     // cut-off argument can never run as a different command.
     char aliased[kInputMax];
+    // An alias may expand to a secret verb's line (`alias l=login a`).
+    duetos::crypto::ScopeWipe wipe_aliased{aliased, sizeof(aliased)};
     {
         const AliasExpandResult ar = AliasExpandInto(line, aliased, sizeof(aliased));
         if (ar == AliasExpandResult::TooLong)
@@ -1608,47 +1631,19 @@ void Dispatch(char* line)
     // becomes its env value; `/etc/$PATH` stays verbatim. Empty
     // value (undefined var) substitutes as "". `$?` is special-
     // cased to the last command's exit code, decimal-formatted into
-    // a TU-static scratch buffer. Keeping the whole-token rule
+    // `exit_buf` on this frame (Dispatch runs on several tasks at
+    // once, so no shared scratch). Keeping the whole-token rule
     // makes substitution trivial + safe; a real parser lands when
     // someone needs quoted / concatenated expansions.
-    static char env_empty[1] = {'\0'};
-    static char exit_buf[12] = {'\0'};
+    char env_empty[1] = {'\0'};
+    char exit_buf[16] = {'\0'};
     for (u32 i = 1; i < argc; ++i)
     {
         if (argv[i][0] != '$' || argv[i][1] == '\0')
             continue;
         if (argv[i][1] == '?' && argv[i][2] == '\0')
         {
-            // Format the last exit code into the static scratch.
-            // Single shared slot is fine — `$?` doesn't appear in
-            // an argv twice with different values, and this runs
-            // single-threaded inside the shell task.
-            i32 v = ShellLastExit();
-            u32 n = 0;
-            if (v < 0)
-            {
-                exit_buf[n++] = '-';
-                v = -v;
-            }
-            char digits[11];
-            u32 d = 0;
-            if (v == 0)
-            {
-                digits[d++] = '0';
-            }
-            else
-            {
-                while (v > 0)
-                {
-                    digits[d++] = static_cast<char>('0' + (v % 10));
-                    v /= 10;
-                }
-            }
-            while (d > 0 && n + 1 < sizeof(exit_buf))
-            {
-                exit_buf[n++] = digits[--d];
-            }
-            exit_buf[n] = '\0';
+            FormatShellLastExit(exit_buf);
             argv[i] = exit_buf;
             continue;
         }
@@ -1664,8 +1659,7 @@ void Dispatch(char* line)
     ShellSetExit(0);
 
     const char* cmd = argv[0];
-    duetos::core::CleanroomTraceRecord("shell", "command", duetos::core::CleanroomTraceHashToken(cmd), argc,
-                                       duetos::core::CleanroomTraceHashToken((argc > 1) ? argv[1] : nullptr));
+    TraceShellCommand(argc, argv);
     if (StrEq(cmd, "help"))
     {
         CmdHelp();

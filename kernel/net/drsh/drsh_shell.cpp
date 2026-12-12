@@ -70,6 +70,8 @@ bool FlushCapturedOutput(DrshTransport& t, DrshSession& s, u8 channel_id, char* 
     if (*chunk_len == 0)
         return true;
     const bool ok = SendShellLine(t, s, channel_id, chunk_buf, *chunk_len);
+    // Sent (or the link is gone): the output has no further use here.
+    duetos::crypto::VolatileZero(chunk_buf, *chunk_len);
     *chunk_len = 0;
     return ok;
 }
@@ -89,16 +91,12 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
     char line_buf[kDrshMaxPayload + 1];
 
     u8 payload[kDrshMaxPayload];
-    // A line may carry a password (login / su / passwd / ...): wipe both
-    // buffers on every exit from the session loop.
-    struct WipeOnExit
-    {
-        void* p;
-        u64 n;
-        ~WipeOnExit() { duetos::crypto::VolatileZero(p, n); }
-    };
-    WipeOnExit wipe_line{line_buf, sizeof(line_buf)};
-    WipeOnExit wipe_payload{payload, sizeof(payload)};
+    // A line may carry a password (login / su / passwd / ...) and captured
+    // output may echo one (or any other secret a command prints): wipe all
+    // three buffers on every exit from the session loop.
+    duetos::crypto::ScopeWipe wipe_chunk{chunk_buf, sizeof(chunk_buf)};
+    duetos::crypto::ScopeWipe wipe_line{line_buf, sizeof(line_buf)};
+    duetos::crypto::ScopeWipe wipe_payload{payload, sizeof(payload)};
     u32 plen = 0;
     u8 type = 0;
     u8 chan = 0;

@@ -6002,3 +6002,38 @@ endfunction()
 cmake_language(DEFER CALL w2r_link_fat32_reserved)
 # w2k (review): group exit status is one atomic word; decoder for the test.
 host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "LinuxGroupExitStatus ProcessLinuxGroupExitStatus" w2k_group_exit_status)
+
+# w2s: kernel shell secrets and shared Dispatch state (deep-pass wave 2).
+# The crash-trace record of a command holds the hash of a known command name
+# and argc only, never an argument (TraceShellCommand compiled verbatim).
+add_host_test(shell_trace_w2s)
+host_kernel_function(shell_trace_w2s shell/shell_dispatch.cpp "void TraceShellCommand" w2s_trace_shell_command)
+# Secret arguments stay masked (echo) and out of history after alias and
+# $VAR expansion: real shell_state.cpp + shell_secret_line.h.
+add_host_test(shell_secret_w2s)
+target_sources(test_shell_secret_w2s PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_secret_w2s PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_secret_w2s PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+# Concurrent builtin pipes on different Dispatch chains never share a
+# capture buffer or a pipe file. Run under TSan as well as ASan.
+add_host_test(shell_pipe_w2s)
+target_sources(
+    test_shell_pipe_w2s
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pipe.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
+)
+target_compile_definitions(test_shell_pipe_w2s PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_shell_pipe_w2s PRIVATE Threads::Threads)
+# The flat tmpfs API (per-chain pipe files, console + drsh + boot.log sink)
+# is locked: concurrent create / write / read / unlink never cross files.
+# Real tmpfs.cpp included by the test. Run under TSan as well as ASan.
+add_host_test(shell_tmpfs_w2s)
+target_compile_definitions(test_shell_tmpfs_w2s PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_shell_tmpfs_w2s PRIVATE Threads::Threads)

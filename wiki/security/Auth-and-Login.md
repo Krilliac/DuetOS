@@ -241,11 +241,22 @@ the form is not known while typing), `useradd <name> <pw> [role]`,
 `bt passkey <handle> <n>`. The verb is matched
 as any word of the line, so pipe stages, `time` / `repeat` / `watch` /
 `script` wrappers and aliases that expand to a secret verb are masked
-too, and such lines never enter history; every redraw of the line being
-edited (log-line redraw, tab completion) goes through the same mask. The
-local line editor's buffer (`g_input`) is wiped after every command, and
-the drsh remote shell wipes its line and frame buffers after each line
-and on every exit from the session (`drsh_shell.cpp`).
+too, and such lines never enter history. The check runs on the line as it
+will expand: a `$NAME` word counts as its env value and an alias
+expansion is searched again for the aliases and `$NAME`s it names, a few
+levels deep within a lookup budget (an exhausted budget masks), so
+`set X login` + `time $X alice pw` or `alias t=time a` + `alias a=login`
+are masked and kept out of history like the literal line
+(`ShellSecretLookup`, `kernel/shell/shell_state.cpp`). Every redraw of the
+line being edited (log-line redraw, tab completion, history Up / Down)
+and every whole-line echo (`!` recall, the `assert` verdict, script
+header errors) goes through the same mask (`ShellWriteMaskedLine`). The
+crash-trace ring records a command as the hash of its name (0 for a word
+that is no command, such as a password typed at the prompt) plus argc,
+never any argument. The local line editor's buffer (`g_input`) is wiped
+after every command, and the drsh remote shell wipes its line, frame and
+captured-output buffers after each line and on every exit from the
+session (`drsh_shell.cpp`).
 
 The persistence envelope's key is derived via Argon2id from a
 device-bound secret — see the Persistence page for the KEK derivation

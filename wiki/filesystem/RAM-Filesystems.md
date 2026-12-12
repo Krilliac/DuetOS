@@ -122,10 +122,20 @@ the syscall surface, not to be a complete FS.
 | Create `/tmp/<name>`   | `TmpFsTouch` — reserves a slot; succeeds idempotently on a duplicate name. |
 | Write `/tmp/<name>`    | `TmpFsWrite` — replaces the slot's content; bounded by `kTmpFsContentMax`. |
 | Append `/tmp/<name>`   | `TmpFsAppend` — appends to the slot's content; fills up to `kTmpFsContentMax`. |
-| Read `/tmp/<name>`     | `TmpFsRead` — returns the slot's bytes.                                  |
+| Read `/tmp/<name>`     | `TmpFsReadCopy` — copies the content under the lock (a consistent snapshot). `TmpFsRead` returns a pointer that a concurrent writer can change; use it for existence / length. |
 | Rename `/tmp/<src>` → `/tmp/<dst>` | `TmpFsRename` — renames a slot in place (both names validated). |
 | Delete `/tmp/<name>`   | `TmpFsUnlink` — frees the slot.                                          |
-| List `/tmp/`           | `TmpFsEnumerate` — walks the slot table; empty slots elided.             |
+| List `/tmp/`           | `TmpFsEnumerate` — snapshots the slot table under the lock, then calls back outside it; empty slots elided. |
+
+### Locking
+
+Shells on several tasks (console input tasks, drsh, scripts; each
+Dispatch chain has its own pipe file `__pipeNN__`) and the klog line
+sink (appending `/tmp/boot.log` from whatever context logged) use the
+slot table at once. One irqsave spinlock (`g_flat_lock`) guards it. It
+is a leaf lock: nothing is called while it is held, so the "slot table
+full" warning is logged after it is released. Critical sections are a
+16-slot scan plus at most a 512-byte copy.
 
 ### Why kept separate from ramfs
 

@@ -639,23 +639,17 @@ void CmdMv(u32 argc, char** argv)
         ConsoleWriteln("MV: SRC AND DST MUST BOTH BE /tmp/<NAME>");
         return;
     }
-    const char* bytes = nullptr;
-    u32 len = 0;
-    if (!duetos::fs::TmpFsRead(src_leaf, &bytes, &len))
+    // Copy through a scratch buffer (a locked snapshot) so we don't
+    // alias the tmpfs slot's own storage during write (a same-slot
+    // rename collapses to the copy-back-into-self case).
+    char scratch[duetos::fs::kTmpFsContentMax];
+    u32 n = 0;
+    if (!duetos::fs::TmpFsReadCopy(src_leaf, scratch, sizeof(scratch), &n))
     {
         ShellSetExit(1);
         ConsoleWrite("MV: NO SUCH FILE: ");
         ConsoleWriteln(argv[1]);
         return;
-    }
-    // Copy through a scratch buffer so we don't alias the
-    // tmpfs slot's own storage during write (a same-slot
-    // rename collapses to the copy-back-into-self case).
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = (len > sizeof(scratch)) ? sizeof(scratch) : len;
-    for (u32 i = 0; i < n; ++i)
-    {
-        scratch[i] = bytes[i];
     }
     if (!duetos::fs::TmpFsWrite(dst_leaf, scratch, n))
     {
@@ -1064,9 +1058,10 @@ void CmdCat(u32 argc, char** argv)
     // everything else from the read-only ramfs.
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
-        const char* bytes = nullptr;
+        // Locked snapshot: another task may rewrite the file meanwhile.
+        char bytes[duetos::fs::kTmpFsContentMax];
         u32 len = 0;
-        if (!duetos::fs::TmpFsRead(tmp_leaf, &bytes, &len))
+        if (!duetos::fs::TmpFsReadCopy(tmp_leaf, bytes, sizeof(bytes), &len))
         {
             ShellSetExit(1);
             ConsoleWrite("CAT: NO SUCH FILE: ");

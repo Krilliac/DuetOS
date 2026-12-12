@@ -15810,3 +15810,33 @@ Consequences:
   (`StageBootArtifacts`, `PersistSlotStateWithRoot`, `StageFileVerified`,
   `WriteSystemSentinel`, updater `EnsureEspDirectory`) each take the scope
   at their entry point rather than in each caller.
+
+### Shell secrets after expansion, per-chain pipe files, locked flat tmpfs (w2s, 2026-12-12)
+
+The `shell::command` crash-trace record holds only the hash of a known
+command name (0 for any other word, such as a password typed at the prompt)
+and argc. Ruled out: hashing argv[1] (or any argument), because it put
+`passwd <old>` and every other secret argument into the trace ring as an
+FNV-1a hash that is cheap to brute-force, and nothing consumed it.
+Echo masking, history exclusion and whole-line echoes (`!` recall, history
+Up / Down, `assert`, script errors) all derive from `kShellSecretVerbs`
+(`kernel/shell/shell_secret_line.h`) and judge the line as it will expand:
+`$NAME` words count as their env value, and alias expansions are followed
+into the aliases / `$NAME`s they name, a bounded number of levels and
+lookups (an exhausted lookup budget masks). Ruled out: a second per-path
+verb list, and judging only the typed text, which let `time $X a pw` or an
+alias of an alias carry a password past the mask.
+The builtin pipe stage (`kernel/shell/shell_pipe.{h,cpp}`) captures into a
+per-call buffer and publishes to `/tmp/__pipeNN__`, named after the caller's
+DispatchChain slot. Ruled out: one static buffer plus one `/tmp/__pipe__`,
+which crossed the output of the console shell, drsh and scripts piping at
+once. The flat tmpfs slot table got an irqsave leaf spinlock (the klog
+boot.log sink appends from any context) and a copy-out read,
+`TmpFsReadCopy`.
+The env and alias tables stay unlocked, marked GAP. They are one shell-wide
+configuration, their strings stay NUL-bounded at every instant (no
+out-of-bounds read), and a lock would need every pointer-returning
+`EnvFind` / `AliasFind` reader (about 15) converted to copy-out. Revisit
+with per-session shell state, which would also make `$?` per session
+(today it is a relaxed atomic holding the most recent command's exit code
+on any task).

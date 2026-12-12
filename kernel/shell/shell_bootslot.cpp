@@ -45,7 +45,7 @@ bool PersistSlotState(const bs::State& st)
     const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
     if (vol == nullptr)
     {
-        ConsoleWriteln("BOOTSLOT: no FAT32 volume — state NOT persisted");
+        ConsoleWriteln("BOOTSLOT: no volume with an ESP /boot layout — state kept in RAM only (not persisted)");
         return false;
     }
     if (!::duetos::fs::installer::PersistSlotState(vol, st))

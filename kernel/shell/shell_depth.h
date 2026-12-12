@@ -52,6 +52,10 @@ class DispatchChain
     bool Ok() const { return m_slot != nullptr; }
     // Precondition: Ok().
     DispatchDepths& Depths();
+    // Index of this chain's slot, in [0, kDispatchChainSlots): stable for
+    // the chain's lifetime and unique among live chains, so it can name
+    // per-chain resources (the pipe file, shell_pipe.h). Precondition: Ok().
+    u32 Index() const;
 
   private:
     struct Slot* m_slot;
