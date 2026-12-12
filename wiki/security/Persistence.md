@@ -179,8 +179,9 @@ shell uses today.
 
 The persisted trust files on the system volume are `GUARD.DAT`,
 `TPMBASE.DAT`, and later `SEALKEY.DAT` and `AUTH.DUE` / `AUTH.DUET`. The
-same protection covers the boot chain under `/boot`. These are
-system-reserved: every FAT32 mutator refuses them unless the caller holds
+same protection covers the boot chain under `/boot` and `/EFI`. These are
+system-reserved on every writable FAT32 volume: every mutator refuses them
+unless the caller holds
 `fs::SystemFileWriteScope`. The rule and its mechanism are documented in
 [FAT32](../filesystem/FAT32.md#system-reserved-paths-enforced-inside-the-mutators).
 
@@ -190,8 +191,8 @@ persistence-drop detector (`security/canary.cpp`) flags the same set through
 the same predicate. In Deny mode it also refuses them on any volume.
 
 This closes the write side only. A crafted volume that probes first can
-still supply these files, because the system volume is the first
-DuetOS-owned one. The files themselves carry no MAC yet. Both are later
+still supply these files, because guard and the TPM baseline read from the
+first writable DuetOS-owned volume. The files themselves carry no MAC yet. Both are later
 slices of the sealing lane.
 
 ## What's wired up today

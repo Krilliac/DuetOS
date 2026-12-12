@@ -76,9 +76,10 @@ u64 BlockDeviceSectorCount(u32 handle)
 {
     return handle < kDisks ? g_disk[handle].size() / kSectorBytes : 0u;
 }
+std::atomic<bool> g_disk_read_only[kDisks] = {};
 bool BlockDeviceIsWritable(u32 handle)
 {
-    return handle < kDisks && !g_disk[handle].empty();
+    return handle < kDisks && !g_disk[handle].empty() && !g_disk_read_only[handle].load();
 }
 void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
 
@@ -312,6 +313,9 @@ const Volume* FreshSystemVolume()
         EXPECT_EQ(Fat32CreateAtPath(v, "/boot/duetos-slot.cfg", kPayload, n), static_cast<i64>(n));
         EXPECT_EQ(Fat32CreateInRoot(v, "GUARD.DAT", kPayload, n), static_cast<i64>(n));
         EXPECT_EQ(Fat32CreateInRoot(v, "TPMBASE.DAT", kPayload, n), static_cast<i64>(n));
+        EXPECT_TRUE(Fat32MkdirAtPath(v, "/EFI"));
+        EXPECT_TRUE(Fat32MkdirAtPath(v, "/EFI/BOOT"));
+        EXPECT_EQ(Fat32CreateAtPath(v, "/EFI/BOOT/BOOTX64.EFI", kPayload, n), static_cast<i64>(n));
     }
     const u64 n = sizeof(kPayload) - 1u;
     EXPECT_EQ(Fat32CreateAtPath(v, "/NOTES.TXT", kPayload, n), static_cast<i64>(n));
@@ -326,6 +330,9 @@ void ExpectReservedIntact(const Volume* v)
     ExpectContent(v, "/TPMBASE.DAT", kPayload);
     ExpectContent(v, "/boot/grub/grub.cfg", kPayload);
     ExpectContent(v, "/boot/duetos-slot.cfg", kPayload);
+    ExpectContent(v, "/EFI/BOOT/BOOTX64.EFI", kPayload);
+    EXPECT_FALSE(Exists(v, "/EFI/BOOT/BOOTX64.EFI.tmp"));
+    EXPECT_FALSE(Exists(v, "/EFI/evil"));
     EXPECT_TRUE(Exists(v, "/boot/empty"));
     EXPECT_FALSE(Exists(v, "/boot/evil"));
     EXPECT_FALSE(Exists(v, "/SEALKEY.DAT"));
@@ -376,6 +383,14 @@ void TestPredicateShape()
         "/AUTH.DUE",
         "/auth.duet",
         "/AUTH.DUET.tmp",
+        "/EFI",
+        "efi",
+        "/EFI/BOOT/BOOTX64.EFI",
+        "/efi/boot/bootx64.efi",
+        "\\Efi\\Boot\\BootX64.efi",
+        "/EFI/BOOT/BOOTX64.EFI.tmp",
+        "/x/../EFI/BOOT/evil.efi",
+        "/EFI/..",
     };
     for (const char* p : reserved)
     {
@@ -399,6 +414,9 @@ void TestPredicateShape()
         "/AUTH.DU",
         "/NOTES.TXT",
         "/x/../NOTES.TXT",
+        "/EFIX",
+        "/EFI.TXT",
+        "/SUB/EFI/BOOT/BOOTX64.EFI",
     };
     for (const char* p : open_paths)
     {
@@ -471,6 +489,33 @@ void TestLinuxShapedMutationsRefused()
     EXPECT_EQ(Fat32CreateInRoot(v, "auth.duet", kEvil, n), -1);
     EXPECT_EQ(Fat32CreateAtPath(v, "/boot/grub/evil.cfg", kEvil, n), -1);
     EXPECT_TRUE(Fat32ReplaceAtPathPreservingOld(v, "/boot/duetos-slot.cfg", "/boot/duetos-slot.cfg.tmp", kEvil, n) ==
+                Fat32ReplaceStatus::OldPreserved);
+
+    // /EFI/** (the firmware-loaded loader): every mutator, with case and
+    // separator variants.
+    for (const char* p : {"/EFI/BOOT/BOOTX64.EFI", "/efi/boot/bootx64.efi", "\\EFI\\BOOT\\BOOTX64.EFI"})
+    {
+        EXPECT_FALSE(Fat32DeleteAtPath(v, p));
+        EXPECT_EQ(Fat32WriteAtPath(v, p, 0, kEvil, n), -1);
+        EXPECT_EQ(Fat32AppendAtPath(v, p, kEvil, n), -1);
+        EXPECT_EQ(Fat32TruncateAtPath(v, p, 0), -1);
+    }
+    {
+        DirEntry e{};
+        EXPECT_TRUE(Fat32LookupPath(v, "/EFI/BOOT/BOOTX64.EFI", &e));
+        EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, kEvil, 4), -1);
+        EXPECT_EQ(Fat32AppendAtSlot(v, e.slot_pos, e.slot_gen, kEvil, n), -1);
+        EXPECT_EQ(Fat32TruncateAtSlot(v, e.slot_pos, e.slot_gen, 0), -1);
+    }
+    EXPECT_FALSE(Fat32RenameAtPathOverwrite(v, "/NOTES.TXT", "/EFI/BOOT/BOOTX64.EFI"));
+    EXPECT_TRUE(Fat32RenameAtPathOverwriteIf(v, "/NOTES.TXT", "/efi/boot/BOOTX64.EFI", &AllowAll, nullptr) ==
+                Fat32GuardedStatus::Failed);
+    EXPECT_FALSE(Fat32RenameAtPath(v, "/EFI/BOOT/BOOTX64.EFI", "/LOADER.EFI"));
+    EXPECT_TRUE(Fat32DeleteAtPathIf(v, "/EFI/BOOT/BOOTX64.EFI", &AllowAll, nullptr) == Fat32GuardedStatus::Failed);
+    EXPECT_EQ(Fat32CreateAtPath(v, "/EFI/BOOT/BOOTX64.EFI.tmp", kEvil, n), -1);
+    EXPECT_FALSE(Fat32MkdirAtPath(v, "/EFI/evil"));
+    EXPECT_FALSE(Fat32RmdirAtPath(v, "/EFI/BOOT"));
+    EXPECT_TRUE(Fat32ReplaceAtPathPreservingOld(v, "/EFI/BOOT/BOOTX64.EFI", "/EFI/BOOT/BOOTX64.EFI.tmp", kEvil, n) ==
                 Fat32ReplaceStatus::OldPreserved);
 
     ExpectReservedIntact(v);
@@ -605,37 +650,105 @@ void TestScopeDoesNotLeakAcrossTasks()
     ExpectReservedIntact(v);
 }
 
-// Only the system volume is protected, and the system volume follows the
-// registry.
-void TestSystemVolumeSelection()
+// Every writable volume is gated, whatever its slot or ownership: the
+// review's layout where an owned scratch volume probes below the ESP (so the
+// ESP is not the "first owned" volume) must still leave the ESP's /boot and
+// /EFI refused. Fat32SystemVolume() (guard / tpm persistence only) skips
+// read-only mounts.
+void TestEveryWritableVolumeGated()
 {
-    const Volume* v0 = FreshSystemVolume();
+    const Volume* v0 = FreshSystemVolume(); // slot 0: probes first
     FormatDisk(1u);
     u32 idx1 = 99u;
     EXPECT_TRUE(Fat32Probe(1u, &idx1));
     EXPECT_EQ(idx1, 1u);
-    const Volume* v1 = Fat32Volume(idx1);
+    const Volume* esp = Fat32Volume(idx1);
     EXPECT_TRUE(Fat32SystemVolume() == v0);
+    const u64 n = sizeof(kEvil) - 1u;
+    {
+        SystemFileWriteScope scope(esp);
+        EXPECT_TRUE(Fat32MkdirAtPath(esp, "/boot"));
+        EXPECT_TRUE(Fat32MkdirAtPath(esp, "/EFI"));
+        EXPECT_EQ(Fat32CreateAtPath(esp, "/boot/duetos-slot.cfg", kPayload, sizeof(kPayload) - 1u),
+                  static_cast<i64>(sizeof(kPayload) - 1u));
+        EXPECT_EQ(Fat32CreateAtPath(esp, "/EFI/LOADER.EFI", kPayload, sizeof(kPayload) - 1u),
+                  static_cast<i64>(sizeof(kPayload) - 1u));
+    }
     EXPECT_TRUE(fs::IsSystemReservedPath(0u, "/boot/grub/grub.cfg"));
-    EXPECT_FALSE(fs::IsSystemReservedPath(1u, "/boot/grub/grub.cfg"));
-    EXPECT_FALSE(fs::IsSystemReservedPath(0u, "/NOTES.TXT"));
+    EXPECT_TRUE(fs::IsSystemReservedPath(1u, "/boot/grub/grub.cfg"));
+    EXPECT_TRUE(fs::IsSystemReservedPath(1u, "/EFI/BOOT/BOOTX64.EFI"));
+    EXPECT_FALSE(fs::IsSystemReservedPath(1u, "/NOTES.TXT"));
     EXPECT_FALSE(fs::IsSystemReservedPath(7u, "/GUARD.DAT"));
 
-    // The same names on a non-system volume are ordinary files.
-    const u64 n = sizeof(kEvil) - 1u;
-    EXPECT_TRUE(Fat32MkdirAtPath(v1, "/boot"));
-    EXPECT_EQ(Fat32CreateAtPath(v1, "/boot/x.cfg", kEvil, n), static_cast<i64>(n));
-    EXPECT_EQ(Fat32CreateInRoot(v1, "GUARD.DAT", kEvil, n), static_cast<i64>(n));
-    EXPECT_TRUE(Fat32DeleteInRoot(v1, "GUARD.DAT"));
+    EXPECT_FALSE(Fat32DeleteAtPath(esp, "/boot/duetos-slot.cfg"));
+    EXPECT_EQ(Fat32WriteAtPath(esp, "/boot/duetos-slot.cfg", 0, kEvil, n), -1);
+    EXPECT_FALSE(Fat32DeleteAtPath(esp, "/EFI/LOADER.EFI"));
+    EXPECT_EQ(Fat32CreateInRoot(esp, "GUARD.DAT", kEvil, n), -1);
+    EXPECT_FALSE(Fat32MkdirAtPath(esp, "/efi/boot"));
+    DirEntry e{};
+    EXPECT_TRUE(Fat32LookupPath(esp, "/boot/duetos-slot.cfg", &e));
+    EXPECT_EQ(Fat32WriteInPlace(esp, &e, 0, kEvil, 4), -1);
+    ExpectContent(esp, "/boot/duetos-slot.cfg", kPayload);
+    ExpectContent(esp, "/EFI/LOADER.EFI", kPayload);
 
-    // Forget the system volume: the next owned volume takes over, and its
-    // /boot is protected from then on.
+    // A Volume copy outside the registry (never the registry slot pointer)
+    // is gated all the same: the gate keys on nothing but the path / record.
+    static Volume copy;
+    copy = *esp;
+    EXPECT_FALSE(Fat32DeleteAtPath(&copy, "/boot/duetos-slot.cfg"));
+    EXPECT_EQ(Fat32WriteInPlace(&copy, &e, 0, kEvil, 4), -1);
+    ExpectContent(esp, "/boot/duetos-slot.cfg", kPayload);
+
+    // Forget slot 0: the ESP's gate does not change (it never depended on
+    // selection); the system-file volume follows the registry.
     EXPECT_TRUE(Fat32ForgetVolume(0u));
-    EXPECT_TRUE(Fat32SystemVolume() == v1);
-    EXPECT_FALSE(Fat32DeleteAtPath(v1, "/boot/x.cfg"));
-    EXPECT_TRUE(Exists(v1, "/boot/x.cfg"));
+    EXPECT_TRUE(Fat32SystemVolume() == esp);
+    EXPECT_FALSE(Fat32DeleteAtPath(esp, "/boot/duetos-slot.cfg"));
     (void)Fat32Shutdown();
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    // A read-only owned mount is never the system-file volume.
+    FormatDisk(0u);
+    duetos::drivers::storage::g_disk_read_only[0].store(true);
+    u32 ro_idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &ro_idx));
+    EXPECT_TRUE(Fat32VolumeIsReadOnly(Fat32Volume(ro_idx)));
+    EXPECT_TRUE(Fat32VolumeIsDuetOsOwned(Fat32Volume(ro_idx)));
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    duetos::drivers::storage::g_disk_read_only[0].store(false);
+    (void)Fat32Shutdown();
+}
+
+// Identity verdicts are cached per record location; a path-addressed
+// mutation retires them. A free root file renamed (inside the scope) to a
+// reserved name must be refused by identity afterwards, and the cached
+// "free" answer for an untouched file must keep answering without a walk.
+void TestVerdictCacheInvalidation()
+{
+    const Volume* v = FreshSystemVolume();
+    const u64 n = sizeof(kPayload) - 1u;
+    EXPECT_EQ(Fat32CreateAtPath(v, "/MOVE.TXT", kPayload, n), static_cast<i64>(n));
+    DirEntry e{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/MOVE.TXT", &e));
+    EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, "MO", 2), 2); // computes + caches "free"
+    EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, "MO", 2), 2); // cached
+    {
+        SystemFileWriteScope scope(v);
+        EXPECT_TRUE(Fat32RenameAtPath(v, "/MOVE.TXT", "/AUTH.DUE"));
+    }
+    DirEntry r{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/AUTH.DUE", &r));
+    EXPECT_EQ(Fat32WriteInPlace(v, &r, 0, "XX", 2), -1);
+    EXPECT_EQ(Fat32AppendAtSlot(v, r.slot_pos, r.slot_gen, "X", 1), -1);
+    EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, "XX", 2), -1); // old identity: gone or reserved
+    {
+        SystemFileWriteScope scope(v);
+        EXPECT_TRUE(Fat32RenameAtPath(v, "/AUTH.DUE", "/BACK.TXT"));
+    }
+    DirEntry b{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/BACK.TXT", &b));
+    EXPECT_EQ(Fat32WriteInPlace(v, &b, 0, "OK", 2), 2);
+    ExpectReservedIntact(v);
 }
 
 } // namespace
@@ -671,6 +784,9 @@ void TestInstallerAndSlotPersistUnderTheGate()
     inst::BootArtifacts art{};
     art.kernel_a_bytes = kKernelA;
     art.kernel_a_size = sizeof(kKernelA);
+    static const u8 kLoader[] = {'M', 'Z', 0x90, 0, 'w', '2', 'r'};
+    art.efi_bytes = kLoader;
+    art.efi_size = sizeof(kLoader);
     art.allow_ramfs_fallback = false;
     inst::BootStageReport rep{};
     EXPECT_TRUE(inst::StageBootArtifacts(v, &art, &rep));
@@ -679,7 +795,10 @@ void TestInstallerAndSlotPersistUnderTheGate()
     DirEntry kern{};
     EXPECT_TRUE(Fat32LookupPath(v, bs::SlotKernelPath(bs::Slot::kA), &kern));
     EXPECT_EQ(kern.size_bytes, static_cast<u32>(sizeof(kKernelA)));
-    EXPECT_TRUE(Exists(v, "/EFI/BOOT"));
+    EXPECT_TRUE(rep.efi_staged);
+    DirEntry loader{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/EFI/BOOT/BOOTX64.EFI", &loader));
+    EXPECT_EQ(loader.size_bytes, static_cast<u32>(sizeof(kLoader)));
 
     // The same files through the syscall-shaped calls: refused, unchanged.
     const std::string slot_now = ReadAll(v, bs::kSlotStateFilePath, &found);
@@ -689,6 +808,14 @@ void TestInstallerAndSlotPersistUnderTheGate()
     EXPECT_EQ(Fat32WriteInPlace(v, &kern, 0, kEvil, 4), -1);
     EXPECT_EQ(Fat32TruncateAtSlot(v, kern.slot_pos, kern.slot_gen, 0), -1);
     EXPECT_FALSE(Fat32RenameAtPathOverwrite(v, "/NOTES.TXT", bs::SlotKernelPath(bs::Slot::kB)));
+    // The staged firmware loader: path, identity and rename-over all refused.
+    EXPECT_FALSE(Fat32DeleteAtPath(v, "/EFI/BOOT/BOOTX64.EFI"));
+    EXPECT_EQ(Fat32WriteAtPath(v, "/efi/boot/bootx64.efi", 0, kEvil, n), -1);
+    EXPECT_EQ(Fat32WriteInPlace(v, &loader, 0, kEvil, 4), -1);
+    EXPECT_EQ(Fat32TruncateAtSlot(v, loader.slot_pos, loader.slot_gen, 0), -1);
+    EXPECT_FALSE(Fat32RenameAtPathOverwrite(v, "/NOTES.TXT", "/EFI/BOOT/BOOTX64.EFI"));
+    EXPECT_TRUE(Fat32LookupPath(v, "/EFI/BOOT/BOOTX64.EFI", &loader));
+    EXPECT_EQ(loader.size_bytes, static_cast<u32>(sizeof(kLoader)));
     const std::string slot_after = ReadAll(v, bs::kSlotStateFilePath, &found);
     EXPECT_STREQ(slot_after.c_str(), slot_now.c_str());
     EXPECT_TRUE(Exists(v, bs::kGrubCfgPath));
@@ -701,16 +828,47 @@ void TestInstallerAndSlotPersistUnderTheGate()
 namespace
 {
 
+// The scope itself, and every public deputy that takes it on behalf of a
+// caller-supplied path / payload / state (installer staging + boot-slot
+// persist, the updater's ESP writers). Reaching any of them from a syscall
+// handler, subsystem thunk or file_route would hand a guest the scope's
+// authority by proxy.
+constexpr const char* kScopeAuthorityTokens[] = {
+    "SystemFileWriteScope",
+    "fs/installer.h",
+    "fs/updater.h",
+    "StageFileVerified",
+    "StageBootArtifacts",
+    "PersistSlotState",
+    "InstallWithArtifacts",
+    "UpdaterApplyBundle",
+    "UpdaterPersistBootSlotState",
+    "UpdaterConfirmHealthy",
+    "UpdaterRollback",
+    "UpdaterCommitOrRollbackFromTries",
+    "UpdaterBeginBootAttempt",
+    "UpdaterConfirmBootHealthy",
+};
+
 bool FileMentionsScope(const std::filesystem::path& p)
 {
     std::ifstream in(p, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return text.find("SystemFileWriteScope") != std::string::npos;
+    for (const char* token : kScopeAuthorityTokens)
+    {
+        if (text.find(token) != std::string::npos)
+        {
+            std::fprintf(stderr, "untrusted TU reaches scope authority (%s): %s\n", token, p.string().c_str());
+            return true;
+        }
+    }
+    return false;
 }
 
 // The scope is kernel-internal authority over the boot chain: no syscall
-// handler, subsystem thunk or file_route path may construct it (that would
-// let a guest binary through the gate). A new front-end that does fails here.
+// handler, subsystem thunk or file_route path may construct it or call a
+// deputy that does (that would let a guest binary through the gate). A new
+// front-end that does fails here.
 void TestUntrustedTusNeverTakeTheScope()
 {
     namespace sfs = std::filesystem;
@@ -729,8 +887,6 @@ void TestUntrustedTusNeverTakeTheScope()
             if (ext != ".cpp" && ext != ".h" && ext != ".inc")
                 continue;
             ++scanned;
-            if (FileMentionsScope(ent.path()))
-                std::fprintf(stderr, "untrusted TU takes SystemFileWriteScope: %s\n", ent.path().string().c_str());
             EXPECT_FALSE(FileMentionsScope(ent.path()));
         }
     }
@@ -754,7 +910,8 @@ int main()
     TestNonReservedUnaffected();
     TestInternalWritersSucceed();
     TestScopeDoesNotLeakAcrossTasks();
-    TestSystemVolumeSelection();
+    TestEveryWritableVolumeGated();
+    TestVerdictCacheInvalidation();
     TestInstallerAndSlotPersistUnderTheGate();
     TestUntrustedTusNeverTakeTheScope();
     return duetos_host_test::finish_main("system_reserved_w2r");

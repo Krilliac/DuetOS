@@ -145,16 +145,21 @@ bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32
 
 // System-reserved gate (fs/system_reserved.h), called by every public
 // mutator with `v`'s volume guard held, before anything is modified.
-// Fat32ReservedPathRefused: `path` (volume-relative, as the caller passed
-// it) is reserved on the system volume and no SystemFileWriteScope is open
-// on `v` -> true, refuse. Fat32ReservedSlotRefused: the same for the
-// identity-addressed mutators: the live record at `loc` is a reserved root
-// file, the /boot directory record, or a record inside the /boot subtree (an
-// orphan is linked nowhere and is never reserved; an I/O error or an
-// over-deep /boot tree fails closed). Fat32ReservedUnidentifiedRefused:
-// Fat32WriteInPlace of an entry WITHOUT a slot identity (raw first cluster)
-// on the system volume outside a scope: the clusters cannot be tied to a
-// file, so the write fails closed. All three log a rate-limited WARN.
+// The gate covers every writable volume. Fat32ReservedPathRefused: `path`
+// (volume-relative, as the caller passed it) is reserved and no
+// SystemFileWriteScope is open on `v` -> true, refuse; on false the mutation
+// proceeds and the slot's identity-verdict cache is retired.
+// Fat32ReservedSlotRefused: the same for the identity-addressed mutators:
+// the live record at `loc` is a reserved root file, a reserved top directory
+// record (/boot, /EFI), or a record inside one of those trees (an orphan is
+// linked nowhere and is never reserved; an I/O error or an over-wide tree
+// fails closed). Definite verdicts are cached per (slot, lba, off) until the
+// next path-addressed mutation or registry change.
+// Fat32ReservedUnidentifiedRefused: Fat32WriteInPlace of an entry WITHOUT a
+// slot identity (raw first cluster) outside a scope: the clusters cannot be
+// tied to a file, so the write fails closed (every lookup / walk fills
+// slot_pos, so only hand-built entries reach this). All three log a
+// rate-limited WARN.
 // Implemented in fat32_reserved.cpp.
 bool Fat32ReservedPathRefused(const Volume& v, const char* path);
 bool Fat32ReservedSlotRefused(const Volume& v, const RecordLoc& loc);

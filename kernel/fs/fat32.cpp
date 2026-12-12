@@ -665,7 +665,7 @@ void RecomputeVolumeHighWater()
             high = i + 1;
     }
     AtomicStoreRelease(&g_volume_count, high);
-    Fat32PublishSystemVolume(Fat32SystemVolume());
+    Fat32ReservedRegistryChanged();
 }
 
 // Find the lowest free registry slot in [min_slot, kMaxVolumes).
@@ -1152,12 +1152,13 @@ const Volume* Fat32Volume(u32 index)
 const Volume* Fat32SystemVolume()
 {
     // The one selection rule (see fat32.h). Same walk security/guard.cpp's
-    // FindDuetOsVolume used to do on its own.
+    // FindDuetOsVolume used to do on its own. A read-only mount can never
+    // hold the system files (they must be writable to be kept current).
     const u32 count = Fat32VolumeCount();
     for (u32 i = 0; i < count; ++i)
     {
         const Volume* v = Fat32Volume(i);
-        if (Fat32VolumeIsDuetOsOwned(v))
+        if (Fat32VolumeIsDuetOsOwned(v) && !Fat32VolumeIsReadOnly(v))
             return v;
     }
     return nullptr;
@@ -1238,7 +1239,7 @@ bool Fat32ForgetVolume(u32 block_handle)
             VZero(&g_volumes[i], sizeof(g_volumes[i]));
         }
         AtomicStoreRelease(&g_volume_count, 0u);
-        Fat32PublishSystemVolume(nullptr);
+        Fat32ReservedRegistryChanged();
         Fat32InvalidateFatCache(nullptr);
         Fat32InvalidatePathCache(nullptr);
     }

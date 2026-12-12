@@ -19,7 +19,7 @@ namespace duetos::fs
 bool IsSystemReservedPath(u32 volume_index, const char* path)
 {
     const fat32::Volume* v = fat32::Fat32Volume(volume_index);
-    if (v == nullptr || v != fat32::Fat32SystemVolume())
+    if (v == nullptr || fat32::Fat32VolumeIsReadOnly(v))
         return false;
     return PathIsSystemReservedShape(path);
 }

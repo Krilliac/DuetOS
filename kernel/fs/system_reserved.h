@@ -7,9 +7,15 @@
  * boots and what it trusts, and the kernel-internal write scope that alone
  * may change them.
  *
- * Reserved, on the system volume only (fat32::Fat32SystemVolume()):
+ * Reserved on EVERY writable FAT32 volume (DuetOS-owned or not, registered
+ * or a stray copy): there is no "which volume is the system volume" input
+ * to the gate, so a probe-order surprise, a forged ownership marker or a
+ * window before system-volume selection can never leave a boot chain
+ * ungated:
  *   - `/boot` and everything below it (grub.cfg, duetos-slot.cfg, the
- *     staged kernels);
+ *     staged kernels, the installer sentinel);
+ *   - `/EFI` and everything below it (the firmware-loaded
+ *     /EFI/BOOT/BOOTX64.EFI the installer / updater stage);
  *   - the root files GUARD.DAT, TPMBASE.DAT, SEALKEY.DAT, AUTH.DUE and
  *     AUTH.DUET (8.3 and long form), plus any temp / staging name built
  *     from one of them (`GUARD.DAT.tmp`, `GUARD.DAT~`, ...).
@@ -51,8 +57,14 @@ inline constexpr const char* kSystemReservedRootFiles[] = {
     "AUTH.DUET",   // durable auth store, long form
 };
 
-/// Top-level directory reserved together with everything below it.
-inline constexpr const char kSystemReservedBootDir[] = "boot";
+/// Top-level directories reserved together with everything below them
+/// (case-insensitive). Every path the installer and updater stage on the
+/// ESP / system volume lies under one of these (audited: /boot/**,
+/// /EFI/BOOT/BOOTX64.EFI and their MakeStagingPath ".tmp" siblings).
+inline constexpr const char* kSystemReservedTopDirs[] = {
+    "boot", // grub.cfg, duetos-slot.cfg, slot kernels, .duetos-installed
+    "EFI",  // /EFI/BOOT/BOOTX64.EFI (UEFI removable-media loader)
+};
 
 namespace system_reserved_detail
 {
@@ -89,10 +101,15 @@ inline u32 LitLen(const char* s)
     return n;
 }
 
-inline bool SegIsBootDir(const char* seg, u32 len)
+inline bool SegIsReservedTopDir(const char* seg, u32 len)
 {
-    const u32 n = LitLen(kSystemReservedBootDir);
-    return len == n && SegPrefixIEq(seg, len, kSystemReservedBootDir, n);
+    for (const char* name : kSystemReservedTopDirs)
+    {
+        const u32 n = LitLen(name);
+        if (len == n && SegPrefixIEq(seg, len, name, n))
+            return true;
+    }
+    return false;
 }
 
 inline bool SegIsReservedRootFile(const char* seg, u32 len)
@@ -164,7 +181,7 @@ inline bool PathIsSystemReservedShape(const char* path)
             first_len = len;
         }
         ++depth;
-        if (first_seg != nullptr && SegIsBootDir(first_seg, first_len))
+        if (first_seg != nullptr && SegIsReservedTopDir(first_seg, first_len))
             return true;
         if (depth == 1 && SegIsReservedRootFile(seg, len))
             return true;
@@ -172,10 +189,10 @@ inline bool PathIsSystemReservedShape(const char* path)
     return false;
 }
 
-/// Volume-qualified predicate: true iff `volume_index` names the system
-/// volume (fat32::Fat32SystemVolume()) and `path` is reserved on it. This is
-/// what the FAT32 mutators enforce; front-ends may call it to report a
-/// precise error before reaching the mutator.
+/// Volume-qualified predicate: true iff `volume_index` names a registered,
+/// writable FAT32 volume and `path` is reserved on it. This is what the
+/// FAT32 mutators enforce; front-ends may call it to report a precise error
+/// before reaching the mutator.
 bool IsSystemReservedPath(u32 volume_index, const char* path);
 
 /// Kernel-internal write scope for the system-reserved files of one volume.

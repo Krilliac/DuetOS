@@ -40,12 +40,12 @@ trusts that the gate already ran. See
 ### System-reserved paths (enforced inside the mutators)
 
 `kCapFsWrite` is not enough to touch the boot chain or the persisted trust
-state. On the **system volume** (`Fat32SystemVolume()`, today the first
-DuetOS-owned volume, the one `guard.cpp` and `tpm_baseline_boot.cpp`
-persist to), these paths are reserved:
+state. On **every writable FAT32 volume** these paths are reserved:
 
 - `/boot` and everything below it (`grub/grub.cfg`, `duetos-slot.cfg`, the
-  staged slot kernels);
+  staged slot kernels, `.duetos-installed`);
+- `/EFI` and everything below it (the firmware-loaded
+  `/EFI/BOOT/BOOTX64.EFI` the installer and updater stage);
 - the root files `GUARD.DAT`, `TPMBASE.DAT`, `SEALKEY.DAT`, `AUTH.DUE` and
   `AUTH.DUET`, plus any name built from one of them with a `.`, `~` or space
   suffix (`GUARD.DAT.tmp`).
@@ -55,15 +55,26 @@ The predicate is `fs::PathIsSystemReservedShape` /
 segments case-insensitively, skips `.`, collapses `..`, and counts a path as
 reserved when any prefix of that walk is.
 
+The gate has no "which volume is the system volume" input. Ownership
+markers can be forged offline and probe order decides slot numbers, so a
+gate tied to one selected volume would leave some ESP's `/boot` or `/EFI`
+open in some layout (for example an owned scratch volume that probes before
+the ESP). `Fat32SystemVolume()` (the first writable DuetOS-owned volume)
+only decides where `guard.cpp` and `tpm_baseline_boot.cpp` persist.
+
 Every public mutator runs the gate with the volume guard held, before it
 changes anything (`kernel/fs/fat32_reserved.cpp`). That covers create, write
 by path, append, truncate, delete, mkdir, rmdir, replace, and both rename
 source and rename target. The identity-addressed calls
 (`Fat32WriteInPlace`, `Fat32AppendAtSlot`, `Fat32TruncateAtSlot`) are gated
 too. They resolve the live record and refuse it when it is a reserved root
-file, the `/boot` record, or a record inside the `/boot` subtree. An open
-fd therefore cannot write a reserved file either. `Fat32WriteInPlace` of an
-entry with no slot identity fails closed on the system volume. The Linux
+file, the `/boot` or `/EFI` record, or a record inside one of those trees.
+An open fd therefore cannot write a reserved file either. The verdict for a
+record location is cached per volume slot until the next path-addressed
+mutation or registry change, so fd writes and mmap writeback do not walk
+the directory trees on every call. `Fat32WriteInPlace` of an entry with no
+slot identity fails closed outside a scope; every lookup and walk fills
+`slot_pos`, so only hand-built entries reach that case. The Linux
 syscalls, the native and Win32 `/disk/<idx>/` routes, the kernel shell and
 in-kernel apps all reach the same gate.
 
@@ -77,8 +88,9 @@ tpm-baseline `SaveStore`, and the installer / updater ESP writers
 `bootslot` reach through `PersistSlotState`), and the updater's
 `EnsureEspDirectory`). `Fat32Format` stamps every volume it formats as
 DuetOS-owned, so an installed ESP can be the system volume. Syscall,
-subsystem and `file_route` code must never construct one, and
-`tests/host/test_system_reserved_w2r.cpp` scans those TUs to enforce that.
+subsystem and `file_route` code must never construct one or call a deputy
+that does (the installer / updater entry points above), and
+`tests/host/test_system_reserved_w2r.cpp` scans those TUs for both.
 
 A refusal returns the mutator's normal failure value (`-1`, `false`,
 `Fat32ReplaceStatus::OldPreserved`) and logs a rate-limited WARN on the 1st,
@@ -154,11 +166,11 @@ sticks), use the explicit opt-in read-only helpers:
   [Crash consistency](#crash-consistency-durable-ordering)). The final name
   remains authoritative when both exist (the delete-old boundary was not
   crossed); staging is used only when the final name is absent.
-- **System-volume selection is first-owned.** `Fat32SystemVolume()` picks
-  the first DuetOS-owned volume. A marker-carrying removable volume that
-  probes first would become the system volume and supply its own
-  `GUARD.DAT`. The sealing lane's install-GUID selection replaces this
-  rule. A Linux caller refused by the reserved-path gate sees the mutator's
+- **System-file volume selection is first-owned.** `Fat32SystemVolume()`
+  picks the first writable DuetOS-owned volume. A marker-carrying volume
+  that probes first would supply its own `GUARD.DAT` (it cannot write
+  anyone else's: the write gate covers every volume). The sealing lane's
+  install-GUID selection replaces this rule. A Linux caller refused by the reserved-path gate sees the mutator's
   generic errno (`ENOENT` / `EIO`), not `EACCES`, unless the
   persistence detector runs in Deny mode.
 - **No FAT16 / FAT12 fallback.** FAT32 only.

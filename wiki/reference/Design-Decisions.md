@@ -15872,3 +15872,34 @@ counters. Test: `tools/test/test-bootslot-early-charge-contract.py`
 (ordering). Runtime proof: `tools/test/bootslot-early-charge-smoke.sh`, a
 forced panic right after the charge that leaves `tries_remaining=2` on
 disk.
+
+### System-reserved gate: every writable volume, /EFI included, cached identity verdicts (w2r review fixes, 2026-12-12)
+
+The first cut (467f7e0f) gated only `Fat32SystemVolume()`, the first
+DuetOS-owned volume, and reserved `/boot` but not `/EFI`. The review found
+two holes. `/EFI/BOOT/BOOTX64.EFI`, the loader the firmware runs, was
+writable through `/disk/<idx>/`. And the boot-slot writers pick the ESP by a
+different rule (`FindBootSlotVolume`, first volume with
+`/boot/duetos-slot.cfg`), so whenever an owned volume probed below the ESP,
+the ESP's `/boot` was ungated.
+
+Decision: the gate applies to every writable FAT32 volume and has no
+volume-selection input. `/EFI` joins `/boot` as a reserved top directory.
+
+Ruled out:
+- **Gate the selected system volume plus the ESP.** Selection reads
+  forgeable on-disk markers, so any gate tied to it inherits the forgery and
+  the probe-order cases. Reserving `/boot` and `/EFI` on a data volume costs
+  nothing a user needs.
+- **Key the gate on the `Volume*` registry pointer.** A copy outside the
+  registry would bypass it. With no volume input, there is nothing to key.
+- **No identity cache.** Every fd write, append, truncate and mmap
+  writeback would walk the root chain and BFS the reserved trees. Verdicts
+  are cached per (slot, lba, off). Every path-addressed mutation that
+  proceeds (the only operations that move records or grow directories) and
+  every registry change retire the cache. Fail-closed answers are never
+  cached.
+
+Consequence: system-volume selection (sealing slice 2) decides only where
+the kernel's writers read and write. It never decides what the gate
+protects.
