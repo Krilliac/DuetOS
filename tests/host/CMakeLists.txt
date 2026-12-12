@@ -6044,3 +6044,15 @@ target_compile_definitions(test_dp21_kpti_tlb PRIVATE DP21_KERNEL_DIR="${CMAKE_C
 # dp21 cycle 3: user GS-base ceiling (sched override setter, context restore
 # of IA32_KERNEL_GS_BASE, EnterUserMode* stubs).
 add_host_test(dp21_user_gs_base)
+
+# w2t: TPM 2.0 NV monotonic counters (kernel/drivers/tpm/tpm_nv.{h,cpp} +
+# the NV half of tpm_wire.h's allow-list and Owner-range submission gate):
+# golden command bytes, counter Name, hostile/truncated/oversized replies,
+# response-code classification, and Ensure/Read/Increment against a fake TPM.
+add_host_test(tpm_nv_w2t)
+target_sources(
+    test_tpm_nv_w2t
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_nv.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)

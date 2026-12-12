@@ -319,7 +319,7 @@ Result<u32> TpmTisTransact(const u8* command, u32 command_length, u8* response, 
     // exists and what it deliberately refuses.
     const u32 command_code = (static_cast<u32>(command[6]) << 24) | (static_cast<u32>(command[7]) << 16) |
                              (static_cast<u32>(command[8]) << 8) | static_cast<u32>(command[9]);
-    if (!wire::CommandAllowed(command_code))
+    if (!wire::CommandBytesAllowed(command, command_length))
     {
         KLOG_WARN_V("drivers/tpm", "refused a command outside the sealing-half allow-list", command_code);
         return Err{ErrorCode::PermissionDenied};
@@ -424,6 +424,18 @@ void TpmTisSelfTest()
     KASSERT(!wire::CommandAllowed(wire::kCcActivateCredential), "drivers/tpm", "activatecredential is refused");
     KASSERT(!wire::CommandAllowed(wire::kCcGetTime), "drivers/tpm", "gettime is refused");
     KASSERT(wire::CommandAllowed(wire::kCcPcrExtend), "drivers/tpm", "pcr extend is allowed");
+    KASSERT(!wire::CommandAllowed(wire::kCcNvCertify), "drivers/tpm", "nv certify is refused");
+
+    // NV reads are allowed only for Owner-range indices: an NV_ReadPublic
+    // aimed at the RSA EK certificate Index (01 C0 00 02) must never reach
+    // the bus, while the same command for an Owner-range Index may.
+    {
+        const u8 ek_cert_probe[14] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0E, 0x00,
+                                      0x00, 0x01, 0x69, 0x01, 0xC0, 0x00, 0x02};
+        const u8 owner_probe[14] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x01, 0x69, 0x01, 0x80, 0x00, 0x00};
+        KASSERT(!wire::CommandBytesAllowed(ek_cert_probe, 14u), "drivers/tpm", "EK certificate NV read is refused");
+        KASSERT(wire::CommandBytesAllowed(owner_probe, 14u), "drivers/tpm", "owner-range NV read is allowed");
+    }
 
     arch::SerialWrite("[tpm-tis-selftest] PASS\n");
 }

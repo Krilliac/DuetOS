@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/tpm/tpm_crb.h"
+#include "drivers/tpm/tpm_nv.h"
 #include "drivers/tpm/tpm_seal.h"
 #include "util/result.h"
 #include "util/types.h"
@@ -288,8 +289,31 @@ void TpmPcrExtendSoftware(u8 pcr[32], const u8 digest[32]);
 /// secret, or `NoDevice` when no TPM is present.
 ::duetos::core::Result<void> TpmUnseal(const SealedBlob& blob, u8* out_secret, u32 out_capacity, u16* out_length);
 
+/// NV monotonic counters (see tpm_nv.h for the attribute template and
+/// why an existing Index is adopted only on an exact attribute + Name
+/// match). `nv_index` must be in the Owner NV range; DuetOS's indices are
+/// `nv::kNvIndexRollbackCounter` and `nv::kNvIndexSelfTestCounter`.
+/// Each call takes `g_tpm_lock` for its whole ReadPublic → verify → act
+/// sequence. A TPM counter only ever increases; there is no reset.
+///
+/// Ensure: adopt the Index if it matches, define it (owner auth, empty)
+/// if absent, initialise it if never incremented; returns its value.
+/// Errors: NoDevice, InvalidIndex, IndexMismatch (taken with the wrong
+/// attributes or Name — refused, never adopted), NvSpaceExhausted,
+/// AuthFailed (owner password set / hierarchy disabled), Lockout, NvBusy,
+/// Corrupt, Transport, TpmError.
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterEnsure(u32 nv_index);
+
+/// Verify the Index and read its value. Additionally NotDefined /
+/// Uninitialized when Ensure has never run for it.
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterRead(u32 nv_index);
+
+/// Verify the Index, increment it, and return the new value.
+::duetos::core::Result<u64, TpmNvError> TpmNvCounterIncrement(u32 nv_index);
+
 /// Boot self-test. The wire/decode/CRB-state-machine assertions always run;
-/// the live round-trip (GetRandom + PCR read) only runs when a TPM is present,
+/// the live round-trip (GetRandom + PCR read + NV counter increment on
+/// `nv::kNvIndexSelfTestCounter`) only runs when a TPM is present,
 /// and reports which of the two it did so a passing line can never be
 /// mistaken for evidence about hardware that is not there.
 void TpmSelfTest();

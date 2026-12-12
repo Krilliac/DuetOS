@@ -15903,3 +15903,41 @@ Ruled out:
 Consequence: system-volume selection (sealing slice 2) decides only where
 the kernel's writers read and write. It never decides what the gate
 protects.
+
+### TPM NV counters: auth-value counters in the Owner range, adopted only on an exact Name match (w2t, 2026-12-12)
+
+Sealing slice 6 needs a monotonic counter for the auth-store rollback
+epoch. The primitives (`kernel/drivers/tpm/tpm_nv.{h,cpp}`, kernel API
+`TpmNvCounterEnsure` / `Read` / `Increment` in `tpm.h`) settle these
+choices; the store wiring is a later slice.
+
+- **Owner-range indices only, gated at the transport.** DuetOS uses
+  `0x018D0E00` (rollback epoch) and `0x018D0E01` (boot self-test), inside
+  `01 80 00 00`..`01 BF FF FF`, the Owner range of the TCG *Registry of
+  Reserved TPM 2.0 Handles and Localities* v1.1 rev 1.00, Table 2.
+  Ruled out: an index in `01 00..` (TPM manufacturer) or `01 40..`
+  (platform), which other owners' software must not take either. Both
+  transports call `wire::CommandBytesAllowed`, which refuses any NV
+  command whose Index is outside that range. Ruled out: opcode-only
+  allow-listing for NV. It would let a builder read the EK certificate
+  at `01 C0 00 02`, which reopens the identity half.
+- **AUTHWRITE | AUTHREAD with an empty authValue, NO_DA, not ORDERLY.**
+  Ruled out: OWNERWRITE. With DuetOS's empty owner auth it adds no
+  protection, and it breaks increments once another OS sets an owner
+  password. An empty-auth counter lets anyone with TPM access increment
+  it. That is a denial of service that ends in a RAM-only boot, per the
+  owner decision; nobody can decrement. NO_DA keeps a DA lockout caused
+  by other software from blocking increments. ORDERLY is ruled out
+  because a disorderly reset advances orderly counters, so every crash
+  would read as rollback.
+- **Adopt an existing Index only on an exact public-area and Name
+  match; never repair or redefine it.** Ruled out: adopting by handle
+  alone, or undefining a mismatched Index. A foreign Index is someone
+  else's data. A mismatch returns `IndexMismatch`, and the store
+  consumer treats it as "rollback protection unavailable". Undefining
+  and redefining an identical Index cannot roll it back (TPM 2.0 Part 1
+  §37.2.6.3), so no delete policy is needed. `NV_UndefineSpace` is not
+  on the allow-list.
+- **The boot self-test uses its own Index.** Ruled out: exercising the
+  rollback Index. The self-test's per-boot increment would move it out
+  of step with the store epoch.

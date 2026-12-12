@@ -50,7 +50,8 @@ edit could quietly invert. Four independent layers:
 
 1. **There is no raw passthrough.** `kernel/drivers/tpm/tpm.h` exposes
    typed operations (`TpmGetRandom`, `TpmPcrRead`, `TpmPcrExtend`,
-   `TpmSeal`, `TpmUnseal`) that build their own commands. There is
+   `TpmSeal`, `TpmUnseal`, `TpmNvCounterEnsure` / `Read` / `Increment`)
+   that build their own commands. There is
    deliberately no "submit these bytes to the TPM" entrypoint, because
    one would let any caller hand-marshal `TPM2_Quote` and walk around
    every other layer. This is the most important of the four.
@@ -58,7 +59,13 @@ edit could quietly invert. Four independent layers:
    `kernel/drivers/tpm/tpm_wire.h` enumerates the sealing-half opcodes;
    `TpmTisTransact` refuses anything else before a byte reaches the
    FIFO. It is an allow-list, so an opcode nobody has considered yet is
-   refused by default.
+   refused by default. Both transports (TIS and CRB) call
+   `wire::CommandBytesAllowed()`, which adds a handle check for the NV
+   commands: `NV_DefineSpace` / `NV_ReadPublic` / `NV_Read` /
+   `NV_Increment` must name an NV Index in the TCG Owner range
+   (`01 80 00 00`..`01 BF FF FF`). Opcode-only gating would let a future
+   builder point `TPM2_NV_Read` at an EK certificate (`01 C0 00 02`),
+   which is the identity half. `TPM2_NV_Certify` is a named refusal.
 3. **The refused opcodes are named.** `kCcQuote`, `kCcCertify`,
    `kCcActivateCredential`, `kCcGetTime` and the rest are written down
    as constants next to the allow-list, so a reader who greps for them
@@ -82,14 +89,15 @@ even locally.
 |---|---|---|
 | TIS/FIFO transport | REAL | Locality handshake, burst-count flow control, `tpmGo`, response read |
 | Presence detection | REAL | Distinguishes absent, present-but-unstartable, and working |
-| ACPI TPM2 table | REAL | Read for the Start Method only; FIFO (2, 6) accepted, CRB (7/8/11) and ACPI-Start (1) refused |
+| ACPI TPM2 table | REAL | Read for the Start Method (and the CRB control area); FIFO (2, 6) and CRB MMIO (7) accepted, ACPI-start CRB variants (8, 11) and anything else stand down |
 | `TPM2_Startup` | REAL | Handles the already-started-by-firmware case |
 | `TPM2_GetRandom` | REAL | Mixed into the kernel entropy pool at boot |
 | `TPM2_PCR_Read` | REAL | One PCR per call, SHA-256 bank |
 | `TPM2_PCR_Extend` | REAL | Password auth area |
 | Measured-boot tripwire | REAL | See below |
 | Seal / unseal | REAL | Big-endian marshalling + response validation (`CreatePrimary`, `Create`, `Load`, `Unseal`, `StartAuthSession`, `PolicyPCR`, `PolicyGetDigest`) in `tpm_wire.h`, software PCR policy digest builder in `tpm_seal.h`, and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (`kObjUserWithAuth` cleared so password auth cannot bypass PCR policy) |
-| CRB interface | MISSING | `// GAP:` in `tpm.cpp`; revisit when a target machine reports it |
+| CRB interface | REAL | Start method 7 (AMD fTPM / Intel PTT): `TpmCrbTransactHardened` in `tpm.cpp` (locality, Ready/Idle, bounded `CTRL_START` polling with cancel) over the `tpm_crb` register model; same allow-list gate as TIS |
+| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterIncrement` in `tpm.h`. Not yet consumed: the auth-store rollback epoch (sealing slice 6 wiring) is the first caller. See "NV monotonic counters" below |
 
 Registers are at the architectural window `0xFED40000`. That covers a
 discrete LPC/SPI chip and an fTPM in AMD PSP or Intel PTT identically —
@@ -169,6 +177,58 @@ the TPM. DuetOS has no writable persistent store yet (see
 [Persistence](Persistence.md)); when it lands, it becomes an additional
 baseline source rather than a redesign.
 
+## NV monotonic counters
+
+A TPM NV counter only ever increases; it is what lets a sealed store
+notice that an older copy of itself was put back (rollback).
+
+**Indices.** Both live in the Owner range of the TCG *Registry of
+Reserved TPM 2.0 Handles and Localities* v1.1 rev 1.00, Table 2
+(`01 80 00 00`..`01 BF FF FF`, "OS or application specific usages" per
+Table 3). The registry assigns nothing inside that range, so a value
+there can collide with other owner software; a collision is detected and
+refused, never adopted.
+
+| Index | Use |
+|---|---|
+| `0x018D0E00` (`nv::kNvIndexRollbackCounter`) | Auth-store rollback epoch. Defined by the first caller; nothing increments it yet |
+| `0x018D0E01` (`nv::kNvIndexSelfTestCounter`) | Boot self-test only, so the self-test's per-boot increment never moves the rollback epoch |
+
+**Attributes** (`nv::kCounterAttributes` = `0x02040014`):
+`TPM_NT_COUNTER | AUTHWRITE | AUTHREAD | NO_DA`, SHA-256 nameAlg, empty
+authValue, empty authPolicy, dataSize 8.
+
+- AUTHWRITE/AUTHREAD with an empty authValue: owner auth (assumed empty,
+  as for the storage primary) is needed once, to define the Index. An
+  owner password set later by another OS does not break increments.
+  Anyone with TPM access can increment, which is only a denial of
+  service (the store reads as rolled back and the system boots RAM-only,
+  per the owner decision). Nobody can decrement.
+- NO_DA: the authValue is empty and public, so there is nothing to
+  guess. Without it, a TPM put into dictionary-attack lockout by other
+  software would also block our increments (Part 1 §19.8).
+- Not ORDERLY: an orderly counter is advanced on a disorderly reset,
+  which would read as an epoch mismatch after every crash. Not
+  POLICY_DELETE, no lock attributes, not PLATFORMCREATE.
+
+**Adoption.** Every operation starts with `TPM2_NV_ReadPublic`. An
+existing Index is used only if its `TPMS_NV_PUBLIC` is byte-equal to the
+template (`TPMA_NV_WRITTEN` may differ) and its Name equals
+`000B || SHA-256(template)`. Anything else is `TpmNvError::IndexMismatch`
+and no further command is sent. Undefining and redefining the Index
+identically cannot roll it back: the first increment of a counter starts
+above any value a counter with the same Name ever had (Part 1 §37.2.6.3).
+
+**Errors** (`TpmNvError`): `NoDevice`, `InvalidIndex`, `NotDefined`,
+`IndexMismatch`, `NvSpaceExhausted`, `AuthFailed` (owner password set or
+owner hierarchy disabled), `Lockout`, `NvBusy`, `Uninitialized`,
+`Corrupt`, `Transport`, `TpmError`. The kernel wrappers log failures at
+DEBUG; the caller decides how loud to be.
+
+GAP: commands use a clear password session, like the rest of this tier,
+so a bus interposer could forge responses. Revisit with salted HMAC
+sessions bound to the Index Name.
+
 ## Testing it
 
 QEMU emulates a TPM, so this is testable on a dev box without hardware:
@@ -189,12 +249,27 @@ Expected on a good boot:
 [tpm] present=yes
 [tpm-tis-selftest] PASS
 [tpm-selftest] PASS (live: rng + pcr read)
+[tpm-nv-selftest] PASS (index=0x...018d0e01 before=0x...N after=0x...N+1)
 [tpm-measure] boot-integrity=unpinned digest=<64 hex>
 ```
 
+The NV self-test runs only in builds with boot self-tests (debug by
+default) and only with a TPM present. It defines the self-test Index on
+first boot and increments it once per boot. To see persistence, keep the
+swtpm state between boots: `DUETOS_TPM_STATE_DIR=<dir>`; the second
+boot's `before` equals the first boot's `after`. A TPM refusal that is
+about the machine rather than DuetOS (owner password set, NV full or
+busy, DA lockout, Index taken) prints `[tpm-nv-selftest] self-test SKIP
+(<reason>)` plus a WARN; any other failure prints `FAIL`, a WARN, and
+fires `kBootSelftestFail` with value `0x4E5600 | step`.
+
 Hosted tests: `tpm_wire` (marshalling and the allow-list), `tpm_seal_marshal`
 (seal/unseal wire encodings, bounds/overflow rejection, software PCR
-policy digest derivation, and permanent identity-op refusal), and
+policy digest derivation, and permanent identity-op refusal),
+`tpm_nv_w2t` (NV golden command bytes, counter Name, truncated /
+oversized / inconsistent replies, response-code classification, the
+Owner-range submission gate, and Ensure/Read/Increment against a fake
+TPM), and
 `cmdline` (token parsing and the strict hex decoder the baseline depends
 on).
 

@@ -7,6 +7,7 @@
 
 #if !defined(DUETOS_HOST_TEST)
 #include "acpi/acpi.h"
+#include "debug/probes.h"
 #include "drivers/tpm/tpm_tis.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -472,6 +473,50 @@ void FlushHandleLocked(u32 handle)
         (void)Transact(cmd, len, rsp, sizeof(rsp), nullptr);
 }
 
+/// `nv::NvTransport` binding over `Transact`. Caller holds `g_tpm_lock`
+/// (the public TpmNvCounter* wrappers take it around the whole NV
+/// sequence). False only when no valid response header arrived.
+bool NvTransactLocked(void* /*ctx*/, const u8* command, u32 command_length, u8* response, u32 response_capacity,
+                      u32* out_response_length, u32* out_response_code)
+{
+    u32 response_code = wire::kRcSuccess;
+    const Result<u32> read = Transact(command, command_length, response, response_capacity, &response_code);
+    if (read.has_value())
+    {
+        *out_response_length = read.value();
+        *out_response_code = wire::kRcSuccess;
+        return true;
+    }
+    if (response_code != wire::kRcSuccess)
+    {
+        // The TPM answered with an error code; the header is all there is.
+        *out_response_length = wire::kResponseHeaderSize;
+        *out_response_code = response_code;
+        return true;
+    }
+    return false;
+}
+
+using NvCounterOp = Result<u64, TpmNvError> (*)(const nv::NvTransport&, u32);
+
+Result<u64, TpmNvError> RunNvCounterOp(NvCounterOp op, u32 nv_index)
+{
+    if (!g_present || !TransportReady())
+        return Err{TpmNvError::NoDevice};
+    const nv::NvTransport transport{nullptr, &NvTransactLocked};
+    sync::AdaptiveMutexLock(g_tpm_lock);
+    const Result<u64, TpmNvError> outcome = op(transport, nv_index);
+    sync::AdaptiveMutexUnlock(g_tpm_lock);
+    if (!outcome.has_value())
+    {
+        // Legitimate API outcomes (NotDefined on a first boot, AuthFailed
+        // when another OS set an owner password) — the caller decides how
+        // loud to be, so this stays at DEBUG.
+        KLOG_DEBUG_V("drivers/tpm", "NV counter op failed; TpmNvError", static_cast<u32>(outcome.error()));
+    }
+    return outcome;
+}
+
 struct TransientHandleGuard
 {
     u32 handle = 0;
@@ -889,9 +934,9 @@ Result<u32> TpmCrbTransactHardened(const crb::CrbRegOps& ops, const crb::CrbDevi
         return Err{ErrorCode::InvalidArgument};
     }
 
-    // Enforce DuetOS's sealing-only command allow-list before touching CRB MMIO.
-    const u32 command_code = ReadBe32(cmd + 6u);
-    if (!wire::CommandAllowed(command_code))
+    // Enforce DuetOS's sealing-only command allow-list (opcode + NV Index
+    // range, see wire::CommandBytesAllowed) before touching CRB MMIO.
+    if (!wire::CommandBytesAllowed(cmd, cmd_len))
     {
         return Err{ErrorCode::PermissionDenied};
     }
@@ -1447,6 +1492,36 @@ Result<void> TpmUnseal(const SealedBlob& blob, u8* out_secret, u32 out_capacity,
 #endif
 }
 
+Result<u64, TpmNvError> TpmNvCounterEnsure(u32 nv_index)
+{
+#if defined(DUETOS_HOST_TEST)
+    (void)nv_index;
+    return Err{TpmNvError::NoDevice};
+#else
+    return RunNvCounterOp(&nv::NvCounterEnsure, nv_index);
+#endif
+}
+
+Result<u64, TpmNvError> TpmNvCounterRead(u32 nv_index)
+{
+#if defined(DUETOS_HOST_TEST)
+    (void)nv_index;
+    return Err{TpmNvError::NoDevice};
+#else
+    return RunNvCounterOp(&nv::NvCounterRead, nv_index);
+#endif
+}
+
+Result<u64, TpmNvError> TpmNvCounterIncrement(u32 nv_index)
+{
+#if defined(DUETOS_HOST_TEST)
+    (void)nv_index;
+    return Err{TpmNvError::NoDevice};
+#else
+    return RunNvCounterOp(&nv::NvCounterIncrement, nv_index);
+#endif
+}
+
 void TpmInit()
 {
     if (g_initialized)
@@ -1526,6 +1601,90 @@ void TpmInit()
 #endif
 }
 
+#if !defined(DUETOS_HOST_TEST)
+namespace
+{
+
+/// `kBootSelftestFail` probe values for the NV counter self-test:
+/// 0x4E56 ("NV") << 8 | step.
+constexpr u32 kNvSelfTestProbeBase = 0x4E5600u;
+
+/// TPM answers that say "this TPM will not give us a counter" rather
+/// than "DuetOS is broken": an owner password set by another OS, an NV
+/// store that is full or busy, DA lockout, or our index already taken by
+/// other owner software. Those skip loudly; everything else fails.
+bool NvSelfTestRefusalIsEnvironmental(TpmNvError error)
+{
+    return error == TpmNvError::AuthFailed || error == TpmNvError::Lockout || error == TpmNvError::NvSpaceExhausted ||
+           error == TpmNvError::IndexMismatch || error == TpmNvError::NvBusy;
+}
+
+void NvSelfTestReport(u32 step, TpmNvError error)
+{
+    if (NvSelfTestRefusalIsEnvironmental(error))
+    {
+        KLOG_WARN_S("drivers/tpm", "NV counter self-test skipped; TPM refused", "reason", TpmNvErrorName(error));
+        arch::SerialWrite("[tpm-nv-selftest] self-test SKIP (");
+        arch::SerialWrite(TpmNvErrorName(error));
+        arch::SerialWrite(")\n");
+        return;
+    }
+    KLOG_WARN_S("drivers/tpm", "NV counter self-test FAILED", "error", TpmNvErrorName(error));
+    KLOG_DEBUG_V("drivers/tpm", "NV counter self-test failing step", step);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, kNvSelfTestProbeBase | step);
+    arch::SerialWrite("[tpm-nv-selftest] FAIL (step ");
+    arch::SerialWriteHex(step);
+    arch::SerialWrite(", ");
+    arch::SerialWrite(TpmNvErrorName(error));
+    arch::SerialWrite(")\n");
+}
+
+/// Live NV counter round trip on the self-test Index (never the rollback
+/// Index): Ensure, Increment, Read, and check the TPM moved it by exactly
+/// one (Part 3 §31.8). The PASS line prints both values so two boots
+/// against the same TPM state show the counter persisted and grew.
+void NvCounterSelfTestLive()
+{
+    const u32 index = nv::kNvIndexSelfTestCounter;
+    const Result<u64, TpmNvError> before = TpmNvCounterEnsure(index);
+    if (!before.has_value())
+    {
+        NvSelfTestReport(1, before.error());
+        return;
+    }
+    const Result<u64, TpmNvError> after = TpmNvCounterIncrement(index);
+    if (!after.has_value())
+    {
+        NvSelfTestReport(2, after.error());
+        return;
+    }
+    const Result<u64, TpmNvError> reread = TpmNvCounterRead(index);
+    if (!reread.has_value())
+    {
+        NvSelfTestReport(3, reread.error());
+        return;
+    }
+    if (after.value() != before.value() + 1 || reread.value() != after.value())
+    {
+        KLOG_DEBUG_V("drivers/tpm", "NV self-test counter before", before.value());
+        KLOG_DEBUG_V("drivers/tpm", "NV self-test counter after", after.value());
+        KLOG_DEBUG_V("drivers/tpm", "NV self-test counter reread", reread.value());
+        NvSelfTestReport(4, TpmNvError::Corrupt);
+        return;
+    }
+
+    arch::SerialWrite("[tpm-nv-selftest] PASS (index=");
+    arch::SerialWriteHex(index);
+    arch::SerialWrite(" before=");
+    arch::SerialWriteHex(before.value());
+    arch::SerialWrite(" after=");
+    arch::SerialWriteHex(after.value());
+    arch::SerialWrite(")\n");
+}
+
+} // namespace
+#endif // !defined(DUETOS_HOST_TEST)
+
 void TpmSelfTest()
 {
 #if !defined(DUETOS_HOST_TEST)
@@ -1564,6 +1723,18 @@ void TpmSelfTest()
         u8 pol[wire::kSha256DigestSize] = {};
         KASSERT(ComputePcrCompositeDigest(1u << 0, pcrs, 1, comp), "drivers/tpm", "composite PCR digest computes");
         KASSERT(ComputePcrPolicyDigest(1u << 0, comp, pol), "drivers/tpm", "PCR policy digest computes");
+    }
+
+    // NV submission gate + response-code normalisation (pure; no hardware).
+    {
+        u8 nv_cmd[14] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x01, 0x69, 0x01, 0x8D, 0x0E, 0x01};
+        KASSERT(wire::CommandBytesAllowed(nv_cmd, 14u), "drivers/tpm", "NV_ReadPublic of our index is allowed");
+        nv_cmd[11] = 0xC0; // 01 C0 0E 01: TCG-assigned range (EK certificates live here)
+        KASSERT(!wire::CommandBytesAllowed(nv_cmd, 14u), "drivers/tpm", "NV_ReadPublic outside owner range refused");
+        KASSERT(!wire::CommandBytesAllowed(nv_cmd, 13u), "drivers/tpm", "truncated NV command refused");
+        KASSERT(wire::NormalizeResponseCode(0x18Bu) == wire::kRcHandle, "drivers/tpm", "RC handle-number stripped");
+        KASSERT(wire::NormalizeResponseCode(wire::kRcNvSpace) == wire::kRcNvSpace, "drivers/tpm",
+                "format-zero RC unchanged");
     }
 
     // Wave 23: CRB hardened state machine + TPM2_GetCapability + manufacturer decode.
@@ -1643,6 +1814,10 @@ void TpmSelfTest()
     KASSERT(TpmPcrRead(0, pcr0).has_value(), "drivers/tpm", "PCR 0 read");
 
     arch::SerialWrite("[tpm-selftest] PASS (live: rng + pcr read)\n");
+
+#if !defined(DUETOS_HOST_TEST)
+    NvCounterSelfTestLive();
+#endif
 }
 
 } // namespace duetos::drivers::tpm
