@@ -497,6 +497,7 @@ struct RamNode
     u32 frame_count;      // frames currently backing the file
     u32 frame_cap;        // capacity of the `frames` array
     char* symlink_target; // KMalloc'd NUL-terminated target (Symlink only)
+    u64 id;               // never-reused node id (RamVolNodeIdOf); set at creation, kept across rename
 };
 
 constinit RamNode* g_ram_root = nullptr;
@@ -504,6 +505,10 @@ constinit u64 g_ram_quota_bytes = 0;
 constinit u64 g_ram_used_bytes = 0; // sum of backing-frame bytes
 constinit bool g_ram_inited = false;
 constinit sync::SpinLock g_ram_lock{};
+// Next RamNode::id. Under g_ram_lock. Starts at 1 (0 = "no node"); a u64
+// incremented once per node never wraps in practice, so an id is never
+// handed out twice and names exactly one file incarnation.
+constinit u64 g_ram_next_node_id = 1;
 
 u64 RamStrLen(const char* s)
 {
@@ -579,6 +584,7 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
     n->frame_count = 0;
     n->frame_cap = 0;
     n->symlink_target = nullptr;
+    n->id = g_ram_next_node_id++; // every caller holds g_ram_lock
     if (parent != nullptr)
     {
         n->sibling = parent->child;
@@ -759,6 +765,129 @@ RamNode* RamFileForWrite(const char* path)
     return RamAllocNode(RamKind::File, leaf, leaf_len, parent);
 }
 
+// Find the node whose id is `id` anywhere in the tree (g_ram_lock held).
+// Iterative pre-order walk over child / sibling / parent links: no
+// recursion, every node visited once, so it is bounded by the node count.
+// Only the node-addressed I/O of a file renamed since its caller learned
+// its name pays for it.
+RamNode* RamFindNodeById(u64 id)
+{
+    RamNode* n = g_ram_root;
+    while (n != nullptr)
+    {
+        if (n->id == id)
+        {
+            return n;
+        }
+        if (n->child != nullptr)
+        {
+            n = n->child;
+            continue;
+        }
+        while (n != nullptr && n->sibling == nullptr)
+        {
+            n = n->parent;
+        }
+        if (n != nullptr)
+        {
+            n = n->sibling;
+        }
+    }
+    return nullptr;
+}
+
+// The live regular file with node id `id` (g_ram_lock held): the node
+// `path_hint` names when its id still matches (the common case, one path
+// walk), else a tree search (renamed since). nullptr when the id was
+// retired (unlinked / replaced) -- whatever holds the name now is another
+// file and must not be touched.
+RamNode* RamResolveNode(const char* path_hint, u64 id)
+{
+    if (id == 0)
+    {
+        return nullptr;
+    }
+    RamNode* n = (path_hint != nullptr) ? RamWalk(path_hint, false, nullptr, nullptr) : nullptr;
+    if (n == nullptr || n->id != id)
+    {
+        n = RamFindNodeById(id);
+    }
+    return (n != nullptr && n->kind == RamKind::File) ? n : nullptr;
+}
+
+// Positioned write into regular file `f` (g_ram_lock held), growing it as
+// needed. Returns bytes written or -1 (sealed / overflow / quota / OOM).
+i64 RamWriteFileLocked(RamNode* f, u64 offset, const void* buf, u64 len)
+{
+    if (f->sealed || buf == nullptr)
+    {
+        return -1;
+    }
+    if (len == 0)
+    {
+        return 0;
+    }
+    u32 need = 0;
+    u64 end = 0;
+    if (!RamVolCheckedWriteRange(offset, len, g_ram_quota_bytes, &need, &end))
+    {
+        return -1; // overflow / over-quota
+    }
+    if (!RamEnsureFrames(f, need))
+    {
+        return -1; // quota / OOM
+    }
+    const auto* src = static_cast<const u8*>(buf);
+    for (u64 w = 0; w < len; ++w)
+    {
+        const u64 pos = offset + w;
+        const u64 frame_idx = pos / kRamFrameBytes;
+        if (frame_idx >= f->frame_count)
+        {
+            return -1;
+        }
+        auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[frame_idx]));
+        fv[pos % kRamFrameBytes] = src[w];
+    }
+    if (end > f->size)
+    {
+        f->size = end;
+    }
+    return static_cast<i64>(len);
+}
+
+// Positioned read from regular file `f` (g_ram_lock held). Returns bytes
+// read (0 at/after EOF) or -1.
+i64 RamReadFileLocked(const RamNode* f, u64 offset, void* buf, u64 len)
+{
+    if (buf == nullptr)
+    {
+        return -1;
+    }
+    if (offset >= f->size || len == 0)
+    {
+        return 0;
+    }
+    u64 n = f->size - offset;
+    if (n > len)
+    {
+        n = len;
+    }
+    auto* dst = static_cast<u8*>(buf);
+    for (u64 r = 0; r < n; ++r)
+    {
+        const u64 pos = offset + r;
+        const u64 frame_idx = pos / kRamFrameBytes;
+        if (frame_idx >= f->frame_count)
+        {
+            return -1;
+        }
+        const auto* fv = static_cast<const u8*>(mm::PhysToVirt(f->frames[frame_idx]));
+        dst[r] = fv[pos % kRamFrameBytes];
+    }
+    return static_cast<i64>(n);
+}
+
 u64 ParseRamfsMib(uptr mb_info_phys)
 {
     const char* cl = core::FindBootCmdline(mb_info_phys);
@@ -832,6 +961,9 @@ void RamVolInit(uptr mb_info_phys)
             RamAllocNode(RamKind::Dir, "lock", 4, run);
         }
         RamAllocNode(RamKind::Dir, "tmp", 3, g_ram_root);
+        // Page-cache identities of RamVol files are node ids; path-only
+        // write / truncate notes resolve them through this hook.
+        InstallRamVolNodeIdResolver(&RamVolNodeIdOf);
         KLOG_INFO_2V("fs/ramvol", "online", "quota_mib", quota / (1024ull * 1024ull), "free_mib",
                      free_bytes / (1024ull * 1024ull));
     }
@@ -864,41 +996,58 @@ i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* f = RamFileForWrite(path);
-    if (f == nullptr || f->sealed || buf == nullptr)
+    if (f == nullptr)
     {
         return -1;
     }
-    if (len == 0)
+    return RamWriteFileLocked(f, offset, buf, len);
+}
+
+u64 RamVolNodeIdOf(const char* path)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    return (n != nullptr && n->kind == RamKind::File) ? n->id : 0;
+}
+
+i64 RamVolWriteNode(const char* path_hint, u64 node_id, u64 offset, const void* buf, u64 len)
+{
+    if (buf == nullptr)
+    {
+        return -1;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* f = RamResolveNode(path_hint, node_id);
+    if (f == nullptr)
+    {
+        return kRamVolNodeGone;
+    }
+    if (f->sealed)
+    {
+        return kRamVolNodeSealed;
+    }
+    // In place only: a mapping's writeback never extends the file (a
+    // truncate since the page was dirtied must not be undone).
+    if (offset >= f->size || len == 0)
     {
         return 0;
     }
-    u32 need = 0;
-    u64 end = 0;
-    if (!RamVolCheckedWriteRange(offset, len, g_ram_quota_bytes, &need, &end))
+    if (len > f->size - offset)
     {
-        return -1; // overflow / over-quota
+        len = f->size - offset;
     }
-    if (!RamEnsureFrames(f, need))
+    return RamWriteFileLocked(f, offset, buf, len);
+}
+
+i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u64 len)
+{
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    const RamNode* f = RamResolveNode(path_hint, node_id);
+    if (f == nullptr)
     {
-        return -1; // quota / OOM
+        return kRamVolNodeGone;
     }
-    const auto* src = static_cast<const u8*>(buf);
-    for (u64 w = 0; w < len; ++w)
-    {
-        const u64 pos = offset + w;
-        const u64 frame_idx = pos / kRamFrameBytes;
-        if (frame_idx >= f->frame_count)
-        {
-            return -1;
-        }
-        auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[frame_idx]));
-        fv[pos % kRamFrameBytes] = src[w];
-    }
-    if (end > f->size)
-    {
-        f->size = end;
-    }
-    return static_cast<i64>(len);
+    return RamReadFileLocked(f, offset, buf, len);
 }
 
 i64 RamVolAppend(const char* path, const void* buf, u64 len)
@@ -915,33 +1064,12 @@ i64 RamVolAppend(const char* path, const void* buf, u64 len)
 i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* f = RamWalk(path, false, nullptr, nullptr);
-    if (f == nullptr || f->kind != RamKind::File || buf == nullptr)
+    const RamNode* f = RamWalk(path, false, nullptr, nullptr);
+    if (f == nullptr || f->kind != RamKind::File)
     {
         return -1;
     }
-    if (offset >= f->size || len == 0)
-    {
-        return 0;
-    }
-    u64 n = f->size - offset;
-    if (n > len)
-    {
-        n = len;
-    }
-    auto* dst = static_cast<u8*>(buf);
-    for (u64 r = 0; r < n; ++r)
-    {
-        const u64 pos = offset + r;
-        const u64 frame_idx = pos / kRamFrameBytes;
-        if (frame_idx >= f->frame_count)
-        {
-            return -1;
-        }
-        const auto* fv = static_cast<const u8*>(mm::PhysToVirt(f->frames[frame_idx]));
-        dst[r] = fv[pos % kRamFrameBytes];
-    }
-    return static_cast<i64>(n);
+    return RamReadFileLocked(f, offset, buf, len);
 }
 
 bool RamVolTruncate(const char* path, u64 new_size)
@@ -980,24 +1108,22 @@ bool RamVolTruncate(const char* path, u64 new_size)
 
 bool RamVolUnlink(const char* path)
 {
+    // Freeing the node retires its id (RamVolNodeIdOf) under the lock: the
+    // page cache keys RamVol files by that id, so a cached object of this
+    // file can never be revived for, or written back into, a file created
+    // later under the same name. Mappings keep their cached pages.
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* f = RamWalk(path, false, nullptr, nullptr);
+    if (f == nullptr || (f->kind != RamKind::File && f->kind != RamKind::Symlink) || f->sealed)
     {
-        sync::SpinLockRecursiveGuard g(g_ram_lock);
-        RamNode* f = RamWalk(path, false, nullptr, nullptr);
-        if (f == nullptr || (f->kind != RamKind::File && f->kind != RamKind::Symlink) || f->sealed)
-        {
-            return false;
-        }
-        RamFreeFrames(f);
-        if (f->parent != nullptr)
-        {
-            RamUnlinkChild(f->parent, f);
-        }
-        mm::KFree(f);
+        return false;
     }
-    // After the spinlock (the page cache sleeps on its mutex): the page
-    // cache keys RamVol files by path, so the name must stop matching the
-    // dead file before anything is created under it again.
-    PageCacheNoteRamVolGone(path, /*subtree=*/false);
+    RamFreeFrames(f);
+    if (f->parent != nullptr)
+    {
+        RamUnlinkChild(f->parent, f);
+    }
+    mm::KFree(f);
     return true;
 }
 
@@ -1086,23 +1212,12 @@ RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, Ra
     {
         return RamVolRenameStatus::NotFound;
     }
-    RamVolRenameStatus st = RamVolRenameStatus::NotFound;
-    {
-        sync::SpinLockRecursiveGuard g(g_ram_lock);
-        st = RamVolRenameExLocked(src_path, dst_path, mode);
-    }
-    if (st == RamVolRenameStatus::Ok)
-    {
-        // Path-keyed page cache: both names now denote other objects (the
-        // source moved away; the destination was replaced or exchanged).
-        // A mapping of either keeps its pages but never writes them back
-        // to the wrong file. Directories take their cached subtree along.
-        PageCacheNoteRamVolGone(src_path, /*subtree=*/false);
-        PageCacheNoteRamVolGone(src_path, /*subtree=*/true);
-        PageCacheNoteRamVolGone(dst_path, /*subtree=*/false);
-        PageCacheNoteRamVolGone(dst_path, /*subtree=*/true);
-    }
-    return st;
+    // Node ids make the page cache follow the move with no note: the moved
+    // node (or each exchanged one, or every file under a moved directory)
+    // keeps its id and so its cached object, dirty pages included; a
+    // replaced destination node is freed and its id retired.
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    return RamVolRenameExLocked(src_path, dst_path, mode);
 }
 
 namespace
@@ -1430,8 +1545,34 @@ void RamVolSelfTest()
         return fail("quota reject leaked frames");
     }
 
+    // Node ids: a rename keeps the id (node-addressed I/O follows the
+    // file), an unlink retires it, and a file recreated under the same name
+    // gets a fresh one that the old id never reaches.
+    if (!RamVolCreate("/run/selftest/n") || RamVolWrite("/run/selftest/n", 0, "abcd", 4) != 4)
+    {
+        return fail("node create");
+    }
+    const u64 node_id = RamVolNodeIdOf("/run/selftest/n");
+    if (node_id == 0 || !RamVolRename("/run/selftest/n", "/run/selftest/m") ||
+        RamVolNodeIdOf("/run/selftest/m") != node_id || RamVolWriteNode("/run/selftest/n", node_id, 0, "XY", 2) != 2)
+    {
+        return fail("node id across rename");
+    }
+    char node_back[4] = {};
+    if (RamVolRead("/run/selftest/m", 0, node_back, 4) != 4 || node_back[0] != 'X' || node_back[2] != 'c')
+    {
+        return fail("node write landed elsewhere");
+    }
+    if (!RamVolUnlink("/run/selftest/m") || !RamVolCreate("/run/selftest/m") ||
+        RamVolNodeIdOf("/run/selftest/m") == node_id ||
+        RamVolWriteNode("/run/selftest/m", node_id, 0, "XY", 2) != kRamVolNodeGone ||
+        RamVolReadNode("/run/selftest/m", node_id, 0, node_back, 4) != kRamVolNodeGone)
+    {
+        return fail("retired node id still reachable");
+    }
+
     // An unsealed sibling still unlinks; rmdir needs it empty.
-    if (!RamVolCreate("/run/selftest/b") || !RamVolUnlink("/run/selftest/b"))
+    if (!RamVolUnlink("/run/selftest/m") || !RamVolCreate("/run/selftest/b") || !RamVolUnlink("/run/selftest/b"))
     {
         return fail("unlink");
     }

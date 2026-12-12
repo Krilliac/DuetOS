@@ -515,7 +515,8 @@ void HdaPcmService(HdaPcmHandle h)
     // so the tail clears the FIFO), with a wall-clock guard.
     // Underruns are only counted while tone data was still owed; the drain
     // into silence after the last frame is the expected end of stream.
-    const u64 deadline = time::MonotonicNs() + (static_cast<u64>(duration_ms) + 3000u) * 1000000ull;
+    // SpinDeadline: the guard holds even if the clocksource froze.
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs((static_cast<u64>(duration_ms) + 3000u) * 1000000ull);
     u64 underruns_in_tone = 0u;
     for (;;)
     {
@@ -526,7 +527,7 @@ void HdaPcmService(HdaPcmHandle h)
             underruns_in_tone = stats.value().xruns;
         if (stats.has_value() && stats.value().hw_bytes >= total_bytes + 4096u)
             break;
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
             break;
         for (u32 i = 0u; i < 64u; ++i)
             arch::Inb(0x80); // ~64 us of I/O delay; lets QEMU's clock run

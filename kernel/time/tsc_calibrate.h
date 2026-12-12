@@ -39,6 +39,7 @@ enum class TscCalibrationStatus : u8
     ReferenceJumped,    // reference advanced implausibly far in one read
     TscStalled,         // the TSC never advanced
     Timeout,            // a hard bound (cycles or iterations) tripped
+    NoReference,        // no reference timer to calibrate against (no HPET period, no PM timer port)
 };
 
 struct TscCalibrationResult

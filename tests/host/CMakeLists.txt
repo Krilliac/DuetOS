@@ -5812,3 +5812,13 @@ target_link_libraries(test_console_capture_w2m PRIVATE Threads::Threads)
 # w2m: the Files trash worker slot runs one job at a time and refuses the rest.
 add_host_test(files_job_w2m)
 target_link_libraries(test_files_job_w2m PRIVATE Threads::Threads)
+
+# w2h2: RamVol page-cache identity is a never-reused node id; the race
+# windows of the old deferred "gone" note are driven deterministically and a
+# two-thread unlink/recreate/mmap stress runs on real locks (TSan).
+target_link_libraries(test_ramvol_page_cache_gone_w2h PRIVATE Threads::Threads)
+# w2h2: runtime HPET watchdog demotes a stalled HPET clocksource (real
+# timekeeper.cpp + clocksource.cpp, fake HPET / tick / cyclic).
+add_host_test(timekeeper_hpet_watchdog_w2h2)
+target_compile_definitions(test_timekeeper_hpet_watchdog_w2h2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_hpet_watchdog_w2h2 PRIVATE Threads::Threads)

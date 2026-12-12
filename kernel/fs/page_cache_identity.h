@@ -24,21 +24,30 @@
  *   object     FAT32: directory-slot position of the SFN record
  *              (fat32::DirEntry::slot_pos); NTFS: the full 64-bit MFT
  *              reference (record number | sequence number << 48); ext4:
- *              inode number; DuetFS: node id; 0 = none (path-addressed)
+ *              inode number; DuetFS: node id; RamVol: node id
+ *              (fs::RamVolNodeIdOf); 0 = none (path-addressed, or RamVol:
+ *              resolve the node at `path` now)
  *   generation FAT32: in-memory slot generation (DirEntry::slot_gen); NTFS:
  *              MFT sequence number; ext4: i_generation; DuetFS: in-memory
  *              node generation (fs/duetfs.h DuetFsNodeGeneration)
  *
  * Page-cache key: dev = backing << 48 | volume, ino = object, gen =
- * generation. Path-addressed backends (RamVol; exFAT, read-only in the Linux
- * ABI) and a FAT32 identity without a slot (synthesized root / legacy
- * payload) key by path. A cache object whose generation moved on is never
- * matched again (retired, never reused): a freed-and-reused FAT32 slot or
- * cluster chain, NTFS MFT record, ext4 inode or DuetFS node cannot see
- * another incarnation's cached bytes.
+ * generation. RamVol keys by its never-reused node id (ino = gen = id, no
+ * name): a rename keeps the cached object (same file), an unlink or a
+ * replacing rename retires it, and a file created later under the same name
+ * gets a new id, so it can never revive the old object or receive its
+ * writeback. Path-addressed backends (exFAT, read-only in the Linux ABI) and
+ * a FAT32 identity without a slot (synthesized root / legacy payload) key by
+ * path. A cache object whose generation moved on is never matched again
+ * (retired, never reused): a freed-and-reused FAT32 slot or cluster chain,
+ * NTFS MFT record, ext4 inode, DuetFS node or RamVol node cannot see another
+ * incarnation's cached bytes.
  *
- * Header-only, no state. Context: task context (the Note* calls take the
- * page-cache mutex).
+ * Header-only. One piece of state: the RamVol path -> node id resolver
+ * (RamVolNodeIdResolver below), installed once by fs::RamVolInit. Context:
+ * task context (the Note* calls take the page-cache mutex; the resolver
+ * takes the RamVol spinlock briefly, never while the page-cache mutex is
+ * held -- the two are never nested).
  */
 
 namespace duetos::fs
@@ -163,6 +172,27 @@ inline BackingFileIdentity BackingIdentityOfFd(const core::Process::LinuxFd& sna
     return id;
 }
 
+/// RamVol path -> node id lookup (fs::RamVolNodeIdOf), for identities that
+/// name a RamVol file by path only (object 0: Win32 handles and Linux fds
+/// carry the path). A hook rather than a direct call so this header keeps no
+/// link dependency on tmpfs.cpp (host tests include it without the RamVol).
+/// Written once by RamVolInit (boot, before any file can be mapped); read
+/// with acquire. nullptr = RamVol not initialised: no RamVol file is cached.
+using RamVolNodeIdFn = u64 (*)(const char* path);
+inline constinit RamVolNodeIdFn g_ramvol_node_id_resolver = nullptr;
+
+inline void InstallRamVolNodeIdResolver(RamVolNodeIdFn fn)
+{
+    __atomic_store_n(&g_ramvol_node_id_resolver, fn, __ATOMIC_RELEASE);
+}
+
+/// Node id of the RamVol regular file at `path` now; 0 if none.
+inline u64 RamVolNodeIdForPath(const char* path)
+{
+    const RamVolNodeIdFn fn = __atomic_load_n(&g_ramvol_node_id_resolver, __ATOMIC_ACQUIRE);
+    return (fn != nullptr && path != nullptr) ? fn(path) : 0;
+}
+
 inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity& file, const char* path)
 {
     mm::PageCacheFileIdentity id{};
@@ -186,7 +216,17 @@ inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity&
         id.ino = file.object;
         id.gen = file.generation;
         break;
-    default: // RamVol, exFAT: path-addressed backends
+    case core::Process::kLinuxFdBackingRamVol:
+    {
+        // Node id: the mapping's own (resolved at mmap) or, for a write /
+        // truncate note that knows only the path, the node there now (the
+        // file the write just reached). 0 matches no cached object.
+        const u64 node = (file.object != 0) ? file.object : RamVolNodeIdForPath(path);
+        id.ino = node;
+        id.gen = node;
+        break;
+    }
+    default: // exFAT: path-addressed backend
         id.name = path;
         break;
     }
@@ -208,21 +248,6 @@ inline void PageCacheNoteBackingTruncate(const BackingFileIdentity& file, const 
     if (!PageCacheBackingIsCached(file.backing))
         return;
     mm::PageCacheNoteFileTruncate(PageCacheIdentityFor(file, path), new_size);
-}
-
-/// The object at `path` on a path-keyed backend (RamVol) is gone: unlinked,
-/// renamed away or replaced. `subtree`: `path` was a directory, so every
-/// cached file under it goes too. Retires the cache identity so a file
-/// created later under the same name never sees the old pages or receives
-/// their writeback (see mm::PageCacheNoteFileGone). Call with no fs
-/// spinlock held.
-inline void PageCacheNoteRamVolGone(const char* path, bool subtree)
-{
-    if (path == nullptr || path[0] == '\0')
-        return;
-    // Same identity file_route.cpp's write / truncate notes use.
-    mm::PageCacheNoteFileGone(
-        PageCacheIdentityFor(BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), path), subtree);
 }
 
 } // namespace duetos::fs

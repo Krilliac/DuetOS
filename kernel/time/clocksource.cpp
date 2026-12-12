@@ -242,6 +242,28 @@ void ClocksourceSelfTest()
         PanicCs("Resolution accessor returned wrong value");
     }
 
+    // Take the synthetic providers out again. Left registered, the
+    // rating-1000 fake would win the next ClocksourceRefreshCurrent (the
+    // runtime clocksource watchdog's demotion) and MonotonicNs() would
+    // turn into a call counter.
+    u32 kept = 0;
+    for (u32 i = 0; i < g_registry_count; ++i)
+    {
+        if (g_registry[i] != &g_st_mono && g_registry[i] != &g_st_nonmono)
+        {
+            g_registry[kept++] = g_registry[i];
+        }
+    }
+    for (u32 i = kept; i < g_registry_count; ++i)
+    {
+        g_registry[i] = nullptr;
+    }
+    g_registry_count = kept;
+    if (ClocksourceFind("selftest-mono") != nullptr || ClocksourceFind("selftest-nonmono") != nullptr)
+    {
+        PanicCs("Synthetic providers not removed");
+    }
+
     arch::SerialWrite("[time] clocksource self-test OK (registry, find, select-best verified).\n");
 }
 

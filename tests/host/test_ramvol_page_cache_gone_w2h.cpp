@@ -1,15 +1,22 @@
-// Hosted ASan + UBSan test (w2h, review of 3c8c4006 BLOCKING 1): the page
-// cache keys RamVol files by PATH, so a deleted file's cached object must
-// never be revived for, or written back into, a new file created under the
-// same name. Compiles the real RamVol (kernel/fs/tmpfs.cpp) and the real
-// page cache (kernel/mm/page_cache.cpp) verbatim against a fake frame /
-// spinlock / mutex world, and drives the RamVol through the same ops shape
-// subsystems/linux/linux_file_mmap.cpp uses (RamVolRead / RamVolWrite, any
-// write failure -> -EIO).
+// Hosted ASan / TSan test (w2h, w2h2): a RamVol file's page-cache object
+// belongs to ONE file incarnation. It must never be revived for, or written
+// back into, a file created later under the same name; and since a rename
+// keeps the file, it must follow the rename with its dirty data intact.
+// Compiles the real RamVol (kernel/fs/tmpfs.cpp) and the real page cache
+// (kernel/mm/page_cache.cpp) verbatim against a fake frame / lock world and
+// drives them through the ops shape subsystems/linux/linux_file_mmap.cpp
+// uses (node-addressed RamVolReadNode / RamVolWriteNode after the w2h2 fix;
+// path-addressed RamVolRead / RamVolWrite before it, so the same assertions
+// show the pre-fix behaviour: build against the older sources to see RED).
 //
-// Every scenario: create, map, dirty, unlink (or rename over / rename the
-// directory), recreate the same path, then reopen and/or trigger the
-// retained-file retry. The new file must never see the old bytes.
+// The two race windows of the earlier "gone note" design are reached
+// deterministically: a hook runs the competing operation right after the
+// RamVol lock is released inside RamVolUnlink (window 1: create + mmap of
+// the same path before the note retired the old object), and inside the
+// writeback's backend write (window 2: unlink + create between the cache's
+// "gone?" check and the path-addressed write). The fake locks are real
+// mutexes, so TestConcurrentUnlinkRecreateMap runs the same operations on
+// two threads under TSan.
 
 #include "host_test_helper.h"
 
@@ -25,39 +32,97 @@
 #include "sched/sched.h"
 #include "sync/spinlock.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 using namespace duetos;
 
 namespace
 {
+std::mutex g_frames_mu; // guards the two maps below (not frame contents)
 std::map<u64, std::unique_ptr<u8[]>> g_frames;
 std::map<u64, u32> g_sharers;
 u64 g_next_frame = 0x100000;
+
+// Fake locks: one real mutex per lock object, with an owner so the
+// recursive guard's "already held by me" probe works.
+struct FakeLock
+{
+    std::mutex m;
+    std::atomic<std::thread::id> owner{};
+};
+std::mutex g_lock_table_mu;
+std::map<const void*, std::unique_ptr<FakeLock>> g_lock_table;
+
+FakeLock& LockOf(const void* key)
+{
+    std::lock_guard<std::mutex> g(g_lock_table_mu);
+    std::unique_ptr<FakeLock>& slot = g_lock_table[key];
+    if (!slot)
+        slot = std::make_unique<FakeLock>();
+    return *slot;
+}
+
+// Interleaving hook: runs once, on the arming thread, right after it
+// releases a spinlock (the RamVol lock: the only spinlock these TUs take).
+thread_local std::function<void()> t_after_spin_release;
+
+void RunAfterReleaseHook()
+{
+    if (!t_after_spin_release)
+        return;
+    std::function<void()> hook = std::move(t_after_spin_release);
+    t_after_spin_release = nullptr;
+    hook();
+}
 } // namespace
 
 namespace duetos::sync
 {
-IrqFlags SpinLockAcquire(SpinLock&)
+IrqFlags SpinLockAcquire(SpinLock& lock)
 {
+    FakeLock& l = LockOf(&lock);
+    l.m.lock();
+    l.owner.store(std::this_thread::get_id());
     return IrqFlags{0};
 }
-core::Result<IrqFlags> SpinLockTryAcquire(SpinLock&)
+core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
 {
+    FakeLock& l = LockOf(&lock);
+    if (l.owner.load() == std::this_thread::get_id())
+        return core::Err{core::ErrorCode::Deadlock};
+    if (!l.m.try_lock())
+        return core::Err{core::ErrorCode::Busy};
+    l.owner.store(std::this_thread::get_id());
     return IrqFlags{0};
 }
-void SpinLockRelease(SpinLock&, IrqFlags) {}
+void SpinLockRelease(SpinLock& lock, IrqFlags)
+{
+    FakeLock& l = LockOf(&lock);
+    l.owner.store(std::thread::id{});
+    l.m.unlock();
+    RunAfterReleaseHook();
+}
 } // namespace duetos::sync
 
 namespace duetos::sched
 {
-void MutexLock(Mutex*) {}
-void MutexUnlock(Mutex*) {}
+void MutexLock(Mutex* m)
+{
+    LockOf(m).m.lock();
+}
+void MutexUnlock(Mutex* m)
+{
+    LockOf(m).m.unlock();
+}
 } // namespace duetos::sched
 
 namespace duetos::arch
@@ -99,6 +164,7 @@ void KFree(void* p)
 }
 core::Result<PhysAddr> AllocateFrame()
 {
+    std::lock_guard<std::mutex> g(g_frames_mu);
     const u64 pa = g_next_frame;
     g_next_frame += kPageSize;
     g_frames[pa] = std::make_unique<u8[]>(kPageSize);
@@ -107,6 +173,7 @@ core::Result<PhysAddr> AllocateFrame()
 }
 void FreeFrame(PhysAddr frame)
 {
+    std::lock_guard<std::mutex> g(g_frames_mu);
     g_frames.erase(frame);
     g_sharers.erase(frame);
 }
@@ -116,28 +183,35 @@ u64 FreeFramesCount()
 }
 void* PhysToVirt(PhysAddr phys)
 {
+    std::lock_guard<std::mutex> g(g_frames_mu);
     auto it = g_frames.find(phys & ~(kPageSize - 1));
     return it == g_frames.end() ? nullptr : it->second.get() + (phys & (kPageSize - 1));
 }
 bool PageRefShare(PhysAddr frame)
 {
+    std::lock_guard<std::mutex> g(g_frames_mu);
     ++g_sharers[frame];
     return true;
 }
 void PageRefRelease(PhysAddr frame)
 {
-    auto it = g_sharers.find(frame);
-    if (it == g_sharers.end())
-        return;
-    if (it->second == 0)
+    bool free_it = false;
     {
-        FreeFrame(frame);
-        return;
+        std::lock_guard<std::mutex> g(g_frames_mu);
+        auto it = g_sharers.find(frame);
+        if (it == g_sharers.end())
+            return;
+        if (it->second == 0)
+            free_it = true;
+        else
+            --it->second;
     }
-    --it->second;
+    if (free_it)
+        FreeFrame(frame);
 }
 u32 PageRefSharers(PhysAddr frame)
 {
+    std::lock_guard<std::mutex> g(g_frames_mu);
     auto it = g_sharers.find(frame);
     return it == g_sharers.end() ? 0u : it->second;
 }
@@ -152,36 +226,62 @@ namespace
 
 using namespace duetos::mm;
 
-// linux_file_mmap.cpp's RamVol backend shape: the ctx names the path.
+// linux_file_mmap.cpp's RamVol backend shape: the ctx names the file (by
+// node id after the fix, by path before it).
 struct RamCtx
 {
     std::string path;
+    u64 node;
 };
+
+// Window-2 hook: runs once, inside the next backend write, before it
+// touches the RamVol.
+thread_local std::function<void()> t_before_backend_write;
 
 i64 RamRead(void* ctx, u64 off, void* dst, u64 len, u64)
 {
-    const i64 got = fs::RamVolRead(static_cast<RamCtx*>(ctx)->path.c_str(), off, dst, len);
+    const auto* c = static_cast<const RamCtx*>(ctx);
+#if defined(DUETOS_RAMVOL_NODE_IDS)
+    const i64 got = fs::RamVolReadNode(c->path.c_str(), c->node, off, dst, len);
+    if (got == fs::kRamVolNodeGone)
+        return 0; // unlinked: zero-fill
+#else
+    const i64 got = fs::RamVolRead(c->path.c_str(), off, dst, len);
+#endif
     return got < 0 ? -5 : got;
 }
+
 i64 RamWrite(void* ctx, u64 off, const void* src, u64 len, u64 file_size)
 {
+    if (t_before_backend_write)
+    {
+        std::function<void()> hook = std::move(t_before_backend_write);
+        t_before_backend_write = nullptr;
+        hook();
+    }
+    const auto* c = static_cast<const RamCtx*>(ctx);
     if (off >= file_size)
         return 0;
     if (len > file_size - off)
         len = file_size - off;
-    const i64 wrote = fs::RamVolWrite(static_cast<RamCtx*>(ctx)->path.c_str(), off, src, len);
-    return wrote < 0 ? -5 : wrote; // every failure is -EIO, like the real backend
+#if defined(DUETOS_RAMVOL_NODE_IDS)
+    const i64 wrote = fs::RamVolWriteNode(c->path.c_str(), c->node, off, src, len);
+    if (wrote == fs::kRamVolNodeGone)
+        return -2; // ENOENT
+    if (wrote == fs::kRamVolNodeSealed)
+        return -30; // EROFS
+#else
+    const i64 wrote = fs::RamVolWrite(c->path.c_str(), off, src, len);
+#endif
+    return wrote < 0 ? -5 : wrote;
 }
+
 void RamDestroy(void* ctx)
 {
     delete static_cast<RamCtx*>(ctx);
 }
-constexpr PageCacheFileOps kRamOps = {&RamRead, &RamWrite, &RamDestroy};
 
-PageCacheFileIdentity RamId(const char* path)
-{
-    return fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), path);
-}
+constexpr PageCacheFileOps kRamOps = {&RamRead, &RamWrite, &RamDestroy};
 
 void CreateFilled(const char* path, u8 value)
 {
@@ -191,18 +291,36 @@ void CreateFilled(const char* path, u8 value)
     EXPECT_EQ(fs::RamVolWrite(path, 0, buf, sizeof(buf)), static_cast<i64>(sizeof(buf)));
 }
 
+// mmap(MAP_SHARED) of `path` as LinuxMmapFilePageCached does it. nullptr
+// when the file does not exist (the mmap fails with ENOENT).
 PageCacheFile* OpenMapped(const char* path)
 {
-    return PageCacheFileOpen(RamId(path), kPageSize, &kRamOps, new RamCtx{path});
+    u64 size = 0;
+    bool is_dir = false;
+    bool sealed = false;
+    if (!fs::RamVolStat(path, &size, &is_dir, &sealed) || is_dir)
+        return nullptr;
+#if defined(DUETOS_RAMVOL_NODE_IDS)
+    const u64 node = fs::RamVolNodeIdOf(path);
+    if (node == 0)
+        return nullptr;
+    const PageCacheFileIdentity id =
+        fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, node, 0), path);
+#else
+    const u64 node = 0;
+    const PageCacheFileIdentity id =
+        fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), path);
+#endif
+    return PageCacheFileOpen(id, size, &kRamOps, new RamCtx{path, node});
 }
 
-// mmap(MAP_SHARED) + store `value` over page 0 + munmap of the PTE (the VMA
-// reference on the file object stays until PageCacheFileRelease).
-void DirtyPage0(PageCacheFile* f, u8 value)
+// Store `value` over page `index` through the mapping, then unmap the PTE
+// (the VMA reference on the file object stays until PageCacheFileRelease).
+void DirtyPage(PageCacheFile* f, u64 index, u8 value)
 {
     bool cached = false;
     PhysAddr frame = kNullFrame;
-    EXPECT_TRUE(PageCacheGetPage(f, 0, true, &frame, &cached) == PageCacheGetStatus::Ok);
+    EXPECT_TRUE(PageCacheGetPage(f, index, true, &frame, &cached) == PageCacheGetStatus::Ok);
     if (frame == kNullFrame)
         return;
     std::memset(PhysToVirt(frame), value, kPageSize);
@@ -210,14 +328,14 @@ void DirtyPage0(PageCacheFile* f, u8 value)
     PageRefRelease(frame);
 }
 
-u8 MappedByte0(PageCacheFile* f)
+u8 MappedByte(PageCacheFile* f, u64 off)
 {
     bool cached = false;
     PhysAddr frame = kNullFrame;
-    EXPECT_TRUE(PageCacheGetPage(f, 0, true, &frame, &cached) == PageCacheGetStatus::Ok);
+    EXPECT_TRUE(PageCacheGetPage(f, off / kPageSize, true, &frame, &cached) == PageCacheGetStatus::Ok);
     if (frame == kNullFrame)
         return 0;
-    const u8 b = *static_cast<u8*>(PhysToVirt(frame));
+    const u8 b = static_cast<u8*>(PhysToVirt(frame))[off % kPageSize];
     PageRefRelease(frame);
     return b;
 }
@@ -229,6 +347,14 @@ u8 DiskByte(const char* path, u64 off)
     return b;
 }
 
+bool Exists(const char* path)
+{
+    u64 size = 0;
+    bool is_dir = false;
+    bool sealed = false;
+    return fs::RamVolStat(path, &size, &is_dir, &sealed);
+}
+
 // Open + release an unrelated clean file: both run the retained-file retry.
 void RetryTrigger()
 {
@@ -237,41 +363,181 @@ void RetryTrigger()
     std::snprintf(path, sizeof(path), "/tmp/other%u", n++);
     CreateFilled(path, 0x00);
     PageCacheFileRelease(OpenMapped(path));
+    EXPECT_TRUE(fs::RamVolUnlink(path));
 }
 
-void TestUnlinkRecreateReopen()
+// Window 1 of the deferred-note design: unlink, then create + mmap of the
+// same path BEFORE the gone note ran. The new mapping must see the new
+// file, not the old object's dirty page.
+void TestWindow1MapBetweenUnlinkAndNote()
 {
-    CreateFilled("/tmp/m", 0x11);
-    PageCacheFile* old_file = OpenMapped("/tmp/m");
-    DirtyPage0(old_file, 0xAA);
-    EXPECT_TRUE(fs::RamVolUnlink("/tmp/m"));
-    CreateFilled("/tmp/m", 0x22);   // a new file under the same name...
-    PageCacheFileRelease(old_file); // ...BEFORE the old mapping goes away
-
-    PageCacheFile* fresh = OpenMapped("/tmp/m");
-    EXPECT_TRUE(fresh != nullptr);
-    EXPECT_EQ(MappedByte0(fresh), 0x22u); // never the deleted file's page
-    PageCacheFileRelease(fresh);          // last release: retry + writeback
+    CreateFilled("/tmp/w1", 0x11);
+    PageCacheFile* old_file = OpenMapped("/tmp/w1");
+    EXPECT_TRUE(old_file != nullptr);
+    if (old_file == nullptr)
+        return;
+    DirtyPage(old_file, 0, 0xAA);
+    PageCacheFile* fresh = nullptr;
+    u8 fresh_byte = 0;
+    bool hook_ran = false;
+    t_after_spin_release = [&]()
+    {
+        hook_ran = true;
+        CreateFilled("/tmp/w1", 0x22);
+        fresh = OpenMapped("/tmp/w1");
+        if (fresh != nullptr)
+            fresh_byte = MappedByte(fresh, 0);
+    };
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/w1"));
+    t_after_spin_release = nullptr;
+    EXPECT_TRUE(hook_ran);
+    EXPECT_TRUE(fresh != nullptr && fresh != old_file);
+    EXPECT_EQ(fresh_byte, 0x22u); // never the deleted file's page
+    if (fresh != nullptr)
+        PageCacheFileRelease(fresh);
+    PageCacheFileRelease(old_file);
     RetryTrigger();
-    EXPECT_EQ(DiskByte("/tmp/m", 0), 0x22u);
-    EXPECT_EQ(DiskByte("/tmp/m", kPageSize - 1), 0x22u);
+    EXPECT_EQ(DiskByte("/tmp/w1", 0), 0x22u);
+    EXPECT_EQ(DiskByte("/tmp/w1", kPageSize - 1), 0x22u);
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+}
+
+// Window 2: the writeback decided to write (old design: checked `gone`),
+// then an unlink + create of the same path ran before the backend write.
+// The dead file's bytes must not land in the new file.
+void TestWindow2WritebackRacesUnlinkRecreate()
+{
+    CreateFilled("/tmp/w2", 0x11);
+    PageCacheFile* f = OpenMapped("/tmp/w2");
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0xBB);
+    bool hook_ran = false;
+    t_before_backend_write = [&]()
+    {
+        hook_ran = true;
+        EXPECT_TRUE(fs::RamVolUnlink("/tmp/w2"));
+        CreateFilled("/tmp/w2", 0x33);
+    };
+    // Unlinked while mapped is not an error (msync succeeds, as on Linux).
+    EXPECT_EQ(PageCacheWriteback(f), 0);
+    t_before_backend_write = nullptr;
+    EXPECT_TRUE(hook_ran);
+    EXPECT_EQ(DiskByte("/tmp/w2", 0), 0x33u);
+    // The mapping still holds the dead file's data.
+    EXPECT_EQ(MappedByte(f, 0), 0xBBu);
+    PageCacheFileRelease(f);
+    RetryTrigger();
+    EXPECT_EQ(DiskByte("/tmp/w2", 0), 0x33u);
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+}
+
+// A rename keeps the file: its mapping, its dirty data and write(2)
+// coherence through the new name all follow it.
+void TestRenameKeepsDirtyData()
+{
+    CreateFilled("/tmp/r", 0x11);
+    PageCacheFile* f = OpenMapped("/tmp/r");
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0xCD);
+    EXPECT_TRUE(fs::RamVolRename("/tmp/r", "/tmp/r2"));
+    // A mapping made through the new name shares the object.
+    PageCacheFile* again = OpenMapped("/tmp/r2");
+    EXPECT_TRUE(again == f);
+    if (again != nullptr)
+        PageCacheFileRelease(again);
+    // write(2) through the new name reaches the mapping (path-only note).
+    const u8 x = 0x5A;
+    EXPECT_EQ(fs::RamVolWrite("/tmp/r2", kPageSize - 1, &x, 1), 1);
+    fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), "/tmp/r2",
+                                  kPageSize - 1, &x, 1);
+    EXPECT_EQ(MappedByte(f, kPageSize - 1), 0x5Au);
+    PageCacheFileRelease(f); // last release: writeback through the node id
+    EXPECT_EQ(DiskByte("/tmp/r2", 0), 0xCDu);
+    EXPECT_EQ(DiskByte("/tmp/r2", kPageSize - 1), 0x5Au);
+    EXPECT_FALSE(Exists("/tmp/r")); // the writeback never recreates the old name
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+}
+
+void TestExchangeKeepsDirtyData()
+{
+    CreateFilled("/tmp/x", 0x11);
+    CreateFilled("/tmp/y", 0x66);
+    PageCacheFile* f = OpenMapped("/tmp/x");
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0xE1);
+    EXPECT_EQ(static_cast<u32>(fs::RamVolRenameEx("/tmp/x", "/tmp/y", fs::RamVolRenameMode::Exchange)),
+              static_cast<u32>(fs::RamVolRenameStatus::Ok));
+    PageCacheFileRelease(f);
+    EXPECT_EQ(DiskByte("/tmp/y", 0), 0xE1u); // the mapped file, now named y
+    EXPECT_EQ(DiskByte("/tmp/x", 0), 0x66u); // the other file is untouched
+}
+
+void TestDirectoryRenameKeepsDirtyData()
+{
+    EXPECT_TRUE(fs::RamVolMkdir("/tmp/d"));
+    CreateFilled("/tmp/d/f", 0x11);
+    PageCacheFile* f = OpenMapped("/tmp/d/f");
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0xDD);
+    EXPECT_TRUE(fs::RamVolRename("/tmp/d", "/tmp/e"));
+    EXPECT_TRUE(fs::RamVolMkdir("/tmp/d"));
+    CreateFilled("/tmp/d/f", 0x55); // a new file under the old name
+    PageCacheFile* fresh = OpenMapped("/tmp/d/f");
+    EXPECT_TRUE(fresh != nullptr && fresh != f);
+    if (fresh != nullptr)
+    {
+        EXPECT_EQ(MappedByte(fresh, 0), 0x55u);
+        PageCacheFileRelease(fresh);
+    }
+    PageCacheFileRelease(f);
+    EXPECT_EQ(DiskByte("/tmp/e/f", 0), 0xDDu);
+    EXPECT_EQ(DiskByte("/tmp/d/f", 0), 0x55u);
+}
+
+// Unlinked while mapped: the data stays reachable through the mapping;
+// nothing is written anywhere (the name is not recreated) and the last
+// release frees it without retaining.
+void TestUnlinkedMappingKeepsData()
+{
+    CreateFilled("/tmp/u", 0x11);
+    PageCacheFile* f = OpenMapped("/tmp/u");
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0xEE);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/u"));
+    EXPECT_EQ(PageCacheWriteback(f), 0);
+    EXPECT_FALSE(Exists("/tmp/u"));
+    EXPECT_EQ(MappedByte(f, 0), 0xEEu);
+    EXPECT_EQ(PageCacheWriteback(f), 0); // repeated msync: still no target, still fine
+    EXPECT_EQ(MappedByte(f, 0), 0xEEu);
+    PageCacheFileRelease(f);
+    EXPECT_FALSE(Exists("/tmp/u"));
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+    EXPECT_EQ(PageCacheStatsRead().dirty_pages, 0u);
 }
 
 void TestUnlinkRecreateRetryWithoutReopen()
 {
     CreateFilled("/tmp/n", 0x11);
     PageCacheFile* old_file = OpenMapped("/tmp/n");
-    DirtyPage0(old_file, 0xBB);
+    EXPECT_TRUE(old_file != nullptr);
+    if (old_file == nullptr)
+        return;
+    DirtyPage(old_file, 0, 0xBB);
     EXPECT_TRUE(fs::RamVolUnlink("/tmp/n"));
     PageCacheFileRelease(old_file);
-    // The writeback of a deleted file must not recreate it (RamVolWrite
-    // creates a missing leaf) with the dead file's bytes.
-    u64 size = 0;
-    bool is_dir = false;
-    bool sealed = false;
-    EXPECT_FALSE(fs::RamVolStat("/tmp/n", &size, &is_dir, &sealed));
+    // The writeback of a deleted file must not recreate it.
+    EXPECT_FALSE(Exists("/tmp/n"));
     CreateFilled("/tmp/n", 0x33);
-    // Nobody reopens /tmp/n; unrelated activity drives the retry.
     RetryTrigger();
     RetryTrigger();
     EXPECT_EQ(DiskByte("/tmp/n", 0), 0x33u);
@@ -283,33 +549,111 @@ void TestRenameOverDoesNotLeak()
     CreateFilled("/tmp/a", 0x11);
     CreateFilled("/tmp/b", 0x44);
     PageCacheFile* a = OpenMapped("/tmp/a");
-    DirtyPage0(a, 0xCC);
+    EXPECT_TRUE(a != nullptr);
+    if (a == nullptr)
+        return;
+    DirtyPage(a, 0, 0xCC);
     EXPECT_TRUE(fs::RamVolRename("/tmp/b", "/tmp/a")); // b replaces a
-    PageCacheFileRelease(a);
-    RetryTrigger();
     PageCacheFile* now_a = OpenMapped("/tmp/a");
-    EXPECT_EQ(MappedByte0(now_a), 0x44u);
-    PageCacheFileRelease(now_a);
+    EXPECT_TRUE(now_a != nullptr && now_a != a);
+    if (now_a != nullptr)
+    {
+        EXPECT_EQ(MappedByte(now_a, 0), 0x44u);
+        PageCacheFileRelease(now_a);
+    }
+    PageCacheFileRelease(a);
     RetryTrigger();
     EXPECT_EQ(DiskByte("/tmp/a", 0), 0x44u);
 }
 
-void TestDirectoryRenameDoesNotLeak()
+// Two threads, real locks: one keeps replacing /tmp/s (unlink + create,
+// each incarnation filled with its own tag), the other keeps mapping it,
+// re-storing the tag it read through the mapping and writing the mapping
+// back -- while still holding the PREVIOUS incarnation's mapping, which it
+// dirties and writes back too. Every incarnation must only ever contain
+// its own tag. Run under TSan for the locking; the deterministic tests
+// above are the RED/GREEN proof.
+void TestConcurrentUnlinkRecreateMap()
 {
-    EXPECT_TRUE(fs::RamVolMkdir("/tmp/d"));
-    CreateFilled("/tmp/d/f", 0x11);
-    PageCacheFile* f = OpenMapped("/tmp/d/f");
-    DirtyPage0(f, 0xDD);
-    EXPECT_TRUE(fs::RamVolRename("/tmp/d", "/tmp/e"));
-    EXPECT_TRUE(fs::RamVolMkdir("/tmp/d"));
-    CreateFilled("/tmp/d/f", 0x55);
-    PageCacheFileRelease(f);
-    RetryTrigger();
-    PageCacheFile* fresh = OpenMapped("/tmp/d/f");
-    EXPECT_EQ(MappedByte0(fresh), 0x55u);
-    PageCacheFileRelease(fresh);
-    RetryTrigger();
-    EXPECT_EQ(DiskByte("/tmp/d/f", 0), 0x55u);
+    constexpr u32 kIncarnations = 2000;
+    std::atomic<bool> stop{false};
+    std::atomic<u32> mismatches{0};
+    std::atomic<u32> mapped{0};
+
+    auto fill = [](const char* path, u8 tag) -> bool
+    {
+        u8 buf[kPageSize];
+        std::memset(buf, tag, sizeof(buf));
+        return fs::RamVolCreate(path) && fs::RamVolWrite(path, 0, buf, sizeof(buf)) == static_cast<i64>(sizeof(buf));
+    };
+    if (!fill("/tmp/s", 1))
+    {
+        EXPECT_TRUE(false);
+        return;
+    }
+
+    std::thread mapper(
+        [&]()
+        {
+            PageCacheFile* prev = nullptr;
+            u8 prev_tag = 0;
+            while (!stop.load())
+            {
+                PageCacheFile* f = OpenMapped("/tmp/s");
+                if (f == nullptr)
+                    continue;
+                bool cached = false;
+                PhysAddr frame = kNullFrame;
+                u8 tag = 0;
+                if (PageCacheGetPage(f, 0, true, &frame, &cached) == PageCacheGetStatus::Ok && frame != kNullFrame)
+                {
+                    auto* page = static_cast<u8*>(PhysToVirt(frame));
+                    tag = page[0];
+                    if (tag != 0)
+                    {
+                        std::memset(page, tag, kPageSize);
+                        PageCacheNoteFrameDirty(frame);
+                    }
+                    PageRefRelease(frame);
+                }
+                (void)PageCacheWriteback(f);
+                mapped.fetch_add(1);
+                if (prev != nullptr)
+                {
+                    // The previous incarnation may be gone by now: its data
+                    // must never reach the file that holds the name.
+                    if (prev_tag != 0)
+                        DirtyPage(prev, 0, prev_tag);
+                    (void)PageCacheWriteback(prev);
+                    PageCacheFileRelease(prev);
+                }
+                prev = f;
+                prev_tag = tag;
+            }
+            if (prev != nullptr)
+                PageCacheFileRelease(prev);
+        });
+
+    u8 current = 1;
+    for (u32 i = 1; i <= kIncarnations; ++i)
+    {
+        u8 head = 0;
+        u8 tail = 0;
+        if (fs::RamVolRead("/tmp/s", 0, &head, 1) != 1 || fs::RamVolRead("/tmp/s", kPageSize - 1, &tail, 1) != 1 ||
+            head != current || tail != current)
+        {
+            mismatches.fetch_add(1);
+        }
+        (void)fs::RamVolUnlink("/tmp/s");
+        current = static_cast<u8>(1 + (i % 250));
+        if (!fill("/tmp/s", current))
+            mismatches.fetch_add(1);
+    }
+    stop.store(true);
+    mapper.join();
+    EXPECT_EQ(mismatches.load(), 0u);
+    EXPECT_TRUE(mapped.load() > 0);
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
 }
 
 } // namespace
@@ -318,9 +662,14 @@ int main()
 {
     fs::RamVolInit(0);
     (void)fs::RamVolMkdir("/tmp"); // may already exist after RamVolInit
-    TestUnlinkRecreateReopen();
+    TestWindow1MapBetweenUnlinkAndNote();
+    TestWindow2WritebackRacesUnlinkRecreate();
+    TestRenameKeepsDirtyData();
+    TestExchangeKeepsDirtyData();
+    TestDirectoryRenameKeepsDirtyData();
+    TestUnlinkedMappingKeepsData();
     TestUnlinkRecreateRetryWithoutReopen();
     TestRenameOverDoesNotLeak();
-    TestDirectoryRenameDoesNotLeak();
+    TestConcurrentUnlinkRecreateMap();
     return duetos_host_test::finish_main("ramvol_page_cache_gone_w2h");
 }

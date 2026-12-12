@@ -72,6 +72,20 @@ inline duetos::u64 MonotonicNs()
     g_host_ns += 1000000ULL;
     return g_host_ns;
 }
+// Same arm / check shape as the kernel's time::SpinDeadline, over the fake
+// clock above.
+struct SpinDeadline
+{
+    duetos::u64 deadline_ns;
+};
+inline SpinDeadline SpinDeadlineAfterNs(duetos::u64 ns)
+{
+    return SpinDeadline{MonotonicNs() + ns};
+}
+inline bool SpinDeadlineExpired(const SpinDeadline& d)
+{
+    return MonotonicNs() >= d.deadline_ns;
+}
 } // namespace time
 
 #define KLOG_WARN(subsys, msg)                                                                                         \
@@ -1904,9 +1918,10 @@ void SelfTest()
     if (Start().has_value())
     {
         const duetos::u32 pos0 = StreamPos();
-        const duetos::u64 deadline = time::MonotonicNs() + 50ull * 1000 * 1000; // 50 ms
+        // 50 ms, bounded even if the clocksource froze.
+        const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(50ull * 1000 * 1000);
         duetos::u32 pos1 = pos0;
-        while (time::MonotonicNs() < deadline)
+        while (!time::SpinDeadlineExpired(deadline))
         {
             pos1 = StreamPos();
             if (pos1 != pos0)

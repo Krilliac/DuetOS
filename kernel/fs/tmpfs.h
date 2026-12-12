@@ -233,6 +233,41 @@ i64 RamVolAppend(const char* path, const void* buf, u64 len);
 /// bad path / not-a-file.
 i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 
+// Feature-test macro: RamVol regular files carry a node id (below). Host
+// tests key on it to build against both this API and the earlier
+// path-only one.
+#define DUETOS_RAMVOL_NODE_IDS 1
+
+/// Node id of the regular file at `path`, 0 if there is none (missing,
+/// directory, symlink). Every RamVol node gets an id at creation, under
+/// the volume lock, from a 64-bit counter that never repeats: the id
+/// names one file incarnation. A rename or RENAME_EXCHANGE moves the node
+/// and keeps its id (it is still the same file); an unlink, or a rename
+/// that replaces the node, retires the id for good, so a file created
+/// later under the same name never matches it. The page cache keys RamVol
+/// files by this id (fs/page_cache_identity.h).
+u64 RamVolNodeIdOf(const char* path);
+
+/// errno-style results of the node-addressed I/O below.
+inline constexpr i64 kRamVolNodeGone = -2;    // ENOENT: the node id names no live regular file
+inline constexpr i64 kRamVolNodeSealed = -30; // EROFS: the file is sealed (write only)
+
+/// Write `len` bytes at `offset` into the regular file whose node id is
+/// `node_id`, in place: never creates the file and never extends it past
+/// its live size (the tail beyond it is a short write). `path_hint` is the
+/// name the caller last knew; when it no longer names the node (renamed
+/// since) the node is found by id. The id check and the write happen under
+/// the volume lock, so a file that was unlinked or replaced -- even one
+/// whose name was reused a moment ago -- never receives these bytes.
+/// Returns bytes written, kRamVolNodeGone, kRamVolNodeSealed or -1 (bad
+/// arguments). Page-cache writeback entry (subsystems/linux/
+/// linux_file_mmap.cpp).
+i64 RamVolWriteNode(const char* path_hint, u64 node_id, u64 offset, const void* buf, u64 len);
+
+/// Read counterpart of RamVolWriteNode: bytes read (0 at/after EOF),
+/// kRamVolNodeGone or -1.
+i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u64 len);
+
 /// Shrink/grow a file to `new_size` (frees frames on shrink, zero-
 /// fills on grow). Returns false if sealed / missing / a dir.
 bool RamVolTruncate(const char* path, u64 new_size);

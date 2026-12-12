@@ -20,8 +20,11 @@
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "log/klog.h"
+#include "time/clock_watchdog.h"
 #include "time/clocksource.h"
+#include "time/cyclic.h"
 #include "time/hpet_scale.h"
+#include "time/tick.h"
 #include "time/tsc_calibrate.h"
 #include "util/types.h"
 
@@ -91,6 +94,10 @@ constinit Clocksource g_hpet_clocksource = {
 constinit u64 g_tsc_boot = 0;    ///< TSC value at calibration time.
 constinit u64 g_tsc_freq_hz = 0; ///< Calibrated frequency; 0 = "TSC not registered".
 constinit u64 g_tsc_resolution_ns = 0;
+/// ns the TSC clocksource reports at g_tsc_boot: 0 when registered at boot;
+/// the watched clock's last value when the runtime watchdog switched to the
+/// TSC, so MonotonicNs() never steps back across the switch.
+constinit u64 g_tsc_base_ns = 0;
 
 u64 TscClocksourceReadNs()
 {
@@ -106,7 +113,7 @@ u64 TscClocksourceReadNs()
     constexpr u64 kNsPerSec = 1'000'000'000ULL;
     const u64 quot = delta / g_tsc_freq_hz;
     const u64 rem = delta % g_tsc_freq_hz;
-    return quot * kNsPerSec + (rem * kNsPerSec) / g_tsc_freq_hz;
+    return g_tsc_base_ns + quot * kNsPerSec + (rem * kNsPerSec) / g_tsc_freq_hz;
 }
 
 u64 TscClocksourceResolutionNs()
@@ -122,20 +129,31 @@ constinit Clocksource g_tsc_clocksource = {
     /* rating   = */ 300,
 };
 
-bool CpuHasInvariantTsc()
+// Scheduler-tick clocksource: the last resort when the HPET dies at run
+// time and no TSC rate is known. 10 ms resolution, but it keeps counting
+// (LAPIC timer), so deadlines keep expiring. Registered only by the
+// runtime watchdog; g_tick_base_ns / g_tick_origin make it continue from
+// the dead clock's last value.
+constinit u64 g_tick_base_ns = 0;
+constinit u64 g_tick_origin = 0;
+
+u64 TickClocksourceReadNs()
 {
-    // CPUID extended max leaf check first — leaf 0x80000007 only
-    // exists if leaf 0x80000000 says so.
-    u32 max_ext, dummy_b, dummy_c, dummy_d;
-    asm volatile("cpuid" : "=a"(max_ext), "=b"(dummy_b), "=c"(dummy_c), "=d"(dummy_d) : "a"(0x80000000U));
-    if (max_ext < 0x80000007U)
-    {
-        return false;
-    }
-    u32 a, b, c, d;
-    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000007U));
-    return (d & (1U << 8)) != 0;
+    return g_tick_base_ns + TicksToNs(TickCount() - g_tick_origin);
 }
+
+u64 TickClocksourceResolutionNs()
+{
+    return TickPeriodNs();
+}
+
+constinit Clocksource g_tick_clocksource = {
+    "tick",
+    TickClocksourceReadNs,
+    TickClocksourceResolutionNs,
+    /* monotonic = */ true,
+    /* rating   = */ 50,
+};
 
 // Calibrate TSC frequency by counting TSC ticks across a known
 // HPET-derived window (~50 ms). Every exit is bounded (see
@@ -146,7 +164,7 @@ TscCalibrationResult CalibrateTscFreqHz()
 {
     if (arch::HpetPeriodFemtoseconds() == 0)
     {
-        return TscCalibrationResult{0, TscCalibrationStatus::ReferenceStalled, 0};
+        return TscCalibrationResult{0, TscCalibrationStatus::NoReference, 0};
     }
     return TscCalibrateAgainstReference([]() { return HpetClocksourceReadNs(); }, []() { return ReadTsc(); },
                                         []() {
@@ -164,7 +182,9 @@ TscCalibrationResult CalibrateTscAgainstPmTimer()
     const u32 port32 = acpi::PmTimerPort();
     if (port32 == 0u || port32 > 0xFFFFu)
     {
-        return TscCalibrationResult{0, TscCalibrationStatus::ReferenceStalled, 0};
+        // No PM timer (HW-reduced ACPI, or none described): nothing was
+        // tried, so nothing "stalled".
+        return TscCalibrationResult{0, TscCalibrationStatus::NoReference, 0};
     }
     const u16 port = static_cast<u16>(port32);
     const bool is_32bit = acpi::PmTimerIs32Bit();
@@ -223,12 +243,91 @@ u64 HypervisorTscHz()
 constexpr u64 kProbeRefHpet = 1;
 constexpr u64 kProbeRefPmTimer = 2;
 
+constexpr u64 kProbeRefHpetRuntime = 3; // the runtime watchdog (below) found the HPET dead
+
 void ReportCalibrationFailure(const char* msg, u64 reference, const TscCalibrationResult& cal)
 {
     KLOG_WARN("time", msg);
     KLOG_DEBUG_V("time", "  calibration status", static_cast<u64>(cal.status));
     KLOG_DEBUG_V("time", "  calibration iterations", cal.iterations);
     KBP_PROBE_V(debug::ProbeId::kTscCalibrationFailed, (reference << 8) | static_cast<u64>(cal.status));
+}
+
+// ---------------------------------------------------------------------
+// Runtime HPET watchdog (time/clock_watchdog.h). The boot calibration
+// proves the HPET counts once; this keeps proving it. A Lock-level cyclic
+// (IRQ tail of the scheduler tick, once a second) samples the HPET while
+// it is the active clocksource and, if it stalls or runs backwards,
+// demotes it: the TSC (rate from the boot calibration) or, without a
+// rate, the scheduler-tick clocksource takes over, continuing from the
+// last HPET value so MonotonicNs() never steps back.
+//
+// Thread affinity: every function below runs only from that one cyclic,
+// which the dispatcher never runs concurrently with itself, so the
+// watchdog state needs no lock. The demotion publishes the new source's
+// parameters before the seqlock-protected switch (ClocksourceRefreshCurrent),
+// so a reader that sees the new source also sees its parameters.
+// ---------------------------------------------------------------------
+
+constexpr u64 kClockWatchdogIntervalTicks = 100; // 1 s at the 100 Hz tick
+constinit ClockWatchdog g_hpet_watchdog = {};
+constinit u64 g_watchdog_tsc_hz = 0;   // TSC rate known at init (0 = none: tick reference only)
+constinit bool g_hpet_demoted = false; // one-way
+
+void DemoteHpetClocksource(ClockWatchdogVerdict verdict)
+{
+    g_hpet_demoted = true;
+    // Readers may have seen up to the highest value the watchdog sampled.
+    const u64 base_ns = g_hpet_watchdog.last_clock_ns;
+    const char* replacement = nullptr;
+    if (g_watchdog_tsc_hz != 0 && ClocksourceFind(g_tsc_clocksource.name) == nullptr)
+    {
+        g_tsc_base_ns = base_ns;
+        g_tsc_boot = ReadTsc();
+        g_tsc_resolution_ns = (1'000'000'000ULL / g_watchdog_tsc_hz) + 1;
+        __atomic_store_n(&g_tsc_freq_hz, g_watchdog_tsc_hz, __ATOMIC_RELEASE);
+        if (ClocksourceRegister(&g_tsc_clocksource).has_value())
+        {
+            replacement = g_tsc_clocksource.name;
+        }
+    }
+    if (replacement == nullptr && ClocksourceFind(g_tick_clocksource.name) == nullptr)
+    {
+        g_tick_base_ns = base_ns;
+        g_tick_origin = TickCount();
+        if (ClocksourceRegister(&g_tick_clocksource).has_value())
+        {
+            replacement = g_tick_clocksource.name;
+        }
+    }
+    // A dead counter is no longer a monotonic clock: SelectBest skips it.
+    __atomic_store_n(&g_hpet_clocksource.monotonic, false, __ATOMIC_RELEASE);
+    ClocksourceRefreshCurrent();
+    const Clocksource* now_current = ClocksourceCurrent();
+    const TscCalibrationStatus status = (verdict == ClockWatchdogVerdict::Backwards)
+                                            ? TscCalibrationStatus::ReferenceBackwards
+                                            : TscCalibrationStatus::ReferenceStalled;
+    KLOG_WARN_S("time", "HPET stopped keeping time at run time; clocksource demoted, now", "name",
+                (now_current != nullptr) ? now_current->name : "<none>");
+    KLOG_DEBUG_V("time", "  last HPET ns", base_ns);
+    KLOG_DEBUG_V("time", "  watchdog TSC rate (0 = tick reference only)", g_watchdog_tsc_hz);
+    KBP_PROBE_V(debug::ProbeId::kTscCalibrationFailed, (kProbeRefHpetRuntime << 8) | static_cast<u64>(status));
+}
+
+// Lock-level cyclic body (IRQ context, IRQs off): a few reads and compares
+// per second; the demotion runs at most once.
+void HpetWatchdogCyclic(void*)
+{
+    if (g_hpet_demoted || ClocksourceCurrent() != &g_hpet_clocksource)
+    {
+        return; // another source keeps time (e.g. invariant TSC); nothing to watch
+    }
+    const ClockWatchdogVerdict v = ClockWatchdogSample(g_hpet_watchdog, HpetClocksourceReadNs(), ReadTsc(),
+                                                       g_watchdog_tsc_hz, TickCount(), TickPeriodNs());
+    if (v == ClockWatchdogVerdict::Stalled || v == ClockWatchdogVerdict::Backwards)
+    {
+        DemoteHpetClocksource(v);
+    }
 }
 
 } // namespace
@@ -308,6 +407,7 @@ void TimekeeperInit()
         if (cal.status == TscCalibrationStatus::Ok)
         {
             hpet_tsc_hz = cal.freq_hz;
+            g_watchdog_tsc_hz = cal.freq_hz;
         }
         else
         {
@@ -344,7 +444,7 @@ void TimekeeperInit()
     // GAP: a box with no HPET, no PM timer (HW-reduced ACPI) and no CPUID /
     // hypervisor rate still gets no clocksource — revisit with a PIT ch2
     // calibration; SpinDeadline keeps busy-waits bounded meanwhile.
-    const bool invariant_tsc = CpuHasInvariantTsc();
+    const bool invariant_tsc = arch::CpuHasInvariantTsc();
     if (invariant_tsc || !hpet_ok)
     {
         u64 freq_hz = hpet_tsc_hz;
@@ -431,6 +531,16 @@ void TimekeeperInit()
     }
 
     KLOG_INFO_S("time", "clocksource selected", "name", picked->name);
+}
+
+void TimekeeperWatchdogInstall()
+{
+    const CyclicId id =
+        CyclicRegister(CyclicLevel::Lock, kClockWatchdogIntervalTicks, &HpetWatchdogCyclic, nullptr, "clock-watchdog");
+    if (id == kInvalidCyclicId)
+    {
+        KLOG_WARN("time", "clocksource watchdog not installed; a dead HPET is only caught at boot");
+    }
 }
 
 u64 MonotonicNs()

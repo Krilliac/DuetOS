@@ -164,6 +164,19 @@ bool SpinDeadlineExpired(const SpinDeadline& deadline);
 /// Busy-wait at least ~`ns` (bounded as SpinDeadline). Spins with `pause`.
 void SpinDelayNs(u64 ns);
 
+/// Start the runtime clocksource watchdog: a Lock-level cyclic (time/
+/// cyclic.h) that samples the active HPET once a second against the TSC
+/// and the scheduler tick (time/clock_watchdog.h) and, if it stalls or runs
+/// backwards, demotes it -- the TSC (boot-calibrated rate) or the tick
+/// clocksource takes over without MonotonicNs() stepping back -- with a
+/// KLOG_WARN and probe kTscCalibrationFailed (reference 3). Called once by
+/// CyclicInstall. Idle while another source (invariant TSC) keeps time.
+void TimekeeperWatchdogInstall();
+
+// Feature-test macro for host tests that build against both this API and
+// the earlier boot-only HPET check.
+#define DUETOS_TIMEKEEPER_WATCHDOG 1
+
 /// Boot-time self-test. Verifies that after `TimekeeperInit`:
 ///   - `MonotonicNs()` returns a non-zero, strictly-increasing
 ///     value across two reads (with a tiny busy-wait in between).

@@ -135,9 +135,11 @@ u32 RaplSamplePackagePowerMw(u32 window_ms)
 
     // Busy-wait the window on the monotonic clock — no sleep primitive
     // needed, and this is only ever called interactively.
+    // Bounded even if the clocksource froze (SpinDeadline TSC backstop);
+    // a frozen clock then reads elapsed 0 and the sample is skipped.
     const u64 start_ns = time::MonotonicNs();
-    const u64 window_ns = static_cast<u64>(window_ms) * 1000000ULL;
-    while (time::MonotonicNs() - start_ns < window_ns)
+    const time::SpinDeadline window = time::SpinDeadlineAfterNs(static_cast<u64>(window_ms) * 1000000ULL);
+    while (!time::SpinDeadlineExpired(window))
         asm volatile("pause" ::: "memory");
     const u64 elapsed_ms = (time::MonotonicNs() - start_ns) / 1000000ULL;
     if (elapsed_ms == 0)
