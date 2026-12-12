@@ -106,21 +106,24 @@ void ConsoleSelectKlog();
 bool ConsoleIsKlogActive();
 
 // ---------------------------------------------------------------
-// Capture mode — divert shell-console writes into a buffer
-// instead of the scrollback. Used by the shell's pipe machinery:
-// during `A | B`, segment A's output is captured, then fed back
-// as a path argument to B. Klog writes are unaffected.
+// Capture mode -- divert shell-console writes into a buffer
+// instead of the scrollback. Used by the shell's pipe machinery
+// (during `A | B`, segment A's output is captured, then fed back
+// as a path argument to B) and by drsh. Klog writes are
+// unaffected. Capture is per task: only bytes written by the task
+// that began the capture are captured (console_capture.h).
 // ---------------------------------------------------------------
 
-/// Begin capturing subsequent shell-console writes into `buf`
-/// (capped at `cap` bytes), writing the running count into
-/// `*len_out`. Overflow silently drops the excess. Safe to
-/// nest conceptually only by re-entering after End — there's
-/// one global slot.
-void ConsoleBeginCapture(char* buf, u32 cap, u32* len_out);
+/// Begin capturing the calling task's subsequent shell-console
+/// writes into `buf` (capped at `cap` bytes), writing the running
+/// count into `*len_out`. Overflow silently drops the excess.
+/// Nests per task (the innermost capture receives the bytes).
+/// Returns false when no capture slot / level is free (the task's
+/// output is then not captured); call ConsoleEndCapture either way.
+bool ConsoleBeginCapture(char* buf, u32 cap, u32* len_out);
 
-/// End capture — subsequent shell-console writes go back to
-/// the scrollback.
+/// End the calling task's innermost capture -- its writes go back
+/// to the enclosing capture, or to the scrollback.
 void ConsoleEndCapture();
 
 /// Toggle COM1 mirroring of the shell console. When on, every

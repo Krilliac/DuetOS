@@ -19,7 +19,10 @@
  * task touches its slot's frames). Slot ownership is claimed / released
  * with acquire / release atomics; frames need no lock. The capture buffer
  * and length are owned by the Begin caller and must outlive the matching
- * End. Hot path (every shell-console byte): one relaxed load when no
+ * End. A task killed between Begin and End never runs End; its slot is
+ * reclaimed by the next Begin that finds no free slot (owner lookup by
+ * task id, see CaptureTaskAlive). Hot path (every shell-console byte):
+ * one relaxed load when no
  * capture is active; otherwise a scan of kCaptureSlots owner words.
  */
 
@@ -46,7 +49,13 @@ bool CaptureChar(char c);
 /// hosted tests provide their own definition.
 u64 CaptureTaskKey();
 
-/// Number of tasks currently capturing (diagnostics / tests).
+/// True while the task with `key` exists and is not Dead. Called only
+/// from Begin when every slot is taken (never on the write path).
+/// Kernel: sched::SchedGetAffinityMaskByTid; hosted tests define it.
+bool CaptureTaskAlive(u64 key);
+
+/// Number of claimed slots, including any still held by a killed task
+/// until reclaimed (diagnostics / tests).
 u32 ActiveCaptures();
 
 } // namespace duetos::drivers::video::capture

@@ -71,7 +71,7 @@ inline duetos::core::CapSet UserLaunchCaps()
 // trusted region table and preserving CapSetUserLaunch() + RamfsSandboxRoot().
 constexpr duetos::u64 kUserLaunchFrames = 16384;
 
-constexpr u32 kMaxDepth = 8;
+constexpr u32 kMaxDepth = fpath::kMaxFolderDepth;
 constexpr u32 kFatMax = 64;
 // Back/Forward history length. Each entry records a (cluster, label) pair
 // for a visited directory. Independent of the path stack — the stack models

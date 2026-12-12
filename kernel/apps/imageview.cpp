@@ -1,6 +1,7 @@
 #include "apps/imageview.h"
 
 #include "apps/files_filter.h"
+#include "apps/files_path.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -39,9 +40,12 @@ using duetos::drivers::video::WindowSetContentDraw;
 
 constexpr u32 kMaxFiles = 64; // ~64 BMPs in the root tracked at once
 constexpr u32 kNameCap = 16;  // 8.3 = 12 chars + NUL, with slack
-// A file opened by volume path (a Files drag from a subdirectory) rather
-// than picked from the root listing: room for a whole DirEntry name.
-constexpr u32 kDropPathCap = sizeof(fs::fat32::DirEntry::name);
+// A file opened by volume path (a Files open / drag from a subdirectory)
+// rather than picked from the root listing: room for the longest exact
+// path Files can build (its deepest folder stack of full-length names),
+// so no such path is refused here.
+constexpr u32 kDropPathCap =
+    apps::files::path::MaxExactPathBytes(apps::files::path::kMaxFolderDepth, sizeof(fs::fat32::DirEntry::name));
 constexpr u32 kStatusCap = 96;
 constexpr u32 kRowH = 10; // 8x8 glyph + 2 px padding
 

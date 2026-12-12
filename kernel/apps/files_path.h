@@ -32,6 +32,9 @@ enum class PathStatus : u8
     Invalid,       // empty / null arguments
 };
 
+/// Deepest folder stack Files keeps (and so builds paths for).
+inline constexpr u32 kMaxFolderDepth = 8;
+
 /// True when `name` fills a decoder buffer of `name_cap` bytes (NUL
 /// included) and therefore may have been cut.
 inline bool NameMayBeTruncated(const char* name, u32 name_cap)
