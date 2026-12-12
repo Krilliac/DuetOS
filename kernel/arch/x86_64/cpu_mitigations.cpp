@@ -168,24 +168,15 @@ void CpuMitigationsProbe()
     SerialWrite(g_mit.has_stibp ? "yes" : "no");
     SerialWrite("\n");
 
-    // High-visibility WARN block when the silicon is Meltdown-
-    // vulnerable. KPTI is deliberately NOT implemented (see
-    // wiki/security/WX-Enforcement.md and wiki/reference/Roadmap.md
-    // for the settled decision + trigger conditions); the user
-    // should at minimum know that this kernel does not mitigate
-    // the attack.
-    // Serial-only, deliberately — EventRing is not yet up at the
-    // point CpuMitigationsProbe runs.
+    // Meltdown-affected silicon: KPTI (arch/x86_64/kpti.h) switches on
+    // automatically at PerCpuInitBsp unless `kpti=off` is on the command
+    // line; KptiInitBsp logs the final decision as `[kpti] mode=...`.
+    // Serial-only, deliberately - EventRing is not yet up at the point
+    // CpuMitigationsProbe runs.
     if (g_mit.needs_kpti)
     {
-        SerialWrite("[cpu] WARN ============================================================\n");
-        SerialWrite("[cpu] WARN Meltdown silicon-bit RDCL_NO=0: this CPU IS vulnerable.\n");
-        SerialWrite("[cpu] WARN This kernel does NOT implement KPTI (Kernel Page Table\n");
-        SerialWrite("[cpu] WARN Isolation). Untrusted ring-3 code can speculatively read\n");
-        SerialWrite("[cpu] WARN kernel memory via cache side channel. Do not run\n");
-        SerialWrite("[cpu] WARN untrusted PE/ELF binaries on this hardware.\n");
-        SerialWrite("[cpu] WARN See wiki/security/WX-Enforcement.md for context.\n");
-        SerialWrite("[cpu] WARN ============================================================\n");
+        SerialWrite("[cpu] mitigations: Meltdown-affected (RDCL_NO=0 or no ARCH_CAPS): KPTI auto-enables; "
+                    "`kpti=off` would leave kernel memory speculatively readable from ring 3.\n");
     }
 
     // Spec-v2 perf-opportunity surface: this CPU mitigates BTI in

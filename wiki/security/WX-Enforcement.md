@@ -89,7 +89,7 @@ See [Attack Simulation](Attack-Simulation.md).
 | ASLR | On (per-process) | `AddressSpace` image-load offset |
 | Stack canary | On | Compiler-emitted; `__stack_chk_fail` panic |
 | CFI / retpoline | On | Compiler flags |
-| KPTI | Settled — not implemented | Every target CPU reports `RDCL_NO=1` in silicon; KPTI would be a 5–30% syscall cost mitigating an attack the hardware already prevents. Runtime probe (`arch::CpuMitigationsGet().needs_kpti`, verdict `arch::CpuMeltdownAffected`: AMD/Hygon never affected, other vendors unless `ARCH_CAPABILITIES.RDCL_NO`) is in tree; on an affected boot the probe emits a loud serial WARN block. See [Roadmap](../reference/Roadmap.md#kpti-enable-settled--deferred). |
+| KPTI | On when Meltdown-affected | `kpti=auto` (default) enables it iff `arch::CpuMeltdownAffected` (AMD/Hygon never affected, other vendors unless `ARCH_CAPABILITIES.RDCL_NO`); `kpti=on` / `kpti=off` override. See [KPTI](KPTI.md). |
 
 ## Known Limits / GAPs
 
@@ -98,8 +98,9 @@ See [Attack Simulation](Attack-Simulation.md).
   scheduled to fix when kernel `.text` moves to managed 4 KiB
   mappings (the gate that enables splitting PS pages without
   hurting boot direct-map performance).
-- **KPTI** is settled-not-implemented (see table above). Not a W^X
-  issue per se but listed for the layered-defence picture.
+- **KPTI** maps `.entry.text` RO+X and `.kpti_entry_data` RW+NX into
+  every user root with 4 KiB PTEs, independent of the kernel image's
+  2 MiB RW+X boot pages above. See [KPTI](KPTI.md).
 
 ## Related Pages
 

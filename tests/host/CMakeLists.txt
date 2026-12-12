@@ -5850,3 +5850,7 @@ target_compile_definitions(
 # dp22b: browser ParseUrl rejects ports > 65535 without u32 wrap-around.
 add_host_test(browser_parse_url_dp22b)
 host_kernel_function(browser_parse_url_dp22b apps/browser.cpp "ParsedUrl ParseUrl" dp22b_parse_url)
+# dp21 (DP-21 KPTI): user/kernel root pair construction + invariants
+# (user root maps no kernel page outside the entry set; both roots agree on
+# the user half), CR3 encoding, kpti= decision table.
+add_host_test(dp21_kpti_roots)

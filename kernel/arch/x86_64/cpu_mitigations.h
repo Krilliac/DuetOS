@@ -41,10 +41,8 @@
  * needs to know which it's running on before deciding to land
  * software mitigations like KPTI / SSBD / TAA-flush.
  *
- * See wiki/security/WX-Enforcement.md for the project's recorded
- * position on KPTI itself: the mitigation is not implemented; this
- * probe surfaces the question so the follow-up implementation can
- * branch on a real signal rather than a hard-coded assumption.
+ * `needs_kpti` drives the KPTI auto decision (arch/x86_64/kpti.h,
+ * wiki/security/KPTI.md).
  */
 
 namespace duetos::arch

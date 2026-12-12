@@ -109,11 +109,9 @@ process is marked dead.
   not impossible-to-read by construction.
 - **Audio**: same story as compositor — audio output bypass is
   capability-gated, not yet IPC-isolated.
-- **Side-channels**: KASAN-equivalent and KASLR are on; KPTI is a
-  settled non-implementation decision because every CPU in the
-  hardware target matrix reports `RDCL_NO=1` in silicon. See
-  [W^X / NX Enforcement](WX-Enforcement.md) and
-  [Roadmap > KPTI enable](../reference/Roadmap.md#kpti-enable-settled--deferred).
+- **Side-channels**: KASAN-equivalent and KASLR are on; KPTI
+  switches on automatically on Meltdown-affected CPUs (`kpti=` to
+  override). See [KPTI](KPTI.md).
 
 ## Related Pages
 

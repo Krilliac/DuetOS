@@ -1,4 +1,5 @@
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/kpti.h"
 
 #include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/cpu.h"
@@ -643,6 +644,9 @@ void TlbShootdownIpiHandler()
         {
             asm volatile("invlpg (%0)" : : "r"(v) : "memory");
         }
+        // invlpg reaches only the kernel PCID; the user PCID is dropped on
+        // this CPU's next return to ring 3.
+        KptiNoteUserTlbFlush();
     }
     // Ack — atomic increment via x86 LOCK XADD; the requestor spins
     // on this counter reaching the target count.
@@ -941,6 +945,7 @@ void SmpTlbShootdownJoin()
     u64 cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(cr3) : : "memory");
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    KptiNoteUserTlbFlush(); // the reload only flushed the kernel PCID
 
     // Only now may peers count us as an ack target. Release-ordered so
     // the flush is globally visible before the flag flips.
@@ -1139,6 +1144,7 @@ namespace
     // suppresses the per-AP `[mm] CR4 protection bits:` summary;
     // BSP's PagingInit already emitted it once.
     mm::EnableKernelProtectionBitsForThisCpu(/*emit_log=*/false);
+    KptiApCr4(); // CR4.PCIDE when KPTI runs with PCID (CR3 = boot PML4 here)
     FpuInitAp();
     return {};
 }
@@ -1469,7 +1475,9 @@ u64 SmpStartAps()
         const u32 cpu_id = next_cpu_id++;
 
         // Allocate per-AP PerCpu struct.
-        auto* ap_pcpu = static_cast<cpu::PerCpu*>(mm::KMalloc(sizeof(cpu::PerCpu)));
+        // KPTI on: page-aligned frames with the entry area directly below
+        // the struct (reached via negative GS offsets). KPTI off: KMalloc.
+        auto* ap_pcpu = KptiAllocApPercpu();
         if (ap_pcpu == nullptr)
         {
             // Per-AP allocation failed. Debug: panic. Release:
@@ -1554,7 +1562,7 @@ u64 SmpStartAps()
         if (bundle == nullptr)
         {
             core::DebugPanicOrWarn("arch/smp", "AllocateApGdt failed");
-            mm::KFree(ap_pcpu);
+            KptiFreeApPercpu(ap_pcpu);
             g_ap_percpus[cpu_id] = nullptr;
             continue;
         }
@@ -1587,7 +1595,7 @@ u64 SmpStartAps()
             // — bounded loops just iterate over an empty slot.
             core::DebugPanicOrWarn("arch/smp", "AllocateKernelStack failed for AP bootstrap stack");
             g_ap_percpus[cpu_id] = nullptr;
-            mm::KFree(ap_pcpu);
+            KptiFreeApPercpu(ap_pcpu);
             continue;
         }
         const u32 attempt_token = MakeApAttemptToken(g_ap_attempt_generation++, cpu_id);

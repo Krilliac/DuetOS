@@ -190,7 +190,10 @@ stack_bottom:
     .skip 1048576                /* 1 MiB boot stack — see history above */
 stack_top:
 
-.align 4096
+/* 8 KiB-aligned: under KPTI, CR3 bit 12 set means "a user root is live"
+ * (mm/kpti_roots.h), so every kernel root, the boot PML4 included, must
+ * have bit 12 clear. kpti.cpp asserts it. */
+.align 8192
 boot_pml4:
     .skip 4096
 boot_pdpt:

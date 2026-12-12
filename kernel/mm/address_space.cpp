@@ -28,6 +28,7 @@
 
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/kpti.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/traps.h"
@@ -38,6 +39,7 @@
 #include "cpu/percpu.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
+#include "mm/kpti_roots.h"
 #include "mm/page.h"
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
@@ -161,6 +163,29 @@ inline u64 IndexPt(u64 v)
 inline void Invlpg(u64 v)
 {
     asm volatile("invlpg (%0)" : : "r"(v) : "memory");
+    // KPTI + PCID: invlpg reaches only the kernel PCID; drop the user PCID
+    // on this CPU's next return to ring 3.
+    arch::KptiNoteUserTlbFlush();
+}
+
+// Lifetime AddressSpaceCreate count; KptiInitBsp asserts it is still 0
+// (every AS created afterwards owns a KPTI root pair).
+constinit u64 g_as_created_total = 0;
+
+// KPTI on: the kernel root and its user root are an 8 KiB-aligned frame
+// pair (CR3 bit 12 selects the user root). AllocateContiguousFrames has no
+// alignment parameter, so take three frames and return the unaligned spare.
+core::Result<PhysAddr> AllocateKptiRootPair()
+{
+    auto r = AllocateContiguousFrames(3);
+    if (!r)
+    {
+        return r;
+    }
+    const PhysAddr base = r.value();
+    const PhysAddr pair = (base + kpti::kRootPairAlign - 1) & ~(kpti::kRootPairAlign - 1);
+    FreeFrame(pair == base ? base + 2 * kPageSize : base);
+    return pair;
 }
 
 struct UserTlbRange
@@ -653,7 +678,8 @@ u64* WalkToPteIn(u64* pml4, u64 virt, PageTableReserve* reserve)
         // the user access at the PML4 level even if the leaf PTE
         // has User set. SMAP/SMEP gating still holds because
         // those check the leaf PTE's bits.
-        pml4_entry = phys | kPagePresent | kPageWritable | kPageUser;
+        const u64 value = phys | kPagePresent | kPageWritable | kPageUser;
+        kpti::SetUserHalfPml4e(pml4, i4, value, arch::KptiActive() && i4 < kKernelHalfFirstIndex);
     }
     auto* pdpt = static_cast<u64*>(PhysToVirt(pml4_entry & kAddrMask));
 
@@ -815,7 +841,7 @@ RetiredPageTables PruneEmptyTablePathLocked(AddressSpace* as, u64 virt)
     }
 
     AppendRetiredTable(retired, pml4_entry & kAddrMask);
-    pml4_entry = 0;
+    kpti::SetUserHalfPml4e(as->pml4_virt, i4, 0, arch::KptiActive());
     return retired;
 }
 
@@ -856,7 +882,7 @@ void FreeUserHalfTables(u64* pml4)
             FreeFrame(pd_phys);
         }
         FreeFrame(pdpt_phys);
-        pml4[i4] = 0;
+        kpti::SetUserHalfPml4e(pml4, i4, 0, arch::KptiActive());
     }
 }
 
@@ -1042,7 +1068,8 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
         return core::Err{core::ErrorCode::OutOfMemory};
     }
 
-    auto pml4_frame_r = AllocateFrame();
+    const bool kpti = arch::KptiActive();
+    auto pml4_frame_r = kpti ? AllocateKptiRootPair() : AllocateFrame();
     if (!pml4_frame_r)
     {
         // Frame allocator exhausted while reserving the PML4 root —
@@ -1084,6 +1111,14 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     {
         pml4[i] = boot_pml4[i];
     }
+    if (kpti)
+    {
+        // User root (+4 KiB): mirrored user half, empty kernel half, shared
+        // trampoline PDPT at [511]. Every later user-half PML4 write goes
+        // through kpti::SetUserHalfPml4e so the two roots never diverge.
+        kpti::BuildUserRoot(pml4, arch::KptiTrampPml4e());
+    }
+    ++g_as_created_total;
 
     as->pml4_phys = pml4_frame;
     as->pml4_virt = pml4;
@@ -3516,12 +3551,20 @@ void AddressSpaceActivate(AddressSpace* as)
 
     const PhysAddr cr3 = (as != nullptr) ? as->pml4_phys : BootPml4Phys();
     arch::WriteCr3(cr3);
+    // KPTI + PCID: the CR3 write (no NOFLUSH) flushed only the kernel PCID;
+    // the shared user PCID still holds the previous AS's translations.
+    arch::KptiNoteUserTlbFlush();
     p->current_as = as;
     if (old_as != nullptr)
     {
         __atomic_fetch_and(&old_as->active_cpu_mask, ~bit, __ATOMIC_RELEASE);
     }
     ++g_cr3_switches;
+}
+
+u64 AddressSpaceCreatedTotal()
+{
+    return g_as_created_total;
 }
 
 AddressSpace* AddressSpaceCurrent()
@@ -4093,10 +4136,18 @@ void AddressSpaceRelease(AddressSpace* as)
         as->file_vma_count = 0;
         as->file_vma_capacity = 0;
 
+        // KPTI boot self-test: the first teardown after ring-3 code has
+        // round-tripped walks this AS's user root (no-op otherwise).
+        arch::KptiSelfTestOnRoot(as->pml4_virt);
+
         // Free intermediate user-half tables, then the PML4 itself.
         FreeUserHalfTables(as->pml4_virt);
         arch::SerialWrite("[as] tables freed\n");
         FreeFrame(as->pml4_phys);
+        if (arch::KptiActive())
+        {
+            FreeFrame(as->pml4_phys + kPageSize); // the paired KPTI user root
+        }
         arch::SerialWrite("[as] pml4 frame freed\n");
 
         // Free the heap-allocated ledgers before the struct itself. Live

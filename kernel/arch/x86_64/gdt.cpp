@@ -1,5 +1,6 @@
 #include "arch/x86_64/gdt.h"
 
+#include "arch/x86_64/kpti.h"
 #include "cpu/percpu.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -57,7 +58,9 @@ constexpr u64 kGdtUserData32 = 0x00CFF2000000FFFFULL;
 //   6: user data (DPL=3)            — kUserDataSelector = 0x30|3 = 0x33
 //   7: user code 32-bit (DPL=3)     — kUserCode32Selector = 0x38|3 = 0x3B
 //   8: user data 32-bit (DPL=3)     — kUserData32Selector = 0x40|3 = 0x43
-alignas(16) constinit u64 g_gdt[9] = {
+// DUETOS_KPTI_ENTRY_DATA: the CPU reads (and sets accessed/busy bits in) the
+// GDT on ring-3 interrupt delivery, so the KPTI user root maps it.
+alignas(16) DUETOS_KPTI_ENTRY_DATA constinit u64 g_gdt[9] = {
     kGdtNull, kGdtKernelCode, kGdtKernelData, 0, 0, kGdtUserCode, kGdtUserData, kGdtUserCode32, kGdtUserData32,
 };
 
@@ -78,7 +81,7 @@ GdtPointer g_gdt_pointer;
 // carry meaningful values. The I/O-permission-bitmap offset is set
 // past the TSS body in TssInit, disabling the bitmap entirely so
 // every port access from user mode will #GP.
-alignas(16) constinit Tss g_bsp_tss = {};
+alignas(16) DUETOS_KPTI_ENTRY_DATA constinit Tss g_bsp_tss = {};
 
 // Dedicated exception stacks. 4 KiB each is comfortable — the trap
 // dispatcher's deepest path (symbolised backtrace + register dump +
@@ -103,9 +106,11 @@ alignas(16) constinit Tss g_bsp_tss = {};
 // machinery that runs inside the dump path.
 constexpr u64 kIstStackBytes = 16384;
 constexpr u64 kIstStackCanary = 0xC0DEB0B0CAFED00DULL;
-alignas(16) constinit u8 g_ist_stack_df[kIstStackBytes] = {};
-alignas(16) constinit u8 g_ist_stack_mc[kIstStackBytes] = {};
-alignas(16) constinit u8 g_ist_stack_nmi[kIstStackBytes] = {};
+// Page-aligned in .kpti_entry_data: NMI / #MC / #DF from ring 3 push onto
+// these while the KPTI user root is live.
+alignas(4096) DUETOS_KPTI_ENTRY_DATA constinit u8 g_ist_stack_df[kIstStackBytes] = {};
+alignas(4096) DUETOS_KPTI_ENTRY_DATA constinit u8 g_ist_stack_mc[kIstStackBytes] = {};
+alignas(4096) DUETOS_KPTI_ENTRY_DATA constinit u8 g_ist_stack_nmi[kIstStackBytes] = {};
 
 } // namespace
 
@@ -212,6 +217,13 @@ void TssSetRsp0(u64 rsp0)
         Tss* t = static_cast<Tss*>(p->tss);
         if (t != nullptr)
         {
+            if (KptiActive())
+            {
+                // TSS.rsp0 stays this CPU's trampoline top; the real
+                // RSP0 lives in the entry area (kpti_idt_entry reads it).
+                KptiSetRsp0(t, rsp0);
+                return;
+            }
             t->rsp0 = rsp0;
             return;
         }
@@ -228,7 +240,7 @@ u64 TssCurrentRsp0()
         cpu::PerCpu* p = cpu::CurrentCpu();
         const Tss* t = static_cast<const Tss*>(p->tss);
         if (t != nullptr)
-            return t->rsp0;
+            return KptiActive() ? KptiGetRsp0(t) : t->rsp0;
     }
     return g_bsp_tss.rsp0;
 }
@@ -250,8 +262,25 @@ ApGdtBundle* AllocateApGdt(cpu::PerCpu* pcpu)
     // 9-entry GDT clone — same layout as BSP's g_gdt. Slots 3-4
     // are the TSS descriptor; we fill them after allocating the
     // AP's TSS so the descriptor's base field can point at it.
+    // KPTI: the GDT + TSS share one dedicated page and the IST stacks get
+    // their own pages, all mapped into the trampoline tree (the CPU touches
+    // them on ring-3 interrupt delivery under the user root). KPTI off:
+    // the KMalloc layout exactly as before. KPTI pages are never freed on
+    // the (bring-up OOM) failure paths below: they stay mapped and owned.
+    const bool kpti = KptiActive();
+    const auto release = [kpti](void* p)
+    {
+        if (!kpti && p != nullptr)
+        {
+            mm::KFree(p);
+        }
+    };
     constexpr u64 kGdtSlots = 9;
-    auto* ap_gdt = static_cast<u64*>(mm::KMalloc(kGdtSlots * sizeof(u64)));
+    constexpr u64 kKptiTssOffset = 128;
+    static_assert(kGdtSlots * sizeof(u64) <= kKptiTssOffset && kKptiTssOffset + sizeof(Tss) <= 4096,
+                  "AP GDT + TSS must fit one KPTI entry page");
+    u8* kpti_page = kpti ? static_cast<u8*>(KptiAllocEntryPages(4096)) : nullptr;
+    auto* ap_gdt = kpti ? reinterpret_cast<u64*>(kpti_page) : static_cast<u64*>(mm::KMalloc(kGdtSlots * sizeof(u64)));
     if (ap_gdt == nullptr)
     {
         mm::KFree(bundle);
@@ -267,29 +296,29 @@ ApGdtBundle* AllocateApGdt(cpu::PerCpu* pcpu)
     ap_gdt[7] = kGdtUserCode32;
     ap_gdt[8] = kGdtUserData32;
 
-    auto* ap_tss = static_cast<Tss*>(mm::KMalloc(sizeof(Tss)));
+    auto* ap_tss =
+        kpti ? reinterpret_cast<Tss*>(kpti_page + kKptiTssOffset) : static_cast<Tss*>(mm::KMalloc(sizeof(Tss)));
     if (ap_tss == nullptr)
     {
-        mm::KFree(ap_gdt);
+        release(ap_gdt);
         mm::KFree(bundle);
         return nullptr;
     }
     *ap_tss = {};
     ap_tss->iopb_offset = sizeof(Tss); // disable I/O bitmap
 
-    auto* ist_df = static_cast<u8*>(mm::KMalloc(kIstStackBytes));
-    auto* ist_mc = static_cast<u8*>(mm::KMalloc(kIstStackBytes));
-    auto* ist_nmi = static_cast<u8*>(mm::KMalloc(kIstStackBytes));
+    const auto alloc_ist = [kpti]()
+    { return static_cast<u8*>(kpti ? KptiAllocEntryPages(kIstStackBytes) : mm::KMalloc(kIstStackBytes)); };
+    auto* ist_df = alloc_ist();
+    auto* ist_mc = alloc_ist();
+    auto* ist_nmi = alloc_ist();
     if (ist_df == nullptr || ist_mc == nullptr || ist_nmi == nullptr)
     {
-        if (ist_df != nullptr)
-            mm::KFree(ist_df);
-        if (ist_mc != nullptr)
-            mm::KFree(ist_mc);
-        if (ist_nmi != nullptr)
-            mm::KFree(ist_nmi);
-        mm::KFree(ap_tss);
-        mm::KFree(ap_gdt);
+        release(ist_df);
+        release(ist_mc);
+        release(ist_nmi);
+        release(ap_tss);
+        release(ap_gdt);
         mm::KFree(bundle);
         return nullptr;
     }
@@ -319,6 +348,11 @@ ApGdtBundle* AllocateApGdt(cpu::PerCpu* pcpu)
     bundle->ist_stack_mc = ist_mc;
     bundle->ist_stack_nmi = ist_nmi;
 
+    if (kpti)
+    {
+        // TSS.rsp0 := this AP's trampoline top; maps its entry area.
+        KptiPrepareCpu(ap_tss, pcpu);
+    }
     pcpu->tss = ap_tss;
     return bundle;
 }

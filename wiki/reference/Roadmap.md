@@ -295,22 +295,6 @@ landed.)
   re-compile kernel with `-fcf-protection=branch` + per-IDT-vector
   `ENDBR64` prologues, and flip CR4.CET on verified hardware.
 
-### KPTI enable (settled — DEFERRED)
-
-- **Status:** runtime probe
-  (`arch::CpuMitigationsGet().needs_kpti`) is in tree; on a
-  `RDCL_NO=0` boot it emits a loud serial WARN.
-- **Why deferred:** every CPU in the hardware-target matrix
-  reports `RDCL_NO=1` in silicon, making KPTI a 5–30% syscall
-  cost mitigating an attack the hardware already prevents.
-- **Re-open triggers:** a target-fleet CPU lacking `RDCL_NO=1`,
-  or a workload that crosses a trust boundary the hardware can't
-  enforce.
-
----
-
-## Storage and filesystem
-
 ### FAT32 — intra-volume I/O lock-drop (residual)
 
 - **Per-volume lock granularity — LANDED (Wave 14, `259cfadd`).**

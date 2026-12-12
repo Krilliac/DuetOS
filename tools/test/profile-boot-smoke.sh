@@ -444,6 +444,16 @@ case "${PROFILE}" in
         exit 2
         ;;
 esac
+# dp21 KPTI rows: DUETOS_EXTRA_CMDLINE="kpti=on" must really turn KPTI on,
+# and every profile that runs ring-3 code must pass the KPTI boot self-test
+# (bringup runs none). A self-test FAIL is forbidden on every row.
+if [[ " ${DUETOS_EXTRA_CMDLINE:-} " == *" kpti=on "* ]]; then
+    scenario+=("[kpti] active:")
+    if [[ "${PROFILE}" != "bringup" ]]; then
+        scenario+=("[kpti-selftest] PASS")
+    fi
+fi
+forbidden+=("[kpti-selftest] FAIL")
 expected=("${common_expected[@]}" "${scenario[@]}")
 
 # Boot-banner sniff — selftest pass-marker signatures

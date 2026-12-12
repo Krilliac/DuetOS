@@ -106,6 +106,7 @@
 - [Persistence (secrets at rest)](security/Persistence.md)
 - [TPM 2.0 (sealing half only)](security/TPM.md)
 - [W^X / NX Enforcement](security/WX-Enforcement.md)
+- [KPTI](security/KPTI.md)
 - [Hardware Safety (default-inert contract)](security/Hardware-Safety.md)
 - [Intel ME / AMD PSP Mitigation](security/ME-PSP-Mitigation.md)
 - [Attack Simulation](security/Attack-Simulation.md)

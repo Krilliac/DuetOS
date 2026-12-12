@@ -889,6 +889,10 @@ inline u16 AddressSpaceUserPageCount(const AddressSpace* as)
 /// Currently-active AS on this CPU (nullptr = kernel AS / boot PML4).
 AddressSpace* AddressSpaceCurrent();
 
+/// Lifetime count of successful AddressSpaceCreate calls. KPTI enable
+/// asserts it is 0: every AS created afterwards owns a KPTI root pair.
+u64 AddressSpaceCreatedTotal();
+
 /// Bump the refcount when handing the AS to another direct owner. Normal
 /// multi-Task processes do not call this: every Task retains the shared
 /// Process, while that Process owns one AS reference. Create returns with

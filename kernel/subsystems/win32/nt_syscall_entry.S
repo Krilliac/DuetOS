@@ -22,7 +22,8 @@
 
 .intel_syntax noprefix
 
-.section .text
+/* .entry.text: mapped in the KPTI user root (see kpti.h). */
+.section .entry.text, "ax", @progbits
 .align 16
 .global nt_syscall_entry
 nt_syscall_entry:
@@ -33,6 +34,13 @@ nt_syscall_entry:
      * RIP. No error code is pushed for software interrupts. */
     push    0                   /* fake error_code */
     push    0x2E                /* vector marker */
+
+    /* KPTI: switch to the kernel root and move the frame onto the task's
+     * kernel stack before any kernel data access (kpti_entry.S). */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      5f
+    call    kpti_idt_entry
+5:
 
     /* Same swapgs gate as isr_common: ring-3 entry needs swapgs
      * to recover the kernel's per-CPU pointer. RPL test on the
@@ -101,6 +109,8 @@ nt_syscall_entry:
 
     test    qword ptr [rsp + 8], 3
     jz      2f
+    cmp     byte ptr [rip + g_kpti_active], 0
+    jne     kpti_return_to_user         /* swaps the user root + GS, iretq */
     swapgs
 2:
     iretq

@@ -28,7 +28,8 @@
 
 .intel_syntax noprefix
 
-.section .text
+/* .entry.text: mapped in the KPTI user root (see kpti.h). */
+.section .entry.text, "ax", @progbits
 .align 16
 .extern SchedUserBootstrapComplete
 .global EnterUserMode
@@ -150,6 +151,13 @@ EnterUserModeWithGs:
     xor     r14d, r14d
     xor     r15d, r15d
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     /* Unreachable — iretq either enters user mode or #GPs. The ud2
@@ -232,6 +240,13 @@ EnterUserModeThread:
     xor     r14d, r14d
     xor     r15d, r15d
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     ud2
@@ -356,6 +371,13 @@ EnterUserMode32:
     xor     r14d, r14d
     xor     r15d, r15d
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     ud2
@@ -437,6 +459,13 @@ EnterUserModeForkFrame:
     mov     r15, [rdi + 0x70]
     mov     rdi, [rdi + 0x28]
 
+    /* KPTI: kpti_return_to_user wants the kernel GS live (it swaps back
+     * after loading the user root); flags are free, iretq reloads them. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      7f
+    swapgs
+    jmp     kpti_return_to_user
+7:
     iretq
 
     ud2

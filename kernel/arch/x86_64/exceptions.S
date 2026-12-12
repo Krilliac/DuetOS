@@ -48,7 +48,8 @@ isr_\vec:
  * The 32 architecturally-defined exception vectors. The set that pushes an
  * error code (8, 10, 11, 12, 13, 14, 17, 21, 29, 30) matches the Intel SDM.
  * ------------------------------------------------------------------------- */
-.section .text
+/* .entry.text: mapped in the KPTI user root (see kpti.h). */
+.section .entry.text, "ax", @progbits
 
 ISR_NOERR 0                     /* #DE Divide-by-zero       */
 ISR_NOERR 1                     /* #DB Debug                */
@@ -196,6 +197,13 @@ isr_255:
 .align 16
 .global isr_common
 isr_common:
+    /* KPTI: switch CR3 (and, from ring 3, the stack) before any kernel
+     * data access. g_kpti_active lives in .kpti_entry_data, mapped in the
+     * user root. With KPTI off the cmp leaves CF = 0 (0 - 0). */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      5f
+    call    kpti_idt_entry
+5:
     push    rax
     push    rbx
     push    rcx
@@ -211,6 +219,12 @@ isr_common:
     push    r13
     push    r14
     push    r15
+    /* r14 := 1 iff kpti_idt_entry switched a CPL0 entry off a live user
+     * root (CF). Callee-saved across TrapDispatch; consulted only on a
+     * ring-0 return with KPTI active (the compat remap below clobbers it
+     * for CS 0x3B, which is always ring 3). push/setc/movzx keep CF. */
+    setc    r14b
+    movzx   r14d, r14b
 
     /* SysV AMD64 ABI requires DF = 0 before entering any C++ call (or
      * SafeReadKernelBytes's rep movsb), and SMAP requires AC = 0 on kernel
@@ -407,12 +421,39 @@ isr_common:
      * int 0x80 remap overwrites r15d (and CS == 0x3B always has RPL == 3). */
     cli
     test    qword ptr [rsp + 144], 3
-    jnz     21f
+    jz      20f
+    /* Ring-3 return under KPTI: kpti_return_to_user needs the kernel GS
+     * live and performs the swapgs itself, after the CR3 switch. */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    jne     22f
+    jmp     21f
+20:
     test    r15d, r15d
     jz      22f
 21:
     swapgs
 22:
+
+    /* KPTI paranoid restore: this CPL0 entry found a user root live (r14
+     * from kpti_idt_entry), so put it back before returning into the
+     * entry/exit window. Without NOFLUSH: a stale user-PCID entry must not
+     * survive this rare path. The stack here is an IST or trampoline stack
+     * and this code is .entry.text, both mapped in the user root. rax is
+     * reloaded by the pop-all below. */
+    test    qword ptr [rsp + 144], 3
+    jnz     23f
+    test    r14d, r14d
+    jz      23f
+    cmp     byte ptr [rip + g_kpti_active], 0
+    je      23f
+    mov     rax, cr3
+    or      rax, 0x1000
+    cmp     byte ptr [rip + g_kpti_pcid], 0
+    je      24f
+    or      rax, 0x800
+24:
+    mov     cr3, rax
+23:
 
     /* Unreachable today (TrapDispatch halts). Kept so the return path is
      * present when some future vector actually returns. */
@@ -454,7 +495,7 @@ isr_common:
      * GPRs we touch here aren't part of that frame.
      */
     test    qword ptr [rsp + 8], 3
-    jnz     3f                  /* user-mode return — skip the gate */
+    jnz     .Lisr_user_iret     /* user-mode return - skip the gate */
     push    rax
     push    rcx
     movabs  rax, offset _text_start
@@ -466,6 +507,13 @@ isr_common:
     pop     rcx
     pop     rax
 3:
+    iretq
+
+.Lisr_user_iret:
+    /* KPTI: the user root and swapgs are applied by kpti_return_to_user
+     * (GS is still the kernel's here, see the swapgs gate above). */
+    cmp     byte ptr [rip + g_kpti_active], 0
+    jne     kpti_return_to_user
     iretq
 
 .Liretq_wild:

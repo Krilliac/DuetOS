@@ -15653,3 +15653,27 @@ settled at mount by a scan gated on the FAT[1] clean-shutdown bit; only an
 exact twin (equal first cluster, size, attributes) is retired, any other
 shared chain is frozen and never freed. See wiki/filesystem/FAT32.md "Crash
 consistency".
+
+### KPTI per-CPU entry area below the GS base; 8 KiB root pair with CR3 bit 12 (dp21, 2026-12-12)
+
+KPTI (wiki/security/KPTI.md) reverses the earlier "settled, not implemented"
+position: it switches on automatically when `arch::CpuMeltdownAffected`, with
+`kpti=on|off` as debug overrides. The `SYSCALL` entry has no free register,
+so it needs per-CPU memory mapped in the user root before the CR3 switch.
+Chosen: an 8 KiB entry area directly below each CPU's `PerCpu`, reached with
+negative GS offsets (the Linux `cpu_entry_area` pattern). It also holds the
+trampoline stack (`TSS.rsp0`) and the real RSP0. Only that area is exposed to
+Meltdown, and LSTAR stays one value per ABI. Ruled out: (A) per-CPU LSTAR
+trampolines with RIP-relative scratch, because the runtime checker's LSTAR
+baseline would flag them as a rootkit hook and "heal" LSTAR back to the raw
+entry, which crashes under the user root, and every LSTAR writer would need
+per-CPU awareness; (B) page-isolating the whole `PerCpu` and mapping it,
+because that exposes runqueue, task and lock pointers to a Meltdown reader.
+Each address space owns an 8 KiB-aligned PML4 pair (user root = kernel root +
+4 KiB), so the entry stubs derive either CR3 with one `and`/`or` and the
+paranoid path (CPL0 with a user root live) tests bit 12. That is why the boot
+PML4 is 8 KiB aligned. Kernel PCID 0 keeps every existing CR3 write valid;
+the user PCID 0x800 is flushed through a per-CPU flush-pending slot rather
+than INVPCID. Revisit when per-address-space PCIDs (TLB retention across
+switches) or kernel CET shadow stacks (their SSP pages must join the entry
+set) land.
