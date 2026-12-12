@@ -44,6 +44,13 @@ duetos::u64 g_race_lba = 0;
 const char* g_race_path = nullptr;
 const duetos::fs::fat32::Volume* g_race_vol = nullptr;
 
+// Write corrupter: when armed, the first write whose leading bytes equal
+// `g_corrupt_match` lands on disk with one byte flipped (a silent media /
+// transport error on exactly one destination data cluster).
+bool g_corrupt_armed = false;
+bool g_corrupt_fired = false;
+std::vector<duetos::u8> g_corrupt_match;
+
 std::vector<duetos::u8> Pattern(std::size_t len, duetos::u8 seed)
 {
     std::vector<duetos::u8> out(len);
@@ -93,7 +100,15 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 {
     if (handle != 0 || buf == nullptr || lba > g_sectors || count > g_sectors - lba)
         return -1;
-    std::memcpy(&g_disk[static_cast<std::size_t>(lba) * kSectorBytes], buf, std::size_t(count) * kSectorBytes);
+    const std::size_t bytes = std::size_t(count) * kSectorBytes;
+    std::memcpy(&g_disk[static_cast<std::size_t>(lba) * kSectorBytes], buf, bytes);
+    if (g_corrupt_armed && bytes >= g_corrupt_match.size() &&
+        std::memcmp(buf, g_corrupt_match.data(), g_corrupt_match.size()) == 0)
+    {
+        g_corrupt_armed = false;
+        g_corrupt_fired = true;
+        g_disk[static_cast<std::size_t>(lba) * kSectorBytes + 3u] ^= 0xFFu;
+    }
     return 0;
 }
 
@@ -257,6 +272,72 @@ void TestSubdirectoryPathMovesThatFile()
     EXPECT_TRUE(found);
 }
 
+// E-B6 follow-up: the verify-before-delete step must catch a copy that
+// reached the disk wrong. One destination data write is corrupted; the
+// move must fail, keep the source byte-identical and remove the bad copy.
+void TestCorruptedCopyKeepsSourceAndDropsCopy()
+{
+    const Volume* v = FreshVolume();
+    const std::vector<u8> payload = Pattern(100u * 1024u, 0x33u); // streamed path
+    EXPECT_EQ(Fat32CreateAtPath(v, "VER.BIN", payload.data(), payload.size()), static_cast<i64>(payload.size()));
+
+    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
+    const std::size_t at = static_cast<std::size_t>(5u * cluster_bytes); // an appended (not first) chunk
+    EXPECT_TRUE(at + 32u < payload.size());
+    g_corrupt_match.assign(payload.begin() + static_cast<std::ptrdiff_t>(at),
+                           payload.begin() + static_cast<std::ptrdiff_t>(at + 32u));
+    g_corrupt_fired = false;
+    g_corrupt_armed = true;
+
+    EXPECT_TRUE(trash::TrashMove(v, "VER.BIN") == trash::MoveResult::Failed);
+    EXPECT_TRUE(g_corrupt_fired); // the corruption really hit a write
+    g_corrupt_armed = false;
+
+    bool found = false;
+    const std::vector<u8> source = ReadAll(v, "VER.BIN", &found);
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(source == payload);
+    (void)ReadAll(v, "TRASH/VER.BIN", &found);
+    EXPECT_FALSE(found); // the unverified copy was removed
+}
+
+// Item 1 follow-up: a Files path built from a truncated folder name can
+// resolve to a sibling folder's same-named file. With the listed entry's
+// identity passed in, TrashMove refuses and touches neither file.
+void TestIdentityMismatchRefusesSiblingFile()
+{
+    const Volume* v = FreshVolume();
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "LONGFOLDERNAME12345"));
+    EXPECT_TRUE(Fat32MkdirAtPath(v, "LONGFOLDERNAME1")); // the 15-char truncation of the first
+    const char want_body[] = "listed-file";
+    const char sib_body[] = "sibling-file";
+    EXPECT_EQ(Fat32CreateAtPath(v, "LONGFOLDERNAME12345/A.TXT", want_body, sizeof(want_body) - 1),
+              static_cast<i64>(sizeof(want_body) - 1));
+    EXPECT_EQ(Fat32CreateAtPath(v, "LONGFOLDERNAME1/A.TXT", sib_body, sizeof(sib_body) - 1),
+              static_cast<i64>(sizeof(sib_body) - 1));
+    DirEntry listed{};
+    EXPECT_TRUE(Fat32LookupPath(v, "LONGFOLDERNAME12345/A.TXT", &listed));
+    EXPECT_NE(listed.slot_pos, 0u);
+
+    // The truncated path names the sibling's file: refused, nothing moved.
+    EXPECT_TRUE(trash::TrashMove(v, "/LONGFOLDERNAME1/A.TXT", &listed) == trash::MoveResult::Failed);
+    bool found = false;
+    const std::vector<u8> sib = ReadAll(v, "LONGFOLDERNAME1/A.TXT", &found);
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(sib.size() == sizeof(sib_body) - 1 && std::memcmp(sib.data(), sib_body, sizeof(sib_body) - 1) == 0);
+    (void)ReadAll(v, "TRASH/A.TXT", &found);
+    EXPECT_FALSE(found);
+
+    // The full path of the listed entry is accepted and moves that file.
+    EXPECT_TRUE(trash::TrashMove(v, "/LONGFOLDERNAME12345/A.TXT", &listed) == trash::MoveResult::Ok);
+    const std::vector<u8> trashed = ReadAll(v, "TRASH/A.TXT", &found);
+    EXPECT_TRUE(found);
+    EXPECT_TRUE(trashed.size() == sizeof(want_body) - 1 &&
+                std::memcmp(trashed.data(), want_body, sizeof(want_body) - 1) == 0);
+    (void)ReadAll(v, "LONGFOLDERNAME1/A.TXT", &found);
+    EXPECT_TRUE(found);
+}
+
 } // namespace
 
 int main()
@@ -264,5 +345,7 @@ int main()
     TestStreamedMoveKeepsBytes();
     TestFailedCreateKeepsOtherWritersFile();
     TestSubdirectoryPathMovesThatFile();
+    TestCorruptedCopyKeepsSourceAndDropsCopy();
+    TestIdentityMismatchRefusesSiblingFile();
     return ::duetos_host_test::finish_main("trash_w2m");
 }

@@ -118,6 +118,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
+#include "fs/fat32.h"
 
 namespace duetos::apps::notes
 {
@@ -1901,6 +1902,38 @@ void NotesSelfTest()
         NotesFindSet(nullptr);
     }
 
+    // Drop by volume path: a Files drag from a subdirectory sends
+    // "/SUB/NAME.TXT", and NotesOnDrop hands payload.text unchanged to
+    // StageLoadFromPath. Plant a file in a subdirectory and load it by
+    // that exact payload. SKIPs without FAT32.
+    {
+        namespace fat = duetos::fs::fat32;
+        const fat::Volume* fv = fat::Fat32Volume(0);
+        if (fv != nullptr)
+        {
+            constexpr const char kDir[] = "NTDROPSB";
+            constexpr const char kFile[] = "NTDROPSB/NTDROP.TXT";
+            constexpr const char kBody[] = "notes-drop-subdir";
+            fat::Fat32DeleteAtPath(fv, kFile);
+            fat::DirEntry dprobe;
+            if (!fat::Fat32LookupPath(fv, kDir, &dprobe))
+                (void)fat::Fat32MkdirAtPath(fv, kDir);
+            const bool planted =
+                fat::Fat32CreateAtPath(fv, kFile, kBody, sizeof(kBody) - 1) == static_cast<i64>(sizeof(kBody) - 1);
+            check(planted);
+            static char staged[detail::kBufCap];
+            u32 staged_len = 0;
+            const bool loaded =
+                planted && detail::StageLoadFromPath("/NTDROPSB/NTDROP.TXT", staged, detail::kBufCap, &staged_len);
+            bool same = loaded && staged_len == sizeof(kBody) - 1;
+            for (u32 i = 0; same && i < staged_len; ++i)
+                same = (staged[i] == kBody[i]);
+            check(same);
+            fat::Fat32DeleteAtPath(fv, kFile);
+            (void)fat::Fat32RmdirAtPath(fv, kDir);
+        }
+    }
+
     // Restore pre-test state.
     g_len = saved_len;
     g_cursor = saved_cursor;
@@ -1913,7 +1946,8 @@ void NotesSelfTest()
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite("[notes] self-test OK (insert + nav + dirty flag + status counts + new-doc + widget-click)\n");
+        SerialWrite("[notes] self-test OK (insert + nav + dirty flag + status counts + new-doc + widget-click + "
+                    "drop-path)\n");
         SerialWrite("[notes-selftest] PASS\n");
     }
     else

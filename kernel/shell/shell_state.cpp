@@ -324,6 +324,13 @@ const char* HistoryExpand(const char* line)
             return nullptr;
         }
         n = n * 10 + static_cast<u32>(line[i] - '0');
+        // Valid indices never exceed g_history_count (<= kHistoryCap),
+        // so stop as soon as n does: a long digit string must not wrap
+        // u32 back into range (`!4294967297` recalling entry 1).
+        if (n > g_history_count)
+        {
+            return nullptr;
+        }
     }
     if (n == 0 || n > g_history_count)
     {

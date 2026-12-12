@@ -92,6 +92,35 @@ bool DeleteIfSame(const fat::Volume* v, const char* path, const FileIdentity& id
     return fat::Fat32DeleteAtPathIf(v, path, AllowIfSameIdentity, &copy) == fat::Fat32GuardedStatus::Ok;
 }
 
+// One bounded hold of the volume lock across a whole move / restore.
+// Every nested Fat32 call re-enters it (the guard is owner-recursive),
+// so lookup, identity check, create (including the empty-file create +
+// identity lookup, which no stream callback covers), copy, verify and
+// delete form one critical section: no other task can create, rename
+// or unlink a name in between. Bounded so a wedged FAT32 writer turns
+// into a refused move, not a hung UI thread.
+constexpr u64 kTrashLockTicks = 1000; // 10 s at 100 Hz
+
+class VolumeHold
+{
+  public:
+    explicit VolumeHold(const fat::Volume* v) : m_v(v), m_held(fat::Fat32BeginBestEffortForVolume(v, kTrashLockTicks))
+    {
+    }
+    ~VolumeHold()
+    {
+        if (m_held)
+            fat::Fat32EndBestEffortForVolume(m_v);
+    }
+    VolumeHold(const VolumeHold&) = delete;
+    VolumeHold& operator=(const VolumeHold&) = delete;
+    bool Held() const { return m_held; }
+
+  private:
+    const fat::Volume* m_v;
+    bool m_held;
+};
+
 // Streaming-copy context for Fat32ReadFileStream.
 //
 // Fat32ReadFileStream hands the callback the volume's scratch
@@ -117,6 +146,8 @@ struct CopyCtx
 // Create the destination with the first chunk and record its
 // identity. A failed create (e.g. something else took the name)
 // leaves `created` false so the caller never deletes that file.
+// Runs under the caller's VolumeHold, so create + lookup cannot be
+// split by another task.
 bool CreateDestination(CopyCtx* c, const u8* data, u64 len)
 {
     if (fat::Fat32CreateAtPath(c->v, c->dst_path, data, len) != static_cast<i64>(len))
@@ -274,7 +305,7 @@ bool TrashEnsureDir(const fat::Volume* v)
     return fat::Fat32MkdirAtPath(v, kTrashDir);
 }
 
-MoveResult TrashMove(const fat::Volume* v, const char* src_path)
+MoveResult TrashMove(const fat::Volume* v, const char* src_path, const fat::DirEntry* expect)
 {
     using arch::SerialWrite;
     if (v == nullptr || src_path == nullptr || src_path[0] == '\0')
@@ -282,6 +313,12 @@ MoveResult TrashMove(const fat::Volume* v, const char* src_path)
     const char* const leaf = LeafOf(src_path);
     if (leaf[0] == '\0')
         return MoveResult::Failed;
+    const VolumeHold hold(v);
+    if (!hold.Held())
+    {
+        SerialWrite("[trash] move: FAT32 volume busy\n");
+        return MoveResult::Failed;
+    }
     if (!TrashEnsureDir(v))
     {
         SerialWrite("[trash] move: cannot ensure /TRASH\n");
@@ -299,6 +336,14 @@ MoveResult TrashMove(const fat::Volume* v, const char* src_path)
     }
     if ((src.attributes & 0x10) != 0)
         return MoveResult::Failed;
+    if (expect != nullptr && expect->slot_pos != 0 &&
+        (src.slot_pos != expect->slot_pos || src.slot_gen != expect->slot_gen))
+    {
+        SerialWrite("[trash] move: path names a different file than the listed entry: ");
+        SerialWrite(src_path);
+        SerialWrite("\n");
+        return MoveResult::Failed;
+    }
 
     char dst_path[kPathCap];
     if (!BuildTrashPath(dst_path, leaf))
@@ -350,6 +395,12 @@ bool TrashRestore(const fat::Volume* v, const char* name)
     using arch::SerialWrite;
     if (v == nullptr || name == nullptr || name[0] == '\0')
         return false;
+    const VolumeHold hold(v);
+    if (!hold.Held())
+    {
+        SerialWrite("[trash] restore: FAT32 volume busy\n");
+        return false;
+    }
 
     char src_path[kPathCap];
     if (!BuildTrashPath(src_path, name))

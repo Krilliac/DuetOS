@@ -1412,6 +1412,12 @@ void Dispatch(char* line)
     // run a script that holds its own `!` reference, hence > 1).
     if (line[0] == '!')
     {
+        // Shared static, like s_pipe_depth below: Dispatch is single-consumer.
+        // ShellExecuteInSession's only caller is ShellSelfTest, which runs on
+        // the boot task before kbd-reader / serial input start (main.cpp), so
+        // no second session dispatches concurrently. Input tasks calling
+        // ShellSubmit concurrently is the separate E-B3 race (one shell input
+        // lock fixes every shell global, these counters included).
         static constinit u32 s_history_depth = 0;
         constexpr u32 kMaxHistoryDepth = 4;
         if (s_history_depth >= kMaxHistoryDepth)
@@ -1445,7 +1451,7 @@ void Dispatch(char* line)
     // only thing to skip. A whole-pipeline recursion keeps
     // the implementation self-contained.
     {
-        static constinit u32 s_pipe_depth = 0;
+        static constinit u32 s_pipe_depth = 0; // single-consumer: see s_history_depth
         constexpr u32 kMaxPipeDepth = 8;
         u32 pipe_at = 0;
         bool have_pipe = false;

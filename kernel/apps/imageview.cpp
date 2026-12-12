@@ -39,6 +39,9 @@ using duetos::drivers::video::WindowSetContentDraw;
 
 constexpr u32 kMaxFiles = 64; // ~64 BMPs in the root tracked at once
 constexpr u32 kNameCap = 16;  // 8.3 = 12 chars + NUL, with slack
+// A file opened by volume path (a Files drag from a subdirectory) rather
+// than picked from the root listing: room for a whole DirEntry name.
+constexpr u32 kDropPathCap = sizeof(fs::fat32::DirEntry::name);
 constexpr u32 kStatusCap = 96;
 constexpr u32 kRowH = 10; // 8x8 glyph + 2 px padding
 
@@ -100,9 +103,14 @@ struct State
     u32 zoom_percent;
     i32 pan_x;
     i32 pan_y;
+
+    // Non-empty while showing a file opened by full volume path (a drop
+    // from a Files subdirectory view); overrides names[index] until the
+    // user steps / selects / rescans back into the root listing.
+    char drop_path[kDropPathCap];
 };
 
-constinit State g_state = {kWindowInvalid, {}, 0, 0, nullptr, 0, 0, 0, 0, {}, false, kZoomFit, 0, 0};
+constinit State g_state = {kWindowInvalid, {}, 0, 0, nullptr, 0, 0, 0, 0, {}, false, kZoomFit, 0, 0, {}};
 
 // ---------------------------------------------------------------
 // Pass D chrome: AppToolbar (back) + 6 AppButton entries
@@ -441,8 +449,14 @@ enum class ImageFormat : u8
 
 ImageFormat ClassifyByName(const char* name)
 {
+    // Classify by the last path component; `name` may be a volume path.
+    for (const char* p = name; *p != '\0'; ++p)
+    {
+        if (*p == '/')
+            name = p + 1;
+    }
     u32 len = 0;
-    while (len < kNameCap && name[len] != '\0')
+    while (len < kDropPathCap && name[len] != '\0')
         ++len;
     if (len < 5)
         return ImageFormat::Unknown;
@@ -529,6 +543,7 @@ void CommitRootImages(const char names[kMaxFiles][kNameCap], u32 count)
 
     g_state.count = count;
     g_state.index = 0;
+    g_state.drop_path[0] = '\0'; // back to the root listing
     for (u32 i = 0; i < count; ++i)
     {
         for (u32 j = 0; j < kNameCap; ++j)
@@ -581,6 +596,7 @@ bool SelectByNameLocked(const char* name)
         if (a[k] == '\0' && name[k] == '\0')
         {
             g_state.index = i;
+            g_state.drop_path[0] = '\0';
             g_state.needs_decode = true;
             ZoomReset();
             return true;
@@ -596,6 +612,47 @@ void RescanRoot()
     char names[kMaxFiles][kNameCap];
     const u32 count = StageRootImages(names);
     CommitRootImages(names, count);
+}
+
+// Resolve a dropped FileEntry payload that names a file by volume path
+// ("/SUB/A.BMP", as Files sends from a subdirectory view). True when it
+// names a regular file with an image extension; `out` gets the path.
+// FAT32 I/O: call outside CompositorLock. Bare root names are left to
+// SelectByNameLocked (they carry no '/').
+bool ResolveDropPath(const char* text, char* out, u32 out_cap)
+{
+    namespace fat = fs::fat32;
+    if (text == nullptr || out == nullptr || out_cap == 0)
+        return false;
+    out[0] = '\0';
+    bool has_slash = false;
+    u32 len = 0;
+    for (; text[len] != '\0'; ++len)
+    {
+        if (text[len] == '/')
+            has_slash = true;
+    }
+    if (!has_slash || len + 1 > out_cap || ClassifyByName(text) == ImageFormat::Unknown)
+        return false;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    fat::DirEntry e;
+    if (v == nullptr || !fat::Fat32LookupPath(v, text, &e) || (e.attributes & 0x10) != 0)
+        return false;
+    for (u32 i = 0; i <= len; ++i)
+        out[i] = text[i];
+    return true;
+}
+
+// Show the file at `path` (from ResolveDropPath). Caller holds
+// CompositorLock (or runs single-threaded at boot).
+void OpenDropPathLocked(const char* path)
+{
+    u32 i = 0;
+    for (; path[i] != '\0' && i + 1 < kDropPathCap; ++i)
+        g_state.drop_path[i] = path[i];
+    g_state.drop_path[i] = '\0';
+    g_state.needs_decode = true;
+    ZoomReset();
 }
 
 void FreePixels()
@@ -1203,7 +1260,8 @@ bool DecodeCurrent(u32 cw, u32 ch)
     namespace fat = fs::fat32;
     FreePixels();
     StatusSet("");
-    if (g_state.count == 0)
+    const bool by_path = (g_state.drop_path[0] != '\0');
+    if (!by_path && g_state.count == 0)
     {
         StatusSet("(no .BMP/.TGA/.PNG/.JPG files in root)");
         return false;
@@ -1218,7 +1276,7 @@ bool DecodeCurrent(u32 cw, u32 ch)
         StatusSet("(no FAT32 volume)");
         return false;
     }
-    const char* name = g_state.names[g_state.index];
+    const char* name = by_path ? g_state.drop_path : g_state.names[g_state.index];
     fat::DirEntry e;
     if (!fat::Fat32LookupPath(v, name, &e))
     {
@@ -1397,6 +1455,7 @@ void StepIndex(bool forward)
 {
     if (g_state.count == 0)
         return;
+    g_state.drop_path[0] = '\0';
     if (forward)
     {
         g_state.index = (g_state.index + 1) % g_state.count;
@@ -1509,9 +1568,19 @@ void ImageViewInit(WindowHandle handle)
                 return false;
             char names[kMaxFiles][kNameCap];
             const u32 count = StageRootImages(names);
+            // A Files drag from a subdirectory carries the full volume path
+            // ("/SUB/A.BMP"); resolve it (FAT32 I/O, outside the lock) so the
+            // dropped file opens, not a same-named root file.
+            char path[kDropPathCap];
+            const bool path_ok = ResolveDropPath(p.text, path, sizeof(path));
             duetos::drivers::video::CompositorLock();
             CommitRootImages(names, count);
-            const bool selected = SelectByNameLocked(p.text);
+            bool selected = SelectByNameLocked(p.text);
+            if (!selected && path_ok)
+            {
+                OpenDropPathLocked(path);
+                selected = true;
+            }
             if (selected)
             {
                 duetos::drivers::video::WindowRaise(g_state.handle);
@@ -1841,10 +1910,69 @@ void ImageViewSelfTest()
     g_state.index = saved_index;
     g_state.needs_decode = saved_needs_decode;
 
+    // Drop by volume path: a Files drag from a subdirectory sends
+    // "/SUB/NAME.BMP". Plant a real 4x4 BMP in a subdirectory, resolve the
+    // payload, open it and decode it end to end; a root-only resolver
+    // (the pre-fix drop target) cannot open it. SKIPs without FAT32.
+    namespace fat = fs::fat32;
+    const fat::Volume* fv = fat::Fat32Volume(0);
+    if (fv != nullptr)
+    {
+        constexpr const char kDir[] = "IVDROPSB";
+        constexpr const char kFile[] = "IVDROPSB/IVDROP.BMP";
+        constexpr const char kPayload[] = "/IVDROPSB/IVDROP.BMP";
+        fat::Fat32DeleteAtPath(fv, kFile);
+        fat::DirEntry dprobe;
+        if (!fat::Fat32LookupPath(fv, kDir, &dprobe))
+            (void)fat::Fat32MkdirAtPath(fv, kDir);
+        buf[22] = static_cast<u8>(kH); // bottom-up, as parsed above
+        buf[23] = buf[24] = buf[25] = 0;
+        buf[28] = 32;
+        for (u32 k = 0; k < kPixels; ++k)
+            buf[kBmpHeaderBytes + k] = static_cast<u8>(k * 13u + 1u);
+        bool drop_ok = fat::Fat32CreateAtPath(fv, kFile, buf, sizeof(buf)) == static_cast<i64>(sizeof(buf));
+        char resolved[kDropPathCap];
+        drop_ok = drop_ok && ResolveDropPath(kPayload, resolved, sizeof(resolved));
+        char missing[kDropPathCap];
+        drop_ok = drop_ok && !ResolveDropPath("/IVDROPSB/NOPE.BMP", missing, sizeof(missing));
+        if (drop_ok)
+        {
+            u32* const saved_px = g_state.pixels;
+            const u32 sdw = g_state.disp_w;
+            const u32 sdh = g_state.disp_h;
+            const u32 saw = g_state.alloc_w;
+            const u32 sah = g_state.alloc_h;
+            g_state.pixels = nullptr;
+            g_state.disp_w = g_state.disp_h = g_state.alloc_w = g_state.alloc_h = 0;
+            OpenDropPathLocked(resolved);
+            const char* cur = ImageViewCurrentName();
+            bool same = true;
+            for (u32 k = 0; same && (cur[k] != '\0' || kPayload[k] != '\0'); ++k)
+                same = (cur[k] == kPayload[k]);
+            drop_ok = same && DecodeCurrent(64u, 64u) && g_state.disp_w != 0u && g_state.disp_h != 0u;
+            FreePixels();
+            g_state.drop_path[0] = '\0';
+            g_state.pixels = saved_px;
+            g_state.disp_w = sdw;
+            g_state.disp_h = sdh;
+            g_state.alloc_w = saw;
+            g_state.alloc_h = sah;
+            g_state.needs_decode = true;
+        }
+        fat::Fat32DeleteAtPath(fv, kFile);
+        (void)fat::Fat32RmdirAtPath(fv, kDir);
+        if (!drop_ok)
+        {
+            SerialWrite("[image] self-test FAILED (drop by subdirectory path)\n");
+            pass = false;
+        }
+    }
+
     g_self_test_passed = pass;
     if (pass)
     {
-        SerialWrite("[image] self-test OK (BMP + PNG web-decode + JPEG web-decode + aspect-fit math + widget-click)\n");
+        SerialWrite("[image] self-test OK (BMP + PNG web-decode + JPEG web-decode + aspect-fit math + widget-click + "
+                    "drop-path)\n");
         SerialWrite("[imageview-selftest] PASS\n");
     }
     else
@@ -1908,6 +2036,8 @@ void ImageViewMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
 const char* ImageViewCurrentName()
 {
+    if (g_state.drop_path[0] != '\0')
+        return g_state.drop_path;
     if (g_state.count == 0 || g_state.index >= g_state.count)
     {
         return "";

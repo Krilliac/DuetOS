@@ -368,10 +368,16 @@ struct State
 
     // FAT32 subdirectory navigation stack. fat_depth==0 means root.
     // Each frame beyond root records the cluster number of that
-    // directory and its short name for the path header.
-    u32 fat_path_clusters[kMaxDepth];   // cluster for each depth level (0=root cluster)
-    char fat_path_names[kMaxDepth][16]; // directory name at each depth
-    u32 fat_depth;                      // 0 = in root, >0 = in subdir
+    // directory and its full name (a whole DirEntry name, so it is never
+    // truncated) for the path header and for building volume paths.
+    // fat_path_exact[d] is false when frame d's name was reconstructed
+    // (history Forward derives it from a display label) rather than copied
+    // from the directory entry; such a frame cannot name a path and
+    // BuildFat32EntryPath refuses it instead of guessing.
+    u32 fat_path_clusters[kMaxDepth];                                          // cluster per depth (0=root)
+    char fat_path_names[kMaxDepth][sizeof(duetos::fs::fat32::DirEntry::name)]; // directory name per depth
+    bool fat_path_exact[kMaxDepth];                                            // name copied from the entry
+    u32 fat_depth;                                                             // 0 = in root, >0 = in subdir
 
     // Back/Forward history stack. Independent linear buffer; back_pos
     // indexes the current position. Descending a subdir pushes a new
@@ -1022,6 +1028,7 @@ bool Fat32DescendInto(const duetos::fs::fat32::DirEntry& e)
     for (; e.name[ni] != '\0' && ni + 1 < sizeof(g_state.fat_path_names[0]); ++ni)
         g_state.fat_path_names[g_state.fat_depth][ni] = e.name[ni];
     g_state.fat_path_names[g_state.fat_depth][ni] = '\0';
+    g_state.fat_path_exact[g_state.fat_depth] = (e.name[ni] == '\0');
     ++g_state.fat_depth;
     g_state.fat_selection = 0;
     g_state.filter.Clear();
@@ -1102,6 +1109,8 @@ void Fat32HistForward()
         for (u32 i = last_slash; lbl[i] != '\0' && lbl[i] != '/' && ni + 1 < sizeof(g_state.fat_path_names[0]); ++i)
             g_state.fat_path_names[g_state.fat_depth][ni++] = lbl[i];
         g_state.fat_path_names[g_state.fat_depth][ni] = '\0';
+        // Reconstructed from a (bounded) display label, not the entry.
+        g_state.fat_path_exact[g_state.fat_depth] = false;
         ++g_state.fat_depth;
         ++g_state.fat_hist_pos;
     }
@@ -3242,7 +3251,9 @@ bool TrashSelectedFat32()
         duetos::drivers::video::NotifyShowKind("trash: path too long", duetos::drivers::video::NotifyKind::Error);
         return true;
     }
-    const auto rc = duetos::apps::trash::TrashMove(v, src_path);
+    // Pass the listed entry so TrashMove moves only that incarnation:
+    // if the path now resolves to a different file, nothing is touched.
+    const auto rc = duetos::apps::trash::TrashMove(v, src_path, &e);
     if (rc == duetos::apps::trash::MoveResult::Ok)
     {
         duetos::drivers::video::NotifyShow("moved to trash");
@@ -3692,7 +3703,17 @@ bool BuildFat32EntryPath(const char* name, char* out, u32 out_cap)
 {
     const char* dirs[kMaxDepth];
     for (u32 d = 0; d < g_state.fat_depth; ++d)
+    {
+        // A frame whose name is not known exactly could name a sibling
+        // directory; refuse rather than build a plausible wrong path.
+        if (!g_state.fat_path_exact[d])
+        {
+            if (out != nullptr && out_cap > 0)
+                out[0] = '\0';
+            return false;
+        }
         dirs[d] = g_state.fat_path_names[d];
+    }
     return ux::BuildScopedChildPath(dirs, g_state.fat_depth, name, out, out_cap);
 }
 

@@ -72,13 +72,19 @@ bool TrashEnsureDir(const fs::fat32::Volume* v);
 /// leaf name already exists) returns `Collision`. Other failures
 /// (I/O, allocation, no FAT32, source missing, path too long)
 /// collapse to `Failed`, and the source is left in place.
+///
+/// `expect` (optional): the directory entry the caller listed. When
+/// given (with a slot identity), the file `src_path` resolves to must
+/// be that same incarnation (`slot_pos` / `slot_gen`), otherwise the
+/// move is refused with `Failed` and nothing is touched; this stops a
+/// stale or wrongly built path from trashing a different file.
 enum class MoveResult : u8
 {
     Ok = 0,
     Collision = 1,
     Failed = 2,
 };
-MoveResult TrashMove(const fs::fat32::Volume* v, const char* src_path);
+MoveResult TrashMove(const fs::fat32::Volume* v, const char* src_path, const fs::fat32::DirEntry* expect = nullptr);
 
 /// Restore `<root>/TRASH/<name>` back to `<root>/<name>`. Same
 /// streaming pattern as TrashMove. Refuses if a file with the

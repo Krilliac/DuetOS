@@ -137,6 +137,14 @@ void TestBangRecallNeverNamesItself()
     g_history_count = 1;
     Check(HistoryExpand("!!") == nullptr, "planted-bang-refused");
     Check(HistoryRecallInto("!1", out, sizeof(out)) == HistoryRecallResult::NoSuchEntry, "planted-bang1-refused");
+
+    // `!N` with N past u32 must not wrap into range: 4294967297 mod 2^32
+    // is 1, which used to recall the oldest entry.
+    ResetHistory();
+    HistoryPush("uname -a");
+    Check(HistoryExpand("!4294967297") == nullptr, "bangN-u32-wrap-refused");
+    Check(HistoryExpand("!99999999999999999999") == nullptr, "bangN-huge-refused");
+    Check(HistoryExpand("!1") != nullptr && std::strcmp(HistoryExpand("!1"), "uname -a") == 0, "bangN-1-still-ok");
     ResetHistory();
 }
 
