@@ -3,10 +3,14 @@
  * shared reference cores (userland/libs/common/duet_hash.h): RFC 1321 and
  * FIPS 180 known-answer vectors must match, HP_HASHVAL / HP_HASHSIZE /
  * HP_ALGID follow CSP semantics, unsupported ALG_IDs fail NTE_BAD_ALGID,
- * and a destroyed handle never reaches a reused slot. Includes the shipping
- * advapi32.c with DUETOS_ADVAPI32_HOST_TEST mocks. */
+ * and a destroyed handle never reaches a reused slot.
+ * w2a3: concurrent CryptDestroyHash of one handle frees it exactly once and
+ * never frees a slot a third thread re-created; CryptDuplicateHash copies
+ * the running state; a bad provider fails ERROR_INVALID_HANDLE.
+ * Includes the shipping advapi32.c with DUETOS_ADVAPI32_HOST_TEST mocks. */
 #include "w2a_c_check.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 
 typedef unsigned int W2A_DWORD;
@@ -53,7 +57,7 @@ static int kat(unsigned int algid, const char* msg, const char* want_hex)
     const DWORD want_len = (DWORD)(strlen(want_hex) / 2);
     unsigned char got[32];
     DWORD got_len = sizeof(got);
-    if (!CryptGetHashParam(h, ADV_HP_HASHVAL, got, &got_len, 0))
+    if (!CryptGetHashParam(h, DUET_CAPI_HP_HASHVAL, got, &got_len, 0))
         return 0;
     const int ok = got_len == want_len && memcmp(got, want, want_len) == 0;
     return CryptDestroyHash(h) && ok;
@@ -80,36 +84,37 @@ static void test_params_and_state(void)
     W2A_EXPECT(CryptCreateHash(PROV, 0x8004, 0, 0, &h) == 1);
     unsigned char buf[32];
     DWORD len = 0;
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_ALGID, (unsigned char*)0, &len, 0) == 1 && len == 4);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_ALGID, (unsigned char*)0, &len, 0) == 1 && len == 4);
     len = sizeof(buf);
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_ALGID, buf, &len, 0) == 1 && len == 4 && buf[0] == 0x04 && buf[1] == 0x80);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_ALGID, buf, &len, 0) == 1 && len == 4 && buf[0] == 0x04 &&
+               buf[1] == 0x80);
     len = sizeof(buf);
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_HASHSIZE, buf, &len, 0) == 1 && len == 4 && buf[0] == 20);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_HASHSIZE, buf, &len, 0) == 1 && len == 4 && buf[0] == 20);
     len = 2;
     g_w2a_last_error = 0;
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_HASHSIZE, buf, &len, 0) == 0 && len == 4);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_HASHSIZE, buf, &len, 0) == 0 && len == 4);
     W2A_EXPECT(g_w2a_last_error == ERROR_MORE_DATA);
     /* Size query and a short buffer do not finish the hash. */
     len = 0;
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_HASHVAL, (unsigned char*)0, &len, 0) == 1 && len == 20);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_HASHVAL, (unsigned char*)0, &len, 0) == 1 && len == 20);
     len = 19;
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_HASHVAL, buf, &len, 0) == 0 && len == 20);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_HASHVAL, buf, &len, 0) == 0 && len == 20);
     W2A_EXPECT(g_w2a_last_error == ERROR_MORE_DATA);
     W2A_EXPECT(CryptHashData(h, (const unsigned char*)"abc", 3, 0) == 1);
     len = sizeof(buf);
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_HASHVAL, buf, &len, 0) == 1 && len == 20);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_HASHVAL, buf, &len, 0) == 1 && len == 20);
     unsigned char want[20];
     unhex("a9993e364706816aba3e25717850c26c9cd0d89d", want);
     W2A_EXPECT(memcmp(buf, want, 20) == 0);
     /* Finished: same digest again, no more data accepted. */
     unsigned char again[32];
     len = sizeof(again);
-    W2A_EXPECT(CryptGetHashParam(h, ADV_HP_HASHVAL, again, &len, 0) == 1 && memcmp(again, want, 20) == 0);
+    W2A_EXPECT(CryptGetHashParam(h, DUET_CAPI_HP_HASHVAL, again, &len, 0) == 1 && memcmp(again, want, 20) == 0);
     W2A_EXPECT(CryptHashData(h, (const unsigned char*)"x", 1, 0) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_HASH_STATE);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_HASH_STATE);
     len = sizeof(buf);
     W2A_EXPECT(CryptGetHashParam(h, 0x77, buf, &len, 0) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_TYPE);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_TYPE);
     W2A_EXPECT(CryptDestroyHash(h) == 1);
 }
 
@@ -118,17 +123,17 @@ static void test_refusals(void)
     unsigned long long h = 0x1234;
     g_w2a_last_error = 0;
     W2A_EXPECT(CryptCreateHash(PROV, 0x800D /* CALG_SHA_384 */, 0, 0, &h) == 0 && h == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_ALGID);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_ALGID);
     W2A_EXPECT(CryptCreateHash(PROV, 0x8009 /* CALG_HMAC */, 0, 0, &h) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_ALGID);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_ALGID);
     W2A_EXPECT(CryptCreateHash(PROV, 0x6610 /* CALG_AES_256 */, 0, 0, &h) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_ALGID);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_ALGID);
     W2A_EXPECT(CryptCreateHash(0x5555, 0x8003, 0, 0, &h) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_UID);
+    W2A_EXPECT(g_w2a_last_error == ERROR_INVALID_HANDLE);
     W2A_EXPECT(CryptCreateHash(PROV, 0x8003, 0, 1, &h) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_FLAGS);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_FLAGS);
     W2A_EXPECT(CryptCreateHash(PROV, 0x8003, 0x77, 0, &h) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_KEY);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_KEY);
 
     /* Stale handle after destroy + slot reuse. */
     unsigned long long a = 0;
@@ -138,11 +143,11 @@ static void test_refusals(void)
     W2A_EXPECT(CryptCreateHash(PROV, 0x800C, 0, 0, &b) == 1);
     W2A_EXPECT((a & 0xFFFFFFFFULL) == (b & 0xFFFFFFFFULL) && a != b);
     W2A_EXPECT(CryptHashData(a, (const unsigned char*)"x", 1, 0) == 0);
-    W2A_EXPECT(g_w2a_last_error == ADV_NTE_BAD_HASH);
+    W2A_EXPECT(g_w2a_last_error == DUET_CAPI_NTE_BAD_HASH);
     W2A_EXPECT(CryptDestroyHash(a) == 0);
     unsigned char buf[32];
     DWORD len = sizeof(buf);
-    W2A_EXPECT(CryptGetHashParam(b, ADV_HP_HASHVAL, buf, &len, 0) == 1 && len == 32);
+    W2A_EXPECT(CryptGetHashParam(b, DUET_CAPI_HP_HASHVAL, buf, &len, 0) == 1 && len == 32);
     unsigned char want[32];
     unhex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", want);
     W2A_EXPECT(memcmp(buf, want, 32) == 0);
@@ -150,10 +155,113 @@ static void test_refusals(void)
     W2A_EXPECT(CryptDestroyHash(0xA5000001ULL + 99) == 0);
 }
 
+static void test_duplicate(void)
+{
+    unsigned long long a = 0;
+    W2A_EXPECT(CryptCreateHash(PROV, 0x800C, 0, 0, &a) == 1);
+    W2A_EXPECT(CryptHashData(a, (const unsigned char*)"ab", 2, 0) == 1);
+    unsigned long long b = 0;
+    W2A_EXPECT(CryptDuplicateHash(a, (DWORD*)0, 0, &b) == 1 && b != 0 && b != a);
+    /* Both continue independently from the shared prefix "ab". */
+    W2A_EXPECT(CryptHashData(a, (const unsigned char*)"c", 1, 0) == 1);
+    W2A_EXPECT(CryptHashData(b, (const unsigned char*)"cd", 2, 0) == 1);
+    unsigned char da[32], db[32], want[32];
+    DWORD la = sizeof(da), lb = sizeof(db);
+    W2A_EXPECT(CryptGetHashParam(a, DUET_CAPI_HP_HASHVAL, da, &la, 0) == 1);
+    W2A_EXPECT(CryptGetHashParam(b, DUET_CAPI_HP_HASHVAL, db, &lb, 0) == 1);
+    unhex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", want); /* "abc" */
+    W2A_EXPECT(memcmp(da, want, 32) == 0);
+    unhex("88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589", want); /* "abcd" */
+    W2A_EXPECT(memcmp(db, want, 32) == 0);
+    unsigned long long c = 0;
+    DWORD reserved = 0;
+    W2A_EXPECT(CryptDuplicateHash(a, &reserved, 0, &c) == 0 && g_w2a_last_error == ERROR_INVALID_PARAMETER);
+    W2A_EXPECT(CryptDuplicateHash(a, (DWORD*)0, 1, &c) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_FLAGS);
+    W2A_EXPECT(CryptDestroyHash(a) == 1 && CryptDestroyHash(b) == 1);
+    W2A_EXPECT(CryptDuplicateHash(a, (DWORD*)0, 0, &c) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_HASH);
+}
+
+/* Two threads destroy the same handle while a third creates a new object
+ * (which may land in the freed slot). Exactly one destroy may succeed and
+ * the new object must survive. */
+static unsigned long long g_race_handle;
+static volatile int g_race_go;
+static volatile int g_race_ok[2];
+static unsigned long long g_race_new;
+
+static void* race_destroy(void* arg)
+{
+    const int idx = (int)(long)arg;
+    while (!g_race_go)
+    {
+    }
+    g_race_ok[idx] = CryptDestroyHash(g_race_handle);
+    return 0;
+}
+
+static void* race_create(void* arg)
+{
+    (void)arg;
+    while (!g_race_go)
+    {
+    }
+    unsigned long long h = 0;
+    for (int spin = 0; spin < 64 && h == 0; ++spin)
+    {
+        if (!CryptCreateHash(PROV, 0x8003, 0, 0, &h))
+            h = 0;
+    }
+    g_race_new = h;
+    return 0;
+}
+
+static void test_concurrent_destroy(void)
+{
+    int double_free = 0;
+    int lost_new = 0;
+    for (int iter = 0; iter < 4000; ++iter)
+    {
+        /* Fill every other slot so the freed slot is the likely reuse. */
+        unsigned long long fill[DUET_CAPI_SLOTS];
+        unsigned nfill = 0;
+        W2A_EXPECT(CryptCreateHash(PROV, 0x8004, 0, 0, &g_race_handle) == 1);
+        while (nfill < DUET_CAPI_SLOTS - 1 && CryptCreateHash(PROV, 0x8004, 0, 0, &fill[nfill]))
+            ++nfill;
+        g_race_go = 0;
+        g_race_ok[0] = g_race_ok[1] = 0;
+        g_race_new = 0;
+        pthread_t t[3];
+        pthread_create(&t[0], 0, race_destroy, (void*)0L);
+        pthread_create(&t[1], 0, race_destroy, (void*)1L);
+        pthread_create(&t[2], 0, race_create, 0);
+        __sync_synchronize();
+        g_race_go = 1;
+        for (int i = 0; i < 3; ++i)
+            pthread_join(t[i], 0);
+        if (g_race_ok[0] + g_race_ok[1] != 1)
+            ++double_free;
+        if (g_race_new != 0)
+        {
+            DWORD len = 0;
+            if (!CryptGetHashParam(g_race_new, DUET_CAPI_HP_HASHSIZE, (unsigned char*)0, &len, 0))
+                ++lost_new;
+            CryptDestroyHash(g_race_new);
+        }
+        for (unsigned i = 0; i < nfill; ++i)
+            CryptDestroyHash(fill[i]);
+    }
+    if (double_free || lost_new)
+        printf("  double_free=%d lost_new=%d\n", double_free, lost_new);
+    W2A_EXPECT(double_free == 0);
+    W2A_EXPECT(lost_new == 0);
+}
+
 int main(void)
 {
     test_known_answers();
     test_params_and_state();
     test_refusals();
+    test_duplicate();
+    test_concurrent_destroy();
     return w2a_finish("w2a_advapi32_crypthash");
 }

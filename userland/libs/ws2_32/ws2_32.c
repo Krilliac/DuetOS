@@ -27,65 +27,106 @@ typedef unsigned long long USIZE_T;
 
 #define WSA_IO_PENDING 997
 #define WSAEINTR 10004
-#define WSAEBADF 10009
 #define WSAEACCES 10013
 #define WSAEFAULT 10014
 #define WSAEINVAL 10022
 #define WSAEMFILE 10024
 #define WSAEWOULDBLOCK 10035
+#define WSAEINPROGRESS 10036
+#define WSAEALREADY 10037
+#define WSAENOTSOCK 10038
+#define WSAEDESTADDRREQ 10039
 #define WSAEMSGSIZE 10040
+#define WSAEPROTOTYPE 10041
+#define WSAENOPROTOOPT 10042
+#define WSAEPROTONOSUPPORT 10043
+#define WSAESOCKTNOSUPPORT 10044
+#define WSAEOPNOTSUPP 10045
+#define WSAEPFNOSUPPORT 10046
 #define WSAEAFNOSUPPORT 10047
 #define WSAEADDRINUSE 10048
 #define WSAEADDRNOTAVAIL 10049
 #define WSAENETDOWN 10050
 #define WSAENETUNREACH 10051
+#define WSAENETRESET 10052
+#define WSAECONNABORTED 10053
+#define WSAECONNRESET 10054
+#define WSAENOBUFS 10055
+#define WSAEISCONN 10056
 #define WSAENOTCONN 10057
 #define WSAESHUTDOWN 10058
+#define WSAETIMEDOUT 10060
+#define WSAECONNREFUSED 10061
+#define WSAEHOSTDOWN 10064
+#define WSAEHOSTUNREACH 10065
 #define WSAHOST_NOT_FOUND 11001
 
 static int g_wsa_last_error = 0;
 
+/* SYS_SOCKET_OP failure codes (negative Linux errno numbers, as the kernel
+ * socket layer returns them) -> Winsock codes. One row per errno the
+ * kernel's socket paths can produce, plus the rest of the Linux socket
+ * errno family so a new kernel code is not silently folded. */
+typedef struct
+{
+    unsigned char linux_errno;
+    unsigned short wsa;
+} WsaErrnoMap;
+
+static const WsaErrnoMap kWsaErrnoMap[] = {
+    {4, WSAEINTR},            /* EINTR */
+    {9, WSAENOTSOCK},         /* EBADF: the handle is not a live socket of this process */
+    {11, WSAEWOULDBLOCK},     /* EAGAIN / EWOULDBLOCK */
+    {12, WSAENOBUFS},         /* ENOMEM */
+    {13, WSAEACCES},          /* EACCES (capability gate) */
+    {14, WSAEFAULT},          /* EFAULT */
+    {22, WSAEINVAL},          /* EINVAL */
+    {23, WSAEMFILE},          /* ENFILE: socket pool exhausted */
+    {24, WSAEMFILE},          /* EMFILE */
+    {32, WSAESHUTDOWN},       /* EPIPE: send after the connection closed */
+    {34, WSAEFAULT},          /* ERANGE: caller buffer too small (Winsock reports WSAEFAULT) */
+    {38, WSAEOPNOTSUPP},      /* ENOSYS */
+    {39, WSAEDESTADDRREQ},    /* kernel UDP send with no destination (BSD EDESTADDRREQ number) */
+    {88, WSAENOTSOCK},        /* ENOTSOCK: wrong socket type for the operation */
+    {89, WSAEDESTADDRREQ},    /* EDESTADDRREQ */
+    {90, WSAEMSGSIZE},        /* EMSGSIZE */
+    {91, WSAEPROTOTYPE},      /* EPROTOTYPE */
+    {92, WSAENOPROTOOPT},     /* ENOPROTOOPT */
+    {93, WSAEPROTONOSUPPORT}, /* EPROTONOSUPPORT */
+    {94, WSAESOCKTNOSUPPORT}, /* ESOCKTNOSUPPORT */
+    {95, WSAEOPNOTSUPP},      /* EOPNOTSUPP */
+    {96, WSAEPFNOSUPPORT},    /* EPFNOSUPPORT */
+    {97, WSAEAFNOSUPPORT},    /* EAFNOSUPPORT */
+    {98, WSAEADDRINUSE},      /* EADDRINUSE */
+    {99, WSAEADDRNOTAVAIL},   /* EADDRNOTAVAIL */
+    {100, WSAENETDOWN},       /* ENETDOWN */
+    {101, WSAENETUNREACH},    /* ENETUNREACH */
+    {102, WSAENETRESET},      /* ENETRESET */
+    {103, WSAECONNABORTED},   /* ECONNABORTED */
+    {104, WSAECONNRESET},     /* ECONNRESET */
+    {105, WSAENOBUFS},        /* ENOBUFS */
+    {106, WSAEISCONN},        /* EISCONN */
+    {107, WSAENOTCONN},       /* ENOTCONN */
+    {108, WSAESHUTDOWN},      /* ESHUTDOWN */
+    {110, WSAETIMEDOUT},      /* ETIMEDOUT */
+    {111, WSAECONNREFUSED},   /* ECONNREFUSED */
+    {112, WSAEHOSTDOWN},      /* EHOSTDOWN */
+    {113, WSAEHOSTUNREACH},   /* EHOSTUNREACH */
+    {114, WSAEALREADY},       /* EALREADY */
+    {115, WSAEINPROGRESS},    /* EINPROGRESS */
+};
+
+/* e is the negative kernel result. A code with no row (the kernel's
+ * unspecific -1 among them) reports WSAEINVAL. */
 static int wsa_translate_errno(long long e)
 {
-    /* e is negative; abs is the Linux errno. */
-    int v = -(int)e;
-    switch (v)
+    const long long v = -e;
+    for (unsigned i = 0; i < sizeof(kWsaErrnoMap) / sizeof(kWsaErrnoMap[0]); ++i)
     {
-    case 9:
-        return WSAEBADF;
-    case 11:
-        return WSAEWOULDBLOCK;
-    case 13:
-        return WSAEACCES;
-    case 14:
-        return WSAEFAULT;
-    case 22:
-        return WSAEINVAL;
-    case 23:
-        return WSAEMFILE;
-    case 32:
-        return WSAESHUTDOWN;
-    case 88:
-        return WSAEINVAL;
-    case 89:
-        return WSAEADDRNOTAVAIL;
-    case 93:
-        return WSAEAFNOSUPPORT;
-    case 95:
-        return WSAEINVAL;
-    case 97:
-        return WSAEAFNOSUPPORT;
-    case 98:
-        return WSAEADDRINUSE;
-    case 100:
-        return WSAENETDOWN;
-    case 101:
-        return WSAENETUNREACH;
-    case 107:
-        return WSAENOTCONN;
-    default:
-        return WSAEINVAL;
+        if (v == (long long)kWsaErrnoMap[i].linux_errno)
+            return (int)kWsaErrnoMap[i].wsa;
     }
+    return WSAEINVAL;
 }
 
 /* Six-arg syscall trampoline. SYS_SOCKET_OP = 153.

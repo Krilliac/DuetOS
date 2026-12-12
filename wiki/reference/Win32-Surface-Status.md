@@ -1141,13 +1141,19 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   1 MiB; a short fill fails (`NTE_FAIL`) instead of degrading to a
   tick-seeded counter. ntdll `RtlGenRandom` uses the same path.
 - CryptoAPI hashes: `CryptCreateHash`, `CryptHashData`,
-  `CryptGetHashParam`, `CryptDestroyHash` — REAL for `CALG_MD5`,
-  `CALG_SHA1`, `CALG_SHA_256` (the MD5/SHA-1/SHA-256 cores shared with
-  bcrypt in `userland/libs/common/duet_hash.h`; RFC 1321 / FIPS 180
-  vectors). `HP_HASHVAL` (first read fixes the digest, then
-  `CryptHashData` fails `NTE_BAD_HASH_STATE`), `HP_HASHSIZE`, `HP_ALGID`;
-  short buffers fail `ERROR_MORE_DATA`. Any other ALG_ID (incl. keyed
-  MAC/HMAC) fails `NTE_BAD_ALGID`; handles carry a slot generation.
+  `CryptGetHashParam`, `CryptDuplicateHash`, `CryptDestroyHash` — REAL in
+  **both** the 64-bit `advapi32.dll` and the i386 `advapi32_32.dll` for
+  `CALG_MD5`, `CALG_SHA1`, `CALG_SHA_256`: one object core
+  (`userland/libs/common/duet_capi_hash.h`) over the MD5/SHA-1/SHA-256
+  cores shared with bcrypt (`duet_hash.h`; RFC 1321 / FIPS 180 vectors).
+  `HP_HASHVAL` (first read fixes the digest, then `CryptHashData` fails
+  `NTE_BAD_HASH_STATE`), `HP_HASHSIZE`, `HP_ALGID`; short buffers fail
+  `ERROR_MORE_DATA`. Any other ALG_ID (incl. keyed MAC/HMAC) fails
+  `NTE_BAD_ALGID`; a provider other than CryptAcquireContext's handle fails
+  `ERROR_INVALID_HANDLE`. Handles carry a slot generation and destroy is a
+  CAS on (generation, phase), so concurrent destroys free a slot once.
+  `CryptAcquireContextA/W` return the one in-process CSP handle in both
+  bitnesses (the i386 DLL used to fail them).
 
 **STUB / GAP:**
 - LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
@@ -1155,8 +1161,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 - Security: `AccessCheck`, `PrivilegeCheck` always return
   ALLOWED — STUB (kCap* gating in the kernel is the real check)
 - Crypto containers: CryptoAPI keys and signing (`CryptGetUserKey`,
-  `CryptSignHashW`, `CryptSetHashParam`) — not supported; hashes beyond
-  MD5/SHA-1/SHA-256 fail `NTE_BAD_ALGID`
+  `CryptSignHashW`, `CryptSetHashParam`; i386 also `CryptDecrypt`,
+  `CryptExportKey`, `CryptEnumProvidersW`, `CryptGetProvParam`) — STUB,
+  fail with `ERROR_NOT_SUPPORTED`; hashes beyond MD5/SHA-1/SHA-256 fail
+  `NTE_BAD_ALGID`
 - Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
 - WMI client: every Wmi* call — STUB
 - `GetTokenInformation` for **every class except TokenUser** —

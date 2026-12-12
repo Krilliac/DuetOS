@@ -36,11 +36,15 @@ class BrowserSmokeProfileContract(unittest.TestCase):
         self.assertRegex(self.runner, r"(?m)^\s*browser\)\s*$")
         for marker in (
             'pe spawn name="ring3-browser-pe"',
-            "[ring3-browser-pe] PASS",
+            "[ring3-browser-pe] PASS outcome=",
             'pe spawn name="ring3-mini-browser"',
-            "[ring3-mini-browser] PASS",
+            "[ring3-mini-browser] PASS outcome=",
         ):
             self.assertIn(marker, self.runner)
+        # A bare "PASS" marker would accept a PE that prints PASS without
+        # classifying its fetch (data vs network error); never allow it.
+        for bare in ('"[ring3-browser-pe] PASS"', '"[ring3-mini-browser] PASS"'):
+            self.assertNotIn(bare, self.runner)
         self.assertIn("linux browser cancellation-smp", self.runner)
 
     def test_ci_enrolls_browser_at_four_vcpus(self) -> None:

@@ -57,9 +57,16 @@ qemu -kernel … -append "smoke=bringup"           # boots to desktop, runs noth
 `smoke=browser` is the emulator-friendly path for the two browser PEs (they
 otherwise only run on bare metal via the `!emulator` zoo). The focused CI gate
 requires both PE launches and both completion markers, proving the WinInet and
-raw-WinSock API/ABI path. Those applications deliberately treat DNS or egress
-failure as environmental, so this profile does not prove Internet reachability
-or a particular public site's status code. Invoke it locally with
+raw-WinSock API/ABI path. Each completion marker carries its outcome:
+`[ring3-browser-pe] PASS outcome=data|neterr|mixed data=N neterr=M` and
+`[ring3-mini-browser] PASS outcome=data|neterr ...`. `data` means the fetch
+returned an HTTP response (status line, text body, no fabricated placeholder);
+`neterr` means it failed with a network error code (WinInet 12002/12007/12029/
+12030/12031/12152, Winsock DNS 11001-11004 or connect/transfer codes such as
+WSAENETDOWN, WSAETIMEDOUT, WSAECONNREFUSED, WSAECONNRESET). Any other result
+prints `FAIL` and the gate (which requires the `PASS outcome=` form) fails.
+The profile stays green without egress, so it
+does not prove Internet reachability or a particular public site's status code. Invoke it locally with
 `DUETOS_SMOKE_PROFILE=browser tools/qemu/run.sh`.
 
 The CI greps the boot log for `[smoke] profile=… complete` (success)

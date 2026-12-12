@@ -5404,6 +5404,8 @@ if(NOT MSVC)
         advapi32_crypthash
         msvcp140_random_device
         ole32_32_dcom_cid
+        ws2_32_errno
+        advapi32_32_crypthash
     )
         add_executable(test_w2a_${_w2a} test_w2a_${_w2a}.c)
         target_compile_options(
@@ -5411,6 +5413,7 @@ if(NOT MSVC)
             PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
                     -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
         )
+        target_link_libraries(test_w2a_${_w2a} PRIVATE Threads::Threads)
         add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
     endforeach()
 endif()

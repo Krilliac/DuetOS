@@ -41,7 +41,7 @@
  */
 
 #include "../common/duet_security_acl.h"
-#include "../common/duet_hash.h"
+#include "../common/duet_capi_hash.h"
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
@@ -3205,223 +3205,53 @@ __declspec(dllexport) BOOL CryptReleaseContext(unsigned long long h, DWORD flags
     return CryptReleaseContext_real(h, flags);
 }
 
-/* Legacy CryptoAPI hashes: real MD5 (RFC 1321), SHA-1 and SHA-256
- * (FIPS 180-4) from the shared reference cores in duet_hash.h -- the
- * same code bcrypt.dll's CNG hashes run. Any other ALG_ID fails with
- * NTE_BAD_ALGID; no placeholder digest is ever produced.
- *
- * Objects live in a fixed 16-slot table (no heap). A slot is claimed
- * with a CAS on in_use; the handle carries the slot's generation in its
- * high 32 bits, so a destroyed (and possibly reused) slot never answers
- * to a stale handle. One hash object must not be used from two threads
- * at once (same contract as Windows CSP hash objects). */
-#define ADV_CRYPT_PROV_HANDLE 0xC597001ULL /* CryptAcquireContext's CSP handle */
-#define ADV_CALG_MD5 0x8003UL
-#define ADV_CALG_SHA1 0x8004UL
-#define ADV_CALG_SHA_256 0x800CUL
-#define ADV_HP_ALGID 0x0001UL
-#define ADV_HP_HASHVAL 0x0002UL
-#define ADV_HP_HASHSIZE 0x0004UL
-#define ADV_CRYPT_USERDATA 0x0001UL
-#define ADV_NTE_BAD_UID 0x80090001UL
-#define ADV_NTE_BAD_HASH 0x80090002UL
-#define ADV_NTE_BAD_KEY 0x80090003UL
-#define ADV_NTE_BAD_ALGID 0x80090008UL
-#define ADV_NTE_BAD_FLAGS 0x80090009UL
-#define ADV_NTE_BAD_TYPE 0x8009000AUL
-#define ADV_NTE_BAD_HASH_STATE 0x8009000CUL
-#define ADV_NTE_NO_MEMORY 0x8009000EUL
-#define ADV_HASH_SLOTS 16u
-#define ADV_HASH_HANDLE_BASE 0xA5000001ULL
-
-typedef struct
+/* Legacy CryptoAPI hashes: MD5 / SHA-1 / SHA-256 objects from the core
+ * shared with advapi32_32.dll (common/duet_capi_hash.h). The exports only
+ * validate the provider and turn a core error into SetLastError + FALSE. */
+static BOOL adv_capi_result(unsigned int err)
 {
-    volatile int in_use;
-    volatile unsigned int gen;
-    DWORD alg_id;
-    DWORD hash_len;
-    int finished; /* HP_HASHVAL was read: the digest is fixed */
-    unsigned char digest[32];
-    union
-    {
-        Md5 md5;
-        Sha1 sha1;
-        Sha256 sha256;
-    } u;
-} AdvHashState;
-
-static AdvHashState g_adv_hashes[ADV_HASH_SLOTS];
-
-static BOOL adv_hash_fail(DWORD err)
-{
-    adv_set_last_error(err);
+    if (err == 0)
+        return 1;
+    adv_set_last_error((DWORD)err);
     return 0;
-}
-
-static void adv_hash_wipe(void* p, unsigned long n)
-{
-    volatile unsigned char* b = (volatile unsigned char*)p;
-    for (unsigned long i = 0; i < n; ++i)
-        b[i] = 0;
-}
-
-/* Live slot for a handle, or 0 (stale generation, freed or foreign). */
-static AdvHashState* adv_hash_from_handle(unsigned long long h)
-{
-    const unsigned long long low = h & 0xFFFFFFFFULL;
-    if (low < ADV_HASH_HANDLE_BASE || low >= ADV_HASH_HANDLE_BASE + ADV_HASH_SLOTS)
-        return 0;
-    AdvHashState* st = &g_adv_hashes[low - ADV_HASH_HANDLE_BASE];
-    if (!st->in_use || st->gen != (unsigned int)(h >> 32))
-        return 0;
-    return st;
 }
 
 __declspec(dllexport) BOOL CryptCreateHash(unsigned long long hProv, DWORD algid, unsigned long long hKey,
                                            DWORD dwFlags, unsigned long long* phHash)
 {
-    if (!phHash)
-        return adv_hash_fail(ERROR_INVALID_PARAMETER);
-    *phHash = 0;
-    if (hProv != ADV_CRYPT_PROV_HANDLE)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_UID);
-    if (dwFlags != 0)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_FLAGS);
-    DWORD len = 0;
-    if (algid == ADV_CALG_MD5)
-        len = 16;
-    else if (algid == ADV_CALG_SHA1)
-        len = 20;
-    else if (algid == ADV_CALG_SHA_256)
-        len = 32;
-    else
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_ALGID); /* includes keyed MAC/HMAC ALG_IDs */
-    if (hKey != 0)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_KEY); /* MD5/SHA take no key */
-    for (unsigned int i = 0; i < ADV_HASH_SLOTS; ++i)
-    {
-        AdvHashState* st = &g_adv_hashes[i];
-        if (!__sync_bool_compare_and_swap(&st->in_use, 0, 1))
-            continue;
-        st->alg_id = algid;
-        st->hash_len = len;
-        st->finished = 0;
-        if (algid == ADV_CALG_MD5)
-            Md5Init(&st->u.md5);
-        else if (algid == ADV_CALG_SHA1)
-            Sha1Init(&st->u.sha1);
-        else
-            Sha256Init(&st->u.sha256);
-        *phHash = ((unsigned long long)st->gen << 32) | (ADV_HASH_HANDLE_BASE + i);
-        return 1;
-    }
-    return adv_hash_fail((DWORD)ADV_NTE_NO_MEMORY);
+    if (phHash)
+        *phHash = 0;
+    if (phHash && hProv != DUET_CAPI_PROV_HANDLE)
+        return adv_capi_result(DUET_CAPI_ERROR_INVALID_HANDLE); /* documented CryptCreateHash error */
+    return adv_capi_result(duet_capi_create((unsigned int)algid, hKey, (unsigned int)dwFlags, phHash));
+}
+
+__declspec(dllexport) BOOL CryptDuplicateHash(unsigned long long hHash, DWORD* pdwReserved, DWORD dwFlags,
+                                              unsigned long long* phHash)
+{
+    return adv_capi_result(duet_capi_duplicate(hHash, pdwReserved != 0, (unsigned int)dwFlags, phHash));
 }
 
 __declspec(dllexport) BOOL CryptHashData(unsigned long long hHash, const unsigned char* pbData, DWORD dwDataLen,
                                          DWORD dwFlags)
 {
-    AdvHashState* st = adv_hash_from_handle(hHash);
-    if (!st)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_HASH);
-    if ((dwFlags & ~ADV_CRYPT_USERDATA) != 0)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_FLAGS);
-    if (st->finished)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_HASH_STATE);
-    if (dwDataLen != 0 && !pbData)
-        return adv_hash_fail(ERROR_INVALID_PARAMETER);
-    if (st->alg_id == ADV_CALG_MD5)
-        Md5Update(&st->u.md5, pbData, (unsigned int)dwDataLen);
-    else if (st->alg_id == ADV_CALG_SHA1)
-        Sha1Update(&st->u.sha1, pbData, (unsigned int)dwDataLen);
-    else
-        Sha256Update(&st->u.sha256, pbData, (unsigned int)dwDataLen);
-    return 1;
-}
-
-/* DWORD-valued HP_* parameter: size query with pbData NULL, ERROR_MORE_DATA
- * (with the needed size) for a short buffer. */
-static BOOL adv_hash_put_dword(DWORD v, unsigned char* pbData, DWORD* pdwDataLen)
-{
-    if (!pbData)
-    {
-        *pdwDataLen = 4u;
-        return 1;
-    }
-    if (*pdwDataLen < 4u)
-    {
-        *pdwDataLen = 4u;
-        return adv_hash_fail(ERROR_MORE_DATA);
-    }
-    pbData[0] = (unsigned char)(v & 0xFFu);
-    pbData[1] = (unsigned char)((v >> 8) & 0xFFu);
-    pbData[2] = (unsigned char)((v >> 16) & 0xFFu);
-    pbData[3] = (unsigned char)((v >> 24) & 0xFFu);
-    *pdwDataLen = 4u;
-    return 1;
+    return adv_capi_result(duet_capi_hash_data(hHash, pbData, (unsigned int)dwDataLen, (unsigned int)dwFlags));
 }
 
 __declspec(dllexport) BOOL CryptGetHashParam(unsigned long long hHash, DWORD dwParam, unsigned char* pbData,
                                              DWORD* pdwDataLen, DWORD dwFlags)
 {
-    AdvHashState* st = adv_hash_from_handle(hHash);
-    if (!st)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_HASH);
     if (!pdwDataLen)
-        return adv_hash_fail(ERROR_INVALID_PARAMETER);
-    if (dwFlags != 0)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_FLAGS);
-    if (dwParam == ADV_HP_ALGID)
-        return adv_hash_put_dword(st->alg_id, pbData, pdwDataLen);
-    if (dwParam == ADV_HP_HASHSIZE)
-        return adv_hash_put_dword(st->hash_len, pbData, pdwDataLen);
-    if (dwParam != ADV_HP_HASHVAL)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_TYPE);
-
-    const DWORD n = st->hash_len;
-    if (!pbData)
-    {
-        *pdwDataLen = n; /* size query does not finish the hash */
-        return 1;
-    }
-    if (*pdwDataLen < n)
-    {
-        *pdwDataLen = n;
-        return adv_hash_fail(ERROR_MORE_DATA);
-    }
-    /* First read fixes the digest; later reads return the same value and
-     * CryptHashData then fails with NTE_BAD_HASH_STATE (CSP semantics). */
-    if (!st->finished)
-    {
-        if (st->alg_id == ADV_CALG_MD5)
-            Md5Final(&st->u.md5, st->digest);
-        else if (st->alg_id == ADV_CALG_SHA1)
-            Sha1Final(&st->u.sha1, st->digest);
-        else
-            Sha256Final(&st->u.sha256, st->digest);
-        adv_hash_wipe(&st->u, sizeof(st->u));
-        st->finished = 1;
-    }
-    for (DWORD i = 0; i < n; ++i)
-        pbData[i] = st->digest[i];
-    *pdwDataLen = n;
-    return 1;
+        return adv_capi_result(duet_capi_get_param(hHash, (unsigned int)dwParam, pbData, 0, (unsigned int)dwFlags));
+    unsigned int len = (unsigned int)*pdwDataLen;
+    const unsigned int err = duet_capi_get_param(hHash, (unsigned int)dwParam, pbData, &len, (unsigned int)dwFlags);
+    *pdwDataLen = len;
+    return adv_capi_result(err);
 }
 
 __declspec(dllexport) BOOL CryptDestroyHash(unsigned long long hHash)
 {
-    AdvHashState* st = adv_hash_from_handle(hHash);
-    if (!st)
-        return adv_hash_fail((DWORD)ADV_NTE_BAD_HASH);
-    adv_hash_wipe(&st->u, sizeof(st->u));
-    adv_hash_wipe(st->digest, sizeof(st->digest));
-    st->finished = 0;
-    st->alg_id = 0;
-    st->hash_len = 0;
-    st->gen = st->gen + 1u;
-    __sync_synchronize();
-    st->in_use = 0;
-    return 1;
+    return adv_capi_result(duet_capi_destroy(hHash));
 }
 
 __declspec(dllexport) BOOL GetCurrentHwProfileA(void* lpHwProfileInfo)

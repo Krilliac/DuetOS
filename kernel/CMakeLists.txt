@@ -1432,7 +1432,10 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
     elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     elseif("${name}" STREQUAL "advapi32")
-        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     elseif("${name}" STREQUAL "ole32")
         # ole32_32's DCOM client compiles the rpcrt4_32 NDR / connection /
         # socket headers into its own TU.
@@ -1564,6 +1567,8 @@ duetos_embed_blob(generated_advapi32_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/advapi32/advapi32.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h"
     COMMENT "Compiling + embedding advapi32.dll (Reg* / token / ACL-SDDL / ETW / GetUserName / RtlGenRandom)")
 
 duetos_embed_blob(generated_ucrtbase_dll.h
@@ -1622,6 +1627,9 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
+    elseif("${name}" STREQUAL "bcrypt")
+        # MD5 / SHA-1 / SHA-256 cores shared with advapi32.dll.
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_hash.h")
     endif()
     add_custom_command(
         OUTPUT "${_header}"
