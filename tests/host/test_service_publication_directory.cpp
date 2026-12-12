@@ -487,14 +487,21 @@ int main()
         EXPECT_EQ(joined.lifecycle_status, ServiceLifecycleStatus::Ok);
         EXPECT_EQ(joined.directory_status, ServiceDirectoryStatus::Ok);
 
-        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::Serving),
-                  ServiceLifecycleStatus::ReadinessRejected);
         EXPECT_EQ(
-            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::InstanceEnded),
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::Serving, 52),
             ServiceLifecycleStatus::ReadinessRejected);
         EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
-                                                    ServiceReadinessReason::IngressUnavailable),
+                                                    ServiceReadinessReason::InstanceEnded, 52),
+                  ServiceLifecycleStatus::ReadinessRejected);
+        // A timestamp older than the publication is refused without mutation.
+        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
+                                                    ServiceReadinessReason::IngressUnavailable, 50),
+                  ServiceLifecycleStatus::InvalidTimestamp);
+        EXPECT_TRUE(InspectLifecycle(fixture).readiness.readiness == ServiceReadiness::NotReady);
+        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
+                                                    ServiceReadinessReason::IngressUnavailable, 52),
                   ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).last_transition_ns, 52ULL);
         ServiceLifecycleSnapshot lifecycle = InspectLifecycle(fixture);
         EXPECT_EQ(lifecycle.phase, ServiceTransitionPhase::Running);
         EXPECT_EQ(lifecycle.readiness.readiness, ServiceReadiness::Dormant);
@@ -529,15 +536,19 @@ int main()
 
         // Same reason is an exact replay; a new Dormant reason replaces the old.
         EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance,
-                                                    ServiceReadinessReason::IngressUnavailable),
+                                                    ServiceReadinessReason::IngressUnavailable, 53),
                   ServiceLifecycleStatus::Ok);
-        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::NoDevice),
-                  ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).last_transition_ns, 52ULL); // a replay does not restamp
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::NoDevice, 53),
+            ServiceLifecycleStatus::Ok);
+        EXPECT_EQ(InspectLifecycle(fixture).last_transition_ns, 53ULL);
         EXPECT_EQ(InspectLifecycle(fixture).readiness.reason, ServiceReadinessReason::NoDevice);
         ServiceLifecycleInstanceToken stale_instance = joined.instance;
         ++stale_instance.process.pid;
-        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, stale_instance, ServiceReadinessReason::OnDemand),
-                  ServiceLifecycleStatus::TransitionRejected);
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, stale_instance, ServiceReadinessReason::OnDemand, 53),
+            ServiceLifecycleStatus::TransitionRejected);
         EXPECT_EQ(InspectLifecycle(fixture).readiness.reason, ServiceReadinessReason::NoDevice);
 
         // Dormant -> Ready once it really serves; only now is Connect admitted.
@@ -559,8 +570,9 @@ int main()
                   ServiceLifecycleStatus::Ok);
 
         // Ready -> Dormant is refused: Connect admission was already granted.
-        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::OnDemand),
-                  ServiceLifecycleStatus::ReadinessRejected);
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::OnDemand, 54),
+            ServiceLifecycleStatus::ReadinessRejected);
         EXPECT_TRUE(InspectLifecycle(fixture).readiness == kServiceReadinessServing);
 
         // Stop and exit retire readiness with an explicit reason.
@@ -573,8 +585,9 @@ int main()
         lifecycle = InspectLifecycle(fixture);
         EXPECT_EQ(lifecycle.readiness.readiness, ServiceReadiness::NotReady);
         EXPECT_EQ(lifecycle.readiness.reason, ServiceReadinessReason::InstanceEnded);
-        EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::OnDemand),
-                  ServiceLifecycleStatus::TransitionRejected);
+        EXPECT_EQ(
+            ServiceLifecycleBrokerMarkDormant(&fixture.broker, joined.instance, ServiceReadinessReason::OnDemand, 55),
+            ServiceLifecycleStatus::TransitionRejected);
         EXPECT_EQ(ServiceLifecycleBrokerObserveExit(&fixture.broker, joined.instance, 56, false),
                   ServiceLifecycleStatus::Ok);
         EXPECT_EQ(InspectLifecycle(fixture).readiness.reason, ServiceReadinessReason::InstanceEnded);

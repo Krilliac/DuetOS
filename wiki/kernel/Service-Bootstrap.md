@@ -287,8 +287,10 @@ A manifest `dependencies` edge is a **start-order** edge. It is satisfied once
 the dependency has started and settled healthy, DORMANT or READY
 (`ServiceReadinessSatisfiesStartOrder`), both in the broker's dependency-gated
 reservation and in the activation pass. A NotReady dependency keeps its
-dependents waiting (up to the 5 s timeout); a failed or itself-blocked
-dependency blocks them at once. Clients are different: directory Connect, the
+dependents waiting (up to the 5 s timeout), and once a dependency has burned
+that timeout the pass marks it stalled, so later dependents sharing it fail at
+once instead of waiting 5 s each; a failed or itself-blocked dependency blocks
+them at once. Clients are different: directory Connect, the
 service-control `ready` flag, the boot report's `ready` count and health checks
 all require READY (`ServiceReadinessAdmitsClients`). A dependent that needs to
 talk to its dependency still goes through Connect and is refused until that
@@ -309,17 +311,34 @@ five with their manifest caps: `serviced`, `execd`, and `displayd` park
 DORMANT, `netd` serves READY, and `registryd` exits. The compatibility manager
 skips `netd` because it is Running under the runtime.
 
-### Compatibility launches never widen caps
+### Compatibility launches never exceed the manifest row
 
 The legacy compatibility manager (`kernel/core/service.cpp`) spawns its
 programs with the trusted profile. For a name the authenticated manifest also
-governs (today `netd`) it now launches with legacy caps AND that row's
-`requested_capability_ceiling`, for both the live caps and the grant ceiling
-(`kernel/core/service_compat_caps.h`). If the manifest cannot be read (runtime
-not open, authority bind failed) the name cannot be proven ungoverned, so the
-launch is refused with a WARN. Before this, whenever the runtime had not
-started `netd` (blocked, failed, or runtime down; this predates DP-23), the
-manager relaunched it with every cap.
+governs (today `netd`) it now builds the whole launch from that row
+(`kernel/core/service_compat_caps.h`):
+
+- caps and the grant ceiling: legacy caps AND `requested_capability_ceiling`;
+- frame and tick budgets: the smaller of the legacy budget and the row's;
+- resource domain: bounded by the row's Section objects/pages, exactly as the
+  runtime builds it (`ResourceDomainCreateBoundedAuthenticatedService`);
+- namespace root: only the `authenticated-service` profile is accepted, and the
+  runtime maps it to the trusted root (`ProductionTrustedRoot`), so the
+  compatibility launch uses the same root; any other profile is refused, as the
+  runtime refuses it;
+- image: the bytes about to be loaded must hash (SHA-256) to the row's
+  `executable_content_hash`, or the launch is refused with a WARN.
+
+Which manifest decides membership: the bound runtime's. If the runtime is not
+bound, the manifest compiled into the kernel image (decoded once in
+`ServiceBootstrapLiveInitializeV1`) decides instead. A manifest service is then
+refused with a WARN (there is no runtime authority to launch it under), while a
+legacy-only program with no manifest row keeps its existing launch policy, with
+a WARN that the runtime is unbound. That is not a widening: it never had a
+manifest row to widen past. Only when neither manifest is readable is every
+compatibility launch refused. Before this, whenever the runtime had not started
+`netd` (blocked, failed, or runtime down; this predates DP-23), the manager
+relaunched it with every cap and the trusted budgets.
 
 The pass ends with a boot report, one klog line per service plus a summary
 (`kernel/core/service_boot_report.h`). Before reporting it waits (bounded,

@@ -4,34 +4,48 @@
 #include "util/types.h"
 
 /*
- * Compatibility-manager launch caps (DP-23 least-privilege follow-up).
+ * Compatibility-manager launch policy (DP-23 least-privilege follow-up).
  *
  * WHAT
  *   The legacy compatibility manager (core/service.cpp) spawns its programs
  *   with the trusted profile.  Some of its names (netd) are also rows of the
- *   authenticated service manifest.  A service must never run with more caps
- *   than its manifest row grants, on any path, so before a compatibility
- *   spawn the manager classifies the name against the manifest and resolves
- *   the caps it may launch with:
+ *   authenticated service manifest.  A service must never run with more
+ *   authority than its manifest row grants, on any path, so before a
+ *   compatibility spawn the manager classifies the name and resolves the
+ *   whole launch policy:
  *
- *     NotGoverned  - the manifest is readable and has no row of that name:
- *                    a legacy-only program; the legacy profile is unchanged.
- *     Governed     - the manifest has the row: launch caps (and the grant
- *                    ceiling) are legacy profile AND row ceiling, so never
- *                    wider than the row.
- *     Unavailable  - the manifest cannot be read (runtime not open, bind
- *                    failed): the name cannot be proven ungoverned, so the
- *                    launch is refused (fail closed; the caller WARNs).
+ *     Governed                  - the runtime's manifest has the row: caps and
+ *                                 grant ceiling = legacy AND row ceiling;
+ *                                 frame/tick budgets = min(legacy, row);
+ *                                 Section ceilings = the row's; the image
+ *                                 must hash to the row's content hash.  Only
+ *                                 the authenticated-service resource profile
+ *                                 is accepted, which the authenticated runtime
+ *                                 maps to the trusted namespace root
+ *                                 (ProductionTrustedRoot); any other profile
+ *                                 is refused, as the runtime refuses it.
+ *     NotGoverned               - the runtime's manifest has no such row: a
+ *                                 legacy-only program; its policy is unchanged
+ *                                 (it never had a manifest to widen past).
+ *     GovernedRuntimeUnbound    - the runtime is not bound, but the manifest
+ *                                 compiled into the image has the row: refused
+ *                                 (no runtime authority to launch it under).
+ *     NotGovernedRuntimeUnbound - the runtime is not bound and the image
+ *                                 manifest has no such row: legacy policy, and
+ *                                 the caller WARNs that the runtime is unbound.
+ *     Unavailable               - neither manifest is readable, or a row is
+ *                                 malformed: membership cannot be decided, so
+ *                                 the launch is refused (fail closed).
  *
  * WHY
- *   Before this, a manifest service that the authenticated runtime had not
- *   started (blocked, failed, or runtime down) was relaunched by the
- *   compatibility manager with CapSetTrusted(): netd then held every cap
- *   instead of serial-console + net + net-admin.
+ *   Before this, a manifest service the runtime had not started (blocked,
+ *   failed, or runtime down) was relaunched by the compatibility manager with
+ *   CapSetTrusted() and the trusted budgets.
  *
- * Context: pure helpers over a caller-owned manifest document; no locking,
- * allocation, or logging.  The caller holds whatever keeps the document
- * alive (the runtime's bound authority).  Cap bits are CapSet bits.
+ * Context: pure helpers over caller-owned manifest documents; no locking,
+ * allocation, or logging.  A returned row pointer borrows the document, which
+ * must outlive the result (both kernel documents are static-lifetime).  Cap
+ * bits are CapSet bits.
  */
 
 namespace duetos::core
@@ -41,65 +55,182 @@ enum class ServiceCompatManifestLookup : u8
 {
     NotGoverned = 0,
     Governed = 1,
-    Unavailable = 2,
+    NotGovernedRuntimeUnbound = 2,
+    GovernedRuntimeUnbound = 3,
+    Unavailable = 4,
 };
 
 struct ServiceCompatManifestRow
 {
     ServiceCompatManifestLookup lookup;
-    u64 capability_ceiling; // meaningful only when Governed
+    const ServiceManifestServiceV1* row; // non-null only for Governed / GovernedRuntimeUnbound
+};
+
+/// The legacy manager's own launch profile for a program.
+struct ServiceCompatLegacyProfile
+{
+    u64 capability_bits;
+    u64 frame_budget_pages;
+    u64 tick_budget;
 };
 
 enum class ServiceCompatLaunchDecision : u8
 {
-    LegacyProfile = 0,   // ungoverned legacy program: caps unchanged
-    ManifestClamped = 1, // governed: caps = legacy AND manifest ceiling
-    Refused = 2,         // manifest unreadable: do not launch
+    LegacyProfile = 0,               // ungoverned legacy program: policy unchanged
+    LegacyProfileRuntimeUnbound = 1, // same, but the caller WARNs: runtime unbound
+    ManifestClamped = 2,             // governed: every field within the row
+    Refused = 3,                     // do not launch; `refusal` says why
 };
 
-struct ServiceCompatLaunchCaps
+enum class ServiceCompatRefusal : u8
+{
+    None = 0,
+    ManifestUnavailable = 1,
+    RuntimeUnbound = 2,
+    UnsupportedResourceProfile = 3,
+    InvalidSectionLimits = 4,
+    ImageHashMismatch = 5,
+};
+
+/// Complete launch policy.  For ManifestClamped the caller must use every
+/// field (caps for both live caps and grant ceiling, both budgets, and a
+/// resource domain bounded by the Section fields).  For the legacy decisions
+/// the Section fields are zero and the caller keeps its legacy domain.
+struct ServiceCompatLaunchPolicy
 {
     ServiceCompatLaunchDecision decision;
-    u64 caps; // zero when Refused
+    ServiceCompatRefusal refusal;
+    u64 capability_bits;
+    u64 frame_budget_pages;
+    u64 tick_budget;
+    u32 section_objects;
+    u32 section_pages;
 };
 
-/// Classify `name` (NUL-terminated) against a decoded manifest document.
-/// A null document or name is Unavailable: absence cannot be proven.
-inline ServiceCompatManifestRow ServiceCompatFindManifestRow(const ServiceManifestDocumentV1* document,
-                                                             const char* name)
+constexpr const char* ServiceCompatRefusalName(ServiceCompatRefusal refusal)
 {
-    if (document == nullptr || name == nullptr || document->service_count > kServiceManifestMaximumServices)
-        return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, 0};
-    for (u32 index = 0; index < document->service_count; ++index)
+    switch (refusal)
     {
-        const ServiceManifestServiceV1& row = document->services[index];
+    case ServiceCompatRefusal::None:
+        return "none";
+    case ServiceCompatRefusal::ManifestUnavailable:
+        return "manifest-unavailable";
+    case ServiceCompatRefusal::RuntimeUnbound:
+        return "runtime-unbound";
+    case ServiceCompatRefusal::UnsupportedResourceProfile:
+        return "unsupported-resource-profile";
+    case ServiceCompatRefusal::InvalidSectionLimits:
+        return "invalid-section-limits";
+    case ServiceCompatRefusal::ImageHashMismatch:
+        return "image-hash-mismatch";
+    }
+    return "corrupt";
+}
+
+namespace compat_detail
+{
+
+inline ServiceCompatManifestRow Find(const ServiceManifestDocumentV1& document, const char* name,
+                                     ServiceCompatManifestLookup found, ServiceCompatManifestLookup missing)
+{
+    if (document.service_count > kServiceManifestMaximumServices)
+        return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, nullptr};
+    for (u32 index = 0; index < document.service_count; ++index)
+    {
+        const ServiceManifestServiceV1& row = document.services[index];
         if (row.name_length > kServiceManifestServiceNameCapacity)
-            return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, 0};
+            return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, nullptr};
         u32 length = 0;
         while (length < row.name_length && name[length] != '\0' && static_cast<u8>(name[length]) == row.name[length])
             ++length;
         if (length == row.name_length && name[length] == '\0')
-            return ServiceCompatManifestRow{ServiceCompatManifestLookup::Governed, row.requested_capability_ceiling};
+            return ServiceCompatManifestRow{found, &row};
     }
-    return ServiceCompatManifestRow{ServiceCompatManifestLookup::NotGoverned, 0};
+    return ServiceCompatManifestRow{missing, nullptr};
 }
 
-/// Resolve the caps a compatibility launch may use.  Exhaustive over the
-/// lookup; the Governed result is a subset of the row ceiling by
-/// construction.
-constexpr ServiceCompatLaunchCaps ServiceCompatResolveLaunchCaps(ServiceCompatManifestRow row, u64 legacy_caps)
+constexpr u64 Min(u64 a, u64 b)
 {
-    switch (row.lookup)
+    return a < b ? a : b;
+}
+
+constexpr ServiceCompatLaunchPolicy Refuse(ServiceCompatRefusal refusal)
+{
+    return ServiceCompatLaunchPolicy{ServiceCompatLaunchDecision::Refused, refusal, 0, 0, 0, 0, 0};
+}
+
+constexpr ServiceCompatLaunchPolicy Legacy(ServiceCompatLaunchDecision decision,
+                                           const ServiceCompatLegacyProfile& legacy)
+{
+    return ServiceCompatLaunchPolicy{
+        decision, ServiceCompatRefusal::None, legacy.capability_bits, legacy.frame_budget_pages, legacy.tick_budget, 0,
+        0};
+}
+
+} // namespace compat_detail
+
+/// Classify `name` (NUL-terminated).  `runtime_document` is the bound
+/// runtime's manifest (null when the runtime is not bound); `image_document`
+/// is the manifest compiled into the kernel image (null when it failed to
+/// decode).  The runtime document wins whenever it is present.
+inline ServiceCompatManifestRow ServiceCompatClassify(const ServiceManifestDocumentV1* runtime_document,
+                                                      const ServiceManifestDocumentV1* image_document, const char* name)
+{
+    if (name == nullptr)
+        return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, nullptr};
+    if (runtime_document != nullptr)
+        return compat_detail::Find(*runtime_document, name, ServiceCompatManifestLookup::Governed,
+                                   ServiceCompatManifestLookup::NotGoverned);
+    if (image_document != nullptr)
+        return compat_detail::Find(*image_document, name, ServiceCompatManifestLookup::GovernedRuntimeUnbound,
+                                   ServiceCompatManifestLookup::NotGovernedRuntimeUnbound);
+    return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, nullptr};
+}
+
+/// Resolve the launch policy.  `image_hash` is the SHA-256 of the exact bytes
+/// the caller is about to load.  Exhaustive over the lookup; a
+/// ManifestClamped result is within the row for every field by construction.
+inline ServiceCompatLaunchPolicy ServiceCompatResolveLaunch(const ServiceCompatManifestRow& classified,
+                                                            const ServiceCompatLegacyProfile& legacy,
+                                                            const loader::Hash256& image_hash, u32 section_object_limit,
+                                                            u32 section_page_limit)
+{
+    switch (classified.lookup)
     {
     case ServiceCompatManifestLookup::NotGoverned:
-        return ServiceCompatLaunchCaps{ServiceCompatLaunchDecision::LegacyProfile, legacy_caps};
-    case ServiceCompatManifestLookup::Governed:
-        return ServiceCompatLaunchCaps{ServiceCompatLaunchDecision::ManifestClamped,
-                                       legacy_caps & row.capability_ceiling};
+        return compat_detail::Legacy(ServiceCompatLaunchDecision::LegacyProfile, legacy);
+    case ServiceCompatManifestLookup::NotGovernedRuntimeUnbound:
+        return compat_detail::Legacy(ServiceCompatLaunchDecision::LegacyProfileRuntimeUnbound, legacy);
+    case ServiceCompatManifestLookup::GovernedRuntimeUnbound:
+        return compat_detail::Refuse(ServiceCompatRefusal::RuntimeUnbound);
     case ServiceCompatManifestLookup::Unavailable:
-        return ServiceCompatLaunchCaps{ServiceCompatLaunchDecision::Refused, 0};
+        return compat_detail::Refuse(ServiceCompatRefusal::ManifestUnavailable);
+    case ServiceCompatManifestLookup::Governed:
+        break;
     }
-    return ServiceCompatLaunchCaps{ServiceCompatLaunchDecision::Refused, 0};
+
+    const ServiceManifestServiceV1* row = classified.row;
+    if (classified.lookup != ServiceCompatManifestLookup::Governed || row == nullptr)
+        return compat_detail::Refuse(ServiceCompatRefusal::ManifestUnavailable);
+    if (row->resource_profile != ServiceManifestResourceProfile::AuthenticatedService)
+        return compat_detail::Refuse(ServiceCompatRefusal::UnsupportedResourceProfile);
+    if (row->requested_section_objects == 0 || row->requested_section_objects > section_object_limit ||
+        row->requested_section_pages == 0 || row->requested_section_pages > section_page_limit)
+    {
+        return compat_detail::Refuse(ServiceCompatRefusal::InvalidSectionLimits);
+    }
+    for (u32 index = 0; index < static_cast<u32>(sizeof(image_hash.bytes)); ++index)
+    {
+        if (image_hash.bytes[index] != row->executable_content_hash.bytes[index])
+            return compat_detail::Refuse(ServiceCompatRefusal::ImageHashMismatch);
+    }
+    return ServiceCompatLaunchPolicy{ServiceCompatLaunchDecision::ManifestClamped,
+                                     ServiceCompatRefusal::None,
+                                     legacy.capability_bits & row->requested_capability_ceiling,
+                                     compat_detail::Min(legacy.frame_budget_pages, row->requested_frame_budget_pages),
+                                     compat_detail::Min(legacy.tick_budget, row->requested_tick_budget),
+                                     row->requested_section_objects,
+                                     row->requested_section_pages};
 }
 
 } // namespace duetos::core

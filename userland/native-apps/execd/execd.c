@@ -77,9 +77,9 @@ int main(void)
     /*
      * DP-23: the engine initialized and is healthy, but the endpoint and
      * object-transfer ingress execd needs does not exist yet, so this process
-     * serves nothing. Declare DORMANT, never READY: dependents stay blocked
-     * and Connect stays closed until a real endpoint can serve and MARK_READY
-     * is earned.
+     * serves nothing. Declare DORMANT, never READY:
+     * dependents may start (start order), but Connect is refused until a
+     * real endpoint can serve and MARK_READY is earned.
      */
     (void)duet_service_mark_dormant(DUET_SERVICE_READINESS_REASON_DORMANT_INGRESS_UNAVAILABLE);
 

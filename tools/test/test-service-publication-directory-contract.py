@@ -231,7 +231,7 @@ class ServicePublicationDirectoryContract(unittest.TestCase):
             "ServiceReadinessDeclarePreview",
             "ServiceReadiness::Dormant, reason",
         )
-        # Dormant never touches directory readiness, so Connect stays closed.
+        # Dormant never touches directory readiness, so Connect is refused.
         for forbidden in ("ServiceDirectory", "row->ready", "KLOG", "Sched"):
             self.assertNotIn(forbidden, dormant)
         self.assertIn("ServiceLifecycleBrokerMarkDormant", BROKER_H)

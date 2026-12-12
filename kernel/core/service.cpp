@@ -1,12 +1,15 @@
 #include "core/service.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/sha256.h"
 #include "core/panic.h"
+#include "core/service_compat_caps.h"
 #include "core/service_bootstrap_live.h"
 #include "fs/ramfs.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "proc/process.h"
+#include "proc/resource_domain.h"
 #include "proc/spawn.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -296,6 +299,38 @@ i32 FindByName(const char* name)
     return -1;
 }
 
+// Least privilege for a compatibility launch (service_compat_caps.h): a name
+// the authenticated manifest governs (netd) gets caps, budgets and Section
+// ceilings no wider than its row, and only when the image hashes to the row;
+// a legacy-only program keeps the trusted profile.  Logs the decision; the
+// caller must not spawn on Refused.
+ServiceCompatLaunchPolicy ResolveCompatLaunch(const ServiceDesc& d, const u8* bytes, u64 size)
+{
+    const ServiceCompatManifestRow classified = ServiceBootstrapLiveCompatibilityRowV1(d.name);
+    loader::Hash256 image_hash{};
+    if (classified.lookup == ServiceCompatManifestLookup::Governed && size <= 0xFFFFFFFFULL)
+        duetos::crypto::Sha256Hash(bytes, static_cast<u32>(size), image_hash.bytes);
+    const ServiceCompatLegacyProfile legacy{CapSetTrusted().bits, duetos::mm::kFrameBudgetTrusted, kTickBudgetTrusted};
+    const ServiceCompatLaunchPolicy policy = ServiceCompatResolveLaunch(
+        classified, legacy, image_hash, kAuthenticatedServiceSectionObjectLimit, kAuthenticatedServiceSectionPageLimit);
+    switch (policy.decision)
+    {
+    case ServiceCompatLaunchDecision::LegacyProfile:
+        break;
+    case ServiceCompatLaunchDecision::LegacyProfileRuntimeUnbound:
+        KLOG_WARN_S("svc", "service runtime unbound; legacy-only program keeps its legacy profile", "name", d.name);
+        break;
+    case ServiceCompatLaunchDecision::ManifestClamped:
+        KLOG_INFO_S("svc", "compat launch clamped to the manifest row", "name", d.name);
+        break;
+    case ServiceCompatLaunchDecision::Refused:
+        KLOG_WARN_S("svc", "compat launch of a manifest service refused", "name", d.name);
+        KLOG_WARN_S("svc", "compat launch refusal", "reason", ServiceCompatRefusalName(policy.refusal));
+        break;
+    }
+    return policy;
+}
+
 // Load + spawn one manifest entry. The exact non-wrapping reservation, rather
 // than a user-controlled name/path/capability set, is the authority to create
 // an authenticated service resource domain. Returns the new pid, or 0 on a
@@ -312,26 +347,19 @@ ServiceSpawnResult SpawnService(const StartReservation& reservation)
         return ServiceSpawnResult{kInvalidProcessKey, StartCommitResult::Failed,
                                   false}; // blob not embedded (e.g. cross-toolchain absent at build)
 
-    // Least privilege: a name the authenticated manifest governs (netd) is
-    // clamped to that row's caps on this path too; an unreadable manifest
-    // refuses the launch rather than fall back to the trusted profile.
-    const ServiceCompatLaunchCaps launch = ServiceCompatResolveLaunchCaps(
-        ServiceBootstrapLiveCompatibilityRowV1(d.name), duetos::core::CapSetTrusted().bits);
-    switch (launch.decision)
-    {
-    case ServiceCompatLaunchDecision::LegacyProfile:
-        break;
-    case ServiceCompatLaunchDecision::ManifestClamped:
-        KLOG_INFO_S("svc", "compat launch clamped to manifest caps", "name", d.name);
-        break;
-    case ServiceCompatLaunchDecision::Refused:
-        KLOG_WARN_S("svc", "compat launch refused: manifest row unreadable", "name", d.name);
+    const ServiceCompatLaunchPolicy launch = ResolveCompatLaunch(d, bytes, size);
+    if (launch.decision == ServiceCompatLaunchDecision::Refused)
         return ServiceSpawnResult{kInvalidProcessKey, StartCommitResult::Failed, false};
-    }
-    const CapSet launch_caps{launch.caps};
+    const CapSet launch_caps{launch.capability_bits};
 
+    // A governed launch gets the same Section-bounded domain the runtime would
+    // build from its row; a legacy-only program keeps the profile domain.
     ResourceDomainKey service_domain = kInvalidResourceDomainKey;
-    if (!ResourceDomainCreateAuthenticatedService(&service_domain))
+    const bool domain_created = launch.decision == ServiceCompatLaunchDecision::ManifestClamped
+                                    ? ResourceDomainCreateBoundedAuthenticatedService(
+                                          launch.section_objects, launch.section_pages, &service_domain)
+                                    : ResourceDomainCreateAuthenticatedService(&service_domain);
+    if (!domain_created)
         return ServiceSpawnResult{kInvalidProcessKey, StartCommitResult::Failed, false};
     ServiceSpawnPrepareContext context{reservation, service_domain, kInvalidProcessKey, StartCommitResult::Failed,
                                        false};
@@ -340,13 +368,16 @@ ServiceSpawnResult SpawnService(const StartReservation& reservation)
     if (d.kind == ServiceKind::WinPe)
     {
         pid = duetos::core::SpawnPeFile(d.path, bytes, size, launch_caps, duetos::fs::RamfsTrustedRoot(),
-                                        duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, launch_caps,
-                                        0, nullptr, &PrepareServiceProcess, &context);
+                                        launch.frame_budget_pages, launch.tick_budget, launch_caps, 0, nullptr,
+                                        &PrepareServiceProcess, &context);
     }
     else
     {
+        // Root: the trusted root for both legacy-only programs and governed
+        // rows (authenticated-service is the only profile accepted, and the
+        // runtime maps it to the trusted root via ProductionTrustedRoot).
         pid = duetos::core::SpawnElfFile(d.path, bytes, size, launch_caps, duetos::fs::RamfsTrustedRoot(),
-                                         duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, launch_caps,
+                                         launch.frame_budget_pages, launch.tick_budget, launch_caps,
                                          &PrepareServiceProcess, &context);
     }
 

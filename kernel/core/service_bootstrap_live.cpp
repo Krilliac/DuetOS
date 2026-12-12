@@ -69,6 +69,14 @@ struct ServiceBootReportLinesV1
 };
 constinit ServiceBootReportLinesV1 g_service_boot_report_lines{};
 
+// The manifest compiled into the kernel image, decoded once by the boot task
+// in ServiceBootstrapLiveInitializeV1 before any compatibility launch, then
+// read-only.  It lets a compatibility launch tell a legacy-only program from a
+// manifest service even when the runtime never opened.  Published by a
+// release store of g_image_manifest_decoded.
+constinit ServiceManifestPlanV1 g_image_manifest_plan{};
+constinit u32 g_image_manifest_decoded = 0;
+
 u32 LiveStateLoad()
 {
     return __atomic_load_n(&g_service_bootstrap_live.state, __ATOMIC_ACQUIRE);
@@ -246,6 +254,17 @@ ServiceBootstrapLiveResultV1 ServiceBootstrapLiveInitializeV1()
     result.discard_status = ServiceBootstrapStageStatus::Ok;
     if (!BeginOneShotInitialize())
         return result;
+
+    if (ServiceManifestValidateV1(
+            generated::kBootServicePackageManifestBytes, generated::kBootServicePackageManifestSize,
+            &generated::kBootServicePackageManifestAuthority, &g_image_manifest_plan) == ServiceManifestError::Ok)
+    {
+        __atomic_store_n(&g_image_manifest_decoded, 1u, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        KLOG_WARN("svcboot", "image manifest decode failed; compatibility launches will be refused");
+    }
 
     g_service_bootstrap_live.version = kServiceBootstrapLiveVersion1;
     g_service_bootstrap_live.generated_service_count = ServiceBootstrapGeneratedServiceCountV1();
@@ -590,8 +609,13 @@ u32 ManifestIndexOf(const ServiceManifestDocumentV1& document, u64 service_ident
 // dependencies block at once instead of burning the timeout; only a NotReady
 // (still declaring) or Starting dependency is worth waiting for.  Whether the
 // dependency serves is not checked here: Connect requires Ready.
+//
+// `stalled` (one flag per manifest row, owned by the pass) remembers a
+// dependency that already burned a full timeout without satisfying start
+// order: a later dependent sharing it fails at once instead of waiting
+// another 5 s.  A stalled dependency that has since declared satisfies again.
 ServiceBootBlockReason WaitForDependencies(ServiceLifecycleBroker* lifecycle, u32 service_count, u64 dependency_mask,
-                                           const ServiceBootBlockReason* blocked)
+                                           const ServiceBootBlockReason* blocked, bool* stalled)
 {
     // Bounded monotonic deadline + tick sleep rather than raw SchedYield()
     // spins: on optimized/ThinLTO SMP builds the boot CPU's own runqueue can
@@ -601,9 +625,11 @@ ServiceBootBlockReason WaitForDependencies(ServiceLifecycleBroker* lifecycle, u3
     constexpr u32 kReadyMaxSleeps = 500;
 
     const u64 start_ns = time::MonotonicNs();
+    u64 unsatisfied_mask = 0;
     for (u32 sleeps = 0; sleeps < kReadyMaxSleeps; ++sleeps)
     {
         bool all_ready = true;
+        unsatisfied_mask = 0;
         for (u32 dep = 0; dep < service_count; ++dep)
         {
             if ((dependency_mask & (1ULL << dep)) == 0)
@@ -622,13 +648,21 @@ ServiceBootBlockReason WaitForDependencies(ServiceLifecycleBroker* lifecycle, u3
             case ServiceTransitionPhase::Stopped:
             case ServiceTransitionPhase::Starting:
             case ServiceTransitionPhase::Stopping:
+                if (stalled[dep])
+                    return ServiceBootBlockReason::DependencyTimeout;
                 all_ready = false;
+                unsatisfied_mask |= 1ULL << dep;
                 break;
             case ServiceTransitionPhase::Running:
                 // Start order only: Dormant or Ready satisfies the edge,
                 // NotReady keeps waiting.  Serving is Connect's business.
                 if (!ServiceReadinessSatisfiesStartOrder(dep_inspect.snapshot.readiness.readiness))
+                {
+                    if (stalled[dep])
+                        return ServiceBootBlockReason::DependencyTimeout;
                     all_ready = false;
+                    unsatisfied_mask |= 1ULL << dep;
+                }
                 break;
             }
         }
@@ -639,7 +673,43 @@ ServiceBootBlockReason WaitForDependencies(ServiceLifecycleBroker* lifecycle, u3
             break;
         sched::SchedSleepTicks(1);
     }
+    for (u32 dep = 0; dep < service_count; ++dep)
+    {
+        if ((unsatisfied_mask & (1ULL << dep)) != 0)
+            stalled[dep] = true;
+    }
     return ServiceBootBlockReason::DependencyTimeout;
+}
+
+// Warning text for a dependent the pass did not start.  Exhaustive.
+constexpr const char* ServiceBootNotStartedWarning(ServiceBootBlockReason reason)
+{
+    switch (reason)
+    {
+    case ServiceBootBlockReason::None:
+        return "service started";
+    case ServiceBootBlockReason::DependencyFailed:
+        return "service not started: a dependency failed";
+    case ServiceBootBlockReason::DependencyBlocked:
+        return "service not started: a dependency was itself not started";
+    case ServiceBootBlockReason::DependencyTimeout:
+        return "service not started: a dependency never declared readiness";
+    case ServiceBootBlockReason::ActivationFailed:
+        return "service not started: activation failed";
+    case ServiceBootBlockReason::PassAborted:
+        return "service not started: activation pass aborted";
+    }
+    return "service not started: corrupt block reason";
+}
+
+void WarnServiceNotStarted(const ServiceManifestServiceV1& row, ServiceBootBlockReason reason)
+{
+    // LogWithString writes the value immediately and keeps no pointer to it,
+    // so a stack copy of the (not NUL-terminated) manifest name is safe.
+    char service_name[kServiceManifestServiceNameCapacity + 1] = {};
+    for (u32 index = 0; index < row.name_length && index < kServiceManifestServiceNameCapacity; ++index)
+        service_name[index] = static_cast<char>(row.name[index]);
+    KLOG_WARN_S("svcboot", ServiceBootNotStartedWarning(reason), "name", service_name);
 }
 
 // Before reporting, give every service the pass started a bounded chance to
@@ -648,7 +718,7 @@ ServiceBootBlockReason WaitForDependencies(ServiceLifecycleBroker* lifecycle, u3
 // declares Ready moments later.  Returns false on timeout; the report then
 // shows whatever is still pending, which is the truth at that point.
 bool WaitForStartedServicesToSettle(ServiceLifecycleBroker* lifecycle, u32 service_count,
-                                    const ServiceBootBlockReason* blocked)
+                                    const ServiceBootBlockReason* blocked, const bool* stalled)
 {
     constexpr u64 kSettleTimeoutNs = 5'000'000'000ULL;
     constexpr u32 kSettleMaxSleeps = 500;
@@ -659,7 +729,8 @@ bool WaitForStartedServicesToSettle(ServiceLifecycleBroker* lifecycle, u32 servi
         bool settled = true;
         for (u32 index = 0; index < service_count; ++index)
         {
-            if (blocked[index] != ServiceBootBlockReason::None)
+            // A stalled row already burned a full timeout; do not wait again.
+            if (blocked[index] != ServiceBootBlockReason::None || stalled[index])
                 continue;
             const ServiceLifecycleInspectResult row = ServiceLifecycleBrokerInspectAt(lifecycle, index);
             if (row.status != ServiceLifecycleStatus::Ok)
@@ -759,6 +830,7 @@ void ServiceBootstrapLiveActivateAllV1()
     // Indexed by manifest row (the dependency-mask bit index).  None means
     // the pass started the service; anything else is why it did not.
     ServiceBootBlockReason blocked[kServiceBootstrapLiveServiceCapacityV1] = {};
+    bool stalled[kServiceBootstrapLiveServiceCapacityV1] = {};
     u32 started = 0;
     for (u32 topo_index = 0; topo_index < manifest_plan.topological_count; ++topo_index)
     {
@@ -781,7 +853,7 @@ void ServiceBootstrapLiveActivateAllV1()
         if (inspect.snapshot.dependency_mask != 0)
         {
             const ServiceBootBlockReason wait = WaitForDependencies(authority.lifecycle, stage.service_count,
-                                                                    inspect.snapshot.dependency_mask, blocked);
+                                                                    inspect.snapshot.dependency_mask, blocked, stalled);
             switch (wait)
             {
             case ServiceBootBlockReason::None:
@@ -791,8 +863,7 @@ void ServiceBootstrapLiveActivateAllV1()
             case ServiceBootBlockReason::DependencyTimeout:
             case ServiceBootBlockReason::ActivationFailed:
             case ServiceBootBlockReason::PassAborted:
-                KLOG_WARN_S("svcboot", "service not started: dependency did not start", "reason",
-                            ServiceBootBlockReasonName(wait));
+                WarnServiceNotStarted(manifest_plan.document.services[row_index], wait);
                 blocked[row_index] = wait;
                 continue;
             }
@@ -817,7 +888,7 @@ void ServiceBootstrapLiveActivateAllV1()
         __atomic_fetch_add(&g_service_bootstrap_live.activated_process_count, 1u, __ATOMIC_RELEASE);
     }
 
-    if (!WaitForStartedServicesToSettle(authority.lifecycle, stage.service_count, blocked))
+    if (!WaitForStartedServicesToSettle(authority.lifecycle, stage.service_count, blocked, stalled))
         KLOG_WARN("svcboot", "a started service did not declare readiness before the report");
     EmitBootReport(authority, blocked);
     if (started == manifest_plan.topological_count)
@@ -889,15 +960,18 @@ bool ServiceBootstrapLiveServiceActiveV1(const char* name)
 
 ServiceCompatManifestRow ServiceBootstrapLiveCompatibilityRowV1(const char* name)
 {
+    const ServiceManifestDocumentV1* runtime_document = nullptr;
     ServiceRuntimeV1* runtime = ServiceRuntimeKernelV1();
     ServiceRuntimeActivationAuthorityV1 authority{};
-    if (runtime == nullptr ||
-        ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) != ServiceRuntimeStatusV1::Ok ||
-        authority.stage == nullptr)
+    if (runtime != nullptr &&
+        ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) == ServiceRuntimeStatusV1::Ok &&
+        authority.stage != nullptr)
     {
-        return ServiceCompatManifestRow{ServiceCompatManifestLookup::Unavailable, 0};
+        runtime_document = &authority.stage->package.manifest_plan.document;
     }
-    return ServiceCompatFindManifestRow(&authority.stage->package.manifest_plan.document, name);
+    const ServiceManifestDocumentV1* image_document =
+        __atomic_load_n(&g_image_manifest_decoded, __ATOMIC_ACQUIRE) != 0 ? &g_image_manifest_plan.document : nullptr;
+    return ServiceCompatClassify(runtime_document, image_document, name);
 }
 #endif
 

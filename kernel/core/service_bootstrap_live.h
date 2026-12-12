@@ -171,10 +171,11 @@ bool ServiceBootstrapLiveReportRowAtV1(u32 index, ServiceBootReportRow* out);
 // already activated by ServiceBootstrapLiveActivateAllV1.
 bool ServiceBootstrapLiveServiceActiveV1(const char* name);
 
-// Classify `name` against the authenticated manifest for a compatibility
-// launch (service_compat_caps.h).  Governed carries the row's capability
-// ceiling; Unavailable when the runtime is not open or the authority bind
-// fails, so the caller must refuse the launch.  [any task; read-only]
+// Classify `name` for a compatibility launch (service_compat_caps.h): against
+// the bound runtime's manifest, or, when the runtime is not bound, against the
+// manifest compiled into the kernel image (decoded once by InitializeV1).
+// Governed rows borrow static-lifetime storage.  Unavailable when neither is
+// readable.  [any task, after InitializeV1; read-only]
 ServiceCompatManifestRow ServiceBootstrapLiveCompatibilityRowV1(const char* name);
 
 // [service-control owner, serialized internally]

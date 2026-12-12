@@ -236,7 +236,7 @@ ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLife
 // exact current instance, Dormant-class reason, and no Ready -> Dormant edge.
 ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker* broker,
                                                          ServiceLifecycleInstanceToken instance,
-                                                         ServiceReadinessReason reason)
+                                                         ServiceReadinessReason reason, u64 /*now_ns*/)
 {
     ++g_model.mark_dormant_calls;
     if (broker != Broker() || instance.start.broker_epoch != g_model.broker_epoch ||
@@ -262,6 +262,16 @@ ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker*
 }
 
 } // namespace duetos::core
+
+namespace duetos::time
+{
+// The ingress stamps MARK_DORMANT with the monotonic clock; any nonzero
+// value satisfies the modelled broker.
+u64 MonotonicNs()
+{
+    return 1'000'000ULL;
+}
+} // namespace duetos::time
 
 namespace
 {

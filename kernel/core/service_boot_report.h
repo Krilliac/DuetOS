@@ -11,7 +11,8 @@
  * the readiness state, and what the activation pass decided.  The report
  * keeps "ready" (serving) separate from "dormant" (healthy, intentionally not
  * serving), "pending" (published, not declared yet), and "blocked" (never
- * started because a dependency is not serving).
+ * started because a dependency failed, never declared, or was itself not
+ * started).
  *
  * Line format (one per service, then one summary), stable for log greps:
  *
@@ -30,7 +31,7 @@ enum class ServiceBootOutcome : u8
     Ready = 0,   // Running and serving
     Dormant = 1, // Running, healthy, intentionally not serving
     Pending = 2, // Starting, or Running without a readiness declaration yet
-    Blocked = 3, // never started: a dependency is dormant, failed, or blocked
+    Blocked = 3, // never started: a dependency failed, timed out NotReady, or was blocked
     Stopped = 4, // not started (pass did not reach it) or stop in progress
     Exited = 5,  // started, then exited
     Failed = 6,  // activation, spawn, or generation failure

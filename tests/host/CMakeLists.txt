@@ -5732,8 +5732,8 @@ target_sources(
 # others unless ARCH_CAPABILITIES.RDCL_NO) that gates the KPTI decision.
 add_host_test(dp21_meltdown_detect)
 # dp23 (DP-23 dormant services): readiness state machine, boot-report line
-# format, and the real lifecycle broker parking serviced/execd Dormant while
-# their dependents stay blocked.
+# format, the real lifecycle broker parking serviced/execd Dormant (start order
+# satisfied, Connect refused), and the compat-launch clamp to the manifest row.
 add_host_test(dp23_service_readiness)
 target_compile_definitions(test_dp23_service_readiness PRIVATE DUETOS_HOST_TEST=1)
 target_sources(

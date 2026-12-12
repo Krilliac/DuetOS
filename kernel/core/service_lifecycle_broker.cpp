@@ -818,7 +818,7 @@ ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLife
 
 ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker* broker,
                                                          ServiceLifecycleInstanceToken instance,
-                                                         ServiceReadinessReason reason)
+                                                         ServiceReadinessReason reason, u64 now_ns)
 {
     const ServiceLifecycleStatus ready = ReadyBroker(broker);
     if (ready != ServiceLifecycleStatus::Ok)
@@ -852,6 +852,8 @@ ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker*
     {
         return ServiceLifecycleStatus::TransitionRejected;
     }
+    if (now_ns < row.last_transition_ns)
+        return ServiceLifecycleStatus::InvalidTimestamp;
 
     switch (ServiceReadinessDeclarePreview(row.readiness, reason))
     {
@@ -861,6 +863,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker*
         return ServiceLifecycleStatus::Ok;
     case ServiceReadinessDeclareResult::Applied:
         row.readiness = ServiceReadinessState{ServiceReadiness::Dormant, reason};
+        row.last_transition_ns = now_ns;
         return ServiceLifecycleStatus::Ok;
     }
     return ServiceLifecycleStatus::CorruptState;

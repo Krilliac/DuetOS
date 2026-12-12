@@ -68,8 +68,9 @@ extern "C"
     };
 
     /* Stable public mirror of ServiceReadiness.  READY means serving; DORMANT
-     * means registered and healthy but intentionally not serving, and never
-     * satisfies a dependency or admits a Connect. */
+     * means registered and healthy but intentionally not serving.  A manifest
+     * dependency is a start-order edge: DORMANT or READY satisfies it.  Only
+     * READY admits a Connect or counts as ready. */
     enum duet_service_control_readiness
     {
         DUET_SERVICE_CONTROL_READINESS_NOT_READY = 0,
@@ -178,8 +179,9 @@ extern "C"
      * initialized and healthy but intentionally not serving (no device,
      * on-demand, unmet optional dependency, or its ingress is unavailable).
      * `reason` must be one of the DUET_SERVICE_READINESS_REASON_DORMANT_*
-     * values.  Dependents stay blocked and Connect stays closed.  Returns 0 on
-     * success, -1 on any failure.
+     * values.  Dependents may still start (DORMANT satisfies start order), but
+     * Connect to this service is refused until it declares MARK_READY.
+     * Returns 0 on success, -1 on any failure.
      */
     int duet_service_mark_dormant(uint32_t reason);
 

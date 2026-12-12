@@ -15541,8 +15541,12 @@ _2026-08-13_
   `ready` flag, the boot report's `ready` count, and health checks. The boot report, `svc list`, and
   the service-control result show Dormant separately from Ready. `serviced`, `execd`, and `displayd`
   now declare Dormant (`ingress-unavailable`) instead of Ready. A compatibility-manager launch of a
-  name the manifest governs (`netd`) is clamped to that row's capability ceiling and refused with a
-  WARN when the manifest cannot be read (`kernel/core/service_compat_caps.h`).
+  name the manifest governs (`netd`) never exceeds that row on any field: caps and grant ceiling,
+  frame and tick budgets, Section ceilings, namespace root (by resource profile, as the runtime maps
+  it), and the image must hash to the row (`kernel/core/service_compat_caps.h`). When the runtime is
+  unbound, the manifest compiled into the image decides membership: a manifest service is refused
+  with a WARN, while a legacy-only program (no row) keeps its existing policy with a WARN, because it
+  never had a manifest to widen past. Only an unreadable manifest refuses everything.
 - **Why:** Before this, services that parked without an endpoint called `MARK_READY`, so dependency
   admission, the boot report, and readiness probes all reported "ready" for processes that served
   nothing. A bool cannot say "healthy but not serving", so every consumer conflated the two. Start
@@ -15552,8 +15556,10 @@ _2026-08-13_
   widening that predates DP-23: it happened whenever the runtime had not started `netd`).
 - **Rules out:** Treating Dormant as Ready for clients (Connect, `ready` counts, health); treating
   Dormant as unmet for start order; reinterpreting `dependencies` as "requires serving" (that would
-  be a separate manifest field, a non-goal today); any service path that spawns with more caps than
-  its manifest row grants; dropping autostart for unfinished services (it hides them instead of reporting them);
+  be a separate manifest field, a non-goal today); any service path that spawns with more caps,
+  budget, Section quota or a different root than its manifest row grants; refusing legacy-only
+  programs when the runtime is unbound (they have no row, so refusing them protects nothing);
+  dropping autostart for unfinished services (it hides them instead of reporting them);
   a `Ready -> Dormant` edge (Connect admission was already granted and the directory has no un-ready
   transition); a `default:` arm in any switch over the readiness enums (a new state must be a compile
   error until every consumer handles it).

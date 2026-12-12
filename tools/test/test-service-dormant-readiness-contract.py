@@ -132,24 +132,49 @@ class DormantServiceContract(unittest.TestCase):
         self.assertIn("duet_service_declare(DUET_SERVICE_CONTROL_OP_MARK_READY, 0U)", LIBC)
 
     def test_compat_launch_never_widens_past_the_manifest_row(self) -> None:
+        resolve_fn = COMPAT_MANAGER[COMPAT_MANAGER.index("ServiceCompatLaunchPolicy ResolveCompatLaunch(") :]
+        resolve_fn = resolve_fn[: resolve_fn.index("\n}\n")]
+        self.assertIn("ServiceBootstrapLiveCompatibilityRowV1(d.name)", resolve_fn)
+        self.assertIn("Sha256Hash(bytes", resolve_fn)
+        self.assertIn("kAuthenticatedServiceSectionObjectLimit", resolve_fn)
+        self.assertIn("KLOG_WARN_S", resolve_fn[resolve_fn.index("case ServiceCompatLaunchDecision::Refused:") :])
+        self.assertIn("KLOG_WARN_S", resolve_fn[resolve_fn.index("LegacyProfileRuntimeUnbound:") :])
         spawn = COMPAT_MANAGER[COMPAT_MANAGER.index("ServiceSpawnResult SpawnService(") :]
         spawn = spawn[: spawn.index("\nbool ExecuteStart(")]
-        # The trusted profile is only ever the input to the clamp, never a
-        # direct Spawn*File argument.
-        self.assertEqual(spawn.count("CapSetTrusted()"), 1)
-        resolve = spawn.index("ServiceCompatResolveLaunchCaps(")
-        self.assertIn("ServiceBootstrapLiveCompatibilityRowV1(d.name)", spawn)
-        refused = spawn.index("case ServiceCompatLaunchDecision::Refused:")
-        self.assertIn("return ServiceSpawnResult{", spawn[refused : refused + 240])
-        self.assertIn("KLOG_WARN_S", spawn[refused : refused + 240])
+        # The trusted profile is only ever the input to the policy, never a
+        # direct Spawn*File argument; every budget comes from the policy.
+        self.assertNotIn("CapSetTrusted()", spawn)
+        self.assertNotIn("kFrameBudgetTrusted", spawn)
+        self.assertNotIn("kTickBudgetTrusted", spawn)
+        resolve = spawn.index("ResolveCompatLaunch(d, bytes, size)")
+        refused = spawn.index("launch.decision == ServiceCompatLaunchDecision::Refused")
+        self.assertIn("return ServiceSpawnResult{", spawn[refused : refused + 200])
+        self.assertIn("ResourceDomainCreateBoundedAuthenticatedService(", spawn)
+        self.assertIn("launch.section_objects, launch.section_pages, &service_domain", spawn)
         for spawner in ("SpawnPeFile(", "SpawnElfFile("):
             call = spawn.index(spawner)
             self.assertLess(resolve, call)
-            self.assertEqual(spawn[call : spawn.index(";", call)].count("launch_caps"), 2, spawner)
+            args = spawn[call : spawn.index(";", call)]
+            self.assertEqual(args.count("launch_caps"), 2, spawner)
+            self.assertIn("launch.frame_budget_pages", args)
+            self.assertIn("launch.tick_budget", args)
         self.assertEqual(COMPAT_MANAGER.count("CapSetTrusted()"), 1)
-        clamp = COMPAT_CAPS_H[COMPAT_CAPS_H.index("constexpr ServiceCompatLaunchCaps ServiceCompatResolveLaunchCaps") :]
-        self.assertIn("legacy_caps & row.capability_ceiling", clamp)
+        clamp = COMPAT_CAPS_H[COMPAT_CAPS_H.index("inline ServiceCompatLaunchPolicy ServiceCompatResolveLaunch(") :]
+        for token in ("legacy.capability_bits & row->requested_capability_ceiling",
+                      "Min(legacy.frame_budget_pages, row->requested_frame_budget_pages)",
+                      "Min(legacy.tick_budget, row->requested_tick_budget)",
+                      "ServiceCompatRefusal::ImageHashMismatch",
+                      "ServiceManifestResourceProfile::AuthenticatedService"):
+            self.assertIn(token, clamp)
         self.assertNotIn("default:", clamp)
+
+    def test_stalled_dependency_fails_siblings_fast_and_warn_names_service(self) -> None:
+        wait = LIVE_CPP[LIVE_CPP.index("ServiceBootBlockReason WaitForDependencies(") :]
+        wait = wait[: wait.index("\n}\n")]
+        self.assertIn("bool* stalled", wait)
+        self.assertGreaterEqual(wait.count("if (stalled[dep])"), 2)
+        self.assertIn("stalled[dep] = true;", wait)
+        self.assertIn('KLOG_WARN_S("svcboot", ServiceBootNotStartedWarning(reason), "name", service_name)', LIVE_CPP)
 
     def test_wiki_documents_the_dormant_state(self) -> None:
         page = read("wiki/kernel/Service-Bootstrap.md")

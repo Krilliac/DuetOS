@@ -1,8 +1,9 @@
 // DP-23: dormant services. Covers the pure readiness state machine
 // (core/service_readiness.h), the boot-report outcome mapping and line format
-// (core/service_boot_report.h), and the real lifecycle broker driving the boot
-// services that park without ingress (serviced, execd) to Dormant while their
-// dependents stay blocked.
+// (core/service_boot_report.h), the real lifecycle broker driving the boot
+// services that park without ingress (serviced, execd) to Dormant (which
+// satisfies dependents' start order but never admits clients), and the
+// compatibility-launch clamp to the manifest row (core/service_compat_caps.h).
 
 #include "crypto_host_shims.h"
 #include "host_test_helper.h"
@@ -123,44 +124,98 @@ ServiceManifestDocumentV1 BootDocument(); // defined with the broker helpers bel
 
 // A compatibility-manager launch never runs with more caps than the manifest
 // row grants, and refuses when the manifest cannot be read.
-void TestCompatLaunchNeverWidensCaps()
+void TestCompatLaunchNeverWidensPastTheRow()
 {
     const ServiceManifestDocumentV1 document = BootDocument();
-    const u64 trusted = ~0ULL << 1;
+    const ServiceManifestServiceV1& netd_row = document.services[2];
+    const ServiceCompatLegacyProfile trusted{~0ULL << 1, 1024, 1ULL << 40};
+    const duetos::loader::Hash256 netd_image = netd_row.executable_content_hash;
+    const u32 objects = 4;
+    const u32 pages = 2048;
 
-    const ServiceCompatManifestRow netd = ServiceCompatFindManifestRow(&document, "netd");
+    // Governed: every field within the row.
+    const ServiceCompatManifestRow netd = ServiceCompatClassify(&document, nullptr, "netd");
     EXPECT_EQ(netd.lookup, ServiceCompatManifestLookup::Governed);
-    EXPECT_EQ(netd.capability_ceiling, document.services[2].requested_capability_ceiling);
-    const ServiceCompatLaunchCaps clamped = ServiceCompatResolveLaunchCaps(netd, trusted);
+    EXPECT_TRUE(netd.row == &netd_row);
+    const ServiceCompatLaunchPolicy clamped = ServiceCompatResolveLaunch(netd, trusted, netd_image, objects, pages);
     EXPECT_EQ(clamped.decision, ServiceCompatLaunchDecision::ManifestClamped);
-    EXPECT_EQ(clamped.caps, trusted & document.services[2].requested_capability_ceiling);
-    EXPECT_EQ(clamped.caps & ~document.services[2].requested_capability_ceiling, 0ULL);
-    EXPECT_TRUE(clamped.caps != trusted);
+    EXPECT_EQ(clamped.capability_bits & ~netd_row.requested_capability_ceiling, 0ULL);
+    EXPECT_TRUE(clamped.capability_bits != trusted.capability_bits);
+    EXPECT_TRUE(clamped.frame_budget_pages <= netd_row.requested_frame_budget_pages);
+    EXPECT_TRUE(clamped.frame_budget_pages <= trusted.frame_budget_pages);
+    EXPECT_TRUE(clamped.tick_budget <= netd_row.requested_tick_budget);
+    EXPECT_EQ(clamped.tick_budget, netd_row.requested_tick_budget);
+    EXPECT_EQ(clamped.section_objects, netd_row.requested_section_objects);
+    EXPECT_EQ(clamped.section_pages, netd_row.requested_section_pages);
 
-    // Exhaustive over ceilings/legacy profiles: never a bit outside the row.
+    // Never wider on any field, whatever the legacy profile.
     for (u32 shift = 0; shift < 64; ++shift)
     {
-        const ServiceCompatManifestRow row{ServiceCompatManifestLookup::Governed, 1ULL << shift};
-        const ServiceCompatLaunchCaps caps = ServiceCompatResolveLaunchCaps(row, trusted ^ (1ULL << (63 - shift)));
-        EXPECT_EQ(caps.caps & ~row.capability_ceiling, 0ULL);
+        ServiceManifestDocumentV1 varied = document;
+        varied.services[2].requested_capability_ceiling = 1ULL << shift;
+        varied.services[2].requested_frame_budget_pages = 1ULL << (shift % 20);
+        varied.services[2].requested_tick_budget = 1ULL << (shift % 40);
+        const ServiceCompatLegacyProfile legacy{trusted.capability_bits ^ (1ULL << (63 - shift)),
+                                                1ULL << (19 - shift % 20), 1ULL << (39 - shift % 40)};
+        const ServiceCompatLaunchPolicy policy = ServiceCompatResolveLaunch(
+            ServiceCompatClassify(&varied, nullptr, "netd"), legacy, netd_image, objects, pages);
+        EXPECT_EQ(policy.decision, ServiceCompatLaunchDecision::ManifestClamped);
+        EXPECT_EQ(policy.capability_bits & ~varied.services[2].requested_capability_ceiling, 0ULL);
+        EXPECT_TRUE(policy.frame_budget_pages <= varied.services[2].requested_frame_budget_pages);
+        EXPECT_TRUE(policy.tick_budget <= varied.services[2].requested_tick_budget);
     }
 
-    // Prefixes and supersets of a manifest name are not that row.
-    EXPECT_EQ(ServiceCompatFindManifestRow(&document, "net").lookup, ServiceCompatManifestLookup::NotGoverned);
-    EXPECT_EQ(ServiceCompatFindManifestRow(&document, "netd_probe").lookup, ServiceCompatManifestLookup::NotGoverned);
-    const ServiceCompatLaunchCaps legacy =
-        ServiceCompatResolveLaunchCaps(ServiceCompatFindManifestRow(&document, "usershell"), trusted);
-    EXPECT_EQ(legacy.decision, ServiceCompatLaunchDecision::LegacyProfile);
-    EXPECT_EQ(legacy.caps, trusted);
+    // Fail closed on anything the runtime itself would refuse.
+    duetos::loader::Hash256 tampered = netd_image;
+    tampered.bytes[0] ^= 1;
+    EXPECT_EQ(ServiceCompatResolveLaunch(netd, trusted, tampered, objects, pages).refusal,
+              ServiceCompatRefusal::ImageHashMismatch);
+    ServiceManifestDocumentV1 trusted_profile = document;
+    trusted_profile.services[2].resource_profile = ServiceManifestResourceProfile::Trusted;
+    EXPECT_EQ(ServiceCompatResolveLaunch(ServiceCompatClassify(&trusted_profile, nullptr, "netd"), trusted, netd_image,
+                                         objects, pages)
+                  .refusal,
+              ServiceCompatRefusal::UnsupportedResourceProfile);
+    ServiceManifestDocumentV1 oversized = document;
+    oversized.services[2].requested_section_pages = pages + 1;
+    const ServiceCompatLaunchPolicy oversize_policy = ServiceCompatResolveLaunch(
+        ServiceCompatClassify(&oversized, nullptr, "netd"), trusted, netd_image, objects, pages);
+    EXPECT_EQ(oversize_policy.decision, ServiceCompatLaunchDecision::Refused);
+    EXPECT_EQ(oversize_policy.refusal, ServiceCompatRefusal::InvalidSectionLimits);
+    EXPECT_EQ(oversize_policy.capability_bits, 0ULL);
 
-    // Unreadable manifest: fail closed, zero caps.
-    const ServiceCompatLaunchCaps refused =
-        ServiceCompatResolveLaunchCaps(ServiceCompatFindManifestRow(nullptr, "netd"), trusted);
-    EXPECT_EQ(refused.decision, ServiceCompatLaunchDecision::Refused);
-    EXPECT_EQ(refused.caps, 0ULL);
+    // Legacy-only programs (no row) keep their profile; prefixes and
+    // supersets of a manifest name are not that row.
+    EXPECT_EQ(ServiceCompatClassify(&document, nullptr, "net").lookup, ServiceCompatManifestLookup::NotGoverned);
+    EXPECT_EQ(ServiceCompatClassify(&document, nullptr, "netd_probe").lookup, ServiceCompatManifestLookup::NotGoverned);
+    const ServiceCompatLaunchPolicy legacy =
+        ServiceCompatResolveLaunch(ServiceCompatClassify(&document, nullptr, "usershell"), trusted, {}, objects, pages);
+    EXPECT_EQ(legacy.decision, ServiceCompatLaunchDecision::LegacyProfile);
+    EXPECT_EQ(legacy.capability_bits, trusted.capability_bits);
+    EXPECT_EQ(legacy.frame_budget_pages, trusted.frame_budget_pages);
+
+    // Runtime unbound: the image manifest decides membership.  A manifest
+    // service is refused; a legacy-only program keeps its profile (with a WARN).
+    const ServiceCompatLaunchPolicy unbound_netd = ServiceCompatResolveLaunch(
+        ServiceCompatClassify(nullptr, &document, "netd"), trusted, netd_image, objects, pages);
+    EXPECT_EQ(unbound_netd.decision, ServiceCompatLaunchDecision::Refused);
+    EXPECT_EQ(unbound_netd.refusal, ServiceCompatRefusal::RuntimeUnbound);
+    EXPECT_EQ(unbound_netd.capability_bits, 0ULL);
+    const ServiceCompatLaunchPolicy unbound_shell =
+        ServiceCompatResolveLaunch(ServiceCompatClassify(nullptr, &document, "usershell"), trusted, {}, objects, pages);
+    EXPECT_EQ(unbound_shell.decision, ServiceCompatLaunchDecision::LegacyProfileRuntimeUnbound);
+    EXPECT_EQ(unbound_shell.capability_bits, trusted.capability_bits);
+
+    // Neither manifest readable, or a malformed row: refuse everything.
+    EXPECT_EQ(
+        ServiceCompatResolveLaunch(ServiceCompatClassify(nullptr, nullptr, "usershell"), trusted, {}, objects, pages)
+            .refusal,
+        ServiceCompatRefusal::ManifestUnavailable);
     ServiceManifestDocumentV1 corrupt = document;
     corrupt.services[0].name_length = static_cast<u8>(kServiceManifestServiceNameCapacity + 1);
-    EXPECT_EQ(ServiceCompatFindManifestRow(&corrupt, "netd").lookup, ServiceCompatManifestLookup::Unavailable);
+    EXPECT_EQ(ServiceCompatClassify(&corrupt, nullptr, "netd").lookup, ServiceCompatManifestLookup::Unavailable);
+    for (u32 refusal = 0; refusal <= static_cast<u32>(ServiceCompatRefusal::ImageHashMismatch); ++refusal)
+        EXPECT_TRUE(std::strcmp(ServiceCompatRefusalName(static_cast<ServiceCompatRefusal>(refusal)), "corrupt") != 0);
 }
 
 void TestDeclarationEdges()
@@ -389,7 +444,7 @@ void TestDormantSatisfiesStartOrderButIsNotServing()
     // serviced: published, then declares Dormant because its ingress is absent.
     const ServiceLifecycleInstanceToken serviced = StartAndPublish(broker, 0x100, 1001, 10);
     EXPECT_EQ(Inspect(broker, 0x100).readiness.reason, ServiceReadinessReason::AwaitingDeclaration);
-    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, serviced, ServiceReadinessReason::IngressUnavailable),
+    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, serviced, ServiceReadinessReason::IngressUnavailable, 12),
               ServiceLifecycleStatus::Ok);
     ServiceLifecycleSnapshot row = Inspect(broker, 0x100);
     EXPECT_EQ(row.phase, ServiceTransitionPhase::Running);
@@ -422,7 +477,7 @@ void TestDormantSatisfiesStartOrderButIsNotServing()
     // netd's start order is satisfied too.
     EXPECT_EQ(ServiceLifecycleBrokerReserveStartWithDependencies(&broker, 0x500, 0, 30).status,
               ServiceLifecycleStatus::DependencyNotReady);
-    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, execd, ServiceReadinessReason::IngressUnavailable),
+    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, execd, ServiceReadinessReason::IngressUnavailable, 22),
               ServiceLifecycleStatus::Ok);
     const ServiceLifecycleStartResult netd_start =
         ServiceLifecycleBrokerReserveStartWithDependencies(&broker, 0x500, 0, 40);
@@ -432,9 +487,9 @@ void TestDormantSatisfiesStartOrderButIsNotServing()
     EXPECT_EQ(netd_published.status, ServiceLifecycleStatus::Ok);
 
     // Declarations outside the Dormant class never reach the row.
-    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, execd, ServiceReadinessReason::Serving),
+    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, execd, ServiceReadinessReason::Serving, 42),
               ServiceLifecycleStatus::ReadinessRejected);
-    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, execd, static_cast<ServiceReadinessReason>(0xEE)),
+    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, execd, static_cast<ServiceReadinessReason>(0xEE), 42),
               ServiceLifecycleStatus::ReadinessRejected);
     EXPECT_EQ(Inspect(broker, 0x200).readiness.reason, ServiceReadinessReason::IngressUnavailable);
 
@@ -453,7 +508,7 @@ void TestDormantSatisfiesStartOrderButIsNotServing()
     row = Inspect(broker, 0x100);
     EXPECT_EQ(row.readiness.readiness, ServiceReadiness::NotReady);
     EXPECT_EQ(row.readiness.reason, ServiceReadinessReason::InstanceEnded);
-    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, serviced, ServiceReadinessReason::OnDemand),
+    EXPECT_EQ(ServiceLifecycleBrokerMarkDormant(&broker, serviced, ServiceReadinessReason::OnDemand, 60),
               ServiceLifecycleStatus::TransitionRejected);
 
     // Corrupt readiness bytes fail closed on the next broker operation.
@@ -469,7 +524,7 @@ int main()
 {
     TestReadinessClassesAndCanonicalForm();
     TestStartOrderVersusClientAdmission();
-    TestCompatLaunchNeverWidensCaps();
+    TestCompatLaunchNeverWidensPastTheRow();
     TestDeclarationEdges();
     TestBootReportOutcomesAndLineFormat();
     TestDormantSatisfiesStartOrderButIsNotServing();
