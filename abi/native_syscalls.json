@@ -8569,7 +8569,7 @@
         "mode": "dynamic",
         "capabilities": [],
         "owner": "kernel/syscall/service_control_ingress.cpp",
-        "rationale": "DESCRIBE_SELF and MARK_READY derive the exact current service instance from the kernel ProcessKey. ENUMERATE, ACTIVATE, STOP, RESTAGE, EXIT_DEQUEUE, and EXIT_ACK require the kernel-owned kCapServiceControl effective snapshot; no request field carries or widens capability authority."
+        "rationale": "DESCRIBE_SELF, MARK_READY, and MARK_DORMANT derive the exact current service instance from the kernel ProcessKey. ENUMERATE, ACTIVATE, STOP, RESTAGE, EXIT_DEQUEUE, and EXIT_ACK require the kernel-owned kCapServiceControl effective snapshot; no request field carries or widens capability authority."
       },
       "object_rights": {
         "mode": "none",

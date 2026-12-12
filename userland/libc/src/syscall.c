@@ -276,7 +276,9 @@ long duet_service_control(const duet_service_control_request_v1* request, size_t
     return rv;
 }
 
-int duet_service_mark_ready(void)
+/* DESCRIBE_SELF then one self-declaration (MARK_READY or MARK_DORMANT) that
+ * echoes the kernel-derived identity as stale checks. */
+static int duet_service_declare(uint16_t operation, uint32_t readiness_reason)
 {
     duet_service_control_request_v1 req;
     duet_service_control_result_v1 res;
@@ -294,12 +296,13 @@ int duet_service_mark_ready(void)
     __builtin_memset(&req, 0, sizeof(req));
     req.struct_size = sizeof(req);
     req.version = DUET_SERVICE_CONTROL_ABI_VERSION;
-    req.operation = DUET_SERVICE_CONTROL_OP_MARK_READY;
+    req.operation = operation;
     req.broker_epoch = res.broker_epoch;
     req.service_identity = res.service_identity;
     req.transition_generation = res.transition_generation;
     req.process_identity = res.process_identity;
     req.pid = res.pid;
+    req.readiness_reason = readiness_reason;
     __builtin_memset(&res, 0, sizeof(res));
 
     rc = duet_service_control(&req, sizeof(req), &res, sizeof(res));
@@ -307,6 +310,16 @@ int duet_service_mark_ready(void)
         return -1;
 
     return 0;
+}
+
+int duet_service_mark_ready(void)
+{
+    return duet_service_declare(DUET_SERVICE_CONTROL_OP_MARK_READY, 0U);
+}
+
+int duet_service_mark_dormant(uint32_t reason)
+{
+    return duet_service_declare(DUET_SERVICE_CONTROL_OP_MARK_DORMANT, reason);
 }
 
 /* String helpers — implemented in userland/libc/src/string.S

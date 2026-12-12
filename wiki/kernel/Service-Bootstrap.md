@@ -244,7 +244,105 @@ publication, and endpoint readiness. Process publication is bound via
 readiness is bound via the `MARK_READY` syscall op (a two-step
 DESCRIBE_SELF / MARK_READY handshake) in each service binary's post-init path.
 `ServiceBootstrapLiveActivateAllV1` activates each service in topological
-(manifest) order, polling for dependency readiness between tiers.
+(manifest) order, polling between tiers until each dependency satisfies start
+order (DORMANT or READY; see below).
+
+## Readiness: READY means serving, DORMANT means not (DP-23)
+
+A Running service row carries a readiness state separate from its process
+phase (`kernel/core/service_readiness.h`):
+
+| State | Meaning | Satisfies start order | Admits Connect / counts as ready |
+|---|---|---|---|
+| NotReady | Published but not declared yet, or retired by stop / exit / drain | no | no |
+| DORMANT | Registered and healthy, intentionally not serving | yes | no |
+| READY | Accepting and serving requests | yes | yes |
+
+Every readiness write records a reason code: `none`, `awaiting-declaration`,
+`instance-ended` (NotReady); `serving` (READY); `ingress-unavailable`,
+`no-device`, `on-demand`, `optional-dependency-unmet` (DORMANT). A state
+whose reason does not belong to its class is corrupt and fails the broker's
+canonical check. Every switch over these enums is exhaustive with no
+`default:`, so a new state or reason is a compile error until each consumer
+handles it.
+
+A service declares through the self-service `SYS_SERVICE_CONTROL` handshake:
+`DESCRIBE_SELF` then `MARK_READY` (libc `duet_service_mark_ready`) or
+`MARK_DORMANT` with a dormant-class `readiness_reason`
+(`duet_service_mark_dormant`). `ServiceLifecycleBrokerMarkDormant` touches
+only the lifecycle row: directory readiness stays false, so Connect stays
+closed. NotReady to DORMANT, DORMANT to READY, and a
+DORMANT reason change are allowed; READY to DORMANT is refused
+(`ReadinessRejected`, ABI `REPLAY_REJECTED`) because Connect admission has
+already been granted and the directory has no un-ready edge.
+
+`serviced`, `execd`, and `displayd` initialize their engines and then declare
+DORMANT (`ingress-unavailable`): the endpoint ingress they would serve through
+does not exist yet. `netd` declares READY only after `listen()`. `registryd`
+still exits 73 without declaring anything.
+
+### Start order is not serving
+
+A manifest `dependencies` edge is a **start-order** edge. It is satisfied once
+the dependency has started and settled healthy, DORMANT or READY
+(`ServiceReadinessSatisfiesStartOrder`), both in the broker's dependency-gated
+reservation and in the activation pass. A NotReady dependency keeps its
+dependents waiting (up to the 5 s timeout); a failed or itself-blocked
+dependency blocks them at once. Clients are different: directory Connect, the
+service-control `ready` flag, the boot report's `ready` count and health checks
+all require READY (`ServiceReadinessAdmitsClients`). A dependent that needs to
+talk to its dependency still goes through Connect and is refused until that
+dependency serves.
+
+Why: the edge exists so a service starts after the things it builds on, and a
+DORMANT service has started and is healthy. Treating DORMANT as unmet would
+leave `execd` (and everything behind it) unstarted for as long as `serviced`
+has no ingress, pushing those services onto the compatibility manager. Treating
+it as READY would lie to clients. Keeping two predicates keeps both honest.
+A "requires-serving" edge (start only once the dependency is READY) is a
+non-goal today; if ever needed it would be a separate manifest field, not a
+reinterpretation of `dependencies`.
+
+With the current manifest (`execd` depends on `serviced`; `displayd`,
+`registryd`, and `netd` depend on `execd`) the authenticated runtime starts all
+five with their manifest caps: `serviced`, `execd`, and `displayd` park
+DORMANT, `netd` serves READY, and `registryd` exits. The compatibility manager
+skips `netd` because it is Running under the runtime.
+
+### Compatibility launches never widen caps
+
+The legacy compatibility manager (`kernel/core/service.cpp`) spawns its
+programs with the trusted profile. For a name the authenticated manifest also
+governs (today `netd`) it now launches with legacy caps AND that row's
+`requested_capability_ceiling`, for both the live caps and the grant ceiling
+(`kernel/core/service_compat_caps.h`). If the manifest cannot be read (runtime
+not open, authority bind failed) the name cannot be proven ungoverned, so the
+launch is refused with a WARN. Before this, whenever the runtime had not
+started `netd` (blocked, failed, or runtime down; this predates DP-23), the
+manager relaunched it with every cap.
+
+The pass ends with a boot report, one klog line per service plus a summary
+(`kernel/core/service_boot_report.h`). Before reporting it waits (bounded,
+5 s) for every service it started to declare or exit, so the last service in
+topological order is not reported `pending` a moment before it declares. A
+4-CPU bringup boot shows:
+
+```text
+[I] svcboot : service=serviced state=dormant reason=ingress-unavailable
+[I] svcboot : service=execd state=dormant reason=ingress-unavailable
+[I] svcboot : service=displayd state=dormant reason=ingress-unavailable
+[I] svcboot : service=registryd state=exited reason=instance-ended
+[I] svcboot : service=netd state=ready reason=serving
+[I] svcboot : report services=5 ready=1 dormant=3 pending=0 blocked=0 stopped=0 exited=1 failed=0
+```
+
+Outcomes are `ready`, `dormant`, `pending`, `blocked`, `stopped`, `exited`,
+and `failed`. A dormant service is not a fault: it logs at INFO. A failed
+dependency, a dependency timeout, an activation failure, or a started service
+that never declares before the report logs a WARN. `svc list` prints the same per-service state and reason under
+`BOOT SERVICE` (`ServiceBootstrapLiveReportRowAtV1`), and
+`ServiceBootstrapLiveInspectV1` counts DORMANT rows in `dormant_service_count`,
+never in `published_endpoint_count`.
 
 ## Verification
 
@@ -283,6 +381,22 @@ object compilation, freezes the owner composition, initialization ordering,
 terminal-failure rule, global-observer-last publication, and exact cross-owner
 identity inspection. It does not claim that the owner has run in QEMU.
 
+`test_dp23_service_readiness` covers the readiness state machine, the
+boot-report outcome mapping and exact line format, and the real lifecycle
+broker: a NotReady dependency holds start order, a DORMANT `serviced` lets
+`execd` start and a DORMANT `execd` lets `netd` start, and DORMANT never
+counts as serving. It also proves a compatibility launch never widens caps
+past the manifest row and refuses on an unreadable manifest.
+`test_service_publication_directory` drives a DORMANT row through the real
+directory (dependent start order satisfied, Connect refused), then DORMANT to
+READY, a refused READY to DORMANT, and stop/exit retirement.
+`test_service_control_ingress` covers `MARK_DORMANT` validation, self-service
+authority, and the result's `ready`/`readiness`/`readiness_reason` fields.
+`test-service-dormant-readiness-contract.py` freezes which services declare
+what, the exhaustive switches, the reason-code mirror, the report format, the
+`svc` listing, and that the compatibility manager passes only clamped caps
+to `Spawn*File`.
+
 `test-service-bootstrap-live-contract.py` freezes the fixed-capacity live
 storage, frame-hook ownership, one-shot stage/runtime ordering, failure unwind,
 boot-call placement before the compatibility manager, and explicit zero
@@ -298,6 +412,9 @@ itself evidence that a QEMU boot observed the anchor.
 | `kernel/core/service_bootstrap_activation.{h,cpp}` | One-shot private construction and scheduler-gated publication |
 | `kernel/core/service_bootstrap_live.{h,cpp}` | One-shot live boot staging anchor and fixed runtime lifetime |
 | `kernel/core/service_lifecycle_broker.{h,cpp}` | Atomic dependency admission and exact lifecycle publication |
+| `kernel/core/service_readiness.h` | NotReady / DORMANT / READY readiness, reason codes, declaration rules |
+| `kernel/core/service_boot_report.h` | Boot-report outcomes and stable line format |
+| `kernel/core/service_compat_caps.h` | Compatibility-launch caps clamped to the manifest row |
 | `kernel/core/service_endpoint.{h,cpp}` | Fixed authenticated endpoint ownership, pinning, and shared drain |
 | `kernel/core/service_directory.{h,cpp}` | Failure-atomic connect/accept handle publication and crash revocation |
 | `kernel/core/service_runtime.{h,cpp}` | One-shot static owner and exact cross-component inspection |

@@ -962,10 +962,14 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     RESULT_LOG_AND_DROP(duetos::core::RunPhase(duetos::core::Phase::Userland), "boot", "RunPhase Userland");
 
     // Authority-bound activation: create a Process/Task for each boot
-    // service in topological order, poll for dependency readiness between
-    // tiers, and let each service binary call MARK_READY after init. Runs
-    // before the compatibility manager so services active under the
-    // authority-bound runtime (e.g. netd on :7777) are not double-launched.
+    // service in topological order. Each service declares MARK_READY when it
+    // serves or MARK_DORMANT when it is healthy but not serving (DP-23).
+    // Dependencies are start-order edges: Dormant or Ready satisfies them,
+    // while client Connect still needs Ready. The pass ends with the svcboot
+    // report. Runs before the compatibility manager so a service active under
+    // the authority-bound runtime (netd on :7777) is not double-launched; a
+    // compatibility launch of a manifest service is clamped to its manifest
+    // caps (ServiceBootstrapLiveCompatibilityRowV1).
     duetos::core::ServiceBootstrapLiveActivateAllV1();
 
     // The managed ELF/PE service set is the first user workload admitted

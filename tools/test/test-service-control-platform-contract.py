@@ -80,7 +80,11 @@ class ServiceControlPlatformContract(unittest.TestCase):
         self.assertIn("exit_acknowledge_exact", acknowledge)
         self.assertIn("uint64_t operation_token", PUBLIC)
         self.assertIn("uint64_t event_sequence", PUBLIC)
-        self.assertIn("uint64_t reserved[1]", PUBLIC)
+        # DP-23: the last request word is MARK_DORMANT's self-service readiness
+        # reason; it never reaches the supervisor platform target.
+        self.assertIn("uint64_t readiness_reason", PUBLIC)
+        self.assertNotIn("readiness_reason", INGRESS[INGRESS.index("ServiceControlPlatformTargetV1 PlatformTarget(") :]
+                         .split("\n}\n")[0])
         self.assertIn("RequestProcess(request), request.event_sequence", INGRESS)
         self.assertRegex(
             INGRESS,

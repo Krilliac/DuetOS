@@ -159,6 +159,9 @@ ServiceControlPlatformStatusV1 MapLifecycleStatus(ServiceLifecycleStatus status)
         return ServiceControlPlatformStatusV1::CorruptState;
     case ServiceLifecycleStatus::AlreadyInitialized:
     case ServiceLifecycleStatus::TransitionRejected:
+    // Readiness declarations are self-service ingress operations; the
+    // supervisor platform never issues them, so this is not reachable here.
+    case ServiceLifecycleStatus::ReadinessRejected:
         return ServiceControlPlatformStatusV1::InternalError;
     }
     return ServiceControlPlatformStatusV1::InternalError;

@@ -161,8 +161,14 @@ class ServicePublicationDirectoryContract(unittest.TestCase):
         lifecycle_snapshot = braced_body(BROKER_H, "struct ServiceLifecycleSnapshot")
         directory_row = braced_body(DIRECTORY_H, "struct ServiceDirectoryRow")
         directory_snapshot = braced_body(DIRECTORY_H, "struct ServiceDirectoryEntrySnapshot")
-        for body in (lifecycle_row, lifecycle_snapshot, directory_row, directory_snapshot):
+        # The directory keeps its Connect-admission bit; the lifecycle row
+        # carries the three-way DP-23 readiness (NotReady/Dormant/Ready) plus
+        # its reason instead of a bool that could not express Dormant.
+        for body in (directory_row, directory_snapshot):
             self.assertIn("bool ready", body)
+        for body in (lifecycle_row, lifecycle_snapshot):
+            self.assertIn("ServiceReadinessState readiness", body)
+            self.assertNotIn("bool ready", body)
 
         mark = braced_body(BROKER_CPP, "ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady")
         require_order(
@@ -170,6 +176,7 @@ class ServicePublicationDirectoryContract(unittest.TestCase):
             "sync::SpinLockGuard guard(broker->lock)",
             "ValidateTokenEpoch",
             "ServiceTransitionIsCurrentRunning",
+            "ServiceReadinessDeclarePreview",
             "ServiceDirectoryCommitJointReady",
         )
         directory_mark = braced_body(DIRECTORY_CPP, "ServiceDirectoryStatus ServiceDirectoryCommitJointReady")
@@ -180,7 +187,7 @@ class ServicePublicationDirectoryContract(unittest.TestCase):
             "row->owner == owner",
             "row->state != ServiceDirectoryEntryState::Active",
             "row->ready = true",
-            "*lifecycle_ready = true",
+            "*lifecycle_readiness = kServiceReadinessServing",
         )
         self.assertNotIn("HostFail", directory_mark)
         self.assertNotIn("ServiceEndpoint", directory_mark)
@@ -203,12 +210,32 @@ class ServicePublicationDirectoryContract(unittest.TestCase):
         self.assertIn("no other production caller", DIRECTORY_H)
 
         dependencies = braced_body(BROKER_CPP, "bool DependenciesAreRunningLocked")
-        self.assertIn("!dependency.ready", dependencies)
+        self.assertIn("!ServiceReadinessSatisfiesStartOrder(dependency.readiness.readiness)", dependencies)
         publication = braced_body(
             BROKER_CPP,
             "ServiceLifecycleDirectoryPublicationResult ServiceLifecycleBrokerCommitDirectoryPublication",
         )
-        self.assertLess(publication.index("row.ready = false"), publication.index("ServiceDirectoryPublishRegistration"))
+        self.assertLess(
+            publication.index("row.readiness = kReadinessAwaitingDeclaration"),
+            publication.index("ServiceDirectoryPublishRegistration"),
+        )
+
+    def test_dormant_declaration_is_lifecycle_only_and_never_admits(self) -> None:
+        dormant = braced_body(BROKER_CPP, "ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant")
+        require_order(
+            dormant,
+            "ServiceReadinessReasonClass(reason) != ServiceReadiness::Dormant",
+            "sync::SpinLockGuard guard(broker->lock)",
+            "ValidateTokenEpoch",
+            "ServiceTransitionIsCurrentRunning",
+            "ServiceReadinessDeclarePreview",
+            "ServiceReadiness::Dormant, reason",
+        )
+        # Dormant never touches directory readiness, so Connect stays closed.
+        for forbidden in ("ServiceDirectory", "row->ready", "KLOG", "Sched"):
+            self.assertNotIn(forbidden, dormant)
+        self.assertIn("ServiceLifecycleBrokerMarkDormant", BROKER_H)
+        self.assertIn("ReadinessRejected", BROKER_H)
 
     def test_only_connect_is_gated_while_owner_control_paths_remain_available(self) -> None:
         lookup = braced_body(DIRECTORY_CPP, "ServiceDirectoryLookupResult ServiceDirectoryLookup")
@@ -232,8 +259,11 @@ class ServicePublicationDirectoryContract(unittest.TestCase):
             "ServiceDirectoryStatus::OwnerMismatch",
             "ServiceLifecycleBrokerMarkReady",
             "ServiceDirectoryStatus::QueueEmpty",
-            "EXPECT_TRUE(lifecycle.ready)",
+            "EXPECT_TRUE(lifecycle.readiness == kServiceReadinessServing)",
             "EXPECT_TRUE(directory.snapshot.ready)",
+            "ServiceLifecycleBrokerMarkDormant",
+            "ServiceReadiness::Dormant",
+            "ServiceLifecycleStatus::ReadinessRejected",
             "std::barrier",
             "ServiceLifecycleBrokerRequestStop",
             "lifecycle.phase != ServiceTransitionPhase::Running",

@@ -68,7 +68,8 @@ class ServiceBootstrapActivationContract(unittest.TestCase):
         ]
         self.assertIn("DependenciesAreRunningLocked", shared)
         self.assertIn("DependencyNotReady", shared)
-        self.assertIn("!dependency.ready", BROKER_SOURCE)
+        # DP-23: a dependency edge is start order; Dormant or Ready satisfies it.
+        self.assertIn("!ServiceReadinessSatisfiesStartOrder(dependency.readiness.readiness)", BROKER_SOURCE)
 
     def test_transaction_order_and_exact_publication_gate_are_frozen(self) -> None:
         body = SOURCE[SOURCE.index("ServiceBootstrapActivationResultV1 ActivateWithPlatform") :]

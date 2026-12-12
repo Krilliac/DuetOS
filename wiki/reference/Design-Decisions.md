@@ -15527,3 +15527,41 @@ _2026-08-13_
 - **Revisit when:** The first-boot installer replaces the one-time password, forced password change at
   first login lands, or a real Authenticode verifier (cert chain + trust anchors) lands, which is when
   `authenticode_verified` can start being set.
+
+### DP-23: a separate DORMANT readiness state; READY means serving (2026-12-12)
+
+- **Decision:** A managed service's readiness is three-way, `NotReady` / `Dormant` / `Ready`, carried with
+  a reason code on every lifecycle row (`kernel/core/service_readiness.h`). A service that is registered
+  and healthy but intentionally not serving (no device, on demand, unmet optional dependency, or the
+  ingress it serves through does not exist) declares `MARK_DORMANT`; `MARK_READY` is reserved for a
+  service that accepts and serves requests. A manifest `dependencies` edge is a **start-order** edge:
+  it is satisfied once the dependency has started and settled healthy, `Dormant` or `Ready`
+  (`ServiceReadinessSatisfiesStartOrder`), and not by `NotReady`, failed, or blocked dependencies.
+  Clients need `Ready` (`ServiceReadinessAdmitsClients`): directory Connect, the service-control
+  `ready` flag, the boot report's `ready` count, and health checks. The boot report, `svc list`, and
+  the service-control result show Dormant separately from Ready. `serviced`, `execd`, and `displayd`
+  now declare Dormant (`ingress-unavailable`) instead of Ready. A compatibility-manager launch of a
+  name the manifest governs (`netd`) is clamped to that row's capability ceiling and refused with a
+  WARN when the manifest cannot be read (`kernel/core/service_compat_caps.h`).
+- **Why:** Before this, services that parked without an endpoint called `MARK_READY`, so dependency
+  admission, the boot report, and readiness probes all reported "ready" for processes that served
+  nothing. A bool cannot say "healthy but not serving", so every consumer conflated the two. Start
+  order and serving are different questions: the edge says "start after", and a Dormant dependency
+  has started. Making Dormant unmet left `execd` and everything behind it unstarted, which pushed
+  `netd` onto the compatibility manager, and that manager spawned it with the trusted cap set (a
+  widening that predates DP-23: it happened whenever the runtime had not started `netd`).
+- **Rules out:** Treating Dormant as Ready for clients (Connect, `ready` counts, health); treating
+  Dormant as unmet for start order; reinterpreting `dependencies` as "requires serving" (that would
+  be a separate manifest field, a non-goal today); any service path that spawns with more caps than
+  its manifest row grants; dropping autostart for unfinished services (it hides them instead of reporting them);
+  a `Ready -> Dormant` edge (Connect admission was already granted and the directory has no un-ready
+  transition); a `default:` arm in any switch over the readiness enums (a new state must be a compile
+  error until every consumer handles it).
+- **Consequence:** With the current manifest (`execd` depends on `serviced`; `displayd`, `registryd`, and
+  `netd` depend on `execd`) the authenticated runtime starts all five with their manifest caps:
+  `serviced`, `execd`, and `displayd` report `dormant`, `netd` `ready`, `registryd` `exited`; the
+  compatibility manager skips `netd`.
+- **Revisit when:** The endpoint ingress lands and `serviced` / `execd` can serve (they then earn
+  `MARK_READY`), or the manifest gains optional dependencies (a service whose optional dependency is
+  Dormant would itself declare Dormant with `optional-dependency-unmet`).
+

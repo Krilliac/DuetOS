@@ -49,6 +49,15 @@ bool RangesOverlap(const void* left, u64 left_bytes, const void* right, u64 righ
            right_begin < left_begin + static_cast<uptr>(left_bytes);
 }
 
+// Kernel-owned NotReady reasons. Every readiness write in this file uses one
+// of these or a declaration (MarkReady / MarkDormant), so each transition
+// records why the row is in its readiness state.
+constexpr ServiceReadinessState kReadinessUnpublished{ServiceReadiness::NotReady, ServiceReadinessReason::None};
+constexpr ServiceReadinessState kReadinessAwaitingDeclaration{ServiceReadiness::NotReady,
+                                                              ServiceReadinessReason::AwaitingDeclaration};
+constexpr ServiceReadinessState kReadinessInstanceEnded{ServiceReadiness::NotReady,
+                                                        ServiceReadinessReason::InstanceEnded};
+
 void ClearRow(ServiceLifecycleRow* row)
 {
     *row = ServiceLifecycleRow{};
@@ -205,9 +214,10 @@ bool BrokerRowsAreCanonical(const ServiceLifecycleBroker& broker)
     {
         const ServiceLifecycleRow& row = broker.rows[index];
         if (!ServiceTransitionIsCanonical(row.transition) || row.transition.service_identity <= previous_identity ||
-            !BuilderStateIsCanonical(row) || row.reserved8 != 0 || row.reserved16 != 0 || row.reserved32 != 0 ||
-            (row.dependency_mask & ~valid_mask) != 0 || (row.dependency_mask & (1ULL << index)) != 0 ||
-            row.failed_exits > row.observed_exits || row.observed_exits > row.successful_publications ||
+            !BuilderStateIsCanonical(row) || !ServiceReadinessStateIsCanonical(row.readiness) || row.reserved16 != 0 ||
+            row.reserved32 != 0 || (row.dependency_mask & ~valid_mask) != 0 ||
+            (row.dependency_mask & (1ULL << index)) != 0 || row.failed_exits > row.observed_exits ||
+            row.observed_exits > row.successful_publications ||
             static_cast<u64>(row.successful_publications) > row.transition.generation ||
             static_cast<u64>(row.spawn_failures) > row.transition.generation ||
             static_cast<u64>(row.successful_publications) + row.spawn_failures > row.transition.generation)
@@ -215,7 +225,8 @@ bool BrokerRowsAreCanonical(const ServiceLifecycleBroker& broker)
             return false;
         }
         const ServiceTransitionPhase phase = row.transition.phase;
-        if (row.ready &&
+        // Dormant and Ready both describe a live published instance.
+        if (row.readiness.readiness != ServiceReadiness::NotReady &&
             (phase != ServiceTransitionPhase::Running || !ServiceInstanceKeyIsValid(row.transition.instance) ||
              row.builder_state != ServiceLifecycleBuilderState::None))
         {
@@ -245,7 +256,8 @@ bool DependenciesAreRunningLocked(const ServiceLifecycleBroker& broker, const Se
         const ServiceLifecycleRow& dependency = broker.rows[index];
         if (dependency.transition.phase != ServiceTransitionPhase::Running ||
             !ServiceInstanceKeyIsValid(dependency.transition.instance) ||
-            dependency.builder_state != ServiceLifecycleBuilderState::None || !dependency.ready)
+            dependency.builder_state != ServiceLifecycleBuilderState::None ||
+            !ServiceReadinessSatisfiesStartOrder(dependency.readiness.readiness))
         {
             return false;
         }
@@ -378,7 +390,7 @@ ServiceLifecycleSnapshot SnapshotRow(const ServiceLifecycleRow& row)
                                     row.observed_exits,
                                     row.failed_exits,
                                     row.builder_state,
-                                    row.ready};
+                                    row.readiness};
 }
 
 ServiceLifecycleBrokerSnapshot SnapshotBroker(const ServiceLifecycleBroker& broker)
@@ -447,7 +459,7 @@ ServiceLifecycleStartResult ReserveStartLocked(ServiceLifecycleBroker& broker, u
     {
     case ServiceStartReserveResult::Reserved:
         row.builder_state = ServiceLifecycleBuilderState::Constructing;
-        row.ready = false;
+        row.readiness = kReadinessUnpublished;
         row.last_transition_ns = now_ns;
         return ServiceLifecycleStartResult{ServiceLifecycleStatus::Ok,
                                            ServiceLifecycleStartTicket{broker.broker_epoch, ticket}};
@@ -607,7 +619,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerRecordSpawnFailure(ServiceLifecycle
     }
 
     row.builder_state = ServiceLifecycleBuilderState::None;
-    row.ready = false;
+    row.readiness = kReadinessUnpublished;
     row.last_transition_ns = now_ns;
     IncrementSaturating(&row.spawn_failures);
     return ServiceLifecycleStatus::Ok;
@@ -640,7 +652,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerAcknowledgeCancelledStart(ServiceLi
         return ServiceLifecycleStatus::TransitionRejected;
 
     row.builder_state = ServiceLifecycleBuilderState::None;
-    row.ready = false;
+    row.readiness = kReadinessUnpublished;
     row.last_transition_ns = now_ns;
     return ServiceLifecycleStatus::Ok;
 }
@@ -678,7 +690,7 @@ ServiceLifecyclePublicationResult ServiceLifecycleBrokerCommitPublication(Servic
         return PublicationFailure(ServiceLifecycleStatus::TransitionRejected);
     }
     row.builder_state = ServiceLifecycleBuilderState::None;
-    row.ready = false;
+    row.readiness = kReadinessAwaitingDeclaration;
     row.last_transition_ns = now_ns;
     IncrementSaturating(&row.successful_publications);
     return ServiceLifecyclePublicationResult{ServiceLifecycleStatus::Ok,
@@ -730,7 +742,7 @@ ServiceLifecycleDirectoryPublicationResult ServiceLifecycleBrokerCommitDirectory
         return DirectoryPublicationFailure(ServiceLifecycleStatus::TransitionRejected);
     }
     row.builder_state = ServiceLifecycleBuilderState::None;
-    row.ready = false;
+    row.readiness = kReadinessAwaitingDeclaration;
     row.last_transition_ns = now_ns;
     IncrementSaturating(&row.successful_publications);
 
@@ -785,9 +797,16 @@ ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLife
     {
         return DirectoryReadyFailure(ServiceLifecycleStatus::TransitionRejected);
     }
+    // NotReady -> Ready and Dormant -> Ready are the only declared edges here;
+    // Ready -> Ready is an exact replay the directory leaf re-validates.
+    if (ServiceReadinessDeclarePreview(row.readiness, ServiceReadinessReason::Serving) ==
+        ServiceReadinessDeclareResult::Rejected)
+    {
+        return DirectoryReadyFailure(ServiceLifecycleStatus::ReadinessRejected);
+    }
 
     const ServiceDirectoryStatus directory_status =
-        ServiceDirectoryCommitJointReady(directory, service, transition_instance, &row.ready);
+        ServiceDirectoryCommitJointReady(directory, service, transition_instance, &row.readiness);
     if (directory_status != ServiceDirectoryStatus::Ok)
         return DirectoryReadyFailure(ServiceLifecycleStatus::Ok, directory_status);
 
@@ -795,6 +814,56 @@ ServiceLifecycleDirectoryReadyResult ServiceLifecycleBrokerMarkReady(ServiceLife
     // before releasing its lock. This still-held broker lock prevents stop or
     // dependency admission from interleaving with the joint commit.
     return ServiceLifecycleDirectoryReadyResult{ServiceLifecycleStatus::Ok, ServiceDirectoryStatus::Ok};
+}
+
+ServiceLifecycleStatus ServiceLifecycleBrokerMarkDormant(ServiceLifecycleBroker* broker,
+                                                         ServiceLifecycleInstanceToken instance,
+                                                         ServiceReadinessReason reason)
+{
+    const ServiceLifecycleStatus ready = ReadyBroker(broker);
+    if (ready != ServiceLifecycleStatus::Ok)
+        return ready;
+    if (!ServiceReadinessReasonIsKnown(static_cast<u8>(reason)) ||
+        ServiceReadinessReasonClass(reason) != ServiceReadiness::Dormant)
+    {
+        return ServiceLifecycleStatus::ReadinessRejected;
+    }
+
+    sync::SpinLockGuard guard(broker->lock);
+    if (!BrokerIsCanonical(*broker))
+        return ServiceLifecycleStatus::CorruptState;
+    const ServiceLifecycleStatus token_status = ValidateTokenEpoch(*broker, instance);
+    if (token_status != ServiceLifecycleStatus::Ok)
+        return token_status;
+    if (broker->state == ServiceLifecycleBrokerState::Closed)
+        return ServiceLifecycleStatus::Closed;
+    if (broker->state == ServiceLifecycleBrokerState::Draining)
+        return ServiceLifecycleStatus::Draining;
+
+    const u32 index = FindBrokerIndex(*broker, instance.start.transition.service_identity);
+    if (index >= broker->service_count)
+        return ServiceLifecycleStatus::NotFound;
+    ServiceLifecycleRow& row = broker->rows[index];
+    if (row.transition.generation != instance.start.transition.generation)
+        return ServiceLifecycleStatus::StaleGeneration;
+    const ServiceInstanceToken transition_instance{instance.start.transition, instance.process};
+    if (row.builder_state != ServiceLifecycleBuilderState::None ||
+        !ServiceTransitionIsCurrentRunning(row.transition, transition_instance))
+    {
+        return ServiceLifecycleStatus::TransitionRejected;
+    }
+
+    switch (ServiceReadinessDeclarePreview(row.readiness, reason))
+    {
+    case ServiceReadinessDeclareResult::Rejected:
+        return ServiceLifecycleStatus::ReadinessRejected;
+    case ServiceReadinessDeclareResult::Replayed:
+        return ServiceLifecycleStatus::Ok;
+    case ServiceReadinessDeclareResult::Applied:
+        row.readiness = ServiceReadinessState{ServiceReadiness::Dormant, reason};
+        return ServiceLifecycleStatus::Ok;
+    }
+    return ServiceLifecycleStatus::CorruptState;
 }
 
 ServiceLifecycleStopResult ServiceLifecycleBrokerRequestStop(ServiceLifecycleBroker* broker, u64 service_identity,
@@ -827,14 +896,14 @@ ServiceLifecycleStopResult ServiceLifecycleBrokerRequestStop(ServiceLifecycleBro
         return StopFailure(ServiceLifecycleStatus::AlreadyStopped);
     case ServiceStopResult::StartCancelled:
         row.builder_state = ServiceLifecycleBuilderState::CancelledAwaitingRetirement;
-        row.ready = false;
+        row.readiness = kReadinessUnpublished;
         row.last_transition_ns = now_ns;
         return ServiceLifecycleStopResult{
             ServiceLifecycleStatus::StartCancelled, kInvalidServiceLifecycleInstanceToken,
             ServiceLifecycleStartTicket{
                 broker->broker_epoch, ServiceStartTicket{row.transition.service_identity, row.transition.generation}}};
     case ServiceStopResult::KillRequired:
-        row.ready = false;
+        row.readiness = kReadinessInstanceEnded;
         row.last_transition_ns = now_ns;
         return ServiceLifecycleStopResult{
             ServiceLifecycleStatus::KillRequired,
@@ -877,7 +946,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerObserveExit(ServiceLifecycleBroker*
     if (ServiceTransitionObserveExit(&row.transition, transition_instance) != ServiceExitResult::Applied)
         return ServiceLifecycleStatus::TransitionRejected;
 
-    row.ready = false;
+    row.readiness = kReadinessInstanceEnded;
     row.last_transition_ns = now_ns;
     IncrementSaturating(&row.observed_exits);
     if (failed)
@@ -928,7 +997,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerBeginDrain(ServiceLifecycleBroker* 
         const ServiceStopResult result = ServiceTransitionStop(&row.transition, &token);
         if (result == ServiceStopResult::KillRequired)
         {
-            row.ready = false;
+            row.readiness = kReadinessInstanceEnded;
             row.last_transition_ns = now_ns;
             plan_out->instances[plan_out->kill_count++] = ServiceLifecycleInstanceToken{
                 ServiceLifecycleStartTicket{broker->broker_epoch, token.start}, token.process};
@@ -936,7 +1005,7 @@ ServiceLifecycleStatus ServiceLifecycleBrokerBeginDrain(ServiceLifecycleBroker* 
         else if (result == ServiceStopResult::StartCancelled)
         {
             row.builder_state = ServiceLifecycleBuilderState::CancelledAwaitingRetirement;
-            row.ready = false;
+            row.readiness = kReadinessUnpublished;
             row.last_transition_ns = now_ns;
             plan_out->cancelled_starts[plan_out->cancel_count++] = ServiceLifecycleStartTicket{
                 broker->broker_epoch, ServiceStartTicket{row.transition.service_identity, row.transition.generation}};
@@ -1066,6 +1135,8 @@ const char* ServiceLifecycleStatusName(ServiceLifecycleStatus status)
         return "dependency-not-ready";
     case ServiceLifecycleStatus::Busy:
         return "busy";
+    case ServiceLifecycleStatus::ReadinessRejected:
+        return "readiness-rejected";
     }
     return "unknown";
 }

@@ -5731,3 +5731,17 @@ target_sources(
 # dp21 (DP-21 KPTI groundwork): Meltdown verdict (AMD/Hygon never affected,
 # others unless ARCH_CAPABILITIES.RDCL_NO) that gates the KPTI decision.
 add_host_test(dp21_meltdown_detect)
+# dp23 (DP-23 dormant services): readiness state machine, boot-report line
+# format, and the real lifecycle broker parking serviced/execd Dormant while
+# their dependents stay blocked.
+add_host_test(dp23_service_readiness)
+target_compile_definitions(test_dp23_service_readiness PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dp23_service_readiness
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_lifecycle_broker.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_manifest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_transition.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+target_link_libraries(test_dp23_service_readiness PRIVATE Threads::Threads)

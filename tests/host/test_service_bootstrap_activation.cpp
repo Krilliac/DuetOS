@@ -1356,7 +1356,8 @@ int main()
         const ServiceLifecycleSnapshot lifecycle = InspectLifecycle(fixture.service_runtime.lifecycle, 0x100);
         EXPECT_EQ(lifecycle.phase, ServiceTransitionPhase::Running);
         EXPECT_EQ(lifecycle.successful_publications, 1U);
-        EXPECT_FALSE(lifecycle.ready);
+        EXPECT_EQ(lifecycle.readiness.readiness, ServiceReadiness::NotReady);
+        EXPECT_EQ(lifecycle.readiness.reason, ServiceReadinessReason::AwaitingDeclaration);
 
         const ServiceDirectoryInspectResult directory =
             ServiceDirectoryInspectExact(&fixture.service_runtime.directory, result.directory_service);

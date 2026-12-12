@@ -312,6 +312,24 @@ ServiceSpawnResult SpawnService(const StartReservation& reservation)
         return ServiceSpawnResult{kInvalidProcessKey, StartCommitResult::Failed,
                                   false}; // blob not embedded (e.g. cross-toolchain absent at build)
 
+    // Least privilege: a name the authenticated manifest governs (netd) is
+    // clamped to that row's caps on this path too; an unreadable manifest
+    // refuses the launch rather than fall back to the trusted profile.
+    const ServiceCompatLaunchCaps launch = ServiceCompatResolveLaunchCaps(
+        ServiceBootstrapLiveCompatibilityRowV1(d.name), duetos::core::CapSetTrusted().bits);
+    switch (launch.decision)
+    {
+    case ServiceCompatLaunchDecision::LegacyProfile:
+        break;
+    case ServiceCompatLaunchDecision::ManifestClamped:
+        KLOG_INFO_S("svc", "compat launch clamped to manifest caps", "name", d.name);
+        break;
+    case ServiceCompatLaunchDecision::Refused:
+        KLOG_WARN_S("svc", "compat launch refused: manifest row unreadable", "name", d.name);
+        return ServiceSpawnResult{kInvalidProcessKey, StartCommitResult::Failed, false};
+    }
+    const CapSet launch_caps{launch.caps};
+
     ResourceDomainKey service_domain = kInvalidResourceDomainKey;
     if (!ResourceDomainCreateAuthenticatedService(&service_domain))
         return ServiceSpawnResult{kInvalidProcessKey, StartCommitResult::Failed, false};
@@ -321,16 +339,14 @@ ServiceSpawnResult SpawnService(const StartReservation& reservation)
     u64 pid = 0;
     if (d.kind == ServiceKind::WinPe)
     {
-        pid = duetos::core::SpawnPeFile(d.path, bytes, size, duetos::core::CapSetTrusted(),
-                                        duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
-                                        duetos::core::kTickBudgetTrusted, duetos::core::CapSetTrusted(), 0, nullptr,
-                                        &PrepareServiceProcess, &context);
+        pid = duetos::core::SpawnPeFile(d.path, bytes, size, launch_caps, duetos::fs::RamfsTrustedRoot(),
+                                        duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, launch_caps,
+                                        0, nullptr, &PrepareServiceProcess, &context);
     }
     else
     {
-        pid = duetos::core::SpawnElfFile(d.path, bytes, size, duetos::core::CapSetTrusted(),
-                                         duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
-                                         duetos::core::kTickBudgetTrusted, duetos::core::CapSetTrusted(),
+        pid = duetos::core::SpawnElfFile(d.path, bytes, size, launch_caps, duetos::fs::RamfsTrustedRoot(),
+                                         duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted, launch_caps,
                                          &PrepareServiceProcess, &context);
     }
 
