@@ -213,11 +213,18 @@ void InstallerSelfTest();
 // ---------------------------------------------------------------
 
 /// Locate the FAT32 volume that carries the boot-slot state file
-/// (the ESP the installer laid down). Falls back to volume 0 — the
-/// QEMU/dev scratch volume — when no registered volume has the
-/// file yet, so a dev boot still persists somewhere LoadVia-able.
-/// Returns nullptr when no FAT32 volume is registered at all.
+/// (the ESP the installer laid down). Falls back to volume 0 when no
+/// registered volume has the file yet but volume 0 has the ESP /boot
+/// layout. Returns nullptr when no volume can hold the record (a dev
+/// boot's scratch volume has no /boot; boot-slot state stays in RAM).
 const fat32::Volume* FindBootSlotVolume();
+
+/// True when `/boot/grub/grub.cfg` on `vol` is exactly what
+/// `PersistSlotState(vol, state)` would write (or the volume manages no
+/// grub.cfg). False means the record and grub.cfg disagree -- e.g. a crash
+/// between the state-file commit and the grub.cfg regenerate -- and the
+/// caller should persist again to reconcile them.
+bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state);
 
 /// Build the sibling staging path `<path>.tmp` into `out[0..out_cap)`.
 /// Rejects null/empty inputs, paths ending with `/`, and buffers too small

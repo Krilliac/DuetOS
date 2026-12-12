@@ -149,13 +149,11 @@ i64 LinuxSignalDeliverInfo(core::Process* target, const core::LinuxSigInfo& info
     {
         if (LinuxSignalIsFatalDefault(signum) || signum == kSIGKILL)
         {
-            // Stamp the signaled-exit metadata BEFORE killing so
-            // ProcessRelease's parent-notify path (in proc/process.cpp)
-            // sees the right was_signaled / exit_signal and forwards
-            // them to the parent's wait4.
-            target->linux_was_signaled = true;
-            target->linux_exit_signal = static_cast<u8>(signum & 0x7F);
-            target->linux_exit_code = 0;
+            // Publish the signaled exit BEFORE killing so the final reap
+            // forwards was_signaled / exit_signal to the parent's wait4.
+            // Write-once: an exit_group or fatal signal that got there
+            // first keeps its status.
+            (void)core::ProcessLinuxPublishGroupExit(target, true, static_cast<u8>(signum & 0x7F), 0);
             (void)sched::SchedKillByProcess(target);
             return 0;
         }

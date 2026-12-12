@@ -226,8 +226,14 @@ static i64 clone_user_spinner(void)
     return r;
 }
 
+// Also checks that SIGCHLD reaches the parent once the child's last thread
+// is reaped. SIGCHLD is blocked so it stays pending (its default action is
+// ignore) and rt_sigpending can see it after wait4 returns.
 static void exit_group_threads_probe(void)
 {
+    const u64 sigchld_bit = 1ull << (17 - 1);
+    u64 set = sigchld_bit;
+    sc6(14 /*rt_sigprocmask*/, 0 /*SIG_BLOCK*/, (u64)&set, 0, 8, 0, 0);
     const i64 pid = sc1(57 /*fork*/, 0);
     if (pid == 0)
     {
@@ -249,6 +255,13 @@ static void exit_group_threads_probe(void)
         puts_raw("[full] exit_group-threads: FAIL (clone)\n");
     else
         puts_raw("[full] exit_group-threads: FAIL (wait4)\n");
+    u64 pending = 0;
+    if (w == pid && sc6(127 /*rt_sigpending*/, (u64)&pending, 8, 0, 0, 0, 0) == 0 && (pending & sigchld_bit) != 0)
+        puts_raw("[full] sigchld-after-reap: PASS\n");
+    else
+        puts_raw("[full] sigchld-after-reap: FAIL\n");
+    set = sigchld_bit;
+    sc6(14 /*rt_sigprocmask*/, 1 /*SIG_UNBLOCK*/, (u64)&set, 0, 8, 0, 0);
 }
 
 // Synfull's design choice: pass all-zero args. We tried "valid

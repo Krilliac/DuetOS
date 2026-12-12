@@ -13,6 +13,11 @@
 // kernel that hung after GRUB loaded it was selected forever. Each boot now
 // charges an attempt before the health mark; once the budget is spent GRUB
 // boots the active slot and that boot rolls the install back.
+//
+// Review: a persist failure after the slot record landed (grub.cfg or the
+// flush failed) must be retried by re-persisting the charged record, not by
+// re-running the attempt (which reloads the record and charges again).
+// BootSlotTransition is extracted from kernel/diag/heartbeat.cpp.
 
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
@@ -104,8 +109,10 @@ bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* byt
     g_files[path] = std::vector<u8>(bytes, bytes + len);
     return true;
 }
-// Same two artefacts as the kernel bridge: the slot record and grub.cfg
-// regenerated from it.
+// Same two artefacts as the kernel bridge, in the same order: the slot
+// record, then grub.cfg regenerated from it. g_fail_grub_writes > 0 fails
+// that many grub.cfg writes after the record already landed.
+int g_fail_grub_writes = 0;
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
 {
     struct Ctx
@@ -116,11 +123,31 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     { return StageFileVerified(static_cast<Ctx*>(c)->vol, boot_slot::kSlotStateFilePath, buf, len); };
     if (!boot_slot::SaveVia(save_fn, &ctx, state))
         return false;
+    if (g_fail_grub_writes > 0)
+    {
+        --g_fail_grub_writes;
+        return false;
+    }
     u8 cfg[boot_slot::kGrubCfgCapacity];
     const u64 n = boot_slot::GrubCfgGenerate(state, cfg, sizeof(cfg));
     return n != 0 && StageFileVerified(vol, boot_slot::kGrubCfgPath, cfg, n);
 }
+// Same contract as the kernel helper: grub.cfg equals what PersistSlotState
+// would write for `state`, or none is managed.
+bool BootSlotGrubCfgCurrent(const fat32::Volume*, const boot_slot::State& state)
+{
+    u8 cfg[boot_slot::kGrubCfgCapacity];
+    const u64 n = boot_slot::GrubCfgGenerate(state, cfg, sizeof(cfg));
+    const auto it = g_files.find(boot_slot::kGrubCfgPath);
+    // No grub.cfg models a volume without /boot/grub (nothing managed).
+    return it == g_files.end() || it->second == std::vector<u8>(cfg, cfg + n);
+}
 } // namespace duetos::fs::installer
+
+namespace duetos::core
+{
+#include "w2k_boot_slot_transition.inc"
+} // namespace duetos::core
 
 namespace
 {
@@ -185,14 +212,59 @@ void TestPendingPromotionCarriesEpoch()
     EXPECT_EQ(d.installed_epoch, 6u);
     EXPECT_EQ(d.tries_remaining, 3u);
 
-    // No slot= on the cmdline (dev / legacy entry): the record's active slot
-    // is the running slot, and the confirm must not demote it back to A.
+    // No slot= on the cmdline (dev / legacy entry): the running slot is
+    // unknown, so nothing is charged or confirmed and the record stays put
+    // (the confirm must not demote it back to A either).
     BootKernel(bs::Slot::kInvalid);
-    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kInvalid), upd::UpdateStatus::Ok);
-    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kInvalid), upd::UpdateStatus::Ok);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kInvalid), upd::UpdateStatus::RunningSlotUnknown);
+    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kInvalid), upd::UpdateStatus::RunningSlotUnknown);
     d = Disk();
     EXPECT_TRUE(d.active == bs::Slot::kB);
     EXPECT_EQ(d.installed_epoch, 6u);
+}
+
+// Review item 7: a boot whose slot= is missing (legacy entry) or names a
+// slot the record does not expect never promotes the pending install.
+void TestUnknownRunningSlotNeverPromotes()
+{
+    SeedRecord(bs::BeginInstallWithEpoch(bs::Default(), bs::Slot::kB, 4));
+    const std::vector<u8> before = g_files[bs::kSlotStateFilePath];
+    BootKernel(bs::Slot::kInvalid);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kInvalid), upd::UpdateStatus::RunningSlotUnknown);
+    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kInvalid), upd::UpdateStatus::RunningSlotUnknown);
+    EXPECT_TRUE(g_files[bs::kSlotStateFilePath] == before);
+    bs::State d = Disk();
+    EXPECT_TRUE(d.active == bs::Slot::kA);
+    EXPECT_TRUE(d.pending == bs::Slot::kB);
+    EXPECT_EQ(d.installed_epoch, 0u);
+
+    // slot=b against a record that expects only A (no install pending).
+    SeedRecord(bs::Default());
+    BootKernel(bs::Slot::kB);
+    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kB), upd::UpdateStatus::RunningSlotUnknown);
+    d = Disk();
+    EXPECT_TRUE(d.active == bs::Slot::kA);
+    EXPECT_TRUE(d.last_healthy == bs::Slot::kA);
+}
+
+// Review item 5: a crash between the state-file commit and the grub.cfg
+// regenerate leaves the old `set default`. The next boot attempt sees the
+// record unchanged but grub.cfg stale, and rewrites grub.cfg.
+void TestStaleGrubCfgIsReconciled()
+{
+    // Record: B pending with no tries left (GRUB should default to A) ...
+    bs::State rec = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    rec.tries_remaining = 0;
+    SeedRecord(rec);
+    // ... but grub.cfg is still the one generated while B had tries.
+    u8 stale[bs::kGrubCfgCapacity];
+    const u64 n = bs::GrubCfgGenerate(bs::BeginInstall(bs::Default(), bs::Slot::kB), stale, sizeof(stale));
+    g_files[bs::kGrubCfgPath] = std::vector<u8>(stale, stale + n);
+    EXPECT_TRUE(FileText(bs::kGrubCfgPath).find("set default=1") != std::string::npos);
+    BootKernel(bs::Slot::kB); // GRUB still picked B; its budget is spent
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kB), upd::UpdateStatus::Ok);
+    EXPECT_EQ(Disk().tries_remaining, 0u);
+    EXPECT_TRUE(FileText(bs::kGrubCfgPath).find("set default=0") != std::string::npos);
 }
 
 // B14: pending B with 3 tries hangs before its health mark three times.
@@ -254,6 +326,33 @@ void TestNoRecordFallsBackToRam()
 
 } // namespace
 
+// Review: grub.cfg write fails on the attempt and on the first retry, then
+// succeeds. The heartbeat retries (BootSlotTransition) must charge exactly
+// one try in total.
+void TestPersistRetryChargesOnce()
+{
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB)); // tries 3
+    BootKernel(bs::Slot::kB);
+    bool retry_pending = false;
+    bs::State retry_state{};
+    bs::State st{};
+    duetos::fs::installer::g_fail_grub_writes = 2;
+    EXPECT_EQ(duetos::core::BootSlotTransition(&g_esp, bs::Slot::kB, false, &retry_pending, &retry_state, &st),
+              upd::UpdateStatus::PersistStateFailed);
+    EXPECT_TRUE(retry_pending);
+    EXPECT_EQ(duetos::core::BootSlotTransition(&g_esp, bs::Slot::kB, false, &retry_pending, &retry_state, &st),
+              upd::UpdateStatus::PersistStateFailed);
+    EXPECT_EQ(duetos::core::BootSlotTransition(&g_esp, bs::Slot::kB, false, &retry_pending, &retry_state, &st),
+              upd::UpdateStatus::Ok);
+    EXPECT_FALSE(retry_pending);
+    const bs::State d = Disk();
+    EXPECT_TRUE(d.pending == bs::Slot::kB);
+    EXPECT_EQ(d.tries_remaining, 2u);
+    EXPECT_EQ(st.tries_remaining, 2u);
+    EXPECT_TRUE(FileText(bs::kGrubCfgPath).find("set default=1") != std::string::npos);
+    duetos::fs::installer::g_fail_grub_writes = 0;
+}
+
 int main()
 {
     TestHealthyBootKeepsEpoch();
@@ -261,5 +360,8 @@ int main()
     TestHangingPendingKernelRunsOutOfTries();
     TestPendingHealthyOnSecondAttempt();
     TestNoRecordFallsBackToRam();
+    TestUnknownRunningSlotNeverPromotes();
+    TestStaleGrubCfgIsReconciled();
+    TestPersistRetryChargesOnce();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }

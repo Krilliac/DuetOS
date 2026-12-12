@@ -15724,3 +15724,45 @@ set) land.
   `CurrentTask()`, not only the mutex facade).
 - **Revisit when:** The kernel gates on CPUID FSGSBASE and guarantees a kernel GSBASE at every C entry,
   at which point a single GS-relative load is both migration-safe and cheaper than the IF round-trip.
+
+### Boot slots: an unknown running slot charges and promotes nothing; old headerless hives are discarded (w2k, 2026-12-12)
+
+**A/B accounting trusts only a `slot=` the record expects.**
+`UpdaterBeginBootAttempt` and `UpdaterConfirmBootHealthy` (`kernel/fs/updater.cpp`)
+accept the cmdline `slot=` only when it names the record's `active` or `pending`
+slot. A missing `slot=` (the legacy menu entry, a hand-edited entry) or an
+unexpected one yields `UpdateStatus::RunningSlotUnknown`: no try is charged,
+nothing is confirmed healthy, and no pending install is promoted.
+Ruled out:
+- (A) Treating a slot-less boot as the record's `active` slot, the earlier
+  behaviour. It charged the pending install's budget on a legacy boot that
+  never ran either slot kernel.
+- (B) Trusting any `slot=`. That let a boot of slot A that claimed `slot=b`
+  promote B without B ever running.
+
+The kernel cannot measure which image it is:
+- no multiboot2 tag names the loaded file;
+- both slot kernels sit on the same ESP partition, so the bootdev tag is
+  identical for both;
+- the image carries no per-build identity marker.
+
+A `slot=` edited at the GRUB prompt to name the pending slot is therefore
+still believed. That is a `// GAP:` in `ResolveRunningSlot`. Revisit when a
+per-image identity marker is linked into the kernel and recorded per slot
+at stage time.
+
+**Registry hives without the CRC header are not migrated.**
+`REGISTRY.HIV` / `REGISTRY.TMP` now start with a 16-byte header: magic,
+version, payload length and CRC-32 (`kernel/subsystems/win32/registry_hive.cpp`).
+A file without it fails verification like a torn file. Such a file is kept
+on disk and never applied, and the next save supersedes it.
+No migration path exists, for three reasons:
+- a headerless file cannot be told apart from a torn one, so accepting it
+  would reopen the bug the header closes (a torn `REGISTRY.HIV` was applied,
+  and the verified `REGISTRY.TMP` beside it deleted);
+- the hive is only a cache of runtime `SetValueKey` writes over the static
+  key tree;
+- there are no deployed installs: the tree is greenfield and dev images
+  start from a fresh volume.
+
+The one-time cost is that an existing dev hive's values are not reloaded.

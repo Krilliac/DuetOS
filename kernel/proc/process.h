@@ -1832,10 +1832,17 @@ struct Process
     };
     Process* linux_parent;
     u64 linux_parent_pid;
+    // Linux group exit status, write-once: the first group termination
+    // (exit_group, a fatal signal, or the final reap's fallback) publishes it
+    // through ProcessLinuxPublishGroupExit, which owns the latch below.
     u32 linux_exit_code;
     bool linux_was_signaled;
     u8 linux_exit_signal;
-    u8 _linux_exit_pad[2];
+    u8 linux_group_exit_latch; // 0 = open; set once by the CAS winner
+    u8 _linux_exit_pad[1];
+    // Most recent thread-only exit(2) status: the group status at the final
+    // reap when no group termination published one.
+    u32 linux_thread_exit_code;
     u64 linux_child_relation_count;
     LinuxChildRelation linux_child_relations[kLinuxChildRelationCap];
     u64 linux_child_event_sequence;
@@ -2639,6 +2646,16 @@ u64 ProcessLinuxRlimitSigpendingEffective(const Process* process);
 /// for a coalesced standard signal or a queue-full bare publication).
 i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
                            bool* queued_out = nullptr);
+
+/// Publish the Linux group exit status (linux_exit_code / linux_was_signaled /
+/// linux_exit_signal) exactly once. The first caller wins atomically; later
+/// calls (a racing exit_group, fatal signal or thread exit) change nothing.
+/// Returns true for the winner. Any context; lock-free.
+bool ProcessLinuxPublishGroupExit(Process* process, bool was_signaled, u8 exit_signal, u32 exit_code);
+
+/// Record a thread-only exit(2) status. It never touches the group status;
+/// the final reap publishes it only if no group termination did.
+void ProcessLinuxRecordThreadExit(Process* process, u32 exit_code);
 
 /// After a successful process-wide ProcessLinuxSignalClaimPending(signum),
 /// remove that instance's queued info. True when info was found. When

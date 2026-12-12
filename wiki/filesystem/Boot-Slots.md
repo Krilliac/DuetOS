@@ -125,26 +125,41 @@ thread (`kernel/diag/heartbeat.cpp`), run every boot:
 
 1. **`UpdaterBeginBootAttempt`** — as soon as the heartbeat thread
    starts. Loads `/boot/duetos-slot.cfg`, resolves the running slot
-   (`slot=` from the cmdline, else the record's `active`) and applies
-   `BeginBootAttempt`:
+   and applies `BeginBootAttempt`:
    - booted `pending` with tries left: `tries_remaining - 1`;
    - booted the other slot while an install is pending (GRUB fallback
      after a load failure, a spent budget, or a manual pick):
      `Rollback` when tries <= 1, else `tries_remaining - 1`;
-   - otherwise unchanged (no write).
-   A changed record is persisted, which regenerates grub.cfg, so once
-   the budget hits 0 GRUB stops selecting the pending slot.
+   - otherwise unchanged.
+   The record is persisted when it changed, or when
+   `/boot/grub/grub.cfg` differs from what the record generates
+   (`installer::BootSlotGrubCfgCurrent`). The second case covers a crash
+   between the state-file commit and the grub.cfg regenerate. Once the
+   budget hits 0, GRUB stops selecting the pending slot.
 2. **`UpdaterConfirmBootHealthy`** — after the first heartbeat delay
    (the boot path reached steady state). Re-loads the record and applies
    `MarkHealthy(record, running)`: a healthy pending boot is promoted
    with its `pending_epoch` and a full budget; a steady-state boot
    refreshes `last_healthy`. Always persisted.
 
+**Running slot.** The running slot is the cmdline `slot=`, accepted only
+when it names the record's `active` or `pending` slot. Otherwise it is
+unknown. A boot without `slot=` (the legacy entry, or a hand-edited
+one) or with an unexpected slot charges nothing and confirms or
+promotes nothing (`UpdateStatus::RunningSlotUnknown`, WARN when an
+install is pending). The kernel cannot measure which image it is: no
+multiboot2 tag names the loaded file, both slot kernels sit on the same
+ESP partition, and the image carries no per-build identity. A `slot=`
+edited at the GRUB prompt to name the pending slot is therefore still
+believed (a `// GAP:` in `ResolveRunningSlot`).
+
 Both steps take the FAT32 best-effort lock and retry on the next beat
 if it is contended, so the hung-task watchdog never blocks on the
 filesystem; the confirm step never runs before the attempt was charged.
-With no FAT32 volume or a read-only ESP the transition is applied in
-RAM only. Host test: `tests/host/test_w2k_boot_slot_accounting.cpp`
+With no volume that has the ESP `/boot` layout (dev boots) or a
+read-only ESP, the transition is applied in RAM only; the no-layout
+case is logged once at INFO. A write failure is retried on up to three
+beats (WARN each), then given up. Host test: `tests/host/test_w2k_boot_slot_accounting.cpp`
 (epoch survives a healthy boot, pending promotion carries its epoch,
 three hung pending boots fall back and roll back).
 
@@ -177,8 +192,10 @@ Its callers: the installer at install time, the updater (including
 the heartbeat's boot-path accounting), and the `bootslot` shell
 subcommands.
 `installer::FindBootSlotVolume()` picks the volume that already
-holds the state file (the ESP), falling back to volume 0 on dev
-boots.
+holds the state file (the ESP), falling back to volume 0 only when
+it has a `/boot` directory. Otherwise it returns `nullptr`, and
+`PersistSlotState` likewise skips a volume without `/boot` (INFO once,
+not a write-failure WARN).
 
 ## grub.cfg Generation
 

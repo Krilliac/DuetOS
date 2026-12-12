@@ -40,12 +40,9 @@ i64 DoExitGroup(u64 status)
     // Linux encodes the 8-bit status in bits 8..15 of wstatus when
     // WIFEXITED is true; we keep the raw status here and let
     // wait4 do the encoding.
-    if (core::Process* p = core::CurrentProcess(); p != nullptr)
-    {
-        p->linux_exit_code = static_cast<u32>(status & 0xFF);
-        p->linux_was_signaled = false;
-        p->linux_exit_signal = 0;
-    }
+    // Group termination: the first one (this, a racing exit_group or a fatal
+    // signal) fixes the process status; later ones cannot overwrite it.
+    (void)core::ProcessLinuxPublishGroupExit(core::CurrentProcess(), false, 0, static_cast<u32>(status & 0xFF));
     // Prompt pidfd pollers before publishing the deferred exit request. The
     // reaper issues the authoritative second wake after publishing Exited, so
     // an SMP poller that rechecks early cannot remain asleep.
@@ -64,18 +61,13 @@ i64 DoExitGroup(u64 status)
     return 0;
 }
 
-// Linux exit(status) ends only the calling thread. When it is the last
-// thread, its status becomes the process exit status, so record it the same
-// way exit_group does (the last writer is the last thread to exit).
+// Linux exit(status) ends only the calling thread and never touches the
+// group status. Its status is recorded as the fallback the final reap
+// publishes when no group termination did (the last thread to exit wins).
 i64 DoExit(u64 status)
 {
     KLOG_INFO_V("linux/proc", "DoExit: status", status);
-    if (core::Process* p = core::CurrentProcess(); p != nullptr)
-    {
-        p->linux_exit_code = static_cast<u32>(status & 0xFF);
-        p->linux_was_signaled = false;
-        p->linux_exit_signal = 0;
-    }
+    core::ProcessLinuxRecordThreadExit(core::CurrentProcess(), static_cast<u32>(status & 0xFF));
     LinuxPidfdExitWake();
     sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, static_cast<u32>(status & 0xFF));
     return 0;

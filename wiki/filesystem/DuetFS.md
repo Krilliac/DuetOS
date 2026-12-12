@@ -269,7 +269,8 @@ bounce-buffer mutex. Calls may sleep. Two cases take no lock: early
 boot with no scheduler task (single-threaded) and a nested call by the
 lock's owner. A call from inside a critical section, which cannot sleep
 on the mutex, is **refused**: the lock reports `kMetaLockRefused`, the
-FFI call fails with `kStatusInvalid` without touching the volume, and a
+FFI call fails with `kStatusInvalid` (`duetfs_probe` returns
+`kProbeRefused`, never "not DuetFS") without touching the volume, and a
 once-WARN (`FFI call inside a critical section refused`) names the
 caller bug. It never runs unlocked. A 2026-12-12 scan of all 181 kernel
 call sites found none under a spin lock or IRQ-off section. Host proof:
@@ -289,6 +290,12 @@ the call) and `tests/host/test_w2j_duetfs_meta_lock.cpp`.
   128 MiB).
 
 `tools/test/test-rust-ingress-hardening-contract.py` pins both checks.
+A write past EOF also zero-fills the hole up to its offset with allocated
+CoW blocks (as truncate-grow does): POSIX requires the hole and the extent
+format has no unallocated form, so that work is bounded only by the volume
+(at most `MAX_TOTAL_BLOCKS`, 128 MiB, per call, under the metadata lock).
+GAP marker at `duetfs_write_at`: sparse holes would let a per-call fill cap
+apply.
 Until 2026-12-12 the FFI refused any write *ending* past 4 MiB, so no file
 written through it could pass 4 MiB (truncate could still grow one).
 GAP marker on `duetfs_write_at`: files past 4 GiB - 1 need a node format

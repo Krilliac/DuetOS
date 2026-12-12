@@ -651,14 +651,10 @@ bool LinuxSignalForceFault(::duetos::arch::TrapFrame* frame, u32 signum, i32 si_
         }
     }
     // Default action (terminate + core) or no handler frame could be built.
-    // Keep a fatal signal already stamped by the delivery attempt (forced
-    // SIGSEGV on a bad signal stack).
-    if (!p->linux_was_signaled)
-    {
-        p->linux_was_signaled = true;
-        p->linux_exit_signal = static_cast<u8>(signum & 0x7F);
-        p->linux_exit_code = 0;
-    }
+    // The group status is write-once: a fatal signal already stamped by the
+    // delivery attempt (forced SIGSEGV on a bad signal stack) or a racing
+    // exit_group keeps its value.
+    (void)::duetos::core::ProcessLinuxPublishGroupExit(p, true, static_cast<u8>(signum & 0x7F), 0);
     return false;
 }
 

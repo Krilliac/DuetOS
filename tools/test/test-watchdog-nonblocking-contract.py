@@ -108,9 +108,12 @@ class HeartbeatNeverBlocks(unittest.TestCase):
         window = fn[i_try : i_try + 400]
         self.assertIn("return false", window,
                       "on a failed acquire the writer must skip, not continue")
-        # The ESP read/write must come after the guarded early-return.
-        self.assertLess(i_try, fn.index("UpdaterBeginBootAttempt"))
-        self.assertLess(i_try, fn.index("UpdaterConfirmBootHealthy"))
+        # The ESP read/write must come after the guarded early-return. It
+        # runs through BootSlotTransition (transition or re-persist).
+        self.assertLess(i_try, fn.index("BootSlotTransition("))
+        transition = body(HEARTBEAT, "BootSlotTransition(")
+        for call in ("UpdaterBeginBootAttempt", "UpdaterConfirmBootHealthy", "UpdaterPersistBootSlotState"):
+            self.assertIn(call, transition)
 
     def test_hung_task_tick_still_runs_from_the_beat(self) -> None:
         # If this moves, the rationale above changes and this contract

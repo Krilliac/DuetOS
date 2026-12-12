@@ -51,9 +51,42 @@ constexpr u64 kTimerHz = 100;
 // grub.cfg so `set default` follows the record.
 //
 // Returns true when the step is done (persisted, nothing to persist, or
-// it cannot persist at all: no FAT32 volume, read-only ESP, write
-// error), false only when the volume lock was contended and the step
-// should be retried on the next beat.
+// it cannot persist at all: no ESP layout, read-only ESP, unknown running
+// slot, or a write error that persisted across kBootSlotPersistAttempts
+// beats), false when it should be retried on the next beat (volume lock
+// contended, or a write error with retries left).
+constexpr u32 kBootSlotPersistAttempts = 3;
+
+// One boot-slot transition, or a re-persist of the one already computed.
+// PersistSlotState writes the slot record before grub.cfg and the flush, so
+// after a persist failure the ESP may already hold the charged record:
+// re-running UpdaterBeginBootAttempt would reload it and charge another try
+// (three failed beats would burn the whole budget). Instead the computed
+// record is kept in `*retry_state` and only re-persisted, never re-derived.
+// `*retry_pending` is owned by the caller (cleared when it gives up).
+::duetos::fs::updater::UpdateStatus BootSlotTransition(const ::duetos::fs::fat32::Volume* vol,
+                                                       ::duetos::fs::boot_slot::Slot cmdline_slot, bool confirm_healthy,
+                                                       bool* retry_pending, ::duetos::fs::boot_slot::State* retry_state,
+                                                       ::duetos::fs::boot_slot::State* st)
+{
+    namespace upd = ::duetos::fs::updater;
+    upd::UpdateStatus rc;
+    if (*retry_pending)
+    {
+        *st = *retry_state;
+        rc = upd::UpdaterPersistBootSlotState(vol, *retry_state);
+    }
+    else
+    {
+        rc = confirm_healthy ? upd::UpdaterConfirmBootHealthy(vol, cmdline_slot, st)
+                             : upd::UpdaterBeginBootAttempt(vol, cmdline_slot, st);
+    }
+    *retry_pending = rc == upd::UpdateStatus::PersistStateFailed && vol != nullptr;
+    if (*retry_pending)
+        *retry_state = *st;
+    return rc;
+}
+
 bool BootSlotStep(bool confirm_healthy)
 {
     namespace bs = ::duetos::fs::boot_slot;
@@ -82,12 +115,55 @@ bool BootSlotStep(bool confirm_healthy)
         LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);
         return false;
     }
+    static constinit bool s_retry_pending = false;
+    static constinit bs::State s_retry_state = {};
+    static constinit u32 s_persist_failures = 0;
     bs::State st{};
-    const upd::UpdateStatus rc = confirm_healthy ? upd::UpdaterConfirmBootHealthy(vol, cmdline_slot, &st)
-                                                 : upd::UpdaterBeginBootAttempt(vol, cmdline_slot, &st);
+    const upd::UpdateStatus rc =
+        BootSlotTransition(vol, cmdline_slot, confirm_healthy, &s_retry_pending, &s_retry_state, &st);
     if (vol != nullptr)
     {
         ::duetos::fs::fat32::Fat32EndBestEffort();
+    }
+    if (vol == nullptr)
+    {
+        // Dev boot: no volume carries the ESP /boot layout, so the record
+        // lives in RAM only. Expected, so say it once at INFO.
+        static constinit bool s_no_layout_logged = false;
+        if (!s_no_layout_logged)
+        {
+            s_no_layout_logged = true;
+            Log(LogLevel::Info, "kheartbeat", "boot-slot: no ESP layout; slot state kept in RAM only");
+        }
+        return true;
+    }
+    if (rc == upd::UpdateStatus::PersistStateFailed)
+    {
+        // A real write failure. The next beat re-persists the same record
+        // (BootSlotTransition), a bounded number of times; after giving up,
+        // the next boot's attempt reconciles grub.cfg with the record.
+        ++s_persist_failures;
+        const bool retry = s_persist_failures < kBootSlotPersistAttempts;
+        LogWithValue(LogLevel::Warn, "kheartbeat",
+                     retry ? "boot-slot persist failed, retry next beat: attempt"
+                           : "boot-slot persist failed, giving up: attempts",
+                     s_persist_failures);
+        if (retry)
+            return false;
+        s_persist_failures = 0;
+        s_retry_pending = false;
+        return true;
+    }
+    s_persist_failures = 0;
+    if (rc == upd::UpdateStatus::RunningSlotUnknown)
+    {
+        // No trustworthy slot= (legacy entry, or a slot the record does not
+        // expect): nothing was charged, confirmed or promoted.
+        if (st.pending == bs::Slot::kA || st.pending == bs::Slot::kB)
+            LogWithString(LogLevel::Warn, "kheartbeat",
+                          "boot-slot: running slot unknown; pending slot left unconfirmed", "pending",
+                          bs::Name(st.pending));
+        return true;
     }
     if (confirm_healthy)
     {

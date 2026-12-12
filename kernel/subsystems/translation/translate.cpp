@@ -569,13 +569,31 @@ i64 NtDoTerminateThread(arch::TrapFrame* f)
     return ::duetos::subsystems::linux::LinuxExit(exit_status);
 }
 
-// NtTerminateProcess(HANDLE Process, NTSTATUS ExitStatus): same as
-// above for single-task-per-process. A proper implementation would
-// null-check the handle (NULL = current) and reap all threads.
+// NtTerminateProcess(HANDLE Process, NTSTATUS ExitStatus). Self
+// (NtCurrentProcess() == -1) ends the WHOLE process through the same kernel
+// path as native SYS_PROCESS_TERMINATE: the caller publishes its own exit
+// request first (so its reason and status win), then SchedKillByProcess
+// flags every sibling task and closes the Process to new threads. Like the
+// thread helper it returns through this translator; the native dispatcher's
+// outer cancellation boundary performs the non-returning teardown.
 i64 NtDoTerminateProcess(arch::TrapFrame* f)
 {
-    const u64 exit_status = f->rdx;
-    return ::duetos::subsystems::linux::LinuxExit(exit_status);
+    constexpr u64 kCurrentProcess = static_cast<u64>(-1);
+    const u64 handle = f->rsi;
+    const u32 exit_status = static_cast<u32>(f->rdx);
+    if (handle != kCurrentProcess)
+    {
+        // GAP: NULL (all threads but the caller) and foreign handles are only
+        // served by native SYS_PROCESS_TERMINATE (kCapDebug + handle table) —
+        // revisit if a raw SYS_NT_INVOKE caller needs them.
+        return kStatusNotImplemented;
+    }
+    core::Process* self = core::CurrentProcess();
+    if (self == nullptr)
+        return kStatusInvalidHandle;
+    sched::SchedRequestCurrentExit(sched::KillReason::ExplicitExit, exit_status);
+    (void)sched::SchedKillByProcess(self, exit_status);
+    return kStatusSuccess;
 }
 
 // NtFlushBuffersFile(HANDLE, PIO_STATUS_BLOCK): forward to fsync
@@ -1198,7 +1216,7 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         r = {true, NtDoTerminateThread(frame)};
         break;
     case kNtTerminateProcess:
-        LogNtTranslation(nt_nr, "linux:exit_group");
+        LogNtTranslation(nt_nr, "native:process-terminate");
         r = {true, NtDoTerminateProcess(frame)};
         break;
     default:

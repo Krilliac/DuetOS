@@ -119,6 +119,7 @@ enum class UpdateStatus : u32
     StageEfiFailed = 16,
     PersistStateFailed = 17,
     NoPendingUpdate = 18,
+    RunningSlotUnknown = 19, // no trustworthy `slot=`; nothing charged/confirmed
 };
 
 const char* UpdateStatusName(UpdateStatus s);
@@ -226,6 +227,12 @@ UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Sl
 /// result in RAM. Same null / read-only handling as phase 1.
 UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
                                        boot_slot::State* out_state = nullptr);
+
+/// Persist an already computed boot-slot record again (slot record +
+/// grub.cfg + flush) without re-running any transition. The retry path for a
+/// phase-1/phase-2 persist failure: the state file may already hold the
+/// charged record, so re-running the transition would charge a second try.
+UpdateStatus UpdaterPersistBootSlotState(const fat32::Volume* esp_vol, const boot_slot::State& state);
 
 /// Boot-time self-test (`[updater-selftest] PASS`): exercises a real signed
 /// RFC 8032 Ed25519 bundle round-trip, payload/signature tamper rejection,

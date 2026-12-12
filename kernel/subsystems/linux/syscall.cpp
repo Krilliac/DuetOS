@@ -2440,8 +2440,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // Thread/process exit hooks placed post-switch so `case kSysExit` /
     // `case kSysExitGroup` keep their exact cooperative-unwind shape:
     //   1. Clear *clear_child_tid and futex-wake 1 waiter (pthread_join).
-    //   2. Raise SIGCHLD (17) on the parent process when the process exits
-    //      (unless parent set SIGCHLD to SIG_IGN).
+    //   2. The sole remaining task detaches io_uring early.
+    // SIGCHLD is not raised here: the kernel's final reap
+    // (core::ProcessCompleteExitFromReaper) raises it once every thread of
+    // the group is gone, for voluntary exits and signal kills alike.
     if (nr == kSysExit || nr == kSysExitGroup)
     {
         LinuxOnThreadExitClearTid();
@@ -2450,35 +2452,8 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         // early. exit_group's siblings are flagged but may still be running
         // (or inside io_uring_enter); the kernel's last-task process destroy
         // detaches io_uring for them.
-        const bool sole_task = proc != nullptr && sched::SchedProcessReadyForExec(proc);
-        if (sole_task)
+        if (proc != nullptr && sched::SchedProcessReadyForExec(proc))
             fs::IoUringDetachProcess(proc->pid);
-        if (proc != nullptr && (nr == kSysExitGroup || sole_task))
-        {
-            // GAP: exit_group raises SIGCHLD here, before flagged CLONE_THREAD
-            // siblings are reaped; wait4 itself only reports the child once
-            // the kernel's last-task reap marks the relation Exited -- revisit
-            // with a kernel last-task exit notification for Linux parents.
-            core::Process* parent = proc->linux_parent;
-            if (parent != nullptr)
-            {
-                constexpr u32 kSigChld = 17;
-                constexpr u64 kSigIgn = 1;
-                core::ScopedProcessRuntimeAccess parent_runtime(parent);
-                if (parent_runtime && LinuxSignalGetHandlerVa(parent, kSigChld) != kSigIgn)
-                {
-                    // Voluntary exit: CLD_EXITED with the low 8 bits of the
-                    // exit code (rdi is still the exit/exit_group argument).
-                    core::LinuxSigInfo info{};
-                    info.signo = kSigChld;
-                    info.code = core::kLinuxCldExitedCode;
-                    info.pid = static_cast<i32>(proc->pid);
-                    info.uid = 0;
-                    info.status = static_cast<i32>(frame->rdi & 0xFFu);
-                    (void)LinuxSignalDeliverInfo(parent, info, 0, true);
-                }
-            }
-        }
     }
 
     // POSIX SIGPIPE (13): deliver to self whenever a pipe/socket write or

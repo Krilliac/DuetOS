@@ -336,6 +336,8 @@ const char* UpdateStatusName(UpdateStatus s)
         return "PersistStateFailed";
     case UpdateStatus::NoPendingUpdate:
         return "NoPendingUpdate";
+    case UpdateStatus::RunningSlotUnknown:
+        return "RunningSlotUnknown";
     }
     return "?";
 }
@@ -658,14 +660,25 @@ UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool
 namespace
 {
 
-// The slot this kernel was booted from: the bootloader's `slot=` when it
-// passed one, else the record's active slot (a dev / legacy boot without
-// `slot=` runs whatever the record calls active).
+// The slot this kernel was booted from, as far as the kernel can tell:
+// GRUB's `slot=`, and only when it names a slot the record knows (active or
+// pending). The kernel cannot measure which image it is: no multiboot2 tag
+// names the loaded file, both slot kernels sit on the same ESP partition
+// (the bootdev tag is identical for both) and the image carries no
+// per-build identity to compare with the slot files. So a boot without
+// `slot=` (legacy entry, hand-edited entry) or with a slot the record does
+// not expect is "unknown" and never charges, confirms or promotes anything;
+// it used to be treated as the record's active slot.
+// GAP: a `slot=` edited at the GRUB prompt to name the pending slot is still
+// believed -- revisit with a per-image identity marker linked into the kernel
+// and recorded per slot when the updater stages it.
 boot_slot::Slot ResolveRunningSlot(const boot_slot::State& record, boot_slot::Slot cmdline_slot)
 {
-    if (cmdline_slot == boot_slot::Slot::kA || cmdline_slot == boot_slot::Slot::kB)
-        return cmdline_slot;
-    return record.active;
+    if (cmdline_slot != boot_slot::Slot::kA && cmdline_slot != boot_slot::Slot::kB)
+        return boot_slot::Slot::kInvalid;
+    if (cmdline_slot != record.active && cmdline_slot != record.pending)
+        return boot_slot::Slot::kInvalid;
+    return cmdline_slot;
 }
 
 // Install `next` in RAM and, when `write` is set and the ESP is writable,
@@ -701,15 +714,37 @@ UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Sl
     // Default() plus the cmdline slot at this point, and saving that would
     // reset installed_epoch (the anti-rollback floor) and drop `pending`.
     const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
-    const boot_slot::State next = boot_slot::BeginBootAttempt(cur, ResolveRunningSlot(cur, cmdline_slot));
-    return PublishBootSlotState(esp_vol, next, !SameSlotRecord(cur, next), out_state);
+    const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
+    const boot_slot::State next = boot_slot::BeginBootAttempt(cur, running);
+    // Rewrite when the record changed, or when grub.cfg disagrees with it:
+    // a crash between the state-file commit and the grub.cfg regenerate
+    // leaves the old `set default`, and an unchanged record would otherwise
+    // never move it.
+    const bool write = !SameSlotRecord(cur, next) || !installer::BootSlotGrubCfgCurrent(esp_vol, next);
+    const UpdateStatus rc = PublishBootSlotState(esp_vol, next, write, out_state);
+    if (rc == UpdateStatus::Ok && running == boot_slot::Slot::kInvalid)
+        return UpdateStatus::RunningSlotUnknown;
+    return rc;
+}
+
+UpdateStatus UpdaterPersistBootSlotState(const fat32::Volume* esp_vol, const boot_slot::State& state)
+{
+    return PublishBootSlotState(esp_vol, state, true, nullptr);
 }
 
 UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
                                        boot_slot::State* out_state)
 {
     const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
-    const boot_slot::State next = boot_slot::MarkHealthy(cur, ResolveRunningSlot(cur, cmdline_slot));
+    const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
+    if (running == boot_slot::Slot::kInvalid)
+    {
+        // Never confirm or promote a slot the kernel cannot identify; the
+        // record (and any pending install's tries) stays as it is.
+        (void)PublishBootSlotState(esp_vol, cur, false, out_state);
+        return UpdateStatus::RunningSlotUnknown;
+    }
+    const boot_slot::State next = boot_slot::MarkHealthy(cur, running);
     // Always written: refreshes last_healthy / tries on disk and regenerates
     // grub.cfg from the record, matching the pre-existing heartbeat persist.
     return PublishBootSlotState(esp_vol, next, true, out_state);

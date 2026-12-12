@@ -33,6 +33,7 @@
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/registry.h"
@@ -875,8 +876,10 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_exit_code = 0;
     p->linux_was_signaled = false;
     p->linux_exit_signal = 0;
+    p->linux_group_exit_latch = 0;
     for (u32 i = 0; i < sizeof(p->_linux_exit_pad); ++i)
         p->_linux_exit_pad[i] = 0;
+    p->linux_thread_exit_code = 0;
     p->linux_child_relation_count = 0;
     for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
     {
@@ -2272,6 +2275,14 @@ void RollbackLinuxParentRelation(Process* child)
     ProcessRelease(parent);
 }
 
+// Final reap: publish the fallback group status (the last thread-only
+// exit(2), else 0) unless exit_group or a fatal signal already did.
+void LinuxFinalizeGroupExit(Process* child)
+{
+    (void)ProcessLinuxPublishGroupExit(child, false, 0,
+                                       __atomic_load_n(&child->linux_thread_exit_code, __ATOMIC_ACQUIRE));
+}
+
 Process* QueueLinuxParentExit(Process* child)
 {
     Process* parent = child->linux_parent;
@@ -2307,6 +2318,9 @@ Process* QueueLinuxParentExit(Process* child)
             {
                 continue;
             }
+            // Every thread is gone: a group status nobody published comes
+            // from the last thread-only exit(2) (0 if none).
+            LinuxFinalizeGroupExit(child);
             relation.exit.exit_code = child->linux_exit_code;
             relation.exit.was_signaled = child->linux_was_signaled;
             relation.exit.exit_signal = child->linux_exit_signal;
@@ -2326,6 +2340,39 @@ Process* QueueLinuxParentExit(Process* child)
     KASSERT(published, "core/process", "Exited child lost its registered parent relation");
     child->linux_parent = nullptr;
     return parent;
+}
+
+// SIGCHLD for a Linux child whose last task was just reaped. Raised here,
+// from the kernel's final reap and after the parent's wait row is Exited,
+// so it fires exactly once per child, only after every thread of the group
+// is gone, and a SIGCHLD handler's waitpid(WNOHANG) always finds the child.
+// Kernel-originated: it bypasses the user-signal kCapDebug gate in
+// LinuxSignalDeliverInfo (that gate is about one process signalling
+// another, not the kernel reporting a child's exit). SIG_IGN drops it.
+void RaiseLinuxSigchld(Process* parent, const Process* child)
+{
+    constexpr u32 kSigChld = 17;
+    constexpr u64 kSigIgn = 1;
+    ScopedProcessRuntimeAccess parent_runtime(parent);
+    if (!parent_runtime)
+        return; // the parent is itself exiting; nobody can take the signal
+    if (::duetos::subsystems::linux::internal::LinuxSignalGetHandlerVa(parent, kSigChld) == kSigIgn)
+        return;
+    LinuxSigInfo info{};
+    info.signo = kSigChld;
+    info.pid = static_cast<i32>(child->pid);
+    info.uid = 0;
+    if (child->linux_was_signaled)
+    {
+        info.code = kLinuxCldKilledCode;
+        info.status = static_cast<i32>(child->linux_exit_signal & 0x7F);
+    }
+    else
+    {
+        info.code = kLinuxCldExitedCode;
+        info.status = static_cast<i32>(child->linux_exit_code & 0xFF);
+    }
+    (void)ProcessLinuxSignalSend(parent, info, 0, /*override_rlimit=*/true);
 }
 
 void TransferAcceptedServiceEndpointOwners(ProcessKey process)
@@ -2954,6 +3001,7 @@ void ProcessCompleteExitFromReaper(Process* process)
 
     if (parent_to_wake != nullptr)
     {
+        RaiseLinuxSigchld(parent_to_wake, process);
         // Waiters share one queue but can select different PIDs. WakeAll is
         // required: WakeOne could wake the wrong selector and strand the
         // waiter whose child actually exited.
@@ -3135,6 +3183,30 @@ u64 ProcessLinuxRlimitSigpendingEffective(const Process* process)
         return kLinuxSigQueueCap;
     const u64 cap = __atomic_load_n(&process->linux_rlimit_sigpending_cur, __ATOMIC_ACQUIRE);
     return cap > kLinuxSigQueueCap ? kLinuxSigQueueCap : cap;
+}
+
+bool ProcessLinuxPublishGroupExit(Process* process, bool was_signaled, u8 exit_signal, u32 exit_code)
+{
+    if (process == nullptr)
+        return false;
+    u8 expected = 0;
+    if (!__atomic_compare_exchange_n(&process->linux_group_exit_latch, &expected, u8{1}, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+    {
+        return false;
+    }
+    // Only the latch winner writes; the final reap reads after every task
+    // (and so this writer) has passed the scheduler's exit path.
+    process->linux_was_signaled = was_signaled;
+    process->linux_exit_signal = was_signaled ? static_cast<u8>(exit_signal & 0x7F) : u8{0};
+    process->linux_exit_code = was_signaled ? 0u : (exit_code & 0xFFu);
+    return true;
+}
+
+void ProcessLinuxRecordThreadExit(Process* process, u32 exit_code)
+{
+    if (process != nullptr)
+        __atomic_store_n(&process->linux_thread_exit_code, exit_code & 0xFFu, __ATOMIC_RELEASE);
 }
 
 i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,

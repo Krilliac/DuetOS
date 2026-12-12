@@ -373,6 +373,51 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     return true;
 }
 
+namespace
+{
+
+// True when `vol` has the ESP boot layout the slot record lives in (a
+// /boot directory). The dev / QEMU scratch volume has none.
+bool HasBootLayout(const fat32::Volume* vol)
+{
+    fat32::DirEntry boot_dir;
+    return vol != nullptr && fat32::Fat32LookupPath(vol, "/boot", &boot_dir) && (boot_dir.attributes & 0x10) != 0;
+}
+
+// The grub.cfg PersistSlotState writes for `state` when the caller passes
+// no GrubRootConfig. Returns its length (0 on overflow).
+u64 GenerateGrubCfg(const boot_slot::State& state, const boot_slot::GrubRootConfig* root_cfg, u8* out, u64 cap)
+{
+    namespace bs = fs::boot_slot;
+    bs::GrubRootConfig default_root{};
+    default_root.esp_root_hint = "(hd0,gpt1)";
+    default_root.system_root_hint = "(hd0,gpt2)";
+    default_root.esp_fs_uuid = nullptr;
+    default_root.system_fs_uuid = nullptr;
+    default_root.use_search_fallback = true;
+    return bs::GrubCfgGenerateWithRoot(state, (root_cfg != nullptr) ? root_cfg : &default_root, out, cap);
+}
+
+// Post-mkfs check that `dev` now holds DuetFS. duetfs_probe returns 1 for
+// DuetFS, 0 for not DuetFS and kProbeRefused when it could not look (the
+// metadata lock was refused inside a critical section). A refusal is not a
+// verdict: retry once, and if it is refused again report failure so the
+// install stops instead of trusting an unverified volume.
+bool DuetFsProbeConfirms(const duetfs::Device* dev)
+{
+    u32 probe = duetfs::duetfs_probe(dev);
+    if (probe == duetfs::kProbeRefused)
+        probe = duetfs::duetfs_probe(dev);
+    if (probe == 1)
+        return true;
+    core::Log(core::LogLevel::Warn, "fs/installer",
+              probe == duetfs::kProbeRefused ? "DuetFS probe refused twice; volume unverified"
+                                             : "DuetFS probe: volume is not DuetFS");
+    return false;
+}
+
+} // namespace
+
 const fat32::Volume* FindBootSlotVolume()
 {
     namespace bs = fs::boot_slot;
@@ -383,8 +428,38 @@ const fat32::Volume* FindBootSlotVolume()
         if (v != nullptr && !v->read_only && fat32::Fat32LookupPath(v, bs::kSlotStateFilePath, &entry))
             return v;
     }
+    // A volume without the record can still take one if it has the ESP
+    // layout. A dev boot's scratch volume has no /boot: nothing can persist.
     const fat32::Volume* v0 = fat32::Fat32Volume(0);
-    return (v0 != nullptr && !v0->read_only) ? v0 : nullptr;
+    return (v0 != nullptr && !v0->read_only && HasBootLayout(v0)) ? v0 : nullptr;
+}
+
+bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state)
+{
+    namespace bs = fs::boot_slot;
+    fat32::DirEntry grub_dir;
+    if (vol == nullptr || !fat32::Fat32LookupPath(vol, "/boot/grub", &grub_dir))
+        return true; // no grub.cfg is managed on this volume
+    u8 want[bs::kGrubCfgWithRootCapacity];
+    const u64 want_len = GenerateGrubCfg(state, nullptr, want, sizeof(want));
+    if (want_len == 0)
+        return true; // cannot generate one; rewriting would fail the same way
+    fat32::DirEntry cfg;
+    if (!fat32::Fat32LookupPath(vol, bs::kGrubCfgPath, &cfg) || cfg.size_bytes != want_len)
+        return false;
+    u8 chunk[256];
+    for (u64 off = 0; off < want_len; off += sizeof(chunk))
+    {
+        const u64 take = (want_len - off < sizeof(chunk)) ? (want_len - off) : sizeof(chunk);
+        if (fat32::Fat32ReadAt(vol, &cfg, off, chunk, take) != static_cast<i64>(take))
+            return false;
+        for (u64 i = 0; i < take; ++i)
+        {
+            if (chunk[i] != want[off + i])
+                return false;
+        }
+    }
+    return true;
 }
 
 bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& state,
@@ -393,6 +468,18 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
     namespace bs = fs::boot_slot;
     if (vol == nullptr)
         return false;
+    if (!HasBootLayout(vol))
+    {
+        // Expected on dev boots (the scratch volume has no ESP layout), so
+        // it is not a write failure: say so once, not on every persist.
+        static constinit bool s_no_layout_logged = false;
+        if (!s_no_layout_logged)
+        {
+            s_no_layout_logged = true;
+            core::Log(core::LogLevel::Info, "fs/installer", "boot-slot persist: volume has no /boot layout; skipped");
+        }
+        return false;
+    }
     struct Ctx
     {
         const fat32::Volume* vol;
@@ -414,16 +501,8 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
     fat32::DirEntry grub_dir;
     if (fat32::Fat32LookupPath(vol, "/boot/grub", &grub_dir))
     {
-        bs::GrubRootConfig default_root{};
-        default_root.esp_root_hint = "(hd0,gpt1)";
-        default_root.system_root_hint = "(hd0,gpt2)";
-        default_root.esp_fs_uuid = nullptr;
-        default_root.system_fs_uuid = nullptr;
-        default_root.use_search_fallback = true;
-        const bs::GrubRootConfig* effective_root = (root_cfg != nullptr) ? root_cfg : &default_root;
-
         u8 cfg[bs::kGrubCfgWithRootCapacity];
-        const u64 cfg_len = bs::GrubCfgGenerateWithRoot(state, effective_root, cfg, sizeof(cfg));
+        const u64 cfg_len = GenerateGrubCfg(state, root_cfg, cfg, sizeof(cfg));
         if (cfg_len == 0 || !WriteFileReplacing(vol, bs::kGrubCfgPath, cfg, cfg_len))
         {
             core::Log(core::LogLevel::Warn, "fs/installer", "boot-slot persist: grub.cfg regenerate failed");
@@ -620,7 +699,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
             core::Log(core::LogLevel::Error, "fs/installer", "Install: duetfs_mkfs(system) failed");
             return Status::SystemFormatFailed;
         }
-        if (duetfs::duetfs_probe(&sys_dev) == 0)
+        if (!DuetFsProbeConfirms(&sys_dev))
         {
             core::Log(core::LogLevel::Error, "fs/installer", "Install: DuetFS post-format probe rejected");
             return Status::SystemFormatFailed;

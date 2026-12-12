@@ -5912,3 +5912,28 @@ host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "v
 add_host_test(dp21_kpti_tlb)
 host_kernel_function(dp21_kpti_tlb mm/address_space.cpp "void ReloadCr3" dp21_reload_cr3)
 host_kernel_function(dp21_kpti_tlb arch/x86_64/smp.cpp "void FlushLocalCr3Callback" dp21_flush_local_cr3_callback)
+
+# w2k: NT translator NtTerminateProcess(self) ends the whole process via
+# SchedKillByProcess; NtTerminateThread still ends only the caller.
+add_host_test(w2k_nt_terminate_process)
+target_compile_definitions(test_w2k_nt_terminate_process PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2k_nt_terminate_process subsystems/translation/translate.cpp "i64 NtDoTerminateThread" w2k_nt_terminate_thread)
+host_kernel_function(w2k_nt_terminate_process subsystems/translation/translate.cpp "i64 NtDoTerminateProcess" w2k_nt_terminate_process)
+# w2k: the Linux group exit status is write-once (exit_group / fatal signal /
+# final-reap fallback); a thread-only exit(2) never overwrites it.
+add_host_test(w2k_linux_group_exit_status)
+target_compile_definitions(test_w2k_linux_group_exit_status PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "bool ProcessLinuxPublishGroupExit" w2k_publish_group_exit)
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "void ProcessLinuxRecordThreadExit" w2k_record_thread_exit)
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "void LinuxFinalizeGroupExit" w2k_finalize_group_exit)
+host_kernel_function(w2k_linux_group_exit_status subsystems/linux/syscall_proc.cpp "i64 DoExitGroup" w2k_do_exit_group)
+host_kernel_function(w2k_linux_group_exit_status subsystems/linux/syscall_proc.cpp "i64 DoExit" w2k_do_exit)
+# w2k (review): the hive frame carries a CRC-32 (kernel/util/crc32.cpp).
+target_sources(test_w2k_registry_hive_atomic PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp")
+# w2k: installer post-mkfs DuetFS check: only probe == 1 is DuetFS;
+# kProbeRefused is retried once and never read as a verdict.
+add_host_test(w2k_installer_duetfs_probe)
+target_compile_definitions(test_w2k_installer_duetfs_probe PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "bool DuetFsProbeConfirms" w2k_duetfs_probe_confirms)
+# w2k (review): heartbeat persist retries re-persist the charged record.
+host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "::duetos::fs::updater::UpdateStatus BootSlotTransition" w2k_boot_slot_transition)

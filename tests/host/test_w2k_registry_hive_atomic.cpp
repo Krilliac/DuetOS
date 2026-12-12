@@ -8,6 +8,12 @@
 // volume with no hive at all. The fix stages the new payload at
 // REGISTRY.TMP, verifies it, and only then replaces the final name; load
 // recovers from REGISTRY.TMP when the final name is gone.
+//
+// Review follow-up: both files carry a header (magic, version, length,
+// CRC-32). A torn or corrupt REGISTRY.HIV is never applied and never causes
+// the verified REGISTRY.TMP to be deleted; when neither verifies both are
+// kept; a read error on REGISTRY.HIV never falls back (and blocks saves);
+// after RecoveryStaged with REGISTRY.HIV absent, later saves still land.
 
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_HOST_TEST 1
@@ -20,6 +26,7 @@
 #include "sched/sched.h"
 #include "subsystems/win32/registry.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -41,6 +48,8 @@ fat::Volume g_vol{};
 std::map<std::string, std::vector<u8>> g_files;
 // Every create of a name in this set fails (empty = no injection).
 std::set<std::string> g_fail_create;
+// Every read of a name in this set comes back one byte short (I/O error).
+std::set<std::string> g_short_read;
 
 std::string Key(const char* path)
 {
@@ -108,6 +117,10 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
 } // namespace duetos::core
 
 namespace duetos::subsystems::win32::registry::detail
@@ -163,7 +176,9 @@ i64 Fat32ReadAt(const Volume*, const DirEntry* e, u64 offset, void* out, u64 len
     const auto it = g_files.find(e->name);
     if (it == g_files.end() || offset > it->second.size())
         return -1;
-    const u64 take = (len < it->second.size() - offset) ? len : it->second.size() - offset;
+    u64 take = (len < it->second.size() - offset) ? len : it->second.size() - offset;
+    if (g_short_read.count(it->first) != 0 && take != 0)
+        --take;
     std::memcpy(out, it->second.data() + offset, take);
     return static_cast<i64>(take);
 }
@@ -257,6 +272,95 @@ int main()
     reg::RegistryHiveLoad();
     EXPECT_TRUE(PoolHas("Gamma", 0x33333333u));
     EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
+
+    // ---- Verified frames ----------------------------------------------
+    // 6. A clean save of Delta gives the reference frame.
+    reg::detail::SidecarReset();
+    PlantValue(0, "Delta", 0x44444444u);
+    reg::RegistryHiveSave();
+    const std::vector<u8> delta = g_files["REGISTRY.HIV"];
+    EXPECT_TRUE(delta.size() > 16u);
+    std::vector<u8> torn = delta;
+    torn.resize(delta.size() / 2);
+    std::vector<u8> corrupt = delta;
+    corrupt[delta.size() - 3] ^= 0x01;
+
+    // 7. Torn REGISTRY.HIV + verified REGISTRY.TMP: load applies TMP and
+    //    promotes it; the verified copy is not deleted before that.
+    g_files["REGISTRY.HIV"] = torn;
+    g_files["REGISTRY.TMP"] = delta;
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_TRUE(PoolHas("Delta", 0x44444444u));
+    EXPECT_TRUE(g_files["REGISTRY.HIV"] == delta);
+    EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
+
+    // 8. Corrupt (bit-flipped, right size) REGISTRY.HIV + verified TMP.
+    g_files["REGISTRY.HIV"] = corrupt;
+    g_files["REGISTRY.TMP"] = delta;
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_TRUE(PoolHas("Delta", 0x44444444u));
+    EXPECT_TRUE(g_files["REGISTRY.HIV"] == delta);
+    EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
+
+    // 9. Verified HIV + corrupt TMP: HIV applied, TMP dropped.
+    g_files["REGISTRY.TMP"] = corrupt;
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_TRUE(PoolHas("Delta", 0x44444444u));
+    EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
+
+    // 10. Neither verifies: nothing applied, both files kept byte-exact.
+    g_files["REGISTRY.HIV"] = corrupt;
+    g_files["REGISTRY.TMP"] = torn;
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_FALSE(PoolHas("Delta", 0x44444444u));
+    EXPECT_TRUE(g_files["REGISTRY.HIV"] == corrupt);
+    EXPECT_TRUE(g_files["REGISTRY.TMP"] == torn);
+    // A legacy / headerless hive is not trusted either.
+    g_files.erase("REGISTRY.TMP");
+    g_files["REGISTRY.HIV"] = std::vector<u8>(delta.begin() + 16, delta.end());
+    reg::RegistryHiveLoad();
+    EXPECT_FALSE(PoolHas("Delta", 0x44444444u));
+
+    // 11. A later save supersedes unverified files with the live pool.
+    g_files["REGISTRY.HIV"] = corrupt;
+    g_files["REGISTRY.TMP"] = torn;
+    PlantValue(1, "Eps", 0x55555555u);
+    reg::RegistryHiveSave();
+    EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_TRUE(PoolHas("Eps", 0x55555555u));
+
+    // 12. After RecoveryStaged (REGISTRY.HIV absent, verified TMP), a save
+    //     with no intervening load still lands.
+    g_files.erase("REGISTRY.HIV");
+    g_files["REGISTRY.TMP"] = delta;
+    PlantValue(2, "Zeta", 0x66666666u);
+    reg::RegistryHiveSave();
+    EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_TRUE(PoolHas("Zeta", 0x66666666u));
+    const std::vector<u8> zeta = g_files["REGISTRY.HIV"];
+
+    // 13. A short read of a valid REGISTRY.HIV is a read error, not
+    //     corruption: no fallback to TMP, nothing deleted, saves blocked.
+    g_files["REGISTRY.TMP"] = delta;
+    g_short_read = {"REGISTRY.HIV"};
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_FALSE(PoolHas("Delta", 0x44444444u));
+    EXPECT_TRUE(g_files["REGISTRY.HIV"] == zeta);
+    EXPECT_TRUE(g_files["REGISTRY.TMP"] == delta);
+    g_short_read.clear();
+    PlantValue(3, "Eta", 0x77777777u);
+    reg::RegistryHiveSave();
+    EXPECT_TRUE(g_files["REGISTRY.HIV"] == zeta);
+    EXPECT_TRUE(g_files["REGISTRY.TMP"] == delta);
 
     return duetos_host_test::finish_main("w2k_registry_hive_atomic");
 }

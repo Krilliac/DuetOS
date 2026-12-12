@@ -118,9 +118,13 @@ workload (settings app, a handful of compat shims) does not fill it.
 
 ## On-Disk Hive Format
 
-`REGISTRY.HIV` lives at the FAT32 root. Format: **line-oriented
-ASCII**, deliberately human-readable so an operator can `cat` the
-file on another OS to debug.
+`REGISTRY.HIV` lives at the FAT32 root. Each file is a 16-byte header
+(magic `DHIV`, u32 version 1, u32 payload length, u32 CRC-32 of the
+payload, little-endian) followed by the payload, so a torn or corrupt
+file is detected instead of applied. Headerless files from earlier
+builds fail the check. The payload is **line-oriented ASCII**, still
+human-readable after the header so an operator can inspect it on
+another OS.
 
 ```
 v|80000002|Software\DuetOS\Runtime|Version|1|1.0.0
@@ -160,16 +164,27 @@ before the syscall returns. Two rules keep that cheap and safe:
   in-RAM value change stands (Windows flushes hives lazily too) and the
   last-written buffer is left alone, so the next mutation retries.
 
-`RegistryHiveLoad()` treats `REGISTRY.HIV` as authoritative whenever it
-exists and deletes a stale `REGISTRY.TMP` beside it. When only
-`REGISTRY.TMP` exists (the save stopped after removing the old hive),
-the loader applies the staging copy and promotes it back to
-`REGISTRY.HIV`. A save also drops a stale `REGISTRY.TMP` first while
-the final hive is present, since the replace primitive refuses to
-overwrite a non-matching staging file.
+`RegistryHiveLoad()` checks the header of each candidate.
+`REGISTRY.HIV` is used whenever it verifies, and a `REGISTRY.TMP` beside
+it is then deleted as stale. `REGISTRY.TMP` is used only when
+`REGISTRY.HIV` is missing or fails the check. It is applied and then
+promoted back to `REGISTRY.HIV`, and the replace primitive drops it only
+after the new `REGISTRY.HIV` verifies. When neither file verifies, both
+are kept and a WARN is logged. A read error on `REGISTRY.HIV` (a short
+read after retries, as opposed to a failed check) never falls back to
+`REGISTRY.TMP`. It disables saves for that boot, so a possibly good hive
+is never overwritten from a partly loaded pool.
+
+The replace primitive refuses a non-matching staging file, so a save
+first clears `REGISTRY.TMP`. It is deleted when `REGISTRY.HIV`
+verifies. If only `REGISTRY.TMP` verifies (for example after a
+`RecoveryStaged` save left `REGISTRY.HIV` absent), it is promoted first.
+If neither verifies, the live pool supersedes both.
 
 Host test: `tests/host/test_w2k_registry_hive_atomic.cpp` (create
-failures on either name, staging recovery, stale staging cleanup).
+failures on either name, staging recovery, stale staging cleanup,
+torn and corrupt HIV/TMP combinations, headerless files, short reads,
+saves after `RecoveryStaged`).
 
 ## Capability Gates
 

@@ -5,6 +5,7 @@
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
+#include "util/crc32.h"
 
 /*
  * Registry hive persistence — REGISTRY.HIV on the FAT32 root.
@@ -16,7 +17,13 @@
  * static .rodata-backed key tree stays the source of truth fo
  * built-in defaults.
  *
- * On-disk format (line-oriented ASCII; comment lines start `#`):
+ * On-disk frame: a 16-byte header -- magic "DHIV", u32 version (1), u32
+ * payload length, u32 CRC-32 (IEEE) of the payload, all little-endian --
+ * followed by the payload. Load accepts a file only if the magic, version,
+ * length (== file size - 16) and CRC all check out, so a torn or corrupt
+ * file is never applied.
+ *
+ * Payload (line-oriented ASCII; comment lines start `#`):
  *   v|<root_hex>|<path>|<name>|<type_dec>|<data_hex>
  *   t|<root_hex>|<path>|<name>
  *
@@ -41,9 +48,11 @@
  *
  * Durability: a save writes, reads back and flushes REGISTRY.TMP before
  * REGISTRY.HIV is replaced (Fat32ReplaceAtPathPreservingOld), so a failed
- * create or power loss never leaves the volume without a hive. Load
- * prefers REGISTRY.HIV and falls back to REGISTRY.TMP only when the final
- * name is missing.
+ * create or power loss never leaves the volume without a hive. Load uses
+ * REGISTRY.HIV when it verifies and falls back to REGISTRY.TMP only when
+ * REGISTRY.HIV is missing or fails verification (never on a read error).
+ * REGISTRY.TMP is deleted only once a verified REGISTRY.HIV exists; when
+ * neither verifies both are kept and a WARN is logged.
  *
  * Context: kernel. RegistryHiveLoad must run AFTER FAT32 is mounted
  * AND AFTER RegistrySelfTest, so the consistency probes don't
@@ -69,8 +78,20 @@ constexpr const char kHiveStagingPath[] = "REGISTRY.TMP";
 // Header line + a few comment bytes -> 33 KiB scratch.
 constexpr u64 kPayloadCap = 33 * 1024;
 
+// File frame (see the top comment): magic, version, length, CRC-32.
+constexpr u64 kHiveHeaderBytes = 16;
+constexpr u32 kHiveMagic = 0x56494844u; // "DHIV" little-endian
+constexpr u32 kHiveVersion = 1;
+constexpr u64 kHiveFileCap = kHiveHeaderBytes + kPayloadCap;
+// A read error is retried this many times before the file counts as
+// unreadable (distinct from "fails verification").
+constexpr u32 kHiveReadAttempts = 3;
+
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
+// Set when load could not read REGISTRY.HIV (I/O error, not corruption):
+// the live pool may be missing its contents, so saves must not replace it.
+constinit bool g_persist_blocked = false;
 
 // Mutex serializing concurrent hive saves / loads / selftest against the shared
 // static scratch buffers (`g_last_payload` / `buf`) and FAT32 hive persistence.
@@ -430,6 +451,68 @@ void ApplyPayload(const char* buf, u64 len)
     }
 }
 
+void PutU32(char* dst, u32 v)
+{
+    for (u32 i = 0; i < 4; ++i)
+        dst[i] = static_cast<char>((v >> (8 * i)) & 0xFFu);
+}
+
+u32 GetU32(const char* src)
+{
+    u32 v = 0;
+    for (u32 i = 0; i < 4; ++i)
+        v |= static_cast<u32>(static_cast<u8>(src[i])) << (8 * i);
+    return v;
+}
+
+// Fill the header in front of `payload_len` bytes already at
+// file[kHiveHeaderBytes..). Returns the whole file length.
+u64 SealHive(char* file, u64 payload_len)
+{
+    PutU32(file, kHiveMagic);
+    PutU32(file + 4, kHiveVersion);
+    PutU32(file + 8, static_cast<u32>(payload_len));
+    PutU32(file + 12, util::Crc32(reinterpret_cast<const u8*>(file + kHiveHeaderBytes), payload_len));
+    return kHiveHeaderBytes + payload_len;
+}
+
+// True when `file[0..file_len)` is a complete, intact hive frame.
+bool VerifyHive(const char* file, u64 file_len)
+{
+    if (file_len < kHiveHeaderBytes || GetU32(file) != kHiveMagic || GetU32(file + 4) != kHiveVersion)
+        return false;
+    const u64 payload_len = GetU32(file + 8);
+    if (payload_len != file_len - kHiveHeaderBytes || payload_len > kPayloadCap)
+        return false;
+    return GetU32(file + 12) == util::Crc32(reinterpret_cast<const u8*>(file + kHiveHeaderBytes), payload_len);
+}
+
+enum class HiveRead : u8
+{
+    Missing,    // no regular file at the path
+    Invalid,    // read in full but fails the frame check (torn / corrupt)
+    Unreadable, // read error after retries: contents unknown
+    Valid,      // verified; `buf[0..*len)` holds the frame
+};
+
+HiveRead ReadHiveFile(const fat::Volume* v, const char* path, char* buf, u64* len)
+{
+    fat::DirEntry e;
+    if (!fat::Fat32LookupPath(v, path, &e) || (e.attributes & 0x10) != 0)
+        return HiveRead::Missing;
+    if (e.size_bytes < kHiveHeaderBytes || e.size_bytes > kHiveFileCap)
+        return HiveRead::Invalid;
+    for (u32 attempt = 0; attempt < kHiveReadAttempts; ++attempt)
+    {
+        if (fat::Fat32ReadAt(v, &e, 0, buf, e.size_bytes) == static_cast<i64>(e.size_bytes))
+        {
+            *len = e.size_bytes;
+            return VerifyHive(buf, e.size_bytes) ? HiveRead::Valid : HiveRead::Invalid;
+        }
+    }
+    return HiveRead::Unreadable;
+}
+
 } // namespace
 
 void RegistryHiveLoad()
@@ -444,36 +527,23 @@ void RegistryHiveLoad()
     {
         return;
     }
-    static char buf[kPayloadCap];
-    i64 n = -1;
-    const auto read_candidate = [&](const char* path) -> bool
-    {
-        fat::DirEntry e;
-        if (!fat::Fat32LookupPath(v, path, &e) || (e.attributes & 0x10) != 0)
-        {
-            return false;
-        }
-        if (e.size_bytes == 0 || e.size_bytes > kPayloadCap)
-        {
-            KLOG_WARN_S("win32/reg-hive", "hive file size out of range, ignoring", "path", path);
-            return false;
-        }
-        n = fat::Fat32ReadAt(v, &e, 0, buf, e.size_bytes);
-        if (n != static_cast<i64>(e.size_bytes))
-        {
-            KLOG_WARN_S("win32/reg-hive", "hive file read failed", "path", path);
-            return false;
-        }
-        return true;
-    };
-
-    // REGISTRY.HIV stays authoritative while it exists: both names present
+    static char buf[kHiveFileCap];
+    u64 n = 0;
+    // REGISTRY.HIV is authoritative while it verifies: both names present
     // means a save stopped before its delete-old commit point (or only the
     // staging cleanup failed). REGISTRY.TMP is the recovery source only when
-    // the final name is gone -- the window Fat32ReplaceAtPathPreservingOld
-    // reports as RecoveryStaged.
+    // REGISTRY.HIV is missing or fails verification -- never when it merely
+    // could not be read, since replacing it would destroy a possibly good
+    // hive.
+    const HiveRead hive = ReadHiveFile(v, kHivePath, buf, &n);
+    if (hive == HiveRead::Unreadable)
+    {
+        g_persist_blocked = true;
+        KLOG_WARN("win32/reg-hive", "REGISTRY.HIV unreadable; registry persistence disabled this boot");
+        return;
+    }
     bool from_staging = false;
-    if (read_candidate(kHivePath))
+    if (hive == HiveRead::Valid)
     {
         fat::DirEntry stale;
         if (fat::Fat32LookupPath(v, kHiveStagingPath, &stale) && (stale.attributes & 0x10) == 0 &&
@@ -482,24 +552,35 @@ void RegistryHiveLoad()
             KLOG_WARN("win32/reg-hive", "REGISTRY.TMP stale cleanup deferred");
         }
     }
-    else if (read_candidate(kHiveStagingPath))
-    {
-        from_staging = true;
-    }
     else
     {
-        return; // first boot, or neither name holds a complete hive
+        const HiveRead staging = ReadHiveFile(v, kHiveStagingPath, buf, &n);
+        if (staging != HiveRead::Valid)
+        {
+            // Keep both files: neither is verified, and deleting either could
+            // destroy the only recoverable bytes. The next save supersedes
+            // them with the live pool.
+            if (hive == HiveRead::Invalid || staging != HiveRead::Missing)
+                KLOG_WARN("win32/reg-hive", "no hive file passed verification; keeping REGISTRY.HIV/TMP");
+            return; // first boot when both are missing
+        }
+        from_staging = true;
     }
+    const char* payload = buf + kHiveHeaderBytes;
+    const u64 payload_len = n - kHiveHeaderBytes;
     detail::SidecarReset();
-    ApplyPayload(buf, static_cast<u64>(n));
+    ApplyPayload(payload, payload_len);
     // Seed g_last_payload so the first SetValueKey-driven save
     // doesn't write a no-op file. Recompute from the live pool —
     // round-tripping through FormatPayload normalises whitespace.
     g_last_len = FormatPayload(g_last_payload, kPayloadCap);
     if (from_staging)
     {
+        // The staging bytes match REGISTRY.TMP exactly, so the replace
+        // resumes that promotion: REGISTRY.HIV is rewritten and verified
+        // before REGISTRY.TMP is dropped.
         const fat::Fat32ReplaceStatus promoted =
-            fat::Fat32ReplaceAtPathPreservingOld(v, kHivePath, kHiveStagingPath, buf, static_cast<u64>(n));
+            fat::Fat32ReplaceAtPathPreservingOld(v, kHivePath, kHiveStagingPath, buf, n);
         if (promoted != fat::Fat32ReplaceStatus::Committed &&
             promoted != fat::Fat32ReplaceStatus::CommittedStagingRetained)
         {
@@ -523,31 +604,63 @@ void RegistryHiveSave()
     {
         return;
     }
-    static char buf[kPayloadCap];
-    const u64 len = FormatPayload(buf, kPayloadCap);
-    if (len == 0)
+    if (g_persist_blocked)
+    {
+        return; // load could not read REGISTRY.HIV; never overwrite it blind
+    }
+    static char buf[kHiveFileCap];
+    const u64 payload_len = FormatPayload(buf + kHiveHeaderBytes, kPayloadCap);
+    if (payload_len == 0)
     {
         return;
     }
-    if (BytewiseEqual(buf, len, g_last_payload, g_last_len))
+    if (BytewiseEqual(buf + kHiveHeaderBytes, payload_len, g_last_payload, g_last_len))
     {
         return;
     }
+    const u64 len = SealHive(buf, payload_len);
     // Never delete the live hive before its replacement is durable: the new
-    // payload is created, read back and flushed at REGISTRY.TMP first, and
+    // frame is created, read back and flushed at REGISTRY.TMP first, and
     // REGISTRY.HIV is only touched after that verified copy exists. A failed
     // create or a power cut at any step leaves either the old hive or the
     // verified staging copy, which RegistryHiveLoad recovers.
     //
-    // A leftover REGISTRY.TMP from an earlier aborted save would make the
-    // replace refuse (it never discards a non-matching staging file). Drop
-    // it only while REGISTRY.HIV is still present; without the final name
-    // the staging file may be the only durable copy.
-    fat::DirEntry stale_staging;
-    fat::DirEntry live_hive;
-    if (fat::Fat32LookupPath(v, kHiveStagingPath, &stale_staging) && (stale_staging.attributes & 0x10) == 0 &&
-        fat::Fat32LookupPath(v, kHivePath, &live_hive))
+    // The replace refuses a REGISTRY.TMP whose bytes differ from the new
+    // frame (it may be the only durable copy), so clear the staging name
+    // first without ever dropping the last verified copy:
+    //   - REGISTRY.HIV verifies: REGISTRY.TMP is a stale leftover; delete it.
+    //   - else REGISTRY.TMP verifies (REGISTRY.HIV missing or corrupt, e.g.
+    //     after RecoveryStaged): promote it to REGISTRY.HIV first.
+    //   - else neither verifies: nothing durable to protect; the live pool
+    //     supersedes both.
+    fat::DirEntry staging_entry;
+    if (fat::Fat32LookupPath(v, kHiveStagingPath, &staging_entry) && (staging_entry.attributes & 0x10) == 0)
     {
+        static char disk[kHiveFileCap];
+        u64 disk_len = 0;
+        const HiveRead hive = ReadHiveFile(v, kHivePath, disk, &disk_len);
+        const HiveRead staging =
+            hive == HiveRead::Valid ? HiveRead::Missing : ReadHiveFile(v, kHiveStagingPath, disk, &disk_len);
+        if (hive == HiveRead::Unreadable || staging == HiveRead::Unreadable)
+        {
+            KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save deferred; hive file unreadable");
+            return;
+        }
+        if (staging == HiveRead::Valid)
+        {
+            const fat::Fat32ReplaceStatus promoted =
+                fat::Fat32ReplaceAtPathPreservingOld(v, kHivePath, kHiveStagingPath, disk, disk_len);
+            if (promoted != fat::Fat32ReplaceStatus::Committed &&
+                promoted != fat::Fat32ReplaceStatus::CommittedStagingRetained)
+            {
+                KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save deferred; REGISTRY.TMP promotion failed");
+                return;
+            }
+        }
+        else if (hive != HiveRead::Valid)
+        {
+            KLOG_WARN("win32/reg-hive", "superseding unverified REGISTRY.HIV/TMP with the live registry");
+        }
         (void)fat::Fat32DeleteAtPath(v, kHiveStagingPath);
     }
     const fat::Fat32ReplaceStatus replace =
@@ -567,11 +680,11 @@ void RegistryHiveSave()
     }
     if (replace == fat::Fat32ReplaceStatus::CommittedStagingRetained)
         KLOG_WARN("win32/reg-hive", "REGISTRY.HIV committed; REGISTRY.TMP cleanup deferred");
-    for (u64 i = 0; i < len; ++i)
+    for (u64 i = 0; i < payload_len; ++i)
     {
-        g_last_payload[i] = buf[i];
+        g_last_payload[i] = buf[kHiveHeaderBytes + i];
     }
-    g_last_len = len;
+    g_last_len = payload_len;
 }
 
 void RegistryHiveSelfTest()

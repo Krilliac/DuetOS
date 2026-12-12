@@ -423,6 +423,13 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     return PersistSlotStateWithRoot(vol, state, nullptr);
 }
 
+// The boot-attempt grub.cfg reconcile is exercised by
+// test_w2k_boot_slot_accounting; this suite never drives it.
+bool BootSlotGrubCfgCurrent(const fat32::Volume*, const boot_slot::State&)
+{
+    return true;
+}
+
 } // namespace duetos::fs::installer
 
 namespace
