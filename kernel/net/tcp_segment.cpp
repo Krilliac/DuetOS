@@ -864,8 +864,11 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
             t.rtx_deadline = NowTicks() + t.rto_ticks;
     }
     // Deferred FIN: every queued byte is sequenced, so the FIN can take
-    // the next sequence number.
-    if (t.tx_closed && t.sndbuf_count == 0)
+    // the next sequence number. The FIN occupies one sequence number, so
+    // it also waits for one byte of peer window: with the window shut the
+    // persist timer below probes until the peer reopens it, and with the
+    // window full of in-flight data the ACKs for that data re-enter here.
+    if (t.tx_closed && t.sndbuf_count == 0 && (t.snd_nxt - t.snd_una) < t.snd_wnd)
     {
         SendSegment(t, kFlagAck | kFlagFin, t.snd_nxt, t.rcv_nxt, nullptr, 0);
         ++t.snd_nxt; // FIN consumes one
@@ -885,7 +888,9 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     // the sender. Any other condition (window open again, or nothing
     // left to send) disarms it; the next opened-window ACK lands here
     // and clears the probe so normal transmission resumes.
-    if (t.snd_wnd == 0 && t.sndbuf_count > 0)
+    // A FIN still waiting in Established / CloseWait counts as queued data.
+    const bool fin_waiting = t.tx_closed && (t.state == State::Established || t.state == State::CloseWait);
+    if (t.snd_wnd == 0 && (t.sndbuf_count > 0 || fin_waiting))
     {
         if (t.persist_deadline == 0)
         {
@@ -1757,22 +1762,34 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                     (void)ProcessAck(t, ack, po.has_timestamp, po.tsecr);
                 }
             }
-            // Did this ACK clear our FIN?
-            if (t.state == State::FinWait1 && t.rtx_count == 0)
+            // Did this ACK clear our FIN? In FinWait1 / Closing / LastAck
+            // our FIN is the last sequence number sent (snd_nxt - 1), so it
+            // is acknowledged only by ack == snd_nxt (RFC 9293 3.10.7.4).
+            // An empty retransmit queue is NOT enough: the FIN never sits
+            // in it, so an ACK of the last data byte would otherwise pass
+            // for a FIN ACK and stop the FIN retransmit.
+            const bool fin_outstanding =
+                t.state == State::FinWait1 || t.state == State::Closing || t.state == State::LastAck;
+            if (fin_outstanding && ack == t.snd_nxt)
             {
-                if (t.peer_fin_seen)
+                // ProcessAck only advances snd_una over queued data; the
+                // FIN's sequence number is ours to retire here.
+                t.snd_una = ack;
+                if (t.state == State::LastAck)
+                {
+                    DropTcb(idx);
+                    return;
+                }
+                if (t.state == State::Closing || t.peer_fin_seen)
                     EnterTimeWait(t);
                 else
                     t.state = State::FinWait2;
             }
-            else if (t.state == State::Closing && t.rtx_count == 0)
+            else if (fin_outstanding && t.rtx_count == 0 && t.rtx_deadline == 0)
             {
-                EnterTimeWait(t);
-            }
-            else if (t.state == State::LastAck && t.rtx_count == 0)
-            {
-                DropTcb(idx);
-                return;
+                // ProcessAck disarms the timer once the data is acked; the
+                // FIN is still unacknowledged, so keep its retransmit armed.
+                t.rtx_deadline = NowTicks() + t.rto_ticks;
             }
             // RFC 6675's pipe-driven recovery owns its own transmit loop;
             // all other valid ACKs must retry queued data after their ACK /
@@ -1804,10 +1821,9 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
                 t.state = State::CloseWait;
                 break;
             case State::FinWait1:
-                if (t.rtx_count == 0)
-                    EnterTimeWait(t);
-                else
-                    t.state = State::Closing;
+                // Still FinWait1 after the ACK step above means our FIN is
+                // unacknowledged: simultaneous close (RFC 9293 3.10.7.4).
+                t.state = State::Closing;
                 break;
             case State::FinWait2:
                 EnterTimeWait(t);
@@ -2096,17 +2112,8 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     }
     const Ipv4Address local_ip = interface.ip;
 
-    // RFC 1122 3.2.1.3(g): 127/8 must never appear outside a host. Every
-    // OnSegment caller is a physical NIC (loopback TCP never leaves the
-    // socket layer), so a 127/8 source here is spoofed. Drop it silently:
-    // no RST, no TCB match, no listener.
-    if (peer_ip.octets[0] == 127)
-    {
-        sync::SpinLockRelease(g_tcb_lock, lock_flags);
-        KLOG_ONCE_WARN_V("net/tcp", "dropped martian 127/8-source segment arriving on a NIC (dst port)", dst_port);
-        KLOG_DEBUG_V("net/tcp", "martian loopback-source segment, iface", iface_index);
-        return;
-    }
+    // 127/8 source or destination segments never get here: the IPv4 layer
+    // drops them as RFC 1122 3.2.1.3(g) martians (Ipv4HandleIncoming).
 
     // Look up an existing TCB by exact 5-tuple.
     const u32 idx = LookupExact(interface.binding, local_ip, dst_port, peer_ip, src_port);

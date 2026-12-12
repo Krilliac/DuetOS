@@ -137,9 +137,10 @@ void TimerTick()
             t.rtx_deadline = now + t.rto_ticks;
         }
 
-        // FinWait1 / LastAck retransmit FIN if not acked.
-        if ((t.state == State::FinWait1 || t.state == State::LastAck) && t.rtx_count == 0 && t.rtx_deadline != 0 &&
-            now >= t.rtx_deadline)
+        // FinWait1 / Closing / LastAck retransmit FIN if not acked. The
+        // FIN is the last sequence number (snd_nxt - 1) in all three.
+        if ((t.state == State::FinWait1 || t.state == State::Closing || t.state == State::LastAck) &&
+            t.rtx_count == 0 && t.rtx_deadline != 0 && now >= t.rtx_deadline)
         {
             if (t.retries >= kMaxRetries)
             {
@@ -154,6 +155,29 @@ void TimerTick()
             SendSegment(t, kFlagAck | kFlagFin, t.snd_nxt - 1, t.rcv_nxt, nullptr, 0);
             ++g_stats.retrans;
             t.rtx_deadline = now + t.rto_ticks;
+        }
+
+        // Orphaned FIN_WAIT_2 timeout (RFC 9293 3.10.4 leaves FIN_WAIT_2
+        // unbounded; RFC 1122 4.2.2.13 / Linux tcp_fin_timeout bound it for
+        // connections no process can read any more). Nobody holds a
+        // reference (refs == 0) and our FIN is acknowledged, so only the
+        // peer's FIN can retire the TCB; a peer that never sends it would
+        // pin a slot forever. timewait_deadline is otherwise unused before
+        // TIME_WAIT, so it carries this deadline.
+        if (t.state == State::FinWait2 && t.refs == 0)
+        {
+            if (t.timewait_deadline == 0)
+            {
+                t.timewait_deadline = now + MsToTicks(kFinWait2OrphanTimeoutMs);
+            }
+            else if (now >= t.timewait_deadline)
+            {
+                ++g_stats.timeouts;
+                SendSegment(t, kFlagRst | kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
+                ++g_stats.rst_tx;
+                DropTcb(i);
+                continue;
+            }
         }
 
         // Delayed ACK timer.
@@ -185,9 +209,30 @@ void TimerTick()
         // disarms this timer and resumes sending, breaking the deadlock
         // a lost window-reopening ACK would otherwise cause. Re-arm with
         // exponential backoff capped at kMaxRtoMs.
-        if ((t.state == State::Established || t.state == State::CloseWait) && t.snd_wnd == 0 && t.sndbuf_count > 0 &&
-            t.persist_deadline != 0 && now >= t.persist_deadline)
+        //
+        // A deferred FIN (tx_closed in these states) counts as queued
+        // data. A connected socket probes indefinitely while the peer
+        // answers (RFC 1122 4.2.2.17), but an orphan (refs == 0: closed
+        // and released, nobody can read or write it) is bounded like a
+        // retransmit: after kMaxRetries unanswered-by-a-window probes it
+        // is reset and freed (RFC 6429), so a peer holding a zero window
+        // cannot pin TCB slots forever. `retries` is that counter: it is
+        // only cleared when the peer acknowledges new data.
+        if ((t.state == State::Established || t.state == State::CloseWait) && t.snd_wnd == 0 &&
+            (t.sndbuf_count > 0 || t.tx_closed) && t.persist_deadline != 0 && now >= t.persist_deadline)
         {
+            if (t.refs == 0 && t.tx_closed)
+            {
+                if (t.retries >= kMaxRetries)
+                {
+                    ++g_stats.timeouts;
+                    SendSegment(t, kFlagRst | kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
+                    ++g_stats.rst_tx;
+                    DropTcb(i);
+                    continue;
+                }
+                ++t.retries;
+            }
             SendSegment(t, kFlagAck, t.snd_una - 1, t.rcv_nxt, nullptr, 0);
             ++g_stats.persist_probes;
             t.persist_backoff_ticks = t.persist_backoff_ticks ? (t.persist_backoff_ticks * 2) : t.rto_ticks;

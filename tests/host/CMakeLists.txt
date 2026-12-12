@@ -5521,6 +5521,13 @@ target_include_directories(
     BEFORE
     PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
 )
+# Controllable TickCount() so TCP timer deadlines can expire; prepended after
+# host_shim so it shadows host_shim/time/tick.h for this target only.
+target_include_directories(
+    test_tcp_w2i_close_mss_accept
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/w2i_tick_shim"
+)
 target_include_directories(
     test_tcp_w2i_close_mss_accept
     PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"

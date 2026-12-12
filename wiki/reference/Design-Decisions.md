@@ -15467,3 +15467,25 @@ _2026-08-13_
   STATUS_PENDING interim as a final response.
 - **Revisit when:** SMB3 encryption lands (needs AES-CCM for 3.0, the encryption negotiate context for
   3.1.1), Kerberos auth is added, or signing-capabilities negotiation (AES-GMAC) is wanted.
+
+### Loopback-bound TCP listeners never get a wire TCB; 127/8 and ::1 are martians on a NIC (2026-12-12)
+
+- **Scope & commit:** deep-pass findings D-BS1 and follow-up (a40278e9 + follow-up). Files:
+  `kernel/net/{socket,tcp_segment,stack}.cpp`. Page:
+  [`TCP-State-Machine`](../networking/TCP-State-Machine.md#loopback-listeners-and-martians).
+- **Decision:**
+  1. `SocketListen` on a socket bound to 127/8 (or `::ffff:127/8` on a dual-stack socket) only marks it
+     listening. It never calls `tcp::Listen`; the in-kernel loopback short-circuit in `SocketConnect` is
+     the only way in.
+  2. The segment path matches a listener only when its address is the wildcard or the interface address,
+     so a TCB bound to any other address never sees a wire SYN (the SYN gets a RST like a closed port).
+  3. `Ipv4HandleIncoming` drops any packet whose source or destination is 127/8, and the ethertype
+     dispatch drops IPv6 packets with `::1` or `::ffff:127/8` in either address, before the firewall or a
+     transport sees them (RFC 1122 3.2.1.3(g), RFC 4291 2.5.3). Once-WARN plus DEBUG detail.
+- **Why:** 127/8 has no interface of its own. Registering the listener on the active NIC (the old fallback)
+  let a LAN peer reach a service that asked for loopback-only exposure, and tied the loopback listener's
+  life to that NIC's.
+- **Rules out:** Putting a loopback listener on "some" interface as a fallback, matching listeners by
+  interface + port alone, and accepting spoofed loopback addresses from the wire.
+- **Revisit when:** A real loopback network interface lands (then loopback TCP goes through it, and the
+  martian rule stays for physical NICs only).

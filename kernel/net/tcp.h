@@ -59,7 +59,10 @@ inline constexpr u32 kInitialRtoMs = 1000;
 inline constexpr u32 kMinRtoMs = 200;
 inline constexpr u32 kMaxRtoMs = 60'000;
 inline constexpr u32 kTimeWaitMs = 4000; ///< 2 * MSL, MSL = 2 s for v0.
-inline constexpr u32 kDelackMs = 200;    ///< Delayed ACK timeout.
+/// An orphaned (released, refs == 0) FIN_WAIT_2 TCB is reset after this
+/// long without the peer's FIN (same default as Linux tcp_fin_timeout).
+inline constexpr u32 kFinWait2OrphanTimeoutMs = 60'000;
+inline constexpr u32 kDelackMs = 200; ///< Delayed ACK timeout.
 
 // MSL — Maximum Segment Lifetime. RFC-793 §3.3 suggests 2 minutes;
 // we use 2 s in v0 because the lab + CI workloads churn TIME_WAIT

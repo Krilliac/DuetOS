@@ -86,6 +86,51 @@ SYN_SENT ─SYN+ACK──> ESTABLISHED  <──ACK── ┘
 
 Simultaneous close: `FIN_WAIT_1` + peer FIN → `CLOSING` → `TIME_WAIT`.
 
+### Close, the deferred FIN, and leaving the FIN states
+
+- **The FIN is queued behind unsent data** (RFC 9293 3.10.4). `Close()`
+  and the last `Release()` only set `tx_closed` and call
+  `DrainSendBuffer`. The TCB stays `ESTABLISHED` / `CLOSE_WAIT` until
+  `sndbuf` is empty; `DrainSendBuffer` then sends the FIN at `snd_nxt`
+  and moves to `FIN_WAIT_1` / `LAST_ACK`. The FIN also needs one byte
+  of peer window; behind a zero window the persist timer probes until
+  the peer reopens it (a waiting FIN counts as queued data).
+- **Only an ACK of the FIN retires it.** In `FIN_WAIT_1`, `CLOSING` and
+  `LAST_ACK` the FIN is the last sequence number (`snd_nxt - 1`), so the
+  state advances only when `ack == snd_nxt`. An ACK of the last data
+  byte leaves the state alone and re-arms the FIN retransmit, which the
+  timer runs in all three states.
+- **Orphans are bounded.** Once nobody holds a reference (`refs == 0`)
+  and the TCB is closed, a zero-window persist is capped at
+  `kMaxRetries` probes, and `FIN_WAIT_2` at `kFinWait2OrphanTimeoutMs`
+  (60 s, as Linux `tcp_fin_timeout`). Either limit sends a RST and frees
+  the slot (RFC 6429). A referenced socket keeps probing as long as the
+  peer answers (RFC 1122 4.2.2.17).
+
+### Accept queue
+
+A child joins its listener's accept ring once its handshake
+completes. `AcceptNonblocking` / `AcceptNonblockingV6` / `BacklogCount`
+treat `ESTABLISHED` **and** `CLOSE_WAIT` children as acceptable, so a
+peer that sends data and FIN before `accept()` still hands over its
+bytes and then EOF. A queued child found in any other live state is
+reset and dropped when popped, never left holding a slot.
+
+### Loopback listeners and martians
+
+- A socket bound to 127/8 (or `::ffff:127/8`) never gets a wire TCB:
+  `SocketListen` only marks it listening and the loopback
+  short-circuit in `SocketConnect` serves it.
+- `OnSegment` matches a listener only if it is bound to the wildcard or
+  to the interface address; a SYN for a listener bound elsewhere gets a
+  RST like a closed port.
+- `Ipv4HandleIncoming` drops packets with a 127/8 source or destination,
+  and the ethertype dispatch drops IPv6 packets with `::1` or
+  `::ffff:127/8` in either address, before the firewall or any
+  transport (RFC 1122 3.2.1.3(g), RFC 4291 2.5.3). Once-WARN plus DEBUG
+  detail. See the
+  [Design-Decisions entry](../reference/Design-Decisions.md).
+
 ## Segment dispatch
 
 ```
@@ -194,12 +239,12 @@ silently.
 
 | Option | Negotiated on | Honoured by v1? |
 |---|---|---|
-| MSS (RFC 879) | SYN | Yes — caps `mss_send`. |
+| MSS (RFC 879) | SYN | Yes — caps `mss_send`. Data segments carry at most `mss_send` minus the 12 timestamp bytes when timestamps are on (RFC 6691 / RFC 9293 3.7.1); SACK blocks and the AccECN option shrink to the frame room left, so every frame fits 1514 bytes and a retransmit always fits too. |
 | Window scale (RFC 7323) | SYN | Yes — we advertise wscale=0, accept peer's. |
 | SACK-permitted (RFC 2018) | SYN | Yes — `peer_supports_sack` captured both sides; SACK blocks emitted from the OoO reassembly queue on every ACK that carries OoO state. |
 | SACK (RFC 2018 / RFC 6675) | Any non-SYN ACK | Yes, both directions — RX emits up to 4 blocks per ACK, most-recent-first; TX consumes inbound blocks into the per-segment `sacked` bits + the RFC 6675 hole scoreboard that drives pipe-based fast recovery (see Congestion control below). |
 | Timestamps (RFC 7323) | SYN, every seg | Yes — drives RTT estimation + PAWS. |
-| ECN (RFC 3168) | SYN flag bits + IP TOS | Yes (negotiation **and** data plane) — connector sends SYN with ECE+CWR, listener echoes ECE; on `ecn_ok` connections data segments leave with ECT(0), an inbound CE mark schedules the ECE echo, and an inbound ECE halves cwnd through the CA hooks + announces CWR. AccECN (RFC 9768) deliberately omitted. |
+| ECN (RFC 3168) | SYN flag bits + IP TOS | Yes (negotiation **and** data plane) — connector sends SYN with ECE+CWR, listener echoes ECE; on `ecn_ok` connections data segments leave with ECT(0), an inbound CE mark schedules the ECE echo, and an inbound ECE halves cwnd through the CA hooks + announces CWR. AccECN (RFC 9768) is negotiated and carried too (see the `rfc9768 accecn` self-test). |
 
 The selftest covers the option-encoder/decoder round-trip and
 explicitly asserts SACK block emission from the OoO queue,
@@ -245,9 +290,6 @@ two sentinels above). On any failure: `[net/tcp-selftest] FAIL
 These get explicit roadmap rows; future slices retire them one at
 a time.
 
-- **No AccECN (RFC 9768).** Classic RFC 3168 ECN feedback only —
-  one ECE-driven reduction per window, no per-packet CE counting.
-  Revisit if/when an L4S / DOCSIS target needs it.
 - **ECN is IPv4-only.** The IPv6 RX path doesn't thread the
   traffic-class ECN field (`ip_ce` defaults to false); pairs with
   the v6 socket-layer work (the v6 TCB demux is itself a GAP).
@@ -256,8 +298,8 @@ a time.
   Revisit if ECN blackholing shows up against real middleboxes.
 - **No SYN cookies.** SYN flood defense is a backlog-overflow drop
   in v1. A follow-up slice adds RFC-4987 SYN cookies.
-- **No persist timer.** Zero-window probes piggyback on the
-  retransmit timer.
+- **Persist probes are unbounded for a referenced socket.** RFC 1122
+  4.2.2.17 behaviour: only orphaned TCBs are capped (see Close above).
 - **Window-scale advertised as 0.** We accept the peer's shift but
   advertise 0 ourselves. Bump to 7 once `kRcvBufBytes` grows past
   64 KiB.

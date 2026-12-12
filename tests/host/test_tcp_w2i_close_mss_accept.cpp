@@ -13,6 +13,12 @@
 //   BS4  a child the peer half-closed before accept() stays accept()able, its
 //        data then EOF are readable, and a dead queued child is dropped, not
 //        leaked.
+//   BS12 only an ACK of our FIN (ack == snd_nxt) leaves FinWait1 / Closing /
+//        LastAck; an ACK of the last data byte does not.
+//   stack.cpp martians: 127/8 (IPv4) and ::1 / ::ffff:127/8 (IPv6) source or
+//        destination arriving on a NIC is dropped before any transport.
+//   orphans  a released TCB stuck in zero-window persist, or in FIN_WAIT_2,
+//        is reset after a bound instead of pinning a slot forever.
 //
 // Drives the real stack through NetStackInjectRx and captures every frame
 // the TX hook sees. Single-threaded: every injected frame is processed (and
@@ -25,6 +31,7 @@
 #include "net/stack.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
+#include "time/tick.h" // w2i_tick_shim: controllable TickCount()
 
 #include <cstring>
 #include <vector>
@@ -126,7 +133,7 @@ u16 TcpChecksum(Ipv4Address src_ip, Ipv4Address dst_ip, const u8* tcp, u32 tcp_l
 // Inject one peer -> host IPv4/TCP segment. `opts` length must be a multiple
 // of 4. The TCP checksum is filled so the stack's verification runs.
 void InjectTcp(Ipv4Address src_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack, u8 flags, u16 window, const u8* opts,
-               u32 opts_len, const u8* payload, u32 payload_len)
+               u32 opts_len, const u8* payload, u32 payload_len, Ipv4Address dst_ip = kHostIp)
 {
     std::vector<u8> f(14 + 20 + 20 + opts_len + payload_len, 0);
     for (u32 i = 0; i < 6; ++i)
@@ -146,7 +153,7 @@ void InjectTcp(Ipv4Address src_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack,
     for (u32 i = 0; i < 4; ++i)
     {
         ip[12 + i] = src_ip.octets[i];
-        ip[16 + i] = kHostIp.octets[i];
+        ip[16 + i] = dst_ip.octets[i];
     }
     const u16 ip_ck = Ipv4HeaderChecksum(ip, 20);
     ip[10] = u8(ip_ck >> 8);
@@ -169,7 +176,7 @@ void InjectTcp(Ipv4Address src_ip, u16 src_port, u16 dst_port, u32 seq, u32 ack,
         std::memcpy(tcp + 20, opts, opts_len);
     if (payload_len > 0)
         std::memcpy(tcp + 20 + opts_len, payload, payload_len);
-    const u16 ck = TcpChecksum(src_ip, kHostIp, tcp, tcp_len);
+    const u16 ck = TcpChecksum(src_ip, dst_ip, tcp, tcp_len);
     tcp[16] = u8(ck >> 8);
     tcp[17] = u8(ck & 0xFF);
     NetStackInjectRx(g_binding, f.data(), f.size());
@@ -591,6 +598,291 @@ int TestBs1LoopbackListenerNotOnWire()
     return 0;
 }
 
+// -------------------------------------------------------------------
+// BS12: only an ACK of our FIN (ack == snd_nxt) leaves FinWait1 /
+// Closing / LastAck; an ACK of the last data byte does not.
+// -------------------------------------------------------------------
+int TestBs12OnlyFinAckRetiresFin()
+{
+    ResetStack();
+    const tcp::TcbId lid = tcp::Listen(0, kAnyIp, 9500, 4);
+    ASSERT_TRUE(lid != tcp::kInvalidTcbId);
+    const u8 data[100]{};
+
+    // (a) FinWait1 -> FinWait2 only on the FIN ACK; the FIN stays armed.
+    Peer a;
+    a.port = 50500;
+    a.local_port = 9500;
+    ASSERT_TRUE(Handshake(a, 0x5000));
+    const tcp::TcbId ca = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(ca != tcp::kInvalidTcbId);
+    EXPECT_EQ(tcp::Send(ca, data, sizeof(data)), 100);
+    tcp::Close(ca);
+    EXPECT_EQ(static_cast<int>(tcp::GetState(ca)), static_cast<int>(tcp::State::FinWait1));
+    u32 ia = 0;
+    ASSERT_TRUE(ti::DecodeId(ca, &ia));
+    a.Send(a.snd_nxt, a.host_iss + 1 + 100, kAck, 65535, nullptr, 0); // data only
+    EXPECT_EQ(static_cast<int>(tcp::GetState(ca)), static_cast<int>(tcp::State::FinWait1));
+    EXPECT_TRUE(ti::g_tcbs[ia].rtx_deadline != 0);                    // FIN retransmit still armed
+    a.Send(a.snd_nxt, a.host_iss + 1 + 101, kAck, 65535, nullptr, 0); // covers the FIN
+    EXPECT_EQ(static_cast<int>(tcp::GetState(ca)), static_cast<int>(tcp::State::FinWait2));
+    tcp::Abort(ca);
+
+    // (b) Simultaneous close: peer FIN acking only our data -> Closing, and
+    //     Closing -> TimeWait only once the FIN ACK arrives.
+    Peer b;
+    b.port = 50501;
+    b.local_port = 9500;
+    ASSERT_TRUE(Handshake(b, 0x5100));
+    const tcp::TcbId cb = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(cb != tcp::kInvalidTcbId);
+    EXPECT_EQ(tcp::Send(cb, data, sizeof(data)), 100);
+    tcp::Close(cb);
+    b.Send(b.snd_nxt, b.host_iss + 1 + 100, kAck | kFin, 65535, nullptr, 0);
+    b.snd_nxt += 1;
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cb)), static_cast<int>(tcp::State::Closing));
+    b.Send(b.snd_nxt, b.host_iss + 1 + 101, kAck, 65535, nullptr, 0);
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cb)), static_cast<int>(tcp::State::TimeWait));
+    tcp::Abort(cb);
+
+    // (c) LastAck -> Closed only on the FIN ACK.
+    Peer c;
+    c.port = 50502;
+    c.local_port = 9500;
+    ASSERT_TRUE(Handshake(c, 0x5200));
+    const tcp::TcbId cc = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(cc != tcp::kInvalidTcbId);
+    c.Send(c.snd_nxt, c.host_iss + 1, kAck | kFin, 65535, nullptr, 0);
+    c.snd_nxt += 1;
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cc)), static_cast<int>(tcp::State::CloseWait));
+    EXPECT_EQ(tcp::Send(cc, data, sizeof(data)), 100);
+    tcp::Close(cc);
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cc)), static_cast<int>(tcp::State::LastAck));
+    c.Send(c.snd_nxt, c.host_iss + 1 + 100, kAck, 65535, nullptr, 0); // data only
+    EXPECT_TRUE(tcp::Alive(cc));
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cc)), static_cast<int>(tcp::State::LastAck));
+    c.Send(c.snd_nxt, c.host_iss + 1 + 101, kAck, 65535, nullptr, 0); // covers the FIN
+    EXPECT_FALSE(tcp::Alive(cc));
+
+    tcp::Close(lid);
+    return 0;
+}
+
+// Raw IPv6 frame (no transport: next header 59) from the peer MAC.
+void InjectIpv6(const u8 (&src)[16], const u8 (&dst)[16])
+{
+    u8 f[14 + 40]{};
+    for (u32 i = 0; i < 6; ++i)
+    {
+        f[i] = kHostMac.octets[i];
+        f[6 + i] = kPeerMac.octets[i];
+    }
+    f[12] = 0x86;
+    f[13] = 0xDD;
+    f[14] = 0x60;
+    f[14 + 6] = 59; // no next header
+    f[14 + 7] = 64;
+    std::memcpy(f + 14 + 8, src, 16);
+    std::memcpy(f + 14 + 24, dst, 16);
+    NetStackInjectRx(g_binding, f, sizeof(f));
+}
+
+// -------------------------------------------------------------------
+// Martian loopback destinations arriving on a NIC are dropped before any
+// transport sees them (RFC 1122 3.2.1.3(g), RFC 4291 2.5.3).
+// -------------------------------------------------------------------
+int TestMartianLoopbackDestinationsDropped()
+{
+    ResetStack();
+    // IPv4: a LAN SYN addressed to 127.0.0.1 must not reach a wildcard
+    // listener (the TCP layer only sees the interface address).
+    const tcp::TcbId wild = tcp::Listen(0, kAnyIp, 9600, 4);
+    ASSERT_TRUE(wild != tcp::kInvalidTcbId);
+    const u8 syn_opts[8] = {2, 4, 0x05, 0xB4, 4, 2, 1, 1};
+    const u32 in_use = TcbsInUse();
+    size_t before = g_frames.size();
+    InjectTcp(kPeerIp, 50600, 9600, 0x6000, 0, kSyn, 65535, syn_opts, sizeof(syn_opts), nullptr, 0, kLoopIp);
+    EXPECT_EQ(g_frames.size(), before);
+    EXPECT_EQ(TcbsInUse(), in_use);
+    tcp::Close(wild);
+
+    // IPv6: ::1 or ::ffff:127.0.0.1 in either address never reaches the
+    // IPv6 layer; an ordinary link-local -> all-nodes frame does.
+    const u8 loop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const u8 mapped127[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1};
+    const u8 peer_ll[16] = {0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xFF, 0xFE, 0x12, 0x34, 0x20};
+    const u8 all_nodes[16] = {0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const u64 rx0 = Ipv6StatsRead().rx_packets;
+    InjectIpv6(peer_ll, loop6);
+    InjectIpv6(peer_ll, mapped127);
+    InjectIpv6(loop6, all_nodes);
+    EXPECT_EQ(Ipv6StatsRead().rx_packets, rx0);
+    InjectIpv6(peer_ll, all_nodes);
+    EXPECT_EQ(Ipv6StatsRead().rx_packets, rx0 + 1);
+    return 0;
+}
+
+void AdvanceTicksAndTick(u64 delta)
+{
+    duetos::time::g_w2i_test_ticks += delta;
+    tcp::TimerTick();
+}
+
+bool RstTo(const Peer& p, size_t from)
+{
+    for (size_t i = from; i < g_frames.size(); ++i)
+    {
+        const Seg s = Parse(g_frames[i]);
+        if (s.tcp && s.dst_port == p.port && (s.flags & kRst) != 0)
+            return true;
+    }
+    return false;
+}
+
+// -------------------------------------------------------------------
+// BS2 follow-ups: the Release() path defers the FIN too, and a FIN whose
+// data is all sent waits for the peer to reopen a closed window.
+// -------------------------------------------------------------------
+int TestBs2ReleaseAndClosedWindowFin()
+{
+    ResetStack();
+    const tcp::TcbId lid = tcp::Listen(0, kAnyIp, 9800, 4);
+    ASSERT_TRUE(lid != tcp::kInvalidTcbId);
+
+    // (a) Release() with unsent data: FIN only after the last byte.
+    Peer a;
+    a.port = 50800;
+    a.local_port = 9800;
+    ASSERT_TRUE(Handshake(a, 0x8000));
+    const tcp::TcbId ca = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(ca != tcp::kInvalidTcbId);
+    constexpr u32 kTotal = 20000;
+    const std::vector<u8> data = Pattern(kTotal, 11);
+    StreamCheck sc(kTotal);
+    EXPECT_EQ(tcp::Send(ca, data.data(), kTotal), static_cast<i32>(kTotal));
+    tcp::Release(ca); // last reference: implicit close
+    sc.Scan(a);
+    EXPECT_FALSE(sc.fin_seen);
+    for (u32 round = 0; round < 128 && !sc.fin_seen; ++round)
+    {
+        a.Send(a.snd_nxt, a.host_iss + 1 + sc.highest_end, kAck, 65535, nullptr, 0);
+        sc.Scan(a);
+    }
+    EXPECT_TRUE(sc.fin_seen);
+    EXPECT_EQ(sc.ContiguousBytes(), kTotal);
+    EXPECT_EQ(sc.fin_offset, kTotal);
+    EXPECT_TRUE(std::memcmp(sc.data.data(), data.data(), kTotal) == 0);
+    tcp::Abort(ca);
+
+    // (b) All data sent and acked, then the peer shuts its window: close()
+    //     must not push the FIN into the zero window; persist carries it.
+    Peer b;
+    b.port = 50801;
+    b.local_port = 9800;
+    ASSERT_TRUE(Handshake(b, 0x8100));
+    const tcp::TcbId cb = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(cb != tcp::kInvalidTcbId);
+    const u8 small[100]{};
+    EXPECT_EQ(tcp::Send(cb, small, sizeof(small)), 100);
+    b.Send(b.snd_nxt, b.host_iss + 1 + 100, kAck, 0, nullptr, 0);
+    const size_t before = g_frames.size();
+    tcp::Close(cb);
+    StreamCheck sb(100);
+    sb.scanned = before;
+    sb.Scan(b);
+    EXPECT_FALSE(sb.fin_seen);
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cb)), static_cast<int>(tcp::State::Established));
+    u32 ib = 0;
+    ASSERT_TRUE(ti::DecodeId(cb, &ib));
+    EXPECT_TRUE(ti::g_tcbs[ib].persist_deadline != 0);
+    b.Send(b.snd_nxt, b.host_iss + 1 + 100, kAck, 65535, nullptr, 0); // window update
+    sb.Scan(b);
+    EXPECT_TRUE(sb.fin_seen);
+    EXPECT_EQ(sb.fin_offset, 100u);
+    EXPECT_EQ(static_cast<int>(tcp::GetState(cb)), static_cast<int>(tcp::State::FinWait1));
+    tcp::Abort(cb);
+
+    tcp::Close(lid);
+    return 0;
+}
+
+// -------------------------------------------------------------------
+// Orphaned TCBs cannot pin a slot forever: persist against a zero window
+// is bounded once nobody holds a reference, and so is FIN_WAIT_2.
+// -------------------------------------------------------------------
+int TestOrphanPersistAndFinWait2Bounded()
+{
+    ResetStack();
+    duetos::time::g_w2i_test_ticks = 1000;
+    constexpr u64 kBigStep = 100'000'000; // past any RTO / persist / FIN_WAIT_2 deadline
+    const tcp::TcbId lid = tcp::Listen(0, kAnyIp, 9900, 8);
+    ASSERT_TRUE(lid != tcp::kInvalidTcbId);
+    const std::vector<u8> data = Pattern(20000, 5);
+
+    // Two connections with unsent data behind a zero window, both closed;
+    // only `orphan` is also released.
+    Peer po, pk;
+    po.port = 50900;
+    pk.port = 50901;
+    po.local_port = pk.local_port = 9900;
+    ASSERT_TRUE(Handshake(po, 0x9000));
+    const tcp::TcbId orphan = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(Handshake(pk, 0x9100));
+    const tcp::TcbId kept = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(orphan != tcp::kInvalidTcbId && kept != tcp::kInvalidTcbId);
+    StreamCheck so(20000), sk(20000);
+    EXPECT_EQ(tcp::Send(orphan, data.data(), 20000), 20000);
+    EXPECT_EQ(tcp::Send(kept, data.data(), 20000), 20000);
+    so.Scan(po);
+    sk.Scan(pk);
+    po.Send(po.snd_nxt, po.host_iss + 1 + so.highest_end, kAck, 0, nullptr, 0);
+    pk.Send(pk.snd_nxt, pk.host_iss + 1 + sk.highest_end, kAck, 0, nullptr, 0);
+    tcp::Close(orphan);
+    tcp::Close(kept);
+    tcp::Release(orphan);
+    size_t before = g_frames.size();
+    for (u32 i = 0; i < tcp::kMaxRetries + 3 && tcp::Alive(orphan); ++i)
+        AdvanceTicksAndTick(kBigStep);
+    EXPECT_FALSE(tcp::Alive(orphan));
+    EXPECT_TRUE(RstTo(po, before));
+    // The referenced socket keeps probing while the peer stays alive.
+    for (u32 i = 0; i < 2 * tcp::kMaxRetries; ++i)
+        AdvanceTicksAndTick(kBigStep);
+    EXPECT_TRUE(tcp::Alive(kept));
+    EXPECT_EQ(static_cast<int>(tcp::GetState(kept)), static_cast<int>(tcp::State::Established));
+    tcp::Abort(kept);
+
+    // FIN_WAIT_2: our FIN acknowledged, the peer never sends its own.
+    Peer fo, fk;
+    fo.port = 50902;
+    fk.port = 50903;
+    fo.local_port = fk.local_port = 9900;
+    ASSERT_TRUE(Handshake(fo, 0x9200));
+    const tcp::TcbId fw_orphan = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(Handshake(fk, 0x9300));
+    const tcp::TcbId fw_kept = tcp::AcceptNonblocking(lid, nullptr, nullptr);
+    ASSERT_TRUE(fw_orphan != tcp::kInvalidTcbId && fw_kept != tcp::kInvalidTcbId);
+    tcp::Close(fw_orphan);
+    tcp::Close(fw_kept);
+    fo.Send(fo.snd_nxt, fo.host_iss + 2, kAck, 65535, nullptr, 0); // acks the FIN
+    fk.Send(fk.snd_nxt, fk.host_iss + 2, kAck, 65535, nullptr, 0);
+    EXPECT_EQ(static_cast<int>(tcp::GetState(fw_orphan)), static_cast<int>(tcp::State::FinWait2));
+    EXPECT_EQ(static_cast<int>(tcp::GetState(fw_kept)), static_cast<int>(tcp::State::FinWait2));
+    tcp::Release(fw_orphan);
+    before = g_frames.size();
+    for (u32 i = 0; i < 4 && tcp::Alive(fw_orphan); ++i)
+        AdvanceTicksAndTick(kBigStep);
+    EXPECT_FALSE(tcp::Alive(fw_orphan));
+    EXPECT_TRUE(RstTo(fo, before));
+    EXPECT_TRUE(tcp::Alive(fw_kept));
+    EXPECT_EQ(static_cast<int>(tcp::GetState(fw_kept)), static_cast<int>(tcp::State::FinWait2));
+    tcp::Abort(fw_kept);
+
+    tcp::Close(lid);
+    duetos::time::g_w2i_test_ticks = 0;
+    return 0;
+}
+
 } // namespace
 
 int main()
@@ -602,6 +894,14 @@ int main()
     if (TestBs3FullMssWithTimestampsFitsFrame() != 0)
         return 1;
     if (TestBs4HalfClosedChildIsAcceptable() != 0)
+        return 1;
+    if (TestBs12OnlyFinAckRetiresFin() != 0)
+        return 1;
+    if (TestMartianLoopbackDestinationsDropped() != 0)
+        return 1;
+    if (TestBs2ReleaseAndClosedWindowFin() != 0)
+        return 1;
+    if (TestOrphanPersistAndFinWait2Bounded() != 0)
         return 1;
     return ::duetos_host_test::finish_main("tcp_w2i_close_mss_accept");
 }

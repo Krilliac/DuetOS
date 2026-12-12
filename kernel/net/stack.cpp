@@ -1827,6 +1827,17 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         src_ip_hdr.octets[i] = ip[12 + i];
         dst_ip_hdr.octets[i] = ip[16 + i];
     }
+    // RFC 1122 3.2.1.3(g): 127/8 never appears outside a host. Every caller
+    // of this path is a physical NIC (loopback traffic stays in the socket
+    // layer), so a 127/8 source or destination here is spoofed. Drop it
+    // before the firewall and any transport handler sees it.
+    if (src_ip_hdr.octets[0] == 127 || dst_ip_hdr.octets[0] == 127)
+    {
+        KLOG_ONCE_WARN_V("net/ipv4", "dropped martian 127/8 packet arriving on a NIC (iface)", iface_index);
+        KLOG_DEBUG_V("net/ipv4", "martian 127/8 packet: src first octet", src_ip_hdr.octets[0]);
+        KLOG_DEBUG_V("net/ipv4", "martian 127/8 packet: dst first octet", dst_ip_hdr.octets[0]);
+        return false;
+    }
     {
         const firewall::Proto fw_proto = ToFwProto(ip[9]);
         u16 src_port = 0;
@@ -3965,6 +3976,22 @@ IfaceCounters InterfaceCountersRead(u32 iface_index)
 namespace
 {
 
+// RFC 4291 2.5.3: ::1 must never arrive on an interface. A v4-mapped
+// ::ffff:127/8 is the IPv6 spelling of the RFC 1122 IPv4 loopback martian.
+static bool Ipv6AddressBytesAreLoopback(const u8* a)
+{
+    bool zero_head = true;
+    for (u32 i = 0; i < 10; ++i)
+        zero_head = zero_head && a[i] == 0;
+    if (!zero_head)
+        return false;
+    bool v6_loopback = a[10] == 0 && a[11] == 0 && a[15] == 1;
+    for (u32 i = 12; i < 15; ++i)
+        v6_loopback = v6_loopback && a[i] == 0;
+    const bool mapped_127 = a[10] == 0xFF && a[11] == 0xFF && a[12] == 127;
+    return v6_loopback || mapped_127;
+}
+
 void InjectRxInternal(u32 iface_index, u64 expected_generation, const void* frame, u64 len)
 {
     if (frame == nullptr || len < 14)
@@ -4002,8 +4029,22 @@ void InjectRxInternal(u32 iface_index, u64 expected_generation, const void* fram
         (void)Ipv4HandleIncoming(iface_index, frame, len);
         break;
     case kEtherTypeIpv6:
+    {
+        // Martian loopback (RFC 4291 2.5.3 / RFC 1122 3.2.1.3(g)): drop
+        // before the IPv6 layer dispatches to any transport. Source at
+        // eth+14+8, destination at eth+14+24.
+        constexpr u64 kIpv6SrcOffset = 14 + 8;
+        constexpr u64 kIpv6DstOffset = 14 + 24;
+        if (len >= 14 + kIpv6HeaderBytes &&
+            (Ipv6AddressBytesAreLoopback(eth + kIpv6SrcOffset) || Ipv6AddressBytesAreLoopback(eth + kIpv6DstOffset)))
+        {
+            KLOG_ONCE_WARN_V("net/ipv6", "dropped martian loopback packet arriving on a NIC (iface)", iface_index);
+            KLOG_DEBUG_V("net/ipv6", "martian loopback packet: dst last byte", eth[kIpv6DstOffset + 15]);
+            break;
+        }
         (void)Ipv6HandleIncoming(iface_index, frame, len);
         break;
+    }
     default:
         // Silently drop unknown ethertypes — no upper protocol
         // claims them. Per-ethertype counter goes to the generic
