@@ -5737,6 +5737,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+)
 # dp21 (DP-21 KPTI groundwork): Meltdown verdict (AMD/Hygon never affected,
 # others unless ARCH_CAPABILITIES.RDCL_NO) that gates the KPTI decision.
 add_host_test(dp21_meltdown_detect)
