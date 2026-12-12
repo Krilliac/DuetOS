@@ -172,6 +172,14 @@ enum Cap : u32
     // routed deliberately. The cap targets the unsolicited
     // GLOBAL polling surface that turns any process into a
     // keylogger.
+    //
+    // Also gates microphone capture: SYS_AUDIO_READ and the
+    // capture ops (4..7, 9) of SYS_AUDIO_DEVICE_INFO
+    // (kernel/syscall/audio_syscall.cpp). Without it a caller
+    // sees "no capture device". Playback is not gated.
+    // GAP: microphone shares kCapInput; a dedicated capture cap
+    // is pending - revisit (every holder of input polling, e.g.
+    // the auditor / developer roles, can also record).
     kCapInput = 7,
 
     // Mutate the firewall rule table. Read access (snapshot the

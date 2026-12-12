@@ -7387,8 +7387,8 @@
       "authorization": {
         "mode": "dynamic",
         "capabilities": [],
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "owner": "kernel/syscall/audio_syscall.cpp",
+        "rationale": "Playback ops (0-3, 8) are open. Capture ops (4-7, 9) report capture presence, format and position only to callers holding kCapInput (the SYS_AUDIO_READ capture gate); other callers see no capture device."
       },
       "object_rights": {
         "mode": "none",
@@ -8875,7 +8875,7 @@
     {
       "name": "SYS_AUDIO_READ",
       "number": 235,
-      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Ensures capture stream is started, bounded-copies available frames via CopyToUser, and returns frames read (0 if inactive, empty, bad args, or fault).",
+      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Requires kCapInput (handler-enforced, before the capture stream is started); bounded-copies available frames via CopyToUser and returns frames read (0 if the caller lacks kCapInput, inactive, empty, bad args, or fault).",
       "status": "implemented",
       "arguments": [
         {
@@ -8889,12 +8889,12 @@
           "description": "byte capacity of the destination buffer"
         }
       ],
-      "returns": "number of captured S16LE-stereo frames copied into rdi, or 0 on inactive/empty/fault",
+      "returns": "number of captured S16LE-stereo frames copied into rdi, or 0 on inactive/empty/fault or when the caller lacks kCapInput",
       "authorization": {
         "mode": "dynamic",
         "capabilities": [],
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "Matches SYS_AUDIO_DEVICE_INFO / SYS_AUDIO_WRITE dynamic open audio policy."
+        "owner": "kernel/syscall/audio_syscall.cpp",
+        "rationale": "Capture gate: DoAudioRead requires kCapInput before CaptureStart and reports no capture device (0 frames) otherwise, matching SYS_AUDIO_DEVICE_INFO ops 4-7. Kept dynamic, not a static gate row, because capture APIs poll and a static row would count every capless poll toward the sandbox-denial kill threshold."
       },
       "object_rights": {
         "mode": "none",

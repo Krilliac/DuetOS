@@ -198,12 +198,15 @@ i64 DoCapget(u64 user_hdr, u64 user_data)
     }
     if (user_data != 0)
     {
-        // Three u32 cap masks (effective / permitted /
-        // inheritable) per "set" — 24 bytes for v3 (two 32-bit
-        // halves), 12 bytes for v1/v2. Report the empty cap
-        // set; v0 doesn't model the Linux ABI capability mask.
+        // struct __user_cap_data_struct is three u32 masks
+        // (effective / permitted / inheritable). uapi
+        // linux/capability.h: _LINUX_CAPABILITY_U32S_1 = 1 for
+        // v1, _LINUX_CAPABILITY_U32S_2 = _U32S_3 = 2 for v2 and
+        // v3, so v2/v3 callers pass an array of two structs (24
+        // bytes) and v1 one (12). Report the empty cap set; v0
+        // doesn't model the Linux ABI capability mask.
         u32 zeros[6] = {0, 0, 0, 0, 0, 0};
-        const u32 sz = (hdr.version == kCapV3) ? 24 : 12;
+        const u32 sz = (hdr.version == kCapV1) ? 12 : 24;
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_data), zeros, sz))
             return kEFAULT;
     }
@@ -236,10 +239,11 @@ i64 DoCapset(u64 user_hdr, u64 user_data)
     // succeeds. Any set bit is a change v0 cannot apply: -EPERM (the
     // Linux answer for a capset beyond what the task holds) instead of
     // a silent success that leaves the caller believing it is
-    // confined. v3 carries two 32-bit halves per mask (24 bytes),
-    // v1/v2 one (12 bytes).
+    // confined. v2 and v3 carry two 32-bit halves per mask (two
+    // structs, 24 bytes: _LINUX_CAPABILITY_U32S_2/_3 = 2), v1 one
+    // (12 bytes), so bits 32+ are seen for v2 as well as v3.
     u32 sets[6] = {0, 0, 0, 0, 0, 0};
-    const u32 sz = (hdr.version == kCapV3) ? 24 : 12;
+    const u32 sz = (hdr.version == kCapV1) ? 12 : 24;
     if (!mm::CopyFromUser(sets, reinterpret_cast<const void*>(user_data), sz))
         return kEFAULT;
     const u32 words = sz / static_cast<u32>(sizeof(u32));

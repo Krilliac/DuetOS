@@ -70,8 +70,32 @@ The Linux thunks do **not** carry their own privilege model. Every
 effect a Linux binary can have on the system goes through a
 cap-gated native DuetOS syscall — file writes through `kCapFsWrite`,
 thread creation through `kCapSpawnThread`, and so on. Linux
-credential calls (`setuid`, `setgid`) remain ABI-shape facades that do not
-grant authority. Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
+credential calls are honest facades over a single modelled identity
+(uid = gid = 0, no Linux capability bits): `setuid` / `setgid` /
+`setre*id` / `setres*id` succeed only when the request changes nothing
+(the modelled id 0, or -1 "unchanged" for the `re`/`res` forms), and
+return `-EPERM` for any other id (`setuid(-1)` / `setgid(-1)` is
+`-EINVAL`, as on Linux). `setgroups`
+accepts only an empty list (`-EINVAL` above `NGROUPS_MAX`, else
+`-EPERM`). `capset` returns `-EPERM` for any non-zero bit (it used to
+report success for drops it never applied) and `capget` reports the
+empty set. For `_LINUX_CAPABILITY_VERSION_2` and `_3` both calls use two
+`__user_cap_data_struct` entries (24 bytes, bits 32+ included); v1 uses
+one (12 bytes). So a program that drops privilege and checks the result
+is never told a change happened when it did not
+(`kernel/subsystems/linux/syscall_cred.cpp`).
+
+**COM1 output is cap-gated.** fd 1/2 start as the reserved tty, which is
+COM1 (the kernel log). Writing there needs `kCapSerialConsole`, like
+native `SYS_WRITE`; the check is shared by `write` / `writev` on fd 1/2,
+`sendfile` to a reserved-tty fd (refused before any input is read) and
+`open("/dev/tty")` + `write`. A denial returns `-EACCES`, logs
+`[linux] denied tty-write`, and counts toward the sandbox denial
+threshold. When fd 1/2 have been redirected (pipe, regular file),
+`write` and `sendfile` follow the fd's real target. The Linux boot smoke
+workloads that print their results hold `kCapSerialConsole`
+(`ring3_smoke.cpp`); `linux-devtty-deny` / `linux-devtty-allow` exercise
+the `/dev/tty` path with and without it. Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
 `PR_CAPBSET_DROP`, `PR_GET/SET_SECUREBITS`, `PR_SET/GET_NO_NEW_PRIVS`,
 `PR_CAP_AMBIENT`) are **kernel-authoritative** (`kernel/subsystems/linux/linux_caps.h`,
 `kernel/proc/process.{h,cpp}`, `kernel/security/broker.cpp`): `no_new_privs`
@@ -103,7 +127,7 @@ syscall table:
 
 | Family | Source | What it covers |
 |--------|--------|----------------|
-| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. |
+| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. A watch is resolved like the caller's `open()` (namespace root, cwd, symlinks; `IN_DONT_FOLLOW` honoured) and keyed on the backend volume plus backend path, so a jailed process never sees events from outside its jail and a watch on one volume never sees another volume's events. A missing path is `-ENOENT`. GAP: Linux `unlink`/`mkdir`/`rmdir`/`rename` (`syscall_fs_mut.cpp`) still publish without a volume, so those events match on path alone. |
 | fanotify | [`fanotify.cpp`](../../kernel/subsystems/linux/fanotify.cpp) | `fanotify_init` / `fanotify_mark` access-notification surface. |
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |

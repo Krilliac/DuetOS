@@ -42,6 +42,9 @@ constexpr u32 kInotifyPerProcessCap = 4;
 constexpr u32 kInotifyWatchCap = 16;
 constexpr u32 kInotifyRingCap = 32;
 constexpr u32 kInotifyPathCap = 64;
+// Watch keys are backend paths (VfsBackendTarget::backend_path, 256 bytes):
+// a deep jail prefix plus the watched path must fit without truncation.
+constexpr u32 kInotifyWatchPathCap = 256;
 
 // struct inotify_event — Linux-stable layout. Header is 16 bytes;
 // name follows (NUL-terminated, padded to 4-byte multiple).
@@ -54,9 +57,12 @@ struct InotifyEvent
     char name[kInotifyPathCap];
 };
 
-// `path` is the watch key in the publishers' namespace: the backend path
-// the caller's own open() would reach (VfsMapPathForProcess), never the raw
-// string the caller passed. `matchable` is false when that path lies in the
+// The watch key is (`volume`, `path`) in the publishers' namespace: the
+// backend and backend path the caller's own open() would reach
+// (VfsMapPathForProcess), never the raw string the caller passed. Backend
+// paths are volume-relative for FAT32 / DuetFS / NTFS ("/x" exists on every
+// volume, and a mount-root watch is keyed "/"), so an event only matches a
+// watch on the same volume. `matchable` is false when the path lies in the
 // immutable embedded ramfs, which publishes no events: such a watch must
 // never match, because its namespace-relative spelling ("/tmp" inside a
 // sandbox root) can collide with a global backend path.
@@ -67,7 +73,8 @@ struct InotifyWatch
     u8 _pad[2];
     i32 wd;
     u32 mask;
-    char path[kInotifyPathCap];
+    fs::FsWatchVolume volume;
+    char path[kInotifyWatchPathCap];
 };
 
 struct InotifyInstance
@@ -169,10 +176,10 @@ void WakeReadWaiters(InotifyInstance& inst)
     sched::WaitQueueWakeAll(&inst.read_wq);
 }
 
-void CopyPath(const char* src, char (&dst)[kInotifyPathCap])
+template <u32 N> void CopyPath(const char* src, char (&dst)[N])
 {
     u32 i = 0;
-    for (; i < kInotifyPathCap - 1 && src[i] != '\0'; ++i)
+    for (; i < N - 1 && src[i] != '\0'; ++i)
         dst[i] = src[i];
     dst[i] = '\0';
 }
@@ -201,11 +208,14 @@ bool PathHasParentTraversal(const char* path)
 // result is the backend path FS-mutation publishers emit, so a sandboxed
 // watcher of "/tmp" is keyed on its own jail's backend path and no longer
 // matches global "/tmp/..." events. IN_DONT_FOLLOW keeps a final symlink
-// unexpanded, as on Linux. Returns 0 or a negative Linux errno.
-i64 ResolveWatchPath(core::Process* p, u64 user_path, u32 mask, char (&out)[kInotifyPathCap], bool* out_matchable)
+// unexpanded, as on Linux. As on Linux the watched path must exist
+// (-ENOENT otherwise). Returns 0 or a negative Linux errno.
+i64 ResolveWatchPath(core::Process* p, u64 user_path, u32 mask, char (&out)[kInotifyWatchPathCap],
+                     fs::FsWatchVolume* out_volume, bool* out_matchable)
 {
     constexpr u32 kInDontFollow = 0x02000000;
     out[0] = '\0';
+    *out_volume = fs::FsWatchVolume{fs::kFsWatchBackendUnknown, 0};
     *out_matchable = false;
     char canon[256];
     const i64 rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, (mask & kInDontFollow) == 0);
@@ -214,14 +224,16 @@ i64 ResolveWatchPath(core::Process* p, u64 user_path, u32 mask, char (&out)[kIno
     fs::VfsBackendTarget target{};
     if (!fs::VfsMapPathForProcess(p, canon, sizeof(canon), &target))
         return kENOENT;
+    if (!fs::VfsNodeIsValid(fs::VfsResolveForProcess(p, canon, sizeof(canon))))
+        return kENOENT;
     u32 len = 0;
     while (len < sizeof(target.backend_path) && target.backend_path[len] != '\0')
         ++len;
     if (len == 0 || len >= sizeof(target.backend_path))
         return kEINVAL;
-    if (len >= kInotifyPathCap)
-        return kENAMETOOLONG;
+    static_assert(sizeof(target.backend_path) <= kInotifyWatchPathCap, "watch key must hold any backend path");
     CopyPath(target.backend_path, out);
+    *out_volume = fs::FsWatchVolume{static_cast<u32>(target.backend), target.handle};
     *out_matchable = (target.backend != fs::VfsBackend::Ramfs && target.backend != fs::VfsBackend::Invalid);
     return 0;
 }
@@ -338,7 +350,19 @@ u32 FsWatchMaskToInotify(u32 watch_mask)
     return out;
 }
 
-void InotifyPublish(const char* path, u32 watch_mask)
+bool SameVolume(fs::FsWatchVolume a, fs::FsWatchVolume b)
+{
+    return a.backend == b.backend && a.handle == b.handle;
+}
+
+// Volume-aware fs_watch sink. An event matches a watch only on the watch's
+// own volume. Events from legacy path-only publishers carry
+// kFsWatchBackendUnknown and still match on path alone.
+// GAP: kernel/subsystems/linux/syscall_fs_mut.cpp (Linux unlink / mkdir /
+// rmdir / rename) still publishes through path-only FsWatchPublish, so its
+// events are not volume-checked yet - revisit by switching those sites to
+// FsWatchPublishOnVolume.
+void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
 {
     if (path == nullptr || path[0] == '\0' || watch_mask == 0)
         return;
@@ -362,6 +386,8 @@ void InotifyPublish(const char* path, u32 watch_mask)
         {
             InotifyWatch& watch = inst.watches[w];
             if (!watch.in_use || !watch.matchable)
+                continue;
+            if (volume.backend != fs::kFsWatchBackendUnknown && !SameVolume(watch.volume, volume))
                 continue;
             if ((watch.mask & mask) == 0)
                 continue;
@@ -429,7 +455,7 @@ void InotifyPublish(const char* path, u32 watch_mask)
 
 void InotifyFsWatchInit()
 {
-    (void)::duetos::fs::FsWatchRegisterSink(&InotifyPublish);
+    (void)::duetos::fs::FsWatchRegisterVolumeSink(&InotifyPublish);
 }
 
 void InotifyRetain(u32 idx)
@@ -633,9 +659,10 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEINVAL;
     }
-    char path[kInotifyPathCap];
+    char path[kInotifyWatchPathCap];
+    fs::FsWatchVolume volume{};
     bool matchable = false;
-    const i64 resolve_rc = ResolveWatchPath(p, user_path, static_cast<u32>(mask), path, &matchable);
+    const i64 resolve_rc = ResolveWatchPath(p, user_path, static_cast<u32>(mask), path, &volume, &matchable);
     if (resolve_rc < 0)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -663,7 +690,8 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
     constexpr u32 kInMaskAdd = 0x20000000;
     for (u32 w = 0; w < kInotifyWatchCap; ++w)
     {
-        if (inst.watches[w].in_use && inst.watches[w].matchable == matchable && PathEqual(inst.watches[w].path, path))
+        if (inst.watches[w].in_use && inst.watches[w].matchable == matchable &&
+            SameVolume(inst.watches[w].volume, volume) && PathEqual(inst.watches[w].path, path))
         {
             if ((mask & kInMaskAdd) != 0)
                 inst.watches[w].mask |= static_cast<u32>(mask);
@@ -679,6 +707,7 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
         {
             inst.watches[w].in_use = true;
             inst.watches[w].matchable = matchable;
+            inst.watches[w].volume = volume;
             inst.watches[w].wd = inst.next_wd++;
             inst.watches[w].mask = static_cast<u32>(mask);
             CopyPath(path, inst.watches[w].path);

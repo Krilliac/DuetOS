@@ -104,6 +104,35 @@ checks. The dispatcher consults this table during dispatch (or via
 generated case statements per build choice). See
 [Syscalls](../kernel/Syscalls.md).
 
+### Handler-enforced caps: microphone capture, Linux tty output
+
+Some cap checks are argument- or call-pattern-dependent, so their
+syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
+`cap_table.def` row) and the handler enforces the cap:
+
+- **Microphone capture -> `kCapInput`.** `SYS_AUDIO_READ` and the
+  capture ops (4..7, 9) of `SYS_AUDIO_DEVICE_INFO`
+  (`kernel/syscall/audio_syscall.cpp`, `CallerMayCapture`) require
+  `kCapInput`, the cap that already gates global key/cursor polling.
+  The check runs before `CaptureStart`, so a capless caller never
+  switches the microphone on or drains the capture ring. A capless
+  caller sees a consistent "no capture device" (device info reports 0,
+  reads return 0 frames). The refusal is **not** counted toward the
+  100-denial sandbox kill threshold: capture APIs poll, and a counted
+  denial per poll killed ordinary capless apps within seconds. That is
+  also why the row is not a static `SyscallGate` row (the gate counts
+  every refusal). Playback is ungated. GAP: the microphone shares
+  `kCapInput`; a dedicated capture cap is pending, so every role that
+  holds input polling can also record.
+- **Linux tty / COM1 output -> `kCapSerialConsole`.** Linux writes that
+  reach COM1 (fd 1/2 on the reserved tty, `sendfile` to such an fd, and
+  `open("/dev/tty")` + `write`) share one gate,
+  `LinuxTtySerialWriteAllowed` (`kernel/subsystems/linux/linux_tty_gate.h`),
+  the same cap native `SYS_WRITE` to fd 1 needs. A denial returns
+  `-EACCES` and is counted. A redirected fd 1/2 (pipe, file) follows its
+  real target and is not gated. See
+  [Linux ABI](../subsystems/Linux-ABI.md).
+
 ### A cap with no syscall: `kCapPowerTune`
 
 `kCapPowerTune` (added 2026-07-29) has **no row in `cap_table.def`, on

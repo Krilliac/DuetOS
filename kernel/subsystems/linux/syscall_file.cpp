@@ -20,6 +20,7 @@
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
@@ -1106,7 +1107,6 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
 
 i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, const void* kernel_src, u64 len)
 {
-    (void)p;
     if (snap.vfs_backing != core::Process::kLinuxFdBackingVirtualDev)
         return kEACCES;
     switch (snap.vfs_subkind)
@@ -1117,6 +1117,9 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
     case kDevRandom:
         return static_cast<i64>(len);
     case kDevTty:
+        // /dev/tty is COM1 here: same kCapSerialConsole gate as fd 1/2.
+        if (!LinuxTtySerialWriteAllowed(p))
+            return kEACCES;
         if (len > 0 && kernel_src != nullptr)
             arch::SerialWriteN(static_cast<const char*>(kernel_src), len);
         return static_cast<i64>(len);
@@ -1536,7 +1539,8 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                 sz = 0;
                 is_dir = false;
                 sealed = false;
-                fs::FsWatchPublish(mapped.backend_path, fs::FsWatchMask::kCreate);
+                fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle},
+                                           mapped.backend_path, fs::FsWatchMask::kCreate);
             }
             else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
             {
@@ -1631,7 +1635,8 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                     vnode.duetfs_node_id = new_id;
                     vnode.duetfs_kind = fs::duetfs::kKindFile;
                     vnode.duetfs_size_bytes = 0;
-                    fs::FsWatchPublish(mapped.backend_path, fs::FsWatchMask::kCreate);
+                    fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(mapped.backend), mapped.handle},
+                                               mapped.backend_path, fs::FsWatchMask::kCreate);
                 }
                 else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
                 {

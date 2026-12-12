@@ -58,6 +58,7 @@ struct CapHdr
 };
 constexpr u32 kCapV3 = 0x20080522;
 constexpr u32 kCapV1 = 0x19980330;
+constexpr u32 kCapV2 = 0x20071026;
 
 u64 Addr(const void* p)
 {
@@ -136,6 +137,32 @@ void TestCapset()
     EXPECT_EQ(DoCapset(Addr(&hdr), static_cast<u64>(kFaultAddr)), kEFAULT);
 }
 
+// uapi linux/capability.h: v2 and v3 both use _LINUX_CAPABILITY_U32S = 2,
+// i.e. an array of two __user_cap_data_struct (24 bytes); only v1 uses one.
+void TestCapsetCapgetV2Layout()
+{
+    CapHdr v2{kCapV2, 0};
+    u32 data[6] = {0, 0, 0, 0, 0, 0};
+    EXPECT_EQ(DoCapset(Addr(&v2), Addr(data)), 0);
+    // A bit 32+ (second struct) in a v2 request must be seen, not skipped.
+    data[4] = 1u;
+    EXPECT_EQ(DoCapset(Addr(&v2), Addr(data)), kEPERM);
+
+    // capget v2 fills both structs; v1 fills exactly one.
+    u32 out[6];
+    for (u32& w : out)
+        w = 0xFFFFFFFFu;
+    EXPECT_EQ(DoCapget(Addr(&v2), Addr(out)), 0);
+    for (u32 w : out)
+        EXPECT_EQ(w, 0u);
+    CapHdr v1{kCapV1, 0};
+    for (u32& w : out)
+        w = 0xFFFFFFFFu;
+    EXPECT_EQ(DoCapget(Addr(&v1), Addr(out)), 0);
+    EXPECT_EQ(out[2], 0u);
+    EXPECT_EQ(out[3], 0xFFFFFFFFu);
+}
+
 void TestGettersUnchanged()
 {
     EXPECT_EQ(DoGetUid(), 0);
@@ -154,6 +181,7 @@ int main()
     TestReAndResSetters();
     TestSetgroups();
     TestCapset();
+    TestCapsetCapgetV2Layout();
     TestGettersUnchanged();
     return duetos_host_test::finish_main("linux_cred_setters_deep");
 }

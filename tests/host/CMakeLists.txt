@@ -5416,20 +5416,26 @@ endif()
 # A-S7/B-S4: SYS_AUDIO_READ requires kCapInput before CaptureStart.
 add_host_test(audio_capture_cap_deep)
 target_compile_definitions(test_audio_capture_cap_deep PRIVATE DUETOS_HOST_TEST=1)
-host_kernel_function(audio_capture_cap_deep syscall/audio_syscall.cpp "void DoAudioRead" audio_read_handler)
+target_sources(test_audio_capture_cap_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/syscall/audio_syscall.cpp")
 # B-S9: Linux credential setters refuse changes they cannot apply.
 add_host_test(linux_cred_setters_deep)
 target_compile_definitions(test_linux_cred_setters_deep PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_linux_cred_setters_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/syscall_cred.cpp")
-# B-S19: Linux tty fd 1/2 writes to COM1 require kCapSerialConsole.
+# B-S19: Linux tty fd 1/2, sendfile and /dev/tty writes to COM1 require kCapSerialConsole.
 add_host_test(linux_tty_serial_cap_deep)
 target_compile_definitions(test_linux_tty_serial_cap_deep PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxTtySerialWriteAllowed" lts_tty_gate)
 host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 LinuxTtyWriteToSerial" lts_tty_write)
-# B-S15: inotify watches resolve through the caller's namespace.
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool SendfileOutIsReservedTty" lts_sendfile_is_tty)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 SendfileWriteChunk" lts_sendfile_chunk)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 DoWrite" lts_do_write)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "i64 DoSendfile" lts_do_sendfile)
+host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_file.cpp "i64 LinuxWriteVirtualFile" lts_write_virtual_file)
+# B-S15: inotify watches resolve through the caller's namespace and stay on their volume.
 add_host_test(linux_inotify_namespace_deep)
 target_compile_definitions(test_linux_inotify_namespace_deep PRIVATE DUETOS_HOST_TEST=1)
-target_sources(test_linux_inotify_namespace_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp")
+target_sources(test_linux_inotify_namespace_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp"
+                                                         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fs_watch.cpp")
 
 # w2e (D-S2): SMB2/SMB3 message signing. smb2.cpp now signs/verifies through
 # smb2_sign.cpp (HMAC-SHA256, AES-128-CMAC, SP800-108 KDF), so the existing

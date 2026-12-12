@@ -26,6 +26,7 @@
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_file_mmap.h"
+#include "subsystems/linux/linux_tty_gate.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_pipe.h"
@@ -613,13 +614,15 @@ i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, b
     return FinishRegularIo(&guard, acquired, wrote);
 }
 
-// Gate for every Linux path that writes guest bytes to COM1 (the
-// reserved-tty fd 1/2 and sendfile to fd 1/2). COM1 is the kernel log
-// and audit channel, so this is the same policy as native SYS_WRITE
-// (kernel/syscall/syscall.cpp DoWrite): kCapSerialConsole is required,
-// and a denial is counted toward the sandbox-denial threshold and logged
-// at the shared rate limit. Without it a sandboxed ELF could forge
-// kernel log lines or flood the serial port.
+} // namespace
+
+// Gate for every Linux path that writes guest bytes to COM1 (reserved-tty
+// fd 1/2, sendfile to fd 1/2, /dev/tty in syscall_file.cpp). COM1 is the
+// kernel log and audit channel, so this is the same policy as native
+// SYS_WRITE (kernel/syscall/syscall.cpp DoWrite): kCapSerialConsole is
+// required, and a denial is counted toward the sandbox-denial threshold and
+// logged at the shared rate limit. Without it a sandboxed ELF could forge
+// kernel log lines or flood the serial port. Declared in linux_tty_gate.h.
 bool LinuxTtySerialWriteAllowed(const core::Process* p)
 {
     if (p != nullptr && core::ProcessHasCap(p, core::kCapSerialConsole))
@@ -637,6 +640,9 @@ bool LinuxTtySerialWriteAllowed(const core::Process* p)
     }
     return false;
 }
+
+namespace
+{
 
 // Reserved-tty (state 1) stdout/stderr write: copy up to kLinuxIoMax
 // bytes from the user buffer and emit them on COM1, behind the serial
@@ -1473,10 +1479,38 @@ i64 SendfileReadRegular(core::Process* process, u64 fd, u8* kernel_dst, u64 len,
                                kernel_dst);
 }
 
+// True when `fd` is still the reserved tty (state 1) slot, i.e. its writes
+// go to COM1. A redirected fd 1/2 (dup2 / spawn-time stdio pipe) is not.
+bool SendfileOutIsReservedTty(core::Process* process, u64 fd)
+{
+    if (fd >= 16)
+        return false;
+    const u64 masked_fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
+        return false;
+    const bool tty = (acquired.snapshot.state == 1);
+    core::LinuxFdAcquiredRelease(&acquired);
+    return tty;
+}
+
+// Write one sendfile chunk to `fd` according to what the fd actually is, the
+// same dispatch DoWrite uses: the reserved tty (fd 1/2 only, behind the
+// serial-console gate), a pipe write end, or a regular file. A redirected
+// stdout therefore receives the bytes instead of COM1.
 i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64 len)
 {
-    if (fd == 1 || fd == 2)
+    if (fd >= 16)
+        return kEBADF;
+    const u64 masked_fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
+        return kEBADF;
+    if (acquired.snapshot.state == 1)
     {
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (masked_fd != 1 && masked_fd != 2)
+            return kEBADF;
         if (!LinuxTtySerialWriteAllowed(process))
             return kEACCES;
         const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
@@ -1484,12 +1518,25 @@ i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64
             arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
         return static_cast<i64>(to_copy);
     }
-    if (fd == 0 || fd >= 16)
-        return kEBADF;
-    const u64 masked_fd = util::MaskedIndex(fd, 16);
-    core::LinuxFdAcquired acquired{};
-    if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
-        return kEBADF;
+    if (acquired.snapshot.state == 4)
+    {
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        if (nonblocking && len != 0 && !::duetos::ipc::PipeWriteReady(acquired.snapshot.first_cluster))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEAGAIN;
+        }
+        const i64 result = ::duetos::ipc::PipeWriteKernel(acquired.snapshot.first_cluster, kernel_src, len);
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
+        return result;
+    }
     if (acquired.snapshot.state == 11)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -1543,10 +1590,10 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
         return kEBADF;
     if (count == 0)
         return 0;
-    // fd 1/2 output goes to COM1 (SendfileWriteChunk). Gate it before the
-    // first read so a denied caller does not consume input bytes it can
-    // never write.
-    if ((out_fd == 1 || out_fd == 2) && !LinuxTtySerialWriteAllowed(p))
+    // A reserved-tty fd 1/2 sends to COM1 (SendfileWriteChunk). Gate it
+    // before the first read so a denied caller does not consume input bytes
+    // it can never write. A redirected fd 1/2 is not COM1 and is not gated.
+    if ((out_fd == 1 || out_fd == 2) && SendfileOutIsReservedTty(p, out_fd) && !LinuxTtySerialWriteAllowed(p))
         return kEACCES;
 
     i64 off = 0;

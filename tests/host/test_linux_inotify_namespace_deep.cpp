@@ -1,5 +1,6 @@
-// Deep-pass B-S15: inotify watches must be keyed in the caller's own
-// namespace. Compiles kernel/subsystems/linux/inotify.cpp verbatim.
+// Deep-pass B-S15 (+ review follow-up): inotify watches must be keyed in the
+// caller's own namespace AND on the volume. Compiles
+// kernel/subsystems/linux/inotify.cpp and kernel/fs/fs_watch.cpp verbatim.
 //
 // FS-mutation publishers emit BACKEND paths (the RamVol full path, or the
 // volume-relative path for FAT32 / DuetFS / NTFS) and inotify matched them by
@@ -13,10 +14,19 @@
 // (CopyAndCanonicalizeLinuxPath + VfsMapPathForProcess) and stores the backend
 // path; watches that land in the immutable embedded ramfs never match.
 //
-// The VFS mapper, the canonicaliser, the fd table, KFile, the scheduler wait
-// queues and the lock are host fakes; the sink registered through
-// FsWatchRegisterSink is captured so the test publishes events through the
-// production InotifyPublish.
+// Review follow-up: backend paths are volume-relative for FAT32 / DuetFS /
+// NTFS, so "/x" on any volume matched a watch on another volume's "/x", and a
+// mount-root watch (/disk/0, keyed "/") saw children of every root ("/evil"
+// on RamVol). Events now carry the volume (fs::FsWatchPublishOnVolume) and
+// watches store the (backend, handle) VfsMapPathForProcess reported. Also:
+// the watch key holds a full 256-byte backend path (deep jail prefixes used
+// to hit -ENAMETOOLONG on a 64-byte key) and a missing path is -ENOENT.
+//
+// The VFS mapper / resolver, the canonicaliser, the fd table, KFile, the
+// scheduler wait queues and the lock are host fakes. The fs_watch registry is
+// the production one: InotifyFsWatchInit registers the production sink and
+// the test publishes through FsWatchPublishOnVolume / FsWatchPublish, so the
+// sink wiring is checked, not assumed.
 
 #include "host_test_helper.h"
 
@@ -46,23 +56,28 @@ using duetos::u8;
 
 enum class Ns
 {
-    Trusted,       // global namespace: /tmp is the RamVol mount, /disk/0 a FAT32 volume
+    Trusted,       // global: /tmp RamVol, /disk/0 FAT32 vol 0, /disk/1 FAT32 vol 1, /duet DuetFS handle 5
     Jailed,        // custom VfsNode root on RamVol "/jail"
     LegacySandbox, // RamfsSandboxRoot with no visible /tmp mount
+    DeepJail,      // custom VfsNode root on a RamVol directory with a long prefix
 };
 
-duetos::core::Process g_procs[3] = {};
-Ns g_ns_of[3] = {Ns::Trusted, Ns::Jailed, Ns::LegacySandbox};
+// 150-byte RamVol jail prefix: with a watched path it no longer fits the old
+// 64-byte watch key.
+const std::string kDeepJail = "/jails/" + std::string(143, 'd');
+
+duetos::core::Process g_procs[4] = {};
+Ns g_ns_of[4] = {Ns::Trusted, Ns::Jailed, Ns::LegacySandbox, Ns::DeepJail};
 duetos::core::Process* g_current = nullptr;
 std::map<const duetos::core::Process*, u32> g_inotify_idx;
 u32 g_last_prepared_idx = 0xFFFFFFFFu;
-duetos::fs::FsWatchSinkFn g_sink = nullptr;
 bool g_last_follow = true;
 duetos::ipc::KFile g_fake_kfile{};
+u32 g_path_only_events = 0; // events seen by a legacy path-only sink
 
 Ns NsOf(const duetos::core::Process* p)
 {
-    for (u32 i = 0; i < 3; ++i)
+    for (u32 i = 0; i < 4; ++i)
         if (p == &g_procs[i])
             return g_ns_of[i];
     return Ns::Trusted;
@@ -206,18 +221,45 @@ void KObjectRelease(KObject*) {}
 
 namespace duetos::fs
 {
-bool FsWatchRegisterSink(FsWatchSinkFn fn)
+namespace
 {
-    g_sink = fn;
+bool MapTrusted(const char* path, VfsBackendTarget* out_target)
+{
+    struct Mount
+    {
+        const char* point;
+        VfsBackend backend;
+        u32 handle;
+    };
+    static constexpr Mount kMounts[] = {
+        {"/disk/0", VfsBackend::Fat32, 0},
+        {"/disk/1", VfsBackend::Fat32, 1},
+        {"/duet", VfsBackend::DuetFs, 5},
+    };
+    if (StartsWith(path, "/tmp"))
+    {
+        out_target->backend = VfsBackend::RamVol;
+        std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", path);
+        return true;
+    }
+    for (const Mount& m : kMounts)
+    {
+        if (!StartsWith(path, m.point))
+            continue;
+        const char* sub = path + std::strlen(m.point);
+        out_target->backend = m.backend;
+        out_target->handle = m.handle;
+        std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", (sub[0] == '\0') ? "/" : sub);
+        return true;
+    }
+    out_target->backend = VfsBackend::Ramfs;
+    out_target->read_only = true;
+    std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", path);
     return true;
 }
-void FsWatchPublish(const char* path, u32 mask)
-{
-    if (g_sink != nullptr)
-        g_sink(path, mask);
-}
+} // namespace
 
-// Fake of the production mapper for the three namespaces above.
+// Fake of the production mapper for the namespaces above.
 bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target)
 {
     (void)path_max;
@@ -227,37 +269,41 @@ bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_
     switch (NsOf(proc))
     {
     case Ns::Jailed:
+    case Ns::DeepJail:
+    {
         out_target->backend = VfsBackend::RamVol;
         out_target->custom_root = true;
-        std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "/jail%s",
-                      (path[1] == '\0') ? "" : path);
+        const std::string prefix = (NsOf(proc) == Ns::Jailed) ? std::string("/jail") : kDeepJail;
+        const std::string full = prefix + ((path[1] == '\0') ? "" : path);
+        if (full.size() >= sizeof(out_target->backend_path))
+            return false;
+        std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", full.c_str());
         return true;
+    }
     case Ns::LegacySandbox:
         out_target->backend = VfsBackend::Ramfs;
         out_target->read_only = true;
         std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", path);
         return true;
     case Ns::Trusted:
-        if (StartsWith(path, "/tmp"))
-        {
-            out_target->backend = VfsBackend::RamVol;
-            std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", path);
-            return true;
-        }
-        if (StartsWith(path, "/disk/0"))
-        {
-            const char* sub = path + std::strlen("/disk/0");
-            out_target->backend = VfsBackend::Fat32;
-            std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s",
-                          (sub[0] == '\0') ? "/" : sub);
-            return true;
-        }
-        out_target->backend = VfsBackend::Ramfs;
-        out_target->read_only = true;
-        std::snprintf(out_target->backend_path, sizeof(out_target->backend_path), "%s", path);
-        return true;
+        return MapTrusted(path, out_target);
     }
     return false;
+}
+
+// Existence fake: every path exists except those with a "missing" component.
+VfsNode VfsResolveForProcess(const core::Process* proc, const char* path, u64 path_max)
+{
+    (void)path_max;
+    VfsNode node{};
+    node.backend = (proc != nullptr && path != nullptr && std::strstr(path, "/missing") == nullptr)
+                       ? VfsBackend::RamVol
+                       : VfsBackend::Invalid;
+    return node;
+}
+bool VfsNodeIsValid(const VfsNode& n)
+{
+    return n.backend != VfsBackend::Invalid;
 }
 } // namespace duetos::fs
 
@@ -338,6 +384,16 @@ u32 Drain(core::Process* who, std::string* first_name = nullptr)
     return events;
 }
 
+fs::FsWatchVolume Vol(fs::VfsBackend backend, u32 handle)
+{
+    return fs::FsWatchVolume{static_cast<u32>(backend), handle};
+}
+
+void PathOnlySink(const char*, u32)
+{
+    ++g_path_only_events;
+}
+
 void TestNamespaceIsolation()
 {
     core::Process* trusted = &g_procs[0];
@@ -347,24 +403,28 @@ void TestNamespaceIsolation()
     jailed->pid = 0x20;
     legacy->pid = 0x30;
 
+    fs::FsWatchResetForTest();
     InotifyFsWatchInit();
-    EXPECT_TRUE(g_sink != nullptr);
+    EXPECT_TRUE(fs::FsWatchRegisterSink(&PathOnlySink));
+    EXPECT_EQ(fs::FsWatchSinkCount(), 2u);
 
     EXPECT_TRUE(Watch(trusted, "/tmp") > 0);
     EXPECT_TRUE(Watch(jailed, "/tmp") > 0);
     EXPECT_TRUE(Watch(legacy, "/tmp") > 0);
 
     // A GLOBAL create in /tmp (what RamVolCreate's publisher emits).
-    fs::FsWatchPublish("/tmp/secret-name", kFsCreate);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::RamVol, 0), "/tmp/secret-name", kFsCreate);
     std::string name;
     EXPECT_EQ(Drain(trusted, &name), 1u);
     EXPECT_EQ(name, std::string("secret-name"));
     // The jailed and the legacy-sandbox watchers must not see it.
     EXPECT_EQ(Drain(jailed), 0u);
     EXPECT_EQ(Drain(legacy), 0u);
+    // Path-only sinks (Win32 dir notify) still get volume-tagged events.
+    EXPECT_EQ(g_path_only_events, 1u);
 
     // A create inside the jail's own /tmp reaches the jailed watcher only.
-    fs::FsWatchPublish("/jail/tmp/mine", kFsCreate);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::RamVol, 0), "/jail/tmp/mine", kFsCreate);
     name.clear();
     EXPECT_EQ(Drain(jailed, &name), 1u);
     EXPECT_EQ(name, std::string("mine"));
@@ -372,16 +432,65 @@ void TestNamespaceIsolation()
     EXPECT_EQ(Drain(legacy), 0u);
 }
 
-void TestMountPathKeyedOnBackendPath()
+void TestEventsStayOnTheirVolume()
 {
-    // A trusted watcher of a FAT32 mount directory is keyed on the
-    // volume-relative path the FAT32 publisher emits ("/docs/<leaf>").
+    // A trusted watcher of a FAT32 directory is keyed on (FAT32 vol 0, "/docs").
     core::Process* trusted = &g_procs[0];
     EXPECT_TRUE(Watch(trusted, "/disk/0/docs") > 0);
-    fs::FsWatchPublish("/docs/a.txt", kFsCreate);
+    // The same volume-relative path on other volumes must not match.
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::Fat32, 1), "/docs/other-vol.txt", kFsCreate);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::DuetFs, 5), "/docs/duet.txt", kFsCreate);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::RamVol, 0), "/docs/ramvol.txt", kFsCreate);
+    EXPECT_EQ(Drain(trusted), 0u);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::Fat32, 0), "/docs/a.txt", kFsCreate);
     std::string name;
     EXPECT_EQ(Drain(trusted, &name), 1u);
     EXPECT_EQ(name, std::string("a.txt"));
+}
+
+void TestMountRootWatchSeesOnlyItsVolume()
+{
+    // A watch on the mount root /disk/1 is keyed "/" on FAT32 vol 1. Children
+    // of the RamVol root or of another volume's root must not reach it.
+    core::Process* trusted = &g_procs[0];
+    EXPECT_TRUE(Watch(trusted, "/disk/1") > 0);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::RamVol, 0), "/evil", kFsCreate);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::Fat32, 0), "/top0.txt", kFsCreate);
+    EXPECT_EQ(Drain(trusted), 0u);
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::Fat32, 1), "/top1.txt", kFsCreate);
+    std::string name;
+    EXPECT_EQ(Drain(trusted, &name), 1u);
+    EXPECT_EQ(name, std::string("top1.txt"));
+}
+
+void TestLegacyPathOnlyEventsStillDelivered()
+{
+    // Publishers not yet converted (FsWatchPublish, volume unknown) keep the
+    // old path-only matching so their events are not lost.
+    core::Process* trusted = &g_procs[0];
+    fs::FsWatchPublish("/tmp/legacy", kFsCreate);
+    std::string name;
+    EXPECT_EQ(Drain(trusted, &name), 1u);
+    EXPECT_EQ(name, std::string("legacy"));
+}
+
+void TestDeepJailPrefix()
+{
+    // Jail prefix 150 bytes + "/tmp": refused with -ENAMETOOLONG by the old
+    // 64-byte key; now a normal watch that sees the jail's own events.
+    core::Process* deep = &g_procs[3];
+    deep->pid = 0x40;
+    EXPECT_TRUE(Watch(deep, "/tmp") > 0);
+    const std::string event = kDeepJail + "/tmp/deep-file";
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::RamVol, 0), event.c_str(), kFsCreate);
+    std::string name;
+    EXPECT_EQ(Drain(deep, &name), 1u);
+    EXPECT_EQ(name, std::string("deep-file"));
+    // An event under a sibling directory sharing the first 63 bytes must not
+    // match (it did when keys were truncated).
+    const std::string sibling = kDeepJail + "/tmq/x";
+    fs::FsWatchPublishOnVolume(Vol(fs::VfsBackend::RamVol, 0), sibling.c_str(), kFsCreate);
+    EXPECT_EQ(Drain(deep), 0u);
 }
 
 void TestDontFollowAndErrors()
@@ -395,9 +504,14 @@ void TestDontFollowAndErrors()
     EXPECT_TRUE(g_last_follow);
 
     EXPECT_EQ(Watch(trusted, ""), kENOENT);
-    // A backend path too long for the 64-byte watch key is refused, not truncated.
-    EXPECT_EQ(Watch(trusted, "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-              kENAMETOOLONG);
+    // Linux: inotify_add_watch on a path that does not exist is -ENOENT.
+    EXPECT_EQ(Watch(trusted, "/tmp/missing"), kENOENT);
+    EXPECT_EQ(Watch(trusted, "/disk/0/missing/deeper"), kENOENT);
+    // A 100-byte backend path (over the old 64-byte key) is accepted.
+    EXPECT_TRUE(
+        Watch(trusted,
+              "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") >
+        0);
 }
 
 } // namespace
@@ -405,7 +519,10 @@ void TestDontFollowAndErrors()
 int main()
 {
     TestNamespaceIsolation();
-    TestMountPathKeyedOnBackendPath();
+    TestEventsStayOnTheirVolume();
+    TestMountRootWatchSeesOnlyItsVolume();
+    TestLegacyPathOnlyEventsStillDelivered();
+    TestDeepJailPrefix();
     TestDontFollowAndErrors();
     return duetos_host_test::finish_main("linux_inotify_namespace_deep");
 }
