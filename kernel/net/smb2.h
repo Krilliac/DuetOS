@@ -17,7 +17,9 @@
  *     TREE_DISCONNECT, LOGOFF, CREATE, CLOSE, READ, WRITE, QUERY_DIRECTORY
  *     (FileIdBothDirectoryInformation), QUERY_INFO, ECHO
  *   - Message signing after SESSION_SETUP on every dialect (smb2_sign.h):
- *     HMAC-SHA256 (2.x), AES-128-CMAC + SP800-108 KDF (3.0, 3.1.1)
+ *     HMAC-SHA256 (2.x), AES-128-CMAC + SP800-108 KDF (3.0, 3.0.2, 3.1.1);
+ *     FSCTL_VALIDATE_NEGOTIATE_INFO downgrade check for pre-3.1.1 dialects;
+ *     async interim (STATUS_PENDING) handling. See wiki/networking/SMB2-Client.md
  *   - Transport abstraction (`Smb2Transport`) matching `http::HttpTransport`
  *   - Bounded share mount registry (`kSmb2MaxMounts = 4`) for VFS `/smb/<name>`
  *   - Synthetic in-memory loopback SMB2/3 server + `Smb2SelfTest()`
@@ -57,13 +59,30 @@ inline constexpr u16 kCmdCreate = 0x0005u;
 inline constexpr u16 kCmdClose = 0x0006u;
 inline constexpr u16 kCmdRead = 0x0008u;
 inline constexpr u16 kCmdWrite = 0x0009u;
-inline constexpr u16 kCmdEcho = 0x000Bu;
+inline constexpr u16 kCmdIoctl = 0x000Bu;
+inline constexpr u16 kCmdEcho = 0x000Du;
 inline constexpr u16 kCmdQueryDirectory = 0x000Eu;
 inline constexpr u16 kCmdQueryInfo = 0x0010u;
+inline constexpr u16 kCmdOplockBreak = 0x0012u;
+inline constexpr u64 kSmb2UnsolicitedMessageId = 0xFFFFFFFFFFFFFFFFULL; // oplock/lease break
 
 // SMB2 Header Flags
 inline constexpr u32 kSmb2FlagServerToRedir = 0x00000001u;
+inline constexpr u32 kSmb2FlagAsyncCommand = 0x00000002u;
 inline constexpr u32 kSmb2FlagSigned = 0x00000008u;
+
+// Interim (STATUS_PENDING) responses tolerated per request before giving up.
+inline constexpr u32 kSmb2MaxInterimResponses = 4u;
+
+// Client NEGOTIATE Capabilities (MS-SMB2 sec. 2.2.3). SMB2_GLOBAL_CAP_ENCRYPTION
+// (0x40) is deliberately NOT advertised: SMB3 encryption is not implemented.
+inline constexpr u32 kGlobalCapEncryption = 0x00000040u;
+inline constexpr u32 kSmb2ClientCapabilities = 0x0000003Fu;
+
+// FSCTL_VALIDATE_NEGOTIATE_INFO (MS-SMB2 sec. 2.2.31.4 / 2.2.32.6)
+inline constexpr u32 kFsctlValidateNegotiateInfo = 0x00140204u;
+inline constexpr u32 kIoctlFlagIsFsctl = 0x00000001u;
+inline constexpr u32 kSmb2ValidateNegotiateRespBytes = 24u;
 
 // SecurityMode bits (NEGOTIATE u16 / SESSION_SETUP u8, MS-SMB2 sec. 2.2.3, sec. 2.2.5)
 inline constexpr u16 kSecModeSigningEnabled = 0x0001u;
@@ -72,10 +91,18 @@ inline constexpr u16 kSecModeSigningRequired = 0x0002u;
 // SESSION_SETUP response SessionFlags (MS-SMB2 sec. 2.2.6)
 inline constexpr u16 kSessionFlagIsGuest = 0x0001u;
 inline constexpr u16 kSessionFlagIsNull = 0x0002u;
+inline constexpr u16 kSessionFlagEncryptData = 0x0004u;
+
+// TREE_CONNECT response ShareFlags (MS-SMB2 sec. 2.2.10)
+inline constexpr u32 kShareFlagEncryptData = 0x00008000u;
 
 // Common NTSTATUS values
 inline constexpr u32 kStatusSuccess = 0x00000000u;
+inline constexpr u32 kStatusPending = 0x00000103u;
 inline constexpr u32 kStatusNoMoreFiles = 0x80000006u;
+inline constexpr u32 kStatusInvalidDeviceRequest = 0xC0000010u;
+inline constexpr u32 kStatusNotSupported = 0xC00000BBu;
+inline constexpr u32 kStatusFileClosed = 0xC0000128u;
 inline constexpr u32 kStatusInvalidParameter = 0xC000000Du;
 inline constexpr u32 kStatusEndOfFile = 0xC0000011u;
 inline constexpr u32 kStatusMoreProcessingRequired = 0xC0000016u;
@@ -140,8 +167,9 @@ struct Smb2Header
     u32 flags = 0u;
     u32 next_command = 0u;
     u64 message_id = 0u;
-    u32 process_id = 0u;
-    u32 tree_id = 0u;
+    u32 process_id = 0u; // sync header only
+    u32 tree_id = 0u;    // sync header only
+    u64 async_id = 0u;   // async header only (kSmb2FlagAsyncCommand)
     u64 session_id = 0u;
     u8 signature[16] = {};
 };
@@ -235,10 +263,12 @@ void Smb2PreauthHashUpdate(u8 hash[kSmb2PreauthHashBytes], const u8* msg, usize 
 enum class Smb2Error : u8
 {
     kNone = 0,
-    kNoSessionKey = 1,       // guest/anonymous session or empty session key: cannot sign
-    kSigningUnsupported = 2, // negotiated dialect has no signing algorithm here
-    kUnsignedResponse = 3,   // response lacked SMB2_FLAGS_SIGNED on a signed session
-    kBadSignature = 4,       // response signature did not verify
+    kNoSessionKey = 1,              // guest/anonymous session or empty session key: cannot sign
+    kSigningUnsupported = 2,        // negotiated dialect has no signing algorithm here
+    kUnsignedResponse = 3,          // response lacked SMB2_FLAGS_SIGNED on a signed session
+    kBadSignature = 4,              // response signature did not verify
+    kNegotiateValidationFailed = 5, // FSCTL_VALIDATE_NEGOTIATE_INFO mismatch / failure
+    kEncryptionRequired = 6,        // session/share requires SMB3 encryption (not implemented)
 };
 
 /// Signing policy (client side, every dialect):
@@ -251,6 +281,12 @@ enum class Smb2Error : u8
 ///     3.1.1 it must be signed, for older dialects it is verified when flagged.
 ///   - Guest / anonymous sessions (no session key) are refused: signing would be
 ///     impossible and an unsigned IS_GUEST flag could be forged to disable it.
+///   - Downgrade protection: 3.1.1 is covered by the preauth hash in the signing
+///     key. Every older dialect sends a signed FSCTL_VALIDATE_NEGOTIATE_INFO right
+///     after the first TREE_CONNECT; a mismatch tears the session down. A signed
+///     "not supported" reply is accepted only on 2.0.2/2.1 (pre-3.0 servers).
+///   - SMB3 encryption is not implemented: a session or share that requires it
+///     is refused with Smb2Error::kEncryptionRequired.
 struct Smb2Client
 {
     Smb2Transport transport = {};
@@ -268,8 +304,14 @@ struct Smb2Client
     u8 preauth_hash[kSmb2PreauthHashBytes] = {};
     u8 signing_key[kSmb2SigningKeyBytes] = {};
     Smb2SigningAlg signing_alg = Smb2SigningAlg::kNone;
+    duetos::crypto::AesCmac128Key signing_cmac = {}; // expanded once per session (3.x)
     bool signing_active = false;
     Smb2Error last_error = Smb2Error::kNone;
+    // Negotiate state replayed by FSCTL_VALIDATE_NEGOTIATE_INFO.
+    u8 server_guid[16] = {};
+    u16 offered_dialects[16] = {};
+    u16 offered_dialect_count = 0u;
+    bool negotiate_validated = false;
     u8 client_guid[16] = {};
     bool negotiated = false;
     bool authenticated = false;
@@ -297,7 +339,7 @@ void Smb2ClientInit(Smb2Client* client, const Smb2Transport& transport);
 /// closed instead of continuing unsigned.
 void Smb2ClientWipeKeys(Smb2Client* client);
 
-/// Negotiate dialect. If `dialects == nullptr`, offers {0x0202, 0x0210, 0x0300, 0x0311}.
+/// Negotiate dialect. If `dialects == nullptr`, offers {0x0202, 0x0210, 0x0300, 0x0302, 0x0311}.
 bool Smb2Negotiate(Smb2Client* client, const u16* dialects = nullptr, u16 dialect_count = 0u);
 
 /// Perform full NTLMv2 (Type 1 -> Type 2 -> Type 3) SESSION_SETUP wrapped in SPNEGO,
@@ -405,6 +447,21 @@ struct Smb2LoopbackServer
     bool signing_active = false;                // set when the session is authenticated
     Smb2SigningAlg signing_alg = Smb2SigningAlg::kNone;
     u8 signing_key[kSmb2SigningKeyBytes] = {};
+    u32 server_capabilities = 0x00000001u; // advertised in NEGOTIATE
+    u8 server_guid[16] = {};
+    // The client's NEGOTIATE request as received (checked by VALIDATE_NEGOTIATE_INFO).
+    u32 client_capabilities = 0u;
+    u16 client_security_mode = 0u;
+    u8 client_guid[16] = {};
+    u16 client_dialects[16] = {};
+    u16 client_dialect_count = 0u;
+    // Test knobs.
+    bool validate_negotiate_unsupported = false; // answer the FSCTL with STATUS_NOT_SUPPORTED
+    bool encrypt_data_session = false;           // set SMB2_SESSION_FLAG_ENCRYPT_DATA
+    bool encrypt_data_share = false;             // set SMB2_SHAREFLAG_ENCRYPT_DATA
+    u16 interim_command = 0xFFFFu;               // command answered async ...
+    u8 interim_count = 0u;                       // ... after this many STATUS_PENDING interims
+    u64 next_async_id = 1u;
     Smb2LoopbackFile files[kLoopbackMaxFiles] = {};
     Smb2LoopbackHandle handles[8] = {};
     u64 next_file_id = 100u;

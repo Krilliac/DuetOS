@@ -94,6 +94,7 @@
 - [TLS Client](networking/TLS-Roadmap.md)
 - [Firewall](networking/Firewall-Roadmap.md)
 - [DRSH Remote Access](networking/DRSH-Remote-Access.md)
+- [SMB2 Client](networking/SMB2-Client.md)
 
 ### Security
 - [Auth and Login](security/Auth-and-Login.md)

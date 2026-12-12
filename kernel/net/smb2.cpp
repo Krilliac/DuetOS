@@ -29,6 +29,7 @@ using duetos::crypto::VolatileZero;
 #endif
 
 constexpr u8 kSmb2Magic[4] = {0xFEu, 'S', 'M', 'B'};
+constexpr u8 kSmb2TransformMagic[4] = {0xFDu, 'S', 'M', 'B'};
 constexpr u32 kDefaultIoBufBytes = kSmb2MaxPacketBytes + kSmb2NetbiosHeaderBytes;
 
 // Module-internal static wire buffer (zero heap, keeps all stack frames < 4 KiB).
@@ -248,7 +249,8 @@ bool SendSmb2Packet(Smb2Client* client, u8* pkt, usize pkt_len, bool update_prea
     {
         return false;
     }
-    if (client->signing_active && !Smb2SignPacket(client->signing_alg, client->signing_key, pkt, pkt_len))
+    if (client->signing_active &&
+        !Smb2SignPacket(client->signing_alg, client->signing_key, pkt, pkt_len, &client->signing_cmac))
     {
         return false;
     }
@@ -268,6 +270,10 @@ bool SendSmb2Packet(Smb2Client* client, u8* pkt, usize pkt_len, bool update_prea
     return true;
 }
 
+// Reads one response for `expected_message_id`. Interim async responses
+// (SMB2_FLAGS_ASYNC_COMMAND + STATUS_PENDING, unsigned by spec, MS-SMB2
+// sec. 3.3.4.2) are skipped (at most kSmb2MaxInterimResponses) and the final
+// response, which must carry the same AsyncId, is returned after it verifies.
 bool RecvSmb2Packet(Smb2Client* client, u64 expected_message_id, u8* rx_buf, usize rx_cap, usize* out_len,
                     Smb2Header* out_hdr)
 {
@@ -275,52 +281,95 @@ bool RecvSmb2Packet(Smb2Client* client, u64 expected_message_id, u8* rx_buf, usi
     {
         return false;
     }
-    u8 nb[kSmb2NetbiosHeaderBytes] = {};
-    if (!ReadExact(client->transport, nb, sizeof(nb)))
+    u32 interims = 0u;
+    bool have_async_id = false;
+    u64 async_id = 0u;
+    for (;;)
     {
-        return false;
-    }
-    u32 payload_len = 0u;
-    if (!Smb2DecodeNetbiosHeader(nb, &payload_len))
-    {
-        return false;
-    }
-    if (payload_len < kSmb2HeaderBytes || static_cast<usize>(payload_len) > rx_cap)
-    {
-        return false;
-    }
-    if (!ReadExact(client->transport, rx_buf, payload_len))
-    {
-        return false;
-    }
-    if (!Smb2DecodeHeader(rx_buf, payload_len, out_hdr))
-    {
-        return false;
-    }
-    if ((out_hdr->flags & kSmb2FlagServerToRedir) == 0u || out_hdr->next_command != 0u ||
-        out_hdr->message_id != expected_message_id)
-    {
-        return false;
-    }
-    // Integrity check before anything (including NTSTATUS) is trusted.
-    if (client->signing_active)
-    {
-        if ((out_hdr->flags & kSmb2FlagSigned) == 0u)
+        u8 nb[kSmb2NetbiosHeaderBytes] = {};
+        if (!ReadExact(client->transport, nb, sizeof(nb)))
         {
-            client->last_error = Smb2Error::kUnsignedResponse;
-            LogSigningFailure("unsigned response on a signed session rejected", out_hdr->command);
             return false;
         }
-        if (!Smb2VerifyPacketSignature(client->signing_alg, client->signing_key, rx_buf, payload_len))
+        u32 payload_len = 0u;
+        if (!Smb2DecodeNetbiosHeader(nb, &payload_len))
         {
-            client->last_error = Smb2Error::kBadSignature;
-            LogSigningFailure("response signature mismatch rejected", out_hdr->command);
             return false;
         }
+        if (payload_len < 4u || static_cast<usize>(payload_len) > rx_cap)
+        {
+            return false;
+        }
+        if (!ReadExact(client->transport, rx_buf, payload_len))
+        {
+            return false;
+        }
+        if (BytesEq(rx_buf, kSmb2TransformMagic, 4u))
+        {
+            // GAP: SMB3 encryption - transform headers are not implemented, so an
+            // encrypted response cannot be read. Revisit with SMB3 encryption.
+            client->last_error = Smb2Error::kEncryptionRequired;
+            LogSigningFailure("encrypted (transform header) response; SMB3 encryption unsupported", 0u);
+            return false;
+        }
+        if (payload_len < kSmb2HeaderBytes || !Smb2DecodeHeader(rx_buf, payload_len, out_hdr))
+        {
+            return false;
+        }
+        if (out_hdr->message_id == kSmb2UnsolicitedMessageId && out_hdr->command == kCmdOplockBreak &&
+            (out_hdr->flags & kSmb2FlagServerToRedir) != 0u)
+        {
+            // Unsolicited oplock/lease break notification (MessageId all-ones,
+            // unsigned by spec, MS-SMB2 sec. 3.2.5.1.3). This client never
+            // requests oplocks or leases, so it is dropped, bounded like interims.
+            if (++interims > kSmb2MaxInterimResponses)
+            {
+                return false;
+            }
+            continue;
+        }
+        if ((out_hdr->flags & kSmb2FlagServerToRedir) == 0u || out_hdr->next_command != 0u ||
+            out_hdr->message_id != expected_message_id)
+        {
+            return false;
+        }
+        const bool is_async = (out_hdr->flags & kSmb2FlagAsyncCommand) != 0u;
+        if (is_async && out_hdr->status == kStatusPending)
+        {
+            // Interim response: nothing in it is used, so it needs no signature.
+            if (++interims > kSmb2MaxInterimResponses || (have_async_id && out_hdr->async_id != async_id))
+            {
+                return false;
+            }
+            have_async_id = true;
+            async_id = out_hdr->async_id;
+            continue;
+        }
+        if (have_async_id && (!is_async || out_hdr->async_id != async_id))
+        {
+            return false;
+        }
+        // Integrity check before anything (including NTSTATUS) is trusted.
+        if (client->signing_active)
+        {
+            if ((out_hdr->flags & kSmb2FlagSigned) == 0u)
+            {
+                client->last_error = Smb2Error::kUnsignedResponse;
+                LogSigningFailure("unsigned response on a signed session rejected", out_hdr->command);
+                return false;
+            }
+            if (!Smb2VerifyPacketSignature(client->signing_alg, client->signing_key, rx_buf, payload_len,
+                                           &client->signing_cmac))
+            {
+                client->last_error = Smb2Error::kBadSignature;
+                LogSigningFailure("response signature mismatch rejected", out_hdr->command);
+                return false;
+            }
+        }
+        client->last_status = out_hdr->status;
+        *out_len = payload_len;
+        return true;
     }
-    client->last_status = out_hdr->status;
-    *out_len = payload_len;
-    return true;
 }
 
 bool PosixToSmb2Path(const char* posix, char* out, usize out_cap)
@@ -455,8 +504,15 @@ bool Smb2EncodeHeader(const Smb2Header& hdr, u8* out, usize out_cap)
     StoreLe32(out + 16u, hdr.flags);
     StoreLe32(out + 20u, hdr.next_command);
     StoreLe64(out + 24u, hdr.message_id);
-    StoreLe32(out + 32u, hdr.process_id);
-    StoreLe32(out + 36u, hdr.tree_id);
+    if ((hdr.flags & kSmb2FlagAsyncCommand) != 0u)
+    {
+        StoreLe64(out + 32u, hdr.async_id); // async header: AsyncId replaces ProcessId/TreeId
+    }
+    else
+    {
+        StoreLe32(out + 32u, hdr.process_id);
+        StoreLe32(out + 36u, hdr.tree_id);
+    }
     StoreLe64(out + 40u, hdr.session_id);
     CopyBytes(out + 48u, hdr.signature, 16u);
     return true;
@@ -490,8 +546,15 @@ bool Smb2DecodeHeader(const u8* buf, usize buf_len, Smb2Header* out)
     out->flags = LoadLe32(buf + 16u);
     out->next_command = next_cmd;
     out->message_id = LoadLe64(buf + 24u);
-    out->process_id = LoadLe32(buf + 32u);
-    out->tree_id = LoadLe32(buf + 36u);
+    if ((out->flags & kSmb2FlagAsyncCommand) != 0u)
+    {
+        out->async_id = LoadLe64(buf + 32u);
+    }
+    else
+    {
+        out->process_id = LoadLe32(buf + 32u);
+        out->tree_id = LoadLe32(buf + 36u);
+    }
     out->session_id = LoadLe64(buf + 40u);
     CopyBytes(out->signature, buf + 48u, 16u);
     return true;
@@ -884,6 +947,7 @@ void Smb2ClientWipeKeys(Smb2Client* client)
     VolatileZero(client->session_key, sizeof(client->session_key));
     VolatileZero(client->preauth_hash, sizeof(client->preauth_hash));
     VolatileZero(client->signing_key, sizeof(client->signing_key));
+    duetos::crypto::AesCmac128Wipe(client->signing_cmac);
     client->signing_alg = Smb2SigningAlg::kNone;
     client->signing_active = false;
     client->authenticated = false;
@@ -896,11 +960,12 @@ bool Smb2Negotiate(Smb2Client* client, const u16* dialects, u16 dialect_count)
     {
         return false;
     }
-    static constexpr u16 kDefaultDialects[4] = {kDialectSmb202, kDialectSmb210, kDialectSmb300, kDialectSmb311};
+    static constexpr u16 kDefaultDialects[5] = {kDialectSmb202, kDialectSmb210, kDialectSmb300, kDialectSmb302,
+                                                kDialectSmb311};
     if (dialects == nullptr || dialect_count == 0u)
     {
         dialects = kDefaultDialects;
-        dialect_count = 4u;
+        dialect_count = 5u;
     }
     if (dialect_count > 16u)
     {
@@ -947,7 +1012,7 @@ bool Smb2Negotiate(Smb2Client* client, const u16* dialects, u16 dialect_count)
     StoreLe16(body, 36u); // StructureSize
     StoreLe16(body + 2u, dialect_count);
     StoreLe16(body + 4u, kSecModeSigningEnabled | kSecModeSigningRequired); // SecurityMode
-    StoreLe32(body + 8u, 0x0000007Fu);
+    StoreLe32(body + 8u, kSmb2ClientCapabilities);
     CopyBytes(body + 12u, client->client_guid, 16u);
 
     usize pkt_len = kSmb2HeaderBytes + 36u;
@@ -1014,8 +1079,9 @@ bool Smb2Negotiate(Smb2Client* client, const u16* dialects, u16 dialect_count)
             break;
         }
     }
-    if (!dialect_offered || (res.dialect != kDialectSmb202 && res.dialect != kDialectSmb210 &&
-                             res.dialect != kDialectSmb300 && res.dialect != kDialectSmb311))
+    if (!dialect_offered ||
+        (res.dialect != kDialectSmb202 && res.dialect != kDialectSmb210 && res.dialect != kDialectSmb300 &&
+         res.dialect != kDialectSmb302 && res.dialect != kDialectSmb311))
     {
         return false;
     }
@@ -1035,12 +1101,61 @@ bool Smb2Negotiate(Smb2Client* client, const u16* dialects, u16 dialect_count)
     client->dialect = res.dialect;
     client->security_mode = res.security_mode;
     client->capabilities = res.capabilities;
+    CopyBytes(client->server_guid, res.server_guid, 16u);
+    for (u16 i = 0; i < dialect_count; ++i)
+    {
+        client->offered_dialects[i] = dialects[i];
+    }
+    client->offered_dialect_count = dialect_count;
+    client->negotiate_validated = false;
     client->max_transact_size = (res.max_transact_size > 0u) ? res.max_transact_size : 65536u;
     client->max_read_size = (res.max_read_size > 0u) ? res.max_read_size : 65536u;
     client->max_write_size = (res.max_write_size > 0u) ? res.max_write_size : 65536u;
     client->negotiated = true;
     return true;
 }
+
+namespace
+{
+
+// Log a refused/torn-down session off the server. Signed with `key` when one
+// was derived (the server requires signed requests on such a session). The
+// reply is read to keep the stream in step and otherwise ignored.
+void BestEffortLogoff(Smb2Client* client, u64 session_id, Smb2SigningAlg alg, const u8* key)
+{
+    u8* io = nullptr;
+    usize io_cap = 0u;
+    if (session_id != 0u && GetClientIoBuf(client, &io, &io_cap) && io_cap >= kSmb2HeaderBytes + 4u)
+    {
+        const bool saved_active = client->signing_active;
+        client->signing_active = false; // sign manually below, verify nothing
+        Smb2Header hdr{};
+        hdr.command = kCmdLogoff;
+        hdr.credits = 1u;
+        hdr.message_id = client->next_message_id++;
+        hdr.session_id = session_id;
+        if (Smb2EncodeHeader(hdr, io, io_cap))
+        {
+            StoreLe16(io + kSmb2HeaderBytes, 4u);
+            StoreLe16(io + kSmb2HeaderBytes + 2u, 0u);
+            const usize len = kSmb2HeaderBytes + 4u;
+            const bool signed_ok =
+                (alg == Smb2SigningAlg::kNone || key == nullptr) || Smb2SignPacket(alg, key, io, len);
+            if (signed_ok && SendSmb2Packet(client, io, len, false))
+            {
+                const u32 saved_status = client->last_status;
+                usize rx_len = 0u;
+                Smb2Header rx_hdr{};
+                (void)RecvSmb2Packet(client, hdr.message_id, io, io_cap, &rx_len, &rx_hdr);
+                client->last_status = saved_status;
+            }
+        }
+        client->signing_active = saved_active;
+    }
+    client->session_id = 0u;
+}
+
+} // namespace
 
 SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credentials& creds)
 {
@@ -1075,10 +1190,12 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
     // final response verifies.
     VolatileZero(client->session_key, sizeof(client->session_key));
     VolatileZero(client->signing_key, sizeof(client->signing_key));
+    duetos::crypto::AesCmac128Wipe(client->signing_cmac);
     client->signing_alg = Smb2SigningAlg::kNone;
     client->signing_active = false;
     client->authenticated = false;
     client->tree_connected = false;
+    client->negotiate_validated = false;
     client->last_error = Smb2Error::kNone;
 
     // --- Round 1: NTLMSSP Type 1 Negotiate wrapped in SPNEGO negTokenInit ---
@@ -1234,6 +1351,10 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
         return false;
     }
 
+    // From here on the server holds an established session; every refusal
+    // below logs it off (best effort) so it does not linger server-side.
+    const u64 new_session_id = rx2_hdr.session_id;
+
     // Derive the signing key. For 3.1.1 the context is the preauth hash, which
     // now covers everything up to and including the final SESSION_SETUP request
     // (the final response is excluded, MS-SMB2 sec. 3.2.5.3.1).
@@ -1244,6 +1365,7 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
         LogSigningFailure(server_requires ? "server requires signing but session key is empty; refusing session"
                                           : "empty session key, cannot sign; refusing session",
                           kCmdSessionSetup);
+        BestEffortLogoff(client, new_session_id, Smb2SigningAlg::kNone, nullptr);
         return false;
     }
     u8 signing_key[kSmb2SigningKeyBytes] = {};
@@ -1255,37 +1377,59 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
         LogSigningFailure(server_requires ? "server requires signing but the dialect has no signing support; refusing"
                                           : "dialect has no signing support; refusing session",
                           kCmdSessionSetup);
+        BestEffortLogoff(client, new_session_id, Smb2SigningAlg::kNone, nullptr);
         return false;
     }
 
-    // Verify the final response before parsing it. 3.1.1 servers MUST sign it
-    // (it authenticates the preauth hash, i.e. the whole negotiate exchange).
+    // Verify the final response before parsing it, on every dialect. This client
+    // sends SecurityMode = SIGNING_REQUIRED, so the server's
+    // Session.SigningRequired is TRUE and it signs the final response
+    // (MS-SMB2 sec. 3.3.5.5.3); 3.1.1 servers sign it unconditionally, since it
+    // authenticates the preauth hash. Only a guest/anonymous session (no key)
+    // legitimately comes back unsigned, and that is refused below anyway.
     const bool rx2_signed = (rx2_hdr.flags & kSmb2FlagSigned) != 0u;
-    if (is_311 && !rx2_signed)
+    if (!rx2_signed)
     {
-        client->last_error = Smb2Error::kUnsignedResponse;
-        LogSigningFailure("unsigned final SMB 3.1.1 SESSION_SETUP response rejected", kCmdSessionSetup);
+        u16 unverified_flags = 0u;
+        const bool guest = Smb2DecodeSessionSetupResponse(wire_buf, rx2_len, &unverified_flags, nullptr, nullptr) &&
+                           (unverified_flags & (kSessionFlagIsGuest | kSessionFlagIsNull)) != 0u;
+        client->last_error = guest ? Smb2Error::kNoSessionKey : Smb2Error::kUnsignedResponse;
+        LogSigningFailure(guest ? "guest/anonymous session cannot be signed; refusing"
+                                : "unsigned final SESSION_SETUP response rejected",
+                          kCmdSessionSetup);
+        BestEffortLogoff(client, new_session_id, alg, signing_key);
         return false;
     }
-    if (rx2_signed && !Smb2VerifyPacketSignature(alg, signing_key, wire_buf, rx2_len))
+    if (!Smb2VerifyPacketSignature(alg, signing_key, wire_buf, rx2_len))
     {
         client->last_error = Smb2Error::kBadSignature;
         LogSigningFailure("final SESSION_SETUP response signature mismatch rejected", kCmdSessionSetup);
+        BestEffortLogoff(client, new_session_id, alg, signing_key);
         return false;
     }
 
     u16 session_flags = 0u;
     if (!Smb2DecodeSessionSetupResponse(wire_buf, rx2_len, &session_flags, nullptr, nullptr))
     {
+        BestEffortLogoff(client, new_session_id, alg, signing_key);
         return false;
     }
     if ((session_flags & (kSessionFlagIsGuest | kSessionFlagIsNull)) != 0u)
     {
-        // A guest/anonymous session has no usable session key, and on 2.x/3.0 the
-        // flag itself may be unsigned, so accepting it would let an on-path
-        // attacker switch signing off. Refuse.
+        // A guest/anonymous session has no usable session key, so it cannot be
+        // signed. Refuse rather than run an unprotected mount.
         client->last_error = Smb2Error::kNoSessionKey;
         LogSigningFailure("guest/anonymous session cannot be signed; refusing", kCmdSessionSetup);
+        BestEffortLogoff(client, new_session_id, alg, signing_key);
+        return false;
+    }
+    if ((session_flags & kSessionFlagEncryptData) != 0u)
+    {
+        // GAP: SMB3 encryption - transform headers (AES-CCM/GCM) are not
+        // implemented; revisit when an SMB3 encryption slice lands.
+        client->last_error = Smb2Error::kEncryptionRequired;
+        LogSigningFailure("server requires SMB3 session encryption (unsupported); refusing", kCmdSessionSetup);
+        BestEffortLogoff(client, new_session_id, alg, signing_key);
         return false;
     }
 
@@ -1293,10 +1437,116 @@ SMB2_NOINLINE bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credenti
     CopyBytes(client->session_key, auth_res.exported_session_key, kNtlmSessionKeyBytes);
     CopyBytes(client->signing_key, signing_key, kSmb2SigningKeyBytes);
     client->signing_alg = alg;
+    if (alg == Smb2SigningAlg::kAesCmac)
+    {
+        duetos::crypto::AesCmac128Init(client->signing_cmac, client->signing_key);
+    }
     client->signing_active = true;
     client->authenticated = true;
     return true;
 }
+
+namespace
+{
+
+// MS-SMB2 sec. 3.2.5.14.12: signed FSCTL_VALIDATE_NEGOTIATE_INFO on the just
+// connected tree. The response (signature verified by RecvSmb2Packet) must
+// echo the Capabilities / ServerGuid / SecurityMode / Dialect this client saw
+// in the NEGOTIATE response.
+bool ValidateNegotiate(Smb2Client* client)
+{
+    if (!client->signing_active || client->offered_dialect_count == 0u || client->offered_dialect_count > 16u)
+    {
+        return false;
+    }
+    u8* io = nullptr;
+    usize io_cap = 0u;
+    if (!GetClientIoBuf(client, &io, &io_cap) || io_cap < 1024u)
+    {
+        return false;
+    }
+
+    Smb2Header hdr{};
+    hdr.command = kCmdIoctl;
+    hdr.credits = 1u;
+    hdr.message_id = client->next_message_id++;
+    hdr.session_id = client->session_id;
+    hdr.tree_id = client->tree_id;
+    if (!Smb2EncodeHeader(hdr, io, io_cap))
+    {
+        return false;
+    }
+    constexpr usize kIoctlFixed = 56u;
+    const usize in_off = kSmb2HeaderBytes + kIoctlFixed; // 120
+    const usize in_len = 24u + static_cast<usize>(client->offered_dialect_count) * 2u;
+    u8* body = io + kSmb2HeaderBytes;
+    ZeroBytes(body, kIoctlFixed + in_len);
+    StoreLe16(body, 57u); // StructureSize
+    StoreLe32(body + 4u, kFsctlValidateNegotiateInfo);
+    StoreLe64(body + 8u, ~0ULL); // FileId = 0xFFFF... (no file)
+    StoreLe64(body + 16u, ~0ULL);
+    StoreLe32(body + 24u, static_cast<u32>(in_off));
+    StoreLe32(body + 28u, static_cast<u32>(in_len));
+    StoreLe32(body + 44u, kSmb2ValidateNegotiateRespBytes); // MaxOutputResponse
+    StoreLe32(body + 48u, kIoctlFlagIsFsctl);
+    u8* in = io + in_off;
+    StoreLe32(in, kSmb2ClientCapabilities);
+    CopyBytes(in + 4u, client->client_guid, 16u);
+    StoreLe16(in + 20u, kSecModeSigningEnabled | kSecModeSigningRequired);
+    StoreLe16(in + 22u, client->offered_dialect_count);
+    for (u16 i = 0; i < client->offered_dialect_count; ++i)
+    {
+        StoreLe16(in + 24u + static_cast<usize>(i) * 2u, client->offered_dialects[i]);
+    }
+    if (!SendSmb2Packet(client, io, in_off + in_len, false))
+    {
+        return false;
+    }
+
+    usize rx_len = 0u;
+    Smb2Header rx_hdr{};
+    if (!RecvSmb2Packet(client, hdr.message_id, io, io_cap, &rx_len, &rx_hdr) || rx_hdr.command != kCmdIoctl)
+    {
+        return false;
+    }
+    if (rx_hdr.status != kStatusSuccess)
+    {
+        // A signed refusal from a genuine pre-3.0 server (it cannot be forged
+        // without the session key). A 3.0 server MUST implement the FSCTL.
+        const bool legacy_dialect = client->dialect == kDialectSmb202 || client->dialect == kDialectSmb210;
+        const bool unsupported = rx_hdr.status == kStatusNotSupported || rx_hdr.status == kStatusInvalidDeviceRequest ||
+                                 rx_hdr.status == kStatusFileClosed;
+        if (legacy_dialect && unsupported)
+        {
+            client->negotiate_validated = true;
+            return true;
+        }
+        return false;
+    }
+    if (rx_len < kSmb2HeaderBytes + 48u)
+    {
+        return false;
+    }
+    const u8* rb = io + kSmb2HeaderBytes;
+    const u32 out_off = LoadLe32(rb + 32u);
+    const u32 out_cnt = LoadLe32(rb + 36u);
+    if (LoadLe16(rb) != 49u || LoadLe32(rb + 4u) != kFsctlValidateNegotiateInfo ||
+        out_cnt != kSmb2ValidateNegotiateRespBytes ||
+        !Smb2ValidateSlice(rx_len, out_off, out_cnt, kSmb2HeaderBytes + 48u))
+    {
+        return false;
+    }
+    const u8* out = io + out_off;
+    if (LoadLe32(out) != client->capabilities || !BytesEq(out + 4u, client->server_guid, 16u) ||
+        LoadLe16(out + 20u) != client->security_mode || LoadLe16(out + 22u) != client->dialect)
+    {
+        return false;
+    }
+    client->negotiate_validated = true;
+    return true;
+}
+
+} // namespace
 
 bool Smb2TreeConnect(Smb2Client* client, const char* unc_path)
 {
@@ -1355,13 +1605,35 @@ bool Smb2TreeConnect(Smb2Client* client, const char* unc_path)
     {
         return false;
     }
-    if (!Smb2DecodeTreeConnectResponse(io, rx_len, nullptr, nullptr, nullptr, nullptr))
+    u32 share_flags = 0u;
+    if (!Smb2DecodeTreeConnectResponse(io, rx_len, nullptr, &share_flags, nullptr, nullptr))
     {
+        return false;
+    }
+    if ((share_flags & kShareFlagEncryptData) != 0u)
+    {
+        // GAP: SMB3 encryption - see the session-flag refusal in SESSION_SETUP.
+        client->last_error = Smb2Error::kEncryptionRequired;
+        LogSigningFailure("share requires SMB3 encryption (unsupported); refusing", kCmdTreeConnect);
         return false;
     }
 
     client->tree_id = rx_hdr.tree_id;
     client->tree_connected = true;
+
+    // First tree on a pre-3.1.1 connection: prove the (unsigned) NEGOTIATE was
+    // not rewritten. 3.1.1 is covered by the preauth hash in the signing key.
+    if (client->dialect != kDialectSmb311 && !client->negotiate_validated && !ValidateNegotiate(client))
+    {
+        client->last_error = Smb2Error::kNegotiateValidationFailed;
+        LogSigningFailure("negotiate validation failed (possible downgrade); session torn down", kCmdIoctl);
+        BestEffortLogoff(client, client->session_id, client->signing_alg, client->signing_key);
+        Smb2ClientWipeKeys(client);
+        client->session_id = 0u;
+        client->tree_id = 0u;
+        client->negotiated = false;
+        return false;
+    }
     return true;
 }
 
@@ -2303,6 +2575,40 @@ void LoopbackQueueResponse(Smb2LoopbackServer* srv, const Smb2Header& req_hdr, u
         return;
     }
 
+    // Test knob: answer this command asynchronously - `interim_count` unsigned
+    // STATUS_PENDING interim responses, then the final response with the same
+    // AsyncId (MS-SMB2 sec. 3.3.4.2).
+    const bool go_async = srv->interim_count > 0u && req_hdr.command == srv->interim_command;
+    const u64 async_id = go_async ? srv->next_async_id++ : 0u;
+    if (go_async)
+    {
+        constexpr usize kInterimLen = kSmb2HeaderBytes + 9u;
+        for (u8 i = 0; i < srv->interim_count; ++i)
+        {
+            if (srv->tx_len + kSmb2NetbiosHeaderBytes + kInterimLen + kSmb2NetbiosHeaderBytes + pkt_len >
+                sizeof(srv->tx_buf))
+            {
+                return;
+            }
+            u8* iframe = srv->tx_buf + srv->tx_len;
+            (void)Smb2EncodeNetbiosHeader(static_cast<u32>(kInterimLen), iframe);
+            Smb2Header ih{};
+            ih.credit_charge = req_hdr.credit_charge;
+            ih.status = kStatusPending;
+            ih.command = req_hdr.command;
+            ih.credits = 1u;
+            ih.flags = kSmb2FlagServerToRedir | kSmb2FlagAsyncCommand;
+            ih.message_id = req_hdr.message_id;
+            ih.async_id = async_id;
+            ih.session_id = session_id;
+            u8* ipkt = iframe + kSmb2NetbiosHeaderBytes;
+            (void)Smb2EncodeHeader(ih, ipkt, kInterimLen);
+            ZeroBytes(ipkt + kSmb2HeaderBytes, 9u);
+            StoreLe16(ipkt + kSmb2HeaderBytes, 9u);
+            srv->tx_len += kSmb2NetbiosHeaderBytes + kInterimLen;
+        }
+    }
+
     u8* frame = srv->tx_buf + srv->tx_len;
     (void)Smb2EncodeNetbiosHeader(static_cast<u32>(pkt_len), frame);
     u8* pkt = frame + kSmb2NetbiosHeaderBytes;
@@ -2312,10 +2618,11 @@ void LoopbackQueueResponse(Smb2LoopbackServer* srv, const Smb2Header& req_hdr, u
     resp.status = status;
     resp.command = req_hdr.command;
     resp.credits = 1u;
-    resp.flags = kSmb2FlagServerToRedir;
+    resp.flags = kSmb2FlagServerToRedir | (go_async ? kSmb2FlagAsyncCommand : 0u);
     resp.message_id = req_hdr.message_id;
     resp.process_id = req_hdr.process_id;
     resp.tree_id = tree_id;
+    resp.async_id = async_id;
     resp.session_id = session_id;
     (void)Smb2EncodeHeader(resp, pkt, pkt_len);
     if (body_len > 0u && body != nullptr)
@@ -2586,6 +2893,75 @@ SMB2_NOINLINE void LoopbackHandleQueryDir(Smb2LoopbackServer* srv, const Smb2Hea
     LoopbackQueueResponse(srv, hdr, kStatusSuccess, hdr.session_id, hdr.tree_id, resp, pos, false);
 }
 
+// FSCTL_VALIDATE_NEGOTIATE_INFO server side (MS-SMB2 sec. 3.3.5.15.12): the
+// request must repeat the client's NEGOTIATE exactly and select the same
+// dialect, else the connection is "terminated" (unsigned ACCESS_DENIED here,
+// which a signing client rejects).
+SMB2_NOINLINE void LoopbackHandleIoctl(Smb2LoopbackServer* srv, const Smb2Header& hdr, const u8* pkt, usize pkt_len)
+{
+    const u8* body = pkt + kSmb2HeaderBytes;
+    const usize body_len = pkt_len - kSmb2HeaderBytes;
+    if (body_len < 56u || LoadLe16(body) != 57u || LoadLe32(body + 4u) != kFsctlValidateNegotiateInfo ||
+        LoadLe32(body + 48u) != kIoctlFlagIsFsctl)
+    {
+        LoopbackSendError(srv, hdr, kStatusNotSupported);
+        return;
+    }
+    u8 err_body[9] = {};
+    StoreLe16(err_body, 9u);
+    if (srv->negotiated_dialect == kDialectSmb311)
+    {
+        LoopbackQueueResponse(srv, hdr, kStatusAccessDenied, hdr.session_id, hdr.tree_id, err_body, sizeof(err_body),
+                              false, false);
+        return;
+    }
+    if (srv->validate_negotiate_unsupported)
+    {
+        LoopbackSendError(srv, hdr, kStatusNotSupported); // signed, like a real pre-3.0 server
+        return;
+    }
+    const u32 in_off = LoadLe32(body + 24u);
+    const u32 in_len = LoadLe32(body + 28u);
+    bool ok = in_len >= 24u && Smb2ValidateSlice(pkt_len, in_off, in_len, kSmb2HeaderBytes + 56u);
+    const u8* in = pkt + in_off;
+    u16 dcount = 0u;
+    if (ok)
+    {
+        dcount = LoadLe16(in + 22u);
+        ok = dcount > 0u && dcount <= 16u && 24u + static_cast<usize>(dcount) * 2u <= in_len &&
+             LoadLe32(in) == srv->client_capabilities && BytesEq(in + 4u, srv->client_guid, 16u) &&
+             LoadLe16(in + 20u) == srv->client_security_mode;
+    }
+    u16 chosen = 0u;
+    for (u16 i = 0; ok && i < dcount; ++i)
+    {
+        const u16 d = LoadLe16(in + 24u + static_cast<usize>(i) * 2u);
+        if (d <= srv->max_dialect && d > chosen)
+        {
+            chosen = d;
+        }
+    }
+    if (!ok || chosen != srv->negotiated_dialect)
+    {
+        LoopbackQueueResponse(srv, hdr, kStatusAccessDenied, hdr.session_id, hdr.tree_id, err_body, sizeof(err_body),
+                              false, false);
+        return;
+    }
+    u8 resp[48u + kSmb2ValidateNegotiateRespBytes] = {};
+    StoreLe16(resp, 49u);
+    StoreLe32(resp + 4u, kFsctlValidateNegotiateInfo);
+    StoreLe64(resp + 8u, ~0ULL);
+    StoreLe64(resp + 16u, ~0ULL);
+    StoreLe32(resp + 32u, static_cast<u32>(kSmb2HeaderBytes + 48u)); // OutputOffset
+    StoreLe32(resp + 36u, kSmb2ValidateNegotiateRespBytes);          // OutputCount
+    u8* out = resp + 48u;
+    StoreLe32(out, srv->server_capabilities);
+    CopyBytes(out + 4u, srv->server_guid, 16u);
+    StoreLe16(out + 20u, srv->security_mode);
+    StoreLe16(out + 22u, srv->negotiated_dialect);
+    LoopbackQueueResponse(srv, hdr, kStatusSuccess, hdr.session_id, hdr.tree_id, resp, sizeof(resp), false);
+}
+
 SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize pkt_len)
 {
     Smb2Header hdr{};
@@ -2642,6 +3018,14 @@ SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize 
             return;
         }
         srv->negotiated_dialect = chosen;
+        srv->client_security_mode = LoadLe16(body + 4u);
+        srv->client_capabilities = LoadLe32(body + 8u);
+        CopyBytes(srv->client_guid, body + 12u, 16u);
+        srv->client_dialect_count = (dcount > 16u) ? 16u : dcount;
+        for (u16 i = 0; i < srv->client_dialect_count; ++i)
+        {
+            srv->client_dialects[i] = LoadLe16(body + 36u + static_cast<usize>(i) * 2u);
+        }
         ZeroBytes(srv->preauth_hash, sizeof(srv->preauth_hash));
         const bool is_311 = (chosen == kDialectSmb311);
         if (is_311)
@@ -2653,7 +3037,8 @@ SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize 
         StoreLe16(resp, 65u);
         StoreLe16(resp + 2u, srv->security_mode); // SecurityMode
         StoreLe16(resp + 4u, chosen);
-        StoreLe32(resp + 24u, 0x00000001u);
+        CopyBytes(resp + 8u, srv->server_guid, 16u);
+        StoreLe32(resp + 24u, srv->server_capabilities);
         StoreLe32(resp + 28u, 65536u);
         StoreLe32(resp + 32u, 65536u);
         StoreLe32(resp + 36u, 65536u);
@@ -2766,6 +3151,7 @@ SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize 
             (void)SpnegoWrapNegTokenResp(nullptr, 0u, true, kSpnegoAcceptCompleted, false, resp + 8u, sizeof(resp) - 8u,
                                          &sp_len);
             StoreLe16(resp, 9u);
+            StoreLe16(resp + 2u, srv->encrypt_data_session ? kSessionFlagEncryptData : static_cast<u16>(0u));
             StoreLe16(resp + 4u, static_cast<u16>(kSmb2HeaderBytes + 8u));
             StoreLe16(resp + 6u, static_cast<u16>(sp_len));
             // Per MS-SMB2 §3.2.5.3.1, final STATUS_SUCCESS SESSION_SETUP response is NOT hashed.
@@ -2829,6 +3215,7 @@ SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize 
         u8 resp[16] = {};
         StoreLe16(resp, 16u);
         resp[2] = 0x01u; // SMB2_SHARE_TYPE_DISK
+        StoreLe32(resp + 4u, srv->encrypt_data_share ? kShareFlagEncryptData : 0u);
         StoreLe32(resp + 12u, 0x001F01FFu);
         LoopbackQueueResponse(srv, hdr, kStatusSuccess, hdr.session_id, srv->active_tree_id, resp, 16u, false);
         return;
@@ -3088,6 +3475,12 @@ SMB2_NOINLINE void LoopbackHandlePacket(Smb2LoopbackServer* srv, u8* pkt, usize 
         return;
     }
 
+    if (hdr.command == kCmdIoctl)
+    {
+        LoopbackHandleIoctl(srv, hdr, pkt, pkt_len);
+        return;
+    }
+
     LoopbackSendError(srv, hdr, kStatusInvalidParameter);
 }
 
@@ -3211,6 +3604,13 @@ void LoopbackResetInPlace(Smb2LoopbackServer* srv)
     srv->server_timestamp = 0x01DB123456789ABCuLL;
     srv->next_file_id = 100u;
     srv->security_mode = kSecModeSigningEnabled;
+    srv->server_capabilities = 0x00000001u;
+    srv->interim_command = 0xFFFFu;
+    srv->next_async_id = 1u;
+    for (u32 i = 0; i < 16u; ++i)
+    {
+        srv->server_guid[i] = static_cast<u8>(0x40u + i * 3u);
+    }
     for (u32 i = 0; i < 8u; ++i)
     {
         srv->handles[i].file_idx = -1;

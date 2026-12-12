@@ -138,7 +138,7 @@ bool Smb2DeriveSigningKey(u16 dialect, const u8 session_key[kSmb2SigningKeyBytes
 }
 
 bool Smb2ComputeSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len,
-                          u8 out_sig[kSmb2SignatureBytes])
+                          u8 out_sig[kSmb2SignatureBytes], const duetos::crypto::AesCmac128Key* cmac)
 {
     if (key == nullptr || out_sig == nullptr || !PacketShapeOk(pkt, pkt_len))
     {
@@ -161,13 +161,21 @@ bool Smb2ComputeSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes]
     }
     if (alg == Smb2SigningAlg::kAesCmac)
     {
-        duetos::crypto::AesCmac128(key, pkt, pkt_len, out_sig);
+        if (cmac != nullptr)
+        {
+            duetos::crypto::AesCmac128Compute(*cmac, pkt, pkt_len, out_sig);
+        }
+        else
+        {
+            duetos::crypto::AesCmac128(key, pkt, pkt_len, out_sig);
+        }
         return true;
     }
     return false;
 }
 
-bool Smb2SignPacket(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len)
+bool Smb2SignPacket(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len,
+                    const duetos::crypto::AesCmac128Key* cmac)
 {
     if (!PacketShapeOk(pkt, pkt_len))
     {
@@ -175,7 +183,7 @@ bool Smb2SignPacket(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* 
     }
     StoreLe32(pkt + kFlagsOffset, LoadLe32(pkt + kFlagsOffset) | kSmb2FlagSigned);
     u8 sig[kSmb2SignatureBytes] = {};
-    if (!Smb2ComputeSignature(alg, key, pkt, pkt_len, sig))
+    if (!Smb2ComputeSignature(alg, key, pkt, pkt_len, sig, cmac))
     {
         return false;
     }
@@ -186,7 +194,8 @@ bool Smb2SignPacket(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* 
     return true;
 }
 
-bool Smb2VerifyPacketSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len)
+bool Smb2VerifyPacketSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len,
+                               const duetos::crypto::AesCmac128Key* cmac)
 {
     if (!PacketShapeOk(pkt, pkt_len) || (LoadLe32(pkt + kFlagsOffset) & kSmb2FlagSigned) == 0u)
     {
@@ -198,7 +207,7 @@ bool Smb2VerifyPacketSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyB
         received[i] = pkt[kSmb2SignatureOffset + i];
     }
     u8 expected[kSmb2SignatureBytes] = {};
-    const bool computed = Smb2ComputeSignature(alg, key, pkt, pkt_len, expected);
+    const bool computed = Smb2ComputeSignature(alg, key, pkt, pkt_len, expected, cmac);
     for (u32 i = 0u; i < kSmb2SignatureBytes; ++i)
     {
         pkt[kSmb2SignatureOffset + i] = received[i];

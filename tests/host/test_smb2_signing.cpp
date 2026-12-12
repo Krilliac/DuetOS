@@ -10,17 +10,25 @@
 // Vectors: AES-CMAC from RFC 4493 section 4. The KDF and signature vectors
 // were generated with Python `cryptography` 41 (KBKDFHMAC counter mode,
 // cross-checked against a hand-written HMAC-SHA256 KDF, and cryptography's
-// CMAC / HMAC); they are not Microsoft-published vectors.
+// CMAC / HMAC). Microsoft-published SMB 3.x KDF / signing examples are
+// checked too (TestMicrosoftVectors, sources cited there), plus RFC 4231 for
+// the HMAC-SHA256 primitive under 2.x signing (no official 2.x example exists).
+//
+// Also covers (follow-up): FSCTL_VALIDATE_NEGOTIATE_INFO downgrade detection,
+// encryption-required refusal, async interim / oplock-break handling, LOGOFF on
+// refusal, dialect 3.0.2, and the ECHO command code.
 
 #include "host_test_helper.h"
 
 #include "crypto_host_shims.h"
 #include "crypto/aes_cmac.h"
+#include "crypto/hmac.h"
 #include "net/smb2.h"
 #include "net/smb2_sign.h"
 
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace
@@ -53,9 +61,122 @@ void PutLe32(u8* p, u32 v)
     p[3] = static_cast<u8>(v >> 24);
 }
 
+std::vector<u8> Hex(const char* h)
+{
+    std::vector<u8> out;
+    auto nib = [](char c) -> u8 { return static_cast<u8>((c >= '0' && c <= '9') ? c - '0' : ((c | 0x20) - 'a' + 10)); };
+    for (usize i = 0; h[i] != '\0' && h[i + 1] != '\0'; i += 2)
+    {
+        out.push_back(static_cast<u8>((nib(h[i]) << 4) | nib(h[i + 1])));
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // 1. Known-answer vectors
 // ---------------------------------------------------------------------------
+
+// Official Microsoft examples (values re-derived independently by the
+// orchestrator in Python; HMAC-SHA256 SP800-108 KDF + AES-CMAC):
+//  (A) https://learn.microsoft.com/en-us/archive/blogs/openspecification/smb-2-and-smb-3-security-in-windows-10-the-anatomy-of-signing-and-cryptographic-keys
+//  (B) https://learn.microsoft.com/en-us/archive/blogs/openspecification/smb-3-1-1-pre-authentication-integrity-in-windows-10
+void TestMicrosoftVectors()
+{
+    struct Kv
+    {
+        u16 dialect;
+        const char* preauth;
+        const char* session_key;
+        const char* signing_key;
+    };
+    const Kv kvs[] = {
+        {kDialectSmb300, nullptr, "7CD451825D0450D235424E44BA6E78CC", "0B7E9C5CAC36C0F6EA9AB275298CEDCE"}, // A
+        {kDialectSmb300, nullptr, "4E01A2B313BCF660CC250BEF021AEDE6", "BA1A17DBBFEC349BCA105563D598952F"}, // A
+        {kDialectSmb311,
+         "0DD13628CC3ED218EF9DF9772D436D0887AB9814BFAE63A80AA845F36909DB7928622DDDAD522D9751640A459762C5A9D6BB084CBB3"
+         "CE6BDADEF5D5BCE3C6C01",
+         "270E1BA896585EEB7AF3472D3B4C75A7", "73FE7A9A77BEF0BDE49C650D8CCB5F76"}, // B A.1
+        {kDialectSmb311,
+         "BD57317658D28E7599C2491165F5D6FB36AD0AD65833774A6684D07F83EF2EBAB8726C1D76704AF325285A70FCBAD053F39EF4C031A"
+         "E67C56006C50C6D349EC6",
+         "FD67875E7DF37605F5A9D226991A8782", "D9AE56D84460F692E15673D7AC357904"}, // B A.2
+        {kDialectSmb311,
+         "CB3320852ED35231F1087E6A4828C129384F7041005FF76543B46B1590574300B376771109C29903D0A5E6EB124A3BCA8DD9CF0FBF2"
+         "EF60F2FED746A70CE0533",
+         "A8B3FCB8C96884BA9126132AE5B076AF", "5756AC382298721282D4D9F61CF1195F"}, // B App. B
+        {kDialectSmb311,
+         "EA3BF912B11CBFEC5B1889E8209614218687F82FA5294521AD3063425E49E88A10BD022124CE25123BC9111F52D9566BA88BF46344E"
+         "6063DC5E3FF0389026F6C",
+         "84B9DBB730116A8FA6E9889555C265F9", "C962BCA1A9DD1697B030644199705431"}, // A binding
+    };
+    u32 matched = 0u;
+    for (const Kv& kv : kvs)
+    {
+        const std::vector<u8> sk = Hex(kv.session_key);
+        const std::vector<u8> want = Hex(kv.signing_key);
+        const std::vector<u8> pre = (kv.preauth != nullptr) ? Hex(kv.preauth) : std::vector<u8>{};
+        EXPECT_EQ(sk.size(), 16u);
+        EXPECT_TRUE(kv.preauth == nullptr || pre.size() == 64u);
+        u8 key[16] = {};
+        Smb2SigningAlg alg = Smb2SigningAlg::kNone;
+        EXPECT_TRUE(Smb2DeriveSigningKey(kv.dialect, sk.data(), pre.empty() ? nullptr : pre.data(), key, &alg));
+        EXPECT_EQ(alg, Smb2SigningAlg::kAesCmac);
+        if (BytesEq(key, want.data(), 16u))
+        {
+            ++matched;
+        }
+    }
+    EXPECT_EQ(matched, 6u);
+
+    // B A.1: signed final SESSION_SETUP response (101 bytes).
+    std::vector<u8> msg =
+        Hex("FE534D4240000100000000000100800009000000000000000300000000000000FFFE0000000000001900000000100000EBE146DA"
+            "120BA25FC3376A49DFE31BC10900000048001D00A11B3019A0030A0100A3120410010000003B453CDC3524164200000000");
+    EXPECT_EQ(msg.size(), 101u);
+    const std::vector<u8> key = Hex("73FE7A9A77BEF0BDE49C650D8CCB5F76");
+    const std::vector<u8> sig = Hex("EBE146DA120BA25FC3376A49DFE31BC1");
+    EXPECT_TRUE(Smb2VerifyPacketSignature(Smb2SigningAlg::kAesCmac, key.data(), msg.data(), msg.size()));
+    crypto::AesCmac128Key cached{};
+    crypto::AesCmac128Init(cached, key.data());
+    EXPECT_TRUE(Smb2VerifyPacketSignature(Smb2SigningAlg::kAesCmac, key.data(), msg.data(), msg.size(), &cached));
+    u32 flips_accepted = 0u;
+    for (usize i = 0; i < msg.size(); ++i)
+    {
+        for (u32 bit = 0; bit < 8u; ++bit)
+        {
+            msg[i] ^= static_cast<u8>(1u << bit);
+            if (Smb2VerifyPacketSignature(Smb2SigningAlg::kAesCmac, key.data(), msg.data(), msg.size(), &cached))
+            {
+                ++flips_accepted;
+            }
+            msg[i] ^= static_cast<u8>(1u << bit);
+        }
+    }
+    EXPECT_EQ(flips_accepted, 0u);
+    std::vector<u8> resigned = msg;
+    std::memset(resigned.data() + 48u, 0xAA, 16u);
+    EXPECT_TRUE(Smb2SignPacket(Smb2SigningAlg::kAesCmac, key.data(), resigned.data(), resigned.size()));
+    EXPECT_TRUE(BytesEq(resigned.data() + 48u, sig.data(), 16u));
+    EXPECT_TRUE(resigned == msg);
+    crypto::AesCmac128Wipe(cached);
+}
+
+// RFC 4231 test cases 1 and 2 for the HMAC-SHA256 primitive under 2.x signing,
+// and the 2.x signature is exactly its first 16 bytes.
+void TestHmacSha256Rfc4231()
+{
+    u8 key1[20];
+    std::memset(key1, 0x0b, sizeof(key1));
+    const char* d1 = "Hi There";
+    u8 mac[32] = {};
+    crypto::HmacSha256(key1, 20u, reinterpret_cast<const u8*>(d1), 8u, mac);
+    EXPECT_TRUE(Hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7") ==
+                std::vector<u8>(mac, mac + 32));
+    const char* d2 = "what do ya want for nothing?";
+    crypto::HmacSha256(reinterpret_cast<const u8*>("Jefe"), 4u, reinterpret_cast<const u8*>(d2), 28u, mac);
+    EXPECT_TRUE(Hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") ==
+                std::vector<u8>(mac, mac + 32));
+}
 
 void TestAesCmacRfc4493()
 {
@@ -203,6 +324,8 @@ enum class Tamper
     kStripSignature, // clear SMB2_FLAGS_SIGNED and zero the signature
     kZeroSignature,  // keep the flag, zero the signature
     kStripAndGuest,  // strip, then set SessionFlags = IS_GUEST
+    kXorByte,        // pkt[xor_off] ^= xor_val (e.g. NEGOTIATE SecurityMode)
+    kTransformMagic, // rewrite the ProtocolId to 0xFD 'SMB' (encrypted frame)
 };
 
 struct Mitm
@@ -212,8 +335,28 @@ struct Mitm
     Tamper mode = Tamper::kNone;
     u16 target_cmd = 0xFFFFu;
     bool final_session_setup_only = false;
+    bool last_frame_only = false; // with async interims: tamper the final frame
+    usize xor_off = 0u;
+    u8 xor_val = 0u;
     u32 hits = 0u;
+    // Request rewrite: Le16 at req_off of every request with command req_cmd.
+    u16 req_cmd = 0xFFFFu;
+    usize req_off = 0u;
+    u16 req_val = 0u;
+    u32 req_hits = 0u;
+    // Inject an unsolicited OPLOCK_BREAK notification ahead of the response to inject_cmd.
+    u16 inject_cmd = 0xFFFFu;
     std::vector<std::vector<u8>> client_pkts;
+
+    usize CountCmd(u16 cmd) const
+    {
+        usize n = 0u;
+        for (const auto& pk : client_pkts)
+        {
+            n += (Le16(pk.data() + 12u) == cmd) ? 1u : 0u;
+        }
+        return n;
+    }
 
     Smb2Transport Make()
     {
@@ -230,20 +373,82 @@ struct Mitm
     static i64 Write(void* ctx, const u8* buf, u32 len)
     {
         auto* self = static_cast<Mitm*>(ctx);
+        std::vector<u8> patched;
         if (len >= kSmb2HeaderBytes && buf[0] == 0xFEu && buf[1] == 'S')
         {
             self->client_pkts.emplace_back(buf, buf + len);
+            if (Le16(buf + 12u) == self->req_cmd && self->req_off + 2u <= len)
+            {
+                patched.assign(buf, buf + len);
+                patched[self->req_off] = static_cast<u8>(self->req_val);
+                patched[self->req_off + 1u] = static_cast<u8>(self->req_val >> 8);
+                ++self->req_hits;
+            }
         }
         const usize before = self->srv->tx_len;
-        const i64 n = self->inner.write(self->inner.ctx, buf, len);
+        const i64 n = self->inner.write(self->inner.ctx, patched.empty() ? buf : patched.data(), len);
         if (n > 0 && self->srv->tx_len > before)
         {
             self->Apply(self->srv->tx_buf + before, self->srv->tx_len - before);
+            if (Le16(self->srv->tx_buf + before + kSmb2NetbiosHeaderBytes + 12u) == self->inject_cmd)
+            {
+                self->InjectOplockBreak(before);
+            }
         }
         return n;
     }
 
-    void Apply(u8* frame, usize frame_len)
+    void Apply(u8* frames, usize total)
+    {
+        // Walk the NetBIOS frames queued by one request (interims + final).
+        u8* target = nullptr;
+        usize target_len = 0u;
+        usize pos = 0u;
+        while (pos + kSmb2NetbiosHeaderBytes <= total)
+        {
+            const usize flen = (static_cast<usize>(frames[pos + 1u]) << 16) |
+                               (static_cast<usize>(frames[pos + 2u]) << 8) | frames[pos + 3u];
+            if (pos + kSmb2NetbiosHeaderBytes + flen > total)
+            {
+                break;
+            }
+            target = frames + pos;
+            target_len = kSmb2NetbiosHeaderBytes + flen;
+            if (!last_frame_only)
+            {
+                ApplyFrame(target, target_len);
+            }
+            pos += kSmb2NetbiosHeaderBytes + flen;
+        }
+        if (last_frame_only && target != nullptr)
+        {
+            ApplyFrame(target, target_len);
+        }
+    }
+
+    void InjectOplockBreak(usize at)
+    {
+        constexpr usize kLen = kSmb2HeaderBytes + 24u;
+        constexpr usize kFrame = kSmb2NetbiosHeaderBytes + kLen;
+        if (srv->tx_len + kFrame > sizeof(srv->tx_buf))
+        {
+            return;
+        }
+        std::memmove(srv->tx_buf + at + kFrame, srv->tx_buf + at, srv->tx_len - at);
+        u8* f = srv->tx_buf + at;
+        std::memset(f, 0, kFrame);
+        EXPECT_TRUE(Smb2EncodeNetbiosHeader(static_cast<u32>(kLen), f));
+        Smb2Header h{};
+        h.command = kCmdOplockBreak;
+        h.flags = kSmb2FlagServerToRedir;
+        h.message_id = kSmb2UnsolicitedMessageId;
+        EXPECT_TRUE(Smb2EncodeHeader(h, f + kSmb2NetbiosHeaderBytes, kLen));
+        f[kSmb2NetbiosHeaderBytes + kSmb2HeaderBytes] = 24u; // StructureSize
+        srv->tx_len += kFrame;
+        ++hits;
+    }
+
+    void ApplyFrame(u8* frame, usize frame_len)
     {
         if (mode == Tamper::kNone || frame_len < kSmb2NetbiosHeaderBytes + kSmb2HeaderBytes)
         {
@@ -276,6 +481,15 @@ struct Mitm
             break;
         case Tamper::kZeroSignature:
             std::memset(pkt + 48u, 0, 16u);
+            break;
+        case Tamper::kXorByte:
+            if (xor_off < pkt_len)
+            {
+                pkt[xor_off] ^= xor_val;
+            }
+            break;
+        case Tamper::kTransformMagic:
+            pkt[0] = 0xFDu;
             break;
         case Tamper::kNone:
             break;
@@ -428,6 +642,10 @@ void TestTamperedFinalSessionSetup(u16 dialect, Tamper mode, bool expect_ok, Smb
     }
     else
     {
+        // The refused session was logged off on the server and forgotten locally.
+        EXPECT_EQ(mitm.CountCmd(kCmdLogoff), 1u);
+        EXPECT_EQ(cli.session_id, 0u);
+        EXPECT_FALSE(srv->authenticated);
         EXPECT_FALSE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
     }
 }
@@ -465,15 +683,229 @@ void TestWipeFailsClosed()
     EXPECT_EQ(mitm.client_pkts.size(), sent); // nothing unsigned went out
 }
 
+void TestEchoCommandCode()
+{
+    auto srv = MakeServer(kDialectSmb311);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    EXPECT_TRUE(Smb2Echo(&cli));
+    EXPECT_EQ(Le16(mitm.client_pkts.back().data() + 12u), 0x000Du); // MS-SMB2 2.2.1.2 SMB2 ECHO
+    // NEGOTIATE does not claim SMB2_GLOBAL_CAP_ENCRYPTION.
+    EXPECT_EQ(Le32(mitm.client_pkts[0].data() + 64u + 8u) & kGlobalCapEncryption, 0u);
+}
+
+// FSCTL_VALIDATE_NEGOTIATE_INFO on an honest connection.
+void TestValidateNegotiateHonest(u16 dialect)
+{
+    auto srv = MakeServer(dialect);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    EXPECT_TRUE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
+    const bool expect_validate = dialect != kDialectSmb311;
+    EXPECT_EQ(cli.negotiate_validated, expect_validate);
+    EXPECT_EQ(mitm.CountCmd(kCmdIoctl), expect_validate ? 1u : 0u);
+    // Only the first tree validates.
+    EXPECT_TRUE(Smb2TreeDisconnect(&cli));
+    EXPECT_TRUE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
+    EXPECT_EQ(mitm.CountCmd(kCmdIoctl), expect_validate ? 1u : 0u);
+    EXPECT_EQ(cli.last_error, Smb2Error::kNone);
+}
+
+// An on-path rewrite of the (unsigned) NEGOTIATE exchange must be caught at the
+// first TREE_CONNECT and tear the session down.
+void ExpectDowngradeCaught(Mitm& mitm, Smb2LoopbackServer* srv, Smb2Client& cli)
+{
+    EXPECT_TRUE(Login(&cli));
+    EXPECT_FALSE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
+    EXPECT_EQ(cli.last_error, Smb2Error::kNegotiateValidationFailed);
+    EXPECT_FALSE(cli.authenticated);
+    EXPECT_FALSE(cli.signing_active);
+    EXPECT_FALSE(cli.tree_connected);
+    EXPECT_EQ(cli.session_id, 0u);
+    EXPECT_EQ(mitm.CountCmd(kCmdLogoff), 1u);
+    EXPECT_FALSE(srv->authenticated);
+    Smb2CreateResult cr{};
+    EXPECT_FALSE(Smb2Create(&cli, "hello.txt", kAccessFileReadData, 0u, kShareAccessRead, kDispositionOpen, 0u, &cr));
+}
+
+void TestNegotiateResponseRewrite(u16 dialect, usize off, u8 xor_val)
+{
+    auto srv = MakeServer(dialect);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    mitm.mode = Tamper::kXorByte;
+    mitm.target_cmd = kCmdNegotiate;
+    mitm.xor_off = off;
+    mitm.xor_val = xor_val;
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    if (dialect == kDialectSmb311)
+    {
+        // 3.1.1: the preauth hash differs, so the signing keys differ and the
+        // final SESSION_SETUP response fails verification.
+        EXPECT_FALSE(Login(&cli));
+        EXPECT_EQ(cli.last_error, Smb2Error::kBadSignature);
+        EXPECT_EQ(mitm.hits, 1u);
+        return;
+    }
+    ExpectDowngradeCaught(mitm, srv.get(), cli);
+    EXPECT_EQ(mitm.hits, 1u);
+}
+
+// The attacker strips 3.x from the client's dialect list, so an SMB 3.0 server
+// honestly picks 2.1; the signed validate request carries the real list.
+void TestDialectListDowngrade()
+{
+    auto srv = MakeServer(kDialectSmb300);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    mitm.req_cmd = kCmdNegotiate;
+    mitm.req_off = kSmb2HeaderBytes + 2u; // DialectCount
+    mitm.req_val = 2u;                    // keep only 2.0.2 / 2.1
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    ExpectDowngradeCaught(mitm, srv.get(), cli);
+    EXPECT_EQ(mitm.req_hits, 1u);
+    EXPECT_EQ(srv->negotiated_dialect, kDialectSmb210);
+}
+
+void TestValidateNegotiateUnsupported(u16 dialect, bool expect_ok)
+{
+    auto srv = MakeServer(dialect);
+    srv->validate_negotiate_unsupported = true;
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    EXPECT_EQ(Smb2TreeConnect(&cli, "\\\\filesrv\\share"), expect_ok);
+    EXPECT_EQ(cli.last_error, expect_ok ? Smb2Error::kNone : Smb2Error::kNegotiateValidationFailed);
+}
+
+void TestValidateResponseUnsigned()
+{
+    auto srv = MakeServer(kDialectSmb300);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    mitm.mode = Tamper::kStripSignature;
+    mitm.target_cmd = kCmdIoctl;
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    ExpectDowngradeCaught(mitm, srv.get(), cli);
+    EXPECT_EQ(mitm.hits, 1u);
+}
+
+void TestEncryptionRequired()
+{
+    {
+        auto srv = MakeServer(kDialectSmb300);
+        srv->encrypt_data_session = true;
+        Mitm mitm{};
+        mitm.srv = srv.get();
+        Smb2Client cli{};
+        Smb2ClientInit(&cli, mitm.Make());
+        EXPECT_FALSE(Login(&cli));
+        EXPECT_EQ(cli.last_error, Smb2Error::kEncryptionRequired);
+        EXPECT_FALSE(cli.authenticated);
+        EXPECT_EQ(mitm.CountCmd(kCmdLogoff), 1u);
+        EXPECT_FALSE(srv->authenticated);
+    }
+    {
+        auto srv = MakeServer(kDialectSmb311);
+        srv->encrypt_data_share = true;
+        Mitm mitm{};
+        mitm.srv = srv.get();
+        Smb2Client cli{};
+        Smb2ClientInit(&cli, mitm.Make());
+        EXPECT_TRUE(Login(&cli));
+        EXPECT_FALSE(Smb2TreeConnect(&cli, "\\\\filesrv\\share"));
+        EXPECT_EQ(cli.last_error, Smb2Error::kEncryptionRequired);
+        EXPECT_FALSE(cli.tree_connected);
+    }
+}
+
+// Async: STATUS_PENDING interims (unsigned) precede the signed final response.
+void TestInterimResponses(u16 dialect, u8 interims, bool expect_ok)
+{
+    auto srv = MakeServer(dialect);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    Smb2CreateResult cr{};
+    EXPECT_TRUE(OpenHello(&cli, &cr));
+    srv->interim_command = kCmdRead;
+    srv->interim_count = interims;
+    u8 buf[64] = {};
+    u32 got = 0u;
+    EXPECT_EQ(Smb2Read(&cli, cr.file_id, 0u, buf, sizeof(buf), &got), expect_ok);
+    if (expect_ok)
+    {
+        EXPECT_EQ(got, sizeof(kSeed) - 1u);
+        EXPECT_TRUE(BytesEq(buf, kSeed, got));
+        EXPECT_EQ(cli.last_error, Smb2Error::kNone);
+    }
+}
+
+void TestInterimThenTamperedFinal()
+{
+    auto srv = MakeServer(kDialectSmb311);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    Smb2CreateResult cr{};
+    EXPECT_TRUE(OpenHello(&cli, &cr));
+    srv->interim_command = kCmdRead;
+    srv->interim_count = 1u;
+    mitm.mode = Tamper::kFlipLastByte;
+    mitm.target_cmd = kCmdRead;
+    mitm.last_frame_only = true;
+    u8 buf[64] = {};
+    u32 got = 0u;
+    EXPECT_FALSE(Smb2Read(&cli, cr.file_id, 0u, buf, sizeof(buf), &got));
+    EXPECT_EQ(cli.last_error, Smb2Error::kBadSignature);
+    EXPECT_EQ(mitm.hits, 1u);
+}
+
+void TestOplockBreakSkipped()
+{
+    auto srv = MakeServer(kDialectSmb300);
+    Mitm mitm{};
+    mitm.srv = srv.get();
+    Smb2Client cli{};
+    Smb2ClientInit(&cli, mitm.Make());
+    EXPECT_TRUE(Login(&cli));
+    Smb2CreateResult cr{};
+    EXPECT_TRUE(OpenHello(&cli, &cr));
+    mitm.inject_cmd = kCmdRead;
+    u8 buf[64] = {};
+    u32 got = 0u;
+    EXPECT_TRUE(Smb2Read(&cli, cr.file_id, 0u, buf, sizeof(buf), &got));
+    EXPECT_TRUE(BytesEq(buf, kSeed, sizeof(kSeed) - 1u));
+    EXPECT_EQ(mitm.hits, 1u);
+}
+
 } // namespace
 
 int main()
 {
     TestAesCmacRfc4493();
+    TestHmacSha256Rfc4231();
     TestKeyDerivation();
+    TestMicrosoftVectors();
     TestPacketSignatures();
+    TestEchoCommandCode();
 
-    const u16 dialects[4] = {kDialectSmb202, kDialectSmb210, kDialectSmb300, kDialectSmb311};
+    const u16 dialects[5] = {kDialectSmb202, kDialectSmb210, kDialectSmb300, kDialectSmb302, kDialectSmb311};
     for (u16 d : dialects)
     {
         TestSignedRoundTrip(d, kSecModeSigningEnabled);
@@ -481,16 +913,33 @@ int main()
         TestTamperedRead(d, Tamper::kFlipLastByte, Smb2Error::kBadSignature);
         TestTamperedRead(d, Tamper::kStripSignature, Smb2Error::kUnsignedResponse);
         TestTamperedRead(d, Tamper::kZeroSignature, Smb2Error::kBadSignature);
+        TestTamperedRead(d, Tamper::kTransformMagic, Smb2Error::kEncryptionRequired);
+        TestValidateNegotiateHonest(d);
+        TestNegotiateResponseRewrite(d, kSmb2HeaderBytes + 2u, 0x02u); // SecurityMode
+        TestInterimResponses(d, 1u, true);
+        TestInterimResponses(d, static_cast<u8>(kSmb2MaxInterimResponses), true);
+        TestInterimResponses(d, static_cast<u8>(kSmb2MaxInterimResponses + 1u), false);
     }
+    TestNegotiateResponseRewrite(kDialectSmb300, kSmb2HeaderBytes + 24u, 0x04u); // Capabilities
+    TestNegotiateResponseRewrite(kDialectSmb302, kSmb2HeaderBytes + 8u, 0x01u);  // ServerGuid
+    TestDialectListDowngrade();
+    TestValidateNegotiateUnsupported(kDialectSmb210, true);
+    TestValidateNegotiateUnsupported(kDialectSmb202, true);
+    TestValidateNegotiateUnsupported(kDialectSmb300, false);
+    TestValidateNegotiateUnsupported(kDialectSmb302, false);
+    TestValidateResponseUnsigned();
+    TestEncryptionRequired();
+    TestInterimThenTamperedFinal();
+    TestOplockBreakSkipped();
 
     // Final SESSION_SETUP response: 3.1.1 must be signed and valid.
     TestTamperedFinalSessionSetup(kDialectSmb311, Tamper::kStripSignature, false, Smb2Error::kUnsignedResponse);
     TestTamperedFinalSessionSetup(kDialectSmb311, Tamper::kFlipLastByte, false, Smb2Error::kBadSignature);
     TestTamperedFinalSessionSetup(kDialectSmb300, Tamper::kFlipLastByte, false, Smb2Error::kBadSignature);
-    // Older dialects verify it when flagged; an unflagged one is tolerated because
-    // every later response must still verify...
-    TestTamperedFinalSessionSetup(kDialectSmb210, Tamper::kStripSignature, true, Smb2Error::kNone);
-    // ...but a forged guest flag cannot switch signing off.
+    // Every dialect: the client required signing, so the final response must be signed...
+    TestTamperedFinalSessionSetup(kDialectSmb210, Tamper::kStripSignature, false, Smb2Error::kUnsignedResponse);
+    TestTamperedFinalSessionSetup(kDialectSmb302, Tamper::kStripSignature, false, Smb2Error::kUnsignedResponse);
+    // ...and a forged guest flag cannot switch signing off.
     TestTamperedFinalSessionSetup(kDialectSmb210, Tamper::kStripAndGuest, false, Smb2Error::kNoSessionKey);
 
     TestUnsignedRequestRejectedByServer();

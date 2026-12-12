@@ -395,6 +395,7 @@ throughput display.
   diagram, retransmit + reassembly + congestion-control internals.
 - [Networking Drivers](../drivers/Networking-Drivers.md)
 - [Live Internet Verification](Live-Internet.md)
+- [SMB2 Client](SMB2-Client.md) - SMB2/3 VFS client: signing, negotiate validation
 - [Win32 PE Subsystem](../subsystems/Win32-PE-Subsystem.md) — `ws2_32`
   end of the stack
 - [Linux Networking Port Opportunities](../advanced/Linux-Networking-Port-Opportunities.md)

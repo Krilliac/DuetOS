@@ -41,21 +41,32 @@ void CmacDouble(u8 out[16], const u8 in[16])
 
 } // namespace
 
+void AesCmac128Init(AesCmac128Key& out, const u8 key[16])
+{
+    AesKeyExpand128(out.aes, key);
+    u8 l[16] = {};
+    ScopeWipe wipe_l{l, sizeof(l)};
+    AesEncryptBlock(out.aes, l, l);
+    CmacDouble(out.k1, l);
+    CmacDouble(out.k2, out.k1);
+}
+
+void AesCmac128Wipe(AesCmac128Key& key)
+{
+    VolatileZero(&key, sizeof(key));
+}
+
 void AesCmac128(const u8 key[16], const u8* msg, usize len, u8 out[kAesCmacBytes])
 {
-    AesCtx ctx{};
-    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
-    AesKeyExpand128(ctx, key);
+    AesCmac128Key k{};
+    ScopeWipe wipe_k{&k, sizeof(k)};
+    AesCmac128Init(k, key);
+    AesCmac128Compute(k, msg, len, out);
+}
 
-    u8 l[16] = {};
-    u8 k1[16] = {};
-    u8 k2[16] = {};
-    ScopeWipe wipe_l{l, sizeof(l)};
-    ScopeWipe wipe_k1{k1, sizeof(k1)};
-    ScopeWipe wipe_k2{k2, sizeof(k2)};
-    AesEncryptBlock(ctx, l, l);
-    CmacDouble(k1, l);
-    CmacDouble(k2, k1);
+void AesCmac128Compute(const AesCmac128Key& key, const u8* msg, usize len, u8 out[kAesCmacBytes])
+{
+    const AesCtx& ctx = key.aes;
 
     const usize nblocks = (len == 0u) ? 1u : ((len - 1u) / 16u + 1u);
     const bool complete = (len != 0u) && ((len % 16u) == 0u);
@@ -77,12 +88,12 @@ void AesCmac128(const u8 key[16], const u8* msg, usize len, u8 out[kAesCmacBytes
     }
     if (complete)
     {
-        Xor16(last, last, k1);
+        Xor16(last, last, key.k1);
     }
     else
     {
         last[tail_len] = 0x80u;
-        Xor16(last, last, k2);
+        Xor16(last, last, key.k2);
     }
     Xor16(blk, x, last);
     AesEncryptBlock(ctx, blk, out);

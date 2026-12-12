@@ -15449,3 +15449,21 @@ _2026-08-13_
 - **Why:** Prevents silent MMIO corruption on RDNA 3/4 silicon (Node1 RX 9060 XT), prevents >4 GiB BAR0/GOP IOMMU faults on modern UEFI hardware, provides non-destructive field diagnostics (`[hw-probe]` + `duetos-baremetal-recon.sh`), and keeps every C/userland invariant airtight.
 - **Rules out:** Writing `mmCP_RB0_*` on `Gfx11`/`Gfx12`/`Unknown` GPUs, mapping multi-gigabyte VRAM BAR0 windows wholesale into the MMIO arena, emitting block writes from NVMe/AHCI/klog_persist/screenshot when `no-disk-write=1` is active, adding mutable `static` state in `userland/shell/shell.c`, or claiming real-silicon functional validation before physical hardware boot.
 - **Revisit when:** First physical Node1 (`Ryzen 7 255` + `RX 9060 XT` + `RTL8125`) and Main (`Ryzen 9 9900X3D` + `RTX 5070 Ti`) USB boots produce `[hw-probe]` recon logs to calibrate GFX12/RDNA4 PSP/MEC bring-up, real Intel `igc`/`igb`/`i219` rings, and physical NVMe/xHCI/HDA/BT hardware behavior.
+
+### SMB2/SMB3 client: mandatory signing, negotiate validation, no unsigned fallback (2026-12-12)
+
+- **Scope & commit:** `kernel/net/smb2{,_sign}.{h,cpp}`, `kernel/crypto/aes_cmac.{h,cpp}`,
+  deep-pass finding D-S2 (3820d94d + follow-up). Page: [`SMB2 Client`](../networking/SMB2-Client.md).
+- **Decision:** After SESSION_SETUP the client signs every request and rejects any response that is
+  unsigned or fails verification, on every dialect. It does this even when the server only offers signing
+  without requiring it. The client advertises SIGNING_REQUIRED so the server enforces it too.
+  Pre-3.1.1 connections run a signed FSCTL_VALIDATE_NEGOTIATE_INFO after the first tree connect. Guest /
+  anonymous and encryption-required sessions are refused with a specific `Smb2Error`.
+- **Why:** The VFS `/smb` mount carries file contents. Without signing, an on-path attacker can rewrite
+  reads and writes. Without validate-negotiate, NEGOTIATE can be silently downgraded.
+- **Rules out:** An unsigned fallback when the server does not require signing. Accepting guest sessions,
+  whose unsigned IS_GUEST flag could be forged to turn signing off. Advertising
+  SMB2_GLOBAL_CAP_ENCRYPTION before transform headers exist. Treating an unsigned
+  STATUS_PENDING interim as a final response.
+- **Revisit when:** SMB3 encryption lands (needs AES-CCM for 3.0, the encryption negotiate context for
+  3.1.1), Kerberos auth is added, or signing-capabilities negotiation (AES-GMAC) is wanted.

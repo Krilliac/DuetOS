@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crypto/aes.h"
 #include "util/types.h"
 
 /*
@@ -20,6 +21,25 @@ namespace duetos::crypto
 {
 
 inline constexpr u32 kAesCmacBytes = 16;
+
+/// Expanded CMAC key: AES-128 schedule plus the RFC 4493 subkeys K1/K2.
+/// Caller-owned (e.g. cached per SMB session); holds key material, so wipe
+/// it with AesCmac128Wipe when the key is retired. Trivially copyable.
+struct AesCmac128Key
+{
+    AesCtx aes;
+    u8 k1[16];
+    u8 k2[16];
+};
+
+/// Expand `key` once; the result can be reused for any number of messages.
+void AesCmac128Init(AesCmac128Key& out, const u8 key[16]);
+
+/// CMAC with a pre-expanded key. Same contract as AesCmac128.
+void AesCmac128Compute(const AesCmac128Key& key, const u8* msg, usize len, u8 out[kAesCmacBytes]);
+
+/// Scrub an expanded key (volatile stores).
+void AesCmac128Wipe(AesCmac128Key& key);
 
 /// RFC 4493 AES-CMAC with a 128-bit key. `msg` may be null iff `len == 0`.
 /// `out` may not alias `key`; it may alias `msg` only if the caller no

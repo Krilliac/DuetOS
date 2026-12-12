@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crypto/aes_cmac.h"
 #include "util/types.h"
 
 /*
@@ -56,14 +57,18 @@ bool Smb2DeriveSigningKey(u16 dialect, const u8 session_key[kSmb2SigningKeyBytes
 
 /// Compute the signature of `pkt` with the Signature field zeroed. Side effect:
 /// `pkt[48..64)` is left zeroed. Returns false on bad arguments or alg == kNone.
+/// `cmac` (optional) is the session's pre-expanded AES-CMAC key; when given
+/// and alg == kAesCmac it is used instead of re-expanding `key` per packet.
 bool Smb2ComputeSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len,
-                          u8 out_sig[kSmb2SignatureBytes]);
+                          u8 out_sig[kSmb2SignatureBytes], const duetos::crypto::AesCmac128Key* cmac = nullptr);
 
 /// Set SMB2_FLAGS_SIGNED and write the signature into `pkt`.
-bool Smb2SignPacket(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len);
+bool Smb2SignPacket(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len,
+                    const duetos::crypto::AesCmac128Key* cmac = nullptr);
 
 /// Verify a received packet: SMB2_FLAGS_SIGNED must be set and the signature
 /// must match (constant-time compare). `pkt` is restored on return.
-bool Smb2VerifyPacketSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len);
+bool Smb2VerifyPacketSignature(Smb2SigningAlg alg, const u8 key[kSmb2SigningKeyBytes], u8* pkt, usize pkt_len,
+                               const duetos::crypto::AesCmac128Key* cmac = nullptr);
 
 } // namespace duetos::net::smb2
