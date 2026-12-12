@@ -750,10 +750,11 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kEACCES;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return kEACCES;
-        if (!fs::RamVolTruncate(rv_abs, length))
+        u64 ram_node = 0;
+        if (!fs::RamVolTruncate(rv_abs, length, &ram_node))
             return kEIO;
-        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), rv_abs,
-                                         length);
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                         rv_abs, length);
         return 0;
     }
 
@@ -859,13 +860,18 @@ i64 DoFtruncate(u64 fd, u64 length)
     (void)core::LinuxFdRefreshRetainedRegular(&acquired, &guard, &fresh);
     if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
+        u64 ram_node = 0;
         if (fs::routing::IsKernelPrivateRamVolPath(acquired.snapshot.path) ||
-            !fs::RamVolTruncate(acquired.snapshot.path, length))
+            !fs::RamVolTruncate(acquired.snapshot.path, length, &ram_node))
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
             return kEIO;
         }
+        // By the node truncated; the shared LinuxPageCacheNoteTruncate below
+        // carries no RamVol node id and is a no-op for RamVol.
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                         acquired.snapshot.path, length);
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {

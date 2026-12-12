@@ -411,11 +411,15 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     {
         if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path))
             return FinishRegularIo(&guard, acquired, kEACCES);
-        const i64 rc = fs::RamVolWrite(snapshot.path, offset, kbuf, to_copy);
+        u64 ram_node = 0;
+        const i64 rc = fs::RamVolWrite(snapshot.path, offset, kbuf, to_copy, &ram_node);
         if (rc < 0)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(rc);
-        LinuxPageCacheNoteWrite(snapshot, offset, kbuf, written); // keep file mmaps coherent
+        // Keep file mmaps coherent, by the node the write reached (a path
+        // lookup now could already name another file).
+        fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                      snapshot.path, offset, kbuf, written);
         const u64 final_end = offset + written;
         core::LinuxFdRegularMetadataCommit commit{};
         commit.update_size = final_end > size;
@@ -1776,8 +1780,14 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         return FinishRegularIo(&guard, &acquired, kEFBIG);
     if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) || !fs::RamVolTruncate(snapshot.path, want_end))
+        u64 ram_node = 0;
+        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) ||
+            !fs::RamVolTruncate(snapshot.path, want_end, &ram_node))
             return FinishRegularIo(&guard, &acquired, kEIO);
+        // By the node truncated; the shared note below has no RamVol node
+        // id (the fd names the file by path) and is a no-op for RamVol.
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                         snapshot.path, want_end);
     }
     else
     {

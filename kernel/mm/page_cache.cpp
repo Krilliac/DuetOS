@@ -490,9 +490,14 @@ void TeardownPinned(PageCacheFile* file)
                         frames[i] = g_core.slots[slots[i]].frame;
                         if (g_core.slots[slots[i]].dirty != 0)
                         {
-                            // Retry budget spent: counted and logged below.
+                            // Retry budget spent: counted and logged below. A
+                            // gone file's pages are an expected, quiet drop
+                            // (no backing left to lose data in): not counted.
                             ++dropped_dirty;
-                            ++g_stats.dropped_dirty_pages;
+                            if (!file->gone)
+                            {
+                                ++g_stats.dropped_dirty_pages;
+                            }
                             if (g_stats.dirty_pages != 0)
                             {
                                 --g_stats.dirty_pages;

@@ -17,6 +17,13 @@
 // "gone?" check and the path-addressed write). The fake locks are real
 // mutexes, so TestConcurrentUnlinkRecreateMap runs the same operations on
 // two threads under TSan.
+//
+// w2h2 fix cycle (DUETOS_RAMVOL_NODE_REFS): write(2) / truncate notes carry
+// the node id the RamVol operation itself reached -- the same hook runs an
+// unlink + create + mmap right after RamVolWrite / RamVolTruncate drop the
+// lock, where a path re-resolution would pick the new file -- and a mapping
+// holds a node reference, so an unlinked file's unfaulted pages still read
+// its data (POSIX), never zeros.
 
 #include "host_test_helper.h"
 
@@ -241,7 +248,9 @@ thread_local std::function<void()> t_before_backend_write;
 i64 RamRead(void* ctx, u64 off, void* dst, u64 len, u64)
 {
     const auto* c = static_cast<const RamCtx*>(ctx);
-#if defined(DUETOS_RAMVOL_NODE_IDS)
+#if defined(DUETOS_RAMVOL_NODE_REFS)
+    const i64 got = fs::RamVolReadNode(c->path.c_str(), c->node, off, dst, len); // gone: an error, never zeros
+#elif defined(DUETOS_RAMVOL_NODE_IDS)
     const i64 got = fs::RamVolReadNode(c->path.c_str(), c->node, off, dst, len);
     if (got == fs::kRamVolNodeGone)
         return 0; // unlinked: zero-fill
@@ -278,7 +287,12 @@ i64 RamWrite(void* ctx, u64 off, const void* src, u64 len, u64 file_size)
 
 void RamDestroy(void* ctx)
 {
-    delete static_cast<RamCtx*>(ctx);
+    auto* c = static_cast<RamCtx*>(ctx);
+#if defined(DUETOS_RAMVOL_NODE_REFS)
+    if (c->node != 0)
+        fs::RamVolNodeRelease(c->node); // FileCtxDestroy's release
+#endif
+    delete c;
 }
 
 constexpr PageCacheFileOps kRamOps = {&RamRead, &RamWrite, &RamDestroy};
@@ -300,7 +314,13 @@ PageCacheFile* OpenMapped(const char* path)
     bool sealed = false;
     if (!fs::RamVolStat(path, &size, &is_dir, &sealed) || is_dir)
         return nullptr;
-#if defined(DUETOS_RAMVOL_NODE_IDS)
+#if defined(DUETOS_RAMVOL_NODE_REFS)
+    const u64 node = fs::RamVolNodeAcquire(path);
+    if (node == 0)
+        return nullptr;
+    const PageCacheFileIdentity id =
+        fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, node, 0), path);
+#elif defined(DUETOS_RAMVOL_NODE_IDS)
     const u64 node = fs::RamVolNodeIdOf(path);
     if (node == 0)
         return nullptr;
@@ -312,6 +332,38 @@ PageCacheFile* OpenMapped(const char* path)
         fs::PageCacheIdentityFor(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), path);
 #endif
     return PageCacheFileOpen(id, size, &kRamOps, new RamCtx{path, node});
+}
+
+// write(2) / truncate of `path` plus the page-cache note, as the callers
+// (fs/file_route.cpp, subsystems/linux/syscall_io.cpp, ...) do them.
+i64 WriteAndNote(const char* path, u64 off, const void* buf, u64 len)
+{
+#if defined(DUETOS_RAMVOL_NODE_REFS)
+    u64 node = 0;
+    const i64 wrote = fs::RamVolWrite(path, off, buf, len, &node);
+#else
+    const u64 node = 0; // path-only note: resolved again after the write
+    const i64 wrote = fs::RamVolWrite(path, off, buf, len);
+#endif
+    if (wrote > 0)
+        fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, node, 0), path,
+                                      off, buf, static_cast<u64>(wrote));
+    return wrote;
+}
+
+bool TruncateAndNote(const char* path, u64 new_size)
+{
+#if defined(DUETOS_RAMVOL_NODE_REFS)
+    u64 node = 0;
+    const bool ok = fs::RamVolTruncate(path, new_size, &node);
+#else
+    const u64 node = 0;
+    const bool ok = fs::RamVolTruncate(path, new_size);
+#endif
+    if (ok)
+        fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, node, 0), path,
+                                         new_size);
+    return ok;
 }
 
 // Store `value` over page `index` through the mapping, then unmap the PTE
@@ -449,11 +501,9 @@ void TestRenameKeepsDirtyData()
     EXPECT_TRUE(again == f);
     if (again != nullptr)
         PageCacheFileRelease(again);
-    // write(2) through the new name reaches the mapping (path-only note).
+    // write(2) through the new name reaches the mapping.
     const u8 x = 0x5A;
-    EXPECT_EQ(fs::RamVolWrite("/tmp/r2", kPageSize - 1, &x, 1), 1);
-    fs::PageCacheNoteBackingWrite(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), "/tmp/r2",
-                                  kPageSize - 1, &x, 1);
+    EXPECT_EQ(WriteAndNote("/tmp/r2", kPageSize - 1, &x, 1), 1);
     EXPECT_EQ(MappedByte(f, kPageSize - 1), 0x5Au);
     PageCacheFileRelease(f); // last release: writeback through the node id
     EXPECT_EQ(DiskByte("/tmp/r2", 0), 0xCDu);
@@ -523,6 +573,110 @@ void TestUnlinkedMappingKeepsData()
     EXPECT_FALSE(Exists("/tmp/u"));
     EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
     EXPECT_EQ(PageCacheStatsRead().dirty_pages, 0u);
+}
+
+// BLOCKING 1 (w2h2 fix cycle): write(2) reached file A; between the RamVol
+// lock drop and the page-cache note, A is unlinked and B created + mapped
+// at the same path. The note must land in A's mapping (the node the write
+// reached), never copy A's bytes into B's cached page or re-dirty it.
+void TestWriteNoteAfterUnlinkRecreate()
+{
+    CreateFilled("/tmp/wn", 0x11);
+    PageCacheFile* a = OpenMapped("/tmp/wn");
+    EXPECT_TRUE(a != nullptr);
+    if (a == nullptr)
+        return;
+    EXPECT_EQ(MappedByte(a, 0), 0x11u); // A's page is cached
+    PageCacheFile* b = nullptr;
+    t_after_spin_release = [&]()
+    {
+        EXPECT_TRUE(fs::RamVolUnlink("/tmp/wn"));
+        CreateFilled("/tmp/wn", 0x22);
+        b = OpenMapped("/tmp/wn");
+        if (b != nullptr)
+            EXPECT_EQ(MappedByte(b, 0), 0x22u); // B's page is cached, clean
+    };
+    const u8 x = 0x5A;
+    EXPECT_EQ(WriteAndNote("/tmp/wn", 0, &x, 1), 1);
+    t_after_spin_release = nullptr;
+    EXPECT_TRUE(b != nullptr && b != a);
+    if (b == nullptr)
+    {
+        PageCacheFileRelease(a);
+        return;
+    }
+    EXPECT_EQ(MappedByte(b, 0), 0x22u);  // never A's byte
+    EXPECT_EQ(MappedByte(a, 0), 0x5Au);  // A's mapping saw its write
+    EXPECT_EQ(PageCacheWriteback(b), 0); // B's page was not re-dirtied with A's byte
+    EXPECT_EQ(DiskByte("/tmp/wn", 0), 0x22u);
+    PageCacheFileRelease(b);
+    PageCacheFileRelease(a);
+    EXPECT_EQ(DiskByte("/tmp/wn", 0), 0x22u);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/wn"));
+}
+
+// Same window for truncate: shrinking A must not shrink B's object.
+void TestTruncateNoteAfterUnlinkRecreate()
+{
+    CreateFilled("/tmp/tn", 0x11);
+    PageCacheFile* a = OpenMapped("/tmp/tn");
+    EXPECT_TRUE(a != nullptr);
+    if (a == nullptr)
+        return;
+    PageCacheFile* b = nullptr;
+    t_after_spin_release = [&]()
+    {
+        EXPECT_TRUE(fs::RamVolUnlink("/tmp/tn"));
+        CreateFilled("/tmp/tn", 0x33);
+        b = OpenMapped("/tmp/tn");
+    };
+    EXPECT_TRUE(TruncateAndNote("/tmp/tn", 0));
+    t_after_spin_release = nullptr;
+    EXPECT_TRUE(b != nullptr && b != a);
+    if (b != nullptr)
+    {
+        bool cached = false;
+        PhysAddr frame = kNullFrame;
+        // B is still one page long: its page faults in with B's data.
+        EXPECT_TRUE(PageCacheGetPage(b, 0, false, &frame, &cached) == PageCacheGetStatus::Ok);
+        if (frame != kNullFrame)
+        {
+            EXPECT_EQ(static_cast<u8*>(PhysToVirt(frame))[0], 0x33u);
+            PageRefRelease(frame);
+        }
+        PageCacheFileRelease(b);
+    }
+    PageCacheFileRelease(a);
+    EXPECT_EQ(DiskByte("/tmp/tn", 0), 0x33u);
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/tn"));
+}
+
+// IMPORTANT 2 (w2h2 fix cycle): a page of an unlinked file that was never
+// faulted (or was evicted) still reads the file's data through the mapping
+// (POSIX: the file lives while mapped), never zeros. The last release frees
+// the file's frames.
+void TestUnlinkedUnfaultedPageReadsData()
+{
+    u64 used_before = 0;
+    fs::RamVolStats(&used_before, nullptr);
+    EXPECT_TRUE(fs::RamVolCreate("/tmp/uf"));
+    u8 buf[2 * kPageSize];
+    std::memset(buf, 0x77, sizeof(buf));
+    EXPECT_EQ(fs::RamVolWrite("/tmp/uf", 0, buf, sizeof(buf)), static_cast<i64>(sizeof(buf)));
+    PageCacheFile* f = OpenMapped("/tmp/uf");
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    EXPECT_TRUE(fs::RamVolUnlink("/tmp/uf"));
+    EXPECT_FALSE(Exists("/tmp/uf"));
+    EXPECT_EQ(MappedByte(f, kPageSize + 7), 0x77u); // page 1 was never faulted
+    DirtyPage(f, 1, 0x78);
+    EXPECT_EQ(PageCacheWriteback(f), 0); // lands in the orphan
+    PageCacheFileRelease(f);
+    u64 used_after = 0;
+    fs::RamVolStats(&used_after, nullptr);
+    EXPECT_EQ(used_after, used_before); // the last release freed the orphan
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
 }
 
 void TestUnlinkRecreateRetryWithoutReopen()
@@ -668,6 +822,9 @@ int main()
     TestExchangeKeepsDirtyData();
     TestDirectoryRenameKeepsDirtyData();
     TestUnlinkedMappingKeepsData();
+    TestWriteNoteAfterUnlinkRecreate();
+    TestTruncateNoteAfterUnlinkRecreate();
+    TestUnlinkedUnfaultedPageReadsData();
     TestUnlinkRecreateRetryWithoutReopen();
     TestRenameOverDoesNotLeak();
     TestConcurrentUnlinkRecreateMap();

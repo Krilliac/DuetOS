@@ -162,7 +162,7 @@ struct PageCacheStats
     u64 writebacks;
     u64 writeback_errors;
     u64 retained_files;      // released files kept for a writeback retry (current)
-    u64 dropped_dirty_pages; // dirty pages dropped after the retry budget ran out (total)
+    u64 dropped_dirty_pages; // dirty pages lost after the retry budget ran out (gone files excluded)
     u64 retained_evictions;  // retained files dropped because the backlog caps were hit (total)
 };
 PageCacheStats PageCacheStatsRead();

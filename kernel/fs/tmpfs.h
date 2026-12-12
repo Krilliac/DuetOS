@@ -223,7 +223,11 @@ bool RamVolCreate(const char* path);
 /// Positioned write; grows the file (allocating frames against the
 /// quota) as needed. Creates the file if absent. Returns bytes
 /// written, or -1 on bad path / sealed file / quota exhaustion.
-i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len);
+/// `node_out` (optional): on success, the node id (RamVolNodeIdOf) of the
+/// file the bytes reached, read under the same lock hold as the write --
+/// the identity a page-cache write note must carry (a lookup by path after
+/// the call could already name another file).
+i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len, u64* node_out = nullptr);
 
 /// Append to end of file (creates if absent). Returns bytes
 /// written or -1 (sealed / quota / bad path).
@@ -237,16 +241,34 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len);
 // tests key on it to build against both this API and the earlier
 // path-only one.
 #define DUETOS_RAMVOL_NODE_IDS 1
+// ...and RamVolWrite / RamVolTruncate report the node id they reached;
+// mappings hold node references (RamVolNodeAcquire / RamVolNodeRelease).
+#define DUETOS_RAMVOL_NODE_REFS 1
 
 /// Node id of the regular file at `path`, 0 if there is none (missing,
 /// directory, symlink). Every RamVol node gets an id at creation, under
 /// the volume lock, from a 64-bit counter that never repeats: the id
 /// names one file incarnation. A rename or RENAME_EXCHANGE moves the node
-/// and keeps its id (it is still the same file); an unlink, or a rename
-/// that replaces the node, retires the id for good, so a file created
-/// later under the same name never matches it. The page cache keys RamVol
-/// files by this id (fs/page_cache_identity.h).
+/// and keeps its id (it is still the same file). An unlink, or a rename
+/// that replaces the node, removes the name; the id is retired when the
+/// node is freed -- at once, or at the last RamVolNodeRelease of a mapped
+/// file -- and never handed out again, so a file created later under the
+/// same name never matches it. The page cache keys RamVol files by this id
+/// (fs/page_cache_identity.h).
 u64 RamVolNodeIdOf(const char* path);
+
+/// Mapping reference on the regular file at `path`: returns its node id
+/// (0 if there is none) with a reference taken under the same lock hold.
+/// While referenced, an unlinked (or replaced) node stays alive as an
+/// orphan -- out of the namespace, frames still charged to the quota -- so
+/// the mapping's unfaulted or evicted pages still read the file's data
+/// (POSIX). Each successful acquire needs exactly one RamVolNodeRelease.
+/// Linux mmap (subsystems/linux/linux_file_mmap.cpp) takes one per
+/// page-cache context and drops it in the context's destroy callback.
+u64 RamVolNodeAcquire(const char* path);
+
+/// Drop a RamVolNodeAcquire reference; the last one frees an orphan.
+void RamVolNodeRelease(u64 node_id);
 
 /// errno-style results of the node-addressed I/O below.
 inline constexpr i64 kRamVolNodeGone = -2;    // ENOENT: the node id names no live regular file
@@ -254,11 +276,12 @@ inline constexpr i64 kRamVolNodeSealed = -30; // EROFS: the file is sealed (writ
 
 /// Write `len` bytes at `offset` into the regular file whose node id is
 /// `node_id`, in place: never creates the file and never extends it past
-/// its live size (the tail beyond it is a short write). `path_hint` is the
-/// name the caller last knew; when it no longer names the node (renamed
-/// since) the node is found by id. The id check and the write happen under
-/// the volume lock, so a file that was unlinked or replaced -- even one
-/// whose name was reused a moment ago -- never receives these bytes.
+/// its live size (the tail beyond it is a short write). The node is found
+/// by id (an id -> node index), wherever it is now: renamed, or unlinked
+/// but still mapped. `path_hint` is diagnostic context only. The id check
+/// and the write happen under the volume lock, so a file whose id was
+/// retired -- even one whose name was reused a moment ago -- never
+/// receives these bytes, and neither does the file holding its old name.
 /// Returns bytes written, kRamVolNodeGone, kRamVolNodeSealed or -1 (bad
 /// arguments). Page-cache writeback entry (subsystems/linux/
 /// linux_file_mmap.cpp).
@@ -270,7 +293,9 @@ i64 RamVolReadNode(const char* path_hint, u64 node_id, u64 offset, void* buf, u6
 
 /// Shrink/grow a file to `new_size` (frees frames on shrink, zero-
 /// fills on grow). Returns false if sealed / missing / a dir.
-bool RamVolTruncate(const char* path, u64 new_size);
+/// `node_out` (optional): on success, the node id of the file truncated
+/// (see RamVolWrite).
+bool RamVolTruncate(const char* path, u64 new_size, u64* node_out = nullptr);
 
 /// Remove a regular file (frees its frames). False if sealed,
 /// missing, or a directory.

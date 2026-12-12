@@ -5873,3 +5873,8 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
 )
 target_link_libraries(test_fat32_mount_scan_w2f2 PRIVATE Threads::Threads)
+# w2h2: ...and on the Backwards path the replacement starts above every value
+# MonotonicNs() returned (same fixture, one demotion per process).
+add_host_test(timekeeper_hpet_backwards_w2h2)
+target_compile_definitions(test_timekeeper_hpet_backwards_w2h2 PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_timekeeper_hpet_backwards_w2h2 PRIVATE Threads::Threads)

@@ -139,6 +139,39 @@ Every later writable tier (on-disk FS, network mount) plugs into
 the VFS instead of routing through tmpfs. tmpfs is not a stepping
 stone toward "ramfs with writes" — it is a permanent /tmp backend.
 
+## RamVol (the writable RAM volume, also in `tmpfs.{h,cpp}`)
+
+`RamVol*` is the nested, quota-bounded RAM filesystem behind `/run`, `/tmp`
+and friends (frames charged against a boot-time quota). Its node identity
+rules are what file mmaps and the page cache depend on:
+
+- **Node ids.** Every node gets a `u64` id at creation from a counter that
+  never repeats, under `g_ram_lock`. A rename or `RENAME_EXCHANGE` keeps
+  the id. An id -> node bucket index (`g_ram_id_index`) finds a node in one
+  bucket walk, wherever it is now, without walking the tree with IRQs off.
+- **Page-cache identity.** A RamVol file's page-cache object is keyed by
+  its node id (`fs/page_cache_identity.h`), never by its path. Fills and
+  writebacks address the node by id (`RamVolReadNode`, `RamVolWriteNode`).
+  `write(2)` and truncate notes carry the id that `RamVolWrite` or
+  `RamVolTruncate` reached under the same lock hold (`node_out`). Looking
+  the path up again after the call could already name a different file
+  (unlink + create in between). A RamVol note without an id is dropped.
+- **Unlinked while mapped (POSIX).** A Linux mmap takes a node reference
+  (`RamVolNodeAcquire`), and the page-cache context's destroy callback drops
+  it (`RamVolNodeRelease`). An unlink, or a rename that replaces the node,
+  removes the name. A referenced node stays alive as an orphan: out of the
+  tree, still in the id index, frames still charged to the quota. Unfaulted
+  or evicted pages of the mapping still read the file's data. The last
+  release frees it and retires its id. A fill that finds no node is an I/O
+  error (SIGBUS), never a zero fill.
+- **Retention.** Dirty pages a writeback could not deliver are retained,
+  up to 16 files and 2048 pages plus the files being retried
+  (`mm/page_cache.h`). A gone file's pages drop quietly at the last release
+  and are not counted in `dropped_dirty_pages`.
+
+Lock order: the page-cache mutex and `g_ram_lock` never nest. If they ever
+did, the only legal order would be the mutex, then the spinlock.
+
 ## Threading & Locking Model
 
 - **ramfs**: stateless traversal over `.rodata`. Safe from IRQ.

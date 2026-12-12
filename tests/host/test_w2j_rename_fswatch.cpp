@@ -137,6 +137,7 @@ u64 RecordSandboxDenial(Cap)
     return 1;
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 bool LinuxFdAcquire(Process*, u32 fd, u8, LinuxFdAcquired* acquired)
 {
     if (fd != 3)
@@ -203,7 +204,6 @@ void* PhysToVirt(PhysAddr phys)
     return it == g_frames.end() ? nullptr : it->second;
 }
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
-void PageCacheNoteFileGone(const PageCacheFileIdentity&, bool) {}
 } // namespace duetos::mm
 
 namespace duetos::security

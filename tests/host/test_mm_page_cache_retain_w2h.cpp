@@ -324,7 +324,7 @@ void TestPermanentErrorIsNotRetained()
     static FakeBacking b{};
     b.bytes.assign(4096, 0x00);
     b.fail_writes = true;
-    b.fail_errno = -2; // ENOENT: no retry can ever deliver it
+    b.fail_errno = -30; // EROFS: no retry can ever deliver it
     static Ctx ctx{&b, 0};
     PageCacheFile* f = PageCacheFileOpen(MakeId(5), 4096, &kOps, &ctx);
     EXPECT_TRUE(f != nullptr);
@@ -337,6 +337,29 @@ void TestPermanentErrorIsNotRetained()
     EXPECT_EQ(b.write_calls, 1u);
     EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
     EXPECT_EQ(PageCacheStatsRead().dropped_dirty_pages, dropped_before + 1u);
+}
+
+// The backing file is gone (ENOENT: unlinked / retired): its pages drop
+// quietly at the last release -- an expected outcome, not data loss, so it
+// is not counted in dropped_dirty_pages (w2h2 fix-cycle NIT).
+void TestGoneDropIsNotCounted()
+{
+    static FakeBacking b{};
+    b.bytes.assign(4096, 0x00);
+    b.fail_writes = true;
+    b.fail_errno = -2; // ENOENT
+    static Ctx ctx{&b, 0};
+    PageCacheFile* f = PageCacheFileOpen(MakeId(6), 4096, &kOps, &ctx);
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0x52);
+    const u64 dropped_before = PageCacheStatsRead().dropped_dirty_pages;
+    PageCacheFileRelease(f);
+    EXPECT_EQ(ctx.destroys, 1u);
+    EXPECT_EQ(b.write_calls, 1u);
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+    EXPECT_EQ(PageCacheStatsRead().dropped_dirty_pages, dropped_before);
 }
 
 void TestSeveralRetainedFilesAllRetried()
@@ -421,6 +444,7 @@ int main()
     TestPermanentFailureIsBoundedAndCounted();
     TestCleanReleaseStillTearsDown();
     TestPermanentErrorIsNotRetained();
+    TestGoneDropIsNotCounted();
     TestSeveralRetainedFilesAllRetried();
     TestRetainedBacklogIsCapped();
     return duetos_host_test::finish_main("mm_page_cache_retain_w2h");

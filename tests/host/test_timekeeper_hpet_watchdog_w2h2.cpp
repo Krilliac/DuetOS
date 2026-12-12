@@ -9,6 +9,13 @@
 // clock, frozen on demand), a fake scheduler tick and a captured cyclic
 // registration; the TSC is the host's real one, so the test sleeps between
 // samples (the verdict needs >= 0.25 s of reference time per window).
+//
+// w2h2 fix cycle: the replacement is the tick clocksource (this TSC is not
+// invariant, so it never takes over), and it starts above every value
+// MonotonicNs() returned -- also on the Backwards path, where readers saw
+// up to a second more than the watchdog's last sample. Built twice:
+// test_timekeeper_hpet_backwards_w2h2.cpp defines W2H2_HPET_BACKWARDS and
+// includes this file (the demotion is one-way per process).
 
 #include "host_test_helper.h"
 
@@ -21,6 +28,7 @@
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "sync/seqlock.h"
+#include "sync/spinlock.h"
 #include "time/clock_watchdog.h"
 #include "time/clocksource.h"
 #include "time/cyclic.h"
@@ -42,6 +50,7 @@ using Clock = std::chrono::steady_clock;
 const Clock::time_point g_t0 = Clock::now();
 bool g_hpet_frozen = false;
 u64 g_hpet_frozen_count = 0;
+u64 g_hpet_rewind = 0; // counts subtracted from the HPET (Backwards scenario)
 u64 g_ticks = 1000;
 time::CyclicFn g_cyclic_fn = nullptr;
 time::CyclicLevel g_cyclic_level = time::CyclicLevel::Low;
@@ -62,7 +71,7 @@ namespace duetos::arch
 {
 u64 HpetReadCounter()
 {
-    return g_hpet_frozen ? g_hpet_frozen_count : RealHpetCount();
+    return g_hpet_frozen ? g_hpet_frozen_count : RealHpetCount() - g_hpet_rewind;
 }
 u32 HpetPeriodFemtoseconds()
 {
@@ -132,6 +141,12 @@ void ProbeFire(ProbeId id, u64, u64 value)
 
 namespace duetos::sync
 {
+// Single-threaded test: the registry lock only has to exist.
+IrqFlags SpinLockAcquire(SpinLock&)
+{
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock&, IrqFlags) {}
 IrqFlags SeqLockBeginWrite(SeqLock& lock)
 {
     lock.sequence = lock.sequence + 1;
@@ -268,7 +283,9 @@ void RunWatchdogPeriod()
         g_cyclic_fn(nullptr);
 }
 
-void TestRuntimeHpetStallDemotes()
+// Boot the timekeeper on the fake HPET and let it pass three healthy
+// watchdog periods.
+void BootOnHealthyHpet()
 {
     time::TimekeeperInit();
     // The boot self-test runs after TimekeeperInit (Phase::Time initcall).
@@ -291,6 +308,35 @@ void TestRuntimeHpetStallDemotes()
     cs = time::ClocksourceCurrent();
     EXPECT_TRUE(cs != nullptr && std::strcmp(cs->name, "hpet") == 0);
     EXPECT_EQ(g_probe_fires, 0u);
+}
+
+// After the demotion: the tick clock keeps time, deadlines expire, and
+// later periods change nothing (one-way, one probe).
+void ExpectTickClockTakesOver(u64 seen_ns, time::TscCalibrationStatus status)
+{
+    const time::Clocksource* cs = time::ClocksourceCurrent();
+    EXPECT_TRUE(cs != nullptr && std::strcmp(cs->name, "tick") == 0); // never the non-invariant TSC
+    const u64 t1 = time::MonotonicNs();
+    EXPECT_TRUE(t1 > seen_ns); // never at or below a value a reader already saw
+    g_ticks += 2;
+    const u64 t2 = time::MonotonicNs();
+    EXPECT_TRUE(t2 > t1);
+    EXPECT_TRUE(t2 - seen_ns < 10'000'000'000ULL); // no jump
+    EXPECT_EQ(g_probe_fires, 1u);
+    EXPECT_EQ(g_probe_value, (3ULL << 8) | static_cast<u64>(status));
+    const time::SpinDeadline d = time::SpinDeadlineAfterNs(1'000'000ULL);
+    u64 spins = 0;
+    while (!time::SpinDeadlineExpired(d) && spins < 100'000'000ULL)
+        ++spins;
+    EXPECT_TRUE(time::SpinDeadlineExpired(d));
+    RunWatchdogPeriod();
+    EXPECT_EQ(g_probe_fires, 1u);
+}
+
+#if !defined(W2H2_HPET_BACKWARDS)
+void TestRuntimeHpetStallDemotes()
+{
+    BootOnHealthyHpet();
 
     // The HPET stops counting.
     g_hpet_frozen_count = RealHpetCount();
@@ -299,28 +345,25 @@ void TestRuntimeHpetStallDemotes()
     for (u32 i = 0; i < 3; ++i)
         RunWatchdogPeriod();
 
-    // Demoted to the TSC, continuing from the dead clock's value.
-    cs = time::ClocksourceCurrent();
-    EXPECT_TRUE(cs != nullptr && std::strcmp(cs->name, "tsc") == 0);
-    const u64 t1 = time::MonotonicNs();
-    EXPECT_TRUE(t1 >= frozen_ns);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const u64 t2 = time::MonotonicNs();
-    EXPECT_TRUE(t2 > t1);
-    EXPECT_TRUE(t2 - frozen_ns < 10'000'000'000ULL); // no jump to "TSC since reset"
-    EXPECT_EQ(g_probe_fires, 1u);
-    EXPECT_EQ(g_probe_value, (3ULL << 8) | static_cast<u64>(time::TscCalibrationStatus::ReferenceStalled));
-    // Deadlines expire again.
-    const time::SpinDeadline d = time::SpinDeadlineAfterNs(1'000'000ULL);
-    u64 spins = 0;
-    while (!time::SpinDeadlineExpired(d) && spins < 100'000'000ULL)
-        ++spins;
-    EXPECT_TRUE(time::SpinDeadlineExpired(d));
-
-    // Further periods change nothing (one-way, one probe).
-    RunWatchdogPeriod();
-    EXPECT_EQ(g_probe_fires, 1u);
+    ExpectTickClockTakesOver(frozen_ns, time::TscCalibrationStatus::ReferenceStalled);
 }
+
+#else
+// Backwards: readers saw time well past the watchdog's last sample (it
+// samples once a second); the HPET then jumps back. The replacement must
+// start above what the readers saw, not at the sample.
+void TestRuntimeHpetBackwardsNeverStepsBack()
+{
+    BootOnHealthyHpet();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const u64 seen_ns = time::MonotonicNs(); // ~0.4 s past the last sample
+    g_hpet_rewind = RealHpetCount() - 1;     // the counter jumps back to ~0
+    // A reader racing the demotion is clamped to the mark (within a step).
+    EXPECT_TRUE(time::MonotonicNs() + 1'000'000ULL /* the mark's 1 ms step */ > seen_ns);
+    RunWatchdogPeriod();
+    ExpectTickClockTakesOver(seen_ns, time::TscCalibrationStatus::ReferenceBackwards);
+}
+#endif
 
 } // namespace
 
@@ -333,6 +376,11 @@ int main()
     TestVerdictShortWindowsAccumulate();
     TestVerdictFastReferenceNeverFlagsHealthyClock();
     TestVerdictTicksOnly();
+#if defined(W2H2_HPET_BACKWARDS)
+    TestRuntimeHpetBackwardsNeverStepsBack();
+    return duetos_host_test::finish_main("timekeeper_hpet_backwards_w2h2");
+#else
     TestRuntimeHpetStallDemotes();
     return duetos_host_test::finish_main("timekeeper_hpet_watchdog_w2h2");
+#endif
 }

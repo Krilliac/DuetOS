@@ -1125,12 +1125,14 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         // file + charges the quota and rejects a sealed file
         // (-1 == EROFS/ENOSPC-equivalent, same shape as the other
         // backends' failure return).
-        const duetos::i64 wrote = duetos::fs::RamVolWrite(h.ramvol_path, h.cursor, src, len);
+        duetos::u64 ram_node = 0;
+        const duetos::i64 wrote = duetos::fs::RamVolWrite(h.ramvol_path, h.cursor, src, len, &ram_node);
         if (wrote < 0)
             return u64(-1);
-        // Keep Linux file mmaps of the same file coherent (page cache).
-        PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, 0, 0), h.ramvol_path, h.cursor,
-                                  src, static_cast<u64>(wrote));
+        // Keep Linux file mmaps of the same file coherent (page cache): by
+        // the node the write reached, never by re-resolving the path.
+        PageCacheNoteBackingWrite(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
+                                  h.cursor, src, static_cast<u64>(wrote));
         h.cursor += static_cast<u64>(wrote);
         if (!operation.CommitMutable(h))
             return u64(-1);
@@ -2334,10 +2336,11 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
             return false;
         if (::duetos::security::PersistenceCheck(rv_abs, "truncate"))
             return false;
-        if (!duetos::fs::RamVolTruncate(rv_abs, new_size))
+        duetos::u64 ram_node = 0;
+        if (!duetos::fs::RamVolTruncate(rv_abs, new_size, &ram_node))
             return false;
-        PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, 0, 0), rv_abs,
-                                     new_size);
+        PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
+                                     rv_abs, new_size);
         return true;
     }
     u32 disk_idx = 0;

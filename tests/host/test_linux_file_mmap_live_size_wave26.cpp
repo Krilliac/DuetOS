@@ -10,7 +10,9 @@
 // must reap the volume (fs/fat32 Fat32ReapUnreferenced) after the context
 // is gone. RamVol (w2h2): a mapping fills and writes back by node id, so an
 // unlinked / replaced file is never read from or written to through its old
-// name (ENOENT on write, zero-fill on read).
+// name (ENOENT on write, EIO -- SIGBUS -- on read, never zeros: the mapping
+// holds a node reference, so "gone" means the fill cannot be served), and
+// FileCtxDestroy drops that reference (RamVolNodeRelease).
 
 #include "host_test_helper.h"
 
@@ -65,6 +67,9 @@ struct DestroyLog
     int reaps = 0;
     const duetos::fs::fat32::Volume* reaped = nullptr;
     int frees_at_reap = -1; // frees already done when the reap ran
+    int ram_releases = 0;
+    u64 ram_released = 0;
+    int frees_at_ram_release = -1;
 };
 DestroyLog g_destroy;
 } // namespace
@@ -185,6 +190,16 @@ i64 RamVolReadNode(const char*, u64 node_id, u64 offset, void* buf, u64 len)
         len = g_ramvol.data.size() - offset;
     std::memcpy(buf, g_ramvol.data.data() + offset, len);
     return static_cast<i64>(len);
+}
+u64 RamVolNodeAcquire(const char*)
+{
+    return g_ramvol.live ? g_ramvol.node : 0;
+}
+void RamVolNodeRelease(u64 node_id)
+{
+    ++g_destroy.ram_releases;
+    g_destroy.ram_released = node_id;
+    g_destroy.frees_at_ram_release = g_destroy.frees;
 }
 namespace routing
 {
@@ -378,7 +393,8 @@ void TestRamVolWritebackNeverRegrowsTruncatedFile()
 
 // The mapping's file was unlinked and the name reused by a new file (a new
 // node id): the writeback reports ENOENT (the page cache marks the object
-// gone) and never touches the new file; a fill zero-fills.
+// gone) and never touches the new file; a fill is an I/O error (SIGBUS),
+// never zeros.
 void TestRamVolRetiredNodeIsNeverTouched()
 {
     g_ramvol = FakeRamVol{};
@@ -396,7 +412,7 @@ void TestRamVolRetiredNodeIsNeverTouched()
     EXPECT_EQ(g_ramvol.data[0], 0x77u);
     EXPECT_EQ(g_ramvol.node_writes, 0);
     std::memset(page, 0xAB, sizeof(page));
-    EXPECT_EQ(Read(&ctx, 0, page, 4096, 4096), 0);
+    EXPECT_EQ(Read(&ctx, 0, page, 4096, 4096), -5); // EIO
 }
 
 // The page cache owns the context as a heap block (KMalloc) and hands it to
@@ -439,6 +455,10 @@ void TestLastFat32MunmapReapsVolume()
     FileCtxDestroy(HeapCtx(ram));
     EXPECT_EQ(g_destroy.frees, 1);
     EXPECT_EQ(g_destroy.reaps, 0);
+    // The mapping's node reference goes with the context (after its free).
+    EXPECT_EQ(g_destroy.ram_releases, 1);
+    EXPECT_EQ(g_destroy.ram_released, 5u);
+    EXPECT_EQ(g_destroy.frees_at_ram_release, 1);
 
     g_destroy = DestroyLog{};
     FileCtxDestroy(nullptr);

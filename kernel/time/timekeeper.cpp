@@ -94,10 +94,6 @@ constinit Clocksource g_hpet_clocksource = {
 constinit u64 g_tsc_boot = 0;    ///< TSC value at calibration time.
 constinit u64 g_tsc_freq_hz = 0; ///< Calibrated frequency; 0 = "TSC not registered".
 constinit u64 g_tsc_resolution_ns = 0;
-/// ns the TSC clocksource reports at g_tsc_boot: 0 when registered at boot;
-/// the watched clock's last value when the runtime watchdog switched to the
-/// TSC, so MonotonicNs() never steps back across the switch.
-constinit u64 g_tsc_base_ns = 0;
 
 u64 TscClocksourceReadNs()
 {
@@ -113,7 +109,7 @@ u64 TscClocksourceReadNs()
     constexpr u64 kNsPerSec = 1'000'000'000ULL;
     const u64 quot = delta / g_tsc_freq_hz;
     const u64 rem = delta % g_tsc_freq_hz;
-    return g_tsc_base_ns + quot * kNsPerSec + (rem * kNsPerSec) / g_tsc_freq_hz;
+    return quot * kNsPerSec + (rem * kNsPerSec) / g_tsc_freq_hz;
 }
 
 u64 TscClocksourceResolutionNs()
@@ -129,11 +125,11 @@ constinit Clocksource g_tsc_clocksource = {
     /* rating   = */ 300,
 };
 
-// Scheduler-tick clocksource: the last resort when the HPET dies at run
-// time and no TSC rate is known. 10 ms resolution, but it keeps counting
-// (LAPIC timer), so deadlines keep expiring. Registered only by the
-// runtime watchdog; g_tick_base_ns / g_tick_origin make it continue from
-// the dead clock's last value.
+// Scheduler-tick clocksource: the fallback when the HPET dies at run time.
+// 10 ms resolution, but it keeps counting (LAPIC timer, one global tick
+// count), so deadlines keep expiring. Registered only by the runtime
+// watchdog; g_tick_base_ns / g_tick_origin make it continue above every
+// value MonotonicNs() has returned.
 constinit u64 g_tick_base_ns = 0;
 constinit u64 g_tick_origin = 0;
 
@@ -258,9 +254,13 @@ void ReportCalibrationFailure(const char* msg, u64 reference, const TscCalibrati
 // proves the HPET counts once; this keeps proving it. A Lock-level cyclic
 // (IRQ tail of the scheduler tick, once a second) samples the HPET while
 // it is the active clocksource and, if it stalls or runs backwards,
-// demotes it: the TSC (rate from the boot calibration) or, without a
-// rate, the scheduler-tick clocksource takes over, continuing from the
-// last HPET value so MonotonicNs() never steps back.
+// demotes it to the scheduler-tick clocksource, which continues above the
+// high-water mark of returned time so MonotonicNs() never steps back.
+// Never to the TSC: the HPET is current only when boot judged the TSC
+// unfit (not invariant -- an invariant TSC with a known rate outranks the
+// HPET), and a TSC that is not invariant and cross-CPU synchronized can
+// run behind the CPU that would set its origin, underflowing
+// `ReadTsc() - g_tsc_boot` into a huge forward jump.
 //
 // Thread affinity: every function below runs only from that one cyclic,
 // which the dispatcher never runs concurrently with itself, so the
@@ -269,35 +269,40 @@ void ReportCalibrationFailure(const char* msg, u64 reference, const TscCalibrati
 // so a reader that sees the new source also sees its parameters.
 // ---------------------------------------------------------------------
 
+// High-water mark of the time MonotonicNs() has handed out. Published at
+// kMonoHighWaterStepNs granularity (a CAS at most about once per step
+// system-wide, not one per read), so every value ever returned is below
+// g_mono_high_water + kMonoHighWaterStepNs. A clocksource switch starts
+// the new source at or above that bound; MonotonicNs() also clamps to the
+// mark, so a reader still finishing a read of a dead source (pointer
+// loaded before the switch) steps back by less than one step at most,
+// never by the dead counter's jump.
+constexpr u64 kMonoHighWaterStepNs = 1'000'000; // 1 ms
+constinit u64 g_mono_high_water = 0;
+
 constexpr u64 kClockWatchdogIntervalTicks = 100; // 1 s at the 100 Hz tick
 constinit ClockWatchdog g_hpet_watchdog = {};
-constinit u64 g_watchdog_tsc_hz = 0;   // TSC rate known at init (0 = none: tick reference only)
+constinit u64 g_watchdog_tsc_hz = 0;   // TSC rate (verdict reference only; 0 = tick reference only)
 constinit bool g_hpet_demoted = false; // one-way
 
 void DemoteHpetClocksource(ClockWatchdogVerdict verdict)
 {
     g_hpet_demoted = true;
-    // Readers may have seen up to the highest value the watchdog sampled.
-    const u64 base_ns = g_hpet_watchdog.last_clock_ns;
-    const char* replacement = nullptr;
-    if (g_watchdog_tsc_hz != 0 && ClocksourceFind(g_tsc_clocksource.name) == nullptr)
+    // Start above everything a reader may have seen: the high-water mark
+    // bound covers values returned since the last watchdog sample (up to a
+    // second later than it), the sample covers a clock never read since.
+    u64 base_ns = __atomic_load_n(&g_mono_high_water, __ATOMIC_ACQUIRE) + kMonoHighWaterStepNs;
+    if (g_hpet_watchdog.last_clock_ns > base_ns)
     {
-        g_tsc_base_ns = base_ns;
-        g_tsc_boot = ReadTsc();
-        g_tsc_resolution_ns = (1'000'000'000ULL / g_watchdog_tsc_hz) + 1;
-        __atomic_store_n(&g_tsc_freq_hz, g_watchdog_tsc_hz, __ATOMIC_RELEASE);
-        if (ClocksourceRegister(&g_tsc_clocksource).has_value())
-        {
-            replacement = g_tsc_clocksource.name;
-        }
+        base_ns = g_hpet_watchdog.last_clock_ns;
     }
-    if (replacement == nullptr && ClocksourceFind(g_tick_clocksource.name) == nullptr)
+    if (ClocksourceFind(g_tick_clocksource.name) == nullptr)
     {
         g_tick_base_ns = base_ns;
         g_tick_origin = TickCount();
-        if (ClocksourceRegister(&g_tick_clocksource).has_value())
+        if (!ClocksourceRegister(&g_tick_clocksource).has_value())
         {
-            replacement = g_tick_clocksource.name;
+            KLOG_WARN("time", "tick clocksource not registered (registry full)");
         }
     }
     // A dead counter is no longer a monotonic clock: SelectBest skips it.
@@ -309,7 +314,7 @@ void DemoteHpetClocksource(ClockWatchdogVerdict verdict)
                                             : TscCalibrationStatus::ReferenceStalled;
     KLOG_WARN_S("time", "HPET stopped keeping time at run time; clocksource demoted, now", "name",
                 (now_current != nullptr) ? now_current->name : "<none>");
-    KLOG_DEBUG_V("time", "  last HPET ns", base_ns);
+    KLOG_DEBUG_V("time", "  replacement starts at ns", base_ns);
     KLOG_DEBUG_V("time", "  watchdog TSC rate (0 = tick reference only)", g_watchdog_tsc_hz);
     KBP_PROBE_V(debug::ProbeId::kTscCalibrationFailed, (kProbeRefHpetRuntime << 8) | static_cast<u64>(status));
 }
@@ -550,7 +555,27 @@ u64 MonotonicNs()
     {
         return 0;
     }
-    return cs->read_ns();
+    const u64 now = cs->read_ns();
+    // High-water mark (see g_mono_high_water): one shared, read-mostly load
+    // per call; a CAS only when `now` passed the mark by a full step.
+    u64 mark = __atomic_load_n(&g_mono_high_water, __ATOMIC_RELAXED);
+    if (now < mark)
+    {
+        return mark; // a reader of a just-replaced source: at most one step back
+    }
+    while (now - mark >= kMonoHighWaterStepNs)
+    {
+        if (__atomic_compare_exchange_n(&g_mono_high_water, &mark, now, /*weak=*/true, __ATOMIC_RELEASE,
+                                        __ATOMIC_RELAXED))
+        {
+            break;
+        }
+        if (now < mark)
+        {
+            break; // another CPU published a later value
+        }
+    }
+    return now;
 }
 
 u64 ResolutionNs()

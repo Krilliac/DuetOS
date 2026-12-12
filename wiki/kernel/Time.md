@@ -50,14 +50,47 @@ boot and picks the best:
    CPUID reports invariant TSC (`CPUID.80000007:EDX[8]`) and the calibration
    delta is within tolerance. See
    [`timekeeper::TscCalibrated()`](../../kernel/time/timekeeper.h).
-3. **PIT** — failure-mode fallback. If neither HPET nor TSC is usable the
-   boot panics rather than running on PIT silently (a 1 ms tick is too
-   coarse for everything).
+3. **No source** — if neither HPET nor a TSC rate is available, no
+   clocksource is registered and `MonotonicNs()` returns 0 (logged as a
+   WARN). Busy-waits stay bounded through `SpinDeadline`'s TSC backstop.
+4. **tick** (rating 50) — registered only by the runtime watchdog below,
+   never at boot.
 
-`ClocksourceRefreshCurrent()` re-reads the source and is what the timekeeper
-samples on every call. `ClocksourceSelfTest()` is wired into the boot
-self-test and asserts: source registered, read monotonic across N samples,
-no overflow on calibration period.
+`ClocksourceRefreshCurrent()` re-selects the best monotonic source and
+publishes it under the `g_current_lock` seqlock. `ClocksourceSelfTest()` is
+wired into the boot self-test: register / find / select-best over two
+synthetic providers, which it removes again afterwards (left registered, the
+rating-1000 fake would win the next re-selection).
+
+### Runtime HPET watchdog
+
+Boot calibration proves the HPET counts once. The watchdog keeps checking
+([`clock_watchdog.h`](../../kernel/time/clock_watchdog.h),
+`TimekeeperWatchdogInstall`, registered from `CyclicInstall`). It is a
+Lock-level cyclic that runs once a second in the timer-IRQ tail, and only
+while the HPET is the current source. The reference is min(tick elapsed,
+TSC elapsed). Two consecutive windows of at least 250 ms in which the HPET
+advanced less than 1/16 of the reference count as **Stalled**. A value
+below the previous sample counts as **Backwards**, which is fatal at once.
+
+Either verdict demotes the HPET. It is marked non-monotonic, the **tick**
+clocksource is registered and selected, and probe `kTscCalibrationFailed`
+fires with value `(3 << 8) | status` (reference 3 = runtime watchdog,
+status `ReferenceStalled` or `ReferenceBackwards`). The TSC never takes
+over at run time. The HPET is current only when boot judged the TSC unfit
+(an invariant TSC with a known rate outranks it), and a TSC that is not
+invariant and synchronized can run behind the CPU that would set its
+origin. `ReadTsc() - g_tsc_boot` would then underflow into a huge forward
+jump.
+
+**No step back.** `MonotonicNs()` publishes a high-water mark of the time
+it has returned, `g_mono_high_water`. It is updated by CAS at a 1 ms
+granularity, so there is at most one CAS per step system-wide, not one per
+read. Every value returned is below mark + 1 ms. The replacement source
+starts at max(mark + 1 ms, last watchdog sample). On the Backwards path,
+readers may have seen up to a second more than the sample. `MonotonicNs()`
+also clamps its result to the mark, so a reader still finishing a read of
+the dead source steps back by less than 1 ms, not by the counter's jump.
 
 ## Timekeeper API
 
@@ -139,7 +172,14 @@ within 10% of programmed HPET cadence).
   retry if a writer (rare — boot baseline write, timezone change) was in
   flight.
 - The clocksource backend's read is hardware-defined: HPET is an aligned
-  MMIO load; `rdtsc` is one instruction. No locks on the fast path.
+  MMIO load; `rdtsc` is one instruction. No locks on the fast path; the
+  high-water mark adds one shared, read-mostly load per `MonotonicNs()`.
+- The clocksource registry (`g_registry`, `g_registry_count`) is guarded by
+  an irqsave spinlock, `g_registry_lock`. Registration happens at boot and
+  from the watchdog's IRQ-context cyclic on any CPU. Lock order:
+  `g_registry_lock`, then the `g_current_lock` seqlock writer.
+  `ClocksourceCurrent()` takes only the seqlock read side. Registered
+  providers are never freed.
 - `Tick` is a single `u64` advanced by the timer IRQ on the boot CPU. SMP
   AP CPUs read it too; the IRQ owner is always the BSP in v0.
 

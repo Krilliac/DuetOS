@@ -1576,10 +1576,12 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                 }
                 if (::duetos::security::PersistenceCheck(mapped.backend_path, "open-O_TRUNC"))
                     return kEACCES;
-                if (!fs::RamVolTruncate(mapped.backend_path, 0))
+                u64 ram_node = 0;
+                if (!fs::RamVolTruncate(mapped.backend_path, 0, &ram_node))
                     return kEIO;
-                fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0),
-                                                 mapped.backend_path, 0);
+                fs::PageCacheNoteBackingTruncate(
+                    fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0), mapped.backend_path,
+                    0);
                 sz = 0;
             }
 

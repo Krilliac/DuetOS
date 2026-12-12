@@ -25,8 +25,9 @@
  *              (fat32::DirEntry::slot_pos); NTFS: the full 64-bit MFT
  *              reference (record number | sequence number << 48); ext4:
  *              inode number; DuetFS: node id; RamVol: node id
- *              (fs::RamVolNodeIdOf); 0 = none (path-addressed, or RamVol:
- *              resolve the node at `path` now)
+ *              (fs::RamVolNodeIdOf, as RamVolWrite / RamVolTruncate /
+ *              RamVolNodeAcquire report it); 0 = none (path-addressed; for
+ *              RamVol: unknown, so a note is dropped)
  *   generation FAT32: in-memory slot generation (DirEntry::slot_gen); NTFS:
  *              MFT sequence number; ext4: i_generation; DuetFS: in-memory
  *              node generation (fs/duetfs.h DuetFsNodeGeneration)
@@ -43,11 +44,14 @@
  * NTFS MFT record, ext4 inode, DuetFS node or RamVol node cannot see another
  * incarnation's cached bytes.
  *
- * Header-only. One piece of state: the RamVol path -> node id resolver
- * (RamVolNodeIdResolver below), installed once by fs::RamVolInit. Context:
- * task context (the Note* calls take the page-cache mutex; the resolver
- * takes the RamVol spinlock briefly, never while the page-cache mutex is
- * held -- the two are never nested).
+ * RamVol notes must carry the node id the write / truncate itself reached
+ * (RamVolWrite / RamVolTruncate `node_out`, read under the RamVol lock):
+ * resolving the path again after the call could already name a different
+ * file (unlink + create in between) and would copy one file's bytes into
+ * another's cached pages. A RamVol note without a node id is dropped.
+ *
+ * Header-only, no state. Context: task context (the Note* calls take the
+ * page-cache mutex).
  */
 
 namespace duetos::fs
@@ -172,27 +176,6 @@ inline BackingFileIdentity BackingIdentityOfFd(const core::Process::LinuxFd& sna
     return id;
 }
 
-/// RamVol path -> node id lookup (fs::RamVolNodeIdOf), for identities that
-/// name a RamVol file by path only (object 0: Win32 handles and Linux fds
-/// carry the path). A hook rather than a direct call so this header keeps no
-/// link dependency on tmpfs.cpp (host tests include it without the RamVol).
-/// Written once by RamVolInit (boot, before any file can be mapped); read
-/// with acquire. nullptr = RamVol not initialised: no RamVol file is cached.
-using RamVolNodeIdFn = u64 (*)(const char* path);
-inline constinit RamVolNodeIdFn g_ramvol_node_id_resolver = nullptr;
-
-inline void InstallRamVolNodeIdResolver(RamVolNodeIdFn fn)
-{
-    __atomic_store_n(&g_ramvol_node_id_resolver, fn, __ATOMIC_RELEASE);
-}
-
-/// Node id of the RamVol regular file at `path` now; 0 if none.
-inline u64 RamVolNodeIdForPath(const char* path)
-{
-    const RamVolNodeIdFn fn = __atomic_load_n(&g_ramvol_node_id_resolver, __ATOMIC_ACQUIRE);
-    return (fn != nullptr && path != nullptr) ? fn(path) : 0;
-}
-
 inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity& file, const char* path)
 {
     mm::PageCacheFileIdentity id{};
@@ -217,15 +200,11 @@ inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity&
         id.gen = file.generation;
         break;
     case core::Process::kLinuxFdBackingRamVol:
-    {
-        // Node id: the mapping's own (resolved at mmap) or, for a write /
-        // truncate note that knows only the path, the node there now (the
-        // file the write just reached). 0 matches no cached object.
-        const u64 node = (file.object != 0) ? file.object : RamVolNodeIdForPath(path);
-        id.ino = node;
-        id.gen = node;
+        // Node id only (never the path): a rename keeps the object. 0
+        // matches no cached object (every mapping holds a real id).
+        id.ino = file.object;
+        id.gen = file.object;
         break;
-    }
     default: // exFAT: path-addressed backend
         id.name = path;
         break;
@@ -233,11 +212,18 @@ inline mm::PageCacheFileIdentity PageCacheIdentityFor(const BackingFileIdentity&
     return id;
 }
 
+/// RamVol identities need the node id the operation reached (see the
+/// header comment); without one there is nothing safe to note.
+inline bool PageCacheNoteHasIdentity(const BackingFileIdentity& file)
+{
+    return file.backing != core::Process::kLinuxFdBackingRamVol || file.object != 0;
+}
+
 /// A write(2)-style store of `len` bytes at `offset` reached the file.
 inline void PageCacheNoteBackingWrite(const BackingFileIdentity& file, const char* path, u64 offset, const void* buf,
                                       u64 len)
 {
-    if (buf == nullptr || len == 0 || !PageCacheBackingIsCached(file.backing))
+    if (buf == nullptr || len == 0 || !PageCacheBackingIsCached(file.backing) || !PageCacheNoteHasIdentity(file))
         return;
     mm::PageCacheNoteFileWrite(PageCacheIdentityFor(file, path), offset, buf, len);
 }
@@ -245,7 +231,7 @@ inline void PageCacheNoteBackingWrite(const BackingFileIdentity& file, const cha
 /// The file was truncated (or otherwise resized) to `new_size`.
 inline void PageCacheNoteBackingTruncate(const BackingFileIdentity& file, const char* path, u64 new_size)
 {
-    if (!PageCacheBackingIsCached(file.backing))
+    if (!PageCacheBackingIsCached(file.backing) || !PageCacheNoteHasIdentity(file))
         return;
     mm::PageCacheNoteFileTruncate(PageCacheIdentityFor(file, path), new_size);
 }

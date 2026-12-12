@@ -390,7 +390,10 @@ enum class ProbeId : u8
     // without a rate: the reference stalled, went backwards, jumped, or a
     // hard bound tripped. ArmedLog: a healthy box never trips it. Caller
     // passes (reference << 8) | TscCalibrationStatus as `value`
-    // (reference 1 = HPET, 2 = ACPI PM timer).
+    // (reference 1 = HPET, 2 = ACPI PM timer, 3 = runtime clocksource
+    // watchdog: the active HPET stalled or ran backwards after boot, status
+    // ReferenceStalled / ReferenceBackwards, and was demoted to the tick
+    // clocksource).
     kTscCalibrationFailed,
 
     // Fired from arch::IrqFreeVector when another CPU was still inside the
