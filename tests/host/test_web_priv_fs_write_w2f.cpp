@@ -1152,6 +1152,8 @@ void TestVolatileCrashPublishes()
 // A failed write may still reach the media: when the record write that
 // publishes a new file's chain reports failure after landing, the chain must
 // be leaked, never freed under the live record (finding: rollback frees).
+bool CleanBitSet(); // FAT[1] clean-shutdown bit of the image (defined below)
+
 void TestLandedFailedRecordWriteLeaks()
 {
     const Volume* v = Mount();
@@ -1174,6 +1176,8 @@ void TestLandedFailedRecordWriteLeaks()
     if (!why.empty())
         std::fprintf(stderr, "landed failed record write: fsck: %s\n", why.c_str());
     (void)Fat32Shutdown();
+    // The leak keeps the volume dirty: no clean unmount until an fsck.
+    EXPECT_FALSE(CleanBitSet());
     EXPECT_TRUE(Fat32Probe(0u, &idx));
     v = Fat32Volume(idx);
     EXPECT_EQ(ReadAll(v, kVictim), kVictimBytes); // the landed record names a durable chain

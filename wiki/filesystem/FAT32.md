@@ -183,37 +183,54 @@ guaranteed") and frees are not inhibited.
 
 **Dirty flag and mount-time scan.** Before its first metadata write each
 mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
-flushes. `Fat32Probe` on a writable volume whose bit is clear WARNs ("not
-cleanly unmounted ... run chkdsk/fsck if another OS wrote it") and runs
+flushes. Only a mount that FOUND the volume clean sets the bit again at
+unmount, and only if nothing leaked, the shared table is empty and frees
+were never inhibited. A volume found dirty stays dirty until an fsck
+(chkdsk / fsck.fat) clears the bit: the scan below repairs torn renames only
+(first clusters - a shared tail is invisible to it) and never certifies the
+volume. A leak after a failed write (`Fat32LeakUnpublished`) or a release
+that stops early also keeps the volume dirty and fires the fsck probe; a
+failed trailing flush latches frees-inhibited (same effect).
+
+`Fat32Probe` on a writable volume whose bit is clear WARNs ("not cleanly
+unmounted; repairing torn renames only - run chkdsk/fsck") and runs
 `Fat32ReconcileSharedChains`, an exact first-cluster scan with no
-allocation: the data clusters are covered in windows of 2^20 clusters (a
-static 128 KiB bitmap, one bit per cluster); per window, pass 1 walks the
-tree (iterative, depth 128, every directory up to the 2 MiB FAT32 maximum)
-and collects the 64 smallest repeated first clusters, pass 2 resolves that
-batch (owner count plus the first two records), and the window is walked
-again past the batch while repeats were dropped. Cost: one walk per window,
-two per batch of repeats. Exactly two regular-file records with equal first
-cluster, size and attributes are a torn rename: the second-encountered
-record is retired without freeing, then a flush. Anything else (3+ owners,
-mismatched size or attributes, a directory) drops nothing: the chain goes
-into the volume's shared table (32 rows; overflow inhibits frees) and is
-never freed, truncated or appended, and the mount WARNs "needs fsck" and
-fires the (reused) `kStorageDeviceGone` probe. A scan that cannot see every
-record (an I/O error, a malformed or cyclic directory) inhibits frees for
-that mount only (WARN + probe) and keeps the volume dirty so the next mount
-scans again. The clean unmount sets the bit only when the scan was complete
-and found nothing (after a repair the next mount re-checks first) and frees
-were never inhibited. A rename whose source and destination share a chain
+allocation, charged to one per-mount I/O budget (2 Mi directory-sector
+reads + FAT hops, about 1 GiB of directory data). A counting walk first
+finds the 2^20-cluster windows holding two or more first clusters (and
+flags records naming a cluster outside the volume: "needs fsck"); only
+those windows are scanned, over a static 128 KiB bitmap (one bit per
+cluster). Per window, pass 1 collects the 64 smallest repeated first
+clusters, pass 2 resolves that batch (distinct owners by record address,
+plus the first two records), and the window is walked again past the batch
+while repeats were dropped. Tree walks are iterative (depth 128, cycle =
+a directory that is its own ancestor), queue 32 subdirectories per
+directory walk (a directory is re-read once per 32 children, not once per
+child), and read every directory up to the 2 MiB FAT32 maximum. A
+directory reached through two records is walked twice; its records are
+deduplicated by address, so they never look like twins. Exactly two
+distinct regular-file records with equal first cluster, size and
+attributes are a torn rename: the second-encountered record is retired
+without freeing, then a flush. Anything else (3+ owners, mismatched size
+or attributes, a directory) drops nothing: the chain goes into the
+volume's shared table (32 rows) and is never freed, truncated or appended,
+and the mount WARNs "needs fsck" and fires the (reused)
+`kStorageDeviceGone` probe; when the table overflows, frees are inhibited
+and the scan stops. A scan that cannot finish (I/O error, malformed or
+cyclic directory, exhausted budget - e.g. a crafted cross-linked
+directory DAG) inhibits frees for that mount (WARN + probe); the next
+mount scans again. A rename whose source and destination share a chain
 but differ is refused. Whether Windows / Linux honour the clean bit is
-unverified; only our own remount relies on it. Host test:
-`test_fat32_mount_scan_w2f2` (5 GiB sparse volume, 12,000 files, 6,000 pairs
-2^20 clusters apart, 100 twins).
+unverified. Host test: `test_fat32_mount_scan_w2f2` (5 GiB sparse
+volume, 12,000 files, 6,000 pairs 2^20 clusters apart, 100 twins, a
+directory named twice, a 2^40-path DAG).
 
 GAPs: cross-links in the middle of a chain need a per-cluster ownership map
 (the scan compares first clusters only); leaked clusters stay allocated
 until an fsck pass exists (there is no orphan registry); the scan is
 O(tree x windows) after every unclean shutdown; a twin retired at mount can
-leave the trash index naming the retired record.
+leave the trash index naming the retired record; a volume once found dirty
+is rescanned at every mount until an external fsck clears its bit.
 
 ## Related Pages
 

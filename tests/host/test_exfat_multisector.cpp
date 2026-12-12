@@ -1367,6 +1367,18 @@ void CreateExfatVictimWithStaleSlack(Volume* vol, const ExfatLayout& lay)
     std::memset(d.bytes.data() + cluster_off + (kExfatVictim.size() % 512u), 0xEE, 512u - kExfatVictim.size() % 512u);
 }
 
+// Fill the one-sector root cluster to slot 14 (victim 3 + filler 3 + two
+// long-named files of 4 slots each), so the next 3-slot set takes slots 14
+// and 15 and the first slot of a newly grown root cluster: a dirent set that
+// spans two sectors.
+void CreateExfatVictimAndFillRoot(Volume* vol, const ExfatLayout& lay)
+{
+    CreateExfatVictim(vol, lay);
+    const std::string small(10, 's');
+    for (const char* name : {"FILLA.BIN", "LONG-FILLER-NAME-1.BIN", "LONG-FILLER-NAME-2.BIN"})
+        EXPECT_EQ(ExfatCreateInRoot(vol, name, small.data(), small.size()), static_cast<i64>(small.size()));
+}
+
 bool ExpectExfat(Volume* v, const char* name, const std::string& a, const std::string& b, std::string* why)
 {
     const std::string seen = ExfatReadAll(v, name);
@@ -1514,6 +1526,27 @@ void TestGrowthSurvivesVolatileCache()
                                                           ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim, why);
                                                }}),
               0u);
+    EXPECT_EQ(RunExfatCrashMatrix(ExfatCrashOp{"create-spanning-sectors", CreateExfatVictimAndFillRoot, [&](Volume* v)
+                                               { (void)ExfatCreateInRoot(v, "NEW.BIN", fresh.data(), fresh.size()); },
+                                               [&](Volume* v, std::string* why)
+                                               {
+                                                   return ExpectExfat(v, "NEW.BIN", "<absent>", fresh, why) &&
+                                                          ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim, why);
+                                               }}),
+              0u);
+    EXPECT_EQ(RunExfatCrashMatrix(ExfatCrashOp{"mkdir-spanning-sectors", CreateExfatVictimAndFillRoot,
+                                               [](Volume* v) { (void)ExfatMkdir(v, "SUB"); },
+                                               [](Volume* v, std::string* why)
+                                               {
+                                                   const DirEntry* d = ExfatFindInRoot(v, "SUB");
+                                                   if (d != nullptr && (d->attributes & 0x10u) == 0)
+                                                   {
+                                                       *why = "O1: SUB is not a directory";
+                                                       return false;
+                                                   }
+                                                   return ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim, why);
+                                               }}),
+              0u);
     EXPECT_EQ(
         RunExfatCrashMatrix(ExfatCrashOp{"mkdir", CreateExfatVictim, [](Volume* v) { (void)ExfatMkdir(v, "SUB"); },
                                          [](Volume* v, std::string* why)
@@ -1580,6 +1613,9 @@ void TestLandedFailedPublishLeaks(bool mkdir)
     EXPECT_TRUE(ExfatFsck(lay, &why));
     if (!why.empty())
         std::fprintf(stderr, "landed failed %s: fsck: %s\n", mkdir ? "mkdir" : "create", why.c_str());
+    // The leak marks the volume dirty (boot sector VolumeFlags bit 1) so a
+    // checker reclaims it.
+    EXPECT_TRUE((g_disks[lay.handle].bytes[106] & 0x02u) != 0);
 }
 
 void TestNoFlushDeviceProceeds()

@@ -359,9 +359,10 @@ void TestAliasedFirstClustersAreNotShared()
     DirEntry e{};
     EXPECT_TRUE(Fat32LookupPath(v, FilePath(partner).c_str(), &e));
     EXPECT_EQ(e.first_cluster, AliasFirst(partner));
-    // A complete scan that found nothing: the clean unmount sets the bit.
+    // The scan repairs torn renames only; it never certifies a volume found
+    // dirty, so the bit stays clear until an fsck clears it.
     (void)Fat32Shutdown();
-    EXPECT_TRUE(CleanBit(g));
+    EXPECT_FALSE(CleanBit(g));
     std::fprintf(stderr, "aliased first clusters: %u files, %u warns\n", kDirs * kFilesPerDir,
                  static_cast<u32>(g_warns.size()));
 }
@@ -399,7 +400,7 @@ void TestTwinsBeyondOneBatchAreAllRetired()
     // Frees are live after the repair.
     EXPECT_TRUE(Fat32DeleteAtPath(v, FilePath(500).c_str()));
     EXPECT_EQ(GetFat(g, TwinFirst(500)), 0u);
-    // Repairs were made: the bit stays clear until a scan finds nothing.
+    // The bit stays clear (found dirty); the rescan finds nothing to repair.
     (void)Fat32Shutdown();
     EXPECT_FALSE(CleanBit(g));
     g_warns.clear();
@@ -408,7 +409,7 @@ void TestTwinsBeyondOneBatchAreAllRetired()
     EXPECT_EQ(CountWarns("twin record retired"), 0u);
     EXPECT_EQ(CountWarns("scan incomplete"), 0u);
     (void)Fat32Shutdown();
-    EXPECT_TRUE(CleanBit(g));
+    EXPECT_FALSE(CleanBit(g));
 }
 
 // An I/O error during the scan inhibits frees for THAT mount only and keeps
@@ -432,7 +433,60 @@ void TestIncompleteScanIsNotPermanent()
     EXPECT_TRUE(Fat32DeleteAtPath(v, FilePath(10).c_str()));
     EXPECT_EQ(GetFat(g, AliasFirst(10)), 0u);
     (void)Fat32Shutdown();
-    EXPECT_TRUE(CleanBit(g));
+    EXPECT_FALSE(CleanBit(g));
+}
+
+// A directory reached through two records (a torn directory rename) is walked
+// twice: its files are the SAME records seen twice, never twins - none of
+// them may be retired. A record naming a cluster past the volume is flagged.
+void TestDirectoryReachedTwiceKeepsItsFiles()
+{
+    const Geo g = BuildImage(&AliasFirst);
+    PlantRecord(g, g.root_cluster, kDirs, "DUP        ", 0x10, kDirBase, 0); // second name for D00
+    PlantRecord(g, g.root_cluster, kDirs + 1, "BAD     BIN", 0x20, g.clusters + 100u, 100);
+    const Volume* v = Remount();
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(CountWarns("twin record retired"), 0u);
+    EXPECT_EQ(CountWarns("outside the volume"), 1u);
+    u32 missing = 0;
+    for (u32 i = 0; i < kFilesPerDir; ++i)
+    {
+        DirEntry e{};
+        missing += Fat32LookupPath(v, FilePath(i).c_str(), &e) ? 0u : 1u;
+    }
+    EXPECT_EQ(missing, 0u);
+    (void)Fat32Shutdown();
+}
+
+// Crafted media: a directory DAG 40 deep whose every level names the next
+// twice (2^40 paths, no cycle). The scan must stop on its I/O budget as an
+// incomplete scan (frees inhibited for the mount, volume dirty), not walk
+// for ever under the mount guard.
+void TestCrossLinkedDirectoryDagHitsTheBudget()
+{
+    const Geo g = BuildImage(&AliasFirst);
+    constexpr u32 kDagBase = 50000;
+    constexpr u32 kDagDepth = 40;
+    PlantRecord(g, g.root_cluster, kDirs, "DAG        ", 0x10, kDagBase, 0);
+    for (u32 i = 0; i < kDagDepth; ++i)
+    {
+        const u32 dir = kDagBase + i;
+        SetFat(g, dir, 0x0FFFFFFFu);
+        PlantRecord(g, dir, 0, ".          ", 0x10, dir, 0);
+        PlantRecord(g, dir, 1, "..         ", 0x10, 0, 0);
+        if (i + 1 < kDagDepth)
+        {
+            PlantRecord(g, dir, 2, "A          ", 0x10, dir + 1, 0);
+            PlantRecord(g, dir, 3, "B          ", 0x10, dir + 1, 0);
+        }
+    }
+    const Volume* v = Remount();
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(CountWarns("scan incomplete"), 1u);
+    EXPECT_TRUE(Fat32DeleteAtPath(v, FilePath(11).c_str()));
+    EXPECT_EQ(GetFat(g, AliasFirst(11)), 0x0FFFFFFFu); // frees inhibited this mount
+    (void)Fat32Shutdown();
+    EXPECT_FALSE(CleanBit(g));
 }
 
 } // namespace
@@ -442,6 +496,8 @@ int main()
     TestAliasedFirstClustersAreNotShared();
     TestTwinsBeyondOneBatchAreAllRetired();
     TestIncompleteScanIsNotPermanent();
+    TestDirectoryReachedTwiceKeepsItsFiles();
+    TestCrossLinkedDirectoryDagHitsTheBudget(); // last: never terminates on the unbounded scan
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("fat32_mount_scan_w2f2");
 }

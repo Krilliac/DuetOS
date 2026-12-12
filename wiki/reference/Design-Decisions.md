@@ -15671,7 +15671,11 @@ shared chain is frozen and never freed. The scan is exact and allocation-free
 wedged large volumes into permanent leak mode) and a heap bitmap sized to the
 volume (can fail). A failed write's status is unknown (a timeout may still
 land), so a failed publishing write leaks its chain instead of freeing it.
-See wiki/filesystem/FAT32.md "Crash consistency".
+The scan never certifies a volume found dirty (it sees first clusters only):
+the clean bit stays clear until an external fsck; ruled out: marking a
+volume clean after a "complete" first-cluster scan, which hid shared tails.
+The scan runs under a per-mount I/O budget so crafted media cannot hold the
+mount guard. See wiki/filesystem/FAT32.md "Crash consistency".
 
 ### KPTI per-CPU entry area below the GS base; 8 KiB root pair with CR3 bit 12 (dp21, 2026-12-12)
 

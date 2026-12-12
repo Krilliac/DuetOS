@@ -561,7 +561,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         // The failed write may still reach the media (a timeout): the record
         // may name the chain, so freeing it could alias a later file. Leak.
         if (first_cluster != 0)
-            Fat32LeakUnpublished(first_cluster, "create: record write failed");
+            Fat32LeakUnpublished(*v, first_cluster, "create: record write failed");
         return -1;
     }
 
@@ -859,7 +859,7 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name)
     if (!DeleteInDir(v, v->root_cluster, name))
         return false;
     internal::Fat32InvalidatePathCache(v);
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     return true;
 }
 
@@ -878,7 +878,7 @@ bool Fat32DeleteAtPath(const Volume* v, const char* path)
     internal::Fat32InvalidatePathCache(v);
     // Lazy reap point: orphans / forwards whose holders are gone.
     Fat32TrackReapLocked(*v);
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     return true;
 }
 
@@ -911,7 +911,7 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     {
         // Free only when the record write was never issued.
         if (record_issued)
-            Fat32LeakUnpublished(new_cluster, "mkdir: record write failed");
+            Fat32LeakUnpublished(*v, new_cluster, "mkdir: record write failed");
         else
             FreeClusterChain(*v, new_cluster);
         return false;
@@ -922,7 +922,7 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
     internal::Fat32InvalidatePathCache(v);
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     return true;
 }
 
@@ -948,7 +948,7 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
     internal::Fat32InvalidatePathCache(v);
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    (void)Fat32Barrier(*v); // trailing: a failure WARNs and blocks the clean unmount
     return true;
 }
 

@@ -1100,6 +1100,34 @@ bool ChainLast(const Volume& v, u32 first, u32* out_last)
 
 // Free a cluster chain starting at `first`: clear each FAT entry and
 // the matching bitmap bit. Bounded.
+// Clusters leaked (or a write's durability is unknown): set the boot
+// sector's VolumeFlags.VolumeDirty (offset 106, bit 1; excluded from the boot
+// checksum) so Windows / fsck.exfat check the volume. Never cleared here -
+// only an fsck clears it. Best effort: a failed write leaves only the WARN.
+void MarkVolumeDirty(const Volume& v, const char* why)
+{
+    KLOG_WARN("fs/exfat", why);
+    KLOG_WARN("fs/exfat", "volume marked dirty (needs chkdsk/fsck)");
+    const u32 bps = BytesPerSector(v);
+    if (bps < 512u || bps > sizeof(g_write_scratch))
+        return;
+    if (drivers::storage::BlockDeviceRead(v.block_handle, kBootSectorLba, 1, g_write_scratch) != 0)
+        return;
+    if ((g_write_scratch[106] & 0x02u) != 0)
+        return;
+    g_write_scratch[106] = static_cast<u8>(g_write_scratch[106] | 0x02u);
+    if (drivers::storage::BlockDeviceWrite(v.block_handle, kBootSectorLba, 1, g_write_scratch) == 0)
+        (void)FlushOk(v);
+}
+
+// The flush that ends a completed operation: its failure leaves the
+// operation's durability unknown, so the volume is marked dirty.
+void TrailingFlush(const Volume& v)
+{
+    if (!FlushOk(v))
+        MarkVolumeDirty(v, "flush after a completed operation failed");
+}
+
 bool FreeChain(const Volume& v, const BitmapInfo& bm, u32 first)
 {
     if (first < 2u)
@@ -1194,7 +1222,7 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
                 if (WriteFatEntry(v, last, kExfatEoc) && FlushOk(v))
                     rollback(0);
                 else
-                    KLOG_WARN("fs/exfat", "grow: link write failed; new clusters leaked");
+                    MarkVolumeDirty(v, "grow: link write failed; new clusters leaked");
                 return false;
             }
             // The caller's publishing write (size / first cluster) must
@@ -1203,7 +1231,7 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
             // alias), and the caller publishes nothing.
             if (!FlushOk(v))
             {
-                KLOG_WARN("fs/exfat", "grow: flush after the link failed; new clusters leaked");
+                MarkVolumeDirty(v, "grow: flush after the link failed; new clusters leaked");
                 return false;
             }
         }
@@ -1629,6 +1657,7 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
     DirSlotAddr run_slots[kMaxDirentSetSlots];
     u32 run = 0;
     bool seen_eod = false;
+    u32 owed_secondaries = 0; // secondaries still belonging to the last in-use primary
     u8 slot_buf[32];
     DirSlotAddr addr{};
     while (CursorReadSlot(&cur, &cache, slot_buf, &addr))
@@ -1643,7 +1672,29 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
             // terminator where readers stop.
             return false;
         }
-        const bool free_slot = (type == kDirEntryEndOfDir) || ((type & 0x80u) == 0);
+        // An in-use secondary (TypeCategory bit 0x40) is part of a set only
+        // while its primary's SecondaryCount lasts; past that it is an orphan
+        // (a torn create left it behind an unused primary) and its slot is
+        // reclaimed. File and benign primaries carry SecondaryCount at byte
+        // 1; critical non-File primaries (bitmap, up-case, label) have none.
+        const bool in_use = (type & 0x80u) != 0;
+        bool free_slot = !in_use;
+        if (!in_use)
+        {
+            owed_secondaries = 0;
+        }
+        else if ((type & 0x40u) == 0)
+        {
+            owed_secondaries = (type == kDirEntryFile || (type & 0x20u) != 0) ? slot_buf[1] : 0u;
+        }
+        else if (owed_secondaries != 0)
+        {
+            --owed_secondaries;
+        }
+        else
+        {
+            free_slot = true; // orphan secondary
+        }
         if (free_slot)
         {
             run_slots[run++] = addr;
@@ -1720,7 +1771,7 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
             // new clusters. Issued: it may say otherwise - leak everything.
             if (patch_issued)
             {
-                KLOG_WARN("fs/exfat", "dir growth: stream entry write failed; new clusters leaked");
+                MarkVolumeDirty(v, "dir growth: stream entry write failed; new clusters leaked");
                 return false;
             }
             (void)FreeChain(v, bm, first_new);
@@ -1762,7 +1813,7 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
                 if (!patch_issued && WriteFatEntry(v, link_tail, kExfatEoc) && FlushOk(v))
                     (void)FreeChain(v, bm, first_new);
                 else
-                    KLOG_WARN("fs/exfat", "dir growth: stream entry write failed; new clusters leaked");
+                    MarkVolumeDirty(v, "dir growth: stream entry write failed; new clusters leaked");
                 return false;
             }
             dir->spec.data_length = new_dir_size;
@@ -1815,6 +1866,32 @@ bool PlantDirentSet(const Volume& v, const DirSlotAddr* slots, u32 total_slots, 
     const u32 name_entries = (name_units + 14u) / 15u;
     const u32 secondary = 1u + name_entries;
 
+    // Slots of the set that hold the end-of-directory marker (0x00) become
+    // unused-but-not-EOD entries (0x05, a deleted File entry) FIRST, durably:
+    // otherwise any real entry reaching the media while an earlier slot still
+    // said EOD would leave an in-use entry behind the terminator, which
+    // FindFreeSlotsInDir refuses (every later create in the directory would
+    // fail). One sector: later writes to it carry the stamps (sector
+    // atomicity orders them). Several sectors: a flush (and another before
+    // the primary, below).
+    if (!ReadDirentSlots(v, slots, g_set_scratch, total_slots))
+        return false;
+    bool stamped = false;
+    bool one_sector = true;
+    for (u32 i = 0; i < total_slots; ++i)
+    {
+        one_sector = one_sector && slots[i].lba == slots[0].lba;
+        u8* e = g_set_scratch + static_cast<u64>(i) * 32u;
+        if (e[0] == kDirEntryEndOfDir)
+        {
+            ByteZero(e, 32u);
+            e[0] = kDirEntryFile & 0x7Fu;
+            stamped = true;
+        }
+    }
+    if (stamped && (!WriteDirentSlots(v, slots, g_set_scratch, total_slots) || (!one_sector && !FlushOk(v))))
+        return false;
+
     ByteZero(g_set_scratch, static_cast<u64>(total_slots) * 32u);
 
     // File entry (0x85).
@@ -1849,30 +1926,12 @@ bool PlantDirentSet(const Volume& v, const DirSlotAddr* slots, u32 total_slots, 
 
     // SetChecksum last (over the finished set, skipping File[2..3]).
     StoreLe16(g_set_scratch + 0x02, ExfatComputeSetChecksum(g_set_scratch, total_slots));
-    // A set planted at the end-of-directory marker: slot 0 holds EOD (0x00).
-    // If the secondaries reached the media while slot 0 still said EOD, the
-    // directory would carry in-use entries behind its terminator, which
-    // FindFreeSlotsInDir refuses (every later create in it would fail). So
-    // slot 0 first becomes an unused-but-not-EOD entry (0x05, a deleted File
-    // entry) - ordered before the secondaries by sector atomicity when the
-    // whole set shares one sector, else by a flush.
-    u8 slot0[32];
-    if (!ReadDirentSlots(v, slots, slot0, 1u))
-        return false;
-    if (slot0[0] == kDirEntryEndOfDir)
-    {
-        bool one_sector = true;
-        for (u32 i = 1; i < total_slots; ++i)
-            one_sector = one_sector && slots[i].lba == slots[0].lba;
-        u8 stamp[32] = {};
-        stamp[0] = kDirEntryFile & 0x7Fu;
-        if (!WriteDirentSlots(v, slots, stamp, 1u) || (!one_sector && !FlushOk(v)))
-            return false;
-    }
     // Write secondary slots (1..total_slots-1) BEFORE committing primary slot 0
     // (0x85 File entry) so a mid-write I/O failure never leaves a live partial
     // or dangling dirent visible to readers.
-    if (!WriteDirentSlots(v, slots + 1u, g_set_scratch + 32u, total_slots - 1u))
+    // The primary makes the set live: on several sectors, every secondary
+    // must be durable before it (one sector: the primary's write carries them).
+    if (!WriteDirentSlots(v, slots + 1u, g_set_scratch + 32u, total_slots - 1u) || (!one_sector && !FlushOk(v)))
         return false;
     if (primary_issued != nullptr)
         *primary_issued = true;
@@ -1952,7 +2011,7 @@ i64 CreateFileInDir(Volume* v, DirTarget* parent, const char* name, const void* 
         // A failed primary write may still reach the media: then the set may
         // name the chain - leak it rather than free it under a live record.
         if (first_cluster >= 2u && primary_issued)
-            KLOG_WARN("fs/exfat", "create: dirent write failed; clusters leaked");
+            MarkVolumeDirty(*v, "create: dirent write failed; clusters leaked");
         else if (first_cluster >= 2u)
             (void)FreeChain(*v, bm, first_cluster);
         if (grew && (parent->is_root || parent->parent_is_root))
@@ -1960,7 +2019,7 @@ i64 CreateFileInDir(Volume* v, DirTarget* parent, const char* name, const void* 
         return -1;
     }
 
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    TrailingFlush(*v);
     if (parent->is_root || (grew && parent->parent_is_root))
         RefreshRootSnapshot(*v);
     return static_cast<i64>(len);
@@ -1978,7 +2037,7 @@ void UndoUnpublishedGrowth(const Volume& v, const BitmapInfo& bm, u32 last, u32 
         if (last == 0 || (WriteFatEntry(v, last, kExfatEoc) && FlushOk(v)))
             (void)FreeChain(v, bm, first_added);
         else
-            KLOG_WARN("fs/exfat", "growth undo: chain cut failed; new clusters leaked");
+            MarkVolumeDirty(v, "growth undo: chain cut failed; new clusters leaked");
     }
     if (materialized_clusters != 0)
         ClearFatRange(v, materialized_first, materialized_clusters);
@@ -1995,7 +2054,7 @@ bool PublishGrowth(Volume* v, const BitmapInfo& bm, const SlotLoc& loc, bool par
     if (data_ok && FlushOk(*v) && PatchStreamSize(*v, loc, first, new_size, &patch_issued))
         return true;
     if (patch_issued)
-        KLOG_WARN("fs/exfat", "growth: stream entry write failed; new clusters leaked");
+        MarkVolumeDirty(*v, "growth: stream entry write failed; new clusters leaked");
     else
         UndoUnpublishedGrowth(*v, bm, last, first_added, loc.first_cluster, materialized_clusters);
     if (parent_is_root)
@@ -2075,7 +2134,7 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
     if (!PublishGrowth(v, bm, loc, parent_is_root, data_ok, first, new_size, last, first_added,
                        materialized ? materialized_clusters : 0u))
         return -1;
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    TrailingFlush(*v);
     if (parent_is_root)
         RefreshRootSnapshot(*v);
     return static_cast<i64>(len);
@@ -2163,7 +2222,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         if (!PublishGrowth(v, bm, loc, parent_is_root, zero_ok, first, new_size, last, first_added,
                            materialized ? materialized_clusters : 0u))
             return -1;
-        (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+        TrailingFlush(*v);
         if (parent_is_root)
             RefreshRootSnapshot(*v);
         return static_cast<i64>(new_size);
@@ -2223,7 +2282,7 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
     // From here on a failed flush only leaks: stop before any release.
     if (!FlushOk(*v))
     {
-        KLOG_WARN("fs/exfat", "truncate: flush failed after the size update; tail clusters leaked");
+        MarkVolumeDirty(*v, "truncate: flush failed after the size update; tail clusters leaked");
     }
     else if (keep_clusters == 0)
     {
@@ -2239,10 +2298,10 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             if (FlushOk(*v))
                 (void)FreeChain(*v, bm, tail); // failure = leak only
             else
-                KLOG_WARN("fs/exfat", "truncate: flush failed after the chain cut; tail clusters leaked");
+                MarkVolumeDirty(*v, "truncate: flush failed after the chain cut; tail clusters leaked");
         }
     }
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    TrailingFlush(*v);
     if (parent_is_root)
         RefreshRootSnapshot(*v);
     return static_cast<i64>(new_size);
@@ -2815,7 +2874,7 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
             }
         }
     }
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    TrailingFlush(*v);
     return static_cast<i64>(written);
 }
 
@@ -2926,7 +2985,7 @@ bool ExfatMkdir(Volume* v, const char* rel_path)
                         &primary_issued))
     {
         if (primary_issued)
-            KLOG_WARN("fs/exfat", "mkdir: dirent write failed; cluster leaked");
+            MarkVolumeDirty(*v, "mkdir: dirent write failed; cluster leaked");
         else
             (void)FreeChain(*v, bm, dir_cluster);
         if (grew && (parent.is_root || parent.parent_is_root))
@@ -2934,7 +2993,7 @@ bool ExfatMkdir(Volume* v, const char* rel_path)
         return false;
     }
 
-    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    TrailingFlush(*v);
     if (parent.is_root || (grew && parent.parent_is_root))
         RefreshRootSnapshot(*v);
     return true;

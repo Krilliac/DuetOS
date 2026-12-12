@@ -38,7 +38,9 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster);
 // from a published structure (record, size, FAT link): a failed write may
 // still reach the media (a timeout), so the chain is leaked, never freed.
 // FreeClusterChain is for clusters no issued write ever referenced.
-void Fat32LeakUnpublished(u32 first_cluster, const char* why);
+// Also keeps the volume dirty (no clean unmount) and fires the fsck probe:
+// leaked clusters are an inconsistency only an fsck reclaims.
+void Fat32LeakUnpublished(const Volume& v, u32 first_cluster, const char* why);
 
 // Durable ordering (wiki/filesystem/FAT32.md "Crash consistency"). A write
 // cache may persist any subset of the writes issued between two flushes, so
@@ -69,12 +71,15 @@ bool Fat32ChainShared(const Volume& v, u32 first_cluster);
 // Mount-time duplicate-chain reconciliation (Fat32Probe, writable volume
 // whose clean bit is clear; mount + slot guard held). Retires the second
 // record of an exact torn-rename twin pair (equal first cluster, size and
-// attributes) without freeing; records every other shared chain in the
-// volume's shared table (or inhibits frees) and WARNs "needs fsck".
+// attributes, distinct records) without freeing; records every other shared
+// chain in the volume's shared table (or inhibits frees) and WARNs "needs
+// fsck". Bounded by a per-mount I/O budget; an incomplete scan inhibits
+// frees for the mount. It repairs torn renames only and never certifies the
+// volume: a volume found dirty stays dirty until an fsck clears the bit.
 void Fat32ReconcileSharedChains(const Volume& v);
-// Unmount: set the FAT[1] clean bit iff this mount dirtied the volume, the
-// shared table is empty and frees were never inhibited (called from
-// Fat32TrackResetVolume with unmount = true).
+// Unmount: set the FAT[1] clean bit iff this mount found the volume clean,
+// dirtied it, leaked nothing, the shared table is empty and frees were never
+// inhibited (called from Fat32TrackResetVolume with unmount = true).
 void Fat32MarkCleanAtUnmount(const Volume& v);
 // Mount / unmount: forget the per-volume durability state (frees-inhibited,
 // dirty-marked, shared table). Called from Fat32TrackResetVolume.
@@ -87,7 +92,9 @@ bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off);
 // the 32-byte offset inside that sector, the raw 32-byte record,
 // and a decoded DirEntry. Returning false stops the walk.
 using OnDiskSfnVisitor = bool (*)(u64 sector_lba, u32 off_in_sec, const u8* raw, const DirEntry& e, void* ctx);
-bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, void* ctx);
+// `io_count` (optional) is incremented once per directory sector read and
+// once per FAT hop, so a caller can bound the I/O a walk may cost.
+bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, void* ctx, u64* io_count = nullptr);
 
 // Look up an entry by name inside `dir_cluster`'s chain (LFN-aware
 // via WalkDirChain). Returns by value — `out` is caller storage.

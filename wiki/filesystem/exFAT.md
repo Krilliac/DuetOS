@@ -118,14 +118,21 @@ with the allocation bitmap as the authority for "free":
 - **Append / truncate-grow**: the appended bytes (or the zeroed slack of the
   old last cluster) are written and flushed BEFORE the Stream Extension
   publishes the new size, so a crash never shows stale bytes past the old end.
-- **Dirent set at the end-of-directory marker**: the primary slot first
-  becomes an unused File entry (0x05) - ordered before the secondaries by
-  sector atomicity, or a flush when the set spans sectors - so in-use
-  secondaries never sit behind a 0x00 terminator (which `FindFreeSlotsInDir`
-  refuses, blocking every later create in that directory).
+- **Dirent set planting**: every slot of the set that holds the
+  end-of-directory marker first becomes an unused File entry (0x05), so an
+  in-use entry never sits behind a 0x00 terminator (which
+  `FindFreeSlotsInDir` refuses, blocking every later create in that
+  directory). A set within one sector is ordered by sector atomicity; a set
+  spanning sectors gets a flush after the stamps and another after the
+  secondaries, so the primary (which makes the set live) never lands before
+  them. In-use secondaries past their primary's SecondaryCount (orphans of a
+  torn create) are reclaimed as free slots.
 - **Rollback after a failed publishing write** (primary dirent slot, Stream
   Extension): the write may still have reached the media, so the clusters are
-  leaked (WARN), never freed.
+  leaked, never freed. Every leak, and every failed flush after a completed
+  operation, sets the boot sector's VolumeFlags.VolumeDirty bit (offset 106,
+  bit 1; outside the boot checksum) so Windows / fsck.exfat check the volume;
+  DuetOS never clears it.
 - **Shrink** (`TruncateLoc`): (flush if materialized) -> W Stream Extension
   -> flush -> W FAT[last kept] = EOC -> flush -> free the tail (FAT + bitmap)
   -> flush. A failed flush stops before any release (the tail leaks, WARN).
