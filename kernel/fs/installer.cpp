@@ -30,6 +30,7 @@
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/system_reserved.h"
+#include "fs/system_volume.h"
 #include "log/klog.h"
 #include "util/random.h"
 
@@ -431,18 +432,12 @@ bool DuetFsProbeConfirms(const duetfs::Device* dev)
 
 const fat32::Volume* FindBootSlotVolume()
 {
-    namespace bs = fs::boot_slot;
-    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
-    {
-        const fat32::Volume* v = fat32::Fat32Volume(i);
-        fat32::DirEntry entry;
-        if (v != nullptr && !v->read_only && fat32::Fat32LookupPath(v, bs::kSlotStateFilePath, &entry))
-            return v;
-    }
-    // A volume without the record can still take one if it has the ESP
-    // layout. A dev boot's scratch volume has no /boot: nothing can persist.
-    const fat32::Volume* v0 = fat32::Fat32Volume(0);
-    return (v0 != nullptr && !v0->read_only && HasBootLayout(v0)) ? v0 : nullptr;
+    // The ESP the system-volume selection latched from the install record
+    // (fs/system_volume.h), so the boot-slot writers and the reserved-path
+    // gate agree on one ESP. nullptr when none was selected: slot state then
+    // stays in RAM.
+    const fat32::Volume* esp = fat32::Fat32EspVolume();
+    return (esp != nullptr && !esp->read_only) ? esp : nullptr;
 }
 
 bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state)
@@ -520,6 +515,20 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
         if (cfg_len == 0 || !WriteFileReplacing(vol, bs::kGrubCfgPath, cfg, cfg_len))
         {
             core::Log(core::LogLevel::Warn, "fs/installer", "boot-slot persist: grub.cfg regenerate failed");
+            return false;
+        }
+        // GRUB's try counter mirrors the record on every persist: set to the
+        // budget on install, cleared on confirm / rollback, and re-synced to
+        // the record after each charge (which already folded GRUB's lower
+        // count in, so this never raises what GRUB left). Written after
+        // grub.cfg: a crash in between leaves the old block, which the
+        // generated script treats as "not 1..budget" -> active slot, or the
+        // record's pick when the old block has no counter.
+        u8 env[bs::kGrubEnvBytes];
+        if (bs::GrubEnvGenerate(state, env, sizeof(env)) != bs::kGrubEnvBytes ||
+            !WriteFileReplacing(vol, bs::kGrubEnvPath, env, sizeof(env)))
+        {
+            core::Log(core::LogLevel::Warn, "fs/installer", "boot-slot persist: grubenv write failed");
             return false;
         }
     }
@@ -784,6 +793,14 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     if (!StageBootArtifacts(esp_vol, artifacts, &stage_report))
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP boot-artifact staging failed");
+        return Status::EspGrubCfgWriteFailed;
+    }
+    // Install records (SYSVOL.DAT) that let the next boot pick this install's
+    // system volume and ESP; without them every boot takes the legacy
+    // adoption path, so a failed write fails the install like the staging.
+    if (!fs::SystemVolumeRecordInstall(esp_vol, use_duetfs_system ? nullptr : fat32::Fat32Volume(sys_vol_idx)))
+    {
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: system-volume install record write failed");
         return Status::EspGrubCfgWriteFailed;
     }
 

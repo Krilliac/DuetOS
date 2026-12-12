@@ -702,6 +702,21 @@ UpdateStatus PublishBootSlotState(const fat32::Volume* esp_vol, const boot_slot:
     return UpdateStatus::Ok;
 }
 
+// GRUB's `duetos_tries` from /boot/grub/grubenv, or -1 when the ESP has no
+// readable environment block (a pre-grubenv install, or no /boot/grub).
+i32 LoadGrubEnvTries(const fat32::Volume* esp_vol)
+{
+    fat32::DirEntry entry{};
+    if (esp_vol == nullptr || !fat32::Fat32LookupPath(esp_vol, boot_slot::kGrubEnvPath, &entry) ||
+        (entry.attributes & 0x10u) != 0)
+        return -1;
+    u8 env[boot_slot::kGrubEnvBytes];
+    const i64 n = fat32::Fat32ReadFile(esp_vol, &entry, env, sizeof(env));
+    if (n <= 0)
+        return -1;
+    return boot_slot::GrubEnvLoaderTries(env, static_cast<u64>(n));
+}
+
 bool SameSlotRecord(const boot_slot::State& a, const boot_slot::State& b)
 {
     return a.active == b.active && a.pending == b.pending && a.last_healthy == b.last_healthy &&
@@ -719,7 +734,10 @@ UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Sl
     // reset installed_epoch (the anti-rollback floor) and drop `pending`.
     const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
     const boot_slot::Slot running = ResolveRunningSlot(cur, cmdline_slot);
-    const boot_slot::State next = boot_slot::BeginBootAttempt(cur, running);
+    // GRUB already spent a try from its grubenv mirror if it booted the
+    // pending entry (and for every earlier attempt that died before storage
+    // mounted); fold that in with min() instead of charging twice.
+    const boot_slot::State next = boot_slot::BeginBootAttemptWithLoaderTries(cur, running, LoadGrubEnvTries(esp_vol));
     // Rewrite when the record changed, or when grub.cfg disagrees with it:
     // a crash between the state-file commit and the grub.cfg regenerate
     // leaves the old `set default`, and an unchanged record would otherwise

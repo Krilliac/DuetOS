@@ -39,4 +39,10 @@ void StartHeartbeatThread();
 /// for tools/test/bootslot-early-charge-smoke.sh). Boot thread only.
 void BootSlotChargeEarly();
 
+/// Test hook for tools/test/bootslot-grubenv-smoke.sh: cmdline
+/// `bootslot_crash=before_storage` panics here, before the FAT32 probe, so
+/// the kernel cannot charge the attempt and only GRUB's grubenv counter
+/// sees it. No-op otherwise. Boot thread only.
+void BootSlotCrashHookBeforeStorage();
+
 } // namespace duetos::core

@@ -5935,6 +5935,8 @@ target_sources(test_w2k_registry_hive_atomic PRIVATE "${CMAKE_SOURCE_DIR}/../../
 add_host_test(w2k_installer_duetfs_probe)
 target_compile_definitions(test_w2k_installer_duetfs_probe PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "bool DuetFsProbeConfirms" w2k_duetfs_probe_confirms)
+# w2k: FindBootSlotVolume follows fat32::Fat32EspVolume (w2r slice 2).
+host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "const fat32::Volume* FindBootSlotVolume" w2k_find_boot_slot_volume)
 # w2k (review): heartbeat persist retries re-persist the charged record.
 host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "::duetos::fs::updater::UpdateStatus BootSlotTransition" w2k_boot_slot_transition)
 

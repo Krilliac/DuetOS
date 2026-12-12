@@ -44,6 +44,7 @@ atomically.
 /boot/duetos-kernel-b.elf       kernel image, slot B
 /boot/duetos-slot.cfg           slot-state file (≤ 256 bytes, UTF-8, LF)
 /boot/grub/grub.cfg             two menuentries, default per state file
+/boot/grub/grubenv              GRUB env block (1024 B): pending try counter
 ```
 
 The state file is plain text so any tool — including the firmware
@@ -131,16 +132,21 @@ Two calls in `kernel/fs/updater.cpp` run every boot, both through
    heartbeat only finishes a charge the boot thread could not complete:
    a busy volume, or a persist failure, which it retries by
    re-persisting the charged record and never by charging again. Boot
-   before storage is not covered: PCI, GPU, USB, audio and the storage
-   drivers themselves run before the probe. A GRUB-side `grubenv`
-   counter would close that gap; it is not built yet (see the `// GAP:`
-   in `boot_slot.cpp`). The step loads `/boot/duetos-slot.cfg`, resolves
-   the running slot and applies `BeginBootAttempt`:
+   before storage (PCI, GPU, USB, audio, the storage drivers themselves)
+   is counted by GRUB instead; see "GRUB-side try counter" below. The
+   step loads `/boot/duetos-slot.cfg`, resolves the running slot and
+   applies `BeginBootAttemptWithLoaderTries`, which is
+   `BeginBootAttempt`:
    - booted `pending` with tries left: `tries_remaining - 1`;
    - booted the other slot while an install is pending (GRUB fallback
      after a load failure, a spent budget, or a manual pick):
      `Rollback` when tries <= 1, else `tries_remaining - 1`;
-   - otherwise unchanged.
+   - otherwise unchanged;
+
+   followed by a fold of GRUB's `duetos_tries` from
+   `/boot/grub/grubenv`: the tries become min(that result, GRUB's
+   count). A GRUB count of 0 seen by a kernel running the other known
+   slot rolls the install back.
    The record is persisted when it changed, or when
    `/boot/grub/grub.cfg` differs from what the record generates
    (`installer::BootSlotGrubCfgCurrent`). The second case covers a crash
@@ -151,6 +157,45 @@ Two calls in `kernel/fs/updater.cpp` run every boot, both through
    `MarkHealthy(record, running)`: a healthy pending boot is promoted
    with its `pending_epoch` and a full budget; a steady-state boot
    refreshes `last_healthy`. Always persisted.
+
+**GRUB-side try counter.** The kernel can only charge once the ESP is
+mounted, so GRUB counts attempts too, in `/boot/grub/grubenv` (the
+1024-byte GRUB environment block, `duetos_tries=N`). While an install is
+pending with tries left, the generated `grub.cfg`:
+
+- runs `load_env -f /boot/grub/grubenv duetos_tries` at the top level
+  and boots the active slot unless the value is 1..budget (budget =
+  `min(tries_remaining, kGrubEnvTriesMax)`, 3); an empty value (no or
+  unreadable grubenv, e.g. an install from before the counter) keeps the
+  record's pick and leaves the kernel's charge as the only counter;
+- in the pending entry only, after setting the ESP root and before
+  `multiboot2`, decrements the value with one `if` per step (GRUB script
+  has no arithmetic; ascending order so exactly one fires) and
+  `save_env`s it.
+
+**One source of truth.** The record stays authoritative. grubenv is a
+mirror: `installer::PersistSlotStateWithRoot` rewrites it, after
+`grub.cfg` and under the same `SystemFileWriteScope`, on every
+slot-state persist: set to the budget on install, cleared on confirm or
+rollback, and re-synced after each charge. GRUB may only lower it
+between persists, and the charge folds that lower count back in with
+min(), so a boot both counters saw is charged once and a pre-storage
+death GRUB counted shows up in the record at the next boot that reaches
+storage. grubenv is rewritten by GRUB, so it cannot carry the kernel MAC
+that `grub.cfg` is due to get: its only authority is the try budget. It
+only picks between the two slots the record names, and the fold only
+lowers, so a forged value can end an install early but never select a
+slot outside the record or extend its budget.
+
+GRUB's `save_env` works only on a plain disk (no LVM/RAID), a
+non-checksumming filesystem and firmware (BIOS/EFI) disk access, and
+rewrites the existing file in place without resizing it (GRUB manual,
+"Environment block"; `grub-core/commands/loadenv.c`). The DuetOS ESP is
+plain-GPT FAT; GRUB accepts several disjoint extents, so the file does
+not need to be contiguous. The installed ESP currently carries the
+experimental DuetOS `BOOTX64.EFI`, not GRUB, so the counter takes effect
+where GRUB boots the ESP. Runtime proof with the real GRUB:
+`tools/test/bootslot-grubenv-smoke.sh`.
 
 **Running slot.** The running slot is the cmdline `slot=`, accepted only
 when it names the record's `active` or `pending` slot. Otherwise it is
@@ -201,9 +246,14 @@ volume carries a `/boot/grub` directory, and flushes the volume.
 Its callers: the installer at install time, the updater (including
 the heartbeat's boot-path accounting), and the `bootslot` shell
 subcommands.
-`installer::FindBootSlotVolume()` picks the volume that already
-holds the state file (the ESP), falling back to volume 0 only when
-it has a `/boot` directory. Otherwise it returns `nullptr`, and
+`installer::FindBootSlotVolume()` returns the ESP the system-volume
+selection latched from the install record (`fat32::Fat32EspVolume()`,
+see [FAT32](FAT32.md) / `fs/system_volume.h`; a legacy install without
+records is adopted once), so the boot-slot writers and the
+system-reserved gate use the same ESP. The installer writes those
+records (`SystemVolumeRecordInstall`) right after staging the boot
+artifacts; a failed record write fails the install. With no selected,
+writable ESP it returns `nullptr` and slot state stays in RAM;
 `PersistSlotState` likewise skips a volume without `/boot` (INFO once,
 not a write-failure WARN).
 
@@ -233,7 +283,10 @@ menuentry "DuetOS (legacy single-kernel, system partition)" {  # entry 2
 `tries_remaining > 0` is in flight, otherwise `active`. The
 `slot=a` / `slot=b` cmdline arg tells the boot-path accounting
 which slot the kernel actually booted from, so only that slot is
-charged an attempt or promoted.
+charged an attempt or promoted. While an install is pending with tries
+left, the cfg also carries the grubenv try-counter script (top-level
+`load_env` + default override, and the decrement + `save_env` in the
+pending entry); see "GRUB-side try counter" above.
 
 ## Installer Integration
 
@@ -270,12 +323,11 @@ case to the self-test.
 
 ## Known Limits / GAPs
 
-- **Attempts are charged at heartbeat-thread start, not by GRUB.**
-  The cfg is a static artifact regenerated at persist time. A pending
-  kernel that hangs before the heartbeat thread starts (early boot,
-  before the scheduler and FAT32 are up) is not charged and needs a
-  manual menu pick of the other slot; charging earlier needs a call
-  right after the FAT32 probe in `kernel/core/boot_bringup.cpp`.
+- **The GRUB counter needs GRUB on the ESP.** The installer stages the
+  experimental DuetOS `BOOTX64.EFI`, so on an installed disk nothing
+  reads `grub.cfg` / `grubenv` yet; where GRUB boots the ESP, attempts
+  that die before storage mounts are counted by grubenv. Without a
+  usable grubenv only the kernel's post-mount charge counts.
 - **Root hints default to `(hd0,gpt1)` / `(hd0,gpt2)`.** `PersistSlotState`
   emits them with a `search --no-floppy --file` sentinel fallback
   (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a

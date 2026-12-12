@@ -2936,12 +2936,14 @@ void BootBringupDevices(bool force_net_smoke)
         SerialWrite("[boot] no-disk-write=1 active — skipping minidump::DiskPersistSelfTest\n");
     }
 
+    duetos::core::BootSlotCrashHookBeforeStorage(); // A/B test hook; no-op without the cmdline flag
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     duetos::fs::fat32::Fat32ProbeAllBlockDevices();
     // A/B: charge this boot's attempt now that the ESP is mounted, before
     // the rest of boot (security state, registry, desktop, heartbeat) can
-    // hang or panic a bad update. Earlier boot (PCI, GPU, USB, audio, the
-    // storage drivers themselves) is not covered; see BootSlotChargeEarly.
+    // hang or panic a bad update. A death earlier in boot (PCI, GPU, USB,
+    // audio, the storage drivers themselves) is counted by GRUB's grubenv
+    // counter instead, which this charge folds in; see BootSlotChargeEarly.
     duetos::core::BootSlotChargeEarly();
     // POSIX open-file semantics for rename / unlink (fat32.h tracking).
     duetos::fs::RegisterFat32IdentityProbes();

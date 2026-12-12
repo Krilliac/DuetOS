@@ -15,9 +15,9 @@ WHY
     could not complete (volume busy) or retries its persist; it never charges
     a second time.
 
-    Not covered (a GAP in kernel/fs/boot_slot.cpp): boot before storage is
-    mounted -- PCI, GPU, USB, audio and the storage drivers themselves. That
-    needs a GRUB-side counter (grubenv).
+    Boot before storage is mounted (PCI, GPU, USB, audio, the storage drivers
+    themselves) is counted by GRUB's grubenv counter instead, which this
+    charge folds in with min() (tools/test/test-bootslot-grubenv-contract.py).
 
 Runtime proof: tools/test/bootslot-early-charge-smoke.sh boots with
 `bootslot_crash=after_charge` and checks the try was persisted.

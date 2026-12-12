@@ -32,12 +32,14 @@
  *   - pending          — slot just installed; if it boots
  *                        healthy, becomes active.
  *   - tries_remaining  — boot attempts left for `pending`.
- *                        The running kernel charges one
- *                        attempt early in every boot
- *                        (`BeginBootAttempt`, persisted, which
- *                        regenerates grub.cfg); at 0 GRUB
- *                        stops selecting `pending` and the
- *                        next boot rolls back to
+ *                        GRUB spends one from its mirror in
+ *                        /boot/grub/grubenv before booting
+ *                        `pending`; the running kernel charges
+ *                        the record once storage mounts and
+ *                        folds GRUB's lower count back in
+ *                        (`BeginBootAttemptWithLoaderTries`).
+ *                        At 0 GRUB stops selecting `pending`
+ *                        and the next boot rolls back to
  *                        `last_healthy`.
  *   - last_healthy     — most recent slot that completed a
  *                        boot and called `BootSlotMarkHealthy`.
@@ -128,6 +130,17 @@ State Rollback(const State& cur);
 ///   - no pending install, or `running` invalid: unchanged.
 State BeginBootAttempt(const State& cur, Slot running);
 
+/// `BeginBootAttempt` with GRUB's own try counter folded in.
+/// `loader_tries` is `duetos_tries` from /boot/grub/grubenv (GRUB spends
+/// one in the pending entry before it boots it, so it also counts the
+/// attempts that died before storage mounted); negative = no usable
+/// grubenv. The record stays the authority: the result's tries are
+/// min(BeginBootAttempt's, loader_tries), so one attempt is never charged
+/// twice and the unauthenticated grubenv can only lower the budget. A
+/// loader count of 0 seen by a kernel running the other known slot rolls
+/// the install back (GRUB already stopped selecting it).
+State BeginBootAttemptWithLoaderTries(const State& cur, Slot running, i32 loader_tries);
+
 /// Boot-time self-test. Drives a Default → BeginInstall(B) →
 /// MarkHealthy(B) → BeginInstall(A) → Rollback → loops through
 /// Serialise/Parse round-trip. Panics on any invariant violation.
@@ -165,13 +178,28 @@ inline constexpr const char* kSlotStateFilePath = "/boot/duetos-slot.cfg";
 /// ESP-relative path of the generated GRUB configuration.
 inline constexpr const char* kGrubCfgPath = "/boot/grub/grub.cfg";
 
+/// ESP-relative path of the GRUB environment block that carries the
+/// loader-side try budget (`duetos_tries`) for a pending slot.
+inline constexpr const char* kGrubEnvPath = "/boot/grub/grubenv";
+
+/// A GRUB environment block is a fixed-size file: GRUB's save_env edits it
+/// in place and never changes its size; grub-editenv creates it at 1024 B.
+inline constexpr u64 kGrubEnvBytes = 1024;
+
+/// Largest loader-side budget the generated grub.cfg counts down from
+/// (GRUB script has no arithmetic, so each value is one `if`). Equal to the
+/// install default; a larger hand-edited record is clamped to it.
+inline constexpr u8 kGrubEnvTriesMax = 3;
+
 /// `GrubCfgGenerate` never needs more than this many bytes of
-/// output buffer (three static menuentries + header comments).
-inline constexpr u64 kGrubCfgCapacity = 1024;
+/// output buffer (three static menuentries, header comments and the
+/// grubenv try-budget script).
+inline constexpr u64 kGrubCfgCapacity = 2048;
 
 /// `GrubCfgGenerateWithRoot` never needs more than this many bytes of
-/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints).
-inline constexpr u64 kGrubCfgWithRootCapacity = 2048;
+/// output buffer (three menuentries with `search --no-floppy` + UUIDs/hints
+/// and the grubenv try-budget script).
+inline constexpr u64 kGrubCfgWithRootCapacity = 3072;
 
 /// Optional GRUB root-device / UUID search configuration for
 /// `GrubCfgGenerateWithRoot`. Eliminates the hardcoded `(hd0,gptN)`
@@ -211,6 +239,18 @@ u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap);
 /// or UUIDs fail-closed (returns 0). Passing `root_cfg == nullptr`
 /// produces the exact same output as `GrubCfgGenerate`.
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap);
+
+/// Generate /boot/grub/grubenv for `state`: exactly `kGrubEnvBytes` bytes
+/// in GRUB's environment-block format (the "# GRUB Environment Block"
+/// header line, `name=value` lines, '#' padding). While an install is
+/// pending it carries `duetos_tries=<min(tries_remaining,
+/// kGrubEnvTriesMax)>`; otherwise no variable (counter cleared). Returns
+/// `kGrubEnvBytes`, or 0 when `buf_cap` is too small.
+u64 GrubEnvGenerate(const State& state, u8* buf, u64 buf_cap);
+
+/// `duetos_tries` from a GRUB environment block (0..255), or -1 when the
+/// block has no valid header or no well-formed `duetos_tries` line.
+i32 GrubEnvLoaderTries(const u8* buf, u64 buf_len);
 
 // ---------------------------------------------------------------
 // Callback-based persistence. The state-file lives on the ESP

@@ -591,6 +591,12 @@ void BootSlotChargeEarly()
         Panic("kheartbeat", "bootslot_crash=after_charge: forced crash after the early boot-attempt charge");
 }
 
+void BootSlotCrashHookBeforeStorage()
+{
+    if (CmdlineMatches(FindBootCmdline(0), "bootslot_crash", "before_storage"))
+        Panic("kheartbeat", "bootslot_crash=before_storage: forced crash before storage mounts");
+}
+
 void StartHeartbeatThread()
 {
     static constinit bool s_started = false;

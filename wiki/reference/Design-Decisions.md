@@ -15858,37 +15858,57 @@ with per-session shell state, which would also make `$?` per session
 (today it is a relaxed atomic holding the most recent command's exit code
 on any task).
 
-### Boot slots: the attempt is charged right after storage mounts; no GRUB-side counter yet (w2k, 2026-12-12)
+### Boot slots: GRUB counts attempts in grubenv, the kernel charges right after storage mounts, the record wins (w2k, 2026-12-12)
 
-`BootBringupDevices` calls `core::BootSlotChargeEarly()`
-(`kernel/diag/heartbeat.cpp`) right after `Fat32ProbeAllBlockDevices`. That
-is the earliest point at which the ESP record can be read. The call runs
-before the security state, the registry, the desktop and the heartbeat
-thread, so a bad update that dies later in boot has already spent a try.
-The heartbeat only finishes a charge the boot thread could not complete:
-a busy volume, or a persist failure, which it retries by re-persisting the
-charged record.
+Two counters see a pending slot's boots.
+- GRUB keeps `duetos_tries` in `/boot/grub/grubenv`, a 1024-byte GRUB
+  environment block. The generated pending menuentry decrements it and
+  `save_env`s it before `multiboot2`. The top level boots the active slot
+  once the value is not 1..budget.
+- The kernel charges the record (`/boot/duetos-slot.cfg`) once storage
+  mounts. `BootBringupDevices` calls `core::BootSlotChargeEarly()` right
+  after `Fat32ProbeAllBlockDevices`, which runs before the security state,
+  the registry and the desktop. The heartbeat only finishes a charge the
+  boot thread could not complete (a busy volume, or a persist retry that
+  re-persists the charged record).
+
+The record is the single source of truth. grubenv is a mirror:
+`installer::PersistSlotStateWithRoot` rewrites it, under the same
+`SystemFileWriteScope`, on every persist. It is set to the budget on
+install, cleared on confirm or rollback, and re-synced after each charge.
+The charge folds GRUB's count in with min()
+(`BeginBootAttemptWithLoaderTries`). A boot both counters saw is therefore
+charged once, and deaths before storage mounts, which only GRUB counted,
+reach the record at the next boot that gets to storage. A GRUB count of 0
+seen by the other slot rolls the install back. grubenv cannot carry the
+kernel MAC planned for `grub.cfg`, because GRUB rewrites it. Its only
+authority is the try budget: it chooses only between the record's two
+slots, and the fold only lowers.
 
 Ruled out:
-- (A) Charging when the heartbeat starts, the earlier behaviour. Every
+- (A) Charging when the heartbeat starts, the original behaviour. Every
   failure before the end of boot looped forever.
-- (B) Moving storage init earlier. In `BootBringupDevices`, PCI, net, GPU,
-  USB and audio run before NVMe/AHCI. Reordering drivers to serve the boot
-  counter risks the ordering assumptions those drivers already make.
+- (B) Moving storage init earlier. PCI, net, GPU, USB and audio run before
+  NVMe/AHCI, and reordering drivers to serve the boot counter risks the
+  ordering assumptions those drivers already make.
+- (C) Making grubenv authoritative, or stopping the kernel's charge when
+  GRUB counted. Either one gives an unauthenticated, GRUB-written file
+  power over the budget. GRUB without a usable grubenv would also count
+  nothing.
+- (D) GRUB arithmetic. GRUB script has none, so the generator emits one
+  `if` per value and clamps the budget to `kGrubEnvTriesMax` (3, the
+  install default).
 
-Still uncovered: a kernel that dies before storage mounts. Closing that
-needs GRUB to count:
-- `/boot/grub/grubenv`, created by the installer;
-- `load_env` plus an if-chain decrement (GRUB script has no arithmetic)
-  plus `save_env` in the generated pending entry;
-- a kernel-side reset on install and confirm.
-
-It is a `// GAP:` in `kernel/fs/boot_slot.cpp`, not built here, because it
-needs installer and generator changes and a rule for reconciling two
-counters. Test: `tools/test/test-bootslot-early-charge-contract.py`
-(ordering). Runtime proof: `tools/test/bootslot-early-charge-smoke.sh`, a
-forced panic right after the charge that leaves `tries_remaining=2` on
-disk.
+Tests:
+- `tests/host/test_w2k_boot_slot_accounting.cpp`: runs the generated
+  `grub.cfg` through a GRUB-subset interpreter and checks the grubenv
+  bytes.
+- `tools/test/test-bootslot-grubenv-contract.py` and
+  `tools/test/test-bootslot-early-charge-contract.py`: the call order the
+  design depends on.
+- Runtime: `tools/test/bootslot-early-charge-smoke.sh` (a panic right after
+  the charge) and `tools/test/bootslot-grubenv-smoke.sh` (the real GRUB
+  falls back after three pre-storage panics).
 
 ### System-reserved gate: every writable volume, /EFI included, cached identity verdicts (w2r review fixes, 2026-12-12)
 

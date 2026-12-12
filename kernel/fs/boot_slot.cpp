@@ -139,6 +139,14 @@ u64 AppendU64(u8* buf, u64 cap, u64 pos, u64 v)
     return pos;
 }
 
+u64 AppendCh(u8* buf, u64 cap, u64 pos, char c)
+{
+    if (pos >= cap)
+        return cap;
+    buf[pos++] = static_cast<u8>(c);
+    return pos;
+}
+
 } // namespace
 
 State Default()
@@ -380,6 +388,25 @@ State BeginBootAttempt(const State& cur, Slot running)
     return next;
 }
 
+State BeginBootAttemptWithLoaderTries(const State& cur, Slot running, i32 loader_tries)
+{
+    State next = BeginBootAttempt(cur, running);
+    const bool has_pending = (cur.pending == Slot::kA || cur.pending == Slot::kB);
+    // Nothing to fold: no grubenv count, no install in flight, or the charge
+    // above already rolled it back. GRUB's count only ever lowers the
+    // record's (min), so this attempt is charged once whichever counter
+    // saw it, and pre-storage deaths GRUB counted become visible here.
+    if (loader_tries < 0 || !has_pending || next.pending != cur.pending)
+        return next;
+    if (static_cast<u32>(loader_tries) >= next.tries_remaining)
+        return next;
+    const bool running_other = (running == Slot::kA || running == Slot::kB) && running != cur.pending;
+    if (running_other && loader_tries == 0)
+        return Rollback(cur); // GRUB spent the pending budget and fell back
+    next.tries_remaining = static_cast<u8>(loader_tries);
+    return next;
+}
+
 namespace
 {
 // In-RAM current state. Default at boot; SetCurrentState replaces
@@ -438,16 +465,32 @@ char EntryIndexChar(Slot s)
 
 } // namespace
 
-// GAP: tries are charged only by the kernel, once storage is mounted
-// (BootSlotChargeEarly), so a pending kernel that dies earlier (PCI, GPU, USB,
-// audio, storage-driver init) never spends a try and GRUB keeps selecting it
-// -- revisit with a GRUB-side counter: the installer creates a 1 KiB
-// /boot/grub/grubenv, this generator emits `load_env duetos_tries`, an
-// if-chain decrement (3->2->1->0; GRUB script has no arithmetic) plus
-// `save_env duetos_tries` in the pending entry, and `set default` to the active
-// slot at 0; the kernel then stops charging (GRUB already did) and resets
-// duetos_tries when it installs or confirms. Needs grubenv creation in the
-// installer and a reconcile rule for the two counters.
+// Loader-side try budget. The kernel can only charge an attempt once storage
+// mounts, so a pending kernel that dies earlier (PCI, GPU, USB, storage init)
+// would never spend one; GRUB therefore counts attempts itself in
+// /boot/grub/grubenv (`duetos_tries`): the pending entry decrements it and
+// `save_env`s it BEFORE `multiboot2`, and the top level boots the active slot
+// once it reads anything but 1..budget. Empty (no or unreadable grubenv)
+// keeps the record's choice, with the kernel's charge as the only counter.
+//
+// grubenv is rewritten by GRUB, so it carries no kernel MAC: its only
+// authority is the try budget. It is consulted only to pick between the two
+// slots the record names (pending vs active) and the kernel folds it in with
+// min() (BeginBootAttemptWithLoaderTries), so a forged value can at most
+// end an install early; it can never select a slot outside the record.
+//
+// save_env constraints. GRUB manual, "Environment block": the block is only
+// writable "on a plain disk (no LVM or RAID), using a non-checksumming
+// filesystem (no ZFS), and using BIOS or EFI functions (no ATA, USB or
+// IEEE1275)". grub-core/commands/loadenv.c (GRUB 2.12, the loadenv.mod
+// error strings checked on the dev host) rewrites the file in place through
+// the disk extents it was read from and never resizes it: it refuses a
+// non-disk device ("disk device required"), overlapping extents ("malformed
+// file") and extents that do not cover the whole file ("sparse file not
+// allowed"); several disjoint extents are accepted, so a fragmented file is
+// still writable. The DuetOS ESP is plain-GPT FAT read through the
+// firmware's block I/O, and the installer always writes the block at
+// exactly kGrubEnvBytes (at most two 512 B clusters).
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap)
 {
     if (buf == nullptr || buf_cap < 512)
@@ -548,6 +591,32 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
         buf[pos++] = static_cast<u8>(EntryIndexChar(second));
     pos = AppendStr(buf, buf_cap, pos, " 2\"\n");
 
+    // Pending install with budget left: let GRUB's own counter overrule the
+    // record's pick. Only values 1..budget keep the pending slot; 0, garbage
+    // or a value above the budget fall back to the active slot.
+    const bool loader_counts = (first != state.active);
+    const u8 loader_budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
+    if (loader_counts)
+    {
+        pos = AppendStr(buf, buf_cap, pos, "load_env -f ");
+        pos = AppendStr(buf, buf_cap, pos, kGrubEnvPath);
+        pos = AppendStr(buf, buf_cap, pos,
+                        " duetos_tries\n"
+                        "if [ -n \"${duetos_tries}\" ]; then\n"
+                        "    set default=");
+        pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(state.active));
+        pos = AppendStr(buf, buf_cap, pos, "\n");
+        for (u8 t = 1; t <= loader_budget; ++t)
+        {
+            pos = AppendStr(buf, buf_cap, pos, "    if [ \"${duetos_tries}\" = \"");
+            pos = AppendU64(buf, buf_cap, pos, t);
+            pos = AppendStr(buf, buf_cap, pos, "\" ]; then set default=");
+            pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(first));
+            pos = AppendStr(buf, buf_cap, pos, "; fi\n");
+        }
+        pos = AppendStr(buf, buf_cap, pos, "fi\n");
+    }
+
     const Slot order[2] = {Slot::kA, Slot::kB};
     for (u32 i = 0; i < 2; ++i)
     {
@@ -559,6 +628,22 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
                         "    insmod part_gpt\n"
                         "    insmod fat\n");
         pos = append_root_clause(pos, esp_hint, esp_uuid, kSlotStateFilePath);
+        if (loader_counts && s == first)
+        {
+            // Spend one loader try (on the ESP root just set) before the
+            // kernel can die. Ascending order: each `if` sees the value
+            // the previous one left, so exactly one decrement fires.
+            for (u8 t = 1; t <= loader_budget; ++t)
+            {
+                pos = AppendStr(buf, buf_cap, pos, "    if [ \"${duetos_tries}\" = \"");
+                pos = AppendU64(buf, buf_cap, pos, t);
+                pos = AppendStr(buf, buf_cap, pos, "\" ]; then set duetos_tries=");
+                pos = AppendU64(buf, buf_cap, pos, static_cast<u64>(t - 1u));
+                pos = AppendStr(buf, buf_cap, pos, "; save_env -f ");
+                pos = AppendStr(buf, buf_cap, pos, kGrubEnvPath);
+                pos = AppendStr(buf, buf_cap, pos, " duetos_tries; fi\n");
+            }
+        }
         pos = AppendStr(buf, buf_cap, pos, "    multiboot2 ");
         pos = AppendStr(buf, buf_cap, pos, SlotKernelPath(s));
         pos = AppendStr(buf, buf_cap, pos, " slot=");
@@ -584,6 +669,68 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
 u64 GrubCfgGenerate(const State& state, u8* buf, u64 buf_cap)
 {
     return GrubCfgGenerateWithRoot(state, nullptr, buf, buf_cap);
+}
+
+namespace
+{
+// GRUB's environment-block signature (grub-core/lib/envblk.c,
+// GRUB_ENVBLK_SIGNATURE); the rest of the block is `name=value\n` lines and
+// '#' padding up to the fixed file size.
+constexpr char kGrubEnvSignature[] = "# GRUB Environment Block\n";
+constexpr char kGrubEnvTriesKey[] = "duetos_tries=";
+
+// GRUB variable names and the signature are case-sensitive (unlike the
+// slot-state keys IEqRange matches).
+bool BytesEqual(const char* a, const u8* b, u64 len)
+{
+    for (u64 i = 0; i < len; ++i)
+    {
+        if (static_cast<u8>(a[i]) != b[i])
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+u64 GrubEnvGenerate(const State& state, u8* buf, u64 buf_cap)
+{
+    if (buf == nullptr || buf_cap < kGrubEnvBytes)
+        return 0;
+    u64 pos = AppendStr(buf, kGrubEnvBytes, 0, kGrubEnvSignature);
+    if (state.pending == Slot::kA || state.pending == Slot::kB)
+    {
+        const u8 budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
+        pos = AppendStr(buf, kGrubEnvBytes, pos, kGrubEnvTriesKey);
+        pos = AppendU64(buf, kGrubEnvBytes, pos, budget);
+        pos = AppendCh(buf, kGrubEnvBytes, pos, '\n');
+    }
+    while (pos < kGrubEnvBytes)
+        buf[pos++] = '#';
+    return kGrubEnvBytes;
+}
+
+i32 GrubEnvLoaderTries(const u8* buf, u64 buf_len)
+{
+    constexpr u64 kSigLen = sizeof(kGrubEnvSignature) - 1;
+    constexpr u64 kKeyLen = sizeof(kGrubEnvTriesKey) - 1;
+    if (buf == nullptr || buf_len < kSigLen || !BytesEqual(kGrubEnvSignature, buf, kSigLen))
+        return -1;
+    u64 p = kSigLen;
+    while (p < buf_len)
+    {
+        u64 line_end = p;
+        while (line_end < buf_len && buf[line_end] != '\n')
+            ++line_end;
+        if (line_end - p > kKeyLen && BytesEqual(kGrubEnvTriesKey, buf + p, kKeyLen))
+        {
+            u64 v = 0;
+            if (line_end < buf_len && ParseUint(buf + p + kKeyLen, line_end - p - kKeyLen, &v) && v <= 255)
+                return static_cast<i32>(v);
+            return -1;
+        }
+        p = line_end + 1;
+    }
+    return -1;
 }
 
 bool LoadVia(LoadFn fn, void* ctx, State* out)

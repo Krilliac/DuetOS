@@ -212,11 +212,11 @@ void InstallerSelfTest();
 // and the `bootslot` shell commands.
 // ---------------------------------------------------------------
 
-/// Locate the FAT32 volume that carries the boot-slot state file
-/// (the ESP the installer laid down). Falls back to volume 0 when no
-/// registered volume has the file yet but volume 0 has the ESP /boot
-/// layout. Returns nullptr when no volume can hold the record (a dev
-/// boot's scratch volume has no /boot; boot-slot state stays in RAM).
+/// The FAT32 volume that carries the boot-slot state file: the ESP the
+/// system-volume selection latched from the install record
+/// (`fat32::Fat32EspVolume()`, fs/system_volume.h), so the boot-slot
+/// writers and the system-reserved gate agree on one ESP. Returns nullptr
+/// when no writable ESP was selected (boot-slot state stays in RAM).
 const fat32::Volume* FindBootSlotVolume();
 
 /// True when `/boot/grub/grub.cfg` on `vol` is exactly what
@@ -333,8 +333,10 @@ inline StageReplaceResult StageFirstAtomicReplace(const StageReplaceOps& ops, vo
 /// `.tmp`, verify read-back + size, flush, promote into place, clean up
 /// staging), then regenerate `/boot/grub/grub.cfg` from the same state
 /// — when the volume has a `/boot/grub` directory (i.e. it is an ESP) —
-/// so GRUB's `set default` always tracks the state machine. Flushes the
-/// volume on success. Returns false on any write failure.
+/// so GRUB's `set default` always tracks the state machine, then rewrites
+/// the 1024-byte `/boot/grub/grubenv` try-counter mirror
+/// (`boot_slot::GrubEnvGenerate`). Flushes the volume on success. Returns
+/// false on any write failure.
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state);
 
 /// Like `PersistSlotState`, regenerating `/boot/grub/grub.cfg` with the

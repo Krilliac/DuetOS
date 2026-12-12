@@ -18,6 +18,14 @@
 // flush failed) must be retried by re-persisting the charged record, not by
 // re-running the attempt (which reloads the record and charges again).
 // BootSlotTransition is extracted from kernel/diag/heartbeat.cpp.
+//
+// grubenv (round 6): GRUB spends a try from /boot/grub/grubenv before it
+// boots the pending entry, so a pending kernel that dies before storage
+// mounts still runs out. The generated grub.cfg is executed by a small
+// interpreter for exactly the GRUB script subset the generator emits (set,
+// load_env, save_env, `[ -n ]` / `[ = ]` ifs, multiboot2), and grubenv is
+// checked byte for byte (grub-editenv 2.12 lists and rewrites the same
+// block). tools/test/bootslot-grubenv-smoke.sh runs the real GRUB.
 
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
@@ -27,11 +35,15 @@
 #include "host_test_helper.h"
 #include "log/klog.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
+using duetos::i32;
 using duetos::i64;
 using duetos::u32;
 using duetos::u64;
@@ -130,7 +142,11 @@ bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
     }
     u8 cfg[boot_slot::kGrubCfgCapacity];
     const u64 n = boot_slot::GrubCfgGenerate(state, cfg, sizeof(cfg));
-    return n != 0 && StageFileVerified(vol, boot_slot::kGrubCfgPath, cfg, n);
+    if (n == 0 || !StageFileVerified(vol, boot_slot::kGrubCfgPath, cfg, n))
+        return false;
+    u8 env[boot_slot::kGrubEnvBytes];
+    return boot_slot::GrubEnvGenerate(state, env, sizeof(env)) == boot_slot::kGrubEnvBytes &&
+           StageFileVerified(vol, boot_slot::kGrubEnvPath, env, sizeof(env));
 }
 // Same contract as the kernel helper: grub.cfg equals what PersistSlotState
 // would write for `state`, or none is managed.
@@ -353,8 +369,439 @@ void TestPersistRetryChargesOnce()
     duetos::fs::installer::g_fail_grub_writes = 0;
 }
 
+namespace
+{
+
+// ---- Minimal GRUB-script interpreter for the generated grub.cfg ----------
+// Covers the generator's subset only; anything else is ignored like a
+// harmless command (insmod, set root, search, boot). A construct this does
+// not understand makes the test fail rather than guess.
+
+std::string Trim(const std::string& x)
+{
+    const auto b = x.find_first_not_of(" \t");
+    if (b == std::string::npos)
+        return std::string();
+    const auto e = x.find_last_not_of(" \t");
+    return x.substr(b, e - b + 1);
+}
+
+std::vector<std::string> SplitCommands(const std::string& line)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : line)
+    {
+        if (c == ';')
+        {
+            out.push_back(Trim(cur));
+            cur.clear();
+        }
+        else
+        {
+            cur += c;
+        }
+    }
+    if (!Trim(cur).empty())
+        out.push_back(Trim(cur));
+    return out;
+}
+
+struct GrubSim
+{
+    std::map<std::string, std::string> env;
+    char default_entry = '?';
+    std::string booted_cmdline;
+    bool error = false;
+
+    std::string Var(const std::string& name) const
+    {
+        const auto it = env.find(name);
+        return it == env.end() ? std::string() : it->second;
+    }
+
+    // `[ -n "${v}" ]` and `[ "${v}" = "N" ]`.
+    bool Cond(const std::string& c)
+    {
+        if (c.rfind("[ -n \"${", 0) == 0)
+        {
+            const auto close = c.find("}\"");
+            return !Var(c.substr(8, close - 8)).empty();
+        }
+        if (c.rfind("[ \"${", 0) == 0)
+        {
+            const auto close = c.find("}\"");
+            const std::string var = c.substr(5, close - 5);
+            const auto q1 = c.find(" = \"");
+            const auto q2 = c.rfind("\" ]");
+            if (q1 == std::string::npos || q2 == std::string::npos)
+            {
+                error = true;
+                return false;
+            }
+            return Var(var) == c.substr(q1 + 4, q2 - q1 - 4);
+        }
+        error = true;
+        return false;
+    }
+
+    // GRUB's envblk: header, name=value lines, '#' padding; save_env
+    // rewrites the file in place at its existing size.
+    void LoadEnv(const std::string& path, const std::string& var)
+    {
+        const std::string text = FileText(path.c_str());
+        if (text.rfind("# GRUB Environment Block\n", 0) != 0)
+            return; // GRUB prints an error and leaves the variable unset
+        std::istringstream in(text);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            if (line.rfind(var + "=", 0) == 0)
+                env[var] = line.substr(var.size() + 1);
+        }
+    }
+    void SaveEnv(const std::string& path, const std::string& var)
+    {
+        const auto it = g_files.find(path);
+        if (it == g_files.end() || it->second.size() < 64)
+            return; // GRUB refuses: no existing block to rewrite
+        const u64 size = it->second.size();
+        std::string block = "# GRUB Environment Block\n" + var + "=" + Var(var) + "\n";
+        block.append(size - block.size(), '#');
+        it->second.assign(block.begin(), block.end());
+    }
+
+    void Run(const std::string& cmd)
+    {
+        if (cmd.empty())
+            return;
+        if (cmd.rfind("set ", 0) == 0)
+        {
+            const auto eq = cmd.find('=');
+            const std::string name = cmd.substr(4, eq - 4);
+            std::string value = cmd.substr(eq + 1);
+            if (!value.empty() && value.front() == '"')
+                value = value.substr(1, value.size() - 2);
+            if (name == "default")
+                default_entry = value.empty() ? '?' : value[0];
+            env[name] = value;
+        }
+        else if (cmd.rfind("load_env -f ", 0) == 0 || cmd.rfind("save_env -f ", 0) == 0)
+        {
+            std::istringstream in(cmd.substr(12));
+            std::string path, var;
+            in >> path >> var;
+            if (cmd[0] == 'l')
+                LoadEnv(path, var);
+            else
+                SaveEnv(path, var);
+        }
+        else if (cmd.rfind("multiboot2 ", 0) == 0)
+        {
+            booted_cmdline = cmd.substr(11);
+        }
+    }
+
+    // One-line `if COND; then CMD; ...; fi`.
+    void RunLine(const std::string& line)
+    {
+        if (line.rfind("if ", 0) == 0 && line.size() > 4 && line.compare(line.size() - 2, 2, "fi") == 0)
+        {
+            const std::vector<std::string> parts = SplitCommands(line.substr(3));
+            if (parts.size() < 3 || parts[1].rfind("then ", 0) != 0 || parts.back() != "fi")
+            {
+                error = true;
+                return;
+            }
+            if (!Cond(parts[0]))
+                return;
+            Run(parts[1].substr(5));
+            for (size_t i = 2; i + 1 < parts.size(); ++i)
+                Run(parts[i]);
+            return;
+        }
+        for (const std::string& c : SplitCommands(line))
+            Run(c);
+    }
+};
+
+// Boot GRUB on g_files' grub.cfg: returns the booted kernel cmdline
+// ("<path> slot=x"), applying any save_env to g_files.
+std::string GrubBoot()
+{
+    GrubSim sim;
+    std::istringstream in(FileText(bs::kGrubCfgPath));
+    std::string raw;
+    std::vector<std::vector<std::string>> entries;
+    std::vector<bool> skip; // multi-line if stack: true = skipping
+    bool in_entry = false;
+    while (std::getline(in, raw))
+    {
+        const std::string line = Trim(raw);
+        if (line.empty() || line[0] == '#')
+            continue;
+        if (in_entry)
+        {
+            if (line == "}")
+                in_entry = false;
+            else
+                entries.back().push_back(line);
+            continue;
+        }
+        if (line.rfind("menuentry ", 0) == 0)
+        {
+            entries.emplace_back();
+            in_entry = true;
+            continue;
+        }
+        const bool skipping = !skip.empty() && skip.back();
+        if (line.rfind("if ", 0) == 0 && line.compare(line.size() - 4, 4, "then") == 0)
+        {
+            const std::string cond = Trim(line.substr(3, line.size() - 3 - 4));
+            skip.push_back(skipping || !sim.Cond(cond.substr(0, cond.size() - 1)));
+            continue;
+        }
+        if (line == "fi")
+        {
+            EXPECT_FALSE(skip.empty());
+            if (!skip.empty())
+                skip.pop_back();
+            continue;
+        }
+        if (!skipping)
+            sim.RunLine(line);
+    }
+    EXPECT_TRUE(skip.empty());
+    const u32 idx = static_cast<u32>(sim.default_entry - '0');
+    EXPECT_TRUE(idx < entries.size());
+    if (idx >= entries.size())
+        return std::string();
+    for (const std::string& line : entries[idx])
+        sim.RunLine(line);
+    EXPECT_FALSE(sim.error);
+    return sim.booted_cmdline;
+}
+
+const std::string kBootA = "/boot/duetos-kernel-a.elf slot=a";
+const std::string kBootB = "/boot/duetos-kernel-b.elf slot=b";
+
+std::string ExpectedEnv(const char* vars)
+{
+    std::string e = std::string("# GRUB Environment Block\n") + vars;
+    e.append(1024 - e.size(), '#');
+    return e;
+}
+
+i32 LoaderTries(const std::string& text)
+{
+    return bs::GrubEnvLoaderTries(reinterpret_cast<const u8*>(text.data()), text.size());
+}
+
+// grubenv bytes: exactly 1024, GRUB's header, one counter line while an
+// install is pending (clamped to the loader budget), '#' padding.
+void TestGrubEnvBytes()
+{
+    u8 env[bs::kGrubEnvBytes];
+    bs::State pend = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    EXPECT_EQ(bs::GrubEnvGenerate(pend, env, sizeof(env)), 1024u);
+    EXPECT_TRUE(std::string(env, env + 1024) == ExpectedEnv("duetos_tries=3\n"));
+    pend.tries_remaining = 200;
+    EXPECT_EQ(bs::GrubEnvGenerate(pend, env, sizeof(env)), 1024u);
+    EXPECT_TRUE(std::string(env, env + 1024) == ExpectedEnv("duetos_tries=3\n"));
+    pend.tries_remaining = 0;
+    EXPECT_EQ(bs::GrubEnvGenerate(pend, env, sizeof(env)), 1024u);
+    EXPECT_TRUE(std::string(env, env + 1024) == ExpectedEnv("duetos_tries=0\n"));
+    EXPECT_EQ(bs::GrubEnvGenerate(bs::Default(), env, sizeof(env)), 1024u);
+    EXPECT_TRUE(std::string(env, env + 1024) == ExpectedEnv(""));
+    EXPECT_EQ(bs::GrubEnvGenerate(pend, env, 1023), 0u);
+
+    EXPECT_EQ(LoaderTries(ExpectedEnv("duetos_tries=2\n")), 2);
+    EXPECT_EQ(LoaderTries(ExpectedEnv("other=1\nduetos_tries=0\n")), 0);
+    EXPECT_EQ(LoaderTries(ExpectedEnv("")), -1);
+    EXPECT_EQ(LoaderTries(ExpectedEnv("duetos_tries=\n")), -1);
+    EXPECT_EQ(LoaderTries(ExpectedEnv("duetos_tries=x\n")), -1);
+    EXPECT_EQ(LoaderTries(ExpectedEnv("DUETOS_TRIES=1\n")), -1);
+    EXPECT_EQ(LoaderTries(ExpectedEnv("duetos_tries=256\n")), -1);
+    EXPECT_EQ(LoaderTries("# GRUB Environment Block\nduetos_tries=1"), -1); // no line end
+    EXPECT_EQ(LoaderTries("# not a GRUB block\nduetos_tries=1\n"), -1);
+}
+
+// grub.cfg text: the counter script appears only while a pending install
+// has budget, and only the pending entry spends from it, before multiboot2.
+void TestGrubCfgCounterText()
+{
+    u8 cfg[bs::kGrubCfgCapacity];
+    const bs::State pend = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    u64 n = bs::GrubCfgGenerate(pend, cfg, sizeof(cfg));
+    EXPECT_TRUE(n != 0);
+    const std::string text(cfg, cfg + n);
+    EXPECT_TRUE(text.find("set default=1\nset fallback=\"0 2\"\n"
+                          "load_env -f /boot/grub/grubenv duetos_tries\n"
+                          "if [ -n \"${duetos_tries}\" ]; then\n"
+                          "    set default=0\n"
+                          "    if [ \"${duetos_tries}\" = \"1\" ]; then set default=1; fi\n"
+                          "    if [ \"${duetos_tries}\" = \"2\" ]; then set default=1; fi\n"
+                          "    if [ \"${duetos_tries}\" = \"3\" ]; then set default=1; fi\n"
+                          "fi\n") != std::string::npos);
+    const auto entry_a = text.find("menuentry \"DuetOS (slot a)\"");
+    const auto entry_b = text.find("menuentry \"DuetOS (slot b)\"");
+    const auto spend = text.find("    if [ \"${duetos_tries}\" = \"1\" ]; then set duetos_tries=0; "
+                                 "save_env -f /boot/grub/grubenv duetos_tries; fi\n"
+                                 "    if [ \"${duetos_tries}\" = \"2\" ]; then set duetos_tries=1; "
+                                 "save_env -f /boot/grub/grubenv duetos_tries; fi\n"
+                                 "    if [ \"${duetos_tries}\" = \"3\" ]; then set duetos_tries=2; "
+                                 "save_env -f /boot/grub/grubenv duetos_tries; fi\n"
+                                 "    multiboot2 /boot/duetos-kernel-b.elf slot=b\n");
+    EXPECT_TRUE(entry_a < entry_b && entry_b < spend && spend != std::string::npos);
+    EXPECT_EQ(text.find("save_env"), text.find("save_env", entry_b));
+
+    // No install, or one whose budget the record already spent: no counter.
+    n = bs::GrubCfgGenerate(bs::Default(), cfg, sizeof(cfg));
+    EXPECT_TRUE(n != 0 && std::string(cfg, cfg + n).find("duetos_tries") == std::string::npos);
+    bs::State spent = pend;
+    spent.tries_remaining = 0;
+    n = bs::GrubCfgGenerate(spent, cfg, sizeof(cfg));
+    EXPECT_TRUE(n != 0 && std::string(cfg, cfg + n).find("duetos_tries") == std::string::npos);
+    // A pending A over active B mirrors it; the default-root installer cfg
+    // (search clauses) still fits its capacity with the counter.
+    bs::State pend_a = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    pend_a = bs::MarkHealthy(pend_a, bs::Slot::kB);
+    pend_a = bs::BeginInstall(pend_a, bs::Slot::kA);
+    n = bs::GrubCfgGenerate(pend_a, cfg, sizeof(cfg));
+    EXPECT_TRUE(n != 0 && std::string(cfg, cfg + n)
+                                  .find("    set default=1\n    if [ \"${duetos_tries}\" = \"1\" ]; "
+                                        "then set default=0; fi\n") != std::string::npos);
+    bs::GrubRootConfig root{"(hd0,gpt1)", "(hd0,gpt2)", "0123-ABCD", "4567-EF01", true};
+    u8 big[bs::kGrubCfgWithRootCapacity];
+    EXPECT_TRUE(bs::GrubCfgGenerateWithRoot(pend, &root, big, sizeof(big)) != 0);
+}
+
+// The fix: pending B dies before storage mounts (the kernel never charges).
+// GRUB alone spends the three tries, then boots A, and A's charge folds
+// GRUB's 0 in and rolls the install back.
+void TestPreStorageCrashFallsBack()
+{
+    SeedRecord(bs::BeginInstallWithEpoch(bs::Default(), bs::Slot::kB, 7));
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=3\n"));
+    for (u32 boot = 0; boot < 3; ++boot)
+        EXPECT_TRUE(GrubBoot() == kBootB); // ... panics before storage
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=0\n"));
+    EXPECT_EQ(Disk().tries_remaining, 3u); // the kernel never saw those boots
+    EXPECT_TRUE(GrubBoot() == kBootA);
+    BootKernel(bs::Slot::kA);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kA), upd::UpdateStatus::Ok);
+    const bs::State d = Disk();
+    EXPECT_TRUE(d.active == bs::Slot::kA && d.pending == bs::Slot::kInvalid);
+    EXPECT_EQ(d.pending_epoch, 0u);
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv(""));
+    EXPECT_TRUE(GrubBoot() == kBootA);
+}
+
+// GRUB and the kernel both see a boot that reaches storage; it is charged
+// once. A pre-storage death in between is still counted.
+void TestLoaderAndKernelChargeOnce()
+{
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    EXPECT_TRUE(GrubBoot() == kBootB); // dies before storage: GRUB 3 -> 2
+    EXPECT_TRUE(GrubBoot() == kBootB); // GRUB 2 -> 1, kernel reaches storage
+    BootKernel(bs::Slot::kB);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kB), upd::UpdateStatus::Ok);
+    EXPECT_EQ(Disk().tries_remaining, 1u); // min(3 - 1, 1): two attempts spent
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=1\n"));
+    // This boot comes up healthy: promoted, counter cleared, no script.
+    EXPECT_EQ(upd::UpdaterConfirmBootHealthy(&g_esp, bs::Slot::kB), upd::UpdateStatus::Ok);
+    const bs::State d = Disk();
+    EXPECT_TRUE(d.active == bs::Slot::kB && d.pending == bs::Slot::kInvalid);
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv(""));
+    EXPECT_TRUE(FileText(bs::kGrubCfgPath).find("load_env") == std::string::npos);
+    EXPECT_TRUE(GrubBoot() == kBootB);
+
+    // Every boot reaches storage and hangs: exactly three attempts.
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    for (u32 boot = 0; boot < 3; ++boot)
+    {
+        EXPECT_TRUE(GrubBoot() == kBootB);
+        BootKernel(bs::Slot::kB);
+        EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kB), upd::UpdateStatus::Ok);
+        EXPECT_EQ(Disk().tries_remaining, 2u - boot);
+    }
+    EXPECT_TRUE(GrubBoot() == kBootA);
+}
+
+// grubenv carries no MAC. A forged or stale value only ever chooses between
+// the record's two slots and never raises the record's budget.
+void TestForgedGrubEnvOnlyLowers()
+{
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    const std::string high = ExpectedEnv("duetos_tries=9\n");
+    g_files[bs::kGrubEnvPath].assign(high.begin(), high.end());
+    EXPECT_TRUE(GrubBoot() == kBootA); // above the budget: active slot
+    BootKernel(bs::Slot::kA);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kA), upd::UpdateStatus::Ok);
+    EXPECT_EQ(Disk().tries_remaining, 2u); // charged once, not raised
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=2\n"));
+    EXPECT_TRUE(GrubBoot() == kBootB);
+
+    // Missing grubenv (an install from before the counter): the record's
+    // pick stands, GRUB spends nothing, and the kernel's persist recreates it.
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    g_files.erase(bs::kGrubEnvPath);
+    EXPECT_TRUE(GrubBoot() == kBootB);
+    BootKernel(bs::Slot::kB);
+    EXPECT_EQ(upd::UpdaterBeginBootAttempt(&g_esp, bs::Slot::kB), upd::UpdateStatus::Ok);
+    EXPECT_EQ(Disk().tries_remaining, 2u);
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=2\n"));
+
+    // Pure fold rules.
+    const bs::State cur = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    EXPECT_EQ(bs::BeginBootAttemptWithLoaderTries(cur, bs::Slot::kB, -1).tries_remaining, 2u);
+    EXPECT_EQ(bs::BeginBootAttemptWithLoaderTries(cur, bs::Slot::kB, 2).tries_remaining, 2u);
+    EXPECT_EQ(bs::BeginBootAttemptWithLoaderTries(cur, bs::Slot::kB, 0).tries_remaining, 0u);
+    EXPECT_TRUE(bs::BeginBootAttemptWithLoaderTries(cur, bs::Slot::kA, 0).pending == bs::Slot::kInvalid);
+    const bs::State unknown = bs::BeginBootAttemptWithLoaderTries(cur, bs::Slot::kInvalid, 1);
+    EXPECT_TRUE(unknown.pending == bs::Slot::kB && unknown.tries_remaining == 1u);
+    EXPECT_EQ(bs::BeginBootAttemptWithLoaderTries(bs::Default(), bs::Slot::kA, 0).tries_remaining, 3u);
+}
+
+} // namespace
+
+// W2K_GRUB_DUMP_DIR=<dir>: write the ESP boot files the installer persists
+// for "slot B just installed over A" (the installer's default-root grub.cfg,
+// grubenv, the slot record) for tools/test/bootslot-grubenv-smoke.sh, which
+// boots them under the real GRUB.
+int DumpEspBootFiles(const char* dir)
+{
+    const bs::State st = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    bs::GrubRootConfig root{"(hd0,gpt1)", "(hd0,gpt2)", nullptr, nullptr, true}; // installer GenerateGrubCfg
+    u8 cfg[bs::kGrubCfgWithRootCapacity];
+    u8 env[bs::kGrubEnvBytes];
+    u8 rec[256];
+    const u64 cfg_n = bs::GrubCfgGenerateWithRoot(st, &root, cfg, sizeof(cfg));
+    const u64 env_n = bs::GrubEnvGenerate(st, env, sizeof(env));
+    const u64 rec_n = bs::Serialise(st, rec, sizeof(rec));
+    const struct
+    {
+        const char* name;
+        const u8* data;
+        u64 len;
+    } files[] = {{"grub.cfg", cfg, cfg_n}, {"grubenv", env, env_n}, {"duetos-slot.cfg", rec, rec_n}};
+    for (const auto& f : files)
+    {
+        if (f.len == 0)
+            return 1;
+        const std::string path = std::string(dir) + "/" + f.name;
+        FILE* out = std::fopen(path.c_str(), "wb");
+        if (out == nullptr || std::fwrite(f.data, 1, f.len, out) != f.len)
+            return 1;
+        std::fclose(out);
+    }
+    return 0;
+}
+
 int main()
 {
+    if (const char* dump = std::getenv("W2K_GRUB_DUMP_DIR"))
+        return DumpEspBootFiles(dump);
     TestHealthyBootKeepsEpoch();
     TestPendingPromotionCarriesEpoch();
     TestHangingPendingKernelRunsOutOfTries();
@@ -363,5 +810,10 @@ int main()
     TestUnknownRunningSlotNeverPromotes();
     TestStaleGrubCfgIsReconciled();
     TestPersistRetryChargesOnce();
+    TestGrubEnvBytes();
+    TestGrubCfgCounterText();
+    TestPreStorageCrashFallsBack();
+    TestLoaderAndKernelChargeOnce();
+    TestForgedGrubEnvOnlyLowers();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }
