@@ -7,10 +7,15 @@
  * w2a3: concurrent CryptDestroyHash of one handle frees it exactly once and
  * never frees a slot a third thread re-created; CryptDuplicateHash copies
  * the running state; a bad provider fails ERROR_INVALID_HANDLE.
+ * w2a4: CryptHashData racing CryptDestroyHash + a re-create in the same
+ * slot never touches the new object: operations pin the slot, destroy
+ * makes the handle fail at once, and the slot is wiped only when the last
+ * pin is released. CryptDestroyKey / CryptReleaseContext validate.
  * Includes the shipping advapi32.c with DUETOS_ADVAPI32_HOST_TEST mocks. */
 #include "w2a_c_check.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
 
 typedef unsigned int W2A_DWORD;
@@ -153,6 +158,15 @@ static void test_refusals(void)
     W2A_EXPECT(memcmp(buf, want, 32) == 0);
     W2A_EXPECT(CryptDestroyHash(b) == 1);
     W2A_EXPECT(CryptDestroyHash(0xA5000001ULL + 99) == 0);
+
+    /* No key object is ever issued; release validates the provider. */
+    g_w2a_last_error = 0;
+    W2A_EXPECT(CryptDestroyKey(0x1234) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_KEY);
+    W2A_EXPECT(CryptDestroyKey(0) == 0 && g_w2a_last_error == DUET_CAPI_ERROR_INVALID_PARAMETER);
+    g_w2a_last_error = 0;
+    W2A_EXPECT(CryptReleaseContext(0x5555, 0) == 0 && g_w2a_last_error == ERROR_INVALID_HANDLE);
+    W2A_EXPECT(CryptReleaseContext(PROV, 1) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_FLAGS);
+    W2A_EXPECT(CryptReleaseContext(PROV, 0) == 1);
 }
 
 static void test_duplicate(void)
@@ -256,6 +270,114 @@ static void test_concurrent_destroy(void)
     W2A_EXPECT(lost_new == 0);
 }
 
+/* Destroy while an operation holds the object: the handle fails at once,
+ * the pinned holder still sees its object, and the slot is wiped and
+ * freed (next generation) when the pin is released. */
+static void test_destroy_deferred(void)
+{
+    unsigned long long h = 0;
+    W2A_EXPECT(CryptCreateHash(PROV, 0x8003, 0, 0, &h) == 1);
+    DuetCapiHash* st = duet_capi_pin(h);
+    W2A_EXPECT(st != 0);
+    if (!st)
+        return;
+    const unsigned int gen = DUET_CAPI_GEN(st->state);
+    W2A_EXPECT(CryptDestroyHash(h) == 1);
+    W2A_EXPECT(DUET_CAPI_PHASE(st->state) == DUET_CAPI_DESTROYING);
+    g_w2a_last_error = 0;
+    W2A_EXPECT(CryptHashData(h, (const unsigned char*)"abc", 3, 0) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_HASH);
+    W2A_EXPECT(CryptDestroyHash(h) == 0);
+    W2A_EXPECT(st->alg_id == 0x8003); /* not wiped under the pin */
+    duet_capi_unpin(st);
+    W2A_EXPECT(st->state == (((gen + 1u) & DUET_CAPI_GEN_MASK) << 2));
+    W2A_EXPECT(st->alg_id == 0 && st->pins == 0);
+}
+
+/* One thread hammers CryptHashData on a handle while the main thread
+ * destroys it and re-creates an object that lands in the same slot (every
+ * other slot is occupied). The new object's digest must be exact, and a
+ * HashData that starts after the destroy returned must fail. */
+static unsigned long long g_late_handle;
+static volatile int g_late_destroyed;
+static volatile int g_late_calls;
+static volatile int g_late_ok_after_destroy;
+static unsigned char g_late_buf[8192];
+
+static void* late_hammer(void* arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        const int destroyed_before = g_late_destroyed;
+        __sync_synchronize();
+        const BOOL ok = CryptHashData(g_late_handle, g_late_buf, sizeof(g_late_buf), 0);
+        __sync_fetch_and_add(&g_late_calls, 1);
+        if (!ok)
+            return 0;
+        if (destroyed_before)
+            g_late_ok_after_destroy = 1;
+    }
+}
+
+static void test_late_hash_data(void)
+{
+    unsigned char want[20];
+    unhex("a9993e364706816aba3e25717850c26c9cd0d89d", want);
+    int corrupt = 0;
+    int late_ok = 0;
+    int reused = 0;
+    int destroy_failed = 0;
+    for (int iter = 0; iter < 1500; ++iter)
+    {
+        unsigned long long fill[DUET_CAPI_SLOTS];
+        unsigned nfill = 0;
+        W2A_EXPECT(CryptCreateHash(PROV, 0x8004, 0, 0, &g_late_handle) == 1);
+        while (nfill < DUET_CAPI_SLOTS - 1 && CryptCreateHash(PROV, 0x8004, 0, 0, &fill[nfill]))
+            ++nfill;
+        g_late_destroyed = 0;
+        g_late_calls = 0;
+        g_late_ok_after_destroy = 0;
+        pthread_t t;
+        pthread_create(&t, 0, late_hammer, 0);
+        /* Let the hammer get going, then land the destroy at a varying
+         * offset inside one of its updates. */
+        while (g_late_calls < 1 + (iter & 3))
+        {
+        }
+        for (volatile int d = 0; d < (iter * 37) % 2000; ++d)
+        {
+        }
+        if (!CryptDestroyHash(g_late_handle))
+            ++destroy_failed;
+        __sync_synchronize();
+        g_late_destroyed = 1;
+        /* The only free slot comes back once the hammer's in-flight
+         * update (if any) releases its pin. */
+        unsigned long long nh = 0;
+        for (long spin = 0; spin < (1L << 24) && !CryptCreateHash(PROV, 0x8004, 0, 0, &nh); ++spin)
+            sched_yield();
+        if ((nh & 0xFFFFFFFFULL) == (g_late_handle & 0xFFFFFFFFULL))
+            ++reused;
+        unsigned char got[20];
+        DWORD len = sizeof(got);
+        if (!CryptHashData(nh, (const unsigned char*)"abc", 3, 0) ||
+            !CryptGetHashParam(nh, DUET_CAPI_HP_HASHVAL, got, &len, 0) || len != 20 || memcmp(got, want, 20) != 0)
+            ++corrupt;
+        pthread_join(t, 0);
+        if (g_late_ok_after_destroy)
+            ++late_ok;
+        CryptDestroyHash(nh);
+        for (unsigned i = 0; i < nfill; ++i)
+            CryptDestroyHash(fill[i]);
+    }
+    if (corrupt || late_ok || destroy_failed)
+        printf("  corrupt=%d late_ok=%d destroy_failed=%d reused=%d\n", corrupt, late_ok, destroy_failed, reused);
+    W2A_EXPECT(reused == 1500); /* every other slot is held by fill[] */
+    W2A_EXPECT(destroy_failed == 0);
+    W2A_EXPECT(corrupt == 0);
+    W2A_EXPECT(late_ok == 0);
+}
+
 int main(void)
 {
     test_known_answers();
@@ -263,5 +385,7 @@ int main(void)
     test_refusals();
     test_duplicate();
     test_concurrent_destroy();
+    test_destroy_deferred();
+    test_late_hash_data();
     return w2a_finish("w2a_advapi32_crypthash");
 }

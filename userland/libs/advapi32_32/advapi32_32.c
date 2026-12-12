@@ -146,10 +146,10 @@ __declspec(dllexport) BOOL __stdcall CryptDecrypt(HCRYPTKEY k, HCRYPTHASH h, BOO
     (void)len;
     return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
+/* No export creates a key object, so no key handle is ever valid. */
 __declspec(dllexport) BOOL __stdcall CryptDestroyKey(HCRYPTKEY k)
 {
-    (void)k;
-    return 1;
+    return adv32_fail(k == 0 ? DUET_CAPI_ERROR_INVALID_PARAMETER : DUET_CAPI_NTE_BAD_KEY);
 }
 // STUB: provider enumeration is not implemented; reports no providers.
 __declspec(dllexport) BOOL __stdcall CryptEnumProvidersW(DWORD idx, DWORD* rsv, DWORD flags, DWORD* type, void* name,
@@ -200,10 +200,15 @@ __declspec(dllexport) BOOL __stdcall CryptGetUserKey(HCRYPTPROV p, DWORD spec, H
         *out = 0;
     return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
+/* The verify-context CSP is one shared constant handle with no per-acquire
+ * state, so release only validates its arguments. */
 __declspec(dllexport) BOOL __stdcall CryptReleaseContext(HCRYPTPROV p, DWORD flags)
 {
-    (void)p;
-    (void)flags;
+    if ((unsigned long)p != DUET_CAPI_PROV_HANDLE)
+        return adv32_fail(DUET_CAPI_ERROR_INVALID_HANDLE);
+    if (flags != 0)
+        return adv32_fail(DUET_CAPI_NTE_BAD_FLAGS);
+    // GAP: no per-acquire reference count; the handle stays usable after release - revisit with key containers.
     return 1;
 }
 // STUB: no settable hash parameters (HP_HMAC_INFO needs keyed hashes).

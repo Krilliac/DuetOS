@@ -1152,8 +1152,14 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `NTE_BAD_ALGID`; a provider other than CryptAcquireContext's handle fails
   `ERROR_INVALID_HANDLE`. Handles carry a slot generation and destroy is a
   CAS on (generation, phase), so concurrent destroys free a slot once.
+  Every operation pins its slot; destroy makes the handle fail at once and
+  the last pin's release wipes and frees the slot, so a late
+  `CryptHashData` racing destroy + re-create never touches the new object.
   `CryptAcquireContextA/W` return the one in-process CSP handle in both
-  bitnesses (the i386 DLL used to fail them).
+  bitnesses (the i386 DLL used to fail them). `CryptReleaseContext`
+  validates the handle (`ERROR_INVALID_HANDLE`) and flags
+  (`NTE_BAD_FLAGS`) but keeps no per-acquire count (GAP); no export issues
+  key objects, so `CryptDestroyKey` fails `NTE_BAD_KEY` in both bitnesses.
 
 **STUB / GAP:**
 - LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,

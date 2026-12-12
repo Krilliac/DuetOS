@@ -1808,10 +1808,21 @@ __declspec(dllexport) BOOL CryptAcquireContextW(unsigned long long* h, const adv
     return 1;
 }
 
+/* The verify-context CSP is one shared constant handle with no per-acquire
+ * state, so release only validates its arguments. */
 __declspec(dllexport) BOOL CryptReleaseContext_real(unsigned long long h, DWORD flags)
 {
-    (void)h;
-    (void)flags;
+    if (h != DUET_CAPI_PROV_HANDLE)
+    {
+        adv_set_last_error(DUET_CAPI_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (flags != 0)
+    {
+        adv_set_last_error(DUET_CAPI_NTE_BAD_FLAGS);
+        return 0;
+    }
+    // GAP: no per-acquire reference count; the handle stays usable after release - revisit with key containers.
     return 1;
 }
 
@@ -3085,10 +3096,12 @@ __declspec(dllexport) BOOL CryptDecrypt(unsigned long long hKey, unsigned long l
     return 0;
 }
 
+/* No export creates a key object (no CryptGenKey/DeriveKey/ImportKey), so
+ * no key handle is ever valid. */
 __declspec(dllexport) BOOL CryptDestroyKey(unsigned long long hKey)
 {
-    (void)hKey;
-    return 1;
+    adv_set_last_error(hKey == 0 ? DUET_CAPI_ERROR_INVALID_PARAMETER : DUET_CAPI_NTE_BAD_KEY);
+    return 0;
 }
 
 __declspec(dllexport) BOOL CryptEnumProvidersW(DWORD dwIndex, DWORD* pdwReserved, DWORD dwFlags, DWORD* pdwProvType,

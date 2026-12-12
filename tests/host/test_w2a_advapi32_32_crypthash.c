@@ -64,6 +64,15 @@ int main(void)
     W2A_EXPECT(CryptCreateHash((HCRYPTPROV)0x1234, 0x8003, 0, 0, &h) == 0);
     W2A_EXPECT(g_w2a_last_error == DUET_CAPI_ERROR_INVALID_HANDLE);
 
+    /* No key object is ever issued; release validates the provider. */
+    g_w2a_last_error = 0;
+    W2A_EXPECT(CryptDestroyKey((HCRYPTKEY)0xA5000011u) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_KEY);
+    W2A_EXPECT(CryptDestroyKey((HCRYPTKEY)0) == 0 && g_w2a_last_error == DUET_CAPI_ERROR_INVALID_PARAMETER);
+    g_w2a_last_error = 0;
+    W2A_EXPECT(CryptReleaseContext((HCRYPTPROV)0x1234, 0) == 0 && g_w2a_last_error == DUET_CAPI_ERROR_INVALID_HANDLE);
+    W2A_EXPECT(CryptReleaseContext(prov, 1) == 0 && g_w2a_last_error == DUET_CAPI_NTE_BAD_FLAGS);
+    W2A_EXPECT(CryptReleaseContext(prov, 0) == 1);
+
     /* Duplicate continues independently; stale handle refused after destroy. */
     HCRYPTHASH a = 0, b = 0;
     W2A_EXPECT(CryptCreateHash(prov, 0x800C, 0, 0, &a) == 1);

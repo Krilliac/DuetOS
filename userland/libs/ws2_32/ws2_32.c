@@ -74,6 +74,8 @@ typedef struct
 } WsaErrnoMap;
 
 static const WsaErrnoMap kWsaErrnoMap[] = {
+    {1, WSAEACCES},           /* -1: SyscallGate refused SYS_SOCKET_OP (caller lacks kCapNet) */
+    {2, WSAEADDRNOTAVAIL},    /* ENOENT: no AF_UNIX socket is bound at the destination path */
     {4, WSAEINTR},            /* EINTR */
     {9, WSAENOTSOCK},         /* EBADF: the handle is not a live socket of this process */
     {11, WSAEWOULDBLOCK},     /* EAGAIN / EWOULDBLOCK */
@@ -116,8 +118,7 @@ static const WsaErrnoMap kWsaErrnoMap[] = {
     {115, WSAEINPROGRESS},    /* EINPROGRESS */
 };
 
-/* e is the negative kernel result. A code with no row (the kernel's
- * unspecific -1 among them) reports WSAEINVAL. */
+/* e is the negative kernel result. A code with no row reports WSAEINVAL. */
 static int wsa_translate_errno(long long e)
 {
     const long long v = -e;
