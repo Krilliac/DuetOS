@@ -1245,9 +1245,12 @@ bool FinishProgressive(Decoder& d)
                 for (u32 k = 0; k < 64; ++k)
                 {
                     // Natural-order slot. Saturate the product to the same
-                    // [kCoefMin, kCoefMax] range as the baseline path: a
-                    // hostile quantiser (u16) times an i16 coefficient
-                    // overflows i32, and the i64 IDCT is sized for this range.
+                    // [kCoefMin, kCoefMax] range as the baseline path. An i16
+                    // coefficient times a u16 quantiser still fits i32 (at
+                    // most 32768 * 65535 < 2^31); the clamp keeps both paths
+                    // feeding the IDCT one input range (real coefficients
+                    // stay within +-2048), which is the range the i64 IDCT
+                    // and the overflow host test are sized for.
                     const u32 zz = kZigZag[k];
                     coeff[zz] = SatCoef(static_cast<i64>(blk[k]) * static_cast<i64>(q[zz]));
                 }

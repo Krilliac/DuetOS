@@ -618,20 +618,17 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     // the forward / orphan tables, never through this slot).
     (void)Fat32SlotGenerationBump(*v, slot_pos);
 
-    // Free clusters FIRST — if this fails partway, the dir entry
-    // still points at a partially-freed chain, which is bad but
-    // the deletion was requested; the operator knows. If we
-    // marked the entry deleted first and then the cluster chain
-    // free failed, we'd leak clusters from a file that's already
-    // invisible. Freeing first minimizes leak risk.
-    if (!keep_chain && fc.first_cluster >= 2)
-    {
-        if (!FreeClusterChain(*v, fc.first_cluster))
-            return false;
-    }
+    // Retire the directory record FIRST, then free the chain. A crash (or a
+    // failed write) between the two can then only leak clusters: no record
+    // points at them, and a leak is recoverable (fsck / a later scan reclaims
+    // it). The reverse order leaves a live record over freed clusters; after a
+    // remount the allocator (whose rover restarts at cluster 2) hands those
+    // clusters to another file, and the next delete of the stale record frees
+    // that other file's live chain - cross-linking, which is not recoverable.
+    //
     // Patch the SFN entry + any preceding LFN fragments to 0xE5.
-    // FAT doesn't require the LFN trail to be cleaned — readers
-    // skip orphan fragments anyway — but tidying keeps the
+    // FAT doesn't require the LFN trail to be cleaned - readers
+    // skip orphan fragments anyway - but tidying keeps the
     // directory compact for subsequent FindFreeRunInDir calls
     // and matches what Windows / mkfs.fat do on delete.
     //
@@ -639,9 +636,9 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     // SFN offset; for each entry with attr == 0x0F and first
     // byte between 0x01 and 0x7F (ord), stamp 0xE5. Stop at the
     // first non-LFN record. Bounded by 20 slots (FAT LFN max).
-    // Doesn't cross sector boundaries in v0 — long-name runs
-    // never exceed a single sector's 16-slot capacity for our
-    // test image.
+    // GAP: LFN fragments in the previous sector are not stamped (the SFN,
+    // which is what lookups match, always is) - revisit if long-name runs
+    // start straddling sectors in practice.
     if (drivers::storage::BlockDeviceRead(v->block_handle, fc.lba, 1, scratch) != 0)
         return false;
     const u8 sfn_chk = SfnChecksum(scratch + fc.off);
@@ -659,6 +656,11 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     }
     if (drivers::storage::BlockDeviceWrite(v->block_handle, fc.lba, 1, scratch) != 0)
         return false;
+
+    // The record is gone, so the delete has happened: a failed free below is
+    // a leak to report, not a reason to tell the caller the file still exists.
+    if (!keep_chain && fc.first_cluster >= 2 && !FreeClusterChain(*v, fc.first_cluster))
+        KLOG_WARN_V("fs/fat32", "delete: chain free failed; clusters leaked from cluster", fc.first_cluster);
 
     if (dir_cluster == v->root_cluster)
     {
@@ -1126,6 +1128,28 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         if (src_entry.slot_pos != 0 && dst_probe.slot_pos == src_entry.slot_pos &&
             dst_probe.slot_gen == src_entry.slot_gen)
             return true;
+        // Both records own the same chain: a rename torn between planting
+        // the destination record and retiring the source (below). Finish it
+        // by retiring the source record WITHOUT freeing the chain - freeing
+        // it (the overwrite path) would leave the destination over freed
+        // clusters. Not an overwrite, so allowed in both modes.
+        if (src_entry.first_cluster >= 2 && dst_probe.first_cluster == src_entry.first_cluster &&
+            (dst_probe.attributes & 0x10) == 0)
+        {
+            u32 src_parent = 0;
+            char src_base[128];
+            if (!ResolveParentDir(*v, src_path, &src_parent, src_base, sizeof(src_base)) ||
+                !DeleteInDir(v, src_parent, src_base, /*moving=*/true))
+                return false;
+            Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, dst_probe.slot_pos, dst_probe.slot_gen);
+            if (src_parent == v->root_cluster)
+            {
+                Volume* vm = const_cast<Volume*>(v);
+                WalkRootIntoSnapshot(*vm, vm->root_cluster);
+            }
+            internal::Fat32InvalidatePathCache(v);
+            return true;
+        }
         if (!allow_overwrite)
             return false;
         if ((dst_probe.attributes & 0x10) != 0)

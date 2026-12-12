@@ -27,36 +27,46 @@
  *
  * Crash recovery (step 0, PrivFsRecover). A staging file VERIFIES when its
  * size, header and payload hash all check out. The FAT32 driver's write
- * orders (fat32_create.cpp) decide what a crash can leave behind:
+ * orders (fat32_create.cpp, fat32_write.cpp) decide what a crash can leave:
  *   - CreateInDir writes the data clusters and FAT chain first and the
  *     directory entry (with the final size) last, in one sector: a crash
  *     mid-create leaves no entry (plus leaked clusters), never a visible
  *     partial file.
- *   - DeleteInDir frees the cluster chain FIRST and marks the entry deleted
- *     after: a crash mid-delete leaves an entry whose chain is gone, i.e. a
- *     present but unreadable / wrong-content file.
+ *   - DeleteInDir retires the directory entry (0xE5) first and frees the
+ *     chain after (truncate likewise stores the record before freeing): a
+ *     crash mid-delete leaves either the intact file or no entry plus leaked
+ *     clusters - never an entry over freed clusters that a later allocation
+ *     could hand to another file.
+ *   - Rename plants the new entry before retiring the old one: a crash in
+ *     between leaves two entries owning one chain. Fat32RenameAtPath finishes
+ *     such a rename when re-run (it retires the source without freeing).
  * The staging file is fully verified and flushed before the target is
  * touched, and is only removed after the new target verified. So:
  *   - staging verifies, target missing or differs -> promote (steps 2-4);
- *     the target is either the complete old file or a torn delete, and in
- *     both cases rolling forward to the verified new bytes ends old-or-new.
+ *     the target is the complete old file or absent, and rolling forward to
+ *     the verified new bytes ends old-or-new.
  *   - staging verifies, target equals its payload -> remove staging (logged).
+ *   - staging does not verify and shares its chain with a quarantine copy (a
+ *     torn quarantine rename) -> finish the rename: the staging record is
+ *     dropped without freeing the chain (logged).
  *   - staging does not verify, target present -> the staging copy never got
  *     past step 1 (or is a torn step-4 delete after the target verified), so
  *     it is not a verified copy of anything: remove it (logged).
  *   - staging does not verify, target missing -> never deleted: renamed to
- *     the first free `<canon>` + kPrivFsQuarantineSuffix[0-9] (logged), so a
- *     human can inspect it and later writes are not blocked.
- * GAP: the chain DeleteInDir frees before a crash is reclaimable by any FAT32
- * writer that runs before this recovery; re-deleting the torn entry then
- * frees that cluster again. This is the driver's delete order, not
- * fixable here - revisit if DeleteInDir learns to mark the entry first.
+ *     the first free `<target>` + kPrivFsQuarantineSuffix[0-9] (logged), so a
+ *     human can inspect it and later writes are not blocked. With all ten
+ *     slots taken recovery fails and the write reports RecoveryPending.
+ * GAP: a crash between an entry retire and its chain free leaks those
+ * clusters until a volume check reclaims them (no fsck pass yet) - revisit
+ * when FAT32 gains a mount-time or offline lost-cluster scan.
  *
- * Scope: target and staging / quarantine names are re-contained within
+ * Scope: target, staging and quarantine names are re-contained within
  * `roots` (FAT32 has no symlinks or hard links, so the canonical strings ARE
- * the objects touched), and a write whose target itself ends in the staging
- * suffix or carries the quarantine marker is refused, so a page cannot forge
- * or overwrite recovery copies through fs.write.
+ * the objects touched), and a target whose basename carries the staging
+ * suffix or the quarantine marker - compared case-insensitively, because FAT
+ * lookup folds case - is refused, so a page cannot forge or overwrite
+ * recovery copies through fs.write. Lookup matches long names only, never an
+ * entry's 8.3 alias (`CFGTXT~1.~PW` does not resolve; host-tested).
  *
  * Thread affinity: any kernel task that does not already hold the volume's
  * FAT32 lock (a caller that does gets `Busy`). Allocates one KMalloc buffer of
@@ -85,12 +95,14 @@ enum class PrivFsWriteStatus : duetos::u8
     Ok,              // new contents committed at `canon`
     NoVolume,        // null volume
     Busy,            // volume lock not acquired within kPrivFsWriteLockTicks
-    BadPath,         // reserved name, staging name too long, or outside `roots`
+    BadPath,         // reserved name (any case), name too long, or outside `roots`
     NotFile,         // `canon` names a directory
-    OldPreserved,    // failed before the old file was touched; it is intact
+    OldPreserved,    // new bytes not written; the target holds what it held when the call began
     RecoveryStaged,  // target not committed; verified new bytes kept at the staging name
-    RecoveryPending, // an interrupted earlier write could not be settled (step 0); nothing written
-    Failed,          // any other failure (invalid input, oversize, no quarantine slot)
+    RecoveryPending, // step 0 could not settle an interrupted earlier write (I/O, no memory,
+                     // all quarantine slots taken); nothing written
+    Failed,          // any other failure: invalid input, oversize, or step 1 failed after step 0
+                     // rolled an earlier write forward (the target changed in this call)
 };
 
 enum class PrivFsRecoverStatus : duetos::u8
@@ -101,8 +113,8 @@ enum class PrivFsRecoverStatus : duetos::u8
     Quarantined,  // an unverifiable staging copy with no target was renamed aside
     NoVolume,
     Busy,
-    BadPath,
-    Failed, // recovery could not complete; nothing verified was deleted
+    BadPath, // reserved name, directory target, or names outside `roots`
+    Failed,  // recovery could not complete; nothing verified was deleted
 };
 
 /// Form `canon` + kPrivFsStagingSuffix into out[cap]. False on null input,

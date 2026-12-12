@@ -228,6 +228,7 @@ PrivFsWriteStatus Write(const Volume* v, const char* canon, const security::priv
 
 constexpr const char kTarget[] = "/data/cfg.txt";
 constexpr const char kStaging[] = "/data/cfg.txt.~pwtmp";
+constexpr const char kOther[] = "/data/other.bin";
 
 // Create and overwrite (shorter, then longer) commit and leave no staging file.
 void TestReplaceCommits()
@@ -248,14 +249,10 @@ void TestReplaceCommits()
 
 // The core regression: the volume is full, so the new bytes cannot be
 // written. Delete-first lost the old file here; replace must keep it.
-void TestDiskFullKeepsOldContents()
+// Fill every remaining cluster with /FILLnnnn.BIN files, largest first (the
+// last ones are one sector each). Returns how many were made.
+u32 FillVolume(const Volume* v)
 {
-    const Volume* v = Mount();
-    const auto roots = DataRoot();
-    const std::string old_bytes(4096, 'O');
-    EXPECT_TRUE(Write(v, kTarget, roots, old_bytes) == PrivFsWriteStatus::Ok);
-
-    // Fill every remaining cluster with filler files, largest first.
     std::vector<u8> fill(1u << 20, 0xAB);
     u32 n = 0;
     for (u32 sz = 1u << 20; sz >= kSectorBytes; sz /= 2)
@@ -273,6 +270,17 @@ void TestDiskFullKeepsOldContents()
             ++n;
         }
     }
+    return n;
+}
+
+void TestDiskFullKeepsOldContents()
+{
+    const Volume* v = Mount();
+    const auto roots = DataRoot();
+    const std::string old_bytes(4096, 'O');
+    EXPECT_TRUE(Write(v, kTarget, roots, old_bytes) == PrivFsWriteStatus::Ok);
+
+    const u32 n = FillVolume(v);
     EXPECT_TRUE(n > 0u);
 
     // Larger than the old file plus whatever free space is left.
@@ -401,15 +409,20 @@ template <typename Fn> u64 WithBudget(long budget, Fn fn)
     return g_write_calls - before;
 }
 
-// Cut the power after every disk write of a replace (and again after every
-// write of the recovery that follows), remount, recover, and require the
-// target to hold the old bytes or the new bytes - never neither - with no
-// staging copy left behind. Old and new span several clusters so the torn
-// cluster-chain states are exercised too.
+// Cut the power after every disk write of a replace, remount, let ANOTHER
+// writer allocate (the rover restarts at cluster 2, so it takes any clusters
+// the torn step freed), then recover - cutting that recovery after each of its
+// writes too. Require the target to hold the old bytes or the new bytes -
+// never neither - with no staging copy left behind, and the other writer's
+// file intact. Old and new span several clusters so the torn cluster-chain
+// states are exercised too.
 void TestCrashAtEveryWrite(bool target_exists)
 {
     const std::string old_bytes = target_exists ? std::string(9000, 'o') : std::string("<absent>");
     const std::string new_bytes(6000, 'n');
+    std::string other_bytes(7000, '\0');
+    for (std::size_t i = 0; i < other_bytes.size(); ++i)
+        other_bytes[i] = static_cast<char>('A' + (i * 7) % 26);
     const auto roots = DataRoot();
     const Volume* v = Mount();
     if (target_exists)
@@ -429,6 +442,10 @@ void TestCrashAtEveryWrite(bool target_exists)
         Rewind(base);
         v = Remount();
         (void)WithBudget(static_cast<long>(n), [&] { (void)Write(v, kTarget, roots, new_bytes); });
+        v = Remount();
+        EXPECT_EQ(Fat32CreateAtPath(v, kOther, other_bytes.data(), other_bytes.size()),
+                  static_cast<i64>(other_bytes.size()));
+        (void)Fat32Shutdown();
         const std::size_t crashed = Checkpoint();
 
         // Measure the clean recovery, then cut it after each of its writes.
@@ -446,8 +463,8 @@ void TestCrashAtEveryWrite(bool target_exists)
             const PrivFsRecoverStatus rs = PrivFsRecover(v, kTarget, roots);
             const std::string got = ReadAll(v, kTarget);
             ++cases;
-            if ((got != old_bytes && got != new_bytes) || Exists(v, kStaging) || rs == PrivFsRecoverStatus::Failed ||
-                PrivFsRecover(v, kTarget, roots) != PrivFsRecoverStatus::Clean)
+            if ((got != old_bytes && got != new_bytes) || Exists(v, kStaging) || ReadAll(v, kOther) != other_bytes ||
+                rs == PrivFsRecoverStatus::Failed || PrivFsRecover(v, kTarget, roots) != PrivFsRecoverStatus::Clean)
             {
                 if (bad++ < 4)
                     std::fprintf(stderr, "crash after write %llu (recovery cut at %llu): target=%s staging=%d\n",
@@ -460,11 +477,144 @@ void TestCrashAtEveryWrite(bool target_exists)
         v = Remount();
         EXPECT_TRUE(Write(v, kTarget, roots, new_bytes) == PrivFsWriteStatus::Ok);
         EXPECT_EQ(ReadAll(v, kTarget), new_bytes);
+        EXPECT_EQ(ReadAll(v, kOther), other_bytes);
     }
     std::fprintf(stderr, "crash matrix (target_exists=%d): %llu writes, %llu cases, %u bad\n", target_exists,
                  static_cast<unsigned long long>(total), static_cast<unsigned long long>(cases), bad);
     EXPECT_EQ(bad, 0u);
     Rewind(base);
+}
+
+std::string Pattern(std::size_t n, char seed)
+{
+    std::string out(n, '\0');
+    for (std::size_t i = 0; i < n; ++i)
+        out[i] = static_cast<char>(static_cast<std::size_t>(static_cast<unsigned char>(seed)) + (i * 5) % 23);
+    return out;
+}
+
+// FAT32 driver (fat32_create.cpp DeleteInDir, fat32_write.cpp TruncateAtLoc):
+// a delete or shrink torn at ANY write, then another writer allocating after
+// the remount, then a delete of the victim, must never touch the other file.
+// With the old order (free the chain, then update the record) a torn op left
+// the record over freed clusters; the new file took them (the allocation
+// rover restarts at cluster 2 on mount) and the victim's delete zeroed the
+// other file's chain. `shrink_to` < 0 means delete.
+void TestTornReleaseNeverCrossLinks(long shrink_to)
+{
+    const std::string victim = Pattern(5000, 'a');
+    const std::string other = Pattern(5000, 'K');
+    const char* kVictim = "/data/victim.bin";
+    auto op = [&](const Volume* vol)
+    {
+        if (shrink_to < 0)
+            return Fat32DeleteAtPath(vol, kVictim);
+        return Fat32TruncateAtPath(vol, kVictim, static_cast<u64>(shrink_to)) == shrink_to;
+    };
+    const std::string after =
+        (shrink_to < 0) ? std::string("<absent>") : victim.substr(0, static_cast<std::size_t>(shrink_to));
+    const Volume* v = Mount();
+    EXPECT_EQ(Fat32CreateAtPath(v, kVictim, victim.data(), victim.size()), static_cast<i64>(victim.size()));
+    (void)Fat32Shutdown();
+    const std::size_t base = Checkpoint();
+    v = Remount();
+    const u64 total = WithBudget(-1, [&] { EXPECT_TRUE(op(v)); });
+    EXPECT_TRUE(total >= 2u);
+    u32 bad = 0;
+    for (u64 n = 0; n < total; ++n)
+    {
+        Rewind(base);
+        v = Remount();
+        (void)WithBudget(static_cast<long>(n), [&] { (void)op(v); });
+        v = Remount();
+        const std::string seen = ReadAll(v, kVictim);
+        // A shrink may land as old, new, or new size over a longer chain
+        // (the record commits first); never a record over freed clusters.
+        const bool victim_ok = seen == victim || seen == after;
+        EXPECT_EQ(Fat32CreateAtPath(v, kOther, other.data(), other.size()), static_cast<i64>(other.size()));
+        if (Exists(v, kVictim))
+            (void)Fat32DeleteAtPath(v, kVictim);
+        v = Remount();
+        const bool other_ok = ReadAll(v, kOther) == other;
+        if ((!victim_ok || !other_ok) && bad++ < 3)
+            std::fprintf(stderr, "torn release(%ld) after write %llu: victim=%s other intact=%d\n", shrink_to,
+                         static_cast<unsigned long long>(n), victim_ok ? "ok" : "torn", other_ok);
+    }
+    std::fprintf(stderr, "torn release(%ld) matrix: %llu writes, %u bad\n", shrink_to,
+                 static_cast<unsigned long long>(total), bad);
+    EXPECT_EQ(bad, 0u);
+    Rewind(base);
+}
+
+// A quarantine rename torn after planting the quarantine record leaves the
+// staging and quarantine records owning one chain. Recovery must finish the
+// rename (dropping the staging record without freeing) instead of renaming it
+// to a second quarantine slot or deleting it, either of which leaves the
+// surviving quarantine copy over freed clusters once another writer runs.
+void TestTornQuarantineRename(bool target_appears)
+{
+    const std::string junk = Pattern(3000, 'j');
+    const std::string other = Pattern(4000, 'Q');
+    const auto roots = DataRoot();
+    const Volume* v = Mount();
+    EXPECT_EQ(Fat32CreateAtPath(v, kStaging, junk.data(), junk.size()), static_cast<i64>(junk.size()));
+    (void)Fat32Shutdown();
+    const std::size_t base = Checkpoint();
+    v = Remount();
+    const u64 total =
+        WithBudget(-1, [&] { EXPECT_TRUE(PrivFsRecover(v, kTarget, roots) == PrivFsRecoverStatus::Quarantined); });
+    u32 bad = 0;
+    for (u64 n = 0; n < total; ++n)
+    {
+        Rewind(base);
+        v = Remount();
+        (void)WithBudget(static_cast<long>(n), [&] { (void)PrivFsRecover(v, kTarget, roots); });
+        v = Remount();
+        if (target_appears)
+            EXPECT_EQ(Fat32CreateAtPath(v, kTarget, "t", 1), 1);
+        const PrivFsRecoverStatus rs = PrivFsRecover(v, kTarget, roots);
+        EXPECT_EQ(Fat32CreateAtPath(v, kOther, other.data(), other.size()), static_cast<i64>(other.size()));
+        // Removing the quarantine copy must not disturb anything else.
+        const std::string q0 = ReadAll(v, "/data/cfg.txt.~pwbad0");
+        (void)Fat32DeleteAtPath(v, "/data/cfg.txt.~pwbad0");
+        v = Remount();
+        const bool ok = rs != PrivFsRecoverStatus::Failed && !Exists(v, kStaging) &&
+                        !Exists(v, "/data/cfg.txt.~pwbad1") && ReadAll(v, kOther) == other &&
+                        (q0 == junk || (target_appears && q0 == "<absent>"));
+        if (!ok && bad++ < 3)
+            std::fprintf(stderr, "torn quarantine (target=%d) after write %llu: q0=%s q1=%d staging=%d other=%d\n",
+                         target_appears, static_cast<unsigned long long>(n),
+                         q0 == junk ? "junk" : q0.substr(0, 8).c_str(), Exists(v, "/data/cfg.txt.~pwbad1"),
+                         Exists(v, kStaging), ReadAll(v, kOther) == other);
+    }
+    std::fprintf(stderr, "torn quarantine matrix (target=%d): %llu writes, %u bad\n", target_appears,
+                 static_cast<unsigned long long>(total), bad);
+    EXPECT_EQ(bad, 0u);
+    Rewind(base);
+}
+
+// Step 0 commits a pending earlier write, then step 1 for the new bytes fails
+// (disk full): the target changed in this call, so the write must not claim
+// OldPreserved.
+void TestPromotedThenStageFailIsNotOldPreserved()
+{
+    const Volume* v = Mount();
+    const std::string pending(512, 'P');
+    PlantVerifiedStaging(v, pending);
+    const u32 n = FillVolume(v);
+    EXPECT_TRUE(n >= 2u);
+    // Free two fillers: room to promote `pending`, nowhere near enough to
+    // stage 64 KiB (the fill can leave a few clusters a directory slot
+    // could not use).
+    char name[32];
+    std::snprintf(name, sizeof(name), "/FILL%04u.BIN", n - 1);
+    EXPECT_TRUE(Fat32DeleteAtPath(v, name));
+    std::snprintf(name, sizeof(name), "/FILL%04u.BIN", n - 2);
+    EXPECT_TRUE(Fat32DeleteAtPath(v, name));
+    const PrivFsWriteStatus st = Write(v, kTarget, DataRoot(), std::string(65536, 'N'));
+    EXPECT_TRUE(st == PrivFsWriteStatus::Failed);
+    EXPECT_EQ(ReadAll(v, kTarget), pending);
+    EXPECT_FALSE(Exists(v, kStaging));
 }
 
 // fs.write may not forge a staging copy or overwrite a quarantined one.
@@ -474,6 +624,27 @@ void TestReservedNamesRefused()
     EXPECT_TRUE(Write(v, kStaging, DataRoot(), "forged") == PrivFsWriteStatus::BadPath);
     EXPECT_TRUE(Write(v, "/data/cfg.txt.~pwbad0", DataRoot(), "x") == PrivFsWriteStatus::BadPath);
     EXPECT_FALSE(Exists(v, kStaging));
+
+    // FAT lookup folds case: case variants reach the real recovery copies,
+    // so the refusal is case-insensitive.
+    PlantVerifiedStaging(v, "pending");
+    EXPECT_TRUE(Exists(v, "/data/CFG.TXT.~PWTMP"));
+    EXPECT_TRUE(Write(v, "/data/CFG.TXT.~PWTMP", DataRoot(), "forged") == PrivFsWriteStatus::BadPath);
+    EXPECT_TRUE(Write(v, "/data/cfg.txt.~PwBad0", DataRoot(), "x") == PrivFsWriteStatus::BadPath);
+    EXPECT_TRUE(PrivFsRecover(v, "/data/cfg.txt.~PWTMP", DataRoot()) == PrivFsRecoverStatus::BadPath);
+
+    // Lookup matches long names only: the staging copy's generated 8.3 alias
+    // (basis "CFGTXT" + "~1", extension "~PW") does not resolve, so writing
+    // that name can never reach the staging copy.
+    DirEntry e{};
+    EXPECT_FALSE(Fat32LookupPath(v, "/data/CFGTXT~1.~PW", &e));
+    // ...although the alias is on disk: a plain 8.3 create of it collides.
+    EXPECT_TRUE(Fat32CreateAtPath(v, "/data/CFGTXT~1.~PW", "z", 1) < 0);
+    EXPECT_TRUE(Write(v, "/data/CFGTXT~1.~PW", DataRoot(), "alias") != PrivFsWriteStatus::Ok);
+    std::vector<u8> expect(duetos::web::priv::kPrivFsStagingHeaderBytes + 7);
+    EXPECT_TRUE(duetos::web::priv::PrivFsEncodeStagingHeader("pending", 7, expect.data()));
+    std::memcpy(expect.data() + duetos::web::priv::kPrivFsStagingHeaderBytes, "pending", 7);
+    EXPECT_EQ(ReadAll(v, kStaging), std::string(expect.begin(), expect.end()));
 }
 
 // The sequence runs under the volume lock: while another thread holds it the
@@ -561,6 +732,12 @@ int main()
     TestOrphanUnverifiedStagingQuarantined();
     TestVerifiedStagingRecovery();
     TestReservedNamesRefused();
+    TestTornReleaseNeverCrossLinks(/*delete*/ -1);
+    TestTornReleaseNeverCrossLinks(/*truncate to*/ 0);
+    TestTornReleaseNeverCrossLinks(/*shrink to*/ 700);
+    TestTornQuarantineRename(/*target_appears=*/false);
+    TestTornQuarantineRename(/*target_appears=*/true);
+    TestPromotedThenStageFailIsNotOldPreserved();
     TestCrashAtEveryWrite(/*target_exists=*/true);
     TestCrashAtEveryWrite(/*target_exists=*/false);
     TestHeldVolumeLockReportsBusy();

@@ -61,27 +61,6 @@ bool StrEq(const char* a, const char* b)
     return a[i] == b[i];
 }
 
-bool EndsWith(const char* s, const char* suffix)
-{
-    const u32 n = StrLen(s);
-    const u32 m = StrLen(suffix);
-    return n >= m && StrEq(s + (n - m), suffix);
-}
-
-bool Contains(const char* s, const char* needle)
-{
-    const u32 m = StrLen(needle);
-    for (u32 i = 0; s[i] != '\0'; ++i)
-    {
-        u32 j = 0;
-        while (j < m && s[i + j] == needle[j])
-            ++j;
-        if (j == m)
-            return true;
-    }
-    return false;
-}
-
 const char* Basename(const char* p)
 {
     const char* b = p;
@@ -89,6 +68,35 @@ const char* Basename(const char* p)
         if (p[i] == '/')
             b = &p[i + 1];
     return b;
+}
+
+char FoldAscii(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// ASCII case-insensitive substring test: FAT name lookup folds case, so a
+// reserved-name check that did not would let `X.~PWTMP` reach the real entry.
+bool ContainsCI(const char* s, const char* needle)
+{
+    const u32 m = StrLen(needle);
+    for (u32 i = 0; s[i] != '\0'; ++i)
+    {
+        u32 j = 0;
+        while (j < m && FoldAscii(s[i + j]) == FoldAscii(needle[j]))
+            ++j;
+        if (j == m)
+            return true;
+    }
+    return false;
+}
+
+// A name this module reserves for its recovery copies (any case, anywhere in
+// the basename: `x.~pwtmp`, `x.~PwBad0`, `x.~pwtmp.y`).
+bool IsReservedName(const char* path)
+{
+    const char* b = Basename(path);
+    return ContainsCI(b, kPrivFsStagingSuffix) || ContainsCI(b, kPrivFsQuarantineSuffix);
 }
 
 // `base` + `suffix` (+ one digit when digit >= 0) into out[kPathCap], then
@@ -268,6 +276,33 @@ PrivFsWriteStatus CommitLocked(const fat::Volume* v, const char* canon, const ch
     return PrivFsWriteStatus::Ok;
 }
 
+// A rename onto a quarantine name torn between planting the new record and
+// retiring the staging record leaves both owning one chain. If `staging`
+// shares its (non-empty) chain with a quarantine slot, finish that rename:
+// Fat32RenameAtPath recognises the shared chain and retires the staging
+// record WITHOUT freeing (deleting it would free clusters the quarantine copy
+// still owns). True if it handled the staging copy (`*ok` = it succeeded).
+bool FinishTornQuarantine(const fat::Volume* v, const char* canon, const char* staging, const sp::Roots& roots,
+                          bool* ok)
+{
+    fat::DirEntry se;
+    if (Probe(v, staging, &se) != Node::File || se.first_cluster < 2)
+        return false;
+    char q[kPathCap];
+    fat::DirEntry qe;
+    for (int d = 0; d <= 9; ++d)
+    {
+        if (!SiblingPath(canon, kPrivFsQuarantineSuffix, d, roots, q))
+            return false;
+        if (Probe(v, q, &qe) != Node::File || qe.first_cluster != se.first_cluster)
+            continue;
+        KLOG_WARN_S(kLogSub, "torn quarantine rename finished; staging record dropped", "path", q);
+        *ok = fat::Fat32RenameAtPath(v, staging, q);
+        return true;
+    }
+    return false;
+}
+
 // Rename an unverifiable staging copy (no target exists) to the first free
 // quarantine name. Never deletes it.
 bool QuarantineLocked(const fat::Volume* v, const char* canon, const char* staging, const sp::Roots& roots)
@@ -320,6 +355,10 @@ PrivFsRecoverStatus RecoverLocked(const fat::Volume* v, const char* canon, const
                       : PrivFsRecoverStatus::Failed;
         }
     }
+    else if (bool torn_ok = false; FinishTornQuarantine(v, canon, staging, roots, &torn_ok))
+    {
+        out = torn_ok ? PrivFsRecoverStatus::StaleRemoved : PrivFsRecoverStatus::Failed;
+    }
     else if (t == Node::File)
     {
         // Unverified with a live target: it never got past step 1 (or is a
@@ -336,6 +375,26 @@ PrivFsRecoverStatus RecoverLocked(const fat::Volume* v, const char* canon, const
     if (s.buf != nullptr)
         mm::KFree(s.buf);
     return out;
+}
+
+// Check, under the volume lock, the target and form the staging name one
+// write or recovery works on. FAT lookup folds case, so the reserved-name test
+// is case-insensitive (`CFG.TXT.~PWTMP` names the real staging copy); lookup
+// matches long names only, never an entry's 8.3 alias (`CFGTXT~1.~PW` does not
+// resolve - see the host test), so no alias form can reach a recovery copy.
+PrivFsWriteStatus ResolveNames(const fat::Volume* v, const char* canon, const sp::Roots& roots, char* staging)
+{
+    if (IsReservedName(canon))
+        return PrivFsWriteStatus::BadPath;
+    fat::DirEntry e;
+    if (Probe(v, canon, &e) == Node::Dir)
+        return PrivFsWriteStatus::NotFile;
+    // The staging copy is a second write: it must satisfy the same scope as
+    // the target (a single-file root does not cover it, and then the write
+    // fails closed instead of touching a path outside the armed scope).
+    if (!PrivFsStagingPath(canon, staging, kPathCap) || !SiblingPath(canon, kPrivFsStagingSuffix, -1, roots, staging))
+        return PrivFsWriteStatus::BadPath;
+    return PrivFsWriteStatus::Ok;
 }
 
 } // namespace
@@ -379,45 +438,49 @@ PrivFsWriteStatus PrivFsWriteReplace(const fat::Volume* v, const char* canon, co
     if (canon == nullptr || (data == nullptr && len != 0) || len > kPrivFsMaxPayloadBytes)
         return PrivFsWriteStatus::Failed;
     // Recovery copies are this module's alone: fs.write may not forge a
-    // staging file or overwrite a quarantined one.
-    if (EndsWith(canon, kPrivFsStagingSuffix) || Contains(Basename(canon), kPrivFsQuarantineSuffix))
-        return PrivFsWriteStatus::BadPath;
-    // The staging copy is a second write: it must satisfy the same scope as
-    // the target (a single-file root does not cover it, and then the write
-    // fails closed instead of touching a path outside the armed scope).
-    char staging[kPathCap];
-    if (!PrivFsStagingPath(canon, staging, sizeof(staging)) ||
-        !SiblingPath(canon, kPrivFsStagingSuffix, -1, roots, staging))
+    // staging file or overwrite a quarantined one (case-insensitively).
+    if (IsReservedName(canon))
         return PrivFsWriteStatus::BadPath;
 
     VolumeLockScope lock(v);
     if (!lock.Held())
         return PrivFsWriteStatus::Busy;
 
-    fat::DirEntry e;
-    if (Probe(v, canon, &e) == Node::Dir)
-        return PrivFsWriteStatus::NotFile;
-    if (RecoverLocked(v, canon, staging, roots) == PrivFsRecoverStatus::Failed)
+    char staging[kPathCap];
+    const PrivFsWriteStatus names = ResolveNames(v, canon, roots, staging);
+    if (names != PrivFsWriteStatus::Ok)
+        return names;
+    const PrivFsRecoverStatus recovered = RecoverLocked(v, canon, staging, roots);
+    if (recovered == PrivFsRecoverStatus::Failed)
         return PrivFsWriteStatus::RecoveryPending;
+    fat::DirEntry e;
     const bool had_target = Probe(v, canon, &e) == Node::File;
 
     // Step 1: staging copy = header + payload, verified and flushed.
     const u64 total = static_cast<u64>(kPrivFsStagingHeaderBytes) + len;
     u8* buf = static_cast<u8*>(mm::KMalloc(total));
-    if (buf == nullptr)
-        return PrivFsWriteStatus::OldPreserved;
-    (void)PrivFsEncodeStagingHeader(data, len, buf);
-    const u8* src = static_cast<const u8*>(data);
-    for (u32 i = 0; i < len; ++i)
-        buf[kPrivFsStagingHeaderBytes + i] = src[i];
-    if (!CreateVerified(v, staging, buf, total))
+    bool staged = false;
+    if (buf != nullptr)
     {
-        mm::KFree(buf);
-        // The target was not touched in this call, and step 0 left it either
-        // absent or complete; still re-check before claiming it survived.
+        (void)PrivFsEncodeStagingHeader(data, len, buf);
+        const u8* src = static_cast<const u8*>(data);
+        for (u32 i = 0; i < len; ++i)
+            buf[kPrivFsStagingHeaderBytes + i] = src[i];
+        staged = CreateVerified(v, staging, buf, total);
+    }
+    if (!staged)
+    {
+        if (buf != nullptr)
+            mm::KFree(buf);
+        // This call never touched the target, and step 0 left it either
+        // absent or complete. A copy that verified but failed to flush holds
+        // exactly the new bytes: drop it so it is not rolled forward later.
         if (Probe(v, staging, &e) == Node::File)
             (void)fat::Fat32DeleteAtPath(v, staging);
-        if (had_target && Probe(v, canon, &e) != Node::File)
+        // OldPreserved promises the target still holds what it held when the
+        // caller issued this write. If step 0 just rolled an interrupted
+        // earlier write forward, it changed in this call: report Failed.
+        if (recovered == PrivFsRecoverStatus::Promoted || (had_target && Probe(v, canon, &e) != Node::File))
             return PrivFsWriteStatus::Failed;
         return PrivFsWriteStatus::OldPreserved;
     }
@@ -432,13 +495,14 @@ PrivFsRecoverStatus PrivFsRecover(const fat::Volume* v, const char* canon, const
 {
     if (v == nullptr)
         return PrivFsRecoverStatus::NoVolume;
-    char staging[kPathCap];
-    if (canon == nullptr || !PrivFsStagingPath(canon, staging, sizeof(staging)) ||
-        !SiblingPath(canon, kPrivFsStagingSuffix, -1, roots, staging))
+    if (canon == nullptr || IsReservedName(canon))
         return PrivFsRecoverStatus::BadPath;
     VolumeLockScope lock(v);
     if (!lock.Held())
         return PrivFsRecoverStatus::Busy;
+    char staging[kPathCap];
+    if (ResolveNames(v, canon, roots, staging) != PrivFsWriteStatus::Ok)
+        return PrivFsRecoverStatus::BadPath;
     return RecoverLocked(v, canon, staging, roots);
 }
 

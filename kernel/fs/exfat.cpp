@@ -2047,9 +2047,13 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         return static_cast<i64>(new_size);
     }
 
-    // Shrink. Walk to the last cluster the new size still needs, mark
-    // it EOC, and free everything after it. new_size == 0 releases the
-    // whole chain and clears first_cluster.
+    // Shrink. Walk to the last cluster the new size still needs, commit the
+    // stream extension (new size / first cluster) FIRST, then mark that
+    // cluster EOC and free everything after it. new_size == 0 releases the
+    // whole chain and clears first_cluster. Record-first means a crash or a
+    // failed write in between can only leak clusters; freeing first would
+    // leave the stream entry over freed clusters that a later allocation
+    // hands to another file (cross-linking, which is not recoverable).
     const u64 keep_clusters = (new_size == 0) ? 0ULL : (((new_size - 1ULL) / cb) + 1ULL);
     if (keep_clusters > kMaxChainClusters)
     {
@@ -2058,11 +2062,9 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         return -1;
     }
     u32 new_first = loc.first_cluster;
-
+    u32 last_kept = 0;
     if (keep_clusters == 0)
     {
-        if (loc.first_cluster >= 2u && !FreeChain(*v, bm, loc.first_cluster))
-            return -1;
         new_first = 0;
     }
     else
@@ -2077,22 +2079,29 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
                 return -1;
             cluster = next;
         }
-        u32 tail = 0;
-        if (!ReadFatEntry(*v, cluster, &tail))
-            return -1;
-        if (!WriteFatEntry(*v, cluster, kExfatEoc))
-            return -1;
-        if (tail < kExfatBadCluster && IsValidCluster(*v, tail))
-        {
-            if (!FreeChain(*v, bm, tail))
-                return -1;
-        }
+        last_kept = cluster;
     }
     if (!PatchStreamSize(*v, loc, new_first, new_size))
     {
+        // Nothing released yet; a materialized chain is unreferenced again
+        // (the stream still says NoFatChain), so drop it as before.
+        if (materialized)
+            ClearFatRange(*v, loc.first_cluster, materialized_clusters);
         if (parent_is_root)
             RefreshRootSnapshot(*v);
         return -1;
+    }
+    if (keep_clusters == 0)
+    {
+        if (loc.first_cluster >= 2u)
+            (void)FreeChain(*v, bm, loc.first_cluster); // failure = leak only
+    }
+    else
+    {
+        u32 tail = 0;
+        if (ReadFatEntry(*v, last_kept, &tail) && WriteFatEntry(*v, last_kept, kExfatEoc) && tail < kExfatBadCluster &&
+            IsValidCluster(*v, tail))
+            (void)FreeChain(*v, bm, tail); // failure = leak only
     }
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     if (parent_is_root)

@@ -1306,21 +1306,23 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
         return static_cast<i64>(new_size);
     }
 
+    // Shrinks commit the record BEFORE releasing clusters (as DeleteInDir
+    // does): a crash or failed write in between can only leak the released
+    // clusters, never leave the record pointing at (or past the end of a
+    // chain into) clusters another file may be handed after a remount.
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
     if (new_size == 0)
     {
-        if (e->first_cluster >= 2)
-        {
-            // The chain goes back to the free pool, but the file keeps its
-            // directory slot and slot generation: its identity is unchanged
-            // (open fds / mappings keep working and see the new size), and a
-            // file that later takes these clusters has another slot or
-            // another slot generation, so it can never alias this one.
-            if (!FreeClusterChain(*v, e->first_cluster))
-                return -1;
-        }
+        // The chain goes back to the free pool, but the file keeps its
+        // directory slot and slot generation: its identity is unchanged
+        // (open fds / mappings keep working and see the new size), and a
+        // file that later takes these clusters has another slot or
+        // another slot generation, so it can never alias this one.
+        const u32 first_to_free = e->first_cluster;
         if (!Fat32RecordStore(*v, loc, true, 0, true, 0))
             return -1;
+        if (first_to_free >= 2 && !FreeClusterChain(*v, first_to_free))
+            KLOG_WARN_V("fs/fat32", "truncate: chain free failed; clusters leaked from cluster", first_to_free);
         return 0;
     }
 
@@ -1340,16 +1342,20 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
             return -1;
         cluster = next;
     }
+    // Record first (size only: the kept prefix of the chain is unchanged),
+    // then cut the chain at the new last cluster, then free the tail.
     const u32 first_to_free = ReadFatEntry(*v, cluster);
-    if (!WriteFatEntry(*v, cluster, 0x0FFFFFFFu))
-        return -1;
-    if (first_to_free >= 2 && first_to_free < 0x0FFFFFF8u)
-    {
-        if (!FreeClusterChain(*v, first_to_free))
-            return -1;
-    }
     if (!Fat32RecordStore(*v, loc, false, 0, true, static_cast<u32>(new_size)))
         return -1;
+    if (!WriteFatEntry(*v, cluster, 0x0FFFFFFFu))
+    {
+        // The record already claims only the kept prefix; the uncut tail
+        // stays owned by this chain (no leak, no alias), so the shrink holds.
+        KLOG_WARN_V("fs/fat32", "truncate: chain cut failed; tail kept after cluster", cluster);
+        return static_cast<i64>(new_size);
+    }
+    if (first_to_free >= 2 && first_to_free < 0x0FFFFFF8u && !FreeClusterChain(*v, first_to_free))
+        KLOG_WARN_V("fs/fat32", "truncate: tail free failed; clusters leaked from cluster", first_to_free);
     return static_cast<i64>(new_size);
 }
 
