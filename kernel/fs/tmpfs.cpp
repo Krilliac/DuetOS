@@ -18,6 +18,7 @@ struct TmpFsSlot
 {
     bool in_use;
     u32 length;
+    u64 owner; // 0 = public; else the caller key of a private file's creator
     char name[kTmpFsNameMax];
     char content[kTmpFsContentMax];
 };
@@ -75,13 +76,30 @@ void CopyName(const char* src, char* dst)
     dst[i] = '\0';
 }
 
-TmpFsSlot* Find(const char* name)
+// Names in the private namespace (kTmpFsPrivatePrefix) exist only as
+// private files: the public API never creates or renames into them.
+bool IsPrivateName(const char* name)
+{
+    for (u32 i = 0; kTmpFsPrivatePrefix[i] != '\0'; ++i)
+    {
+        if (name[i] != kTmpFsPrivatePrefix[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Lock held. The file `name` as caller `me` sees it: public files, plus
+// `me`'s own private files. Another caller's private file is invisible.
+TmpFsSlot* Find(const char* name, u64 me)
 {
     for (u32 i = 0; i < kTmpFsSlotCount; ++i)
     {
-        if (g_slots[i].in_use && NameEq(g_slots[i].name, name))
+        TmpFsSlot& s = g_slots[i];
+        if (s.in_use && (s.owner == 0 || s.owner == me) && NameEq(s.name, name))
         {
-            return &g_slots[i];
+            return &s;
         }
     }
     return nullptr;
@@ -92,15 +110,65 @@ TmpFsSlot* Find(const char* name)
 // and the klog line sink (boot_bringup.cpp appends each log line to
 // /tmp/boot.log from whatever context logged it, possibly with IRQs off
 // and other locks held). Hence an irqsave spinlock, and a LEAF lock:
-// nothing is called while it is held (no klog, no callback), so it can
-// never be taken twice on one CPU or in an inverted order. Critical
+// nothing is called while it is held (no klog, no callback), so normal
+// code never takes it twice on one CPU or in an inverted order. Critical
 // sections are bounded: a 16-slot scan plus at most a 512-byte copy.
 constinit sync::SpinLock g_flat_lock{};
+
+// Caller identity for private files (TmpFsSetCallerKeyFn). Read outside
+// the lock: a word-sized pointer published once at shell init.
+constinit TmpFsCallerKeyFn g_caller_key_fn = nullptr;
+
+u64 CallerKey()
+{
+    const TmpFsCallerKeyFn fn = __atomic_load_n(&g_caller_key_fn, __ATOMIC_ACQUIRE);
+    return fn != nullptr ? fn() : 0;
+}
+
+// g_flat_lock holder. An NMI (the NMI watchdog logs before it panics)
+// that logs while its CPU already holds the lock reaches the boot.log
+// sink with the lock self-held: a blocking acquire would spin forever.
+// That re-entry is refused instead (Owned() false: the operation fails
+// and the log line is not appended); contention from another CPU still
+// waits FIFO.
+class FlatLockGuard
+{
+  public:
+    FlatLockGuard() : m_owned(false)
+    {
+        core::Result<sync::IrqFlags> r = sync::SpinLockTryAcquire(g_flat_lock);
+        if (r.has_value())
+        {
+            m_flags = r.value();
+            m_owned = true;
+        }
+        else if (r.error() != core::ErrorCode::Deadlock)
+        {
+            m_flags = sync::SpinLockAcquire(g_flat_lock);
+            m_owned = true;
+        }
+    }
+    ~FlatLockGuard()
+    {
+        if (m_owned)
+        {
+            sync::SpinLockRelease(g_flat_lock, m_flags);
+        }
+    }
+    FlatLockGuard(const FlatLockGuard&) = delete;
+    FlatLockGuard& operator=(const FlatLockGuard&) = delete;
+
+    bool Owned() const { return m_owned; }
+
+  private:
+    sync::IrqFlags m_flags{};
+    bool m_owned;
+};
 
 // Lock held. nullptr when the table is full (the caller warns after
 // releasing the lock: a warning logged here would re-enter through the
 // klog line sink).
-TmpFsSlot* AllocSlot(const char* name)
+TmpFsSlot* AllocSlot(const char* name, u64 owner)
 {
     for (u32 i = 0; i < kTmpFsSlotCount; ++i)
     {
@@ -108,6 +176,7 @@ TmpFsSlot* AllocSlot(const char* name)
         {
             g_slots[i].in_use = true;
             g_slots[i].length = 0;
+            g_slots[i].owner = owner;
             CopyName(name, g_slots[i].name);
             g_slots[i].content[0] = '\0';
             return &g_slots[i];
@@ -116,14 +185,15 @@ TmpFsSlot* AllocSlot(const char* name)
     return nullptr;
 }
 
-// Lock held: the named file, created when absent; nullptr (and *full set)
-// when the slot table is exhausted.
-TmpFsSlot* FindOrAlloc(const char* name, bool* full)
+// Lock held: the public file `name`, created when absent; nullptr (and
+// *full set) when the slot table is exhausted. Callers have refused
+// private names already, so a visible match is always public.
+TmpFsSlot* FindOrAllocPublic(const char* name, u64 me, bool* full)
 {
-    TmpFsSlot* s = Find(name);
+    TmpFsSlot* s = Find(name, me);
     if (s == nullptr)
     {
-        s = AllocSlot(name);
+        s = AllocSlot(name, 0);
         *full = s == nullptr;
     }
     return s;
@@ -138,17 +208,27 @@ void WarnSlotTableFull()
 
 } // namespace
 
+void TmpFsSetCallerKeyFn(TmpFsCallerKeyFn fn)
+{
+    __atomic_store_n(&g_caller_key_fn, fn, __ATOMIC_RELEASE);
+}
+
 bool TmpFsTouch(const char* name)
 {
-    if (!NameIsValid(name))
+    if (!NameIsValid(name) || IsPrivateName(name))
     {
         return false;
     }
+    const u64 me = CallerKey();
     bool full = false;
     {
-        sync::SpinLockGuard guard(g_flat_lock);
+        FlatLockGuard guard;
+        if (!guard.Owned())
+        {
+            return false;
+        }
         // Already present is a no-op success, matching coreutils touch.
-        (void)FindOrAlloc(name, &full);
+        (void)FindOrAllocPublic(name, me, &full);
     }
     if (full)
     {
@@ -159,7 +239,7 @@ bool TmpFsTouch(const char* name)
 
 bool TmpFsWrite(const char* name, const char* bytes, u32 len)
 {
-    if (!NameIsValid(name))
+    if (!NameIsValid(name) || IsPrivateName(name))
     {
         return false;
     }
@@ -173,10 +253,66 @@ bool TmpFsWrite(const char* name, const char* bytes, u32 len)
     {
         len = kTmpFsContentMax; // truncate — matches fs write semantics on a full device
     }
+    const u64 me = CallerKey();
     bool full = false;
     {
-        sync::SpinLockGuard guard(g_flat_lock);
-        TmpFsSlot* s = FindOrAlloc(name, &full);
+        FlatLockGuard guard;
+        if (!guard.Owned())
+        {
+            return false;
+        }
+        TmpFsSlot* s = FindOrAllocPublic(name, me, &full);
+        if (s != nullptr)
+        {
+            for (u32 i = 0; i < len; ++i)
+            {
+                s->content[i] = bytes[i];
+            }
+            s->length = len;
+        }
+    }
+    if (full)
+    {
+        WarnSlotTableFull();
+    }
+    return !full;
+}
+
+bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
+{
+    if (!NameIsValid(name) || !IsPrivateName(name) || (bytes == nullptr && len > 0))
+    {
+        return false;
+    }
+    const u64 me = CallerKey();
+    if (me == 0)
+    {
+        return false; // no caller identity: a private file could not stay private
+    }
+    if (len > kTmpFsContentMax)
+    {
+        len = kTmpFsContentMax;
+    }
+    bool full = false;
+    {
+        FlatLockGuard guard;
+        if (!guard.Owned())
+        {
+            return false;
+        }
+        TmpFsSlot* s = Find(name, me); // never another caller's file
+        if (s == nullptr)
+        {
+            for (u32 i = 0; i < kTmpFsSlotCount; ++i)
+            {
+                if (g_slots[i].in_use && NameEq(g_slots[i].name, name))
+                {
+                    return false; // the name is another caller's private file
+                }
+            }
+            s = AllocSlot(name, me);
+            full = s == nullptr;
+        }
         if (s != nullptr)
         {
             for (u32 i = 0; i < len; ++i)
@@ -195,7 +331,7 @@ bool TmpFsWrite(const char* name, const char* bytes, u32 len)
 
 bool TmpFsAppend(const char* name, const char* bytes, u32 len)
 {
-    if (!NameIsValid(name))
+    if (!NameIsValid(name) || IsPrivateName(name))
     {
         return false;
     }
@@ -203,11 +339,16 @@ bool TmpFsAppend(const char* name, const char* bytes, u32 len)
     {
         return false;
     }
+    const u64 me = CallerKey();
     bool full = false;
     u32 written = 0;
     {
-        sync::SpinLockGuard guard(g_flat_lock);
-        TmpFsSlot* s = FindOrAlloc(name, &full);
+        FlatLockGuard guard;
+        if (!guard.Owned())
+        {
+            return false;
+        }
+        TmpFsSlot* s = FindOrAllocPublic(name, me, &full);
         while (s != nullptr && written < len && s->length < kTmpFsContentMax)
         {
             s->content[s->length++] = bytes[written++];
@@ -222,8 +363,9 @@ bool TmpFsAppend(const char* name, const char* bytes, u32 len)
 
 bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out)
 {
-    sync::SpinLockGuard guard(g_flat_lock);
-    TmpFsSlot* s = Find(name);
+    const u64 me = CallerKey();
+    FlatLockGuard guard;
+    TmpFsSlot* s = guard.Owned() ? Find(name, me) : nullptr;
     if (s == nullptr)
     {
         return false;
@@ -241,8 +383,9 @@ bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out)
 
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
-    sync::SpinLockGuard guard(g_flat_lock);
-    const TmpFsSlot* s = Find(name);
+    const u64 me = CallerKey();
+    FlatLockGuard guard;
+    const TmpFsSlot* s = guard.Owned() ? Find(name, me) : nullptr;
     if (s == nullptr)
     {
         return false;
@@ -261,30 +404,43 @@ bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 
 bool TmpFsUnlink(const char* name)
 {
-    sync::SpinLockGuard guard(g_flat_lock);
-    TmpFsSlot* s = Find(name);
+    const u64 me = CallerKey();
+    FlatLockGuard guard;
+    TmpFsSlot* s = guard.Owned() ? Find(name, me) : nullptr;
     if (s == nullptr)
     {
         return false;
     }
-    s->in_use = false;
+    // Clear the whole slot: the next file allocated here must not
+    // inherit this one's bytes (pipe output, captured secrets).
+    for (u32 i = 0; i < kTmpFsContentMax; ++i)
+    {
+        s->content[i] = '\0';
+    }
+    for (u32 i = 0; i < kTmpFsNameMax; ++i)
+    {
+        s->name[i] = '\0';
+    }
     s->length = 0;
-    s->name[0] = '\0';
+    s->owner = 0;
+    s->in_use = false;
     return true;
 }
 
 bool TmpFsRename(const char* src, const char* dst)
 {
-    if (!NameIsValid(src) || !NameIsValid(dst))
+    // Private files never move, and nothing moves into their namespace.
+    if (!NameIsValid(src) || !NameIsValid(dst) || IsPrivateName(src) || IsPrivateName(dst))
     {
         return false;
     }
-    sync::SpinLockGuard guard(g_flat_lock);
-    if (Find(dst) != nullptr)
+    const u64 me = CallerKey();
+    FlatLockGuard guard;
+    if (!guard.Owned() || Find(dst, me) != nullptr)
     {
         return false; // refuse implicit overwrite
     }
-    TmpFsSlot* s = Find(src);
+    TmpFsSlot* s = Find(src, me);
     if (s == nullptr)
     {
         return false;
@@ -310,17 +466,24 @@ void TmpFsEnumerate(TmpFsEnumCb cb, void* cookie)
     }
     // Snapshot under the lock, call back outside it (the callbacks print
     // to the console, which must not run under a leaf irqsave lock).
+    // Other callers' private files are not listed.
+    const u64 me = CallerKey();
     char names[kTmpFsSlotCount][kTmpFsNameMax];
     u32 lengths[kTmpFsSlotCount];
     u32 count = 0;
     {
-        sync::SpinLockGuard guard(g_flat_lock);
+        FlatLockGuard guard;
+        if (!guard.Owned())
+        {
+            return;
+        }
         for (u32 i = 0; i < kTmpFsSlotCount; ++i)
         {
-            if (g_slots[i].in_use)
+            const TmpFsSlot& s = g_slots[i];
+            if (s.in_use && (s.owner == 0 || s.owner == me))
             {
-                CopyName(g_slots[i].name, names[count]);
-                lengths[count] = g_slots[i].length;
+                CopyName(s.name, names[count]);
+                lengths[count] = s.length;
                 ++count;
             }
         }
@@ -343,7 +506,7 @@ void TmpFsSelfTest()
     bool pre_in_use[kTmpFsSlotCount];
     u32 pre_live = 0;
     {
-        sync::SpinLockGuard guard(g_flat_lock);
+        FlatLockGuard guard;
         for (u32 i = 0; i < kTmpFsSlotCount; ++i)
         {
             pre_in_use[i] = g_slots[i].in_use;
@@ -512,7 +675,7 @@ void TmpFsSelfTest()
         u32 post_live = 0;
         bool pre_kept = true;
         {
-            sync::SpinLockGuard guard(g_flat_lock);
+            FlatLockGuard guard;
             for (u32 i = 0; i < kTmpFsSlotCount; ++i)
             {
                 if (g_slots[i].in_use)

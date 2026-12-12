@@ -41,14 +41,35 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
     duetos::crypto::ScopeWipe wipe_captured{captured_buf, sizeof(captured_buf)};
     duetos::crypto::ScopeWipe wipe_combined{combined, sizeof(combined)};
 
-    // Build "<right> /tmp/<name>" (the previous stage's output as the last
-    // arg) before anything runs: a line that cannot hold the whole path is
-    // refused, never run with a cut-off path.
+    // Build the right half with the path as the last arg of its FIRST
+    // command: "<b> /tmp/<name>" or, for `b | c`, "<b> /tmp/<name> | c", so
+    // b reads this stage's output and its own stage then hands b's output
+    // to c. Built before anything runs: a line that cannot hold the whole
+    // path is refused, never run with a cut-off path.
     char name[kPipeFileNameMax];
     PipeFileName(chain_index, name);
+    u32 cut = 0;
+    while (right[cut] != '\0' && right[cut] != '|')
+    {
+        ++cut;
+    }
+    u32 head = cut;
+    while (head > 0 && (right[head - 1] == ' ' || right[head - 1] == '\t'))
+    {
+        --head;
+    }
     const char path_prefix[] = " /tmp/";
-    const char* const parts[] = {right, path_prefix, name};
+    const char rest_sep[] = " ";
+    const char* const parts[] = {path_prefix, name, right[cut] != '\0' ? rest_sep : "", right + cut};
     u32 ci = 0;
+    for (u32 i = 0; i < head; ++i)
+    {
+        if (ci + 1 >= sizeof(combined))
+        {
+            return PipeStageResult::LineTooLong;
+        }
+        combined[ci++] = right[i];
+    }
     for (const char* part : parts)
     {
         for (u32 i = 0; part[i] != '\0'; ++i)
@@ -76,17 +97,19 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
         return PipeStageResult::CaptureBusy;
     }
 
-    if (!duetos::fs::TmpFsWrite(name, captured_buf, captured))
+    if (!duetos::fs::TmpFsWritePrivate(name, captured_buf, captured))
     {
         return PipeStageResult::PublishFailed;
     }
 
-    // The right half may itself be a pipe: it recurses on this chain and
-    // reuses (then unlinks) the same file, one stage after another.
+    // The right half may itself be a pipe: its own stage runs b (which
+    // reads this file to the end first), then overwrites the same file
+    // with b's output for c and unlinks it; the unlink below then finds
+    // nothing, which is fine.
     run(combined);
 
-    // Drop the temp file so `ls /tmp` stays clean.
-    duetos::fs::TmpFsUnlink(name);
+    // Drop the temp file (and wipe its slot) so `ls /tmp` stays clean.
+    (void)duetos::fs::TmpFsUnlink(name);
     return PipeStageResult::Ran;
 }
 

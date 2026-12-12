@@ -7,17 +7,20 @@
  *
  * Dispatch splits a line at its first `|` and hands the halves here: the
  * left half runs with its console output captured, the output is published
- * as a tmpfs file, and the right half runs with that file's path appended
- * as its last argument (`cat`, `grep`, `head`, `wc`, ... read a path last).
- * A multi-stage line recurses through the right half.
+ * as a tmpfs file, and the first command of the right half runs with that
+ * file's path as its last argument (`cat`, `grep`, `head`, `wc`, ... read
+ * a path last). For `a | b | c` the right half becomes
+ * `b /tmp/<file> | c`, whose own stage hands b's output on to c.
  *
  * Dispatch runs on several tasks at once (keyboard / serial / terminal /
  * OSK ShellSubmit, drsh, scripts). The stage therefore shares nothing
  * between invocation chains: the capture buffer lives on the calling
- * frame (console capture is per task), and the tmpfs file is named after
- * the caller's DispatchChain slot (shell_depth.h), so two chains piping at
- * once never read or overwrite each other's output. Nested stages of ONE
- * chain reuse its file name; they run one after another on one task.
+ * frame (console capture is per task), and the file is a PRIVATE tmpfs
+ * file (TmpFsWritePrivate, keyed by the calling task's ShellChainKey,
+ * registered in ShellInit): no other chain or user path can read, list,
+ * overwrite, unlink or pre-create it. Its `__pipeNN__` name (the
+ * DispatchChain slot) only keeps live chains' files apart. Nested stages
+ * of ONE chain reuse the file; they run one after another on one task.
  *
  * Context: task context only (never IRQ), on the task that owns the
  * DispatchChain slot `chain_index`. Stack: kTmpFsContentMax (512) +

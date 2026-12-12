@@ -154,6 +154,9 @@ static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
 void ShellInit()
 {
     duetos::drivers::video::ConsoleMuxInit();
+    // Pipe stages publish private tmpfs files keyed by the calling task's
+    // chain (shell_pipe.h); without this, TmpFsWritePrivate refuses.
+    duetos::fs::TmpFsSetCallerKeyFn(&ShellChainKey);
     g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
     (void)duetos::drivers::video::ConsoleSetActiveSession(g_shell_session);
 
@@ -631,6 +634,34 @@ void ShellSelfTest()
             arch::SerialWrite("[shell-selftest] FAIL (builtin-pipe)\n");
             ok = false;
         }
+
+        // A wrapper loop (`alias t=time t`) stops at kMaxDispatchNesting
+        // with a refusal instead of overflowing the kernel stack. The
+        // innermost level prints the refusal first, so it leads the capture.
+        bool nest_ok = AliasSet("w2s_nest", "time w2s_nest");
+        char nest_out[128] = {};
+        u32 nest_len = 0u;
+        char nest_line[] = "w2s_nest";
+        const bool nest_capturing = nest_ok && duetos::drivers::video::ConsoleBeginCapture(
+                                                   nest_out, static_cast<u32>(sizeof(nest_out)), &nest_len);
+        if (nest_capturing)
+        {
+            Dispatch(nest_line);
+        }
+        duetos::drivers::video::ConsoleEndCapture();
+        (void)AliasUnset("w2s_nest");
+        const char nest_want[] = "SHELL: COMMAND NESTING TOO DEEP";
+        const u32 nest_want_len = static_cast<u32>(sizeof(nest_want) - 1u);
+        nest_ok = nest_capturing && nest_len >= nest_want_len;
+        for (u32 k = 0u; nest_ok && k < nest_want_len; ++k)
+        {
+            nest_ok = nest_out[k] == nest_want[k];
+        }
+        if (!nest_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (dispatch-nesting)\n");
+            ok = false;
+        }
         ok &= ShellSwitchSession(saved_sid);
 
         ok &= ConsoleMuxCloseSession(sid);
@@ -660,8 +691,8 @@ void ShellSelfTest()
     g_shell_self_test_passed = ok;
     if (ok)
     {
-        arch::SerialWrite(
-            "[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, secret-verbs)\n");
+        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, "
+                          "dispatch-nesting, secret-verbs)\n");
     }
     else
     {

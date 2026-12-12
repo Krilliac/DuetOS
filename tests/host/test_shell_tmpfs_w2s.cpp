@@ -234,11 +234,96 @@ void TestReadCopySnapshot()
     EXPECT_TRUE(fs::TmpFsUnlink("w2s_copy"));
 }
 
+thread_local u64 t_caller_key = 0;
+u64 TestCallerKey()
+{
+    return t_caller_key;
+}
+
+u32 CountListed()
+{
+    u32 live = 0;
+    fs::TmpFsEnumerate([](const char*, u32, void* c) { ++*static_cast<u32*>(c); }, &live);
+    return live;
+}
+
+// A pipe handoff file is private to the caller key that wrote it: no
+// other key (another shell chain) can read, list, overwrite, unlink,
+// rename or squat it, and nobody can make a public file in the prefix.
+void TestPrivateFilesInvisibleToOthers()
+{
+    fs::TmpFsSetCallerKeyFn(nullptr);
+    EXPECT_FALSE(fs::TmpFsWritePrivate("__pipe01__", "x", 1)); // no identity
+
+    fs::TmpFsSetCallerKeyFn(&TestCallerKey);
+    t_caller_key = 1;
+    EXPECT_TRUE(fs::TmpFsWritePrivate("__pipe01__", "secret", 6));
+    EXPECT_FALSE(fs::TmpFsWritePrivate("w2s_public", "x", 1)); // not in the prefix
+    char out[16] = {};
+    u32 n = 0;
+    EXPECT_TRUE(fs::TmpFsReadCopy("__pipe01__", out, sizeof(out), &n));
+    EXPECT_EQ(n, 6u);
+    EXPECT_EQ(CountListed(), 1u);
+
+    t_caller_key = 2;
+    EXPECT_FALSE(fs::TmpFsReadCopy("__pipe01__", out, sizeof(out), &n));
+    EXPECT_FALSE(fs::TmpFsRead("__pipe01__", nullptr, &n));
+    EXPECT_EQ(CountListed(), 0u);
+    EXPECT_FALSE(fs::TmpFsWrite("__pipe01__", "evil", 4));
+    EXPECT_FALSE(fs::TmpFsAppend("__pipe01__", "evil", 4));
+    EXPECT_FALSE(fs::TmpFsTouch("__pipe01__"));
+    EXPECT_FALSE(fs::TmpFsUnlink("__pipe01__"));
+    EXPECT_FALSE(fs::TmpFsRename("__pipe01__", "w2s_stolen"));
+    EXPECT_FALSE(fs::TmpFsWritePrivate("__pipe01__", "evil", 4)); // name taken
+    EXPECT_TRUE(fs::TmpFsWrite("w2s_pub", "p", 1));
+    EXPECT_FALSE(fs::TmpFsRename("w2s_pub", "__pipe02__"));
+    EXPECT_FALSE(fs::TmpFsTouch("__pipe02__"));
+    EXPECT_TRUE(fs::TmpFsUnlink("w2s_pub"));
+
+    t_caller_key = 1;
+    EXPECT_TRUE(fs::TmpFsReadCopy("__pipe01__", out, sizeof(out), &n));
+    EXPECT_TRUE(std::memcmp(out, "secret", 6) == 0);
+    EXPECT_TRUE(fs::TmpFsUnlink("__pipe01__"));
+    t_caller_key = 0;
+    fs::TmpFsSetCallerKeyFn(nullptr);
+}
+
+// Unlink clears the slot, so the next file there cannot see old bytes.
+void TestUnlinkZeroesSlot()
+{
+    EXPECT_TRUE(fs::TmpFsWrite("w2s_zero", "hunter2hunter2", 14));
+    EXPECT_TRUE(fs::TmpFsUnlink("w2s_zero"));
+    bool clean = true;
+    for (u32 i = 0; i < fs::kTmpFsSlotCount; ++i)
+    {
+        for (u32 j = 0; j < fs::kTmpFsContentMax; ++j)
+        {
+            clean = clean && fs::g_slots[i].content[j] == '\0';
+        }
+    }
+    EXPECT_TRUE(clean);
+}
+
+// An NMI that logs while its CPU holds the lock re-enters through the
+// boot.log sink: the operation must fail, not deadlock or panic.
+void TestSelfHeldLockFailsInsteadOfDeadlock()
+{
+    const sync::IrqFlags f = sync::SpinLockAcquire(fs::g_flat_lock);
+    EXPECT_FALSE(fs::TmpFsAppend("w2s_nmi", "line", 4));
+    EXPECT_FALSE(fs::TmpFsReadCopy("w2s_nmi", nullptr, 0, nullptr));
+    sync::SpinLockRelease(fs::g_flat_lock, f);
+    EXPECT_TRUE(fs::TmpFsAppend("w2s_nmi", "line", 4));
+    EXPECT_TRUE(fs::TmpFsUnlink("w2s_nmi"));
+}
+
 } // namespace
 
 int main()
 {
     TestConcurrentOwnFilesStayIntact();
     TestReadCopySnapshot();
+    TestPrivateFilesInvisibleToOthers();
+    TestUnlinkZeroesSlot();
+    TestSelfHeldLockFailsInsteadOfDeadlock();
     return duetos_host_test::finish_main("shell_tmpfs_w2s");
 }

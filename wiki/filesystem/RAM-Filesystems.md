@@ -135,7 +135,20 @@ sink (appending `/tmp/boot.log` from whatever context logged) use the
 slot table at once. One irqsave spinlock (`g_flat_lock`) guards it. It
 is a leaf lock: nothing is called while it is held, so the "slot table
 full" warning is logged after it is released. Critical sections are a
-16-slot scan plus at most a 512-byte copy.
+16-slot scan plus at most a 512-byte copy. Every entry point takes it by
+try-then-acquire: when this CPU already holds it (an NMI, e.g. the NMI
+watchdog, logging into the boot.log sink mid-operation) the call fails
+instead of self-deadlocking, and that log line is not appended.
+`TmpFsUnlink` zeroes the freed slot's name and content.
+
+### Private files
+
+Names starting with `__pipe` (`kTmpFsPrivatePrefix`) are private: only
+`TmpFsWritePrivate` creates them, owned by the caller key the shell
+registers (`TmpFsSetCallerKeyFn(&ShellChainKey)`, one key per task).
+Every other key's read, list, write, append, touch, unlink and rename miss
+them, and the public API refuses to create or rename anything into the
+prefix. The shell's pipe stages use this for their handoff files.
 
 ### Why kept separate from ramfs
 

@@ -713,7 +713,11 @@ void CmdWatch(u32 argc, char** argv)
     }
     if (secs == 0)
         secs = 1; // 0 would be a hot loop; bash watch defaults to 2
+    // `buf` / `run` may hold a secret verb's line: wiped on every exit.
     char buf[kInputMax];
+    char run[kInputMax];
+    duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
+    duetos::crypto::ScopeWipe wipe_run{run, sizeof(run)};
     JoinArgsToBuf(argc, argv, 2, buf, sizeof(buf));
     // Bound iterations so a wedged terminal doesn't loop forever.
     constexpr u32 kCap = 1000;
@@ -726,7 +730,6 @@ void CmdWatch(u32 argc, char** argv)
         }
         // Re-tokenise needs a writable copy each time; Dispatch
         // mutates its argument when it splits args.
-        char run[kInputMax];
         for (u32 k = 0; k < sizeof(run); ++k)
             run[k] = buf[k];
         Dispatch(run);
@@ -759,12 +762,14 @@ void CmdScript(u32 argc, char** argv)
         return;
     }
     char cmd[kInputMax];
+    duetos::crypto::ScopeWipe wipe_cmd{cmd, sizeof(cmd)};
     JoinArgsToBuf(argc, argv, 2, cmd, sizeof(cmd));
     // Capture into a stack buffer sized to the tmpfs slot cap, then
     // commit in one TmpFsWrite. ConsoleBeginCapture mirrors writes
     // into our buffer while still emitting them to the live console
     // — same pattern the pipe operator uses.
     char capbuf[duetos::fs::kTmpFsContentMax];
+    duetos::crypto::ScopeWipe wipe_capbuf{capbuf, sizeof(capbuf)};
     u32 cap_used = 0;
     duetos::drivers::video::ConsoleBeginCapture(capbuf, sizeof(capbuf), &cap_used);
     Dispatch(cmd);

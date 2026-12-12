@@ -479,7 +479,9 @@ void CmdTime(u32 argc, char** argv)
     // sub-dispatch goes through the full pipeline (alias /
     // env / redirect), so `time alias` and `time ls /etc`
     // both work.
+    // May hold a secret verb's line (`time login a pw`): wiped on exit.
     char buf[kInputMax];
+    duetos::crypto::ScopeWipe wipe_buf{buf, sizeof(buf)};
     u32 o = 0;
     for (u32 i = 1; i < argc; ++i)
     {
@@ -663,7 +665,12 @@ void CmdRepeat(u32 argc, char** argv)
     }
     // Join argv[2..] into one line for Dispatch. Tokenisation
     // of args is preserved verbatim on the join.
+    // The joined line may be a secret verb's (`repeat 1 login a pw`):
+    // wiped with its per-iteration copy on every exit.
     char line[kInputMax];
+    char copy[kInputMax];
+    duetos::crypto::ScopeWipe wipe_line{line, sizeof(line)};
+    duetos::crypto::ScopeWipe wipe_copy{copy, sizeof(copy)};
     u32 o = 0;
     for (u32 i = 2; i < argc; ++i)
     {
@@ -682,7 +689,6 @@ void CmdRepeat(u32 argc, char** argv)
         }
         // Dispatch mutates `line`, so we need a fresh copy
         // each iteration.
-        char copy[kInputMax];
         for (u32 j = 0; j < sizeof(copy); ++j)
         {
             copy[j] = line[j];
@@ -1205,13 +1211,52 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
 
         if (ws->kind[s] == ShellExternalKind::None)
         {
-            char builtin_cmd[kInputMax] = {};
-            u32 bw = 0;
-            for (u32 k = 0; ws->raw_stages[s][k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
-                builtin_cmd[bw++] = ws->raw_stages[s][k];
+            // A builtin stage that cannot run as asked is refused, never run
+            // altered: a line (plus the pipe path when it reads the previous
+            // stage) that does not fit, a pipe file that cannot be written,
+            // or no free capture level for a mid-pipeline stage.
+            const auto refuse = [&](const char* why)
+            {
+                if (prev_read_pipe >= 0)
+                {
+                    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(prev_read_pipe));
+                    prev_read_pipe = -1;
+                }
+                if (next_pipe >= 0)
+                {
+                    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(next_pipe));
+                    ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
+                }
+                ConsoleWriteln(why);
+                spawn_failed = true;
+            };
 
-            bool have_tmp_pipe = false;
-            if (prev_read_pipe >= 0)
+            const bool reads_prev = prev_read_pipe >= 0;
+            const char path_prefix[] = " /tmp/";
+            const char* const parts[] = {ws->raw_stages[s], reads_prev ? path_prefix : "", reads_prev ? pipe_name : ""};
+            char builtin_cmd[kInputMax] = {};
+            duetos::crypto::ScopeWipe wipe_cmd{builtin_cmd, sizeof(builtin_cmd)};
+            u32 bw = 0;
+            bool fits = true;
+            for (const char* part : parts)
+            {
+                for (u32 k = 0; fits && part[k] != '\0'; ++k)
+                {
+                    fits = bw + 1 < sizeof(builtin_cmd);
+                    if (fits)
+                    {
+                        builtin_cmd[bw++] = part[k];
+                    }
+                }
+            }
+            builtin_cmd[bw] = '\0';
+            if (!fits)
+            {
+                refuse("SHELL: PIPE LINE TOO LONG");
+                break;
+            }
+
+            if (reads_prev)
             {
                 u32 drained = 0;
                 (void)DrainPipeToBufferOrConsole(static_cast<u32>(prev_read_pipe), ws->capture_buf,
@@ -1228,31 +1273,40 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
                     }
                     break;
                 }
-                duetos::fs::TmpFsWrite(pipe_name, ws->capture_buf, drained);
-                have_tmp_pipe = true;
-                const char suffix[] = " /tmp/";
-                for (u32 k = 0; suffix[k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
-                    builtin_cmd[bw++] = suffix[k];
-                for (u32 k = 0; pipe_name[k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
-                    builtin_cmd[bw++] = pipe_name[k];
+                // Private to this chain (shell_pipe.h), like the builtin pipe.
+                if (!duetos::fs::TmpFsWritePrivate(pipe_name, ws->capture_buf, drained))
+                {
+                    refuse("SHELL: PIPE FILE COULD NOT BE WRITTEN");
+                    break;
+                }
             }
-            builtin_cmd[bw] = '\0';
 
             if (is_last)
             {
                 Dispatch(builtin_cmd);
-                if (have_tmp_pipe)
-                    duetos::fs::TmpFsUnlink(pipe_name);
+                if (reads_prev)
+                    (void)duetos::fs::TmpFsUnlink(pipe_name);
                 final_was_builtin = true;
                 break;
             }
 
             u32 captured = 0;
-            duetos::drivers::video::ConsoleBeginCapture(ws->capture_buf, sizeof(ws->capture_buf), &captured);
-            Dispatch(builtin_cmd);
+            const bool capturing =
+                duetos::drivers::video::ConsoleBeginCapture(ws->capture_buf, sizeof(ws->capture_buf), &captured);
+            if (capturing)
+            {
+                Dispatch(builtin_cmd);
+            }
             duetos::drivers::video::ConsoleEndCapture();
-            if (have_tmp_pipe)
-                duetos::fs::TmpFsUnlink(pipe_name);
+            if (reads_prev)
+                (void)duetos::fs::TmpFsUnlink(pipe_name);
+            if (!capturing)
+            {
+                // Uncaptured, the stage's output would reach the console
+                // (or another capture) and the next stage would get nothing.
+                refuse("SHELL: PIPE CAPTURE BUSY, COMMAND NOT RUN");
+                break;
+            }
 
             const u32 to_push = (captured < ::duetos::ipc::kPipeBufBytes) ? captured : ::duetos::ipc::kPipeBufBytes;
             if (to_push > 0)
@@ -1452,6 +1506,15 @@ void Dispatch(char* line)
         return;
     }
     DispatchDepths& depth = chain.Depths();
+    // Wrappers (`time`, `repeat`, `watch`, `assert`, `script`, aliases of
+    // them) re-dispatch with no cap of their own: `alias t=time t` would
+    // recurse until the kernel stack overflowed.
+    if (chain.Nesting() > kMaxDispatchNesting)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: COMMAND NESTING TOO DEEP");
+        return;
+    }
 
     // Dispatch never writes past the caller's NUL: callers hand in
     // buffers of every size (a script line is kScriptLineMax = 64

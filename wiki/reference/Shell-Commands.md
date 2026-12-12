@@ -62,12 +62,18 @@ the dispatcher (`RequireAdmin`).
   polled by `seq`, `sort`, `grep`, `sleep`, `pause`, `yes`, …).
 - `cmd >  /tmp/out` and `cmd >> /tmp/out` redirect to a tmpfs file.
 - `a | b` pipes the captured stdout of `a` as a trailing path arg to
-  `b`. Multi-stage pipes recurse. The capture buffer is per call and the
-  temp file is per invocation chain (`/tmp/__pipeNN__`, `NN` = the
-  caller's Dispatch-chain slot, `kernel/shell/shell_pipe.{h,cpp}`), so the
-  console shell, drsh and scripts can pipe at the same time without
-  reading each other's output. A pipe whose capture cannot start, or
-  whose right half cannot hold the appended path, is refused (`$?` = 1).
+  `b`; in `a | b | c` the path goes to `b`, whose own stage then hands
+  `b`'s output to `c`. The capture buffer is per call and the temp file
+  (`/tmp/__pipeNN__`, `kernel/shell/shell_pipe.{h,cpp}`) is a private
+  tmpfs file of the calling task's chain: no other session, script or
+  user path can read, list, overwrite, delete or pre-create it, and no
+  public file can be made under the `__pipe` prefix. A pipe whose capture
+  cannot start, whose file cannot be written, or whose line cannot hold
+  the appended path is refused (`$?` = 1), in the external-process
+  pipeline (`linuxexec` / `peexec` stages) as well.
+- Commands that re-dispatch (`time`, `repeat`, `watch`, `assert`, aliases
+  of them) nest at most `kMaxDispatchNesting` (24) Dispatch frames per
+  chain; `alias t=time t` stops with `SHELL: COMMAND NESTING TOO DEEP`.
 - `$VAR` substitutes a whole token from the env table. The env and alias
   tables and `$?` are one shell-wide state shared by every session (`$?`
   is the most recent command on any task; see the GAP notes in

@@ -33,6 +33,12 @@ namespace duetos::core::shell::internal
 {
 
 inline constexpr u32 kDispatchChainSlots = 16;
+// Most nested Dispatch frames one chain may hold. Each level keeps a few
+// kInputMax line buffers (a pipe stage adds 768 bytes), so the cap keeps a
+// wrapper loop well inside the 128 KiB (kKernelStackPages) task stack
+// while leaving room for an 8-stage pipe (kMaxPipeDepth) under a `source`
+// and a wrapper.
+inline constexpr u32 kMaxDispatchNesting = 24;
 
 struct DispatchDepths
 {
@@ -56,6 +62,10 @@ class DispatchChain
     // the chain's lifetime and unique among live chains, so it can name
     // per-chain resources (the pipe file, shell_pipe.h). Precondition: Ok().
     u32 Index() const;
+    // Live DispatchChain frames of this chain (1 = outermost). Dispatch
+    // caps it so wrapper loops (`alias t=time t`) cannot exhaust the
+    // kernel stack. Precondition: Ok().
+    u32 Nesting() const;
 
   private:
     struct Slot* m_slot;

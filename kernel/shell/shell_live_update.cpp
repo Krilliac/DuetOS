@@ -226,8 +226,9 @@ void RetirePriorPid(LiveSlot* slot)
 // out via RamfsCopyFileBytes, which holds the ramfs mutation lock
 // for /scratch nodes and the snapshot lock for snapshot nodes, so
 // validation and spawn both see one stable copy (no torn read and
-// no validate-then-spawn TOCTOU). The legacy tmpfs has no lock; its
-// bytes are copied into the same scratch buffer before validation.
+// no validate-then-spawn TOCTOU). The legacy tmpfs file is copied into
+// the same scratch buffer under the tmpfs lock (TmpFsReadCopy), so it
+// too is one consistent snapshot before validation.
 //
 // Returns false if the path doesn't resolve.
 bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** bytes_out, u64* len_out,
@@ -238,13 +239,9 @@ bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** b
     *immutable_out = false;
     if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
     {
-        const char* src = nullptr;
-        u32 src_len = 0;
-        if (!duetos::fs::TmpFsRead(tmp_leaf, &src, &src_len))
+        u32 n = 0;
+        if (!duetos::fs::TmpFsReadCopy(tmp_leaf, tmp_scratch, tmp_cap, &n))
             return false;
-        const u32 n = (src_len > tmp_cap) ? tmp_cap : src_len;
-        for (u32 i = 0; i < n; ++i)
-            tmp_scratch[i] = src[i];
         *bytes_out = reinterpret_cast<const u8*>(tmp_scratch);
         *len_out = n;
         return true;

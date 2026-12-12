@@ -93,8 +93,11 @@ void ConsoleEndCapture()
 
 namespace duetos::fs
 {
-bool TmpFsWrite(const char* name, const char* bytes, u32 len)
+std::atomic<bool> g_fail_publish{false};
+bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
 {
+    if (g_fail_publish.load())
+        return false;
     std::lock_guard<std::mutex> g(g_fs_lock);
     if (len > kTmpFsContentMax)
         len = kTmpFsContentMax;
@@ -257,6 +260,77 @@ void TestLongRightHalfRefused()
     th.join();
 }
 
+// The left half ran but its output could not be stored: the right half
+// must not run (it would read nothing, or a stale file).
+void TestPublishFailedSkipsRightHalf()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "publish-chain-ok");
+            char left[] = "emit lost";
+            t_left_runs = 0;
+            t_right_runs = 0;
+            duetos::fs::g_fail_publish.store(true);
+            const PipeStageResult r = RunBuiltinPipeStage(left, "cat", chain.Index(), &Run);
+            duetos::fs::g_fail_publish.store(false);
+            Check(r == PipeStageResult::PublishFailed, "publish-failed-reported");
+            Check(t_left_runs == 1 && t_right_runs == 0, "publish-failed-skips-right");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "publish-failed-leaves-no-file");
+        });
+    th.join();
+}
+
+// Dispatch caps a chain at kMaxDispatchNesting frames: Nesting() counts
+// this task's live DispatchChain frames.
+void TestNestingCountsFrames()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain outer;
+            Check(outer.Ok() && outer.Nesting() == 1u, "nesting-outer");
+            {
+                DispatchChain inner;
+                Check(inner.Nesting() == 2u && outer.Nesting() == 2u, "nesting-inner");
+            }
+            Check(outer.Nesting() == 1u, "nesting-unwound");
+        });
+    th.join();
+}
+
+thread_local std::string t_last_line;
+void Record(char* line)
+{
+    if (std::strncmp(line, "emit ", 5) != 0)
+        t_last_line = line;
+}
+
+// `a | b | c`: the path goes to b (the right half's first command), so
+// b's own stage hands b's output on to c instead of b running without
+// a's output and c getting the file twice.
+void TestMultiStagePathGoesToFirstCommand()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "multi-chain-ok");
+            char name[kPipeFileNameMax];
+            PipeFileName(chain.Index(), name);
+            char left[] = "emit x";
+            Check(RunBuiltinPipeStage(left, "grep y  | wc", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "multi-ran");
+            Check(t_last_line == std::string("grep y /tmp/") + name + " | wc", "multi-path-before-next-pipe");
+            char left2[] = "emit x";
+            Check(RunBuiltinPipeStage(left2, "cat", chain.Index(), &Record) == PipeStageResult::Ran, "single-ran");
+            Check(t_last_line == std::string("cat /tmp/") + name, "single-path-last");
+        });
+    th.join();
+}
+
 } // namespace
 
 int main()
@@ -265,6 +339,9 @@ int main()
     TestConcurrentPipelinesStayApart();
     TestCaptureBusyRunsNothing();
     TestLongRightHalfRefused();
+    TestPublishFailedSkipsRightHalf();
+    TestNestingCountsFrames();
+    TestMultiStagePathGoesToFirstCommand();
     if (g_failures.load() != 0)
     {
         std::fprintf(stderr, "shell_pipe_w2s: %d of %d checks failed\n", g_failures.load(), g_checks.load());

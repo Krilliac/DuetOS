@@ -15823,16 +15823,28 @@ Up / Down, `assert`, script errors) all derive from `kShellSecretVerbs`
 (`kernel/shell/shell_secret_line.h`) and judge the line as it will expand:
 `$NAME` words count as their env value, and alias expansions are followed
 into the aliases / `$NAME`s they name, a bounded number of levels and
-lookups (an exhausted lookup budget masks). Ruled out: a second per-path
-verb list, and judging only the typed text, which let `time $X a pw` or an
-alias of an alias carry a password past the mask.
+lookups. A word that still expands when the depth or the lookup budget
+runs out masks (fails closed): `time` re-dispatches through alias
+expansion with no limit of its own, so `a1=time a2` ... `a5=login` would
+otherwise leak. A direct self-reference (`alias ls=ls -la`) is skipped so
+it is not over-masked. Ruled out: a second per-path verb list, judging
+only the typed text, and treating an unfollowed chain as not secret.
 The builtin pipe stage (`kernel/shell/shell_pipe.{h,cpp}`) captures into a
-per-call buffer and publishes to `/tmp/__pipeNN__`, named after the caller's
-DispatchChain slot. Ruled out: one static buffer plus one `/tmp/__pipe__`,
-which crossed the output of the console shell, drsh and scripts piping at
-once. The flat tmpfs slot table got an irqsave leaf spinlock (the klog
-boot.log sink appends from any context) and a copy-out read,
-`TmpFsReadCopy`.
+per-call buffer and publishes a PRIVATE flat-tmpfs file: names under the
+`__pipe` prefix exist only via `TmpFsWritePrivate`, owned by the caller key
+the shell registers (`ShellChainKey`, the task), and every other key's
+read, list, write, unlink and rename miss them; the public API refuses the
+prefix. Ruled out: one static buffer plus one `/tmp/__pipe__` (crossed
+concurrent chains' output), world-readable per-chain names (predictable,
+so any session could read or squat another's pipe), and an in-kernel
+per-chain buffer with no file (every pipe consumer reads a path). The flat
+tmpfs slot table got an irqsave leaf spinlock (the klog boot.log sink
+appends from any context) taken by try-then-acquire, so a same-CPU
+re-entry (an NMI that logs) fails the operation instead of
+self-deadlocking, a copy-out read `TmpFsReadCopy`, and an unlink that
+zeroes the slot. Shell wrappers that re-dispatch are capped by a per-chain
+Dispatch nesting limit rather than a counter per wrapper, which would
+miss a wrapper added later.
 The env and alias tables stay unlocked, marked GAP. They are one shell-wide
 configuration, their strings stay NUL-bounded at every instant (no
 out-of-bounds read), and a lock would need every pointer-returning

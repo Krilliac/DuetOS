@@ -28,7 +28,9 @@
  * several tasks (console, drsh, scripts) and the klog boot.log sink
  * use it concurrently. TmpFsRead's content pointer is NOT covered
  * once the call returns (see there); TmpFsEnumerate calls back
- * outside the lock with snapshot names.
+ * outside the lock with snapshot names. A re-entry on a CPU that
+ * already holds the lock (an NMI that logs) fails the operation
+ * instead of deadlocking.
  */
 
 namespace duetos::fs
@@ -37,6 +39,26 @@ namespace duetos::fs
 constexpr u32 kTmpFsNameMax = 32;
 constexpr u32 kTmpFsContentMax = 512;
 constexpr u32 kTmpFsSlotCount = 16;
+
+/// Private files: names starting with kTmpFsPrivatePrefix exist only as
+/// files private to the caller key that created them (TmpFsWritePrivate).
+/// Every other caller sees no such file: read, list, write, append,
+/// unlink and rename all miss it, and the public API refuses to create or
+/// rename anything into the prefix, so the name cannot be squatted. The
+/// kernel shell's pipe stage hands one stage's output to the next this
+/// way (kernel/shell/shell_pipe.h).
+inline constexpr char kTmpFsPrivatePrefix[] = "__pipe";
+
+/// Caller identity for private files: a non-zero key per caller (the
+/// shell registers its per-task chain key at init). Unset, every caller
+/// is key 0 and TmpFsWritePrivate refuses. Callable from any context.
+using TmpFsCallerKeyFn = u64 (*)();
+void TmpFsSetCallerKeyFn(TmpFsCallerKeyFn fn);
+
+/// Create or overwrite the private file `name` (must start with
+/// kTmpFsPrivatePrefix) of the calling key. Fails when there is no caller
+/// key, the name is another key's private file, or the table is full.
+bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len);
 
 /// Create an empty file with `name` if no file of that name
 /// exists. If it already exists, does nothing. Returns true on
@@ -71,7 +93,8 @@ bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out);
 /// the file doesn't exist.
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out);
 
-/// Remove a file by name. Returns true if it was present.
+/// Remove a file by name (zeroing its slot). Returns true if it was
+/// present.
 bool TmpFsUnlink(const char* name);
 
 /// Rename a file from `src` to `dst`. v0 semantics:

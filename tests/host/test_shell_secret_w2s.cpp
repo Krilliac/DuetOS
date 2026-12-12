@@ -109,6 +109,57 @@ void TestAliasThroughAliasOrVar()
     EXPECT_FALSE(HasSecret("ls /tmp"));
 }
 
+void TestDeepChainsFailClosed()
+{
+    // `time` re-dispatches through alias expansion with no limit, so a
+    // chain deeper than the masker follows may still end in `login`.
+    ResetTables();
+    EXPECT_TRUE(AliasSet("a1", "time a2"));
+    EXPECT_TRUE(AliasSet("a2", "time a3"));
+    EXPECT_TRUE(AliasSet("a3", "time a4"));
+    EXPECT_TRUE(AliasSet("a4", "time a5"));
+    EXPECT_TRUE(AliasSet("a5", "login"));
+    EXPECT_TRUE(HasSecret("a1 alice hunter2"));
+    EXPECT_EQ(Masked("a1 alice hunter2"), std::string("a1 ") + std::string(13u, '*') + "\n");
+    EXPECT_EQ(Typed("a1 alice hunter2"), std::string("a1 ") + std::string(13u, '*'));
+
+    // The same through a 5-deep $VAR chain.
+    ResetTables();
+    EXPECT_TRUE(EnvSet("X1", "$X2"));
+    EXPECT_TRUE(EnvSet("X2", "$X3"));
+    EXPECT_TRUE(EnvSet("X3", "$X4"));
+    EXPECT_TRUE(EnvSet("X4", "$X5"));
+    EXPECT_TRUE(EnvSet("X5", "login"));
+    EXPECT_TRUE(HasSecret("time $X1 alice hunter2"));
+
+    // Depth exhaustion fails closed even when the end is harmless.
+    ResetTables();
+    EXPECT_TRUE(AliasSet("n1", "time n2"));
+    EXPECT_TRUE(AliasSet("n2", "time n3"));
+    EXPECT_TRUE(AliasSet("n3", "time n4"));
+    EXPECT_TRUE(AliasSet("n4", "time n5"));
+    EXPECT_TRUE(AliasSet("n5", "ls"));
+    EXPECT_TRUE(HasSecret("n1 /tmp"));
+    // ...but a chain within the depth limit is judged exactly.
+    EXPECT_FALSE(HasSecret("n3 /tmp"));
+}
+
+void TestLookupBudgetFailsClosed()
+{
+    // 8 + 64 lookups exceed kSecretLookupBudget (64) at depth 2 < 3, and
+    // nothing in the tree is a secret verb: only the budget masks it.
+    ResetTables();
+    EXPECT_TRUE(AliasSet("b", "c c c c c c c c"));
+    EXPECT_TRUE(AliasSet("c", "d d d d d d d d"));
+    EXPECT_TRUE(AliasSet("d", "z"));
+    EXPECT_TRUE(HasSecret("b x"));
+    EXPECT_EQ(Masked("b x"), std::string("b *\n"));
+    // A smaller tree within budget is not secret.
+    EXPECT_TRUE(AliasSet("b", "c c"));
+    EXPECT_TRUE(AliasSet("c", "d d"));
+    EXPECT_FALSE(HasSecret("b x"));
+}
+
 void TestPlainLinesUnchanged()
 {
     ResetTables();
@@ -139,6 +190,8 @@ int main()
 {
     TestEnvVarNamingSecretVerb();
     TestAliasThroughAliasOrVar();
+    TestDeepChainsFailClosed();
+    TestLookupBudgetFailsClosed();
     TestPlainLinesUnchanged();
     TestHistoryReplaceLineMasks();
     return duetos_host_test::finish_main("shell_secret_w2s");

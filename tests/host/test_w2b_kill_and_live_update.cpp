@@ -225,12 +225,13 @@ u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len)
     std::memcpy(dst, n->file_bytes + offset, c);
     return c;
 }
-bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out)
+bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     if (!g_tmp_planted || std::strcmp(name, "app") != 0)
         return false;
-    *bytes_out = kTmpImage;
-    *len_out = sizeof(kTmpImage);
+    const u32 n = sizeof(kTmpImage) < out_cap ? static_cast<u32>(sizeof(kTmpImage)) : out_cap;
+    std::memcpy(out, kTmpImage, n);
+    *len_out = n;
     return true;
 }
 } // namespace duetos::fs

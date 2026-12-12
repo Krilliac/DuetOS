@@ -34,8 +34,10 @@
  * them before a wrapper re-dispatches), and an expansion is searched again
  * for aliases / `$NAME`s it names (`alias t=time a` with `alias a=login`),
  * kSecretLookupDepth levels deep within kSecretLookupBudget lookups per
- * word. Running out of lookups counts as secret (fails closed); a chain
- * deeper than kSecretLookupDepth is not followed.
+ * word. A word that still expands when either limit runs out counts as
+ * secret (fails closed: `time` re-dispatches through alias expansion with
+ * no limit of its own); a direct self-reference (`alias ls=ls -la`) is
+ * skipped, so it is not over-masked.
  * Matching is case-insensitive and ignores one pair of surrounding quotes.
  *
  * Pure, freestanding, no state: safe from any context. Header-only so the
@@ -121,13 +123,34 @@ constexpr const ShellSecretVerb* VerbAt(const char* line, u32 b, u32 e)
     return nullptr;
 }
 
-// True when NUL-terminated `text` (an alias expansion or env value)
-// contains a secret verb as a word, or a word that `alias` expands to text
-// that does, following at most `depth` further levels. Every lookup spends
-// one unit of `budget`; an exhausted budget answers true (fails closed, as
-// over-masking is harmless). A chain deeper than `depth` is not followed:
-// that also ends self-referencing aliases (`alias ls=ls -la`) as not secret.
-constexpr bool TextMentionsSecretVerb(const char* text, ShellAliasLookupFn alias, u32 depth, u32& budget)
+// True when text[b..e) and word[0..len) are the same bytes.
+constexpr bool SameWord(const char* text, u32 b, u32 e, const char* word, u32 len)
+{
+    if (e - b != len)
+    {
+        return false;
+    }
+    for (u32 k = 0; k < len; ++k)
+    {
+        if (text[b + k] != word[k])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True when NUL-terminated `text`, the expansion of the word
+// owner[0..owner_len), contains a secret verb as a word, or a word that
+// `alias` expands to text that does, following at most `depth` further
+// levels. A word naming `owner` itself (`alias ls=ls -la`) is skipped: it
+// is a direct self-reference, never a different command. Fails closed
+// (true) when a word still expands but `depth` or `budget` (one unit per
+// lookup) has run out: wrappers such as `time` re-dispatch their arguments
+// through alias expansion with no depth limit of their own, so an
+// unfollowed chain may end in a secret verb.
+constexpr bool TextMentionsSecretVerb(const char* text, const char* owner, u32 owner_len, ShellAliasLookupFn alias,
+                                      u32 depth, u32& budget)
 {
     u32 i = 0;
     while (text[i] != '\0')
@@ -149,7 +172,7 @@ constexpr bool TextMentionsSecretVerb(const char* text, ShellAliasLookupFn alias
         {
             return true;
         }
-        if (alias == nullptr || depth == 0)
+        if (alias == nullptr || SameWord(text, b, i, owner, owner_len))
         {
             continue;
         }
@@ -159,7 +182,11 @@ constexpr bool TextMentionsSecretVerb(const char* text, ShellAliasLookupFn alias
         }
         --budget;
         const char* next = alias(text + b, i - b);
-        if (next != nullptr && TextMentionsSecretVerb(next, alias, depth - 1, budget))
+        if (next == nullptr)
+        {
+            continue;
+        }
+        if (depth == 0 || TextMentionsSecretVerb(next, text + b, i - b, alias, depth - 1, budget))
         {
             return true;
         }
@@ -177,7 +204,8 @@ constexpr bool WordExpandsToSecret(const char* line, u32 b, u32 e, ShellAliasLoo
     }
     const char* expansion = alias(line + b, e - b);
     u32 budget = kSecretLookupBudget;
-    return expansion != nullptr && TextMentionsSecretVerb(expansion, alias, kSecretLookupDepth, budget);
+    return expansion != nullptr &&
+           TextMentionsSecretVerb(expansion, line + b, e - b, alias, kSecretLookupDepth, budget);
 }
 
 } // namespace secret_line_detail
