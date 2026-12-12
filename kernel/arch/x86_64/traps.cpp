@@ -553,6 +553,13 @@ static_assert(kIrqPoolFirst == kMsixVectorBase && kIrqPoolLast == kMsixVectorMax
 static_assert(kIrqPoolSyscallVector == kSyscallVector, "pool must reserve the syscall gate");
 static_assert(kIrqPoolVtdFaultVector == ::duetos::drivers::iommu::kVtdFaultIrqVector,
               "pool must reserve the VT-d fault vector");
+// Fixed vectors visible here sit outside the pool by construction. Fixed
+// numbers private to other TUs (PS/2 0x21/0x2C, IPI-call 0xFA) and computed
+// ones (SCI) are caught at run time by IrqInstall's pool-ownership check.
+static_assert(!IrqVectorIsPoolAllocatable(kTimerVector), "timer vector must stay outside the pool");
+static_assert(!IrqVectorIsPoolAllocatable(kReschedIpiVector) && !IrqVectorIsPoolAllocatable(kApTimerIpiVector) &&
+                  !IrqVectorIsPoolAllocatable(kTlbShootdownIpiVector),
+              "IPI vectors must stay outside the pool");
 
 inline bool IsDispatchedVector(u64 vector)
 {
@@ -2850,18 +2857,35 @@ void IrqInstall(u8 vector, IrqHandler handler)
         // the per-CPU state.
         ::duetos::core::PanicWithValue("arch/traps", "IrqInstall: vector out of range", vector);
     }
-    // A null handler CLEARS the slot — the documented contract (see
-    // traps.h) and what the dispatcher already expects: g_irq_handlers
-    // defaults to nullptr meaning "no handler", and TrapDispatch
-    // sanity-checks the slot is in kernel .text before the indirect
-    // call (so a null slot logs+EOIs, never derefs). Callers rely on
-    // this to UNDO an install — e.g. PciMsixBindSimple's cleanup when
-    // MSI-X routing fails on a device that has no MSI-X (an e1000 /
-    // 82540EM under QEMU/VirtualBox). The previous PanicWithValue here
-    // violated that contract and crashed the boot the instant a NIC's
-    // MSI-X bind tried to fall back to polling — i.e. on every wired
-    // NIC the VM exposes.
-    g_irq_handlers[vector] = handler; // handler may be nullptr (clear)
+    // Pool vectors [48, 239] are owned through IrqAllocVector, so any
+    // computed or legacy vector (IOAPIC 0x20+gsi, a fixed driver number) that
+    // lands in that band without an allocation would silently steal an MSI/
+    // MSI-X owner's slot. Refuse it loudly instead, and refuse a second owner
+    // replacing a live handler. Vectors outside the pool (ISA band 32..47,
+    // IPIs, spurious, the reserved VT-d vector) keep their fixed owners.
+    if (IrqVectorIsPoolAllocatable(vector))
+    {
+        if (handler == nullptr)
+        {
+            // Clearing a pool vector IS releasing it: route to IrqFreeVector so
+            // a bare IrqInstall(v, nullptr) can never leak the vector again.
+            IrqFreeVector(vector);
+            return;
+        }
+        if (!g_irq_vector_pool.IsAllocated(vector))
+        {
+            ::duetos::core::PanicWithValue("arch/traps", "IrqInstall: pool vector not allocated via IrqAllocVector",
+                                           vector);
+        }
+        const IrqHandler current = __atomic_load_n(&g_irq_handlers[vector], __ATOMIC_ACQUIRE);
+        if (current != nullptr && current != handler)
+        {
+            ::duetos::core::PanicWithValue("arch/traps", "IrqInstall: vector already owned by another handler", vector);
+        }
+    }
+    // Outside the pool a null handler clears the slot; the dispatcher treats a
+    // null slot as "no handler" (logs + EOIs, never derefs).
+    __atomic_store_n(&g_irq_handlers[vector], handler, __ATOMIC_RELEASE);
 }
 
 u8 IrqAllocVector()
@@ -2873,12 +2897,13 @@ u8 IrqAllocVector()
         const u8 v = g_irq_vector_pool.Alloc();
         if (v == 0)
             return 0;
-        // Property check on top of the reserved table: a slot that already
-        // carries a handler was installed at a fixed number by some
-        // component. Leave it claimed (it IS owned) and keep looking.
-        if (g_irq_handlers[v] != nullptr)
+        // IrqFreeVector clears the handler before it releases the pool bit, so
+        // a free vector always has a null slot. A non-null slot means someone
+        // wrote it without owning the vector: leave it claimed (quarantined)
+        // and keep looking rather than hand it to a second owner.
+        if (__atomic_load_n(&g_irq_handlers[v], __ATOMIC_ACQUIRE) != nullptr)
         {
-            KLOG_WARN_V("arch/traps", "IrqAllocVector: skipping vector with a fixed handler", v);
+            KLOG_WARN_V("arch/traps", "IrqAllocVector: quarantining pool vector with a stale handler", v);
             continue;
         }
         return v;
@@ -2888,15 +2913,23 @@ u8 IrqAllocVector()
 
 void IrqFreeVector(u8 vector)
 {
-    if (!g_irq_vector_pool.Free(vector))
+    if (!IrqVectorIsPoolAllocatable(vector) || !g_irq_vector_pool.IsAllocated(vector))
     {
         // Reserved / out-of-pool vector or a double free: a caller bug, but
-        // freeing nothing is the safe outcome. The handler slot is left as is
-        // so a fixed-vector owner is never silently unhooked.
+        // freeing nothing is the safe outcome, and a fixed-vector owner is
+        // never silently unhooked.
         KLOG_WARN_V("arch/traps", "IrqFreeVector: vector not allocated from the pool", vector);
         return;
     }
-    g_irq_handlers[vector] = nullptr;
+    // Clear the handler BEFORE releasing the pool bit. Once the bit is free a
+    // concurrent IrqAllocVector may re-grant the vector and its new owner may
+    // install a handler, which a late null store here would wipe.
+    // GAP: no owner token, so a double free racing a re-allocation of the same
+    // vector is undetectable (the second free releases the new owner's grant)
+    // -- revisit if IrqAllocVector ever returns a generation-tagged handle.
+    __atomic_store_n(&g_irq_handlers[vector], nullptr, __ATOMIC_RELEASE);
+    if (!g_irq_vector_pool.Free(vector))
+        KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
 }
 
 

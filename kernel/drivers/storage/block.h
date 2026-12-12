@@ -32,16 +32,21 @@
  *     `count * sector_size` bytes. No driver checks this; a
  *     short buffer will corrupt kernel memory.
  *   - Callers may pass ANY kernel-virtual buffer (stack, .bss,
- *     heap). The layer guarantees that a hardware backend's
- *     read/write op only ever sees a buffer for which
- *     `BlockBufferIsDmaDirect` holds (inside the kernel direct
- *     map, so physically contiguous and VirtToPhys-safe): a
- *     buffer outside it (kernel stacks live at
- *     0xFFFFFFFFE0000000, outside the 1 GiB window) is bounced
- *     through a KMalloc chunk. RAM-backed devices and partition
- *     views are never bounced (no DMA; the parent device
- *     decides). Backends still refuse, never panic on, a
- *     non-direct-map buffer as defence in depth.
+ *     heap). A backend that DMAs straight from the caller's
+ *     buffer sets `BlockDesc::requires_direct_map_buffer`; the
+ *     layer then guarantees its read/write op only ever sees a
+ *     buffer for which `BlockBufferIsDmaDirect` holds (inside
+ *     the kernel direct map and physically contiguous): any
+ *     other buffer (kernel stacks live at 0xFFFFFFFFE0000000,
+ *     outside the 1 GiB window) is bounced through KMalloc
+ *     chunks. Backends that stage or bounce internally (NVMe,
+ *     SDHCI), RAM devices, partition views and composite
+ *     arrays (which re-enter the layer per member) leave the
+ *     flag clear and take any kernel VA. Flagged backends still
+ *     refuse, never panic on, a non-direct-map buffer.
+ *   - Kernel buffers only: no syscall hands a user pointer to
+ *     BlockDeviceRead/Write; the bounce copy is a plain kernel
+ *     memcpy, not a user-copy.
  *
  * Sector size: each device reports its native size. Most SSDs
  * are 512-byte-emulated; NVMe may report 4096. Callers use the
@@ -76,6 +81,10 @@ struct BlockDesc
     /// or composite array whose members are all RAM-backed). Checked by
     /// `BootNoDiskWrite()` alongside `ops == &kRamBlockOps`.
     bool is_ram_backed = false;
+    /// True iff the backend hands `mm::VirtToPhys(buf)` straight to the
+    /// device (AHCI, virtio-blk). The layer then bounces every buffer that
+    /// fails `BlockBufferIsDmaDirect`. See the header comment.
+    bool requires_direct_map_buffer = false;
 };
 
 /// Back-end implementation vtable. Each driver provides one
@@ -429,10 +438,12 @@ constexpr bool BlockRangesOverlap(u64 a_start, u64 a_len, u64 b_start, u64 b_len
 }
 
 /// True iff `[buf, buf + bytes)` lies wholly inside the kernel direct map
-/// `[kKernelVirtualBase, kKernelVirtualBase + kDirectMapBytes)`, i.e. a DMA
-/// backend may hand it to the device as one physically contiguous range via
-/// `mm::VirtToPhys`. Rejects null, empty and wrapping ranges. Pure arithmetic;
-/// safe from any context.
+/// `[kKernelVirtualBase, kKernelVirtualBase + kDirectMapBytes)` AND is
+/// physically contiguous, i.e. a DMA backend may hand it to the device as one
+/// range starting at `mm::VirtToPhys(buf)`. The direct map is linear except
+/// over the KASLR-slid kernel image window, so a buffer straddling that
+/// window's edge is rejected. Rejects null, empty and wrapping ranges. Pure
+/// arithmetic (one translation per page); safe from any context.
 bool BlockBufferIsDmaDirect(const void* buf, u64 bytes);
 
 /// Overflow-safe total byte-count calculation for `sector_count` sectors of

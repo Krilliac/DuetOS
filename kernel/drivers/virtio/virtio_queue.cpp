@@ -187,7 +187,8 @@ u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queu
             return 0;
     }
 
-    auto bind = pci::PciMsixBindSimple(L->addr, /*entry_index=*/0, handler, /*out_route=*/nullptr);
+    pci::MsixRoute route{};
+    auto bind = pci::PciMsixBindSimple(L->addr, /*entry_index=*/0, handler, &route);
     const bool msix_bound = bind.has_value();
     const u8 bound_vec = msix_bound ? bind.value() : 0;
 
@@ -208,7 +209,12 @@ u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queu
             (void)VirtioQueueMsixVectorSet(L, queues[i], kVirtioMsiNoVector);
     }
     if (decision.release_idt_vector)
-        duetos::arch::IrqInstall(bound_vec, nullptr);
+    {
+        // The bind left MSI-X entry 0 programmed and unmasked: mask it so the
+        // device can no longer signal the vector, then return it to the pool.
+        pci::PciMsixMaskEntry(route.table_base, route.table_size, route.entry_index);
+        duetos::arch::IrqFreeVector(bound_vec);
+    }
     return decision.active_vector;
 }
 
@@ -228,14 +234,17 @@ u8 VirtioBindConfigMsix(VirtioPciLayout* L, u16 msix_entry, void (*handler)())
     if (L == nullptr || !L->present || L->common_cfg == nullptr || handler == nullptr ||
         msix_entry == kVirtioMsiNoVector)
         return 0;
-    auto bind = pci::PciMsixBindSimple(L->addr, msix_entry, handler, /*out_route=*/nullptr);
+    pci::MsixRoute route{};
+    auto bind = pci::PciMsixBindSimple(L->addr, msix_entry, handler, &route);
     if (!bind.has_value())
         return 0;
     const u8 vec = bind.value();
     if (!VirtioConfigMsixVectorSet(L, msix_entry))
     {
         (void)VirtioConfigMsixVectorSet(L, kVirtioMsiNoVector);
-        duetos::arch::IrqInstall(vec, nullptr);
+        // Mask the programmed entry before the vector can be re-granted.
+        pci::PciMsixMaskEntry(route.table_base, route.table_size, route.entry_index);
+        duetos::arch::IrqFreeVector(vec);
         return 0;
     }
     return vec;

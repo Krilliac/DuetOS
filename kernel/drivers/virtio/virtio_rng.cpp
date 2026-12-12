@@ -199,7 +199,7 @@ void VirtioRngQuiesce()
     VirtioPciParkUnclaimed(&g_rng.layout);
     if (g_rng.irq_vector != 0)
     {
-        duetos::arch::IrqInstall(g_rng.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_rng.irq_vector);
         g_rng.irq_vector = 0;
     }
     auto flags = sync::SpinLockAcquire(g_rng.vq_lock);

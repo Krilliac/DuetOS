@@ -170,6 +170,28 @@ inline bool VirtioBlkAllowsDiskMutation(bool dev_read_only)
     return VirtioBlkMutationAllowed(dev_read_only, ::duetos::core::BootNoDiskWrite());
 }
 
+// Flush policy. VIRTIO_BLK_T_FLUSH may only be sent once VIRTIO_BLK_F_FLUSH
+// (bit 9) was negotiated. Without it the device cache mode is write-through
+// (virtio 1.x section 5.2.5: absent F_CONFIG_WCE the cache is writeback iff F_FLUSH
+// is negotiated), so a completed write is already durable and the flush is a
+// successful no-op. Under `no-disk-write` nothing was written: also a no-op
+// success, matching AHCI / NVMe.
+enum class VirtioBlkFlushAction : u8
+{
+    Fail,
+    NoOpSuccess,
+    Submit,
+};
+
+constexpr VirtioBlkFlushAction VirtioBlkDecideFlush(bool device_up, bool boot_no_disk_write, bool flush_negotiated)
+{
+    if (!device_up)
+        return VirtioBlkFlushAction::Fail;
+    if (boot_no_disk_write || !flush_negotiated)
+        return VirtioBlkFlushAction::NoOpSuccess;
+    return VirtioBlkFlushAction::Submit;
+}
+
 struct VirtioBlkExpiryRecoveryResult
 {
     bool completed;
@@ -211,6 +233,9 @@ inline constexpr u64 kBlkFeatureSegMax = 1ULL << 2;
 inline constexpr u64 kBlkFeatureGeometry = 1ULL << 4;
 inline constexpr u64 kBlkFeatureRo = 1ULL << 5;
 inline constexpr u64 kBlkFeatureBlkSize = 1ULL << 6;
+// VIRTIO_BLK_F_FLUSH (bit 9): device accepts VIRTIO_BLK_T_FLUSH and, absent
+// F_CONFIG_WCE, runs a write-back cache (see VirtioBlkDecideFlush).
+inline constexpr u64 kBlkFeatureFlush = 1ULL << 9;
 // VIRTIO_BLK_F_DISCARD (bit 13) — host accepts deallocate hints.
 // virtio 1.2 §5.2.5. Required for the SSD-style "unlink == TRIM"
 // path; QEMU's qcow2/raw backends both honour it on host SSDs.
@@ -279,6 +304,7 @@ struct DeviceState
     bool up;
     bool read_only;
     bool discard;
+    bool flush;           // VIRTIO_BLK_F_FLUSH negotiated
     u8 irq_vector;        // bound MSI-X IDT vector; 0 = polling mode
     u8 num_slots;         // usable slots: min(kBlkSlots, queue_size / 3)
     bool irq_path_logged; // one-shot "irq-completion path active" sentinel
@@ -755,10 +781,13 @@ i32 VirtioBlkBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 i32 VirtioBlkBlockFlush(void* cookie)
 {
     auto* dev = static_cast<DeviceState*>(cookie);
-    if (dev == nullptr || !__atomic_load_n(&dev->up, __ATOMIC_ACQUIRE))
+    const VirtioBlkFlushAction action =
+        VirtioBlkDecideFlush(dev != nullptr && __atomic_load_n(&dev->up, __ATOMIC_ACQUIRE),
+                             ::duetos::core::BootNoDiskWrite(), dev != nullptr && dev->flush);
+    if (action == VirtioBlkFlushAction::Fail)
         return -1;
-    if (::duetos::core::BootNoDiskWrite())
-        return -1;
+    if (action == VirtioBlkFlushAction::NoOpSuccess)
+        return 0;
 
     // VIRTIO_BLK_T_FLUSH: header.sector is ignored, no data
     // descriptor — the chain is header + status only (mid_len ==
@@ -877,8 +906,8 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     const u64 dev_features =
         (static_cast<u64>(layout.device_features_hi) << 32) | static_cast<u64>(layout.device_features_lo);
     u64 want = kFeatureVersion1;
-    want |= dev_features &
-            (kBlkFeatureSegMax | kBlkFeatureGeometry | kBlkFeatureRo | kBlkFeatureBlkSize | kBlkFeatureDiscard);
+    want |= dev_features & (kBlkFeatureSegMax | kBlkFeatureGeometry | kBlkFeatureRo | kBlkFeatureBlkSize |
+                            kBlkFeatureFlush | kBlkFeatureDiscard);
 
     if (!VirtioNegotiate(&layout, want))
     {
@@ -982,6 +1011,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     g_blk.sector_count = capacity;
     g_blk.read_only = ((want & kBlkFeatureRo) != 0);
     g_blk.discard = ((want & kBlkFeatureDiscard) != 0);
+    g_blk.flush = ((want & kBlkFeatureFlush) != 0);
     g_blk.irq_vector = irq_vector;
     g_blk.config_vector = config_vector;
     g_blk.num_slots = num_slots;
@@ -998,6 +1028,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     desc.cookie = &g_blk;
     desc.sector_size = sector_size;
     desc.sector_count = capacity;
+    desc.requires_direct_map_buffer = true; // one data descriptor from VirtToPhys(buf)
     const u32 h = duetos::drivers::storage::BlockDeviceRegister(desc);
     if (h == duetos::drivers::storage::kBlockHandleInvalid)
     {

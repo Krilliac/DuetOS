@@ -238,7 +238,7 @@ void VirtioScsiQuiesce()
     VirtioPciParkUnclaimed(&g_scsi.layout);
     if (g_scsi.irq_vector != 0u)
     {
-        duetos::arch::IrqInstall(g_scsi.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_scsi.irq_vector);
         g_scsi.irq_vector = 0u;
     }
 

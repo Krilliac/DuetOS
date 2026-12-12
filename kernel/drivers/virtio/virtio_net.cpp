@@ -782,17 +782,27 @@ bool RetireUnstartedWorker(NetState& state, u64 generation)
            driver_lifetime::DriverWorkerLeaseAcknowledge(&state.rx_worker, generation);
 }
 
+// MSI-X messages are bus-master writes, so the vector goes back to the pool
+// only once BME is off (or the function is gone). If BME could not be
+// verified off, the vector stays allocated with its handler (which only bumps
+// a counter and wakes rx_wait) so a late message can never reach a new owner.
+void ReleaseIrqVector(NetState& state, bool device_cannot_signal)
+{
+    if (state.irq_vector == 0)
+        return;
+    if (device_cannot_signal)
+        arch::IrqFreeVector(state.irq_vector);
+    else
+        KLOG_WARN_V("drivers/virtio/net", "BME not verified off; quarantining MSI-X vector", state.irq_vector);
+    state.irq_vector = 0;
+}
+
 contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_complete, bool stack_unbound)
 {
     contract::TeardownProof proof{};
     proof.worker_joined = joins_complete;
     proof.operations_drained = driver_lifetime::DriverOperationGatePinCount(&state.operations) == 0;
     proof.stack_unbound = stack_unbound;
-    if (state.irq_vector != 0)
-    {
-        arch::IrqInstall(state.irq_vector, nullptr);
-        state.irq_vector = 0;
-    }
     // Clear BME before the device reset, then require both independent
     // read-back proofs before releasing DMA. If the device physically
     // vanished (PCI vendor/device == 0xFFFF/0xFFFFFFFF), it cannot DMA.
@@ -800,13 +810,15 @@ contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_comple
     {
         proof.bus_master_disabled = true;
         proof.device_reset = true;
-        state.dma_published = false;
-        return proof;
     }
-    proof.bus_master_disabled = SetBusMaster(state, false);
-    proof.device_reset = ResetDevice(state);
+    else
+    {
+        proof.bus_master_disabled = SetBusMaster(state, false);
+        proof.device_reset = ResetDevice(state);
+    }
     if (proof.device_reset && proof.bus_master_disabled)
         state.dma_published = false;
+    ReleaseIrqVector(state, proof.bus_master_disabled);
     return proof;
 }
 

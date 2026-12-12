@@ -128,6 +128,7 @@ void SpinLockRelease(SpinLock&, IrqFlags) {}
 namespace duetos::arch
 {
 void IrqInstall(u8, IrqHandler) {}
+void IrqFreeVector(u8) {}
 } // namespace duetos::arch
 
 namespace duetos::mm

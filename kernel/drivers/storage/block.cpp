@@ -440,9 +440,21 @@ bool BlockBufferIsDmaDirect(const void* buf, u64 bytes)
     if (buf == nullptr || bytes == 0 || bytes > mm::kDirectMapBytes)
         return false;
     const u64 start = reinterpret_cast<uptr>(buf);
-    if (start < mm::kKernelVirtualBase)
+    if (start < mm::kKernelVirtualBase || start - mm::kKernelVirtualBase > mm::kDirectMapBytes - bytes)
         return false;
-    return start - mm::kKernelVirtualBase <= mm::kDirectMapBytes - bytes;
+    // TryVirtToPhys adds the KASLR physical slide inside the kernel image
+    // window only, so phys must advance with virt at every page start.
+    mm::PhysAddr first_phys = 0;
+    if (!mm::TryVirtToPhys(start, &first_phys))
+        return false;
+    const u64 last = start + bytes - 1;
+    for (u64 page = (start & ~(mm::kPageSize - 1)) + mm::kPageSize; page <= last; page += mm::kPageSize)
+    {
+        mm::PhysAddr phys = 0;
+        if (!mm::TryVirtToPhys(page, &phys) || phys != first_phys + (page - start))
+            return false;
+    }
+    return true;
 }
 
 namespace
@@ -460,13 +472,11 @@ namespace
 // the range check. 64 KiB chunks bound the allocation; longer transfers loop.
 constexpr u64 kBounceChunkBytes = 64ULL * 1024ULL;
 
-// RAM devices copy with the CPU and partition views forward to their parent,
-// whose own dispatch makes this decision, so neither is ever bounced.
+// Only backends that DMA straight from the caller buffer opt in; everything
+// else (staging drivers, RAM, partition views, arrays) takes any kernel VA.
 bool NeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count)
 {
-    if (d.ops == &kRamBlockOps || d.is_ram_backed || d.ops == &kPartitionBlockOps || d.ops == &kPartitionBlockOpsRO)
-        return false;
-    return !BlockBufferIsDmaDirect(buf, u64(count) * d.sector_size);
+    return d.requires_direct_map_buffer && !BlockBufferIsDmaDirect(buf, u64(count) * d.sector_size);
 }
 
 // Sectors per bounce chunk: at least one, at most `count`.

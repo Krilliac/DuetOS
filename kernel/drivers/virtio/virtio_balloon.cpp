@@ -349,7 +349,7 @@ void VirtioBalloonQuiesce()
     const bool reset_acked = VirtioPciParkUnclaimed(&g_balloon.layout);
     if (g_balloon.irq_vector != 0)
     {
-        duetos::arch::IrqInstall(g_balloon.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_balloon.irq_vector);
         g_balloon.irq_vector = 0;
     }
     auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);

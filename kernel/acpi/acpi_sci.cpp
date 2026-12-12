@@ -241,17 +241,26 @@ void AcpiSciInit(sched::WaitQueue* wake)
     }
 
     // Route the SCI line through the IOAPIC and install the handler.
-    // SCI_INT is reported as an ISA-style IRQ; the vector follows
-    // the same 0x20+irq convention as timer/keyboard, and
-    // IsaIrqToGsi applies any MADT override (the SCI is normally
-    // level/active-low and the firmware ships an override for it).
+    // SCI_INT is reported as an ISA-style IRQ, and IsaIrqToGsi applies
+    // any MADT override (the SCI is normally level/active-low and the
+    // firmware ships an override for it). A legacy IRQ 0..15 keeps the
+    // 0x20+irq convention of timer/keyboard: that band (32..47) sits
+    // below the dynamic vector pool. Any higher SCI_INT would land
+    // 0x20+irq inside the MSI/MSI-X pool (or the IPI band) and collide
+    // with a live owner, so it takes a vector from the pool instead.
     const u16 sci_irq = SciVector();
-    if (sci_irq > 222)
+    if (sci_irq > 0xFFu)
     {
-        KLOG_WARN("acpi/sci", "SCI_INT out of ISA range — SCI not serviced");
+        KLOG_WARN("acpi/sci", "SCI_INT out of range; SCI not serviced");
         return;
     }
-    const u8 vector = static_cast<u8>(0x20 + sci_irq);
+    constexpr u16 kIsaIrqCount = 16;
+    const u8 vector = (sci_irq < kIsaIrqCount) ? static_cast<u8>(0x20 + sci_irq) : arch::IrqAllocVector();
+    if (vector == 0)
+    {
+        KLOG_ERROR_V("acpi/sci", "no free IRQ vector for SCI_INT; SCI not serviced", sci_irq);
+        return;
+    }
     const u32 gsi = IsaIrqToGsi(static_cast<u8>(sci_irq));
     const u8 bsp_id = static_cast<u8>(arch::LapicRead(arch::kLapicRegId) >> 24);
 

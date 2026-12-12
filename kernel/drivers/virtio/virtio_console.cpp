@@ -515,7 +515,7 @@ void VirtioConsoleQuiesce()
     VirtioPciParkUnclaimed(&g_console.layout);
     if (g_console.irq_vector != 0u)
     {
-        duetos::arch::IrqInstall(g_console.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_console.irq_vector);
         g_console.irq_vector = 0u;
     }
 

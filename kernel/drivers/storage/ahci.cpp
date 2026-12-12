@@ -1547,6 +1547,7 @@ bool BringUpPort(volatile u8* hba_base, u32 port_idx, u32 ctrl_idx)
     desc.cookie = &p;
     desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
+    desc.requires_direct_map_buffer = true; // single PRD from VirtToPhys(buf)
     p.block_handle = BlockDeviceRegister(desc);
     if (p.block_handle == kBlockHandleInvalid)
     {
@@ -2181,6 +2182,7 @@ bool ReattachPortLocked(Port& p)
     desc.cookie = &p;
     desc.sector_size = p.sector_size;
     desc.sector_count = p.sector_count;
+    desc.requires_direct_map_buffer = true; // single PRD from VirtToPhys(buf)
     const u32 h = BlockDeviceReattach(p.last_block_handle, desc);
     if (h == kBlockHandleInvalid)
     {

@@ -234,7 +234,7 @@ void VirtioVsockQuiesce()
     VirtioPciParkUnclaimed(&g_vsock.layout);
     if (g_vsock.irq_vector != 0u)
     {
-        duetos::arch::IrqInstall(g_vsock.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_vsock.irq_vector);
         g_vsock.irq_vector = 0u;
     }
 

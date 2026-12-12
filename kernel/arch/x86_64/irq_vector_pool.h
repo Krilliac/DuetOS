@@ -23,7 +23,10 @@
  *     is the LAST one reused. That keeps a late interrupt from a torn-down
  *     device away from the next device's handler for as long as possible.
  *   - Freed vectors return to the pool. A failed bind must free its vector
- *     (the old monotonic cursor leaked one per failure).
+ *     (the old monotonic cursor leaked one per failure). Any kernel vector
+ *     that is not fixed outside the pool range (e.g. the ACPI SCI on a GSI
+ *     >= 16) is allocated here too; IrqInstall refuses a pool vector the
+ *     caller did not allocate.
  *
  * Concurrency: lock-free. Each vector's ownership bit is claimed with an
  * atomic fetch-or and released with an atomic fetch-and, so concurrent
@@ -93,17 +96,6 @@ class IrqVectorPool
             return static_cast<u8>(vector);
         }
         return 0;
-    }
-
-    /// Mark `vector` permanently owned without handing it out (a component
-    /// installed it at a fixed number). Returns false if it was already
-    /// owned or is not a pool vector.
-    bool Claim(u8 vector)
-    {
-        if (!IrqVectorIsPoolAllocatable(vector))
-            return false;
-        const u64 bit = 1ULL << (vector & 63u);
-        return (__atomic_fetch_or(&m_used[vector >> 6], bit, __ATOMIC_ACQ_REL) & bit) == 0;
     }
 
     /// Return `vector` to the pool. Returns false (and changes nothing) when

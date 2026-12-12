@@ -19,6 +19,7 @@
 
 #include "arch/x86_64/irq_vector_pool.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/storage/block.h"
 #include "fs/gpt.h"
@@ -27,12 +28,21 @@
 #include "mm/page.h"
 #include "sync/spinlock.h"
 
+// Pure virtio-blk policy helpers only (VirtioBlkDecideFlush).
+#define DUETOS_VIRTIO_BLK_PURE_ONLY 1
+#include "drivers/virtio/virtio_blk.cpp"
+
+#include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <set>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace
@@ -176,7 +186,7 @@ i32 FakeWrite(void* c, u64 lba, u32 count, const void* buf)
 
 constinit const BlockOps kFakeOps = {&FakeRead, &FakeWrite, nullptr, nullptr};
 
-u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors)
+u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors, bool direct_map_dma = true)
 {
     d.sector_size = sector_size;
     d.media.assign(static_cast<std::size_t>(sector_size * sectors), 0);
@@ -186,6 +196,7 @@ u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors)
     desc.cookie = &d;
     desc.sector_size = sector_size;
     desc.sector_count = sectors;
+    desc.requires_direct_map_buffer = direct_map_dma;
     return BlockDeviceRegister(desc);
 }
 
@@ -208,6 +219,34 @@ void TestDmaDirectPredicate()
     EXPECT_FALSE(BlockBufferIsDmaDirect(nullptr, 512));
     EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x1000), 0));
     EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base), mm::kDirectMapBytes + 1));
+
+    // KASLR-slid kernel image window [base+2 MiB, base+4 MiB) -> phys + 16 MiB
+    // (real kernel/mm/page.cpp). A buffer is physically contiguous only if it
+    // stays wholly inside or wholly outside that window.
+    mm::SetKernelPhysSlide(0x200000, 0x400000, 0x1000000);
+    EXPECT_TRUE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x300000), 0x2000));    // inside
+    EXPECT_TRUE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x100000), 0x100000));  // ends at window
+    EXPECT_TRUE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x400000), 0x3000));    // starts after
+    EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x3FF800), 0x1000));   // straddles end
+    EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x1FF000), 0x2000));   // straddles start
+    EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x100000), 0x400000)); // spans window
+    mm::SetKernelPhysSlide(0, 0, 0);
+}
+
+void TestUnflaggedBackendSeesCallerBuffer()
+{
+    // A backend that stages internally (NVMe, SDHCI) takes any kernel VA:
+    // no bounce, no allocation.
+    static FakeDisk disk;
+    const u32 h = RegisterFake(disk, "fakestaging0", 512, 64, /*direct_map_dma=*/false);
+    EXPECT_NE(h, kBlockHandleInvalid);
+    u8 sector[512];
+    std::memset(sector, 0x5A, sizeof(sector));
+    const u64 calls_before = g_kmalloc_calls;
+    EXPECT_EQ(BlockDeviceWrite(h, 1, 1, sector), 0);
+    EXPECT_EQ(g_kmalloc_calls, calls_before);
+    EXPECT_EQ(disk.bad_buffers, 1u); // it saw the caller's stack buffer itself
+    EXPECT_EQ(std::memcmp(disk.media.data() + 512, sector, 512), 0);
 }
 
 void TestBounceStackAndHeapBuffers()
@@ -354,14 +393,185 @@ void TestIrqVectorPool()
     const u8 a = nf.Alloc();
     EXPECT_TRUE(nf.Free(a));
     EXPECT_NE(static_cast<u32>(nf.Alloc()), static_cast<u32>(a));
+}
 
-    // Claim pins a fixed-number vector out of the dynamic pool.
-    IrqVectorPool claimed{};
-    EXPECT_TRUE(claimed.Claim(0x30));
-    EXPECT_FALSE(claimed.Claim(0x30));
-    EXPECT_FALSE(claimed.Claim(0x80));
-    for (u8 v = claimed.Alloc(); v != 0; v = claimed.Alloc())
-        EXPECT_NE(static_cast<u32>(v), 0x30u);
+} // namespace
+
+// ---------------------------------------------------------------------------
+// The real IrqInstall / IrqAllocVector / IrqFreeVector bodies, extracted from
+// kernel/arch/x86_64/traps.cpp by host_kernel_function, over host copies of
+// the state they touch.
+namespace duetos::arch
+{
+namespace
+{
+IrqHandler g_irq_handlers[256] = {};
+IrqVectorPool g_irq_vector_pool{};
+
+bool IsDispatchedVector(u64 vector)
+{
+    return vector == 0xFF || (vector >= 32 && vector <= 239 && vector != 0x80) || (vector >= 0xF7 && vector <= 0xFA);
+}
+} // namespace
+
+#include "w2l_irq_install.inc"
+#include "w2l_irq_alloc_vector.inc"
+#include "w2l_irq_free_vector.inc"
+} // namespace duetos::arch
+
+namespace
+{
+
+volatile int g_handler_sink = 0;
+template <int N> void Handler()
+{
+    g_handler_sink = N;
+}
+
+void ResetIrqState()
+{
+    duetos::arch::g_irq_vector_pool = duetos::arch::IrqVectorPool{};
+    for (auto& h : duetos::arch::g_irq_handlers)
+        h = nullptr;
+}
+
+// Runs `fn` in a forked child; true iff the child died on SIGABRT (the host
+// PanicWithValue stub aborts).
+template <typename Fn> bool ChildPanics(Fn fn)
+{
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0)
+    {
+        fn();
+        std::_Exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid)
+        return false;
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
+void TestVirtioBlkFlushPolicy()
+{
+    using duetos::drivers::virtio::VirtioBlkDecideFlush;
+    using duetos::drivers::virtio::VirtioBlkFlushAction;
+    // T_FLUSH only after F_FLUSH was negotiated; otherwise the device is
+    // write-through and the flush succeeds without a request.
+    EXPECT_TRUE(VirtioBlkDecideFlush(true, false, true) == VirtioBlkFlushAction::Submit);
+    EXPECT_TRUE(VirtioBlkDecideFlush(true, false, false) == VirtioBlkFlushAction::NoOpSuccess);
+    // no-disk-write: nothing was written, so 0 (matches AHCI / NVMe), never -1.
+    EXPECT_TRUE(VirtioBlkDecideFlush(true, true, true) == VirtioBlkFlushAction::NoOpSuccess);
+    EXPECT_TRUE(VirtioBlkDecideFlush(false, false, true) == VirtioBlkFlushAction::Fail);
+    EXPECT_TRUE(VirtioBlkDecideFlush(false, true, false) == VirtioBlkFlushAction::Fail);
+}
+
+void TestIrqTrapsFunctions()
+{
+    using namespace duetos::arch;
+    ResetIrqState();
+
+    // Free clears the handler; reserved / out-of-pool / double frees are no-ops.
+    const u8 v = IrqAllocVector();
+    EXPECT_TRUE(v != 0 && v != 0x80 && v != 0x58);
+    IrqInstall(v, &Handler<1>);
+    EXPECT_TRUE(g_irq_handlers[v] == &Handler<1>);
+    IrqInstall(v, &Handler<1>); // re-installing the same handler is fine
+    IrqFreeVector(v);
+    EXPECT_TRUE(g_irq_handlers[v] == nullptr);
+    EXPECT_FALSE(g_irq_vector_pool.IsAllocated(v));
+    IrqFreeVector(v); // double free: logged, nothing changes
+    EXPECT_FALSE(g_irq_vector_pool.IsAllocated(v));
+
+    // IrqInstall(v, nullptr) on a pool vector releases it (no leak path).
+    const u8 w = IrqAllocVector();
+    IrqInstall(w, &Handler<2>);
+    IrqInstall(w, nullptr);
+    EXPECT_TRUE(g_irq_handlers[w] == nullptr);
+    EXPECT_FALSE(g_irq_vector_pool.IsAllocated(w));
+
+    // Fixed vectors outside the pool need no allocation and are never freed.
+    IrqInstall(0x29, &Handler<3>); // ISA band: legacy SCI 0x20+9
+    EXPECT_TRUE(g_irq_handlers[0x29] == &Handler<3>);
+    IrqFreeVector(0x29);
+    EXPECT_TRUE(g_irq_handlers[0x29] == &Handler<3>);
+    IrqInstall(0x29, nullptr);
+    EXPECT_TRUE(g_irq_handlers[0x29] == nullptr);
+
+    // A computed vector inside the pool that nobody allocated (the old SCI
+    // 0x20+gsi shape) panics instead of stealing the slot, as does a second
+    // handler on a live vector.
+    EXPECT_TRUE(ChildPanics([] { IrqInstall(0x60, &Handler<4>); }));
+    const u8 owned = IrqAllocVector();
+    IrqInstall(owned, &Handler<5>);
+    EXPECT_TRUE(ChildPanics([owned] { IrqInstall(owned, &Handler<6>); }));
+    IrqFreeVector(owned);
+
+    // A stale handler on a free pool vector is quarantined, never re-granted.
+    ResetIrqState();
+    g_irq_handlers[kIrqPoolFirst] = &Handler<7>;
+    for (u8 x = IrqAllocVector(); x != 0; x = IrqAllocVector())
+        EXPECT_NE(static_cast<u32>(x), static_cast<u32>(kIrqPoolFirst));
+}
+
+// Concurrent alloc/install/free on a pool narrowed to two free vectors. With
+// the free ordering reversed (pool bit released before the handler slot is
+// cleared) a re-granted vector either still carries the previous owner's
+// handler (IrqInstall panics) or loses the new owner's handler to the late
+// null store (detected below).
+void TestIrqAllocFreeStress()
+{
+    using namespace duetos::arch;
+    ResetIrqState();
+    std::vector<u8> parked;
+    for (u8 x = IrqAllocVector(); x != 0; x = IrqAllocVector())
+        parked.push_back(x);
+    EXPECT_EQ(parked.size(), 190u);
+    IrqFreeVector(parked.back());
+    parked.pop_back();
+    IrqFreeVector(parked.back());
+    parked.pop_back();
+
+    constexpr int kThreads = 4;
+    constexpr int kIterations = 100000;
+    static std::atomic<int> owner[256];
+    for (auto& o : owner)
+        o.store(0);
+    std::atomic<u64> errors{0};
+    std::atomic<u64> grants{0};
+    const IrqHandler handlers[kThreads] = {&Handler<10>, &Handler<11>, &Handler<12>, &Handler<13>};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back(
+            [&, t]
+            {
+                for (int i = 0; i < kIterations; ++i)
+                {
+                    const u8 vec = IrqAllocVector();
+                    if (vec == 0)
+                        continue;
+                    grants.fetch_add(1);
+                    if (owner[vec].exchange(t + 1) != 0)
+                        errors.fetch_add(1);
+                    IrqInstall(vec, handlers[t]);
+                    std::this_thread::yield();
+                    if (__atomic_load_n(&g_irq_handlers[vec], __ATOMIC_ACQUIRE) != handlers[t])
+                        errors.fetch_add(1);
+                    owner[vec].store(0);
+                    IrqFreeVector(vec);
+                }
+            });
+    }
+    for (auto& th : threads)
+        th.join();
+    EXPECT_EQ(errors.load(), 0ULL);
+    EXPECT_TRUE(grants.load() > 0);
+    // Both vectors came back: nothing leaked or quarantined.
+    u32 free_left = 0;
+    for (u8 x = IrqAllocVector(); x != 0; x = IrqAllocVector())
+        ++free_left;
+    EXPECT_EQ(free_left, 2u);
 }
 
 } // namespace
@@ -369,8 +579,12 @@ void TestIrqVectorPool()
 int main()
 {
     TestDmaDirectPredicate();
+    TestUnflaggedBackendSeesCallerBuffer();
     TestBounceStackAndHeapBuffers();
     TestGptInstallUsesDmaSafeBuffers();
     TestIrqVectorPool();
+    TestIrqTrapsFunctions();
+    TestVirtioBlkFlushPolicy();
+    TestIrqAllocFreeStress();
     return duetos_host_test::finish_main("block_dma_bounce_irq_pool");
 }

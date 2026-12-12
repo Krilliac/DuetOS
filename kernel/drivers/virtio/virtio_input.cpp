@@ -881,7 +881,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
         VirtioPciParkUnclaimed(&dev.layout);
         if (dev.irq_vector != 0)
         {
-            duetos::arch::IrqInstall(dev.irq_vector, nullptr);
+            duetos::arch::IrqFreeVector(dev.irq_vector);
             dev.irq_vector = 0;
         }
         VirtioQueueTeardown(&dev.evtq);
@@ -941,7 +941,7 @@ void VirtioInputQuiesceSlot(u32 s)
     VirtioPciParkUnclaimed(&dev.layout);
     if (dev.irq_vector != 0)
     {
-        duetos::arch::IrqInstall(dev.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(dev.irq_vector);
         dev.irq_vector = 0;
     }
 

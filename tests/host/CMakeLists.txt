@@ -5665,7 +5665,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/mm/page.cpp"
 )
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqInstall" w2l_irq_install)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "u8 IrqAllocVector" w2l_irq_alloc_vector)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqFreeVector" w2l_irq_free_vector)
+target_link_libraries(test_block_dma_bounce_irq_pool PRIVATE Threads::Threads)
+# block.cpp now translates through mm::TryVirtToPhys; this older target links
+# block.cpp without kernel/mm/page.cpp, so give it the always-fail stub.
+target_sources(test_storage_acpi_usb_hardening PRIVATE host_stub_try_virt_to_phys.cpp)
 
 # Lane w2g (deep-pass review of A-S3): boot self-test credential window
 # lifecycle. Same sources as auth_persist_wave22, built with boot self-tests
