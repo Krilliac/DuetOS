@@ -159,6 +159,20 @@ void AuthEndBootSelfTestWindow();
 /// Cheap (no KDF); does not reveal anything the login screen does not show.
 bool AuthPasswordChangeRequired(const char* username);
 
+/// Verify a one-time password (an account with AuthPasswordChangeRequired).
+/// Succeeds only for such an account; AuthVerify refuses these passwords
+/// and this refuses ordinary ones. Same KDF, failure counting and lockout
+/// as AuthVerify. For the forced-change paths (login gate, shell `login
+/// <user> <old> <new>`) and in-kernel self-tests only.
+bool AuthVerifyOneTimePassword(const char* username, const char* password);
+
+/// The login gate calls this right after a session opens from input that
+/// arrived on COM1 (the serial-input pump). Every other session (PS/2 gate,
+/// shell `login`/`su`, drsh) is a local-keyboard session. The guard prompt
+/// accepts answers only from the console that owns the admin session.
+void AuthMarkSessionSerialConsole();
+bool AuthSessionOnSerial();
+
 /// True when the first-boot one-time password was drawn while the kernel
 /// RNG ran on its software fallback (no RDRAND/RDSEED). The login screen
 /// shows a warning; the forced change at first login replaces it.

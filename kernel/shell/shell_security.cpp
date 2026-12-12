@@ -371,7 +371,10 @@ void CmdLoginCmd(u32 argc, char** argv)
             ConsoleWriteln("LOGIN: NEW PASSWORD MUST BE 8+ CHARACTERS AND DIFFER FROM THE ONE-TIME PASSWORD");
             return;
         }
-        if (!duetos::core::AuthChangePassword(argv[1], argv[2], argv[3]) || !AuthLogin(argv[1], argv[3]))
+        // Pre-verify through the counted, lockout-aware one-time path;
+        // AuthChangePassword alone does not count failures.
+        if (!duetos::core::AuthVerifyOneTimePassword(argv[1], argv[2]) ||
+            !duetos::core::AuthChangePassword(argv[1], argv[2], argv[3]) || !AuthLogin(argv[1], argv[3]))
         {
             ConsoleWriteln("LOGIN: AUTHENTICATION FAILED");
             return;

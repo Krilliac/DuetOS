@@ -1025,13 +1025,6 @@ rather than inherit the launch path's extension guess. See
   to the console) with a userland
   install wizard launched by init when `/system/secrets/` is empty.
   Blocks on the persistence work above.
-- **v1 — Seal the must-change flag.** The forced change at first
-  admin login (TTY gate, GUI gate, shell `login <user> <old> <new>`) is
-  enforced from in-memory state. A store restored on a later boot keeps
-  the one-time password's hash as an ordinary password. It is not shown
-  or forced, but it stays valid. Needs a "must change" bit in the
-  sealed account record (`// GAP:` in `kernel/security/auth.cpp`
-  `AuthInit` restore path).
 - **v1 — Secure Attention Key.** Reserve Ctrl+Alt+Del at the
   PS/2 driver level → kernel-drawn full-screen broker prompt, so
   a paranoid user can force a known-good prompt. The v0 modal is

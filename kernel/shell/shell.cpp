@@ -104,6 +104,7 @@
 #include "diag/runtime_checker.h"
 #include "apps/terminal.h"
 #include "shell/shell_internal.h"
+#include "shell/shell_secret_line.h"
 
 namespace duetos::core
 {
@@ -243,7 +244,9 @@ void ShellFeedChar(char c)
         return; // buffer full — silently drop trailing input
     }
     g_input[g_len++] = c;
-    ConsoleWriteChar(c);
+    // Password / key arguments echo as `*`, so the plaintext never reaches
+    // the console grid, the mux session scrollback or the COM1 mirror.
+    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len) ? '*' : c);
     // Do NOT re-arm g_redraw_suppressed here — re-arming on every
     // keystroke caused a prompt-prefix to leak into echo whenever
     // a background klog line fires (which is continuous in DuetOS).
@@ -380,9 +383,10 @@ void ShellRedrawAfterLogLine()
         return;
     g_redraw_suppressed = true;
     Prompt();
+    const u32 secret_from = ShellSecretArgsStart(g_input, g_len);
     for (u32 i = 0; i < g_len; ++i)
     {
-        ConsoleWriteChar(g_input[i]);
+        ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
     }
 }
 

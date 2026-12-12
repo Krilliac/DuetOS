@@ -50,8 +50,11 @@ using duetos::drivers::video::ChromeTextMeasure;
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextRoleHeight;
 using duetos::drivers::video::ChromeTextWeight;
+using duetos::drivers::video::ConsoleActiveSession;
 using duetos::drivers::video::ConsoleClear;
 using duetos::drivers::video::ConsoleRedraw;
+using duetos::drivers::video::ConsoleSessionId;
+using duetos::drivers::video::ConsoleSetActiveSession;
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
@@ -109,9 +112,22 @@ struct State
     // The TTY banner printed the one-time password into the console grid;
     // clear the grid (and the mux scrollback) once a session opens.
     bool otp_on_console;
+    ConsoleSessionId otp_session; // console mux session that printed the OTP banner
 };
 
 constinit State g_login = {};
+
+// g_login.active is read lock-free from other tasks (kbd-reader, serial
+// pump, guard prompt, pentest/fuzz runners): publish it atomically.
+bool LoginActiveLoad()
+{
+    return __atomic_load_n(&g_login.active, __ATOMIC_ACQUIRE);
+}
+
+void LoginActiveStore(bool v)
+{
+    __atomic_store_n(&g_login.active, v, __ATOMIC_RELEASE);
+}
 
 // Colours for the Pass B corner-card login screen.
 // T13+ will add corner-card palette constants here.
@@ -174,7 +190,7 @@ SubmitOutcome SubmitCredentialsOrChange()
     }
     if (AuthPasswordChangeRequired(g_login.username))
     {
-        if (!AuthVerify(g_login.username, g_login.password))
+        if (!AuthVerifyOneTimePassword(g_login.username, g_login.password))
         {
             return SubmitOutcome::Failed;
         }
@@ -192,14 +208,27 @@ SubmitOutcome SubmitCredentialsOrChange()
 
 // The session is open: drop the one-time password from the console grid
 // and scrollback the TTY banner wrote it into.
+// Clear the console session that printed the one-time password banner
+// (which may no longer be the active one), then restore the active session.
 void ScrubConsoleOtp()
 {
-    if (g_login.otp_on_console)
+    if (!g_login.otp_on_console)
+    {
+        return;
+    }
+    const ConsoleSessionId active = ConsoleActiveSession();
+    if (active == g_login.otp_session)
     {
         ConsoleClear();
-        ConsoleRedraw();
-        g_login.otp_on_console = false;
     }
+    else if (ConsoleSetActiveSession(g_login.otp_session))
+    {
+        ConsoleClear();
+        (void)ConsoleSetActiveSession(active);
+    }
+    // else: the banner's session no longer exists, and its output went with it.
+    ConsoleRedraw();
+    g_login.otp_on_console = false;
 }
 
 bool LockedSameUser(const char* submitted)
@@ -278,6 +307,7 @@ void TtyPrintBanner()
             ConsoleWriteln("  WARNING: DRAWN WITHOUT HARDWARE ENTROPY - TREAT AS WEAK");
         }
         g_login.otp_on_console = true;
+        g_login.otp_session = ConsoleActiveSession();
     }
     ScrubText(otp, sizeof(otp));
     ConsoleWriteln("");
@@ -373,7 +403,7 @@ bool TtySubmit()
         ConsoleWriteln("");
         ClearField(g_login.username, &g_login.username_len);
         ClearField(g_login.password, &g_login.password_len);
-        g_login.active = false;
+        LoginActiveStore(false);
         g_login.focus = Field::Username;
         g_login.locked = false;
         g_login.locked_user[0] = '\0';
@@ -834,7 +864,7 @@ bool GuiTrySubmit()
     {
         ClearField(g_login.username, &g_login.username_len);
         ClearField(g_login.password, &g_login.password_len);
-        g_login.active = false;
+        LoginActiveStore(false);
         g_login.focus = Field::Username;
         g_login.status = nullptr;
         g_login.locked = false;
@@ -924,7 +954,7 @@ void LoginStart(LoginMode mode)
     // credential: the boot self-test credential must be gone by now.
     AuthEndBootSelfTestWindow();
     EndChangeStage();
-    g_login.active = true;
+    LoginActiveStore(true);
     g_login.mode = mode;
     g_login.focus = Field::Username;
     ClearField(g_login.username, &g_login.username_len);
@@ -945,7 +975,7 @@ void LoginStart(LoginMode mode)
 
 bool LoginIsActive()
 {
-    return g_login.active;
+    return LoginActiveLoad();
 }
 
 LoginMode LoginCurrentMode()
@@ -955,7 +985,7 @@ LoginMode LoginCurrentMode()
 
 bool LoginFeedKey(u16 code)
 {
-    if (!g_login.active)
+    if (!LoginActiveLoad())
     {
         return false;
     }
@@ -989,9 +1019,21 @@ bool LoginFeedKey(u16 code)
     return true;
 }
 
+bool LoginFeedKeyFromSerial(u16 code)
+{
+    const bool was_active = LoginActiveLoad();
+    const bool still_active = LoginFeedKey(code);
+    if (was_active && !still_active && AuthIsAuthenticated())
+    {
+        // This keystroke opened the session: it lives on COM1.
+        AuthMarkSessionSerialConsole();
+    }
+    return still_active;
+}
+
 void LoginRepaint()
 {
-    if (!g_login.active)
+    if (!LoginActiveLoad())
     {
         return;
     }
@@ -1005,7 +1047,7 @@ void LoginRepaint()
 
 bool LoginHitTestSignInButton(u32 cx, u32 cy)
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
     {
         return false;
     }
@@ -1021,7 +1063,7 @@ bool LoginHitTestSignInButton(u32 cx, u32 cy)
 
 bool LoginHitTestUsernameField(u32 cx, u32 cy)
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return false;
     if (!duetos::drivers::video::FramebufferAvailable())
         return false;
@@ -1033,7 +1075,7 @@ bool LoginHitTestUsernameField(u32 cx, u32 cy)
 
 bool LoginHitTestPasswordField(u32 cx, u32 cy)
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return false;
     if (!duetos::drivers::video::FramebufferAvailable())
         return false;
@@ -1045,7 +1087,7 @@ bool LoginHitTestPasswordField(u32 cx, u32 cy)
 
 void LoginFocusUsername()
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return;
     if (g_login.focus == Field::Username)
         return; // already focused, no repaint
@@ -1055,7 +1097,7 @@ void LoginFocusUsername()
 
 void LoginFocusPassword()
 {
-    if (!g_login.active || g_login.mode != LoginMode::Gui)
+    if (!LoginActiveLoad() || g_login.mode != LoginMode::Gui)
         return;
     if (g_login.focus == Field::Password)
         return;

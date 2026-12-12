@@ -182,41 +182,53 @@ enum class PromptKeyResult : u8
     AllowAlways,
 };
 
-/// Prompt key state machine. Allow needs an explicit two-key sequence
-/// (`y` or `a`, then Enter); any other key disarms. `n` denies at once.
-/// Keys arriving before the prompt has `settled` (typed-ahead or buffered
-/// before the prompt appeared) are ignored, except `n`.
+/// Which console may answer: the one that owns the admin session. A session
+/// opened at the COM1 login gate answers on COM1 only; every other session
+/// (PS/2 gate, shell `login`, drsh) answers on the local keyboard only, so
+/// nobody on a serial line (IPMI SOL, a BMC) can approve for a local admin.
+[[nodiscard]] constexpr bool GuardPromptAcceptsChannel(bool session_on_serial, bool key_from_serial) noexcept
+{
+    return session_on_serial == key_from_serial;
+}
+
+/// Prompt key state machine. Allow needs a sequence ordinary typing cannot
+/// produce: at least `idle_ticks` with no key at all (counted from the
+/// moment the prompt appeared and from every key since), then a lone `y`
+/// (allow once) or `a` (allow always), then Enter with no key in between.
+/// A `y`/`a` that follows another key too closely does not arm; any key
+/// other than Enter after arming disarms and restarts the quiet period.
+/// `n` denies at once.
 struct GuardPromptKeys
 {
-    u8 armed = 0; // 0 = nothing, 1 = allow once, 2 = allow always
+    u64 idle_ticks = 0;
+    u64 last_key_tick = 0; // prompt start, then the tick of every key
+    u8 armed = 0;          // 0 = nothing, 1 = allow once, 2 = allow always
 
-    [[nodiscard]] constexpr PromptKeyResult Feed(char key, bool settled) noexcept
+    constexpr GuardPromptKeys(u64 prompt_start_tick, u64 required_idle_ticks) noexcept
+        : idle_ticks(required_idle_ticks), last_key_tick(prompt_start_tick)
     {
+    }
+
+    [[nodiscard]] constexpr PromptKeyResult Feed(char key, u64 now_tick) noexcept
+    {
+        if (key == 0)
+            return PromptKeyResult::Pending;
         if (key == 'n' || key == 'N')
             return PromptKeyResult::Deny;
-        if (key == 0 || !settled)
-            return PromptKeyResult::Pending;
-        if (key == 'y' || key == 'Y')
-        {
-            armed = 1;
-            return PromptKeyResult::Pending;
-        }
-        if (key == 'a' || key == 'A')
-        {
-            armed = 2;
-            return PromptKeyResult::Pending;
-        }
-        if (key == '\r' || key == '\n')
+        const bool quiet = now_tick >= last_key_tick && now_tick - last_key_tick >= idle_ticks;
+        last_key_tick = now_tick;
+        if (armed != 0)
         {
             const u8 was = armed;
             armed = 0;
-            if (was == 1)
-                return PromptKeyResult::AllowOnce;
-            if (was == 2)
-                return PromptKeyResult::AllowAlways;
+            if (key == '\r' || key == '\n')
+                return was == 1 ? PromptKeyResult::AllowOnce : PromptKeyResult::AllowAlways;
             return PromptKeyResult::Pending;
         }
-        armed = 0;
+        if (quiet && (key == 'y' || key == 'Y'))
+            armed = 1;
+        else if (quiet && (key == 'a' || key == 'A'))
+            armed = 2;
         return PromptKeyResult::Pending;
     }
 };

@@ -910,8 +910,8 @@ void DrawModal(const ImageDescriptor& desc, const Report& r)
         fb::FramebufferDrawString(mx + 32, line_y, FindingName(r.findings[i].code), kTextRgb, kBodyRgb);
     }
 
-    fb::FramebufferDrawString(mx + 16, my + mh - 40, "Once [y Enter]  Always [a Enter]  Deny [n]  (10s deny)",
-                              kHeaderRgb, kBodyRgb);
+    fb::FramebufferDrawString(mx + 16, my + mh - 40, "Wait 1s: once [y Ent] always [a Ent] deny [n]", kHeaderRgb,
+                              kBodyRgb);
 }
 
 void DrawModalDecision(const char* what, u32 rgb)
@@ -948,10 +948,11 @@ struct GateOptions
     u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
 };
 
-// Ticks after the prompt appears during which allow keys are ignored, so
-// a keystroke the user was already typing (or one a malicious launcher
-// timed) cannot approve an image it never showed. 0.5 s at kTickHz=100.
-constexpr u64 kPromptSettleTicks = 50;
+// Quiet period (no key at all) required before a lone `y`/`a` can arm the
+// allow, counted from the prompt appearing and from every key since, so a
+// keystroke the user was already typing (or one a malicious launcher timed)
+// cannot approve an image. 1 s at kTickHz=100.
+constexpr u64 kPromptIdleTicks = 100;
 
 // Drain both prompt channels. Bounded so a stuck RX line cannot wedge us.
 void FlushPromptInput()
@@ -1023,7 +1024,8 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         SerialWrite(FindingName(r.findings[i].code));
         SerialWrite("\n");
     }
-    SerialWrite("[guard]  Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. > ");
+    SerialWrite("[guard]  Wait 1s, then: Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - "
+                "10s default-deny. > ");
 
     // Never honour a keystroke buffered before the prompt existed.
     FlushPromptInput();
@@ -1045,8 +1047,11 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     const u64 window =
         (timeout_ticks_override != 0) ? timeout_ticks_override : (kPromptTimeoutSecs * ::duetos::time::kTickHz);
     const u64 deadline_ticks = start_ticks + window;
-    const u64 settle_ticks = start_ticks + kPromptSettleTicks;
-    GuardPromptKeys keys{};
+    GuardPromptKeys keys{start_ticks, kPromptIdleTicks};
+    // Only the console that owns the admin session may answer (a COM1 gate
+    // login answers on COM1, everything else on the local keyboard). The
+    // other channel is drained and ignored.
+    const bool session_on_serial = duetos::core::AuthSessionOnSerial();
     for (;;)
     {
         // Both channels feed the same decision table. `channel` only
@@ -1056,16 +1061,24 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         const char* channel = "";
         if (SerialRxReady())
         {
-            key = static_cast<char>(SerialRxChar());
-            channel = " (serial)\n";
+            const char c = static_cast<char>(SerialRxChar());
+            if (GuardPromptAcceptsChannel(session_on_serial, true))
+            {
+                key = c;
+                channel = " (serial)\n";
+            }
         }
-        else
+        if (key == 0)
         {
-            key = duetos::drivers::input::Ps2KeyboardTryReadChar();
-            channel = " (keyboard)\n";
+            const char c = duetos::drivers::input::Ps2KeyboardTryReadChar();
+            if (c != 0 && GuardPromptAcceptsChannel(session_on_serial, false))
+            {
+                key = c;
+                channel = " (keyboard)\n";
+            }
         }
 
-        const PromptKeyResult step = keys.Feed(key, arch::TimerTicks() >= settle_ticks);
+        const PromptKeyResult step = keys.Feed(key, arch::TimerTicks());
         if (step == PromptKeyResult::AllowOnce || step == PromptKeyResult::AllowAlways)
         {
             // Re-check authority at decision time: the session may have

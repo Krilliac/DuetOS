@@ -71,6 +71,11 @@ LoginMode LoginCurrentMode();
 /// state.
 bool LoginFeedKey(u16 code);
 
+/// Same as LoginFeedKey, for input from the COM1 serial-input pump. When
+/// the keystroke opens a session, the session is marked as a COM1 session
+/// (AuthMarkSessionSerialConsole), so only COM1 may answer its guard prompts.
+bool LoginFeedKeyFromSerial(u16 code);
+
 /// Re-paint the login UI from scratch (call after any
 /// framebuffer state change that might have clobbered the
 /// background — screen mode flip, window drag, etc.). No-op

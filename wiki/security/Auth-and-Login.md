@@ -200,7 +200,24 @@ Per-entry fields:
 - Role bundle name (resolved through `rbac.h`)
 - Fail counter + lockout timestamp
 - Last-success timestamp
-- Per-account flags (must-change-password-on-login, disabled)
+- Per-account flags (record byte +34): `MustChange` (the account holds a
+  one-time password) and `WeakSecret` (that password was drawn without
+  hardware entropy). Unknown flag bits fail the import closed.
+
+A `MustChange` password never opens a session and never passes
+`AuthVerify` (broker prompts, login). It verifies only through
+`AuthVerifyOneTimePassword`, which the forced-change paths use (the TTY
+and GUI gates, shell `login <user> <old> <new>`); any password change
+clears the flag. When `AuthInit` restores a store whose admin is still
+flagged, the sealed one-time password (shown only on an earlier boot) is
+retired and a fresh one is issued, announced on COM1 and shown at the
+local gate, so a COM1 capture from that earlier boot is worthless.
+
+Shell commands that take a password argument (`login`, `su`, `passwd`,
+`useradd`, `drshd passwd`) echo everything after the user name as `*`
+(`kernel/shell/shell_secret_line.h`), so the plaintext never reaches the
+console grid, mux scrollback or the COM1 mirror; history already skips
+those lines.
 
 The persistence envelope's key is derived via Argon2id from a
 device-bound secret — see the Persistence page for the KEK derivation
@@ -327,10 +344,6 @@ A failure fires `kBootSelftestFail`.
   primitive.
 - **Guest is disabled / no fast-user-switching.** The `guest` row exists
   with an unknown random password; there is no anonymous login. v0.
-- **The must-change state is not sealed.** If the box reboots before the
-  first admin login, a restored store holds the one-time password's hash
-  as an ordinary password. It is no longer shown or forced, but it stays
-  valid; it was printed only on that earlier boot's COM1. Roadmap.
 - **No PAM-style plugin chain.** Auth is hard-coded to local password.
 - **No 2FA.** TOTP / WebAuthn / FIDO2 — Roadmap.
 - **No Kerberos / domain login.** Local accounts only.

@@ -119,7 +119,7 @@ void HandleByte(u8 byte, EscState& esc)
             return;
         }
         drivers::video::CompositorLock();
-        LoginFeedKey(code);
+        LoginFeedKeyFromSerial(code);
         drivers::video::CompositorUnlock();
         return;
     }

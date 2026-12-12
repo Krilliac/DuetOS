@@ -299,6 +299,14 @@ std::string AdminOtp()
     return std::string(buf);
 }
 
+// A one-time admin password verifies only through AuthVerifyOneTimePassword.
+bool VerifyAdmin(const std::string& pw)
+{
+    using namespace duetos::core;
+    return AuthPasswordChangeRequired("admin") ? AuthVerifyOneTimePassword("admin", pw.c_str())
+                                               : AuthVerify("admin", pw.c_str());
+}
+
 void TestSnapshotExportImportAndTamper()
 {
     using namespace duetos::core;
@@ -383,7 +391,7 @@ void TestSnapshotExportImportAndTamper()
     EXPECT_EQ(v.total_logins, pre_alice.total_logins);
     EXPECT_TRUE(AuthVerify("alice", "alice-pw-42"));
     EXPECT_FALSE(AuthVerify("alice", "wrong"));
-    EXPECT_TRUE(AuthVerify("admin", admin_pw.c_str()));
+    EXPECT_TRUE(VerifyAdmin(admin_pw));
     EXPECT_FALSE(AuthVerify("guest", ""));
 }
 
@@ -515,7 +523,7 @@ void TestCraftedDautPayloadRejection()
 
     // Live defaults must remain completely untouched after every rejection.
     EXPECT_EQ(AuthAccountCount(), 2u);
-    EXPECT_TRUE(AuthVerify("admin", admin_pw.c_str()));
+    EXPECT_TRUE(VerifyAdmin(admin_pw));
 }
 
 void TestPersistRoundTripAcrossReboot()
@@ -567,13 +575,19 @@ void TestPersistRoundTripAcrossReboot()
     EXPECT_TRUE(v.has_password);
     EXPECT_FALSE(AuthVerify("carol", "carol-init-pw"));
     EXPECT_TRUE(AuthVerify("carol", "carol-new-pw"));
-    // The adopted store keeps boot 1's admin record; nothing new is offered.
-    EXPECT_TRUE(AuthVerify("admin", admin_pw_boot1.c_str()));
+    // Boot 1's one-time password was sealed with the must-change flag and
+    // never changed: the adopted store does not keep it as a permanent admin
+    // credential. AuthInit issues (announces, displays) a fresh one-time
+    // password and the forced change still applies.
+    EXPECT_FALSE(AuthVerify("admin", admin_pw_boot1.c_str()));
+    EXPECT_FALSE(AuthVerifyOneTimePassword("admin", admin_pw_boot1.c_str()));
+    (void)AuthUnlockUser("admin");
+    EXPECT_TRUE(AuthPasswordChangeRequired("admin"));
+    const std::string admin_pw_boot2 = AdminOtp();
+    EXPECT_TRUE(admin_pw_boot2 != admin_pw_boot1);
+    EXPECT_FALSE(AuthLogin("admin", admin_pw_boot2.c_str()));
+    EXPECT_TRUE(AuthVerifyOneTimePassword("admin", admin_pw_boot2.c_str()));
     EXPECT_FALSE(AuthVerify("guest", ""));
-    {
-        char none[32] = {};
-        EXPECT_FALSE(AuthFirstBootAdminPassword(none, sizeof(none)));
-    }
 
     // 5. Wrong seal key -> AuthLoadPersisted() fails closed without touching live state.
     store.key = "wrong-seal-key";
@@ -592,7 +606,7 @@ void TestPersistRoundTripAcrossReboot()
     EXPECT_FALSE(AuthAccountByName("carol", &v));
     const std::string admin_pw_fresh = AdminOtp();
     EXPECT_TRUE(admin_pw_fresh != admin_pw_boot1);
-    EXPECT_TRUE(AuthVerify("admin", admin_pw_fresh.c_str()));
+    EXPECT_TRUE(VerifyAdmin(admin_pw_fresh));
     EXPECT_FALSE(AuthVerify("guest", ""));
 
     // 7. Deletion persists across simulated reboot.
@@ -846,7 +860,7 @@ void TestNoWellKnownDefaultCredential()
         char buf[32] = {};
         EXPECT_TRUE(AuthSelfTestAdminPassword(buf, sizeof(buf)));
         EXPECT_TRUE(otp == buf);
-        EXPECT_TRUE(AuthVerify("admin", buf));
+        EXPECT_TRUE(AuthVerifyOneTimePassword("admin", buf));
         char tiny[4] = {'x', 'x', 'x', 'x'};
         EXPECT_FALSE(AuthSelfTestAdminPassword(tiny, sizeof(tiny)));
         EXPECT_EQ(tiny[0], '\0');
@@ -858,7 +872,10 @@ void TestNoWellKnownDefaultCredential()
     EXPECT_FALSE(AuthPasswordChangeRequired("guest"));
     EXPECT_FALSE(AuthLogin("admin", otp.c_str()));
     EXPECT_FALSE(AuthIsAuthenticated());
-    EXPECT_TRUE(AuthVerify("admin", otp.c_str()));
+    EXPECT_FALSE(AuthVerify("admin", otp.c_str())); // broker / login path refuse it
+    EXPECT_TRUE(AuthVerifyOneTimePassword("admin", otp.c_str()));
+    EXPECT_FALSE(AuthVerifyOneTimePassword("admin", "not-the-otp"));
+    (void)AuthUnlockUser("admin");
     EXPECT_FALSE(AuthFirstBootPasswordWeak());
     EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "w2g-first-change"));
     EXPECT_FALSE(AuthPasswordChangeRequired("admin"));
@@ -906,7 +923,28 @@ void TestNoWellKnownDefaultCredential()
     EXPECT_FALSE(AuthVerify("admin", kAuthBootSelfTestPassword));
     (void)AuthUnlockUser("admin");
     const std::string otp4 = AdminOtp();
-    EXPECT_TRUE(AuthVerify("admin", otp4.c_str()));
+    EXPECT_TRUE(VerifyAdmin(otp4));
+
+    // A changed admin password survives a reboot as an ordinary password: no
+    // regeneration, no forced change.
+    EXPECT_TRUE(AuthChangePassword("admin", otp4.c_str(), "w2g-operator-pw"));
+    AuthInit();
+    EXPECT_FALSE(AuthPasswordChangeRequired("admin"));
+    EXPECT_TRUE(AuthVerify("admin", "w2g-operator-pw"));
+    {
+        char none[32] = {};
+        EXPECT_FALSE(AuthFirstBootAdminPassword(none, sizeof(none)));
+    }
+    // The weak-entropy flag is sealed with the one-time password, and a
+    // restored unchanged one-time password is re-issued with a fresh flag.
+    g_host_entropy_tier = EntropyTier::Splitmix;
+    EXPECT_TRUE(AuthChangePassword("admin", nullptr, kAuthBootSelfTestPassword));
+    AuthInit(); // rotates the self-test credential; drawn without hardware entropy
+    EXPECT_TRUE(AuthFirstBootPasswordWeak());
+    g_host_entropy_tier = EntropyTier::Rdrand;
+    AuthInit(); // restored flagged admin -> fresh one-time password, hardware entropy
+    EXPECT_TRUE(AuthPasswordChangeRequired("admin"));
+    EXPECT_FALSE(AuthFirstBootPasswordWeak());
 
     // A restored store with a passwordless guest (older builds) is adopted
     // with the guest disabled.

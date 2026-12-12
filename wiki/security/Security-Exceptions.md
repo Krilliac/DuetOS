@@ -82,15 +82,21 @@ The prompt reads raw PS/2 and COM1, so who may answer it is checked first
 (`GuardPromptAuthorized` in `kernel/security/guard_boot_policy.h`). With
 no session, a non-admin session, or the login gate or lock screen up,
 the guard logs `prompt suppressed ... no admin session at the console -
-default-deny` and refuses without prompting. Input buffered before the
-prompt is flushed. For the first 0.5 s allow keys are ignored, so
-typed-ahead keys cannot approve. Allow needs two keys (`y` or `a`, then
-Enter), and any other key disarms. `n` denies at once. Authority is
+default-deny` and refuses without prompting. Only the console that owns
+the admin session may answer (`GuardPromptAcceptsChannel`): a session
+opened at the COM1 login gate answers on COM1 only, any other session on
+the local keyboard only, so a serial line (IPMI SOL, a BMC) cannot
+approve for a local admin. Input buffered before the prompt is flushed.
+Allow needs a sequence ordinary typing cannot produce: at least 1 s with
+no key at all (from the prompt appearing, and from every key since),
+then a lone `y` or `a`, then Enter with no key in between. Any other key
+disarms and restarts the quiet second. `n` denies at once. Authority is
 checked again at the moment of decision. All of this is pinned by
-`tests/host/test_w2g_guard_policy.cpp`.
+`tests/host/test_w2g_guard_policy.cpp`, including typed streams such as
+`ls -la`, `today`, `say` and `a` early and late.
 
 ```
-[guard]  Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. >
+[guard]  Wait 1s, then: Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. >
 ```
 
 `y` lets this one load through and stores nothing. `a` also records a

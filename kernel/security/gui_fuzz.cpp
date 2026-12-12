@@ -338,6 +338,10 @@ void ClearLoginFieldsPaced()
             fuzz_pw[i] = kAlphabet[raw[i] & 31u];
         }
         fuzz_pw[16] = '\0';
+        for (duetos::u32 i = 0; i < sizeof(raw); ++i)
+        {
+            static_cast<volatile duetos::u8*>(raw)[i] = 0;
+        }
         if (!duetos::core::AuthAddUser(kFuzzUser, fuzz_pw, duetos::core::AuthRole::User))
         {
             SerialWrite("[gui-fuzz] WARN: could not create the fuzz login account; gate recovery disabled\n");
@@ -566,6 +570,15 @@ void ClearLoginFieldsPaced()
         SerialU64(heap.used_bytes / 1024);
         SerialWrite("\n");
     }
+
+    // Retire the run's credential: wipe the password and delete the fuzz
+    // account (it also drops a session the gate recovery opened), so the
+    // sealed store never keeps a login whose password sat in kernel memory.
+    for (duetos::u32 i = 0; i < sizeof(fuzz_pw); ++i)
+    {
+        static_cast<volatile char*>(fuzz_pw)[i] = '\0';
+    }
+    (void)duetos::core::AuthDeleteUser(kFuzzUser);
 
     // Deterministic teardown so a headless run terminates instead
     // of idling to the outer wallclock cap. kGuiFuzzExitPass (0x10)

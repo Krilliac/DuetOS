@@ -13,9 +13,11 @@
 #include "host_test_helper.h"
 #include "security/guard_boot_policy.h"
 #include "security/guard_mitigations.h"
+#include "shell/shell_secret_line.h"
 #include "util/types.h"
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 using duetos::u16;
@@ -164,10 +166,35 @@ void TestBytesWithin()
 } // namespace
 
 // Mythos review: the guard prompt reads raw PS/2 + COM1. Only an admin
-// session with the login gate down may answer; allow needs y/a + Enter
-// after the prompt settled; typed-ahead keys never approve.
+// session with the login gate down may answer, and only from the console
+// that owns it. Allow needs a quiet period (no key at all, >= 1 s) after the
+// prompt appears or after any key, then a lone y/a, then Enter with nothing
+// in between: ordinary typing never produces that.
+namespace
+{
+
+constexpr duetos::u64 kIdle = 100; // 1 s at kTickHz=100, as guard.cpp
+
+// Feed `keys` one per `step` ticks starting at `t`; return the first
+// non-Pending result (or Pending).
+duetos::security::PromptKeyResult FeedStream(duetos::security::GuardPromptKeys& k, const char* keys, duetos::u64 t,
+                                             duetos::u64 step)
+{
+    using duetos::security::PromptKeyResult;
+    for (duetos::u32 i = 0; keys[i] != '\0'; ++i)
+    {
+        const PromptKeyResult r = k.Feed(keys[i], t + i * step);
+        if (r != PromptKeyResult::Pending)
+            return r;
+    }
+    return PromptKeyResult::Pending;
+}
+
+} // namespace
+
 void TestPromptAuthorityAndKeys()
 {
+    using duetos::security::GuardPromptAcceptsChannel;
     using duetos::security::GuardPromptAuthorized;
     using duetos::security::GuardPromptKeys;
     using duetos::security::PromptKeyResult;
@@ -178,35 +205,115 @@ void TestPromptAuthorityAndKeys()
     EXPECT_FALSE(GuardPromptAuthorized(true, true, true));    // lock screen / login gate
     EXPECT_FALSE(GuardPromptAuthorized(false, true, false));
 
-    // Typed-ahead 'y' + Enter before the prompt settled: ignored.
+    // Channel ownership: a COM1 session answers on COM1 only; a local one
+    // on the keyboard only (no approval over IPMI SOL for a local admin).
+    EXPECT_TRUE(GuardPromptAcceptsChannel(true, true));
+    EXPECT_FALSE(GuardPromptAcceptsChannel(true, false));
+    EXPECT_TRUE(GuardPromptAcceptsChannel(false, false));
+    EXPECT_FALSE(GuardPromptAcceptsChannel(false, true));
+
+    // Typed streams never approve, early (right after the prompt) or late
+    // (after a quiet period), at typing speed (10 ticks per key).
+    const char* const streams[] = {"ls -la\n", "today\n", "a\n", "y\n", "ay\n", "okay\n", "yy\n", "aa\n"};
+    for (const char* stream : streams)
     {
-        GuardPromptKeys k{};
-        EXPECT_TRUE(k.Feed('y', false) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed('\n', false) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed('\n', true) == PromptKeyResult::Pending); // nothing armed
+        GuardPromptKeys early{1000, kIdle};
+        EXPECT_TRUE(FeedStream(early, stream, 1001, 10) == PromptKeyResult::Pending);
+        GuardPromptKeys late{1000, kIdle};
+        const PromptKeyResult r = FeedStream(late, stream, 1000 + kIdle + 50, 10);
+        // Late: only a stream that IS the lone y/a + Enter approves, and only
+        // because the quiet period came first.
+        if (std::strcmp(stream, "a\n") == 0)
+            EXPECT_TRUE(r == PromptKeyResult::AllowAlways);
+        else if (std::strcmp(stream, "y\n") == 0)
+            EXPECT_TRUE(r == PromptKeyResult::AllowOnce);
+        else
+            EXPECT_TRUE(r == PromptKeyResult::Pending);
     }
-    // A lone 'y' after settling does not approve; Enter confirms.
+    // "...ay<Enter>" late: the 'y' follows 'a' within 10 ticks, so it never
+    // arms, and the 'a' armed but was followed by 'y', not Enter.
     {
-        GuardPromptKeys k{};
-        EXPECT_TRUE(k.Feed('y', true) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed(0, true) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed('\n', true) == PromptKeyResult::AllowOnce);
+        GuardPromptKeys k{0, kIdle};
+        EXPECT_TRUE(FeedStream(k, "say\n", 500, 10) == PromptKeyResult::Pending);
     }
-    // 'a' + Enter: allow always. Any other key in between disarms.
+    // A quiet period counts from the last key, not from the prompt: typing
+    // for a while, then y + Enter quickly, does not approve.
     {
-        GuardPromptKeys k{};
-        EXPECT_TRUE(k.Feed('a', true) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed('\r', true) == PromptKeyResult::AllowAlways);
-        EXPECT_TRUE(k.Feed('y', true) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed('x', true) == PromptKeyResult::Pending);
-        EXPECT_TRUE(k.Feed('\n', true) == PromptKeyResult::Pending);
+        GuardPromptKeys k{0, kIdle};
+        EXPECT_TRUE(FeedStream(k, "abcdefgh", 300, 30) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('y', 300 + 8 * 30 + 20) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', 300 + 8 * 30 + 25) == PromptKeyResult::Pending);
+        // ...a real quiet second, then y, then Enter: approves.
+        EXPECT_TRUE(k.Feed('y', 300 + 8 * 30 + 25 + kIdle) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', 300 + 8 * 30 + 30 + kIdle) == PromptKeyResult::AllowOnce);
     }
-    // 'n' denies immediately, settled or not.
+    // Exactly at the boundary: kIdle - 1 is too soon, kIdle is enough.
     {
-        GuardPromptKeys k{};
-        EXPECT_TRUE(k.Feed('n', false) == PromptKeyResult::Deny);
-        EXPECT_TRUE(k.Feed('N', true) == PromptKeyResult::Deny);
+        GuardPromptKeys k{0, kIdle};
+        EXPECT_TRUE(k.Feed('y', kIdle - 1) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', kIdle) == PromptKeyResult::Pending);
+        GuardPromptKeys k2{0, kIdle};
+        EXPECT_TRUE(k2.Feed('a', kIdle) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k2.Feed(0, kIdle + 5) == PromptKeyResult::Pending); // no key: no effect
+        EXPECT_TRUE(k2.Feed('\r', kIdle + 500) == PromptKeyResult::AllowAlways);
     }
+    // A key between the armed y/a and Enter disarms; Enter alone never allows.
+    {
+        GuardPromptKeys k{0, kIdle};
+        EXPECT_TRUE(k.Feed('y', 200) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('x', 400) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', 600) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', 900) == PromptKeyResult::Pending);
+    }
+    // A tick counter that appears to go backwards never satisfies quiet.
+    {
+        GuardPromptKeys k{1000, kIdle};
+        EXPECT_TRUE(k.Feed('y', 10) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', 20) == PromptKeyResult::Pending);
+    }
+    // 'n' denies immediately, early or late.
+    {
+        GuardPromptKeys k{0, kIdle};
+        EXPECT_TRUE(k.Feed('n', 1) == PromptKeyResult::Deny);
+        EXPECT_TRUE(k.Feed('N', 5000) == PromptKeyResult::Deny);
+    }
+}
+
+// Item 5: password / key arguments of login, su, passwd, useradd and
+// drshd passwd echo as '*' while typed, so they never reach the console
+// grid, mux scrollback or COM1 mirror.
+void TestShellSecretEcho()
+{
+    using duetos::core::kShellNoSecret;
+    using duetos::core::ShellSecretArgsStart;
+    auto masked = [](const char* line) -> std::string
+    {
+        // Simulate per-key echo exactly as ShellFeedChar does it.
+        std::string out;
+        const duetos::u32 n = static_cast<duetos::u32>(std::strlen(line));
+        for (duetos::u32 len = 1; len <= n; ++len)
+            out.push_back(len - 1 >= ShellSecretArgsStart(line, len) ? '*' : line[len - 1]);
+        return out;
+    };
+    EXPECT_TRUE(masked("login admin hunter2 newpass1") == "login admin ****************");
+    EXPECT_TRUE(masked("  LOGIN  admin  pw") == "  LOGIN  admin  **");
+    EXPECT_TRUE(masked("su bob s3cret") == "su bob ******");
+    EXPECT_TRUE(masked("passwd admin old new") == "passwd admin *******");
+    EXPECT_TRUE(masked("useradd carol pw user") == "useradd carol *******");
+    EXPECT_TRUE(masked("drshd passwd psk123") == "drshd passwd ******");
+    EXPECT_TRUE(masked("drshd password psk") == "drshd password ***");
+    // Not secret-carrying: echoed verbatim.
+    EXPECT_TRUE(masked("ls -la /disk") == "ls -la /disk");
+    EXPECT_TRUE(masked("sudo x y") == "sudo x y");
+    EXPECT_TRUE(masked("loginx a b") == "loginx a b");
+    EXPECT_TRUE(masked("drshd start now") == "drshd start now");
+    EXPECT_TRUE(masked("login admin") == "login admin"); // user name only
+    EXPECT_EQ(ShellSecretArgsStart("login", 5), kShellNoSecret);
+    EXPECT_EQ(ShellSecretArgsStart("login admin ", 12), 12u); // next key is secret
+    EXPECT_EQ(ShellSecretArgsStart(nullptr, 3), kShellNoSecret);
+    // Redraw path masks from the same offset.
+    const char* line = "su root toor";
+    EXPECT_EQ(ShellSecretArgsStart(line, 12), 8u);
 }
 
 int main()
@@ -216,5 +323,6 @@ int main()
     TestGateDecisionTable();
     TestBytesWithin();
     TestPromptAuthorityAndKeys();
+    TestShellSecretEcho();
     return ::duetos_host_test::finish_main("tests/host/test_w2g_guard_policy.cpp");
 }

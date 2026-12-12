@@ -2601,7 +2601,8 @@ void BootBringupDevices(bool force_net_smoke)
     // Anchor the generated authority-bound service package in fixed kernel
     // storage. This stages sealed images and opens the runtime substrate;
     // ServiceBootstrapLiveActivateAllV1 (called later from main) creates
-    // the Process/Task graphs and each service calls MARK_READY.
+    // the Process/Task graphs; each service then calls MARK_READY when it
+    // serves, MARK_DORMANT when it is healthy but not serving (DP-23).
     const ServiceBootstrapLiveResultV1 service_bootstrap = ServiceBootstrapLiveInitializeV1();
     if (service_bootstrap.status == ServiceBootstrapLiveStatusV1::CompatibilityRequired)
     {
@@ -4775,9 +4776,12 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // BrokerSelfTest is the last user of the boot self-test credential.
     // Close the window here (debug builds rotate admin to a fresh one-time
     // password; release builds just latch it closed), before the autologin
-    // branch, kbd-reader, network, pentest/fuzz harnesses or any login
-    // surface can reach AuthLogin. LoginStart / IdleLockTaskStart repeat the
-    // call as no-op backstops.
+    // branch and any login surface can reach AuthLogin. "Before the
+    // kbd-reader, network and pentest/fuzz harnesses" holds only because of
+    // call order: kernel_main runs BootBringupDesktop (this function) before
+    // the phases that start those, so keep this call ahead of them if that
+    // order ever changes. LoginStart / IdleLockTaskStart repeat the call as
+    // no-op backstops.
     duetos::core::AuthEndBootSelfTestWindow();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
