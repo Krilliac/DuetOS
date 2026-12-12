@@ -333,16 +333,16 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name);
 /// Flush the volume's underlying block device. Routes through
 /// BlockDeviceFlush, which translates to an NVMe Flush or
 /// AHCI FLUSH CACHE EXT on real hardware so writes since the
-/// last flush are guaranteed to be on non-volatile media. v0
-/// destructive operations (Delete / Truncate-shrink) call this
-/// internally on success so a power-cut after the call cannot
-/// leave the on-disk image in a "FAT updated but cache lost"
-/// state. Userland fsync() will route here too once it lands.
-/// Returns true when nothing more can be committed: the flush made the
-/// writes durable, OR the device has no flush command at all
-/// (kBlockFlushUnsupported, e.g. virtio-blk without F_FLUSH). False on a
-/// real flush error (controller wedge) or a null volume. Callers that must
-/// tell "durable" from "no barrier exists" use Fat32SyncStatus.
+/// last flush are guaranteed to be on non-volatile media.
+/// Mutating operations order their own writes with internal
+/// flushes (see wiki/filesystem/FAT32.md "Crash consistency").
+/// Userland fsync() will route here too once it lands.
+/// Returns true on a durable flush. A device reporting
+/// kBlockFlushUnsupported is treated as success only because no
+/// barrier can be issued; its completed writes may still sit in a
+/// volatile cache (virtio 1.2 §5.2.6), so durability and crash ordering
+/// are not guaranteed. Fat32SyncStatus reports NoBarrier. False on a
+/// real flush error (controller wedge) or a null volume.
 bool Fat32Sync(const Volume* v);
 
 /// Tri-state flush outcome for callers that report durability.

@@ -558,8 +558,10 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     }
     if (drivers::storage::BlockDeviceWrite(v->block_handle, slot_lba, 1, scratch) != 0)
     {
+        // The failed write may still reach the media (a timeout): the record
+        // may name the chain, so freeing it could alias a later file. Leak.
         if (first_cluster != 0)
-            FreeClusterChain(*v, first_cluster);
+            Fat32LeakUnpublished(first_cluster, "create: record write failed");
         return -1;
     }
 
@@ -694,8 +696,14 @@ bool SeedDotEntries(const Volume& v, u32 new_dir_cluster, u32 parent_cluster)
 // content already populated). Shared between file-create and
 // mkdir, factored out because their only difference is the
 // attribute byte.
-bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first_cluster, u32 size, u8 attributes)
+// `record_write_issued` (optional) reports whether the failing call got as
+// far as issuing the record write: a failed write may still reach the media
+// (a timeout), so the caller must then treat `first_cluster` as published.
+bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first_cluster, u32 size, u8 attributes,
+                   bool* record_write_issued = nullptr)
 {
+    if (record_write_issued != nullptr)
+        *record_write_issued = false;
     if (!IsValidFatName(name))
         return false;
     const bool use_lfn = NeedsLfn(name);
@@ -782,6 +790,8 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     {
         scratch[past_end] = 0x00;
     }
+    if (record_write_issued != nullptr)
+        *record_write_issued = true;
     return drivers::storage::BlockDeviceWrite(v.block_handle, slot_lba, 1, scratch) == 0;
 }
 
@@ -896,9 +906,14 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         return false;
     }
 
-    if (!PlantDirEntry(*v, parent_cluster, basename, new_cluster, 0, /*attrs=*/0x10))
+    bool record_issued = false;
+    if (!PlantDirEntry(*v, parent_cluster, basename, new_cluster, 0, /*attrs=*/0x10, &record_issued))
     {
-        FreeClusterChain(*v, new_cluster);
+        // Free only when the record write was never issued.
+        if (record_issued)
+            Fat32LeakUnpublished(new_cluster, "mkdir: record write failed");
+        else
+            FreeClusterChain(*v, new_cluster);
         return false;
     }
     if (parent_cluster == v->root_cluster)

@@ -83,6 +83,9 @@ int g_warn_logs = 0;
 vcm::Cache g_cache;
 bool g_discard_supported = false;
 duetos::u64 g_fail_write_lba = ~duetos::u64{0};
+// The write with this g_write_calls index is applied but reports failure (a
+// timed-out write that still reached the media).
+duetos::u64 g_land_fail_write_call = ~duetos::u64{0};
 duetos::u64 g_flush_calls = 0;
 // Device without flush support: BlockDeviceFlush reports kBlockFlushUnsupported.
 bool g_flush_unsupported = false;
@@ -164,6 +167,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         else
             ApplyDurable(lba + i, src);
     }
+    if (g_write_calls == g_land_fail_write_call + 1u)
+        return -1;
     return 0;
 }
 i32 BlockDeviceFlush(u32 handle)
@@ -991,6 +996,7 @@ u32 RunCrashMatrix(const CrashOp& c)
     u32 bad = 0;
     u64 states = 0;
     std::map<std::string, u32> reasons;
+    vcm::g_sampled_points = 0;
     for (u64 n = 0; n <= total; ++n)
     {
         Rewind(base);
@@ -1022,8 +1028,15 @@ u32 RunCrashMatrix(const CrashOp& c)
     }
     Rewind(base);
     g_discard_supported = discard_was;
-    std::fprintf(stderr, "volatile crash matrix [%s]: %llu writes, %llu states, %u bad\n", c.label,
+    std::fprintf(stderr, "volatile crash matrix [%s]: %llu writes, %llu states, %u bad", c.label,
                  static_cast<unsigned long long>(total), static_cast<unsigned long long>(states), bad);
+    if (vcm::g_sampled_points != 0)
+        std::fprintf(stderr,
+                     " (SAMPLED at %llu of %llu cut points: prefixes + every single-drop + every "
+                     "single-survive + 256 random; exhaustive elsewhere)",
+                     static_cast<unsigned long long>(vcm::g_sampled_points),
+                     static_cast<unsigned long long>(total + 1));
+    std::fprintf(stderr, "\n");
     for (const auto& [why, count] : reasons)
         std::fprintf(stderr, "    %u x %s\n", count, why.c_str());
     return bad;
@@ -1106,6 +1119,64 @@ void TestVolatileCrashPublishes()
                   { return ReadAll(v, kVictim) == head || Expect(v, kVictim, head + tail, why); },
                   {kVictim}}),
               0u);
+    // WriteInDir growth (Fat32WriteAtPath across the old end, past the last
+    // cluster). An in-place overwrite is not atomic (no data journal), so the
+    // contract is: the untouched prefix survives, overwritten bytes hold old
+    // or new, and the size is old or new - with every byte the new size
+    // exposes past the old end holding the NEW data (never stale bytes or a
+    // chain the FAT calls free).
+    const std::string patch = Pattern(900, 'w');
+    EXPECT_EQ(RunCrashMatrix(CrashOp{
+                  "write-grow",
+                  CreateVictim,
+                  [&](const Volume* v) { (void)Fat32WriteAtPath(v, kVictim, 1200, patch.data(), patch.size()); },
+                  [&](const Volume* v, std::string* why)
+                  {
+                      const std::string got = ReadAll(v, kVictim);
+                      const std::size_t old_size = kVictimBytes.size();
+                      bool ok = (got.size() == old_size || got.size() == 1200 + patch.size()) &&
+                                got.compare(0, 1200, kVictimBytes, 0, 1200) == 0;
+                      for (std::size_t i = 1200; ok && i < got.size(); ++i)
+                      {
+                          const bool is_new = got[i] == patch[i - 1200];
+                          ok = is_new || (i < old_size && got[i] == kVictimBytes[i]);
+                      }
+                      if (!ok)
+                          *why = "O1: /data/victim.bin holds bytes outside old-or-new (or stale past the old end)";
+                      return ok;
+                  },
+                  {kVictim}}),
+              0u);
+}
+
+// A failed write may still reach the media: when the record write that
+// publishes a new file's chain reports failure after landing, the chain must
+// be leaked, never freed under the live record (finding: rollback frees).
+void TestLandedFailedRecordWriteLeaks()
+{
+    const Volume* v = Mount();
+    const std::size_t base = Checkpoint();
+    const u64 before = g_write_calls;
+    EXPECT_EQ(Fat32CreateAtPath(v, kVictim, kVictimBytes.data(), kVictimBytes.size()),
+              static_cast<i64>(kVictimBytes.size()));
+    const u64 writes = g_write_calls - before;
+    (void)Fat32Shutdown();
+    Rewind(base);
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    // The record write is the create's last write.
+    g_land_fail_write_call = g_write_calls + writes - 1u;
+    EXPECT_EQ(Fat32CreateAtPath(v, kVictim, kVictimBytes.data(), kVictimBytes.size()), -1);
+    g_land_fail_write_call = ~u64{0};
+    std::string why;
+    EXPECT_TRUE(FsckImage(&why));
+    if (!why.empty())
+        std::fprintf(stderr, "landed failed record write: fsck: %s\n", why.c_str());
+    (void)Fat32Shutdown();
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    EXPECT_EQ(ReadAll(v, kVictim), kVictimBytes); // the landed record names a durable chain
 }
 
 // Rename (sequence 5) and rename-over (sequence 6): never neither name.
@@ -1507,6 +1578,7 @@ int main()
     TestVolatileCrashPublishes();
     TestVolatileCrashRenames();
     TestVolatileCrashPrivilegedReplace();
+    TestLandedFailedRecordWriteLeaks();
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("web_priv_fs_write_w2f");
 }

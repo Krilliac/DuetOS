@@ -111,17 +111,30 @@ with the allocation bitmap as the authority for "free":
   links, zeroed clusters), flushed, and only then linked from the tail of a
   published chain; the call ends with a flush, so the caller's publishing
   write (Stream-Extension size / first cluster, or a new dirent set) always
-  follows a flush covering the new clusters. Create also flushes the payload
-  before planting the dirent set; a just-materialized `NoFatChain` chain is
-  flushed before the Stream Extension drops the flag.
+  follows a flush covering the new clusters; a failed flush after the link
+  fails the operation before any size is published. Create also flushes the
+  payload before planting the dirent set; a just-materialized `NoFatChain`
+  chain is flushed before the Stream Extension drops the flag.
+- **Append / truncate-grow**: the appended bytes (or the zeroed slack of the
+  old last cluster) are written and flushed BEFORE the Stream Extension
+  publishes the new size, so a crash never shows stale bytes past the old end.
+- **Dirent set at the end-of-directory marker**: the primary slot first
+  becomes an unused File entry (0x05) - ordered before the secondaries by
+  sector atomicity, or a flush when the set spans sectors - so in-use
+  secondaries never sit behind a 0x00 terminator (which `FindFreeSlotsInDir`
+  refuses, blocking every later create in that directory).
+- **Rollback after a failed publishing write** (primary dirent slot, Stream
+  Extension): the write may still have reached the media, so the clusters are
+  leaked (WARN), never freed.
 - **Shrink** (`TruncateLoc`): (flush if materialized) -> W Stream Extension
   -> flush -> W FAT[last kept] = EOC -> flush -> free the tail (FAT + bitmap)
   -> flush. A failed flush stops before any release (the tail leaks, WARN).
 - A device with no flush support (`kBlockFlushUnsupported`) proceeds in
   issue order with one WARN per device.
 
-Host-tested with a volatile write-cache model (`test_exfat_multisector`
-`TestShrinkSurvivesVolatileCache`). GAP: a Stream-Extension patch whose File
+Host-tested with a volatile write-cache model (`test_exfat_multisector`:
+shrink, grow, append across clusters and inside the slack, create, mkdir),
+a failed post-link flush, and a landed-but-failed primary write. GAP: a Stream-Extension patch whose File
 and Stream entries straddle a sector can persist one of the two; our reader
 takes size and first cluster from the Stream entry alone (no SetChecksum
 check), so it sees the old or the new record, but a foreign checker would

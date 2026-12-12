@@ -122,10 +122,11 @@ sticks), use the explicit opt-in read-only helpers:
 `Fat32Sync(volume)` routes `BlockDeviceFlush` through to the
 underlying NVMe/AHCI/virtio-blk backend so a successful return
 means metadata is on non-volatile media, not just in the
-controller's volatile write cache. A device that reports no flush
-support (`kBlockFlushUnsupported`, e.g. virtio-blk without
-`VIRTIO_BLK_F_FLUSH`) counts as success there: it has nothing more to
-commit.
+controller's volatile write cache. A device reporting
+`kBlockFlushUnsupported` is treated as success only because no barrier can
+be issued; its completed writes may still sit in a volatile cache (virtio 1.2
+§5.2.6), so durability and crash ordering are not guaranteed.
+`Fat32SyncStatus` reports `NoBarrier`.
 
 `Fat32Trim(volume)` walks the FAT, coalesces contiguous runs of
 free clusters, and hands each run to `BlockDeviceDiscard`. The
@@ -169,8 +170,11 @@ delete 2/3, the volume's first mutation of a mount +1, a privileged
 `fs.write` replace about 7.
 
 `Fat32ReleaseChain` is the only path that returns a published chain to the
-pool; `FreeClusterChain` is only the rollback free for clusters an operation
-allocated and never published. A failed flush WARNs and latches the volume's
+pool; `FreeClusterChain` is only the rollback free for clusters that no
+issued write ever referenced. A failed write may still reach the media (a
+timeout), so when the write that would publish a chain (record, size, FAT
+link) fails, the chain is leaked with a WARN (`Fat32LeakUnpublished`), never
+freed. A failed flush WARNs and latches the volume's
 **frees-inhibited** flag until the next mount: every later release leaks
 (WARN) instead of freeing, so an unordered write can never alias two files.
 A device with no flush support has no barrier at all: operations proceed in
@@ -179,25 +183,37 @@ guaranteed") and frees are not inhibited.
 
 **Dirty flag and mount-time scan.** Before its first metadata write each
 mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
-flushes; a clean unmount sets it again unless the mount found shared chains
-or inhibited frees. `Fat32Probe` on a writable volume whose bit is clear runs
-`Fat32ReconcileSharedChains`: an iterative tree walk (depth 32) hashes every
-record's first cluster into a 128 KiB bitset, and a second pass (only when
-something repeated) groups the exact matches. Exactly two regular-file
-records with equal first cluster, size and attributes are a torn rename:
-the second-encountered record is retired without freeing, then a flush.
-Anything else (3+ owners, mismatched size or attributes, a directory, table
-overflow, a walk failure) drops nothing: the chain goes into the volume's
-shared table (32 rows; overflow inhibits frees) and is never freed,
-truncated or appended, and the mount WARNs "needs fsck" and fires the
-(reused) `kStorageDeviceGone` probe. A rename whose source and destination
-share a chain but differ is refused. Whether Windows / Linux honour the
-clean bit is unverified; only our own remount relies on it.
+flushes. `Fat32Probe` on a writable volume whose bit is clear WARNs ("not
+cleanly unmounted ... run chkdsk/fsck if another OS wrote it") and runs
+`Fat32ReconcileSharedChains`, an exact first-cluster scan with no
+allocation: the data clusters are covered in windows of 2^20 clusters (a
+static 128 KiB bitmap, one bit per cluster); per window, pass 1 walks the
+tree (iterative, depth 128, every directory up to the 2 MiB FAT32 maximum)
+and collects the 64 smallest repeated first clusters, pass 2 resolves that
+batch (owner count plus the first two records), and the window is walked
+again past the batch while repeats were dropped. Cost: one walk per window,
+two per batch of repeats. Exactly two regular-file records with equal first
+cluster, size and attributes are a torn rename: the second-encountered
+record is retired without freeing, then a flush. Anything else (3+ owners,
+mismatched size or attributes, a directory) drops nothing: the chain goes
+into the volume's shared table (32 rows; overflow inhibits frees) and is
+never freed, truncated or appended, and the mount WARNs "needs fsck" and
+fires the (reused) `kStorageDeviceGone` probe. A scan that cannot see every
+record (an I/O error, a malformed or cyclic directory) inhibits frees for
+that mount only (WARN + probe) and keeps the volume dirty so the next mount
+scans again. The clean unmount sets the bit only when the scan was complete
+and found nothing (after a repair the next mount re-checks first) and frees
+were never inhibited. A rename whose source and destination share a chain
+but differ is refused. Whether Windows / Linux honour the clean bit is
+unverified; only our own remount relies on it. Host test:
+`test_fat32_mount_scan_w2f2` (5 GiB sparse volume, 12,000 files, 6,000 pairs
+2^20 clusters apart, 100 twins).
 
-GAPs: cross-links in the middle of a chain need a per-cluster bitmap (the
-scan compares first clusters only); leaked clusters stay allocated until an
-fsck pass exists; the scan is O(tree) after every unclean shutdown; a twin
-retired at mount can leave the trash index naming the retired record.
+GAPs: cross-links in the middle of a chain need a per-cluster ownership map
+(the scan compares first clusters only); leaked clusters stay allocated
+until an fsck pass exists (there is no orphan registry); the scan is
+O(tree x windows) after every unclean shutdown; a twin retired at mount can
+leave the trash index naming the retired record.
 
 ## Related Pages
 

@@ -5669,7 +5669,7 @@ target_sources(
 )
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqInstall" w2l_irq_install)
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "u8 IrqAllocVector" w2l_irq_alloc_vector)
-host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqDrainVector" w2l_irq_drain_vector)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "bool IrqDrainVector" w2l_irq_drain_vector)
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqFreeVector" w2l_irq_free_vector)
 target_link_libraries(test_block_dma_bounce_irq_pool PRIVATE Threads::Threads)
 # block.cpp now translates through mm::TryVirtToPhys; this older target links
@@ -5854,3 +5854,22 @@ host_kernel_function(browser_parse_url_dp22b apps/browser.cpp "ParsedUrl ParseUr
 # (user root maps no kernel page outside the entry set; both roots agree on
 # the user half), CR3 encoding, kpti= decision table.
 add_host_test(dp21_kpti_roots)
+
+# w2f2: the FAT32 mount-time shared-chain scan is exact past 1 Mi clusters
+# (windowed bitmap + batched candidates): aliased first clusters are not
+# shared, >64 torn-rename twins are all retired, and an incomplete scan
+# inhibits frees for that mount only. 5 GiB sparse RAM-disk volume.
+add_host_test(fat32_mount_scan_w2f2)
+target_compile_definitions(test_fat32_mount_scan_w2f2 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_mount_scan_w2f2
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_mount_scan_w2f2 PRIVATE Threads::Threads)

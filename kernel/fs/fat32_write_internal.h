@@ -34,6 +34,12 @@ u32 AllocateFreeCluster(const Volume& v);
 bool ZeroCluster(const Volume& v, u32 cluster);
 bool FreeClusterChain(const Volume& v, u32 first_cluster);
 
+// Rollback after a FAILED write that would have referenced `first_cluster`
+// from a published structure (record, size, FAT link): a failed write may
+// still reach the media (a timeout), so the chain is leaked, never freed.
+// FreeClusterChain is for clusters no issued write ever referenced.
+void Fat32LeakUnpublished(u32 first_cluster, const char* why);
+
 // Durable ordering (wiki/filesystem/FAT32.md "Crash consistency"). A write
 // cache may persist any subset of the writes issued between two flushes, so
 // two invariants are enforced with flushes, not with issue order:

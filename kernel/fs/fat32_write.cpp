@@ -180,6 +180,9 @@ bool ZeroCluster(const Volume& v, u32 cluster)
 // address, which WalkDirChain intentionally hides.
 using OnDiskSfnVisitor = bool (*)(u64 sector_lba, u32 off_in_sec, const u8* raw, const DirEntry& e, void* ctx);
 
+// FAT32 directory size limit: 65536 32-byte entries.
+constexpr u64 kFat32MaxDirBytes = 65536u * 32u;
+
 
 bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, void* ctx)
 {
@@ -216,11 +219,19 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
     VZero(pending_long, sizeof(pending_long));
 
     u8* const scratch = VolumeScratch(&v);
+    // FAT32 caps a directory at 65536 entries (2 MiB), so a longer chain is
+    // malformed (or a cycle): fail loudly instead of reporting a partial
+    // walk as complete (the mount scan relies on seeing every record).
+    const u64 cluster_bytes = u64(v.sectors_per_cluster) * u64(v.bytes_per_sector);
+    const u64 max_steps64 = cluster_bytes == 0 ? 1u : (kFat32MaxDirBytes + cluster_bytes - 1u) / cluster_bytes;
+    const u32 max_steps = static_cast<u32>(max_steps64);
     u32 cluster = first_cluster;
-    for (u32 step = 0; step < 64; ++step)
+    for (u32 step = 0; step <= max_steps; ++step)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
             return true;
+        if (step == max_steps)
+            break;
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
@@ -319,7 +330,9 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
         }
         cluster = ReadFatEntry(v, cluster);
     }
-    return true;
+    KLOG_WARN_V("fs/fat32", "directory chain longer than the 2 MiB FAT32 maximum (or a cycle); walk failed at cluster",
+                first_cluster);
+    return false;
 }
 
 // Find any slot suitable for a new SFN record. Preference:
@@ -392,6 +405,14 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster)
 // GAP: LFN fragments in the previous sector are not stamped (the SFN, which
 // is what lookups match, always is) - revisit if long-name runs start
 // straddling sectors in practice.
+void Fat32LeakUnpublished(u32 first_cluster, const char* why)
+{
+    // GAP: no orphan registry yet - the clusters stay allocated until an
+    // fsck pass reclaims them (Fat32Trim only discards free clusters).
+    KLOG_WARN_S("fs/fat32", "clusters leaked after a failed write (status unknown)", "why", why);
+    KLOG_DEBUG_V("fs/fat32", "leaked chain starts at cluster", first_cluster);
+}
+
 bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off)
 {
     if (off + 32u > v.bytes_per_sector || !Fat32MarkDirty(v))
@@ -427,6 +448,7 @@ struct DurabilityState
     bool frees_inhibited;        // a flush failed or the mount scan was incomplete: leak, never free
     bool dirty_marked;           // FAT[1] clean bit known clear on disk for this mount
     bool warned_no_flush;        // the device reported no flush support (WARNed once this mount)
+    bool keep_dirty;             // mount scan was incomplete or found shared chains: leave the clean bit clear
     u32 shared_count;            // used rows of `shared`
     u32 shared[kSharedChainCap]; // first clusters of chains the mount scan found shared (never freed)
 };
@@ -614,7 +636,7 @@ void Fat32ReleaseChain(const Volume& v, u32 first_cluster)
 void Fat32MarkCleanAtUnmount(const Volume& v)
 {
     DurabilityState& d = DurabilityFor(v);
-    if (!d.dirty_marked || v.read_only || d.frees_inhibited || d.shared_count != 0)
+    if (!d.dirty_marked || v.read_only || d.frees_inhibited || d.keep_dirty || d.shared_count != 0)
         return;
     // Everything this mount wrote is durable before the volume claims to be
     // clean; a failed write or flush leaves it dirty (the next mount scans).
@@ -632,45 +654,66 @@ namespace
 
 // ---- Mount-time shared-chain scan (Fat32ReconcileSharedChains). Only ever
 // runs from Fat32Probe under the FAT32 mount guard, so its working state is
-// one static copy. ----
-constexpr u32 kScanSeenBytes = 128u * 1024u; // 2^20 bits: exact for volumes up to 1 Mi clusters
-constexpr u32 kScanSeenMask = kScanSeenBytes * 8u - 1u;
-constexpr u32 kScanCandidateCap = 64;
-constexpr u32 kScanRecordCap = 128;
-constexpr u32 kScanDepthCap = 32;
+// one static copy (no allocation: the scan cannot fail for lack of memory).
+//
+// Exact, bounded design. The data clusters are covered in windows of
+// kScanWindowClusters; per window, pass 1 walks the tree setting one bit per
+// first cluster and collects the kScanBatchCap SMALLEST repeated first
+// clusters above `floor`; pass 2 walks again and resolves just that batch
+// (owner count + the first two records). If pass 1 had to drop a repeat, the
+// window is walked again with `floor` raised past the batch. So the result
+// is exact for any volume size and any number of shared chains, at the cost
+// of 2 walks per window per batch (1 walk per window when nothing repeats).
+constexpr u32 kScanWindowBytes = 128u * 1024u;
+constexpr u32 kScanWindowClusters = kScanWindowBytes * 8u; // 2^20 clusters per window
+constexpr u32 kScanBatchCap = 64;
+constexpr u32 kScanDepthCap = 128; // > the deepest path a 260-char FAT path allows
 
 struct ScanRecord
 {
     u64 lba;
     u32 off;
-    u32 first_cluster;
     u32 size;
     u8 attributes;
 };
 
-struct ScanState
+struct ScanCandidate
 {
-    u32 candidates[kScanCandidateCap];
-    u32 candidate_count;
-    bool candidate_overflow;
-    ScanRecord records[kScanRecordCap];
-    u32 record_count;
-    bool record_overflow;
+    u32 first_cluster;
+    u32 owners; // records naming it (pass 2)
+    ScanRecord first_two[2];
 };
 
-constinit u8 g_scan_seen[kScanSeenBytes] = {};
+struct ScanState
+{
+    u32 window_base; // window covers clusters [window_base, window_end)
+    u32 window_end;
+    u32 floor; // pass 1 collects only repeats above this cluster
+    u32 batch_count;
+    bool batch_more; // pass 1 dropped a repeat: walk the window again
+    ScanCandidate batch[kScanBatchCap];
+};
+
+constinit u8 g_scan_window[kScanWindowBytes] = {};
 constinit ScanState g_scan_state = {};
+
+struct ScanFrame
+{
+    u32 dir_cluster;
+    u32 resume;
+};
+constinit ScanFrame g_scan_stack[kScanDepthCap] = {};
 
 using ScanVisitFn = void (*)(u64 lba, u32 off, const DirEntry& e, ScanState& st);
 
-bool IsScanCandidate(const ScanState& st, u32 first_cluster)
+ScanCandidate* FindBatchCandidate(ScanState& st, u32 first_cluster)
 {
-    for (u32 i = 0; i < st.candidate_count; ++i)
+    for (u32 i = 0; i < st.batch_count; ++i)
     {
-        if (st.candidates[i] == first_cluster)
-            return true;
+        if (st.batch[i].first_cluster == first_cluster)
+            return &st.batch[i];
     }
-    return false;
+    return nullptr;
 }
 
 // Visit every SFN record in the tree under the root, depth first, without
@@ -678,14 +721,10 @@ bool IsScanCandidate(const ScanState& st, u32 first_cluster)
 // walk a child itself): each frame remembers how many records of its
 // directory were already visited, a child directory suspends the parent's
 // walk, and the parent resumes past it once the child is done. False on an
-// I/O error or a tree deeper than kScanDepthCap (or a directory cycle).
+// I/O error, a malformed directory, or a tree deeper than kScanDepthCap (a
+// directory cycle).
 bool ScanTree(const Volume& v, ScanVisitFn visit, ScanState& st)
 {
-    struct Frame
-    {
-        u32 dir_cluster;
-        u32 resume;
-    };
     struct WalkCtx
     {
         u32 index;
@@ -695,12 +734,11 @@ bool ScanTree(const Volume& v, ScanVisitFn visit, ScanState& st)
         ScanVisitFn visit;
         ScanState* st;
     };
-    Frame stack[kScanDepthCap];
     u32 depth = 0;
-    stack[depth++] = Frame{v.root_cluster, 0};
+    g_scan_stack[depth++] = ScanFrame{v.root_cluster, 0};
     while (depth > 0)
     {
-        Frame& f = stack[depth - 1];
+        ScanFrame& f = g_scan_stack[depth - 1];
         WalkCtx w{0, f.resume, 0, 0, visit, &st};
         const bool ok = WalkDirOnDisk(
             v, f.dir_cluster,
@@ -730,49 +768,95 @@ bool ScanTree(const Volume& v, ScanVisitFn visit, ScanState& st)
         f.resume = w.child_index + 1;
         if (depth == kScanDepthCap)
             return false;
-        stack[depth++] = Frame{w.child, 0};
+        g_scan_stack[depth++] = ScanFrame{w.child, 0};
     }
     return true;
 }
 
-void ScanVisitFirstPass(u64 /*lba*/, u32 /*off*/, const DirEntry& e, ScanState& st)
+// Pass 1: one bit per first cluster in the window; a second sighting is a
+// repeat. Keeps the kScanBatchCap smallest repeats above `floor` (evicting
+// the largest when full) and notes when one had to be dropped.
+void ScanVisitFindRepeats(u64 /*lba*/, u32 /*off*/, const DirEntry& e, ScanState& st)
 {
-    if (e.first_cluster < 2)
+    const u32 c = e.first_cluster;
+    if (c < st.window_base || c >= st.window_end)
         return;
-    const u32 bit = e.first_cluster & kScanSeenMask;
+    const u32 bit = c - st.window_base;
     const u8 mask = static_cast<u8>(1u << (bit & 7u));
-    if ((g_scan_seen[bit >> 3] & mask) == 0)
+    if ((g_scan_window[bit >> 3] & mask) == 0)
     {
-        g_scan_seen[bit >> 3] = static_cast<u8>(g_scan_seen[bit >> 3] | mask);
+        g_scan_window[bit >> 3] = static_cast<u8>(g_scan_window[bit >> 3] | mask);
         return;
     }
-    if (IsScanCandidate(st, e.first_cluster))
+    if (c <= st.floor || FindBatchCandidate(st, c) != nullptr)
         return;
-    if (st.candidate_count == kScanCandidateCap)
+    if (st.batch_count < kScanBatchCap)
     {
-        st.candidate_overflow = true;
+        st.batch[st.batch_count++] = ScanCandidate{c, 0, {}};
         return;
     }
-    st.candidates[st.candidate_count++] = e.first_cluster;
+    st.batch_more = true;
+    u32 largest = 0;
+    for (u32 i = 1; i < kScanBatchCap; ++i)
+    {
+        if (st.batch[i].first_cluster > st.batch[largest].first_cluster)
+            largest = i;
+    }
+    if (c < st.batch[largest].first_cluster)
+        st.batch[largest] = ScanCandidate{c, 0, {}};
 }
 
-void ScanVisitSecondPass(u64 lba, u32 off, const DirEntry& e, ScanState& st)
+// Pass 2: count the owners of each batch candidate, keeping the first two.
+void ScanVisitResolve(u64 lba, u32 off, const DirEntry& e, ScanState& st)
 {
-    if (e.first_cluster < 2 || !IsScanCandidate(st, e.first_cluster))
+    if (e.first_cluster < st.window_base || e.first_cluster >= st.window_end)
         return;
-    if (st.record_count == kScanRecordCap)
-    {
-        st.record_overflow = true;
+    ScanCandidate* cand = FindBatchCandidate(st, e.first_cluster);
+    if (cand == nullptr)
         return;
-    }
-    st.records[st.record_count++] = ScanRecord{lba, off, e.first_cluster, e.size_bytes, e.attributes};
+    if (cand->owners < 2)
+        cand->first_two[cand->owners] = ScanRecord{lba, off, e.size_bytes, e.attributes};
+    ++cand->owners;
 }
 
+// The scan could not see every record (I/O error, a malformed or cyclic
+// directory): for THIS mount, leak instead of freeing, and keep the volume
+// dirty so the next mount scans again (a transient error clears itself; a
+// structural one needs fsck either way).
 void ScanIncomplete(const Volume& v, const char* why)
 {
-    DurabilityFor(v).frees_inhibited = true;
-    KLOG_WARN_S("fs/fat32", "shared-chain scan incomplete: frees inhibited, volume needs fsck", "why", why);
+    DurabilityState& d = DurabilityFor(v);
+    d.frees_inhibited = true;
+    d.keep_dirty = true;
+    KLOG_WARN_S("fs/fat32", "shared-chain scan incomplete: frees inhibited this mount, rescan at next mount", "why",
+                why);
     NoteNeedsFsck(0xFA7D0000u);
+}
+
+// Settle one repeated first cluster: an exact twin (two regular-file records,
+// same size and attributes: a torn rename) loses its second record, chain
+// kept; anything else is a real cross-link - drop nothing, never free it.
+void ResolveSharedCandidate(const Volume& v, DurabilityState& d, const ScanCandidate& cand, bool* retired_any)
+{
+    if (cand.owners < 2)
+        return;
+    const ScanRecord& a = cand.first_two[0];
+    const ScanRecord& b = cand.first_two[1];
+    const bool regular = (a.attributes & (kAttrDirectory | kAttrVolumeId)) == 0;
+    if (cand.owners == 2 && regular && a.attributes == b.attributes && a.size == b.size &&
+        RetireRecordOnDisk(v, b.lba, b.off))
+    {
+        *retired_any = true;
+        KLOG_WARN_V("fs/fat32", "mount: torn-rename twin record retired (chain kept) at cluster", cand.first_cluster);
+        return;
+    }
+    if (d.shared_count < kSharedChainCap)
+        d.shared[d.shared_count++] = cand.first_cluster;
+    else
+        d.frees_inhibited = true;
+    KLOG_WARN_V("fs/fat32", "mount: cluster chain owned by several records, kept; volume needs fsck",
+                cand.first_cluster);
+    NoteNeedsFsck(cand.first_cluster);
 }
 
 } // namespace
@@ -790,70 +874,56 @@ void Fat32ReconcileSharedChains(const Volume& v)
     }
     if (clean)
         return;
-    // Not cleanly unmounted: a crash may have torn a rename (two records,
-    // one chain). The bit is already clear on disk, so the first mutation of
-    // this mount need not rewrite it.
+    // Not cleanly unmounted - by a crash of ours (a torn rename leaves two
+    // records over one chain) or by another OS. The bit is already clear on
+    // disk, so the first mutation of this mount need not rewrite it.
     d.dirty_marked = true;
-    VZero(g_scan_seen, sizeof(g_scan_seen));
-    VZero(&g_scan_state, sizeof(g_scan_state));
+    KLOG_WARN("fs/fat32", "mount: volume not cleanly unmounted; first-cluster scan only - run chkdsk/fsck if another "
+                          "OS wrote it");
+    const u64 data_clusters = (v.sectors_per_cluster != 0 && v.total_sectors > v.data_start_sector)
+                                  ? (u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster
+                                  : 0;
+    const u64 cluster_end = data_clusters + 2u;
     ScanState& st = g_scan_state;
-    if (!ScanTree(v, &ScanVisitFirstPass, st))
-    {
-        ScanIncomplete(v, "tree walk failed (I/O error or too deep)");
-        return;
-    }
-    if (st.candidate_overflow)
-    {
-        ScanIncomplete(v, "too many shared-chain candidates");
-        return;
-    }
-    if (st.candidate_count == 0)
-        return;
-    if (!ScanTree(v, &ScanVisitSecondPass, st) || st.record_overflow)
-    {
-        ScanIncomplete(v, "second pass failed or overflowed");
-        return;
-    }
+    bool found = false;
     bool retired_any = false;
-    for (u32 c = 0; c < st.candidate_count; ++c)
+    for (u64 base = 2; base < cluster_end; base += kScanWindowClusters)
     {
-        const u32 first = st.candidates[c];
-        u32 n = 0;
-        u32 idx[2] = {0, 0};
-        for (u32 r = 0; r < st.record_count; ++r)
+        const u64 end = (cluster_end - base > kScanWindowClusters) ? base + kScanWindowClusters : cluster_end;
+        u32 floor = 1;
+        for (;;)
         {
-            if (st.records[r].first_cluster != first)
-                continue;
-            if (n < 2)
-                idx[n] = r;
-            ++n;
-        }
-        if (n < 2)
-            continue; // pass-1 alias on a volume past 1 Mi clusters: not shared
-        const ScanRecord& a = st.records[idx[0]];
-        const ScanRecord& b = st.records[idx[1]];
-        const bool regular = (a.attributes & (kAttrDirectory | kAttrVolumeId)) == 0;
-        if (n == 2 && regular && a.attributes == b.attributes && a.size == b.size)
-        {
-            // Torn rename (or torn quarantine / trash move): both records are
-            // the same file. Retire the second without freeing anything.
-            if (RetireRecordOnDisk(v, b.lba, b.off))
+            VZero(&st, sizeof(st));
+            st.window_base = static_cast<u32>(base);
+            st.window_end = static_cast<u32>(end);
+            st.floor = floor;
+            VZero(g_scan_window, static_cast<u32>((end - base + 7u) / 8u));
+            if (!ScanTree(v, &ScanVisitFindRepeats, st) || (st.batch_count != 0 && !ScanTree(v, &ScanVisitResolve, st)))
             {
-                retired_any = true;
-                KLOG_WARN_V("fs/fat32", "mount: torn-rename twin record retired (chain kept) at cluster", first);
-                continue;
+                ScanIncomplete(v, "tree walk failed (I/O error, malformed directory or too deep)");
+                return;
             }
+            if (st.batch_count == 0)
+                break;
+            found = true;
+            u32 batch_max = 0;
+            for (u32 i = 0; i < st.batch_count; ++i)
+            {
+                if (st.batch[i].first_cluster > batch_max)
+                    batch_max = st.batch[i].first_cluster;
+                ResolveSharedCandidate(v, d, st.batch[i], &retired_any);
+            }
+            if (!st.batch_more)
+                break;
+            floor = batch_max;
         }
-        // Anything else is a real cross-link: drop nothing, never free it.
-        if (d.shared_count < kSharedChainCap)
-            d.shared[d.shared_count++] = first;
-        else
-            d.frees_inhibited = true;
-        KLOG_WARN_V("fs/fat32", "mount: cluster chain owned by several records, kept; volume needs fsck", first);
-        NoteNeedsFsck(first);
     }
     if (retired_any)
         (void)Fat32Barrier(v);
+    // Leave the clean bit as found unless the scan was complete and found
+    // nothing: after repairs the next mount re-checks before claiming clean.
+    if (found)
+        d.keep_dirty = true;
 }
 
 // Find an entry by name in `dir_cluster`, returning it by value.
@@ -1106,8 +1176,8 @@ bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first
     }
     if (!WriteFatEntry(v, tail, fresh))
     {
-        // Best-effort rollback: mark the fresh cluster free again.
-        FreeClusterChain(v, fresh);
+        // The failed link may still reach the media: leak, never free.
+        Fat32LeakUnpublished(fresh, "dir growth: link write failed");
         return false;
     }
     *out_first_lba = u64(v.data_start_sector) + u64(fresh - 2) * u64(v.sectors_per_cluster);
@@ -1598,7 +1668,8 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
         }
         if (!Fat32RecordStore(*v, loc, true, first, false, 0))
         {
-            FreeClusterChain(*v, first);
+            // The failed record write may still reach the media: leak.
+            Fat32LeakUnpublished(first, "append: first-cluster record write failed");
             return -1;
         }
         e_val.first_cluster = first;
@@ -1631,7 +1702,7 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
         }
         if (!WriteFatEntry(*v, tail, fresh))
         {
-            (void)FreeClusterChain(*v, fresh);
+            Fat32LeakUnpublished(fresh, "append: link write failed");
             return -1;
         }
         tail = fresh;
@@ -1677,7 +1748,7 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
         }
         if (!WriteFatEntry(*v, tail, fresh))
         {
-            (void)FreeClusterChain(*v, fresh);
+            Fat32LeakUnpublished(fresh, "append: link write failed");
             return -1;
         }
         tail = fresh;
@@ -2065,7 +2136,7 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
             }
             if (!WriteFatEntry(*v, prev, fresh))
             {
-                (void)FreeClusterChain(*v, fresh);
+                Fat32LeakUnpublished(fresh, "write: link write failed");
                 return -1;
             }
             cluster = fresh;

@@ -31,6 +31,11 @@ namespace vcm
 inline constexpr std::uint64_t kExhaustiveCap = 4096;
 inline constexpr std::uint32_t kRandomStates = 256;
 
+// Crash points whose state space exceeded kExhaustiveCap and were therefore
+// SAMPLED (prefixes + every single-drop + every single-survive + random)
+// rather than enumerated. Matrix drivers reset it and print it.
+inline std::uint64_t g_sampled_points = 0;
+
 struct Version
 {
     std::uint64_t seq;
@@ -111,6 +116,8 @@ template <typename VisitFn> std::uint64_t Enumerate(const Cache& c, std::uint32_
     }
     std::uint64_t visited = 0;
     Choice ch(n, 0);
+    if (big)
+        ++g_sampled_points;
     if (!big)
     {
         for (std::uint64_t idx = 0; idx < product; ++idx)

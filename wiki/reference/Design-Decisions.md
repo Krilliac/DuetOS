@@ -15511,8 +15511,16 @@ _2026-08-13_
   3. `block_unsigned` treats every PE as unsigned until an Authenticode verifier exists. A certificate
      table being present is not a signature.
   4. Task Manager's End task requires an admin session. The guard prompt answers only to an
-     authenticated admin with the login gate down; allow needs `y`/`a` then Enter after a settle period,
-     and typed-ahead input is flushed. The Control Center guard toggle needs an admin session.
+     authenticated admin with the login gate down, and only on the console that owns the session (COM1
+     for a COM1 gate login, the keyboard otherwise). Allow needs a 1 s quiet period with no key, then a
+     lone `y`/`a`, then Enter; typed-ahead input is flushed. The Control Center guard toggle needs an
+     admin session.
+  6. The one-time state is sealed in the account record (`MustChange` and `WeakSecret` flags). A
+     flagged password passes only `AuthVerifyOneTimePassword` (the forced-change paths), never
+     `AuthVerify` or `AuthLogin`. `AuthInit` replaces a restored, still-flagged admin password with a
+     fresh one-time password. Shell password arguments echo as `*`, per verb grammar in any word
+     position (pipes, wrappers, aliases). Snapshot format v2; a v1 store forces a change on every
+     admin. An unreadable store is kept and the boot runs RAM-only until an admin replaces it.
   5. The default mitigation policy stays `Permissive`, so `block_unsigned` applies only through
      per-image rules until an Authenticode verifier exists.
 - **Why:** `admin / admin` and a passwordless guest give anyone at the console, or on serial, a session.
@@ -15523,9 +15531,13 @@ _2026-08-13_
   idle-lock start). Writing the one-time password into the framebuffer console. A guard prompt that a
   non-admin, the login screen or a buffered keystroke can answer.
   Re-enabling a passwordless guest. Advisory or Off as the boot default. A cmdline token that turns the guard
-  off. Trusting `IMAGE_DIRECTORY_ENTRY_SECURITY` presence as a signature.
-- **Revisit when:** The first-boot installer replaces the one-time password, forced password change at
-  first login lands, or a real Authenticode verifier (cert chain + trust anchors) lands, which is when
+  off. Trusting `IMAGE_DIRECTORY_ENTRY_SECURITY` presence as a signature. Keeping the must-change state
+  only in memory, or skipping persistence while a one-time password is in force (that loses every other
+  account change made before the first admin login). A settle-time-only prompt sequence (`...ay<Enter>`
+  in normal typing approves). Accepting guard answers from a channel that does not own the session.
+  Overwriting a store that failed to parse with fresh defaults (one flipped byte or a downgrade would
+  wipe every account). Masking only the first word of a line (`time login ...` and pipes leak).
+- **Revisit when:** The first-boot installer replaces the one-time password, or a real Authenticode verifier (cert chain + trust anchors) lands, which is when
   `authenticode_verified` can start being set.
 
 ### DP-23: a separate DORMANT readiness state; READY means serving (2026-12-12)
@@ -15651,8 +15663,13 @@ instead: leaks, never aliasing). A device with no flush support proceeds in
 issue order with a WARN rather than inhibiting frees. Torn renames are
 settled at mount by a scan gated on the FAT[1] clean-shutdown bit; only an
 exact twin (equal first cluster, size, attributes) is retired, any other
-shared chain is frozen and never freed. See wiki/filesystem/FAT32.md "Crash
-consistency".
+shared chain is frozen and never freed. The scan is exact and allocation-free
+(2^20-cluster windows over a static bitmap, candidates resolved in batches of
+64); ruled out: a hashed first-cluster set (aliases past 1 Mi clusters and
+wedged large volumes into permanent leak mode) and a heap bitmap sized to the
+volume (can fail). A failed write's status is unknown (a timeout may still
+land), so a failed publishing write leaks its chain instead of freeing it.
+See wiki/filesystem/FAT32.md "Crash consistency".
 
 ### KPTI per-CPU entry area below the GS base; 8 KiB root pair with CR3 bit 12 (dp21, 2026-12-12)
 

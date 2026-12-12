@@ -47,6 +47,7 @@ using namespace flush_result_fallback;
 
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,13 @@ long g_write_budget = -1;
 duetos::u64 g_write_calls = 0;
 bool g_flush_unsupported = false; // BlockDeviceFlush reports kBlockFlushUnsupported
 int g_no_flush_warns = 0;
+// Fault injection, counted from when the test arms it: the Nth flush fails
+// (-1); the Nth write is applied but reports failure (a timed-out write that
+// still reached the media).
+long g_fail_flush_at = -1;
+long g_flushes_seen = 0;
+long g_land_fail_write_at = -1;
+long g_writes_seen = 0;
 
 void ResetDisks()
 {
@@ -97,6 +105,10 @@ void ResetDisks()
     g_vcache.on = false;
     g_vcache.Clear();
     g_write_budget = -1;
+    g_fail_flush_at = -1;
+    g_flushes_seen = 0;
+    g_land_fail_write_at = -1;
+    g_writes_seen = 0;
     duetos::fs::exfat::ExfatResetRegistry();
 }
 
@@ -193,6 +205,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
     const std::size_t len = static_cast<std::size_t>(static_cast<u64>(count) * d.sector_size);
     std::memcpy(d.bytes.data() + off, buf, len);
+    if (g_land_fail_write_at >= 0 && g_writes_seen++ == g_land_fail_write_at)
+        return -1;
     return 0;
 }
 
@@ -204,6 +218,8 @@ i32 BlockDeviceFlush(u32 handle)
         return -1;
     if (g_flush_unsupported)
         return ::duetos::drivers::storage::kBlockFlushUnsupported;
+    if (g_fail_flush_at >= 0 && g_flushes_seen++ == g_fail_flush_at)
+        return -1;
     ++g_disks[handle].flush_count;
     if (handle == g_vcache_handle)
     {
@@ -1309,19 +1325,66 @@ bool ExfatRemount(const ExfatLayout& lay, Volume* vol)
     return true;
 }
 
-u32 ExfatShrinkCrashMatrix(u64 new_size)
+// One exFAT operation under the volatile write cache: power is cut after
+// every write the op issues, every reachable cache state is remounted, and
+// O1 (op-specific old-or-new), O2 (ExfatFsck) and O3 (a second writer plus a
+// release of the victim leaves the second writer's file intact) must hold.
+struct ExfatCrashOp
 {
-    std::string victim(1500, '\0'); // 3 clusters of 512 B
-    for (std::size_t i = 0; i < victim.size(); ++i)
-        victim[i] = static_cast<char>('a' + (i * 7) % 26);
+    const char* label;
+    std::function<void(Volume*, const ExfatLayout&)> setup; // runs once, before the base image is taken
+    std::function<void(Volume*)> op;
+    std::function<bool(Volume*, std::string*)> accept; // O1
+};
+
+const std::string kExfatVictim = []
+{
+    std::string s(1500, '\0'); // 3 clusters of 512 B, 36 bytes of slack in the last
+    for (std::size_t i = 0; i < s.size(); ++i)
+        s[i] = static_cast<char>('a' + (i * 7) % 26);
+    return s;
+}();
+
+void CreateExfatVictim(Volume* vol, const ExfatLayout&)
+{
+    EXPECT_EQ(ExfatCreateInRoot(vol, "VICTIM.BIN", kExfatVictim.data(), kExfatVictim.size()),
+              static_cast<i64>(kExfatVictim.size()));
+}
+
+// The victim's last-cluster slack (bytes past its size) holds stale non-zero
+// bytes, as a reused cluster would: a size published before the bytes that
+// cover it shows them.
+void CreateExfatVictimWithStaleSlack(Volume* vol, const ExfatLayout& lay)
+{
+    CreateExfatVictim(vol, lay);
+    const DirEntry* e = ExfatFindInRoot(vol, "VICTIM.BIN");
+    REQUIRE(e != nullptr);
+    u32 last = e->first_cluster;
+    for (int hop = 0; hop < 2; ++hop)
+        last = RawReadFat(lay, last);
+    RamDisk& d = g_disks[lay.handle];
+    const std::size_t cluster_off = static_cast<std::size_t>(lay.heap_lba + (last - 2u) * lay.spc) * lay.bps;
+    std::memset(d.bytes.data() + cluster_off + (kExfatVictim.size() % 512u), 0xEE, 512u - kExfatVictim.size() % 512u);
+}
+
+bool ExpectExfat(Volume* v, const char* name, const std::string& a, const std::string& b, std::string* why)
+{
+    const std::string seen = ExfatReadAll(v, name);
+    if (seen == a || seen == b)
+        return true;
+    *why = std::string("O1: ") + name + " holds neither the old nor the new bytes";
+    return false;
+}
+
+u32 RunExfatCrashMatrix(const ExfatCrashOp& c)
+{
     const std::string other(1500, 'K');
-    const std::string after = victim.substr(0, static_cast<std::size_t>(new_size));
     ResetDisks();
     const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
     Volume vol{};
     if (!ExfatRemount(lay, &vol))
         return 1;
-    EXPECT_EQ(ExfatCreateInRoot(&vol, "VICTIM.BIN", victim.data(), victim.size()), static_cast<i64>(victim.size()));
+    c.setup(&vol, lay);
     const std::vector<u8> base = g_disks[lay.handle].bytes;
     g_vcache_handle = lay.handle;
 
@@ -1333,7 +1396,7 @@ u32 ExfatShrinkCrashMatrix(u64 new_size)
         g_vcache.on = true;
         g_write_budget = budget;
         const u64 before = g_write_calls;
-        (void)ExfatTruncateInRoot(&vol, "VICTIM.BIN", new_size);
+        c.op(&vol);
         g_write_budget = -1;
         g_vcache.on = false;
         return g_write_calls - before;
@@ -1342,6 +1405,7 @@ u32 ExfatShrinkCrashMatrix(u64 new_size)
     g_vcache.Clear();
     u32 bad = 0;
     u64 states = 0;
+    vcm::g_sampled_points = 0;
     for (u64 n = 0; n <= total; ++n)
     {
         (void)run_op(static_cast<long>(n));
@@ -1362,41 +1426,160 @@ u32 ExfatShrinkCrashMatrix(u64 new_size)
                 std::string why;
                 Volume v2{};
                 bool ok = ExfatRemount(lay, &v2);
-                const std::string seen = ok ? ExfatReadAll(&v2, "VICTIM.BIN") : "<no mount>";
-                if (seen != victim && seen != after)
-                {
-                    why = "O1: victim holds neither the old nor the new bytes";
-                    ok = false;
-                }
+                if (!ok)
+                    why = "remount failed";
+                ok = ok && c.accept(&v2, &why);
                 ok = ok && ExfatFsck(lay, &why);
                 if (ok)
                 {
-                    ok = ExfatCreateInRoot(&v2, "OTHER.BIN", other.data(), other.size()) ==
-                             static_cast<i64>(other.size()) &&
-                         ExfatTruncateInRoot(&v2, "VICTIM.BIN", 0) == 0 && ExfatRemount(lay, &v2) &&
-                         ExfatReadAll(&v2, "OTHER.BIN") == other;
-                    if (!ok)
-                        why = "O3: second writer's file damaged by releasing the torn file";
-                    else if (!ExfatFsck(lay, &why))
-                        ok = false;
+                    const bool victim = ExfatFindInRoot(&v2, "VICTIM.BIN") != nullptr;
+                    if (ExfatCreateInRoot(&v2, "OTHER.BIN", other.data(), other.size()) !=
+                        static_cast<i64>(other.size()))
+                        why = "O3: second writer's create failed";
+                    else if (victim && ExfatTruncateInRoot(&v2, "VICTIM.BIN", 0) != 0)
+                        why = "O3: releasing the victim failed";
+                    else if (!ExfatRemount(lay, &v2))
+                        why = "O3: remount failed";
+                    else if (ExfatReadAll(&v2, "OTHER.BIN") != other)
+                        why = "O3: second writer's file damaged by releasing the torn file (reads " +
+                              std::to_string(ExfatReadAll(&v2, "OTHER.BIN").size()) + " bytes)";
+                    ok = why.empty() && ExfatFsck(lay, &why);
                 }
                 if (!ok && bad++ < 3)
-                    std::fprintf(stderr, "[exfat shrink %llu] cut after write %llu {%s}: %s\n",
-                                 static_cast<unsigned long long>(new_size), static_cast<unsigned long long>(n),
-                                 vcm::Describe(crash, ch).c_str(), why.c_str());
+                    std::fprintf(stderr, "[exfat %s] cut after write %llu {%s}: %s\n", c.label,
+                                 static_cast<unsigned long long>(n), vcm::Describe(crash, ch).c_str(), why.c_str());
             });
     }
-    std::fprintf(stderr, "exfat shrink-to-%llu volatile crash matrix: %llu writes, %llu states, %u bad\n",
-                 static_cast<unsigned long long>(new_size), static_cast<unsigned long long>(total),
-                 static_cast<unsigned long long>(states), bad);
+    std::fprintf(stderr, "exfat %s volatile crash matrix: %llu writes, %llu states, %u bad", c.label,
+                 static_cast<unsigned long long>(total), static_cast<unsigned long long>(states), bad);
+    if (vcm::g_sampled_points != 0)
+        std::fprintf(stderr,
+                     " (SAMPLED at %llu of %llu cut points: prefixes + every single-drop + every "
+                     "single-survive + 256 random)",
+                     static_cast<unsigned long long>(vcm::g_sampled_points),
+                     static_cast<unsigned long long>(total + 1));
+    std::fprintf(stderr, "\n");
     g_vcache_handle = 0xFFFFFFFFu;
     return bad;
+}
+
+u32 ExfatShrinkCrashMatrix(u64 new_size)
+{
+    const std::string after = kExfatVictim.substr(0, static_cast<std::size_t>(new_size));
+    const std::string label = "shrink-to-" + std::to_string(new_size);
+    return RunExfatCrashMatrix(ExfatCrashOp{label.c_str(), CreateExfatVictim, [new_size](Volume* v)
+                                            { (void)ExfatTruncateInRoot(v, "VICTIM.BIN", new_size); },
+                                            [after](Volume* v, std::string* why)
+                                            { return ExpectExfat(v, "VICTIM.BIN", kExfatVictim, after, why); }});
 }
 
 void TestShrinkSurvivesVolatileCache()
 {
     EXPECT_EQ(ExfatShrinkCrashMatrix(700), 0u);
     EXPECT_EQ(ExfatShrinkCrashMatrix(0), 0u);
+}
+
+// Growth publishes only durable clusters AND durable bytes: grow (truncate
+// up: zero-fill), append across clusters, append inside the slack, create,
+// mkdir.
+void TestGrowthSurvivesVolatileCache()
+{
+    const std::string zeros(1500, '\0');
+    const std::string tail(600, 'Z');
+    const std::string small(20, 'z');
+    EXPECT_EQ(RunExfatCrashMatrix(
+                  ExfatCrashOp{"grow-to-3000", CreateExfatVictimWithStaleSlack, [](Volume* v)
+                               { (void)ExfatTruncateInRoot(v, "VICTIM.BIN", 3000); }, [&](Volume* v, std::string* why)
+                               { return ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim + zeros, why); }}),
+              0u);
+    EXPECT_EQ(RunExfatCrashMatrix(ExfatCrashOp{"append-600", CreateExfatVictimWithStaleSlack, [&](Volume* v)
+                                               { (void)ExfatAppendInRoot(v, "VICTIM.BIN", tail.data(), tail.size()); },
+                                               [&](Volume* v, std::string* why) {
+                                                   return ExpectExfat(v, "VICTIM.BIN", kExfatVictim,
+                                                                      kExfatVictim + tail, why);
+                                               }}),
+              0u);
+    EXPECT_EQ(RunExfatCrashMatrix(
+                  ExfatCrashOp{"append-in-slack", CreateExfatVictimWithStaleSlack,
+                               [&](Volume* v) { (void)ExfatAppendInRoot(v, "VICTIM.BIN", small.data(), small.size()); },
+                               [&](Volume* v, std::string* why)
+                               { return ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim + small, why); }}),
+              0u);
+    const std::string fresh(1500, 'n');
+    EXPECT_EQ(RunExfatCrashMatrix(ExfatCrashOp{"create", CreateExfatVictim, [&](Volume* v)
+                                               { (void)ExfatCreateInRoot(v, "NEW.BIN", fresh.data(), fresh.size()); },
+                                               [&](Volume* v, std::string* why)
+                                               {
+                                                   return ExpectExfat(v, "NEW.BIN", "<absent>", fresh, why) &&
+                                                          ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim, why);
+                                               }}),
+              0u);
+    EXPECT_EQ(
+        RunExfatCrashMatrix(ExfatCrashOp{"mkdir", CreateExfatVictim, [](Volume* v) { (void)ExfatMkdir(v, "SUB"); },
+                                         [](Volume* v, std::string* why)
+                                         {
+                                             const DirEntry* d = ExfatFindInRoot(v, "SUB");
+                                             if (d != nullptr && (d->attributes & 0x10u) == 0)
+                                             {
+                                                 *why = "O1: SUB is not a directory";
+                                                 return false;
+                                             }
+                                             return ExpectExfat(v, "VICTIM.BIN", kExfatVictim, kExfatVictim, why);
+                                         }}),
+        0u);
+}
+
+// The flush after GrowChain links the new run is checked: when it fails the
+// append fails BEFORE the stream entry is patched (the old file survives).
+void TestFailedPostLinkFlushPublishesNothing()
+{
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    const std::string full(1536, 'f'); // exactly 3 clusters: the append must link a new run
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "FULL.BIN", full.data(), full.size()), static_cast<i64>(full.size()));
+    g_flushes_seen = 0;
+    g_fail_flush_at = 1; // flush 0: run durable before the link; flush 1: the link itself
+    const std::string tail(600, 'T');
+    EXPECT_EQ(ExfatAppendInRoot(&vol, "FULL.BIN", tail.data(), tail.size()), -1);
+    g_fail_flush_at = -1;
+    REQUIRE(ExfatRemount(lay, &vol));
+    EXPECT_EQ(ExfatReadAll(&vol, "FULL.BIN"), full);
+    std::string why;
+    EXPECT_TRUE(ExfatFsck(lay, &why));
+}
+
+// A failed write may still reach the media. When the write that publishes a
+// chain (the dirent set's primary entry) reports failure after landing, the
+// chain must be leaked, never freed under the live record.
+void TestLandedFailedPublishLeaks(bool mkdir)
+{
+    const std::string bytes(1500, 'p');
+    auto op = [&](Volume* v) -> bool
+    {
+        return mkdir ? ExfatMkdir(v, "SUB")
+                     : ExfatCreateInRoot(v, "NEW.BIN", bytes.data(), bytes.size()) == static_cast<i64>(bytes.size());
+    };
+    ResetDisks();
+    ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    const std::vector<u8> base = g_disks[lay.handle].bytes;
+    const u64 before = g_write_calls;
+    EXPECT_TRUE(op(&vol));
+    const long writes = static_cast<long>(g_write_calls - before);
+    g_disks[lay.handle].bytes = base;
+    REQUIRE(ExfatRemount(lay, &vol));
+    g_writes_seen = 0;
+    g_land_fail_write_at = writes - 1; // the primary (0x85) slot: the last write of the op
+    EXPECT_FALSE(op(&vol));
+    g_land_fail_write_at = -1;
+    REQUIRE(ExfatRemount(lay, &vol));
+    std::string why;
+    EXPECT_TRUE(ExfatFsck(lay, &why));
+    if (!why.empty())
+        std::fprintf(stderr, "landed failed %s: fsck: %s\n", mkdir ? "mkdir" : "create", why.c_str());
 }
 
 void TestNoFlushDeviceProceeds()
@@ -1431,6 +1614,10 @@ int main()
     TestHostileImagesAndSafetyInvariants();
     TestPartialMultiClusterRollbackAndHardening();
     TestShrinkSurvivesVolatileCache();
+    TestGrowthSurvivesVolatileCache();
+    TestFailedPostLinkFlushPublishesNothing();
+    TestLandedFailedPublishLeaks(/*mkdir=*/false);
+    TestLandedFailedPublishLeaks(/*mkdir=*/true);
     TestNoFlushDeviceProceeds();
     return ::duetos_host_test::finish_main("exfat_multisector");
 }
