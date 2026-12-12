@@ -36,6 +36,9 @@ inline constexpr u32 kCaptureDepth = 16; // nested captures per task
 /// (`cap` bytes incl. room kept for a NUL; `*len_out` reset to 0).
 /// Returns false when no slot or nesting level is free; the matching End
 /// must still be called (it is then a no-op).
+/// Context: task context only, never from an IRQ and never while holding
+/// g_sched_lock. A full table's dead-owner reclaim calls
+/// SchedGetAffinityMaskByTid, which takes g_sched_lock (irqsave).
 bool Begin(char* buf, u32 cap, u32* len_out);
 
 /// End the calling task's innermost capture.
