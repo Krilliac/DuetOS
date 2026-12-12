@@ -75,7 +75,8 @@ Only this area is mapped, never the `PerCpu` itself.
 
 `kpti_return_to_user` copies the iret frame to the trampoline stack, loads
 the user root, `swapgs`, `iretq`. The 34fbca44 non-canonical-RIP gate runs
-before it on every path, unchanged.
+before it on every path, unchanged. The ring-3 RFLAGS allow-list applied to
+the returning frame lives in `arch/x86_64/user_rflags.h`.
 
 **Which GS is live at a CPL0 entry** is still decided by the GS base's sign
 (`isr_common`), not by CR3 bit 12: the two disagree inside the SYSCALL entry
@@ -151,7 +152,9 @@ line is a failure under the default boot verdicts.
 - Entry-set mapping failures are graceful after boot: the trampoline range
   table (8 + 5 x 32 slots) or a table allocation running out refuses the AP
   (`KptiPrepareCpu`/`KptiAllocEntryPages` return failure) instead of
-  panicking; the BSP's entry set must map completely. A failed AP attempt's
+  panicking. In every build (debug included, no `DebugPanicOrWarn`) the
+  refusal is one WARN plus the `kSmpApRefused` probe, and the AP stays
+  offline; the BSP's entry set must map completely. A failed AP attempt's
   pages stay mapped and recorded (quarantined), so repeated AP retries can
   exhaust the table, which then refuses further APs.
 - A ring-3 entry that finds no published RSP0 (a scheduler bug) panics via

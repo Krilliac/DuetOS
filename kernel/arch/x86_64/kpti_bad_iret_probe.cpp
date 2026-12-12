@@ -78,13 +78,10 @@ void ProbeFail(u64 code, u64 value)
 // Ring3UserEntry), then the poisoned return to ring 3.
 [[noreturn]] void ProbeTaskEntry(void*)
 {
-    const u64 kstack_top = sched::SchedCurrentKernelStackTop();
-    if (kstack_top == 0)
+    if (sched::SchedPublishCurrentKernelStackTop() == 0)
     {
         core::Panic("arch/kpti", "bad-iret probe without a kernel stack");
     }
-    TssSetRsp0(kstack_top);
-    cpu::CurrentCpu()->kernel_rsp = kstack_top;
     sched::SchedUserBootstrapComplete();
     KptiBadIretProbeEnter(kProbeCodeVa, kProbeStackVa + mm::kPageSize - 8);
 }
