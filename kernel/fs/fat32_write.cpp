@@ -225,11 +225,20 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
     const u64 cluster_bytes = u64(v.sectors_per_cluster) * u64(v.bytes_per_sector);
     const u64 max_steps64 = cluster_bytes == 0 ? 1u : (kFat32MaxDirBytes + cluster_bytes - 1u) / cluster_bytes;
     const u32 max_steps = static_cast<u32>(max_steps64);
+    // Clusters past the BPB-declared volume may still be on the device:
+    // never parse (or later write) them as directory data.
+    const u64 cluster_end =
+        u64(internal::VolumeDataClusterCount(v.total_sectors, v.data_start_sector, v.sectors_per_cluster)) + 2u;
     u32 cluster = first_cluster;
     for (u32 step = 0; step <= max_steps; ++step)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
             return true;
+        if (cluster >= cluster_end)
+        {
+            KLOG_WARN_V("fs/fat32", "directory chain leaves the volume; walk refused at cluster", cluster);
+            return false;
+        }
         if (step == max_steps)
             break;
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)

@@ -15,6 +15,7 @@
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
+#include "fs/fat32_internal.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -506,6 +507,50 @@ void TestReservedClusterBitsAreMasked()
     (void)Fat32Shutdown();
 }
 
+// Crafted media: a directory record names a cluster past the BPB's volume
+// end but still on the device, holding an exact twin of file 0. The walk
+// must refuse the out-of-volume directory (scan incomplete) instead of
+// retiring the twin there - a write outside the declared volume.
+void TestDirectoryClusterOutsideVolumeIsNotWalked()
+{
+    const Geo g = BuildImage(&AliasFirst);
+    u8* bs = SectorForWrite(0);
+    const u32 total = Le(bs + 32, 4) - 8u * 1000u; // the volume ends 1000 clusters before the device
+    for (u32 i = 0; i < 4; ++i)
+        bs[32 + i] = static_cast<u8>(total >> (8u * i));
+    const u32 cluster_end = static_cast<u32>((total - g.data_start) / g.spc) + 2u;
+    const u32 outside = cluster_end + 10u;
+    SetFat(g, outside, 0x0FFFFFFFu);
+    PlantRecord(g, g.root_cluster, kDirs, "OUT        ", 0x10, outside, 0);
+    PlantRecord(g, outside, 0, "VICTIM  BIN", 0x20, AliasFirst(0), 100);
+    const Volume* v = Remount();
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(CountWarns("scan incomplete"), 1u);
+    EXPECT_EQ(CountWarns("twin record retired"), 0u);
+    EXPECT_EQ(SectorForWrite(g.data_start + u64(outside - 2u) * g.spc)[0], static_cast<u8>('V'));
+    DirEntry e{};
+    EXPECT_TRUE(Fat32LookupPath(v, FilePath(0).c_str(), &e));
+    EXPECT_FALSE(Fat32LookupPath(v, "/OUT/VICTIM.BIN", &e)); // lookups never read outside the volume either
+    (void)Fat32Shutdown();
+}
+
+// A chain link past the FAT's last sector must read as end-of-chain, never
+// as whatever data sector lies at that offset from the FAT's start.
+void TestFatEntryPastTheFatReadsAsEnd()
+{
+    const Geo g = BuildImage(&AliasFirst);
+    const u32 past = (g.num_fats * g.fat_size + 100u) * (kSectorBytes / 4u); // FAT offset = data_start + 100
+    u8* data = SectorForWrite(g.data_start + 100u);
+    data[0] = 0x78;
+    data[1] = 0x56;
+    data[2] = 0x34;
+    data[3] = 0x02;
+    const Volume* v = Remount();
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(internal::ReadFatEntry(*v, past), 0x0FFFFFFFu);
+    (void)Fat32Shutdown();
+}
+
 // Crafted geometry: spc 1 and total_sectors near 2^32 claim ~2^32 clusters,
 // past FAT32's 28-bit range, and a record names cluster 2 + 256 * 2^20 (the
 // first cluster past the scan's 256 counting windows). The probe must refuse
@@ -535,6 +580,8 @@ int main()
     TestDirectoryReachedTwiceKeepsItsFiles();
     TestCrossLinkedDirectoryDagHitsTheBudget();
     TestReservedClusterBitsAreMasked();
+    TestDirectoryClusterOutsideVolumeIsNotWalked();
+    TestFatEntryPastTheFatReadsAsEnd();
     TestOversizedGeometryIsRefused(); // last: overflows a static array on the unfixed scan
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("fat32_mount_scan_w2f2");

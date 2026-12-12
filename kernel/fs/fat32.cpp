@@ -544,6 +544,10 @@ bool ReadCluster(const Volume& v, u32 cluster)
 {
     if (cluster < 2 || !ValidateGeometry(v, kScratchBytes))
         return false;
+    // A chain link past the BPB-declared volume may still be on the device:
+    // never read (and so never write back) a cluster outside the volume.
+    if ((u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u <= cluster)
+        return false;
     u8* const scratch = g_volume_locks[ResolveVolumeSlot(&v)].io_scratch;
     const u64 lba = v.data_start_sector + u64(cluster - 2) * v.sectors_per_cluster;
     return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, scratch) == 0;
@@ -559,6 +563,10 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
     const u64 sec_off = byte_off / v.bytes_per_sector;
     const u32 byte_in_sec = static_cast<u32>(byte_off % v.bytes_per_sector);
     if (byte_in_sec + 4 > v.bytes_per_sector)
+        return 0x0FFFFFFFu;
+    // An entry past the first FAT copy would be read from the next copy or
+    // from data sectors: end the chain instead (mirrors WriteFatEntry).
+    if (sec_off >= v.fat_size_sectors)
         return 0x0FFFFFFFu;
     const u64 lba = v.reserved_sectors + sec_off;
 
