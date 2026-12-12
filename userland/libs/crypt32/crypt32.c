@@ -4,6 +4,37 @@ typedef unsigned int DWORD;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
+#define CRYPT32_ERROR_INVALID_PARAMETER 87u
+#define CRYPT32_NTE_FAIL 0x80090020u
+#define CRYPT32_NTE_NOT_SUPPORTED 0x80090029u
+#define CRYPT32_CERT_E_UNTRUSTEDROOT 0x800B0109u
+
+#ifndef DUETOS_CRYPT32_HOST_TEST
+/* Per-thread last-error is kernel-owned (SYS_SETLASTERROR = 10), the
+ * same slot kernel32!SetLastError writes; crypt32.dll has no import
+ * table, so it issues the syscall itself. */
+static void crypt32_set_last_error(DWORD err)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)10), "D"((long long)err) : "memory");
+    (void)discard;
+}
+
+/* SYS_RANDOM_BYTES (212): fill [buf, buf+len) from the kernel CSPRNG
+ * (RDSEED/RDRAND-seeded). Returns the byte count written; a short count
+ * means the kernel refused the buffer or faulted part-way. Host tests
+ * (DUETOS_CRYPT32_HOST_TEST) supply their own definitions. */
+static long long crypt32_random_bytes(void* buf, unsigned long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)212), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+#endif /* DUETOS_CRYPT32_HOST_TEST */
+
 __declspec(dllexport) HANDLE CertOpenStore(const void* prov, DWORD enc, HANDLE hcp, DWORD flags, const void* para)
 {
     (void)prov;
@@ -65,24 +96,35 @@ __declspec(dllexport) BOOL CryptReleaseContext(unsigned long long h, DWORD flags
     (void)flags;
     return 1;
 }
+/* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
+#define CRYPT32_RANDOM_CHUNK_MAX (1ULL << 20)
+
+/* CryptGenRandom: cryptographically strong bytes from the kernel CSPRNG.
+ * Returns TRUE only when every byte came from the kernel; on any short or
+ * negative count it fails with NTE_FAIL. There is deliberately no
+ * fallback generator. */
 __declspec(dllexport) BOOL CryptGenRandom(unsigned long long h, DWORD len, unsigned char* buf)
 {
     (void)h;
-    if (!buf || len == 0)
+    if (len == 0)
         return 1;
-    /* Tick-mixed SPLITMIX64. The kernel performance counter
-     * (SYS_PERF_COUNTER, 100 Hz) is XORed into the state on
-     * every call so the output isn't a static repeat sequence
-     * across the process lifetime. Still NOT cryptographic —
-     * crypto callers should route through bcrypt's rdrand path. */
-    static unsigned long long s = 0xA5A5A5A5A5A5A5A5ULL;
-    long long ticks;
-    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
-    s ^= (unsigned long long)ticks;
-    for (DWORD i = 0; i < len; ++i)
+    if (!buf)
     {
-        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
-        buf[i] = (unsigned char)(s >> 56);
+        crypt32_set_last_error(CRYPT32_ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsigned long long done = 0;
+    while (done < (unsigned long long)len)
+    {
+        const unsigned long long room = (unsigned long long)len - done;
+        const unsigned long long chunk = room < CRYPT32_RANDOM_CHUNK_MAX ? room : CRYPT32_RANDOM_CHUNK_MAX;
+        const long long got = crypt32_random_bytes(buf + done, chunk);
+        if (got < 0 || (unsigned long long)got != chunk)
+        {
+            crypt32_set_last_error(CRYPT32_NTE_FAIL);
+            return 0;
+        }
+        done += chunk;
     }
     return 1;
 }
@@ -988,6 +1030,22 @@ __declspec(dllexport) DWORD CertGetNameStringW(const void* ctx, DWORD type, DWOR
     return 1; /* "" + NUL char count */
 }
 
+/* CERT_CHAIN_POLICY_STATUS (wincrypt.h). cbSize is caller-owned input. */
+typedef struct
+{
+    DWORD cbSize;
+    DWORD dwError;
+    int lChainIndex;
+    int lElementIndex;
+    void* pvExtraPolicyStatus;
+} Crypt32ChainPolicyStatus;
+
+/* CertVerifyCertificateChainPolicy fails closed. This DLL has no X.509
+ * chain builder, trust store or signature verifier (CertGetCertificateChain
+ * never produces a chain), so no policy can ever be shown to hold. The
+ * status always reports CERT_E_UNTRUSTEDROOT and the call returns FALSE
+ * with NTE_NOT_SUPPORTED, so callers that check either the return value
+ * or pPolicyStatus->dwError reject the chain. */
 __declspec(dllexport) BOOL CertVerifyCertificateChainPolicy(const void* policy, void* chain, void* params, void* status)
 {
     (void)policy;
@@ -995,11 +1053,19 @@ __declspec(dllexport) BOOL CertVerifyCertificateChainPolicy(const void* policy, 
     (void)params;
     if (status)
     {
-        unsigned char* p = (unsigned char*)status;
-        for (int i = 0; i < 16; ++i)
-            p[i] = 0;
+        Crypt32ChainPolicyStatus* st = (Crypt32ChainPolicyStatus*)status;
+        /* dwError is written even when the caller forgot cbSize: every
+         * CERT_CHAIN_POLICY_STATUS has it, and leaving stale zero there
+         * would read as "trusted". */
+        st->dwError = CRYPT32_CERT_E_UNTRUSTEDROOT;
+        if (st->cbSize >= 16u)
+        {
+            st->lChainIndex = -1;
+            st->lElementIndex = -1;
+        }
     }
-    return 1; /* "policy succeeded" — caller still inspects status. */
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
+    return 0;
 }
 
 /* Wide-name & extended cert helpers. */
@@ -1211,11 +1277,11 @@ __declspec(dllexport) const void* CertDuplicateCertificateContext(const void* ct
     return ctx;
 }
 
-/* CryptVerifyCertificateSignature / Ex — signature verification.
- * v0 reports "valid" so callers proceed; real verification needs
- * an X.509 ASN.1 parser. This is a deliberate facade — the
- * caller will revoke trust later when the actual TLS handshake
- * parses the cert with bcrypt or schannel. */
+/* CryptVerifyCertificateSignature / Ex fail closed. This DLL has no
+ * X.509 parser or public-key signature verifier, so a signature can never
+ * be shown valid: both return FALSE with NTE_NOT_SUPPORTED for every
+ * input. Reporting "valid" here would let any caller accept a forged
+ * certificate. */
 __declspec(dllexport) BOOL CryptVerifyCertificateSignature(unsigned long long crypt_provider, DWORD enc,
                                                            const unsigned char* der_bytes, DWORD der_size,
                                                            void* pub_key)
@@ -1225,7 +1291,8 @@ __declspec(dllexport) BOOL CryptVerifyCertificateSignature(unsigned long long cr
     (void)der_bytes;
     (void)der_size;
     (void)pub_key;
-    return 1;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
+    return 0;
 }
 
 __declspec(dllexport) BOOL CryptVerifyCertificateSignatureEx(unsigned long long crypt_provider, DWORD enc,
@@ -1240,7 +1307,8 @@ __declspec(dllexport) BOOL CryptVerifyCertificateSignatureEx(unsigned long long 
     (void)issuer;
     (void)flags;
     (void)extra;
-    return 1;
+    crypt32_set_last_error(CRYPT32_NTE_NOT_SUPPORTED);
+    return 0;
 }
 
 /* CertGetIssuerCertificateFromStore — chain helper. v0 no-cert. */

@@ -33,9 +33,9 @@
  *     that write keys get told "yes it worked" but the value
  *     isn't stored.
  *
- * Remaining non-registry entries (tokens, GetUserName,
- * SystemFunction036) are unchanged from the earlier
- * stubs-only build.
+ * Remaining non-registry entries (tokens, GetUserName) are
+ * unchanged from the earlier stubs-only build. SystemFunction036 /
+ * CryptGenRandom draw from the kernel CSPRNG (SYS_RANDOM_BYTES).
  *
  * Build: tools/build/build-advapi32-dll.sh.
  */
@@ -74,11 +74,28 @@ typedef unsigned long LSTATUS; /* 32-bit Win32 error code */
  * /nodefaultlib with no import table, so it issues the syscall
  * itself rather than calling across to kernel32 — one source of
  * truth, no second error slot. */
+#ifndef DUETOS_ADVAPI32_HOST_TEST
 static void adv_set_last_error(DWORD err)
 {
     long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)10), "D"((long)err) : "memory");
 }
+
+/* SYS_RANDOM_BYTES (212): fill [buf, buf+len) from the kernel CSPRNG
+ * (RDSEED/RDRAND-seeded). Returns the byte count written; a short count
+ * means the kernel refused the buffer or faulted part-way. Host tests
+ * (DUETOS_ADVAPI32_HOST_TEST) supply their own definitions of both
+ * syscall wrappers. */
+static long long adv_random_bytes(void* buf, unsigned long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)212), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+#endif /* DUETOS_ADVAPI32_HOST_TEST */
 
 static void* adv_heap_alloc(size_t bytes)
 {
@@ -1038,8 +1055,7 @@ __declspec(dllexport) LSTATUS RegNotifyChangeKeyValue(HANDLE hKey, BOOL bWatchSu
 }
 
 /* ------------------------------------------------------------------
- * Tokens / privileges — pretend success. GetUserName +
- * SystemFunction036 likewise.
+ * Tokens / privileges — pretend success. GetUserName likewise.
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) BOOL OpenProcessToken(HANDLE hProcess, DWORD access, HANDLE* token)
@@ -1269,26 +1285,39 @@ __declspec(dllexport) BOOL GetUserNameW(wchar_t16* buffer, DWORD* cb)
     return 1;
 }
 
-static unsigned long long g_rand_ctr = 0x9E3779B97F4A7C15ULL;
+/* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
+#define ADV_RANDOM_CHUNK_MAX (1ULL << 20)
 
-/* SystemFunction036 (RtlGenRandom) — used by ucrtbase /
- * vcruntime as their fallback entropy source. Mix in the kernel
- * performance counter on every call so the byte stream isn't
- * static across process lifetime. NOT formally cryptographic. */
-__declspec(dllexport) BOOL SystemFunction036(void* buf, DWORD len)
+/* Fill buf from the kernel CSPRNG, chunked to the per-call cap. Returns 1
+ * only when every byte came from the kernel; any short or negative count
+ * fails the whole call. There is deliberately no fallback generator. */
+static BOOL adv_csprng_fill(void* buf, DWORD len)
 {
-    if (!buf || len == 0)
-        return 1;
-    long long ticks;
-    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) : "memory");
-    g_rand_ctr ^= (unsigned long long)ticks;
     unsigned char* p = (unsigned char*)buf;
-    for (DWORD i = 0; i < len; ++i)
+    unsigned long long done = 0;
+    while (done < (unsigned long long)len)
     {
-        g_rand_ctr = g_rand_ctr * 6364136223846793005ULL + 1442695040888963407ULL;
-        p[i] = (unsigned char)(g_rand_ctr >> 56);
+        const unsigned long long room = (unsigned long long)len - done;
+        const unsigned long long chunk = room < ADV_RANDOM_CHUNK_MAX ? room : ADV_RANDOM_CHUNK_MAX;
+        const long long got = adv_random_bytes(p + done, chunk);
+        if (got < 0 || (unsigned long long)got != chunk)
+            return 0;
+        done += chunk;
     }
     return 1;
+}
+
+/* SystemFunction036 (RtlGenRandom). ucrtbase rand_s and vcruntime take
+ * keys and nonces from here, so it must be cryptographically strong: it
+ * draws from the kernel CSPRNG (SYS_RANDOM_BYTES) and returns FALSE when
+ * the kernel cannot fill the whole buffer. */
+__declspec(dllexport) BOOL SystemFunction036(void* buf, DWORD len)
+{
+    if (len == 0)
+        return 1;
+    if (!buf)
+        return 0;
+    return adv_csprng_fill(buf, len);
 }
 
 /* SID helpers backed by shared duet_security_acl.h engine. */
@@ -1785,11 +1814,23 @@ __declspec(dllexport) BOOL CryptReleaseContext_real(unsigned long long h, DWORD 
     return 1;
 }
 
-/* CryptGenRandom — bridge to SystemFunction036. */
+/* CryptGenRandom: kernel CSPRNG via SystemFunction036. On failure the
+ * buffer contents are unspecified and the last error is NTE_FAIL. */
+#define ADV_NTE_FAIL 0x80090020UL
 __declspec(dllexport) BOOL CryptGenRandom(unsigned long long h, DWORD len, unsigned char* buf)
 {
     (void)h;
-    return SystemFunction036(buf, len);
+    if (len != 0 && !buf)
+    {
+        adv_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!SystemFunction036(buf, len))
+    {
+        adv_set_last_error((DWORD)ADV_NTE_FAIL);
+        return 0;
+    }
+    return 1;
 }
 
 /* ==================================================================

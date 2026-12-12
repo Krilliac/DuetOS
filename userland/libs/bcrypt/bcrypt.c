@@ -26,6 +26,10 @@ typedef unsigned short wchar_t16;
 #define STATUS_NOT_FOUND 0xC0000225UL
 #define STATUS_INVALID_PARAMETER 0xC000000DUL
 #define STATUS_UNSUCCESSFUL 0xC0000001UL
+#define STATUS_NOT_SUPPORTED 0xC00000BBUL
+
+/* BCryptOpenAlgorithmProvider dwFlags (bcrypt.h). */
+#define BCRYPT_ALG_HANDLE_HMAC_FLAG 0x00000008UL
 
 /* SHA-256 reference. ~80 lines. Hash state is stored per handle
  * below so different Win32 threads can hash concurrently without
@@ -913,6 +917,11 @@ typedef enum
 #define BCRYPT_ALG_AES ((HANDLE)0x2006)
 #define BCRYPT_ALG_GENERIC ((HANDLE)0x2000)
 
+/* HMAC variants of the hash providers: BCryptOpenAlgorithmProvider with
+ * BCRYPT_ALG_HANDLE_HMAC_FLAG returns the base hash handle with this bit
+ * set, so BCryptCreateHash knows to key the object (RFC 2104). */
+#define BCRYPT_ALG_HMAC_BIT 0x100ULL
+
 #define BCRYPT_HASH_GENERIC ((HANDLE)0x3000)
 
 #define BCRYPT_HASH_HANDLE_BASE 0x30000000ULL
@@ -923,17 +932,28 @@ typedef enum
 #define BCRYPT_MAX_HASH_SLOTS 16
 #define BCRYPT_MAX_AES_KEYS 8
 
+/* Largest hash block (SHA-384/512: 128 bytes) and digest (SHA-512: 64). */
+#define BCRYPT_MAX_HASH_BLOCK 128u
+#define BCRYPT_MAX_DIGEST 64u
+
+typedef union
+{
+    Sha256 sha256;
+    Sha1 sha1;
+    Md5 md5;
+    Sha512 sha512; /* SHA-384 and SHA-512 share the core. */
+} HashState;
+
 typedef struct
 {
     volatile int in_use;
     HashKind kind;
-    union
-    {
-        Sha256 sha256;
-        Sha1 sha1;
-        Md5 md5;
-        Sha512 sha512; /* SHA-384 and SHA-512 share the core. */
-    } u;
+    HashState u;
+    /* HMAC (RFC 2104): when hmac != 0, `u` is the inner hash, already fed
+     * (K0 xor ipad), and opad_key holds (K0 xor opad) for the outer pass
+     * in BCryptFinishHash. Key material is wiped on finish/destroy. */
+    int hmac;
+    unsigned char opad_key[BCRYPT_MAX_HASH_BLOCK];
 } HashSlot;
 
 typedef struct
@@ -979,8 +999,22 @@ static HashSlot* hash_slot_from_handle(HANDLE h, HashKind want)
     return s;
 }
 
+static int alg_is_hmac(HANDLE alg)
+{
+    const ULONG_PTR v = (ULONG_PTR)alg;
+    return (v & BCRYPT_ALG_HMAC_BIT) != 0 && (v & ~BCRYPT_ALG_HMAC_BIT) >= (ULONG_PTR)BCRYPT_ALG_SHA256 &&
+           (v & ~BCRYPT_ALG_HMAC_BIT) <= (ULONG_PTR)BCRYPT_ALG_SHA512;
+}
+
+/* Strip the HMAC bit so size/kind lookups see the underlying hash. */
+static HANDLE alg_base(HANDLE alg)
+{
+    return alg_is_hmac(alg) ? (HANDLE)((ULONG_PTR)alg & ~BCRYPT_ALG_HMAC_BIT) : alg;
+}
+
 static unsigned int hash_size_for_alg(HANDLE alg)
 {
+    alg = alg_base(alg);
     if (alg == BCRYPT_ALG_SHA256)
         return 32;
     if (alg == BCRYPT_ALG_SHA1)
@@ -998,9 +1032,32 @@ __declspec(dllexport) NTSTATUS BCryptOpenAlgorithmProvider(HANDLE* h, const wcha
                                                            const wchar_t16* implementation, ULONG flags)
 {
     (void)implementation;
-    (void)flags;
     if (h == 0)
         return STATUS_INVALID_PARAMETER;
+    if ((flags & BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0)
+    {
+        /* HMAC is only defined over the hash algorithms implemented
+         * here; anything else must not silently hand back an unkeyed
+         * provider. */
+        HANDLE base = (HANDLE)0;
+        if (IsSha256(algid))
+            base = BCRYPT_ALG_SHA256;
+        else if (IsSha384(algid))
+            base = BCRYPT_ALG_SHA384;
+        else if (IsSha512(algid))
+            base = BCRYPT_ALG_SHA512;
+        else if (IsSha1(algid))
+            base = BCRYPT_ALG_SHA1;
+        else if (IsMd5(algid))
+            base = BCRYPT_ALG_MD5;
+        if (base == (HANDLE)0)
+        {
+            *h = (HANDLE)0;
+            return STATUS_NOT_SUPPORTED;
+        }
+        *h = (HANDLE)((ULONG_PTR)base | BCRYPT_ALG_HMAC_BIT);
+        return STATUS_SUCCESS;
+    }
     if (IsSha256(algid))
         *h = BCRYPT_ALG_SHA256;
     else if (IsSha384(algid))
@@ -1027,6 +1084,7 @@ __declspec(dllexport) NTSTATUS BCryptCloseAlgorithmProvider(HANDLE h, ULONG flag
 
 static HashKind hash_kind_for_alg(HANDLE alg)
 {
+    alg = alg_base(alg);
     if (alg == BCRYPT_ALG_SHA256)
         return HK_SHA256;
     if (alg == BCRYPT_ALG_SHA1)
@@ -1040,19 +1098,134 @@ static HashKind hash_kind_for_alg(HANDLE alg)
     return HK_NONE;
 }
 
+static void hash_state_init(HashState* u, HashKind kind)
+{
+    if (kind == HK_SHA256)
+        Sha256Init(&u->sha256);
+    else if (kind == HK_SHA384)
+        Sha384Init(&u->sha512);
+    else if (kind == HK_SHA512)
+        Sha512Init(&u->sha512);
+    else if (kind == HK_SHA1)
+        Sha1Init(&u->sha1);
+    else if (kind == HK_MD5)
+        Md5Init(&u->md5);
+}
+
+static void hash_state_update(HashState* u, HashKind kind, const unsigned char* in, unsigned int len)
+{
+    if (kind == HK_SHA256)
+        Sha256Update(&u->sha256, in, len);
+    else if (kind == HK_SHA384 || kind == HK_SHA512)
+        Sha512Update(&u->sha512, in, len);
+    else if (kind == HK_SHA1)
+        Sha1Update(&u->sha1, in, len);
+    else if (kind == HK_MD5)
+        Md5Update(&u->md5, in, len);
+}
+
+/* Finalise into out (>= BCRYPT_MAX_DIGEST bytes); returns the digest length. */
+static ULONG hash_state_final(HashState* u, HashKind kind, unsigned char* out)
+{
+    if (kind == HK_SHA256)
+    {
+        Sha256Final(&u->sha256, out);
+        return 32;
+    }
+    if (kind == HK_SHA384)
+    {
+        Sha512Final(&u->sha512, out, 48);
+        return 48;
+    }
+    if (kind == HK_SHA512)
+    {
+        Sha512Final(&u->sha512, out, 64);
+        return 64;
+    }
+    if (kind == HK_SHA1)
+    {
+        Sha1Final(&u->sha1, out);
+        return 20;
+    }
+    if (kind == HK_MD5)
+    {
+        Md5Final(&u->md5, out);
+        return 16;
+    }
+    return 0;
+}
+
+static unsigned int hash_block_for_kind(HashKind kind)
+{
+    return (kind == HK_SHA384 || kind == HK_SHA512) ? 128u : 64u;
+}
+
+/* Wipe secret-bearing memory through a volatile pointer so the stores
+ * are not elided as dead. */
+static void bcrypt_wipe(void* p, unsigned int n)
+{
+    volatile unsigned char* b = (volatile unsigned char*)p;
+    for (unsigned int i = 0; i < n; ++i)
+        b[i] = 0;
+}
+
 static void hash_slot_init(HashSlot* slot, HashKind kind)
 {
     slot->kind = kind;
-    if (kind == HK_SHA256)
-        Sha256Init(&slot->u.sha256);
-    else if (kind == HK_SHA384)
-        Sha384Init(&slot->u.sha512);
-    else if (kind == HK_SHA512)
-        Sha512Init(&slot->u.sha512);
-    else if (kind == HK_SHA1)
-        Sha1Init(&slot->u.sha1);
-    else if (kind == HK_MD5)
-        Md5Init(&slot->u.md5);
+    slot->hmac = 0;
+    hash_state_init(&slot->u, kind);
+}
+
+/* RFC 2104 keying: K0 = key (hashed first if longer than the block),
+ * zero-padded to the block size. The inner hash absorbs K0 xor 0x36 now;
+ * K0 xor 0x5c is kept for the outer hash in BCryptFinishHash. */
+static void hash_slot_init_hmac(HashSlot* slot, HashKind kind, const unsigned char* key, ULONG key_len)
+{
+    const unsigned int block = hash_block_for_kind(kind);
+    unsigned char k0[BCRYPT_MAX_HASH_BLOCK];
+    for (unsigned int i = 0; i < block; ++i)
+        k0[i] = 0;
+    if (key_len > block)
+    {
+        HashState tmp;
+        unsigned char digest[BCRYPT_MAX_DIGEST];
+        hash_state_init(&tmp, kind);
+        hash_state_update(&tmp, kind, key, key_len);
+        const ULONG dlen = hash_state_final(&tmp, kind, digest);
+        for (ULONG i = 0; i < dlen; ++i)
+            k0[i] = digest[i];
+        bcrypt_wipe(digest, sizeof(digest));
+        bcrypt_wipe(&tmp, sizeof(tmp));
+    }
+    else
+    {
+        for (ULONG i = 0; i < key_len; ++i)
+            k0[i] = key[i];
+    }
+
+    unsigned char ipad[BCRYPT_MAX_HASH_BLOCK];
+    for (unsigned int i = 0; i < block; ++i)
+    {
+        ipad[i] = (unsigned char)(k0[i] ^ 0x36u);
+        slot->opad_key[i] = (unsigned char)(k0[i] ^ 0x5Cu);
+    }
+    slot->kind = kind;
+    slot->hmac = 1;
+    hash_state_init(&slot->u, kind);
+    hash_state_update(&slot->u, kind, ipad, block);
+    bcrypt_wipe(ipad, sizeof(ipad));
+    bcrypt_wipe(k0, sizeof(k0));
+}
+
+/* Release a slot: wipe any HMAC key and digest state, then publish free. */
+static void hash_slot_release(HashSlot* slot)
+{
+    bcrypt_wipe(slot->opad_key, sizeof(slot->opad_key));
+    bcrypt_wipe(&slot->u, sizeof(slot->u));
+    slot->hmac = 0;
+    slot->kind = HK_NONE;
+    __sync_synchronize();
+    slot->in_use = 0;
 }
 
 __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsigned char* obj, ULONG obj_len,
@@ -1060,10 +1233,17 @@ __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsign
 {
     (void)obj;
     (void)obj_len;
-    (void)secret;
-    (void)secret_len;
     (void)flags;
     if (hash == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    const int hmac = alg_is_hmac(alg);
+    /* A secret is only meaningful for an HMAC provider. Accepting one on a
+     * plain hash would hand back an unkeyed digest the caller believes is
+     * a MAC, so refuse it. */
+    if (!hmac && secret_len != 0)
+        return STATUS_INVALID_PARAMETER;
+    if (hmac && secret_len != 0 && secret == 0)
         return STATUS_INVALID_PARAMETER;
 
     const HashKind kind = hash_kind_for_alg(alg);
@@ -1077,7 +1257,10 @@ __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsign
     {
         if (__sync_bool_compare_and_swap(&g_hash_slots[i].in_use, 0, 1))
         {
-            hash_slot_init(&g_hash_slots[i], kind);
+            if (hmac)
+                hash_slot_init_hmac(&g_hash_slots[i], kind, secret, secret_len);
+            else
+                hash_slot_init(&g_hash_slots[i], kind);
             *hash = make_hash_handle(i, kind);
             return STATUS_SUCCESS;
         }
@@ -1096,14 +1279,7 @@ __declspec(dllexport) NTSTATUS BCryptHashData(HANDLE h, unsigned char* in, ULONG
     if (slot == 0)
         return (h == BCRYPT_HASH_GENERIC) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 
-    if (slot->kind == HK_SHA256)
-        Sha256Update(&slot->u.sha256, in, len);
-    else if (slot->kind == HK_SHA384 || slot->kind == HK_SHA512)
-        Sha512Update(&slot->u.sha512, in, len);
-    else if (slot->kind == HK_SHA1)
-        Sha1Update(&slot->u.sha1, in, len);
-    else if (slot->kind == HK_MD5)
-        Md5Update(&slot->u.md5, in, len);
+    hash_state_update(&slot->u, slot->kind, in, len);
     return STATUS_SUCCESS;
 }
 
@@ -1123,41 +1299,24 @@ __declspec(dllexport) NTSTATUS BCryptFinishHash(HANDLE h, unsigned char* out, UL
         return STATUS_SUCCESS;
     }
 
-    unsigned char tmp[64];
-    ULONG digest_len = 0;
-    if (slot->kind == HK_SHA256)
+    unsigned char tmp[BCRYPT_MAX_DIGEST];
+    ULONG digest_len = hash_state_final(&slot->u, slot->kind, tmp);
+    if (slot->hmac)
     {
-        Sha256Final(&slot->u.sha256, tmp);
-        digest_len = 32;
-    }
-    else if (slot->kind == HK_SHA384)
-    {
-        Sha512Final(&slot->u.sha512, tmp, 48);
-        digest_len = 48;
-    }
-    else if (slot->kind == HK_SHA512)
-    {
-        Sha512Final(&slot->u.sha512, tmp, 64);
-        digest_len = 64;
-    }
-    else if (slot->kind == HK_SHA1)
-    {
-        Sha1Final(&slot->u.sha1, tmp);
-        digest_len = 20;
-    }
-    else if (slot->kind == HK_MD5)
-    {
-        Md5Final(&slot->u.md5, tmp);
-        digest_len = 16;
+        /* Outer pass: H((K0 xor opad) || inner_digest). */
+        const unsigned int block = hash_block_for_kind(slot->kind);
+        hash_state_init(&slot->u, slot->kind);
+        hash_state_update(&slot->u, slot->kind, slot->opad_key, block);
+        hash_state_update(&slot->u, slot->kind, tmp, digest_len);
+        digest_len = hash_state_final(&slot->u, slot->kind, tmp);
     }
 
     const ULONG cap = (len < digest_len) ? len : digest_len;
     for (ULONG i = 0; i < cap; ++i)
         out[i] = tmp[i];
+    bcrypt_wipe(tmp, sizeof(tmp));
 
-    slot->kind = HK_NONE;
-    __sync_synchronize();
-    slot->in_use = 0;
+    hash_slot_release(slot);
     return STATUS_SUCCESS;
 }
 
@@ -1165,11 +1324,7 @@ __declspec(dllexport) NTSTATUS BCryptDestroyHash(HANDLE h)
 {
     HashSlot* slot = hash_slot_from_handle(h, HK_NONE);
     if (slot != 0)
-    {
-        slot->kind = HK_NONE;
-        __sync_synchronize();
-        slot->in_use = 0;
-    }
+        hash_slot_release(slot);
     return STATUS_SUCCESS;
 }
 
@@ -1389,8 +1544,9 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
     /* SHA-384 / SHA-512 use a 1024-bit (128 B) block; everything else
      * we ship is 512-bit (64 B). Object-length reports the slot payload
      * this heap-free implementation reserves per streaming hash. */
-    const int is_sha512_family =
-        (h == BCRYPT_ALG_SHA384 || h == BCRYPT_ALG_SHA512 || handle_kind == HK_SHA384 || handle_kind == HK_SHA512);
+    const HANDLE base_alg = alg_base(h);
+    const int is_sha512_family = (base_alg == BCRYPT_ALG_SHA384 || base_alg == BCRYPT_ALG_SHA512 ||
+                                  handle_kind == HK_SHA384 || handle_kind == HK_SHA512);
     if (is_sha512_family)
         hash_block_len = 128;
     if (wstr_eq(prop, "HashDigestLength"))
@@ -1440,6 +1596,22 @@ __declspec(dllexport) NTSTATUS BCryptGetProperty(HANDLE h, const wchar_t16* prop
  * buffer the call now FAILS (STATUS_UNSUCCESSFUL) rather than silently
  * degrading to a deterministic counter. */
 #define SYS_RANDOM_BYTES 212
+/* The kernel caps one SYS_RANDOM_BYTES call at 1 MiB (kRandomBytesMax). */
+#define BCRYPT_RANDOM_CHUNK_MAX (1ULL << 20)
+
+#ifndef DUETOS_BCRYPT_HOST_TEST
+/* Returns the byte count written; a short count means the kernel refused
+ * the buffer or faulted part-way. Host tests supply their own definitions
+ * of this and has_rdrand (DUETOS_BCRYPT_HOST_TEST). */
+static long long bcrypt_random_bytes(unsigned char* buf, unsigned long long len)
+{
+    long long got;
+    __asm__ volatile("int $0x80"
+                     : "=a"(got)
+                     : "a"((long long)SYS_RANDOM_BYTES), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return got;
+}
 
 static int has_rdrand(void)
 {
@@ -1453,6 +1625,7 @@ static int has_rdrand(void)
     probed = 1;
     return cached;
 }
+#endif /* DUETOS_BCRYPT_HOST_TEST */
 
 static int rdrand_u64(unsigned long long* out)
 {
@@ -1499,11 +1672,14 @@ __declspec(dllexport) NTSTATUS BCryptGenRandom(HANDLE alg, unsigned char* buf, U
     /* GS-01: no RDRAND (or it stalled) — fill the rest from the kernel CSPRNG.
      * SYS_RANDOM_BYTES returns the count written; a short count means the
      * kernel rejected the buffer, in which case we fail rather than degrade. */
-    long long got;
-    __asm__ volatile("int $0x80"
-                     : "=a"(got)
-                     : "a"((long long)SYS_RANDOM_BYTES), "D"((long long)(unsigned long long)(buf + i)),
-                       "S"((long long)(unsigned long long)(len - i))
-                     : "memory");
-    return ((unsigned long long)got == (unsigned long long)(len - i)) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    while (i < len)
+    {
+        const unsigned long long room = (unsigned long long)(len - i);
+        const unsigned long long chunk = room < BCRYPT_RANDOM_CHUNK_MAX ? room : BCRYPT_RANDOM_CHUNK_MAX;
+        const long long got = bcrypt_random_bytes(buf + i, chunk);
+        if (got < 0 || (unsigned long long)got != chunk)
+            return STATUS_UNSUCCESSFUL;
+        i += (ULONG)chunk;
+    }
+    return STATUS_SUCCESS;
 }

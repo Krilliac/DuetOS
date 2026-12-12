@@ -15,13 +15,16 @@
  * INVALID_HANDLE_VALUE. The slot indexes into a freestanding
  * static pool (no malloc available in a userland DLL).
  *
- * If DNS / connect / send / first recv fails (e.g. the host has
- * no live Internet), the request silently falls back to a fixed
- * "HTTP/1.1 200 OK" / "DuetOS hello" body so callers that probe
- * for "did the request return data" still see a successful read.
- * That keeps the wininet_smoke green on CI hosts without
- * outbound networking while still exercising the real network
- * path when one is available.
+ * If DNS / socket / connect / send / response parsing fails, the
+ * call reports it: HttpSendRequest / InternetReadFile /
+ * HttpQueryInfo return FALSE and InternetOpenUrl returns NULL, with
+ * the matching ERROR_INTERNET_* / ERROR_HTTP_* last error. No
+ * response is ever synthesised.
+ *
+ * There is no TLS client in this DLL. https:// URLs and requests
+ * opened with INTERNET_FLAG_SECURE fail with
+ * ERROR_INTERNET_SECURITY_CHANNEL_ERROR before any socket is
+ * created; they are never downgraded to plaintext.
  *
  * SYS_SOCKET_OP (153) trampoline + opcodes mirror ws2_32.dll's
  * implementation — the kernel socket pool is the one source of
@@ -50,6 +53,26 @@ typedef void* HANDLE;
 #define WSOP_CLOSE 9
 #define WSOP_RESOLVE_A 12
 
+#define INTERNET_FLAG_SECURE 0x00800000u
+#define WININET_HEADERS_NUL_TERMINATED 0xFFFFFFFFu /* (DWORD)-1L header length */
+
+#define WININET_ERROR_INVALID_HANDLE 6u
+#define WININET_ERROR_NAME_NOT_RESOLVED 12007u
+#define WININET_ERROR_CANNOT_CONNECT 12029u
+#define WININET_ERROR_CONNECTION_ABORTED 12030u
+#define WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE 12152u
+#define WININET_ERROR_SECURITY_CHANNEL_ERROR 12157u
+
+#ifndef DUETOS_WININET_HOST_TEST
+/* Per-thread last-error is kernel-owned (SYS_SETLASTERROR = 10), the same
+ * slot kernel32!SetLastError writes; wininet.dll has no import table. */
+static void wininet_set_last_error(DWORD err)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)10), "D"((long long)err) : "memory");
+    (void)discard;
+}
+
 /* Six-arg syscall trampoline. Identical shape to ws2_32. */
 static long long wininet_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
@@ -63,6 +86,7 @@ static long long wininet_op(long long op, long long a1, long long a2, long long 
                      : "r10", "r8", "r9", "memory");
     return rv;
 }
+#endif /* DUETOS_WININET_HOST_TEST */
 
 #define WININET_POOL_SIZE 8
 #define WININET_HOST_MAX 256
@@ -85,7 +109,8 @@ typedef struct
     SOCKET sock;
     int request_sent;
     int eof;
-    int fake;
+    int secure;  /* https / INTERNET_FLAG_SECURE: needs TLS, which this DLL lacks */
+    DWORD error; /* sticky ERROR_INTERNET_* once the request has failed */
     int status;
     int headers_len;
     int body_start;
@@ -134,6 +159,24 @@ static void wininet_w2a(char* dst, unsigned long dst_max, const wchar_t16* src)
             dst[i] = (char)(src[i] & 0xFF);
     }
     dst[i] = 0;
+}
+
+/* Counted variant for caller header buffers: reads at most `count` wide
+ * chars (or up to the NUL when count is (DWORD)-1L), never past either,
+ * and never more than dst_max-1. Returns the converted length. */
+static DWORD wininet_w2a_n(char* dst, unsigned long dst_max, const wchar_t16* src, DWORD count)
+{
+    if (dst_max == 0)
+        return 0;
+    unsigned long i = 0;
+    if (src)
+    {
+        const unsigned long limit = (count == WININET_HEADERS_NUL_TERMINATED) ? (dst_max - 1) : (unsigned long)count;
+        for (; i + 1 < dst_max && i < limit && src[i] != 0; ++i)
+            dst[i] = (char)(src[i] & 0xFF);
+    }
+    dst[i] = 0;
+    return (DWORD)i;
 }
 
 static unsigned long long wininet_make_handle(int kind, int slot)
@@ -449,26 +492,19 @@ static int wininet_parse_response_headers(WininetSlot* s)
     return 1;
 }
 
-static void wininet_fake_response(WininetSlot* s)
+/* Record a request failure: sticky on the slot and in the thread's last
+ * error. Always returns 0 so callers can `return wininet_fail(...)`. */
+static int wininet_fail(WininetSlot* s, DWORD err)
 {
-    static const char kBody[] = "HTTP/1.1 200 OK\r\n"
-                                "Content-Type: text/html\r\n"
-                                "Content-Length: 12\r\n"
-                                "\r\n"
-                                "DuetOS hello";
-    unsigned int n = (unsigned int)(sizeof(kBody) - 1);
-    if (n > WININET_RXBUF_MAX)
-        n = WININET_RXBUF_MAX;
-    for (unsigned int i = 0; i < n; ++i)
-        s->rxbuf[i] = (unsigned char)kBody[i];
-    s->rxlen = (int)n;
-    s->fake = 1;
-    wininet_parse_response_headers(s);
+    if (s)
+        s->error = err;
+    wininet_set_last_error(err);
+    return 0;
 }
 
 static int wininet_pump(WininetSlot* s)
 {
-    if (s->fake || s->eof)
+    if (s->eof)
         return 0;
     if (s->sock == INVALID_SOCKET)
     {
@@ -508,24 +544,25 @@ static int wininet_pump(WininetSlot* s)
     return (int)got;
 }
 
-static void wininet_perform_request(WininetSlot* s)
+/* Run the request once. Returns 1 when a parsed HTTP response is
+ * available, 0 (with the slot's sticky error and the thread's last
+ * error set) otherwise. Secure requests fail before any socket exists. */
+static int wininet_perform_request(WininetSlot* s)
 {
-    if (s->request_sent || s->fake)
-        return;
+    if (s->error)
+        return wininet_fail(s, s->error);
+    if (s->request_sent)
+        return 1;
     s->request_sent = 1;
+    if (s->secure)
+        return wininet_fail(s, WININET_ERROR_SECURITY_CHANNEL_ERROR);
     unsigned long ip_be = 0;
     long long rc = wininet_op(WSOP_RESOLVE_A, (long long)s->host, (long long)&ip_be, 0, 0, 0);
     if (rc < 0 || ip_be == 0)
-    {
-        wininet_fake_response(s);
-        return;
-    }
+        return wininet_fail(s, WININET_ERROR_NAME_NOT_RESOLVED);
     long long sock = wininet_op(WSOP_CREATE, 2, 1, 0, 0, 0);
     if (sock < 0)
-    {
-        wininet_fake_response(s);
-        return;
-    }
+        return wininet_fail(s, WININET_ERROR_CANNOT_CONNECT);
     s->sock = (SOCKET)sock;
     unsigned char sa[16];
     wininet_make_sockaddr(sa, ip_be, s->port);
@@ -534,8 +571,7 @@ static void wininet_perform_request(WininetSlot* s)
     {
         wininet_op(WSOP_CLOSE, sock, 0, 0, 0, 0);
         s->sock = INVALID_SOCKET;
-        wininet_fake_response(s);
-        return;
+        return wininet_fail(s, WININET_ERROR_CANNOT_CONNECT);
     }
     char req[2048];
     unsigned int rl = wininet_build_request(s, req, sizeof(req));
@@ -544,26 +580,32 @@ static void wininet_perform_request(WininetSlot* s)
     {
         wininet_op(WSOP_CLOSE, sock, 0, 0, 0, 0);
         s->sock = INVALID_SOCKET;
-        wininet_fake_response(s);
-        return;
+        return wininet_fail(s, WININET_ERROR_CONNECTION_ABORTED);
     }
-    for (int round = 0; round < 16; ++round)
+    int parsed = 0;
+    for (int round = 0; round < 16 && !parsed; ++round)
     {
         int n = wininet_pump(s);
         if (s->rxlen > 0 && wininet_parse_response_headers(s))
-            return;
-        if (n <= 0)
+            parsed = 1;
+        else if (n <= 0)
             break;
     }
-    if (!wininet_parse_response_headers(s))
+    if (!parsed)
+        parsed = wininet_parse_response_headers(s);
+    /* A response without a real status code is not an HTTP response. */
+    if (!parsed || s->status < 100 || s->status > 599)
     {
         if (s->sock != INVALID_SOCKET)
         {
             wininet_op(WSOP_CLOSE, s->sock, 0, 0, 0, 0);
             s->sock = INVALID_SOCKET;
         }
-        wininet_fake_response(s);
+        s->rxlen = 0;
+        s->rxpos = 0;
+        return wininet_fail(s, WININET_ERROR_HTTP_INVALID_SERVER_RESPONSE);
     }
+    return 1;
 }
 
 __declspec(dllexport) HANDLE InternetOpenA(const char* agent, DWORD type, const char* proxy, const char* proxyBypass,
@@ -615,7 +657,6 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
     (void)ver;
     (void)ref;
     (void)types;
-    (void)flags;
     (void)ctx;
     int conn = wininet_decode_handle(h, WININET_KIND_CONNECT);
     if (conn < 0)
@@ -624,6 +665,7 @@ __declspec(dllexport) HANDLE HttpOpenRequestA(HANDLE h, const char* verb, const 
     if (slot < 0)
         return (HANDLE)0;
     g_pool[slot].parent_slot = conn;
+    g_pool[slot].secure = (flags & INTERNET_FLAG_SECURE) != 0;
     g_pool[slot].port = g_pool[conn].port;
     unsigned long i = 0;
     for (; i + 1 < sizeof(g_pool[slot].host) && g_pool[conn].host[i] != 0; ++i)
@@ -663,7 +705,7 @@ __declspec(dllexport) BOOL HttpSendRequestA(HANDLE h, const char* hdrs, DWORD hl
     (void)ol;
     int req = wininet_decode_handle(h, WININET_KIND_REQUEST);
     if (req < 0)
-        return 0;
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INVALID_HANDLE);
     if (hdrs && hlen != 0)
     {
         DWORD nh = hlen;
@@ -675,19 +717,16 @@ __declspec(dllexport) BOOL HttpSendRequestA(HANDLE h, const char* hdrs, DWORD hl
             g_pool[req].extra_headers[i] = hdrs[i];
         g_pool[req].extra_headers[nh] = 0;
     }
-    wininet_perform_request(&g_pool[req]);
-    return 1;
+    return wininet_perform_request(&g_pool[req]) ? 1 : 0;
 }
 /* Pull one body byte out of the rx window, pumping the socket when
- * the window drains. Returns 0 at EOF (socket closed / fake slot
+ * the window drains. Returns 0 at EOF (socket closed / no more
  * exhausted). Used only by the chunked decoder, where the framing
  * is parsed a byte at a time and may straddle a pump boundary. */
 static int wininet_getc(WininetSlot* s, unsigned char* out)
 {
     if (s->rxpos >= s->rxlen)
     {
-        if (s->fake)
-            return 0;
         wininet_pump(s);
         if (s->rxpos >= s->rxlen)
             return 0;
@@ -753,8 +792,6 @@ static int wininet_read_chunked(WininetSlot* s, unsigned char* dst, int cb)
             }
             if (s->rxpos >= s->rxlen)
             {
-                if (s->fake)
-                    break;
                 wininet_pump(s);
                 if (s->rxpos >= s->rxlen)
                     break;
@@ -801,11 +838,12 @@ __declspec(dllexport) BOOL InternetReadFile(HANDLE h, void* buf, DWORD cb, DWORD
         return 1;
     int req = wininet_decode_handle(h, WININET_KIND_REQUEST);
     if (req < 0)
-        return 0;
+        return wininet_fail((WininetSlot*)0, WININET_ERROR_INVALID_HANDLE);
     WininetSlot* s = &g_pool[req];
-    /* Lazy-send if a caller skipped HttpSendRequest. */
-    if (!s->request_sent && !s->fake)
-        wininet_perform_request(s);
+    /* Lazy-send if a caller skipped HttpSendRequest; a failed request
+     * reports its error instead of reading as an empty body. */
+    if (!wininet_perform_request(s))
+        return 0;
     if (s->chunked)
     {
         int n = wininet_read_chunked(s, (unsigned char*)buf, (int)cb);
@@ -814,7 +852,7 @@ __declspec(dllexport) BOOL InternetReadFile(HANDLE h, void* buf, DWORD cb, DWORD
         return 1;
     }
     /* Top up from the socket if the body region is drained. */
-    if (s->rxpos >= s->rxlen && !s->fake)
+    if (s->rxpos >= s->rxlen)
         wininet_pump(s);
     if (s->rxpos >= s->rxlen)
         return 1; /* EOF — return 0 bytes, BOOL still TRUE. */
@@ -857,6 +895,7 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
         wininet_slot_free(slot);
         return (HANDLE)0;
     }
+    g_pool[slot].secure = https;
     g_pool[slot].verb[0] = 'G';
     g_pool[slot].verb[1] = 'E';
     g_pool[slot].verb[2] = 'T';
@@ -872,18 +911,15 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
             g_pool[slot].extra_headers[i] = hdrs[i];
         g_pool[slot].extra_headers[nh] = 0;
     }
-    /* https requires TLS — not wired yet. The handle still returns
-     * valid (fake) data, but mark request_sent so we don't speak
-     * cleartext HTTP to port 443 (which would be a guaranteed error
-     * and burn a syscall). */
-    if (https)
+    /* https needs TLS, which this DLL lacks: wininet_perform_request
+     * fails it with ERROR_INTERNET_SECURITY_CHANNEL_ERROR before any
+     * socket exists, so nothing is ever sent in cleartext. */
+    if (!wininet_perform_request(&g_pool[slot]))
     {
-        wininet_fake_response(&g_pool[slot]);
-        g_pool[slot].request_sent = 1;
-    }
-    else
-    {
-        wininet_perform_request(&g_pool[slot]);
+        const DWORD err = g_pool[slot].error;
+        wininet_slot_free(slot);
+        wininet_set_last_error(err);
+        return (HANDLE)0;
     }
     return (HANDLE)wininet_make_handle(WININET_KIND_REQUEST, slot);
 }
@@ -903,12 +939,12 @@ __declspec(dllexport) HANDLE InternetOpenUrlW(HANDLE h, const wchar_t16* url, co
     (void)ctx;
     char url_a[1024];
     char hdr_a[WININET_HEADERS_MAX];
+    DWORD hdr_n = 0;
     wininet_w2a(url_a, sizeof(url_a), url);
-    if (hdrs)
-        wininet_w2a(hdr_a, sizeof(hdr_a), hdrs);
-    else
-        hdr_a[0] = 0;
-    return wininet_open_url_common(h, url_a, hdrs ? hdr_a : (const char*)0, hlen);
+    hdr_a[0] = 0;
+    if (hdrs && hlen != 0)
+        hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, hlen);
+    return wininet_open_url_common(h, url_a, hdr_n ? hdr_a : (const char*)0, hdr_n);
 }
 
 __declspec(dllexport) HANDLE InternetConnectW(HANDLE h, const wchar_t16* server, unsigned short port,
@@ -940,10 +976,11 @@ __declspec(dllexport) HANDLE HttpOpenRequestW(HANDLE h, const wchar_t16* verb, c
 __declspec(dllexport) BOOL HttpSendRequestW(HANDLE h, const wchar_t16* hdrs, DWORD hlen, void* opt, DWORD ol)
 {
     char hdr_a[WININET_HEADERS_MAX];
+    DWORD hdr_n = 0;
     hdr_a[0] = 0;
-    if (hdrs)
-        wininet_w2a(hdr_a, sizeof(hdr_a), hdrs);
-    return HttpSendRequestA(h, hdrs ? hdr_a : (const char*)0, hdr_a[0] ? (DWORD)wininet_strlen(hdr_a) : hlen, opt, ol);
+    if (hdrs && hlen != 0)
+        hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, hlen);
+    return HttpSendRequestA(h, hdr_n ? hdr_a : (const char*)0, hdr_n, opt, ol);
 }
 
 __declspec(dllexport) BOOL InternetWriteFile(HANDLE h, const void* buf, DWORD cb, DWORD* written)
@@ -965,8 +1002,8 @@ __declspec(dllexport) BOOL InternetQueryDataAvailable(HANDLE h, DWORD* avail, DW
     if (req < 0)
         return 0;
     WininetSlot* s = &g_pool[req];
-    if (!s->request_sent && !s->fake)
-        wininet_perform_request(s);
+    if (!wininet_perform_request(s))
+        return 0;
     if (avail)
     {
         int remain = s->rxlen - s->rxpos;
@@ -1089,8 +1126,12 @@ static BOOL wininet_query_info_a(HANDLE h, DWORD info_level, void* buf, DWORD* l
         return 0;
     }
     WininetSlot* s = &g_pool[req];
-    if (!s->request_sent && !s->fake)
-        wininet_perform_request(s);
+    if (!wininet_perform_request(s))
+    {
+        if (len)
+            *len = 0;
+        return 0;
+    }
     DWORD base = info_level & 0x0FFFFFFFu;
     BOOL want_number = (info_level & HTTP_QUERY_FLAG_NUMBER) != 0;
     const char* val_str = (const char*)0;
@@ -1322,11 +1363,11 @@ __declspec(dllexport) BOOL HttpAddRequestHeadersA(HANDLE h, const char* hdrs, DW
 __declspec(dllexport) BOOL HttpAddRequestHeadersW(HANDLE h, const wchar_t16* hdrs, DWORD len, DWORD modifiers)
 {
     char hdr_a[WININET_HEADERS_MAX];
+    DWORD hdr_n = 0;
     hdr_a[0] = 0;
-    if (hdrs)
-        wininet_w2a(hdr_a, sizeof(hdr_a), hdrs);
-    return HttpAddRequestHeadersA(h, hdrs ? hdr_a : (const char*)0, hdr_a[0] ? (DWORD)wininet_strlen(hdr_a) : len,
-                                  modifiers);
+    if (hdrs && len != 0)
+        hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, len);
+    return HttpAddRequestHeadersA(h, hdrs ? hdr_a : (const char*)0, hdr_n, modifiers);
 }
 
 /* HttpEndRequestA / W — finalise a chunked request. v0 success. */
