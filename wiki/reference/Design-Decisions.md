@@ -15591,3 +15591,31 @@ _2026-08-13_
 - **Revisit when:** Block I/O stops sharing one bounce buffer (per-device DMA buffers), or DuetFS moves to a
   shared mounted `Fs` with its own transaction lock; then per-volume locking buys real parallelism.
 
+
+### Privileged browser origins come from a signed policy, not code (DP-22, 2026-12-12)
+
+- **Decision:** The origins that may arm `window.duetos.*`, their per-origin binding classes (`fs.read`,
+  `fs.write`, `proc.spawn`, `kernel.read`, `net`) and their SPKI pins live in
+  `/boot/duetos/privorig.pol` on the system FAT32 volume. The file is a `DUETFWPK` envelope
+  (`short_name = "duetos-priv-origins"`) whose `FWSG` RSA trailer must verify against the
+  firmware-package trust root; it is loaded once on first browser use and every failure leaves no
+  privileged origin (KLOG_WARN + probe). The compiled-in `claude.ai` / `/code` rule and the unsigned
+  runtime pin setters (`SpkiPinConfigure*`) are deleted in **every** build flavour; the browser arms with
+  `DefaultArmScope() & entry.bindings`. Format and threat notes: `wiki/kernel/Privileged-Origin.md`.
+- **Why:** The pinned origin was a security policy baked into the kernel ABI, and its pin set was always
+  empty in production (nothing called `SpkiPinConfigure`), so the compiled list granted nothing and only
+  invited an unsigned "configure a pin" path. Reusing the firmware envelope + trust root adds no crypto
+  primitive, no key format and no second key-rotation story, and `tools/build/fw-sign.py` signs it.
+- **Rules out:** A debug-build compiled-in default (the debug kernel is what every smoke boots, so it
+  would make the security policy flavour-dependent and keep a code path no release build exercises);
+  any unsigned way to install or extend the policy at runtime (the self-tests parse the dev-signed fixture
+  through the real verifier instead); HMAC-keyed policies (the `duet-pkg` index MAC is symmetric, so the
+  verifying kernel would hold the signing secret); accepting the firmware trailer's unauthenticated
+  reserved field or any byte outside header+payload+trailer (the parser pins one byte encoding); loading
+  the policy under `CompositorLock` or from chrome draw paths (FAT32 I/O runs on the fetch worker).
+- **Consequence:** A fresh image has no privileged origin until an operator installs a signed policy; the
+  in-tree dev firmware key is public, so a dev kernel trusts any dev-signed policy exactly as it trusts
+  dev-signed firmware. Rollback is bounded only by the compiled-in `kPolicyMinVersion`.
+- **Revisit when:** A tamper-resistant monotonic store exists (persist the highest accepted version), the
+  production firmware trust root replaces the dev key, or a second client (headless agent) needs its own
+  origin/identity table.

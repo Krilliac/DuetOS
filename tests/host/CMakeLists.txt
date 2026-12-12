@@ -5771,3 +5771,21 @@ add_host_test(files_path_w2m)
 
 # w2m: session restore accepts the saved volume path of a subdirectory image.
 add_host_test(session_image_path_w2m)
+# dp22 (DP-22): signed privileged-origin policy. Real policy parser + the real
+# firmware-package envelope / FWSG RSA verifier and trust root + crypto, fed
+# the dev-signed fixtures from tools/build/priv-origin-sign.py.
+add_host_test(priv_origin_policy_dp22)
+target_include_directories(test_priv_origin_policy_dp22 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(
+    test_priv_origin_policy_dp22
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/privilege/scope.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+)

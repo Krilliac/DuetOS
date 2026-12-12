@@ -5,6 +5,8 @@
 #include "security/privilege/arm_state.h"
 #include "security/privilege/config.h"
 #include "security/privilege/scope.h"
+#include "web/priv_origin_policy.h"
+#include "web/priv_origin_policy_test_vectors.h"
 
 /*
  * Privileged-Origin Mode — browser chrome + arm/disarm flow + kill switch +
@@ -21,7 +23,8 @@
  *      survives leaving the privileged origin)
  *   4. when the feature is unavailable (no --allow-claude-system-access boot
  *      flag) the arm affordance predicate is false — no privileged UI at all
- *   5. the lexical privileged-origin check accepts https://claude.ai/code and
+ *   5. the lexical privileged-origin check has no compiled-in origin and, against
+ *      the dev-signed policy fixture, accepts its listed origins and
  *      rejects look-alikes (subdomain, http, wrong path)
  */
 
@@ -137,42 +140,64 @@ void BrowserPrivChromeSelfTest()
         return;
     }
 
-    // 7: lexical privileged-origin check — accept the canonical origin + a
-    // sub-path; reject http, a sibling host, a subdomain, and the wrong path.
-    if (!priv_chrome_test::UrlIsPrivileged("https://claude.ai/code"))
+    // 7: lexical privileged-origin check against the SIGNED policy (DP-22).
+    // There is no compiled-in origin: with no policy (none is loaded at boot
+    // self-test time) even the canonical URL is NOT privileged. Against the
+    // dev-signed fixture (verified via the firmware trust root) accept the
+    // listed origin + a sub-path; reject http, a subdomain, the wrong path,
+    // and the wrong port.
     {
-        fail(14);
-        return;
-    }
-    if (!priv_chrome_test::UrlIsPrivileged("https://claude.ai/code/session/abc"))
-    {
-        fail(15);
-        return;
-    }
-    if (priv_chrome_test::UrlIsPrivileged("http://claude.ai/code"))
-    {
-        fail(16);
-        return;
-    }
-    if (priv_chrome_test::UrlIsPrivileged("https://evil.claude.ai/code"))
-    {
-        fail(17);
-        return;
-    }
-    if (priv_chrome_test::UrlIsPrivileged("https://claude.ai/codex"))
-    {
-        fail(18);
-        return;
-    }
-    if (priv_chrome_test::UrlIsPrivileged("https://claude.ai/"))
-    {
-        fail(19);
-        return;
+        static duetos::web::priv::PrivOriginPolicy s_policy;
+        const duetos::web::priv::PrivOriginPolicy noPolicy{};
+        if (priv_chrome_test::UrlIsPrivileged(noPolicy, "https://claude.ai/code"))
+        {
+            fail(20);
+            return;
+        }
+        if (duetos::web::priv::PrivOriginPolicyParse(
+                duetos::web::priv::testvec::kPolicyFixtureValid, duetos::web::priv::testvec::kPolicyFixtureValidBytes,
+                duetos::web::priv::kPolicyMinVersion, &s_policy) != duetos::web::priv::PolicyStatus::Ok)
+        {
+            fail(21);
+            return;
+        }
+        if (!priv_chrome_test::UrlIsPrivileged(s_policy, "https://claude.ai/code"))
+        {
+            fail(14);
+            return;
+        }
+        if (!priv_chrome_test::UrlIsPrivileged(s_policy, "https://claude.ai/code/session/abc") ||
+            !priv_chrome_test::UrlIsPrivileged(s_policy, "https://tools.duetos.test:8443/console"))
+        {
+            fail(15);
+            return;
+        }
+        if (priv_chrome_test::UrlIsPrivileged(s_policy, "http://claude.ai/code"))
+        {
+            fail(16);
+            return;
+        }
+        if (priv_chrome_test::UrlIsPrivileged(s_policy, "https://evil.claude.ai/code"))
+        {
+            fail(17);
+            return;
+        }
+        if (priv_chrome_test::UrlIsPrivileged(s_policy, "https://claude.ai/codex"))
+        {
+            fail(18);
+            return;
+        }
+        if (priv_chrome_test::UrlIsPrivileged(s_policy, "https://claude.ai/") ||
+            priv_chrome_test::UrlIsPrivileged(s_policy, "https://tools.duetos.test/console"))
+        {
+            fail(19);
+            return;
+        }
     }
 
     arch::SerialWrite("[priv-chrome-selftest] PASS (arm-state machine, OnNavigation auto-disarm, live armed-chrome "
                       "predicate, Ctrl+Shift+Esc kill switch, affordance truth table incl. available=false=>off, "
-                      "privileged-origin lexical accept/reject)\n");
+                      "privileged-origin lexical accept/reject vs signed policy, no compiled-in origin)\n");
 }
 
 } // namespace duetos::apps::browser

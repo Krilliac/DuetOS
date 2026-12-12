@@ -52,6 +52,7 @@
 #include "web/paint.h"
 #include "web/png.h"
 #include "web/priv_binding.h"
+#include "web/priv_origin_policy.h"
 
 namespace duetos::apps::browser
 {
@@ -634,6 +635,11 @@ duetos::security::privilege::PrivTab g_priv{};
 // the JsDomContext, so the window.duetos.* host objects stay valid for the
 // context's lifetime. Re-initialised on every PrivArm.
 duetos::web::priv::PrivBind g_priv_bind{};
+// Index of the signed-policy origin entry the tab was armed for (DP-22), or
+// -1. Set by PrivArm; a navigation or landed page that matches a DIFFERENT
+// entry (even one also in the policy) auto-disarms, so one origin's caps
+// never carry over to another. Same lock discipline as g_priv.
+duetos::i32 g_priv_origin_idx = -1;
 // Reconfirm dialog gate: true while the modal "really arm?" prompt is up.
 // The dialog is chrome-drawn + chrome-handled (the page cannot suppress or
 // satisfy it).
@@ -3212,8 +3218,9 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     return true;
 }
 
-bool UrlIsPrivilegedOrigin(const char* url);
 bool PageIsPrivilegedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki);
+bool PageOnArmedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki);
+bool UrlOnArmedOriginLexical(const char* url);
 void PrivBindingTeardownCurrent();
 
 // Iteratively find the first <title> element in `doc` and extract its
@@ -3353,8 +3360,7 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
     {
         if (g_priv.IsArmed())
         {
-            if (PageIsPrivilegedOrigin(page_url, g_state.page_redirected, g_state.page_has_spki,
-                                       g_state.page_leaf_spki))
+            if (PageOnArmedOrigin(page_url, g_state.page_redirected, g_state.page_has_spki, g_state.page_leaf_spki))
             {
                 duetos::web::JsDomContextInstallPrivBinding(ctx, &g_priv_bind);
             }
@@ -3400,6 +3406,12 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w,
 
 void DoFetch(const char* url)
 {
+    // First browser use: latch the signed privileged-origin policy (DP-22)
+    // before any page can be matched against it. Reads FAT32, so it runs here
+    // on the fetch worker, never under CompositorLock. No-op once latched and
+    // while the --allow-claude-system-access boot flag is absent.
+    (void)duetos::web::priv::PrivOriginPolicyLoadOnce();
+
     // Snapshot the navigation's SameSite initiator (StartFetch wrote it
     // before this worker started; nothing rewrites it while we own
     // fetch_in_flight).
@@ -3539,7 +3551,7 @@ void DoFetch(const char* url)
     // redirect flag, and verified server-leaf SPKI pin (spec §13). Any
     // redirect, scheme/port downgrade, dot-segment path, or SPKI mismatch
     // auto-disarms before any script or page render runs.
-    if (g_priv.IsArmed() && !PageIsPrivilegedOrigin(effective_url, redirected, has_spki, leaf_spki))
+    if (g_priv.IsArmed() && !PageOnArmedOrigin(effective_url, redirected, has_spki, leaf_spki))
     {
         g_priv.OnNavigation(false);
         PrivBindingTeardownCurrent();
@@ -3855,77 +3867,92 @@ void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUr
 // that unspoofability is the whole point of the mode.
 // ---------------------------------------------------------------
 
-// Pure lexical leg of the privileged-origin predicate (scheme=="https",
-// port==443, host=="claude.ai", dot-segment-free "/code" path). Routes through
-// origin_predicate's `IsPrivilegedOriginWithPins` so path normalization rules
-// stay identical between chrome selftests and live enforcement.
-bool UrlIsPrivilegedOrigin(const char* url)
+// Parsed + host-folded view of a URL for the privileged-origin predicate. The
+// check's string pointers aim into this object's own buffers, so the view
+// must outlive every use of `check`.
+struct PrivUrlView
 {
-    const auto p = ParseUrl(url);
-    if (!p.ok || !p.scheme_https)
+    ParsedUrl url;
+    char lower_host[sizeof(ParsedUrl::host)];
+    priv::OriginCheck check;
+};
+
+// Build `out` from `url`. False (fail closed) for a non-https or unparseable
+// URL.
+bool BuildPrivUrlView(const char* url, bool redirected, const priv::SpkiPin* leaf, PrivUrlView* out)
+{
+    out->url = ParseUrl(url);
+    if (!out->url.ok || !out->url.scheme_https)
         return false;
-    char lower_host[256];
     u32 i = 0;
-    for (; p.host[i] != '\0' && i + 1 < sizeof(lower_host); ++i)
+    for (; out->url.host[i] != '\0' && i + 1 < sizeof(out->lower_host); ++i)
     {
-        char c = p.host[i];
+        char c = out->url.host[i];
         if (c >= 'A' && c <= 'Z')
             c = static_cast<char>(c - 'A' + 'a');
-        lower_host[i] = c;
+        out->lower_host[i] = c;
     }
-    lower_host[i] = '\0';
-    // Non-placeholder synthetic pin solely for the pure lexical helper; live
-    // arming and JS-binding installation ALWAYS call PageIsPrivilegedOrigin
-    // below against the real configured SPKI pin set.
-    priv::SpkiPin lexicalPin{};
-    for (u32 k = 0; k < 32u; ++k)
-        lexicalPin.sha256[k] = static_cast<u8>(0x31u + k);
-    priv::SpkiPinSet lexicalSet{};
-    lexicalSet.pins[0] = lexicalPin;
-    lexicalSet.count = 1u;
-    const priv::OriginCheck check{
+    out->lower_host[i] = '\0';
+    out->check = priv::OriginCheck{
         .scheme = "https",
-        .host = lower_host,
-        .path = p.path,
-        .reachedViaRedirect = false,
-        .leafPin = &lexicalPin,
-        .port = p.port,
+        .host = out->lower_host,
+        .path = out->url.path,
+        .reachedViaRedirect = redirected,
+        .leafPin = leaf,
+        .port = out->url.port,
     };
-    return priv::IsPrivilegedOriginWithPins(check, lexicalSet);
+    return true;
 }
 
-// Full §13 privileged-origin enforcement for live loaded pages: requires
-// scheme=="https", port==443, host=="claude.ai", dot-segment-free "/code" path,
-// NO redirect observed, AND verified leaf SPKI matching a configured non-placeholder
-// pin in `priv::IsPrivilegedOrigin`.
+// Lexical leg of the privileged-origin predicate against `policy`: https,
+// exact host/port, dot-segment-free path under a policy prefix. Returns the
+// matched entry index or -1. Decides whether a navigation target LEFT the
+// armed origin before it is fetched; arming and binding installation ALWAYS
+// use the full PageMatchPrivilegedOrigin below.
+duetos::i32 UrlPolicyIndexLexical(const duetos::web::priv::PrivOriginPolicy& policy, const char* url)
+{
+    PrivUrlView v;
+    if (!BuildPrivUrlView(url, false, nullptr, &v))
+        return -1;
+    return duetos::web::priv::PrivOriginPolicyMatch(policy, v.check, /*lexicalOnly=*/true, nullptr);
+}
+
+
+// Full section-13 enforcement for a live loaded page against the ACTIVE signed
+// policy (DP-22): https, exact host/port, prefix, NO redirect observed, AND
+// the verified leaf SPKI in that origin's pin set. Returns the matched policy
+// entry index (caps in *caps) or -1. No policy loaded => -1 (fail closed).
+duetos::i32 PageMatchPrivilegedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki,
+                                      duetos::u16* caps)
+{
+    PrivUrlView v;
+    if (!BuildPrivUrlView(url, redirected, has_spki ? &leaf_spki : nullptr, &v))
+        return -1;
+    return duetos::web::priv::PrivOriginPolicyMatch(duetos::web::priv::PrivOriginPolicyActive(), v.check,
+                                                    /*lexicalOnly=*/false, caps);
+}
+
 bool PageIsPrivilegedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki)
 {
-    const auto p = ParseUrl(url);
-    if (!p.ok || !p.scheme_https)
-        return false;
-    char lower_host[256];
-    u32 i = 0;
-    for (; p.host[i] != '\0' && i + 1 < sizeof(lower_host); ++i)
-    {
-        char c = p.host[i];
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-        lower_host[i] = c;
-    }
-    lower_host[i] = '\0';
-    const priv::OriginCheck check{
-        .scheme = "https",
-        .host = lower_host,
-        .path = p.path,
-        .reachedViaRedirect = redirected,
-        .leafPin = has_spki ? &leaf_spki : nullptr,
-        .port = p.port,
-    };
-    return priv::IsPrivilegedOrigin(check);
+    return PageMatchPrivilegedOrigin(url, redirected, has_spki, leaf_spki, nullptr) >= 0;
 }
 
-// The CURRENT live page's privileged-origin status (enforcing SPKI pin +
-// no-redirect + port 443 + dot-segment-free /code path).
+// Is the armed tab still on the SAME policy entry it was armed for? Full
+// predicate (pin + no redirect) for a landed page; lexical for a navigation
+// target that has not been fetched yet.
+bool PageOnArmedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki)
+{
+    return g_priv_origin_idx >= 0 &&
+           PageMatchPrivilegedOrigin(url, redirected, has_spki, leaf_spki, nullptr) == g_priv_origin_idx;
+}
+
+bool UrlOnArmedOriginLexical(const char* url)
+{
+    return g_priv_origin_idx >= 0 &&
+           UrlPolicyIndexLexical(duetos::web::priv::PrivOriginPolicyActive(), url) == g_priv_origin_idx;
+}
+
+// The CURRENT live page's privileged-origin status (full predicate).
 bool CurrentUrlIsPrivilegedOrigin()
 {
     return PageIsPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki, g_state.page_leaf_spki);
@@ -3973,13 +4000,22 @@ u32 PrivRibbonH()
 // so the reload IS the teardown; this stays a deliberate no-op hook.
 void PrivBindingTeardownCurrent() {}
 
-// Arm the live tab: bind the default capability scope and install the
-// page-side window.duetos.* binding on the live JS context. Gated by the
-// caller (the reconfirm-confirm path) on PrivArmAffordanceVisible().
+// Arm the live tab: bind the capability scope and install the page-side
+// window.duetos.* binding on the live JS context. Gated by the caller (the
+// reconfirm-confirm path) on PrivArmAffordanceVisible(). The scope is the
+// default arm set INTERSECTED with the matched signed-policy origin's caps
+// (DP-22); if the live page matches no policy origin the tab arms with an
+// EMPTY scope, so every window.duetos.* call fails closed at the broker.
 void PrivArm()
 {
+    duetos::u16 policyCaps = 0;
+    const duetos::i32 match = PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
+                                                        g_state.page_leaf_spki, &policyCaps);
+    duetos::security::privilege::CapSet scope = duetos::security::privilege::DefaultArmScope();
+    scope.bits = static_cast<duetos::u16>(scope.bits & ((match >= 0) ? policyCaps : 0u));
     ++g_priv_epoch;
-    g_priv.Arm(duetos::security::privilege::DefaultArmScope());
+    g_priv.Arm(scope);
+    g_priv_origin_idx = match;
     // Build the bind from the live arm-state tab + the persistent boot config
     // roots, then install window.duetos.* onto the page's JS global env. The
     // kernel cap gates (Task 8) re-check every call independently, so the
@@ -3987,6 +4023,11 @@ void PrivArm()
     g_priv_bind = duetos::web::priv::PrivBind{};
     g_priv_bind.tab = &g_priv;
     g_priv_bind.roots = duetos::security::privilege::PrivConfigCurrent().roots;
+    // Audit / chrome origin label: points into the latched active policy,
+    // which is immutable for the rest of the boot.
+    g_priv_bind.origin = (match >= 0)
+                             ? duetos::web::priv::PrivOriginPolicyActive().origins[static_cast<u32>(match)].label
+                             : "(no policy origin)";
     // Phase 2b: register the app-layer EXECUTORS so proc.spawn / net.fetch
     // actually run (validate -> audit -> execute). Child caps are derived from
     // the armed scope (child <= broker); fetch reuses this app's page-fetch
@@ -4007,13 +4048,17 @@ void PrivArm()
     }
     if (g_state.page_ctx != nullptr && duetos::web::JsDomContextInstallPrivBinding(g_state.page_ctx, &g_priv_bind))
     {
-        arch::SerialWrite("[priv] armed: https://claude.ai/code (window.duetos.* installed)\n");
+        arch::SerialWrite("[priv] armed: ");
+        arch::SerialWrite(g_priv_bind.origin);
+        arch::SerialWrite(" (window.duetos.* installed)\n");
     }
     else
     {
         // If no document is rendered yet, RenderPage auto-installs g_priv_bind
         // on the next load of the armed privileged origin.
-        arch::SerialWrite("[priv] armed: https://claude.ai/code (no live JS context — binding deferred)\n");
+        arch::SerialWrite("[priv] armed: ");
+        arch::SerialWrite(g_priv_bind.origin);
+        arch::SerialWrite(" (no live JS context - binding deferred)\n");
     }
 }
 
@@ -4590,7 +4635,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
 // either. `cy` is the top of the ribbon band (directly below the toolbar);
 // returns nothing (the band height is PrivRibbonH()).
 //
-// Ribbon: "[!] PRIVILEGED SYSTEM ACCESS ARMED — claude.ai/code   [Disarm]"
+// Ribbon: "[!] PRIVILEGED SYSTEM ACCESS ARMED - <policy origin label>   [Disarm]"
 // (ASCII "[!]" fallback for the ⚠). The "[Disarm]" hit-rect is the right end.
 Rect PrivDisarmBtnRect(u32 cx, u32 cy, u32 cw)
 {
@@ -4604,8 +4649,12 @@ void DrawPrivRibbon(u32 cx, u32 cy, u32 cw)
 {
     const auto pal = ActiveBrowserPalette();
     FramebufferFillRect(cx, cy, cw, kPrivRibbonH, pal.accent_danger);
-    FramebufferDrawString(cx + 10U, cy + kPrivRibbonH / 2U - 4U, "[!] PRIVILEGED SYSTEM ACCESS ARMED - claude.ai/code",
-                          0x00FFFFFFU, pal.accent_danger);
+    // Name the armed origin from the signed policy (DP-22), never a constant:
+    // the user must see WHICH origin holds privilege.
+    char ribbon[160];
+    StrCopyCap(ribbon, sizeof(ribbon), "[!] PRIVILEGED SYSTEM ACCESS ARMED - ");
+    StrAppend(ribbon, sizeof(ribbon), g_priv_bind.origin);
+    FramebufferDrawString(cx + 10U, cy + kPrivRibbonH / 2U - 4U, ribbon, 0x00FFFFFFU, pal.accent_danger);
     const Rect db = PrivDisarmBtnRect(cx, cy, cw);
     duetos::drivers::video::FramebufferFillRoundRect(db.x, db.y, db.w, db.h, tokens::kRadBtn, 0x00FFFFFFU);
     FramebufferDrawString(db.x + 8U, db.y + db.h / 2U - 4U, "Disarm", pal.accent_danger, 0x00FFFFFFU);
@@ -4643,7 +4692,7 @@ void DrawPrivConfirm(const Rect& content)
         duetos::drivers::video::FramebufferDrawRoundRect(d.x, d.y, d.w, d.h, tokens::kRadPanel, pal.border);
     FramebufferFillRect(d.x, d.y, d.w, 2U, pal.accent_danger); // danger top-accent
     FramebufferDrawString(d.x + 16U, d.y + 14U, "Arm privileged system access?", pal.ink, pal.panel);
-    FramebufferDrawString(d.x + 16U, d.y + 34U, "claude.ai/code will gain scoped fs/proc/kernel/net", pal.ink_mute,
+    FramebufferDrawString(d.x + 16U, d.y + 34U, "This origin will gain scoped fs/proc/kernel/net", pal.ink_mute,
                           pal.panel);
     FramebufferDrawString(d.x + 16U, d.y + 48U, "via kernel cap gates. Ctrl+Shift+Esc revokes instantly.", pal.ink_mute,
                           pal.panel);
@@ -5402,10 +5451,11 @@ void StartFetch(const char* url)
     // funnels through here (URL submit, link click, back/forward, reload,
     // history/bookmark load, tab select, start-page tile). If the target
     // leaves the privileged origin, privilege auto-disarms before the fetch
-    // — privilege NEVER survives leaving claude.ai/code. A reload onto the
+    // — privilege NEVER survives leaving the armed signed-policy origin (a
+    // different policy entry counts as leaving it). A reload onto the
     // SAME privileged origin keeps the tab armed (the broker re-checks the
     // live page on each call regardless).
-    const bool still_priv = UrlIsPrivilegedOrigin(url);
+    const bool still_priv = UrlOnArmedOriginLexical(url);
     if (g_priv.IsArmed() && !still_priv)
     {
         g_priv.OnNavigation(false);
@@ -6732,10 +6782,12 @@ bool AffordanceVisibleFor(bool available, bool armed, bool originPriv)
 {
     return PrivAffordanceVisibleFor(available, armed, originPriv);
 }
-// The lexical privileged-origin check (scheme/host/path leg of §13).
-bool UrlIsPrivileged(const char* url)
+// The lexical privileged-origin check (scheme/host/path leg of section 13)
+// against an explicit, already-verified policy (the self-test parses the
+// dev-signed fixture; there is no unsigned install path).
+bool UrlIsPrivileged(const duetos::web::priv::PrivOriginPolicy& policy, const char* url)
 {
-    return UrlIsPrivilegedOrigin(url);
+    return UrlPolicyIndexLexical(policy, url) >= 0;
 }
 } // namespace priv_chrome_test
 

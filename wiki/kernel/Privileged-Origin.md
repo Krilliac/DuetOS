@@ -13,8 +13,9 @@
 
 ## What it is
 
-Spec §13. An opt-in, off-by-default mode where the exact, TLS-pinned
-`https://claude.ai/code` origin can be **armed** for a scoped, audited,
+Spec §13. An opt-in, off-by-default mode where an exact, TLS-pinned origin
+listed in the signed origin policy (DP-22; the intended entry is
+`https://claude.ai/code`) can be **armed** for a scoped, audited,
 instantly-revocable system-access API exposed to page JS as `window.duetos.*`.
 
 The load-bearing invariant (spec §13.1): **arming skips the interactive prompt,
@@ -54,7 +55,8 @@ source of truth every client reads).
 
 | File | Responsibility |
 |------|----------------|
-| `kernel/apps/browser/privileged/origin_predicate.*` | Exact-origin + SPKI-pin + no-redirect predicate (Client-A auth). Pure. |
+| `kernel/apps/browser/privileged/origin_predicate.*` | Per-rule exact-origin + SPKI-pin + no-redirect predicate (Client-A auth). Pure; holds no origin of its own. |
+| `kernel/web/priv_origin_policy*` | The signed origin policy (DP-22): parse + firmware-trust-root verify + match, latched load from `/boot/duetos/privorig.pol`, per-origin caps. |
 | `kernel/security/privilege/scope.*` | `Cap` set + path canonicalisation + scoped-root containment + structural-invariant refusals. The **security keystone**. Pure. |
 | `kernel/security/privilege/arm_state.*` | Per-tab `PrivTab` arm machine (Disarmed/Armed + scope); per-navigation auto-disarm. Pure. |
 | `kernel/security/privilege/broker.*` | `ValidateRequest` — the pure yes/no validator (armed? cap in scope? contained? bounded?). Decides **without** executing. |
@@ -63,6 +65,106 @@ source of truth every client reads).
 | `kernel/web/priv_binding.*` | The `window.duetos.*` host-object tree; marshals each call → `ValidateRequest` → cap-gated fs syscall → audit. The JS bridge (engine stays JS-free). |
 | `kernel/web/js_dom.cpp` | `JsDomContextInstallPrivBinding` — installs the binding onto a live page's JS global env on arm. |
 | `kernel/apps/browser.cpp` | Armed crimson chrome, arm/disarm reconfirm, `Ctrl+Shift+Esc` kill switch, per-navigation lifetime. |
+
+## Signed origin policy (DP-22)
+
+Which origins may be armed, and which binding classes each may use, is **not
+compiled into the kernel**. It is a signed policy file loaded from
+`/boot/duetos/privorig.pol` on the system FAT32 volume (`Fat32Volume(0)`) and
+authenticated with the **firmware-package trust root** — the policy *is* a
+`DUETFWPK` firmware envelope with an `FWSG` RSA-PKCS1-v1.5 trailer, verified by
+`core::FwPackageParse` against `kFwTrustRoots`
+(`kernel/loader/firmware_package_trust.h`). No new crypto primitive, no new key
+format. Code: `kernel/web/priv_origin_policy.{h,cpp}` (pure parse + match),
+`priv_origin_policy_load.cpp` (latched load), `priv_origin_policy_selftest.cpp`.
+
+**When it loads.** Once per boot, on first browser use: `DoFetch` (the
+browser-fetch worker, never under `CompositorLock`) calls
+`PrivOriginPolicyLoadOnce()` before any page is fetched. While the
+`--allow-claude-system-access` flag is absent it returns `FeatureOff` without
+touching the disk or latching. Otherwise the first call latches the result for
+the rest of the boot (atomic CAS; a racing reader sees the empty policy).
+
+**Fail closed.** Any failure — missing file, read error, size outside
+`[min, 4096]`, bad envelope/digest, **no trailer**, bad signature or unknown key
+id, wrong type tag, unauthenticated bytes (a gap before the payload, a byte
+after the trailer, a non-zero `FWSG` reserved field), malformed table, version
+below the floor — leaves **no privileged origin**, logs one
+`KLOG_WARN [web/priv-policy] ... reason=<status>` line, and fires
+`KBP_PROBE_V(kSandboxDenialCap, 0xD92200ss)` (`ss` = `PolicyStatus`). The
+signature is required even when `DUETOS_FW_REQUIRE_SIGNATURE` is off.
+
+**Envelope.** `DUETFWPK` v1, `header_bytes = payload_offset = 160`,
+`family = 0`, `source_kind = 0`, `flags = 0`,
+`short_name = "duetos-priv-origins"` (the signed type tag), trailer `FWSG`
+v1 / SHA-256 / RSA-PKCS1-v1.5 / `sig_len` = trust-root modulus width /
+reserved `0`, and the file ends exactly at the end of the signature.
+
+**Payload** (little-endian; exact size `32 + count * 232`):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `DUETPOL1` |
+| 8 | 2 | format version (`1`) |
+| 10 | 2 | origin count (`1..4`) |
+| 12 | 4 | policy version (`>= 1`, monotonic) |
+| 16 | 16 | reserved, must be zero |
+| 32 + 232·i | 232 | origin entry *i* |
+
+Origin entry:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 64 | host — lowercase DNS name `[a-z0-9.-]`, NUL-padded (no bytes after the first NUL) |
+| 64 | 32 | path prefix — `/` + unreserved segments, no empty/`.`/`..` segment, no trailing `/` unless exactly `/` |
+| 96 | 2 | port (`!= 0`; scheme is always `https`) |
+| 98 | 2 | caps — bit0 `fs.read`, bit1 `fs.write`, bit2 `proc.spawn`, bit3 `kernel.read`, bit4 `net` (non-zero, no other bits) |
+| 100 | 1 | pin count (`1..4`) |
+| 101 | 3 | reserved, zero |
+| 104 | 128 | four SHA-256 server-leaf SPKI pins; used pins non-placeholder, unused slots zero |
+
+Duplicate (host, port, prefix) entries are rejected. Matching is first entry in
+file order wins; the origin predicate per entry is the unchanged
+`OriginMatchesRule` (exact host + port, segment-boundary prefix, dot/encoded
+escape refusal, no redirect, leaf SPKI in the entry's pin set).
+
+**Per-origin caps.** `PrivArm` arms the tab with
+`DefaultArmScope() ∩ entry.bindings`; the broker's existing `scope.Has(cap)` check
+then denies every other binding class. A page that matches no entry (the
+affordance gate makes this unreachable in practice) arms with an empty scope,
+so every call fails closed. The tab records the entry it armed for: a
+navigation target (lexical) or landed page (full predicate) that matches a
+*different* entry auto-disarms, so one origin's caps never carry over to
+another. The audit `origin` field and the armed ribbon show
+the matched entry's label (`https://host[:port]prefix`).
+
+**Rollback.** A correctly signed policy whose version is below the compiled-in
+floor `kPolicyMinVersion` is rejected. _GAP: there is no persistent
+highest-accepted-version counter, so an older signed policy at or above the
+floor is accepted after a reboot — revisit when a tamper-resistant monotonic
+store (TPM NV index / UEFI authenticated variable) exists; until then bump
+`kPolicyMinVersion` to revoke._
+
+**Producing a policy.** `tools/build/priv-origin-sign.py` builds the table and
+signs it through `tools/build/fw-sign.py`'s `sign()` (same key handling, same
+key ids; default key = the in-tree **dev** firmware key, which is public — a
+production policy must be signed with the production firmware key that
+replaces the dev trust root):
+
+```bash
+python3 tools/build/priv-origin-sign.py --version 1 --out privorig.pol \
+  --origin "claude.ai:443/code caps=all pin-cert=leaf.pem"
+# copy to /boot/duetos/privorig.pol on the system FAT32 volume
+```
+
+`--emit-test-fixture` regenerates `kernel/web/priv_origin_policy_test_vectors.h`
+(valid, wrong-key, unsigned, signed-bad-entry and wrong-type fixtures);
+`tools/test/test-priv-origin-policy-contract.py` fails if the header drifts from
+the tool, if any origin literal returns to the enforcement path, or if an
+unsigned pin setter reappears. Host test: `test_priv_origin_policy_dp22`. The
+image build ships **no** policy: no SPKI pin for any real origin is pinned in
+the tree, so a fresh image has no privileged origin until an operator installs
+a signed policy.
 
 ## The `window.duetos.*` surface
 
@@ -144,7 +246,7 @@ read, write, nor forge the trail. `args` records the path only — never payload
 
 All emit `[<name>] PASS` (or `FAIL check=N` + a `KBP_PROBE` fire):
 
-`[priv-origin-selftest]`, `[priv-path-selftest]` (24-check adversarial battery),
+`[priv-origin-selftest]`, `[priv-policy-selftest]` (dev-signed policy verify, tamper/truncate/unsigned/rollback/wrong-type, per-origin caps), `[priv-path-selftest]` (24-check adversarial battery),
 `[priv-arm-selftest]`, `[priv-audit-selftest]`, `[priv-broker-selftest]`,
 `[priv-config-selftest]`, `[priv-binding-selftest]` (brokered write invoke+audit,
 disarmed fail-closed, ISO-8601 shape, volume-absent no-op),
@@ -163,9 +265,11 @@ disarmed fail-closed, ISO-8601 shape, volume-absent no-op),
 - **Assistant `RemoteLlm` backend is inert** — the `net.fetch` transport seam is wired,
   but the off-device LLM path stays disabled until a secret-store for the API key lands;
   the live Assistant backend is the deterministic local heuristic (`assistant_heuristic.cpp`).
-- **SPKI pin + redirect detection** in the origin predicate use a build-constant
-  pin and a lexical origin check; tightening to live TLS-pin/redirect data awaits
-  the TLS layer exposing the leaf SPKI.
+- **SPKI pins** come only from the signed origin policy (none compiled in); whether the
+  live page reports a verified leaf SPKI and redirect history is up to the browser fetch
+  path (`page_has_spki` / `page_redirected`); no leaf SPKI => never privileged.
+- **No persistent anti-rollback counter** for the policy version (only the compiled-in
+  floor); see "Signed origin policy".
 - **`kernel.installHandler`** is specified (§13.6) but withheld from v1.
 
 See also: [In-Kernel Web Engine](Web-Engine.md) · [Subsystem Isolation](Subsystem-Isolation.md)
