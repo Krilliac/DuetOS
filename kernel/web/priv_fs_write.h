@@ -26,47 +26,50 @@
  * next write of that target promotes. A failure in step 4 still commits.
  *
  * Crash recovery (step 0, PrivFsRecover). A staging file VERIFIES when its
- * size, header and payload hash all check out. The FAT32 driver's write
- * orders (fat32_create.cpp, fat32_write.cpp) decide what a crash can leave:
- *   - CreateInDir writes the data clusters and FAT chain first and the
- *     directory entry (with the final size) last, in one sector: a crash
- *     mid-create leaves no entry (plus leaked clusters), never a visible
- *     partial file.
- *   - DeleteInDir retires the directory entry (0xE5) first and frees the
- *     chain after (truncate likewise stores the record before freeing): a
- *     crash mid-delete leaves either the intact file or no entry plus leaked
- *     clusters - never an entry over freed clusters that a later allocation
- *     could hand to another file.
- *   - Rename plants the new entry before retiring the old one: a crash in
- *     between leaves two entries owning one chain. Fat32RenameAtPath finishes
- *     such a rename when re-run (it retires the source without freeing).
- * The staging file is fully verified and flushed before the target is
- * touched, and is only removed after the new target verified. So:
+ * size, header and payload hash all check out. The FAT32 driver orders its
+ * writes DURABLY (flushes, not just issue order; fat32_write_internal.h I1 /
+ * I2, wiki/filesystem/FAT32.md "Crash consistency"), so on a disk with a
+ * volatile write cache a crash can leave only:
+ *   - create (steps 1 and 3): data + FAT marks -> flush -> directory record.
+ *     No record, or the complete record over durable clusters; never a
+ *     visible partial file.
+ *   - delete (steps 2 and 4): record 0xE5 -> flush -> FAT zeros -> flush ->
+ *     discard. The intact file, or no record plus leaked clusters; never a
+ *     record over freed clusters.
+ *   - rename (quarantine): plant the new record -> flush -> retire the old
+ *     one -> flush. The old name, both names over one chain (an exact twin:
+ *     the mount-time scan retires one, Fat32RenameAtPath finishes it when
+ *     re-run), or the new name; never neither.
+ * So the whole replace is: staging create (verify, flush) -> delete target
+ * -> create target (verify, flush) -> delete staging, and:
  *   - staging verifies, target missing or differs -> promote (steps 2-4);
  *     the target is the complete old file or absent, and rolling forward to
  *     the verified new bytes ends old-or-new.
  *   - staging verifies, target equals its payload -> remove staging (logged).
  *   - staging does not verify and shares its chain with a quarantine copy (a
  *     torn quarantine rename) -> finish the rename: the staging record is
- *     dropped without freeing the chain (logged).
+ *     dropped without freeing the chain (logged; Quarantined).
  *   - staging does not verify, target present -> the staging copy never got
- *     past step 1 (or is a torn step-4 delete after the target verified), so
- *     it is not a verified copy of anything: remove it (logged).
+ *     past step 1, so it is not a verified copy of anything: remove it
+ *     (logged).
  *   - staging does not verify, target missing -> never deleted: renamed to
  *     the first free `<target>` + kPrivFsQuarantineSuffix[0-9] (logged), so a
  *     human can inspect it and later writes are not blocked. With all ten
  *     slots taken recovery fails and the write reports RecoveryPending.
  * GAP: a crash between an entry retire and its chain free leaks those
- * clusters until a volume check reclaims them (no fsck pass yet) - revisit
- * when FAT32 gains a mount-time or offline lost-cluster scan.
+ * clusters until a volume check reclaims them (no lost-cluster scan yet;
+ * the mount-time scan only settles shared chains) - revisit when FAT32
+ * gains an fsck pass.
  *
  * Scope: target, staging and quarantine names are re-contained within
  * `roots` (FAT32 has no symlinks or hard links, so the canonical strings ARE
  * the objects touched), and a target whose basename carries the staging
  * suffix or the quarantine marker - compared case-insensitively, because FAT
  * lookup folds case - is refused, so a page cannot forge or overwrite
- * recovery copies through fs.write. Lookup matches long names only, never an
- * entry's 8.3 alias (`CFGTXT~1.~PW` does not resolve; host-tested).
+ * recovery copies through fs.write. The refused marker is `.~pw`, which
+ * also covers the copies' 8.3 aliases (`CFGTXT~1.~PW`): an alias resolves
+ * when the long name's LFN checksum fails. The entry a name resolves to is
+ * checked as well (host-tested).
  *
  * Thread affinity: any kernel task that does not already hold the volume's
  * FAT32 lock (a caller that does gets `Busy`). Allocates one KMalloc buffer of
@@ -110,7 +113,8 @@ enum class PrivFsRecoverStatus : duetos::u8
     Clean,        // no staging file (or a non-file staging name): nothing to do
     Promoted,     // a verified staging copy was committed to the target
     StaleRemoved, // a redundant or never-verified staging copy was removed
-    Quarantined,  // an unverifiable staging copy with no target was renamed aside
+    Quarantined,  // an unverifiable staging copy with no target was renamed aside (or a torn
+                  // quarantine rename was finished)
     NoVolume,
     Busy,
     BadPath, // reserved name, directory target, or names outside `roots`

@@ -32,6 +32,7 @@
 #include "drivers/storage/block.h"
 #include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_internal.h"
 #include "log/klog.h"
 
 #ifdef DUETOS_HOST_TEST
@@ -863,6 +864,10 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
                     // Fresh mount: fresh slot-generation base (no identity
                     // from an earlier mount in this slot can match).
                     Fat32SlotGenerationReset(&v, /*unmount=*/false);
+                    // Not cleanly unmounted: settle torn-rename twins and
+                    // freeze any other shared chain before first use (and
+                    // before the root snapshot is taken).
+                    internal_write::Fat32ReconcileSharedChains(v);
                     if (!WalkRootIntoSnapshot(v, v.root_cluster))
                     {
                         VZero(&v, sizeof(v));

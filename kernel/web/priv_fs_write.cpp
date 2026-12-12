@@ -1,6 +1,5 @@
 #include "web/priv_fs_write.h"
 
-#include "drivers/storage/block.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 
@@ -91,12 +90,25 @@ bool ContainsCI(const char* s, const char* needle)
     return false;
 }
 
-// A name this module reserves for its recovery copies (any case, anywhere in
-// the basename: `x.~pwtmp`, `x.~PwBad0`, `x.~pwtmp.y`).
+// The marker every recovery-copy name carries. It also covers their 8.3
+// aliases: GenerateUniqueSfn (fat32_create.cpp) takes the first three SFN-
+// legal characters after the last dot, so `cfg.txt.~pwtmp` / `.~pwbad0` get
+// the alias `CFGTXT~N.~PW`, and that alias resolves whenever the long name's
+// LFN run fails its checksum (fat32_dir.cpp falls back to the SFN).
+constexpr char kReservedMarker[] = ".~pw";
+static_assert(kPrivFsStagingSuffix[0] == '.' && kPrivFsStagingSuffix[1] == '~' && kPrivFsStagingSuffix[2] == 'p' &&
+                  kPrivFsStagingSuffix[3] == 'w',
+              "staging suffix must carry the reserved marker");
+static_assert(kPrivFsQuarantineSuffix[0] == '.' && kPrivFsQuarantineSuffix[1] == '~' &&
+                  kPrivFsQuarantineSuffix[2] == 'p' && kPrivFsQuarantineSuffix[3] == 'w',
+              "quarantine suffix must carry the reserved marker");
+
+// A name this module reserves for its recovery copies or their 8.3 aliases
+// (any case, anywhere in the basename: `x.~pwtmp`, `x.~PwBad0`,
+// `X~1.~PW`, `x.~pwtmp.y`).
 bool IsReservedName(const char* path)
 {
-    const char* b = Basename(path);
-    return ContainsCI(b, kPrivFsStagingSuffix) || ContainsCI(b, kPrivFsQuarantineSuffix);
+    return ContainsCI(Basename(path), kReservedMarker);
 }
 
 // `base` + `suffix` (+ one digit when digit >= 0) into out[kPathCap], then
@@ -191,7 +203,8 @@ bool CreateVerified(const fat::Volume* v, const char* path, const u8* buf, u64 l
             (void)fat::Fat32DeleteAtPath(v, path);
         return false;
     }
-    return duetos::drivers::storage::BlockDeviceFlush(v->block_handle) == 0;
+    // Fat32Sync: durable, or the device has no flush to offer (then success).
+    return fat::Fat32Sync(v);
 }
 
 enum class Stage : u8
@@ -357,13 +370,13 @@ PrivFsRecoverStatus RecoverLocked(const fat::Volume* v, const char* canon, const
     }
     else if (bool torn_ok = false; FinishTornQuarantine(v, canon, staging, roots, &torn_ok))
     {
-        out = torn_ok ? PrivFsRecoverStatus::StaleRemoved : PrivFsRecoverStatus::Failed;
+        out = torn_ok ? PrivFsRecoverStatus::Quarantined : PrivFsRecoverStatus::Failed;
     }
     else if (t == Node::File)
     {
-        // Unverified with a live target: it never got past step 1 (or is a
-        // torn step-4 delete after the target verified) - not a copy of
-        // anything the target lacks.
+        // Unverified with a live target: it never got past step 1 (a step-4
+        // delete is one durable record write, so it cannot leave a partial
+        // copy behind) - not a copy of anything the target lacks.
         KLOG_WARN_S(kLogSub, "unverified staging copy beside a live target removed", "path", staging);
         out = fat::Fat32DeleteAtPath(v, staging) ? PrivFsRecoverStatus::StaleRemoved : PrivFsRecoverStatus::Failed;
     }
@@ -378,16 +391,18 @@ PrivFsRecoverStatus RecoverLocked(const fat::Volume* v, const char* canon, const
 }
 
 // Check, under the volume lock, the target and form the staging name one
-// write or recovery works on. FAT lookup folds case, so the reserved-name test
-// is case-insensitive (`CFG.TXT.~PWTMP` names the real staging copy); lookup
-// matches long names only, never an entry's 8.3 alias (`CFGTXT~1.~PW` does not
-// resolve - see the host test), so no alias form can reach a recovery copy.
+// write or recovery works on. The requested basename was already refused if
+// reserved (callers check before locking; case-insensitive, aliases
+// included). Here the entry the name RESOLVES to is checked too: a record
+// whose long name carries the marker is a recovery copy whichever spelling
+// reached it.
 PrivFsWriteStatus ResolveNames(const fat::Volume* v, const char* canon, const sp::Roots& roots, char* staging)
 {
-    if (IsReservedName(canon))
-        return PrivFsWriteStatus::BadPath;
     fat::DirEntry e;
-    if (Probe(v, canon, &e) == Node::Dir)
+    const Node t = Probe(v, canon, &e);
+    if (t != Node::Absent && ContainsCI(e.name, kReservedMarker))
+        return PrivFsWriteStatus::BadPath;
+    if (t == Node::Dir)
         return PrivFsWriteStatus::NotFile;
     // The staging copy is a second write: it must satisfy the same scope as
     // the target (a single-file root does not cover it, and then the write
@@ -438,7 +453,8 @@ PrivFsWriteStatus PrivFsWriteReplace(const fat::Volume* v, const char* canon, co
     if (canon == nullptr || (data == nullptr && len != 0) || len > kPrivFsMaxPayloadBytes)
         return PrivFsWriteStatus::Failed;
     // Recovery copies are this module's alone: fs.write may not forge a
-    // staging file or overwrite a quarantined one (case-insensitively).
+    // staging file or overwrite a quarantined one (case-insensitively, 8.3
+    // aliases included).
     if (IsReservedName(canon))
         return PrivFsWriteStatus::BadPath;
 

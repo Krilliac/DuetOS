@@ -17,6 +17,7 @@
 #include "fs/exfat_rust/include/exfat_rust.h"
 #include "fs/object_generation.h"
 #include "log/klog.h"
+
 #include "sched/sched.h"
 #include "util/unicode.h"
 
@@ -43,6 +44,26 @@ inline constexpr u32 kMaxChainClusters = 65536;
 
 constinit Volume g_volumes[kMaxVolumes] = {};
 constinit bool g_volume_used[kMaxVolumes] = {};
+// Block handles (mod 32) already WARNed for having no flush; under ExfatGuard.
+constinit u32 g_no_flush_warned = 0;
+
+// A flush that ordered the writes before it: durable (0), or the device has
+// no flush at all (kBlockFlushUnsupported; e.g. virtio-blk without F_FLUSH),
+// in which case there is no barrier to wait for - proceed in issue order and
+// WARN once per device. Only a real error (< 0) is a failure.
+bool FlushOk(const Volume& v)
+{
+    const i32 rc = drivers::storage::BlockDeviceFlush(v.block_handle);
+    if (rc == 0)
+        return true;
+    if (rc != drivers::storage::kBlockFlushUnsupported)
+        return false;
+    const u32 bit = 1u << (v.block_handle % 32u);
+    if ((g_no_flush_warned & bit) == 0)
+        KLOG_WARN("fs/exfat", "no flush support; crash ordering not guaranteed on this volume");
+    g_no_flush_warned |= bit;
+    return true;
+}
 constinit ExfatUpcaseTable g_upcase_tables[kMaxVolumes] = {};
 // Per-slot mount epoch (ExfatVolumeEpoch); written under ExfatGuard, read
 // lock-free.
@@ -1102,15 +1123,22 @@ bool FreeChain(const Volume& v, const BitmapInfo& bm, u32 first)
 
 // Grow a FAT cluster chain by `add` clusters, appending to `last` (or
 // starting a fresh chain when last == 0). Newly allocated clusters
-// are zeroed. On any mid-operation failure (full disk, ZeroCluster, or
-// FAT write), rolls back every cluster allocated in this call and
-// restores FAT[last] = EOC when `last != 0`, leaving zero leaked
-// clusters or mutated FAT entries.
+// are zeroed. On any mid-operation failure (full disk, ZeroCluster, FAT
+// write or flush), rolls back every cluster allocated in this call, leaving
+// zero leaked clusters and `last` still EOC.
+//
+// Durable order: the new run is built detached (bitmap bits, FAT links,
+// zeroed contents), flushed, and only then linked from `last`; the call
+// ends with a flush either way. So the caller's publishing write (stream
+// extension size / first cluster, or a new dirent set) and the link from a
+// published chain both follow a flush covering the new clusters' bitmap
+// bits and FAT marks: a write cache can never persist a reference to a
+// cluster the bitmap still calls free (a later allocation would hand it to
+// another file).
 bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 add, u32* out_first, u32* out_last,
                u32* out_first_added = nullptr)
 {
-    u32 chain_first = first;
-    u32 prev = last;
+    u32 prev = 0;
     u32 first_added = 0;
 
     auto rollback = [&](u32 unlinked)
@@ -1121,11 +1149,7 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
             (void)SetBitmapBit(v, bm, unlinked, false);
         }
         if (first_added != 0)
-        {
-            if (last != 0)
-                (void)WriteFatEntry(v, last, kExfatEoc);
             (void)FreeChain(v, bm, first_added);
-        }
     };
 
     for (u32 i = 0; i < add; ++i)
@@ -1141,11 +1165,7 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
             rollback(c);
             return false;
         }
-        if (prev == 0)
-        {
-            chain_first = c;
-        }
-        else if (!WriteFatEntry(v, prev, c))
+        if (prev != 0 && !WriteFatEntry(v, prev, c))
         {
             rollback(c);
             return false;
@@ -1154,8 +1174,26 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
             first_added = c;
         prev = c;
     }
-    *out_first = chain_first;
-    *out_last = prev;
+    if (first_added != 0)
+    {
+        if (!FlushOk(v))
+        {
+            rollback(0);
+            return false;
+        }
+        if (last != 0)
+        {
+            if (!WriteFatEntry(v, last, first_added))
+            {
+                (void)WriteFatEntry(v, last, kExfatEoc);
+                rollback(0);
+                return false;
+            }
+            (void)drivers::storage::BlockDeviceFlush(v.block_handle);
+        }
+    }
+    *out_first = (last == 0 && first_added != 0) ? first_added : first;
+    *out_last = (prev != 0) ? prev : last;
     if (out_first_added != nullptr)
         *out_first_added = first_added;
     return true;
@@ -1686,8 +1724,10 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
             const u64 new_dir_size = (static_cast<u64>(cur.clusters_visited) + grow64) * cb;
             if (!PatchStreamSize(v, dir->parent_loc, dir->spec.first_cluster, new_dir_size))
             {
-                (void)WriteFatEntry(v, link_tail, kExfatEoc);
-                (void)FreeChain(v, bm, first_new);
+                // The link was durable (GrowChain): cut it durably before
+                // the new clusters become free again; else leak them.
+                if (WriteFatEntry(v, link_tail, kExfatEoc) && FlushOk(v))
+                    (void)FreeChain(v, bm, first_new);
                 return false;
             }
             dir->spec.data_length = new_dir_size;
@@ -1841,7 +1881,10 @@ i64 CreateFileInDir(Volume* v, DirTarget* parent, const char* name, const void* 
         }
     }
 
-    if (!PlantDirentSet(*v, slot_addrs, total_slots, units, name_units, kAttrArchive, first_cluster, len))
+    // The payload is durable before the dirent set publishes it (the
+    // clusters' bitmap bits and FAT marks already are: GrowChain flushed).
+    if ((len > 0 && !FlushOk(*v)) ||
+        !PlantDirentSet(*v, slot_addrs, total_slots, units, name_units, kAttrArchive, first_cluster, len))
     {
         if (first_cluster >= 2u)
             (void)FreeChain(*v, bm, first_cluster);
@@ -1920,13 +1963,18 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
     DirEntry tmp{};
     tmp.first_cluster = first;
     tmp.size_bytes = new_size;
-    if (!PatchStreamSize(*v, loc, first, new_size))
+    // A materialized chain must be durable before the stream entry drops
+    // NoFatChain (GrowChain already flushed when it added clusters).
+    const bool chain_durable = !materialized || first_added != 0 || FlushOk(*v);
+    if (!chain_durable || !PatchStreamSize(*v, loc, first, new_size))
     {
         if (first_added >= 2u)
         {
-            if (last != 0)
-                (void)WriteFatEntry(*v, last, kExfatEoc);
-            (void)FreeChain(*v, bm, first_added);
+            // The link from `last` was durable (GrowChain): cut it durably
+            // before the added clusters become free again; else leak them.
+            const bool cut = last == 0 || (WriteFatEntry(*v, last, kExfatEoc) && FlushOk(*v));
+            if (cut)
+                (void)FreeChain(*v, bm, first_added);
         }
         if (materialized)
             ClearFatRange(*v, loc.first_cluster, materialized_clusters);
@@ -2006,13 +2054,14 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             }
             first = nf;
         }
-        if (!PatchStreamSize(*v, loc, first, new_size))
+        const bool chain_durable = !materialized || first_added != 0 || FlushOk(*v);
+        if (!chain_durable || !PatchStreamSize(*v, loc, first, new_size))
         {
             if (first_added >= 2u)
             {
-                if (last != 0)
-                    (void)WriteFatEntry(*v, last, kExfatEoc);
-                (void)FreeChain(*v, bm, first_added);
+                const bool cut = last == 0 || (WriteFatEntry(*v, last, kExfatEoc) && FlushOk(*v));
+                if (cut)
+                    (void)FreeChain(*v, bm, first_added);
             }
             if (materialized)
                 ClearFatRange(*v, loc.first_cluster, materialized_clusters);
@@ -2047,13 +2096,15 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         return static_cast<i64>(new_size);
     }
 
-    // Shrink. Walk to the last cluster the new size still needs, commit the
-    // stream extension (new size / first cluster) FIRST, then mark that
-    // cluster EOC and free everything after it. new_size == 0 releases the
-    // whole chain and clears first_cluster. Record-first means a crash or a
-    // failed write in between can only leak clusters; freeing first would
-    // leave the stream entry over freed clusters that a later allocation
-    // hands to another file (cross-linking, which is not recoverable).
+    // Shrink, in durable order (a write cache may persist any subset of the
+    // writes between two flushes): (F if the chain was just materialized) ->
+    // W stream extension (new size / first cluster) -> F -> W FAT[last kept]
+    // = EOC -> F -> free the tail (FAT + bitmap) -> F. new_size == 0 has no
+    // cut. Each flush orders a release behind the removal of the last
+    // reference to the released clusters, so a crash anywhere leaves the old
+    // file, the new file, or the new file plus leaked clusters - never a
+    // stream entry over (or a size past) clusters the bitmap calls free,
+    // which a later allocation hands to another file (a cross-link).
     const u64 keep_clusters = (new_size == 0) ? 0ULL : (((new_size - 1ULL) / cb) + 1ULL);
     if (keep_clusters > kMaxChainClusters)
     {
@@ -2081,7 +2132,10 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         }
         last_kept = cluster;
     }
-    if (!PatchStreamSize(*v, loc, new_first, new_size))
+    // A materialized chain becomes the file's only chain description once
+    // the stream entry drops NoFatChain: it must be durable first.
+    const bool flushed_chain = !materialized || FlushOk(*v);
+    if (!flushed_chain || !PatchStreamSize(*v, loc, new_first, new_size))
     {
         // Nothing released yet; a materialized chain is unreferenced again
         // (the stream still says NoFatChain), so drop it as before.
@@ -2091,7 +2145,12 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             RefreshRootSnapshot(*v);
         return -1;
     }
-    if (keep_clusters == 0)
+    // From here on a failed flush only leaks: stop before any release.
+    if (!FlushOk(*v))
+    {
+        KLOG_WARN("fs/exfat", "truncate: flush failed after the size update; tail clusters leaked");
+    }
+    else if (keep_clusters == 0)
     {
         if (loc.first_cluster >= 2u)
             (void)FreeChain(*v, bm, loc.first_cluster); // failure = leak only
@@ -2099,9 +2158,14 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
     else
     {
         u32 tail = 0;
-        if (ReadFatEntry(*v, last_kept, &tail) && WriteFatEntry(*v, last_kept, kExfatEoc) && tail < kExfatBadCluster &&
-            IsValidCluster(*v, tail))
-            (void)FreeChain(*v, bm, tail); // failure = leak only
+        if (ReadFatEntry(*v, last_kept, &tail) && tail < kExfatBadCluster && IsValidCluster(*v, tail) &&
+            WriteFatEntry(*v, last_kept, kExfatEoc))
+        {
+            if (FlushOk(*v))
+                (void)FreeChain(*v, bm, tail); // failure = leak only
+            else
+                KLOG_WARN("fs/exfat", "truncate: flush failed after the chain cut; tail clusters leaked");
+        }
     }
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     if (parent_is_root)

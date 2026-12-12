@@ -101,6 +101,32 @@ buffer (`g_write_scratch`) serialised by `g_exfat_mutex` /
 `g_fat32_mutex` / `Fat32Guard` — since exFAT reads are now reachable
 from concurrent VFS callers.
 
+### Crash ordering
+
+Writes follow the same durable invariants as FAT32 (see
+[FAT32 crash consistency](FAT32.md#crash-consistency-durable-ordering)),
+with the allocation bitmap as the authority for "free":
+
+- **Grow** (`GrowChain`): the new run is built detached (bitmap bits, FAT
+  links, zeroed clusters), flushed, and only then linked from the tail of a
+  published chain; the call ends with a flush, so the caller's publishing
+  write (Stream-Extension size / first cluster, or a new dirent set) always
+  follows a flush covering the new clusters. Create also flushes the payload
+  before planting the dirent set; a just-materialized `NoFatChain` chain is
+  flushed before the Stream Extension drops the flag.
+- **Shrink** (`TruncateLoc`): (flush if materialized) -> W Stream Extension
+  -> flush -> W FAT[last kept] = EOC -> flush -> free the tail (FAT + bitmap)
+  -> flush. A failed flush stops before any release (the tail leaks, WARN).
+- A device with no flush support (`kBlockFlushUnsupported`) proceeds in
+  issue order with one WARN per device.
+
+Host-tested with a volatile write-cache model (`test_exfat_multisector`
+`TestShrinkSurvivesVolatileCache`). GAP: a Stream-Extension patch whose File
+and Stream entries straddle a sector can persist one of the two; our reader
+takes size and first cluster from the Stream entry alone (no SetChecksum
+check), so it sees the old or the new record, but a foreign checker would
+flag the SetChecksum until the set is rewritten.
+
 ## Directory Entry Shape
 
 ```

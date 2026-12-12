@@ -15,11 +15,26 @@
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
+#include "fs/fat32_write_internal.h"
+// RED build only: HEAD block.h predates kBlockFlushUnsupported. Qualified lookup
+// prefers block.h's direct declaration, so this is inert once it exists.
+#ifndef DUETOS_FLUSH_RESULT_FALLBACK_DEFINED
+#define DUETOS_FLUSH_RESULT_FALLBACK_DEFINED
+namespace duetos::drivers::storage
+{
+namespace flush_result_fallback
+{
+inline constexpr i32 kBlockFlushUnsupported = 1;
+} // namespace flush_result_fallback
+using namespace flush_result_fallback;
+} // namespace duetos::drivers::storage
+#endif
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/privilege/scope.h"
 #include "web/priv_fs_write.h"
+#include "volatile_cache_model.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,6 +42,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,6 +74,26 @@ struct UndoSector
 };
 std::vector<UndoSector> g_undo;
 int g_warn_logs = 0;
+
+// Volatile write-cache model (volatile_cache_model.h): while g_cache.on,
+// writes land in the cache, reads see the newest cached version, a flush
+// commits. Discard (only when g_discard_supported) is a write of 0xDD
+// filler, cached like any write. g_fail_write_lba fails every write to one
+// sector (an I/O error, not a power cut). g_flush_calls counts flushes.
+vcm::Cache g_cache;
+bool g_discard_supported = false;
+duetos::u64 g_fail_write_lba = ~duetos::u64{0};
+duetos::u64 g_flush_calls = 0;
+// Device without flush support: BlockDeviceFlush reports kBlockFlushUnsupported.
+bool g_flush_unsupported = false;
+int g_no_flush_warns = 0;
+
+void ApplyDurable(duetos::u64 lba, const duetos::u8* src)
+{
+    duetos::u8* sector = &g_disk[static_cast<std::size_t>(lba) * kSectorBytes];
+    g_undo.push_back(UndoSector{lba, std::vector<duetos::u8>(sector, sector + kSectorBytes)});
+    std::memcpy(sector, src, kSectorBytes);
+}
 
 std::size_t Checkpoint()
 {
@@ -101,6 +138,11 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
         return -1;
     std::memcpy(buf, &g_disk[static_cast<std::size_t>(lba) * kSectorBytes],
                 static_cast<std::size_t>(count) * kSectorBytes);
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (const u8* cached = g_cache.Newest(lba + i))
+            std::memcpy(static_cast<u8*>(buf) + static_cast<std::size_t>(i) * kSectorBytes, cached, kSectorBytes);
+    }
     return 0;
 }
 i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
@@ -109,28 +151,49 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         return -1;
     if (g_write_budget == 0)
         return -1;
+    if (g_fail_write_lba >= lba && g_fail_write_lba - lba < count)
+        return -1;
     if (g_write_budget > 0)
         --g_write_budget;
     ++g_write_calls;
     for (u32 i = 0; i < count; ++i)
     {
-        u8* sector = &g_disk[static_cast<std::size_t>(lba + i) * kSectorBytes];
-        g_undo.push_back(UndoSector{lba + i, std::vector<u8>(sector, sector + kSectorBytes)});
+        const u8* src = static_cast<const u8*>(buf) + static_cast<std::size_t>(i) * kSectorBytes;
+        if (g_cache.on)
+            g_cache.Write(lba + i, src);
+        else
+            ApplyDurable(lba + i, src);
     }
-    std::memcpy(&g_disk[static_cast<std::size_t>(lba) * kSectorBytes], buf,
-                static_cast<std::size_t>(count) * kSectorBytes);
     return 0;
 }
 i32 BlockDeviceFlush(u32 handle)
 {
-    return (handle == 0u && g_write_budget != 0) ? 0 : -1;
+    if (handle != 0u || g_write_budget == 0)
+        return -1;
+    if (g_flush_unsupported)
+        return ::duetos::drivers::storage::kBlockFlushUnsupported;
+    ++g_flush_calls;
+    for (const auto& [lba, versions] : g_cache.dirty)
+        ApplyDurable(lba, versions.back().bytes.data());
+    g_cache.Clear();
+    return 0;
 }
 bool BlockDeviceSupportsDiscard(u32)
 {
-    return false;
+    return g_discard_supported;
 }
-i32 BlockDeviceDiscard(u32, u64, u32)
+i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count)
 {
+    if (handle != 0u || lba > g_sectors || count > g_sectors - lba || g_write_budget == 0)
+        return -1;
+    std::vector<u8> filler(kSectorBytes, 0xDD);
+    for (u32 i = 0; i < count; ++i)
+    {
+        if (g_cache.on)
+            g_cache.Write(lba + i, filler.data());
+        else
+            ApplyDurable(lba + i, filler.data());
+    }
     return 0;
 }
 } // namespace duetos::drivers::storage
@@ -149,7 +212,11 @@ void KFree(void* ptr)
 
 namespace duetos::core
 {
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void Log(LogLevel level, const char*, const char* msg, const char*, u32)
+{
+    if (level == LogLevel::Warn && msg != nullptr && std::strstr(msg, "no flush support") != nullptr)
+        ++g_no_flush_warns;
+}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel level, const char*, const char*, const char*, const char*, const char*, u32)
 {
@@ -182,6 +249,8 @@ const Volume* Mount()
     g_sectors = kFormatSectors;
     g_disk.assign(static_cast<std::size_t>(kFormatSectors) * kSectorBytes, 0u);
     g_undo.clear();
+    g_cache.on = false;
+    g_cache.Clear();
     EXPECT_TRUE(Fat32Format(0u, kFormatSectors));
     u32 idx = 99u;
     EXPECT_TRUE(Fat32Probe(0u, &idx));
@@ -709,6 +778,693 @@ void TestHeldVolumeLockReportsBusy()
     EXPECT_EQ(ReadAll(v, kTarget), std::string("after"));
 }
 
+// ---------------------------------------------------------------------------
+// w2f2: durable ordering under a volatile write cache (volatile_cache_model.h)
+// ---------------------------------------------------------------------------
+
+u32 Le32At(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
+}
+
+u32 Le16At(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8);
+}
+
+// O2: an independent check of the DURABLE image (no driver code). Every
+// record's chain is allocated end to end, no cluster has two owners (the
+// root chain counts as an owner), and a file's size fits its chain. Leaked
+// clusters (allocated, unowned) are allowed.
+bool FsckImage(std::string* why)
+{
+    const u8* d = g_disk.data();
+    const u32 bps = Le16At(d + 11);
+    const u32 spc = d[13];
+    const u32 reserved = Le16At(d + 14);
+    const u32 nfats = d[16];
+    const u32 total = Le32At(d + 32);
+    const u32 fatsz = Le32At(d + 36);
+    const u32 root = Le32At(d + 44);
+    const u64 data_start = reserved + static_cast<u64>(nfats) * fatsz;
+    if (bps != kSectorBytes || spc == 0 || total <= data_start)
+    {
+        *why = "fsck: bad BPB";
+        return false;
+    }
+    const u32 nclusters = static_cast<u32>((total - data_start) / spc) + 2u;
+    const u64 cluster_bytes = static_cast<u64>(bps) * spc;
+    auto fat = [&](u32 c) -> u32
+    { return Le32At(d + static_cast<std::size_t>(reserved) * bps + c * 4u) & 0x0FFFFFFFu; };
+    std::vector<u32> owner(nclusters, 0u);
+    u32 next_id = 1;
+    auto claim = [&](u32 first, const char* name, u64* count_out) -> bool
+    {
+        const u32 id = next_id++;
+        u64 count = 0;
+        for (u32 c = first; c >= 2u && c < 0x0FFFFFF8u; c = fat(c))
+        {
+            if (c >= nclusters || count > nclusters)
+            {
+                *why = std::string("fsck: chain out of range or cyclic: ") + name;
+                return false;
+            }
+            if (fat(c) == 0u)
+            {
+                *why = std::string("fsck: record over a FREE cluster: ") + name;
+                return false;
+            }
+            if (owner[c] != 0u)
+            {
+                *why = std::string("fsck: cluster owned twice: ") + name;
+                return false;
+            }
+            owner[c] = id;
+            ++count;
+        }
+        *count_out = count;
+        return true;
+    };
+    u64 root_count = 0;
+    if (!claim(root, "<root>", &root_count))
+        return false;
+    std::vector<u32> dirs{root};
+    while (!dirs.empty())
+    {
+        const u32 dir = dirs.back();
+        dirs.pop_back();
+        bool end = false;
+        for (u32 c = dir; !end && c >= 2u && c < 0x0FFFFFF8u && c < nclusters; c = fat(c))
+        {
+            const std::size_t base = static_cast<std::size_t>(data_start + static_cast<u64>(c - 2u) * spc) * bps;
+            for (u32 off = 0; off + 32u <= cluster_bytes; off += 32u)
+            {
+                const u8* e = d + base + off;
+                if (e[0] == 0x00)
+                {
+                    end = true;
+                    break;
+                }
+                if (e[0] == 0xE5 || e[11] == 0x0F || (e[11] & 0x08) != 0 || e[0] == '.')
+                    continue;
+                char name[12];
+                std::memcpy(name, e, 11);
+                name[11] = 0;
+                const u32 first = Le16At(e + 26) | (Le16At(e + 20) << 16);
+                const u32 size = Le32At(e + 28);
+                const bool is_dir = (e[11] & 0x10) != 0;
+                if (first < 2u)
+                {
+                    if (!is_dir && size != 0)
+                    {
+                        *why = std::string("fsck: size without a chain: ") + name;
+                        return false;
+                    }
+                    continue;
+                }
+                u64 n = 0;
+                if (!claim(first, name, &n))
+                    return false;
+                if (is_dir)
+                    dirs.push_back(first);
+                else if (size > n * cluster_bytes)
+                {
+                    *why = std::string("fsck: size past the end of the chain: ") + name;
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Power cut with no driver writes landing, and nothing mounted afterwards.
+void PowerOff()
+{
+    g_write_budget = 0;
+    (void)Fat32Shutdown();
+    g_write_budget = -1;
+    g_cache.on = false;
+    g_cache.Clear();
+}
+
+const std::string kOtherBytes = Pattern(1500, 'K');
+
+struct CrashOp
+{
+    const char* label;
+    std::function<void(const Volume*)> setup;               // fresh volume, before the base checkpoint
+    std::function<void(const Volume*)> op;                  // the operation the power cut tears
+    std::function<bool(const Volume*, std::string*)> state; // O1: allowed post-remount states (exact bytes)
+    std::vector<const char*> names;                         // removed after the second writer (O3)
+    bool discard = true;                                    // device advertises discard
+};
+
+// One crash outcome, already applied to the durable image: remount (the
+// probe runs the shared-chain scan when the volume is dirty), O1, O2, then a
+// second writer allocates and the torn files are removed; the second
+// writer's file must survive and O2 must still hold (O3).
+bool CheckCrashState(const CrashOp& c, std::string* why)
+{
+    u32 idx = 99u;
+    if (!Fat32Probe(0u, &idx))
+    {
+        *why = "remount failed";
+        return false;
+    }
+    const Volume* v = Fat32Volume(idx);
+    bool ok = c.state(v, why) && FsckImage(why);
+    if (ok)
+    {
+        if (Fat32CreateAtPath(v, kOther, kOtherBytes.data(), kOtherBytes.size()) !=
+            static_cast<i64>(kOtherBytes.size()))
+        {
+            *why = "O3: second writer could not create its file";
+            ok = false;
+        }
+        for (const char* name : c.names)
+        {
+            if (ok && Exists(v, name))
+                (void)Fat32DeleteAtPath(v, name);
+        }
+        if (ok)
+        {
+            PowerOff();
+            idx = 99u;
+            v = Fat32Probe(0u, &idx) ? Fat32Volume(idx) : nullptr;
+            if (v == nullptr || ReadAll(v, kOther) != kOtherBytes)
+            {
+                *why = "O3: second writer's file corrupted after the torn files were removed";
+                ok = false;
+            }
+            else if (!FsckImage(why))
+            {
+                *why = "O3: " + *why;
+                ok = false;
+            }
+        }
+    }
+    PowerOff();
+    return ok;
+}
+
+// Cut the power after every write `op` issues; at each cut try the cache
+// outcomes vcm::Enumerate picks. Returns the number of bad outcomes.
+u32 RunCrashMatrix(const CrashOp& c)
+{
+    const bool discard_was = g_discard_supported;
+    g_discard_supported = c.discard; // exercise the discard leg of every release too
+    const Volume* v = Mount();
+    c.setup(v);
+    (void)Fat32Shutdown(); // clean: FAT[1] says cleanly unmounted
+    const std::size_t base = Checkpoint();
+
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    g_cache.Clear();
+    g_cache.on = true;
+    const u64 total = WithBudget(-1, [&] { c.op(v); });
+    PowerOff();
+
+    u32 bad = 0;
+    u64 states = 0;
+    std::map<std::string, u32> reasons;
+    for (u64 n = 0; n <= total; ++n)
+    {
+        Rewind(base);
+        idx = 99u;
+        EXPECT_TRUE(Fat32Probe(0u, &idx));
+        v = Fat32Volume(idx);
+        g_cache.Clear();
+        g_cache.on = true;
+        (void)WithBudget(static_cast<long>(n), [&] { c.op(v); });
+        g_cache.on = false;
+        const vcm::Cache crash = g_cache;
+        PowerOff();
+        const std::size_t cp = Checkpoint();
+        states += vcm::Enumerate(crash, 0xC0FFEEu + static_cast<u32>(n),
+                                 [&](const vcm::Choice& ch)
+                                 {
+                                     Rewind(cp);
+                                     vcm::Apply(crash, ch, ApplyDurable);
+                                     std::string why;
+                                     if (CheckCrashState(c, &why))
+                                         return;
+                                     ++reasons[why];
+                                     if (bad++ < 3)
+                                         std::fprintf(stderr, "[%s] power cut after write %llu, cache {%s}: %s\n",
+                                                      c.label, static_cast<unsigned long long>(n),
+                                                      vcm::Describe(crash, ch).c_str(), why.c_str());
+                                 });
+        Rewind(cp);
+    }
+    Rewind(base);
+    g_discard_supported = discard_was;
+    std::fprintf(stderr, "volatile crash matrix [%s]: %llu writes, %llu states, %u bad\n", c.label,
+                 static_cast<unsigned long long>(total), static_cast<unsigned long long>(states), bad);
+    for (const auto& [why, count] : reasons)
+        std::fprintf(stderr, "    %u x %s\n", count, why.c_str());
+    return bad;
+}
+
+bool Expect(const Volume* v, const char* path, const std::string& want, std::string* why)
+{
+    const std::string got = ReadAll(v, path);
+    if (got == want)
+        return true;
+    *why = std::string("O1: ") + path + (got == "<absent>" ? " lost" : " holds unexpected bytes");
+    return false;
+}
+
+const std::string kVictimBytes = Pattern(1500, 'a'); // 3 clusters
+constexpr const char kVictim[] = "/data/victim.bin";
+
+void CreateVictim(const Volume* v)
+{
+    EXPECT_EQ(Fat32CreateAtPath(v, kVictim, kVictimBytes.data(), kVictimBytes.size()),
+              static_cast<i64>(kVictimBytes.size()));
+}
+
+// Finding 1 (delete), truncate-to-0 and shrink: I2.
+void TestVolatileCrashReleases()
+{
+    // Without discard the torn delete's data still reads back, so the
+    // record-over-freed-clusters state is caught by O2 / O3, not O1.
+    EXPECT_EQ(RunCrashMatrix(CrashOp{"delete-no-discard",
+                                     CreateVictim,
+                                     [](const Volume* v) { (void)Fat32DeleteAtPath(v, kVictim); },
+                                     [](const Volume* v, std::string* why)
+                                     { return !Exists(v, kVictim) || Expect(v, kVictim, kVictimBytes, why); },
+                                     {kVictim},
+                                     /*discard=*/false}),
+              0u);
+    EXPECT_EQ(RunCrashMatrix(CrashOp{"delete",
+                                     CreateVictim,
+                                     [](const Volume* v) { (void)Fat32DeleteAtPath(v, kVictim); },
+                                     [](const Volume* v, std::string* why)
+                                     { return !Exists(v, kVictim) || Expect(v, kVictim, kVictimBytes, why); },
+                                     {kVictim}}),
+              0u);
+    EXPECT_EQ(RunCrashMatrix(CrashOp{"truncate-to-0",
+                                     CreateVictim,
+                                     [](const Volume* v) { (void)Fat32TruncateAtPath(v, kVictim, 0); },
+                                     [](const Volume* v, std::string* why)
+                                     { return ReadAll(v, kVictim).empty() || Expect(v, kVictim, kVictimBytes, why); },
+                                     {kVictim}}),
+              0u);
+    EXPECT_EQ(RunCrashMatrix(CrashOp{"shrink-to-700",
+                                     CreateVictim,
+                                     [](const Volume* v) { (void)Fat32TruncateAtPath(v, kVictim, 700); },
+                                     [](const Volume* v, std::string* why) {
+                                         return ReadAll(v, kVictim) == kVictimBytes.substr(0, 700) ||
+                                                Expect(v, kVictim, kVictimBytes, why);
+                                     },
+                                     {kVictim}}),
+              0u);
+}
+
+// The create rule (I1): create and append publish only durable clusters.
+void TestVolatileCrashPublishes()
+{
+    EXPECT_EQ(RunCrashMatrix(CrashOp{"create",
+                                     [](const Volume*) {},
+                                     [](const Volume* v)
+                                     { (void)Fat32CreateAtPath(v, kVictim, kVictimBytes.data(), kVictimBytes.size()); },
+                                     [](const Volume* v, std::string* why)
+                                     { return !Exists(v, kVictim) || Expect(v, kVictim, kVictimBytes, why); },
+                                     {kVictim}}),
+              0u);
+    const std::string head = kVictimBytes.substr(0, 700);
+    const std::string tail = Pattern(1500, 't');
+    EXPECT_EQ(RunCrashMatrix(CrashOp{
+                  "append",
+                  [&](const Volume* v) { EXPECT_EQ(Fat32CreateAtPath(v, kVictim, head.data(), head.size()), 700); },
+                  [&](const Volume* v) { (void)Fat32AppendAtPath(v, kVictim, tail.data(), tail.size()); },
+                  [&](const Volume* v, std::string* why)
+                  { return ReadAll(v, kVictim) == head || Expect(v, kVictim, head + tail, why); },
+                  {kVictim}}),
+              0u);
+}
+
+// Rename (sequence 5) and rename-over (sequence 6): never neither name.
+void TestVolatileCrashRenames()
+{
+    constexpr const char kSrc[] = "/data/src.bin";
+    constexpr const char kDstOtherDir[] = "/data2/dst.bin";
+    constexpr const char kDstSameDir[] = "/data/dst.bin";
+    const std::string old_dst = Pattern(1000, 'd');
+    auto setup = [&](const Volume* v, bool with_dst, const char* dst)
+    {
+        EXPECT_TRUE(Fat32MkdirAtPath(v, "/data2"));
+        EXPECT_EQ(Fat32CreateAtPath(v, kSrc, kVictimBytes.data(), kVictimBytes.size()),
+                  static_cast<i64>(kVictimBytes.size()));
+        if (with_dst)
+            EXPECT_EQ(Fat32CreateAtPath(v, dst, old_dst.data(), old_dst.size()), static_cast<i64>(old_dst.size()));
+    };
+    auto one_of = [&](const Volume* v, const char* dst, bool dst_may_hold_old, std::string* why)
+    {
+        const std::string s = ReadAll(v, kSrc);
+        const std::string d = ReadAll(v, dst);
+        if (s == kVictimBytes && (d == "<absent>" || (dst_may_hold_old && d == old_dst)))
+            return true;
+        if (s == "<absent>" && d == kVictimBytes)
+            return true;
+        if (s == "<absent>" && d == "<absent>")
+            *why = "O1: rename lost the file (neither name)";
+        else if (s == kVictimBytes && d == kVictimBytes)
+            *why = "O1: both names survive the remount (twin not settled)";
+        else
+            *why = "O1: rename left unexpected bytes";
+        return false;
+    };
+    for (const char* dst : {kDstOtherDir, kDstSameDir})
+    {
+        EXPECT_EQ(RunCrashMatrix(CrashOp{dst == kDstOtherDir ? "rename-across-dirs" : "rename-same-dir",
+                                         [&](const Volume* v) { setup(v, false, dst); },
+                                         [&](const Volume* v) { (void)Fat32RenameAtPath(v, kSrc, dst); },
+                                         [&](const Volume* v, std::string* why) { return one_of(v, dst, false, why); },
+                                         {kSrc, dst}}),
+                  0u);
+    }
+    EXPECT_EQ(
+        RunCrashMatrix(CrashOp{"rename-overwrite",
+                               [&](const Volume* v) { setup(v, true, kDstOtherDir); },
+                               [&](const Volume* v) { (void)Fat32RenameAtPathOverwrite(v, kSrc, kDstOtherDir); },
+                               [&](const Volume* v, std::string* why) { return one_of(v, kDstOtherDir, true, why); },
+                               {kSrc, kDstOtherDir}}),
+        0u);
+}
+
+// The privileged replace end to end (A.9): after any power cut and the next
+// recovery, the target holds the old or the new bytes and no staging copy.
+void TestVolatileCrashPrivilegedReplace()
+{
+    const std::string old_bytes = Pattern(1500, 'o');
+    const std::string new_bytes = Pattern(1300, 'n');
+    EXPECT_EQ(RunCrashMatrix(CrashOp{"privileged-replace",
+                                     [&](const Volume* v) {
+                                         EXPECT_TRUE(Write(v, kTarget, DataRoot(), old_bytes) == PrivFsWriteStatus::Ok);
+                                     },
+                                     [&](const Volume* v) { (void)Write(v, kTarget, DataRoot(), new_bytes); },
+                                     [&](const Volume* v, std::string* why)
+                                     {
+                                         if (PrivFsRecover(v, kTarget, DataRoot()) == PrivFsRecoverStatus::Failed)
+                                         {
+                                             *why = "O1: recovery failed";
+                                             return false;
+                                         }
+                                         if (Exists(v, kStaging))
+                                         {
+                                             *why = "O1: staging copy left after recovery";
+                                             return false;
+                                         }
+                                         return ReadAll(v, kTarget) == old_bytes || Expect(v, kTarget, new_bytes, why);
+                                     },
+                                     {kTarget, "/data/cfg.txt.~pwbad0"}}),
+              0u);
+}
+
+// Finding 2: a delete whose directory write FAILS on a file that is still
+// referenced must leave no tracking state behind. Before the fix the orphan
+// row was created (and the slot generation bumped) before the write; when the
+// holder went away the reaper freed the chain of a record that was still
+// live, and a remount handed those clusters to the next file.
+std::atomic<u64> g_held_pos{0};
+std::atomic<u64> g_held_gen{0};
+
+bool HeldIdentity(u64 pos, u64 gen)
+{
+    return pos != 0 && pos == g_held_pos.load() && gen == g_held_gen.load();
+}
+
+void TestFailedDeleteOfReferencedFileTouchesNothing()
+{
+    static const bool registered = Fat32RegisterIdentityProbe(&HeldIdentity);
+    EXPECT_TRUE(registered);
+    const Volume* v = Mount();
+    CreateVictim(v);
+    DirEntry before{};
+    EXPECT_TRUE(Fat32LookupPath(v, kVictim, &before));
+    g_held_pos = before.slot_pos;
+    g_held_gen = before.slot_gen;
+    g_fail_write_lba = before.slot_pos / kSectorBytes;
+    EXPECT_FALSE(Fat32DeleteAtPath(v, kVictim));
+    g_fail_write_lba = ~u64{0};
+    g_held_pos = 0;
+    g_held_gen = 0;
+    Fat32ReapUnreferenced(v);
+    DirEntry after{};
+    EXPECT_TRUE(Fat32LookupPath(v, kVictim, &after));
+    EXPECT_EQ(after.slot_gen, before.slot_gen);
+    (void)Fat32Shutdown();
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    EXPECT_EQ(Fat32CreateAtPath(v, kOther, kOtherBytes.data(), kOtherBytes.size()),
+              static_cast<i64>(kOtherBytes.size()));
+    EXPECT_EQ(ReadAll(v, kVictim), kVictimBytes);
+    EXPECT_EQ(ReadAll(v, kOther), kOtherBytes);
+    std::string why;
+    const bool fsck_ok = FsckImage(&why);
+    if (!fsck_ok)
+        std::fprintf(stderr, "failed delete of a referenced file: %s\n", why.c_str());
+    EXPECT_TRUE(fsck_ok);
+}
+
+// Byte offset of `path`'s SFN record in the image (slot_pos is absolute).
+u64 SlotPosOf(const Volume* v, const char* path)
+{
+    DirEntry e{};
+    return Fat32LookupPath(v, path, &e) ? e.slot_pos : 0;
+}
+
+// Set / clear the FAT[1] clean-shutdown bit (bit 27) in both FAT copies of
+// the durable image (nothing mounted).
+void SetCleanBit(bool clean)
+{
+    u8* d = g_disk.data();
+    const u32 reserved = Le16At(d + 14);
+    const u32 nfats = d[16];
+    const u32 fatsz = Le32At(d + 36);
+    for (u32 copy = 0; copy < nfats; ++copy)
+    {
+        u8* p = d + (static_cast<std::size_t>(reserved) + static_cast<std::size_t>(copy) * fatsz) * kSectorBytes + 4;
+        u32 e = Le32At(p);
+        e = clean ? (e | 0x08000000u) : (e & ~0x08000000u);
+        for (u32 i = 0; i < 4; ++i)
+            p[i] = static_cast<u8>(e >> (8u * i));
+    }
+}
+
+bool CleanBitSet()
+{
+    const u8* d = g_disk.data();
+    return (Le32At(d + static_cast<std::size_t>(Le16At(d + 14)) * kSectorBytes + 4) & 0x08000000u) != 0;
+}
+
+// Make /data/b.bin's record name /data/a.bin's chain with `size` bytes (and
+// a's attributes), as a torn rename (size == a's) or a cross-link (size
+// differs) would. Returns a's bytes.
+std::string CraftSharedPair(const Volume** v, u32 b_size, bool dirty)
+{
+    *v = Mount();
+    const std::string a_bytes = kVictimBytes;
+    EXPECT_EQ(Fat32CreateAtPath(*v, "/data/a.bin", a_bytes.data(), a_bytes.size()), static_cast<i64>(a_bytes.size()));
+    EXPECT_EQ(Fat32CreateAtPath(*v, "/data/b.bin", "b", 1), 1);
+    const u64 a_pos = SlotPosOf(*v, "/data/a.bin");
+    const u64 b_pos = SlotPosOf(*v, "/data/b.bin");
+    EXPECT_TRUE(a_pos != 0 && b_pos != 0);
+    (void)Fat32Shutdown();
+    EXPECT_TRUE(CleanBitSet());
+    const u8* a = &g_disk[static_cast<std::size_t>(a_pos)];
+    u8* b = &g_disk[static_cast<std::size_t>(b_pos)];
+    b[11] = a[11];
+    std::memcpy(b + 20, a + 20, 2);
+    std::memcpy(b + 26, a + 26, 2);
+    for (u32 i = 0; i < 4; ++i)
+        b[28 + i] = static_cast<u8>(b_size >> (8u * i));
+    SetCleanBit(!dirty);
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    *v = Fat32Volume(idx);
+    return a_bytes;
+}
+
+void TestTwinsAndSharedChains()
+{
+    std::string why;
+    // (a) An exact twin pair on a volume that was not cleanly unmounted (a
+    // torn rename): the mount retires one record without freeing; the other
+    // keeps the file, and deleting it later frees the chain exactly once.
+    {
+        const Volume* v = nullptr;
+        const std::string bytes = CraftSharedPair(&v, static_cast<u32>(kVictimBytes.size()), /*dirty=*/true);
+        const bool has_a = Exists(v, "/data/a.bin");
+        const bool has_b = Exists(v, "/data/b.bin");
+        EXPECT_TRUE(has_a != has_b);
+        const char* survivor = has_a ? "/data/a.bin" : "/data/b.bin";
+        EXPECT_EQ(ReadAll(v, survivor), bytes);
+        EXPECT_TRUE(FsckImage(&why));
+        EXPECT_TRUE(Fat32DeleteAtPath(v, has_a ? "/data/b.bin" : "/data/a.bin") == false);
+        EXPECT_TRUE(Fat32DeleteAtPath(v, survivor));
+        EXPECT_EQ(Fat32CreateAtPath(v, kOther, kOtherBytes.data(), kOtherBytes.size()),
+                  static_cast<i64>(kOtherBytes.size()));
+        EXPECT_EQ(ReadAll(v, kOther), kOtherBytes);
+        EXPECT_TRUE(FsckImage(&why));
+    }
+    // (b) A mismatched pair (sizes differ) is a cross-link, not a twin: the
+    // mount keeps both records, the chain is frozen (no truncate, no append,
+    // no rename completion, never freed), and the volume stays dirty.
+    {
+        const Volume* v = nullptr;
+        const std::string bytes = CraftSharedPair(&v, 100u, /*dirty=*/true);
+        EXPECT_EQ(ReadAll(v, "/data/a.bin"), bytes);
+        EXPECT_EQ(ReadAll(v, "/data/b.bin"), bytes.substr(0, 100));
+        EXPECT_TRUE(Fat32TruncateAtPath(v, "/data/a.bin", 10) < 0);
+        EXPECT_TRUE(Fat32AppendAtPath(v, "/data/b.bin", "x", 1) < 0);
+        EXPECT_FALSE(Fat32RenameAtPath(v, "/data/a.bin", "/data/b.bin"));
+        EXPECT_FALSE(Fat32RenameAtPathOverwrite(v, "/data/a.bin", "/data/b.bin"));
+        EXPECT_TRUE(Exists(v, "/data/a.bin"));
+        EXPECT_TRUE(Fat32DeleteAtPath(v, "/data/b.bin"));
+        EXPECT_EQ(Fat32CreateAtPath(v, kOther, kOtherBytes.data(), kOtherBytes.size()),
+                  static_cast<i64>(kOtherBytes.size()));
+        EXPECT_EQ(ReadAll(v, "/data/a.bin"), bytes);
+        EXPECT_EQ(ReadAll(v, kOther), kOtherBytes);
+        const bool fsck_ok = FsckImage(&why);
+        if (!fsck_ok)
+            std::fprintf(stderr, "mismatched pair: %s\n", why.c_str());
+        EXPECT_TRUE(fsck_ok);
+        (void)Fat32Shutdown();
+        EXPECT_FALSE(CleanBitSet());
+    }
+    // (c) Finding 3 without the scan (clean volume): a rename onto a record
+    // that shares the source's chain but differs is refused, not "finished".
+    {
+        const Volume* v = nullptr;
+        const std::string bytes = CraftSharedPair(&v, 100u, /*dirty=*/false);
+        EXPECT_FALSE(Fat32RenameAtPath(v, "/data/a.bin", "/data/b.bin"));
+        EXPECT_EQ(ReadAll(v, "/data/a.bin"), bytes);
+        EXPECT_EQ(ReadAll(v, "/data/b.bin"), bytes.substr(0, 100));
+    }
+}
+
+// A device with no flush (virtio-blk without F_FLUSH): every operation still
+// works in issue order, frees are NOT inhibited (a deleted file's clusters are
+// reused), and the "no flush support" WARN fires once per mount.
+void TestNoFlushDeviceProceeds()
+{
+    const Volume* v = Mount();
+    (void)Fat32Shutdown();
+    g_flush_unsupported = true;
+    g_no_flush_warns = 0;
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    CreateVictim(v);
+    EXPECT_EQ(Fat32AppendAtPath(v, kVictim, "tail", 4), 4);
+    EXPECT_EQ(Fat32TruncateAtPath(v, kVictim, 700), 700);
+    EXPECT_TRUE(Fat32RenameAtPath(v, kVictim, "/data/moved.bin"));
+    EXPECT_EQ(ReadAll(v, "/data/moved.bin"), kVictimBytes.substr(0, 700));
+    EXPECT_TRUE(Write(v, kTarget, DataRoot(), "via fs.write") == PrivFsWriteStatus::Ok);
+    EXPECT_EQ(ReadAll(v, kTarget), std::string("via fs.write"));
+    DirEntry moved{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/data/moved.bin", &moved));
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "/data/moved.bin"));
+    EXPECT_EQ(g_no_flush_warns, 1);
+    (void)Fat32Shutdown();
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    // The rover restarts at cluster 2 on mount: a freed chain is handed out again.
+    EXPECT_EQ(Fat32CreateAtPath(v, "/data/again.bin", kOtherBytes.data(), kOtherBytes.size()),
+              static_cast<i64>(kOtherBytes.size()));
+    DirEntry again{};
+    EXPECT_TRUE(Fat32LookupPath(v, "/data/again.bin", &again));
+    EXPECT_EQ(again.first_cluster, moved.first_cluster);
+    EXPECT_EQ(g_no_flush_warns, 2); // once per mount
+    EXPECT_TRUE(Fat32SyncStatus(v) == Fat32SyncResult::NoBarrier);
+    EXPECT_TRUE(Fat32Sync(v));
+    g_flush_unsupported = false;
+    EXPECT_TRUE(Fat32SyncStatus(v) == Fat32SyncResult::Durable);
+    EXPECT_TRUE(Fat32SyncStatus(nullptr) == Fat32SyncResult::Failed);
+    std::string why;
+    EXPECT_TRUE(FsckImage(&why));
+}
+
+// The staging copy's 8.3 alias resolves once its LFN run fails the checksum
+// (fat32_dir.cpp falls back to the SFN): fs.write must refuse that name too.
+void TestStagingAliasRefused()
+{
+    const Volume* v = Mount();
+    PlantVerifiedStaging(v, "pending");
+    const u64 pos = SlotPosOf(v, kStaging);
+    EXPECT_TRUE(pos >= 32u);
+    (void)Fat32Shutdown();
+    u8* lfn = &g_disk[static_cast<std::size_t>(pos - 32u)];
+    EXPECT_EQ(lfn[11], 0x0F);
+    lfn[13] = static_cast<u8>(lfn[13] ^ 0xFFu);
+    u32 idx = 99u;
+    EXPECT_TRUE(Fat32Probe(0u, &idx));
+    v = Fat32Volume(idx);
+    constexpr const char kAlias[] = "/data/CFGTXT~1.~PW";
+    std::vector<u8> expect(duetos::web::priv::kPrivFsStagingHeaderBytes + 7);
+    EXPECT_TRUE(duetos::web::priv::PrivFsEncodeStagingHeader("pending", 7, expect.data()));
+    std::memcpy(expect.data() + duetos::web::priv::kPrivFsStagingHeaderBytes, "pending", 7);
+    const std::string staged(expect.begin(), expect.end());
+    EXPECT_EQ(ReadAll(v, kAlias), staged);
+    EXPECT_TRUE(Write(v, kAlias, DataRoot(), "alias") == PrivFsWriteStatus::BadPath);
+    EXPECT_TRUE(PrivFsRecover(v, kAlias, DataRoot()) == PrivFsRecoverStatus::BadPath);
+    EXPECT_EQ(ReadAll(v, kAlias), staged);
+}
+
+// Flushes issued per operation as implemented (reported, and pinned loosely
+// so a lost barrier shows up): no discard, then discard.
+void TestFlushCountsPerOp()
+{
+    for (bool discard : {false, true})
+    {
+        g_discard_supported = discard;
+        const Volume* v = Mount();
+        (void)Fat32Shutdown();
+        u32 idx = 99u;
+        EXPECT_TRUE(Fat32Probe(0u, &idx));
+        v = Fat32Volume(idx);
+        auto count = [&](const char* label, auto fn)
+        {
+            const u64 before = g_flush_calls;
+            fn();
+            const u64 n = g_flush_calls - before;
+            std::fprintf(stderr, "flushes (discard=%d) %-18s %llu\n", discard, label,
+                         static_cast<unsigned long long>(n));
+            return n;
+        };
+        count("first mutation", [&] { EXPECT_TRUE(Fat32MkdirAtPath(v, "/m")); });
+        const u64 create = count("create 3 clusters", [&] { CreateVictim(v); });
+        const u64 append = count("append 3 clusters",
+                                 [&] { EXPECT_EQ(Fat32AppendAtPath(v, kVictim, kVictimBytes.data(), 1500), 1500); });
+        const u64 shrink = count("shrink", [&] { EXPECT_EQ(Fat32TruncateAtPath(v, kVictim, 700), 700); });
+        const u64 trunc0 = count("truncate to 0", [&] { EXPECT_EQ(Fat32TruncateAtPath(v, kVictim, 0), 0); });
+        EXPECT_EQ(Fat32AppendAtPath(v, kVictim, kVictimBytes.data(), 1500), 1500);
+        const u64 ren = count("rename across dirs", [&] { EXPECT_TRUE(Fat32RenameAtPath(v, kVictim, "/m/v.bin")); });
+        const u64 del = count("delete", [&] { EXPECT_TRUE(Fat32DeleteAtPath(v, "/m/v.bin")); });
+        const u64 replace = count("privileged replace",
+                                  [&]
+                                  {
+                                      EXPECT_TRUE(Write(v, kTarget, DataRoot(), kVictimBytes) == PrivFsWriteStatus::Ok);
+                                      EXPECT_TRUE(Write(v, kTarget, DataRoot(), kOtherBytes) == PrivFsWriteStatus::Ok);
+                                  });
+        EXPECT_TRUE(create >= 1u);
+        EXPECT_TRUE(append >= 1u);
+        EXPECT_TRUE(shrink >= 3u);
+        EXPECT_TRUE(trunc0 >= 2u);
+        EXPECT_TRUE(ren >= 2u);
+        EXPECT_TRUE(del >= (discard ? 3u : 2u));
+        EXPECT_TRUE(replace >= 4u);
+    }
+    g_discard_supported = false;
+}
+
 void TestStagingPathShape()
 {
     char out[64];
@@ -742,6 +1498,15 @@ int main()
     TestCrashAtEveryWrite(/*target_exists=*/false);
     TestHeldVolumeLockReportsBusy();
     TestDiskFullKeepsOldContents();
+    TestStagingAliasRefused();
+    TestNoFlushDeviceProceeds();
+    TestTwinsAndSharedChains();
+    TestFailedDeleteOfReferencedFileTouchesNothing();
+    TestFlushCountsPerOp();
+    TestVolatileCrashReleases();
+    TestVolatileCrashPublishes();
+    TestVolatileCrashRenames();
+    TestVolatileCrashPrivilegedReplace();
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("web_priv_fs_write_w2f");
 }

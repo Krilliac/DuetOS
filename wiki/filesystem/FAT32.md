@@ -103,9 +103,10 @@ sticks), use the explicit opt-in read-only helpers:
   failure leaves the verified staging file for recovery. Session persistence
   uses `SESSION.TMP` this way and promotes it back to `SESSION.CFG` on boot.
   FAT32 still has no journal or atomic rename-over-existing primitive, so a
-  sudden power loss may leave both names. The final name remains authoritative
-  when both exist (the delete-old boundary was not crossed); staging is used
-  only when the final name is absent.
+  sudden power loss may leave both names (each operation is crash-ordered, see
+  [Crash consistency](#crash-consistency-durable-ordering)). The final name
+  remains authoritative when both exist (the delete-old boundary was not
+  crossed); staging is used only when the final name is absent.
 - **No FAT16 / FAT12 fallback.** FAT32 only.
 - **exFAT lives in [`kernel/fs/exfat.{h,cpp}`](../../kernel/fs/exfat.h)**
   as a sibling backend — probe + root-directory walk are wired
@@ -121,22 +122,82 @@ sticks), use the explicit opt-in read-only helpers:
 `Fat32Sync(volume)` routes `BlockDeviceFlush` through to the
 underlying NVMe/AHCI/virtio-blk backend so a successful return
 means metadata is on non-volatile media, not just in the
-controller's volatile write cache. `Fat32DeleteAtPath` and
-`Fat32TruncateAtPath` call this internally on success, so a
-power-cut after a successful unlink can no longer leave the
-volume in a "FAT updated but dir-entry deletion lost" half-state.
+controller's volatile write cache. A device that reports no flush
+support (`kBlockFlushUnsupported`, e.g. virtio-blk without
+`VIRTIO_BLK_F_FLUSH`) counts as success there: it has nothing more to
+commit.
 
 `Fat32Trim(volume)` walks the FAT, coalesces contiguous runs of
 free clusters, and hands each run to `BlockDeviceDiscard`. The
 underlying backend turns this into an NVMe DSM Deallocate / AHCI
 DATA SET MANAGEMENT TRIM / virtio-blk DISCARD command, depending
 on which device is mounted. Drives the `fstrim <volume-index>`
-shell command.
+shell command. Every release of a published chain also discards its
+runs (after a flush, below); rollback frees of never-published clusters
+do not, and `Fat32Trim` recovers those hints.
 
-`FreeClusterChain` coalesces just-freed clusters into the
-longest contiguous run and discards each before returning, so
-even an automatic `unlink` issues the trim hint on SSDs without
-the caller having to know.
+## Crash consistency (durable ordering)
+
+A write cache may persist ANY subset of the writes issued between two
+flushes, in any order, so issue order alone proves nothing. The driver
+enforces two invariants with flushes (`Fat32Barrier`,
+`fat32_write_internal.h`):
+
+- **I1 publish** - a write that makes clusters reachable (a record's first
+  cluster or size, a FAT link from a published chain) is issued only after a
+  flush covering those clusters' FAT marks and contents.
+- **I2 release** - a write that makes clusters allocatable (FAT entry -> 0,
+  discard) is issued only after a flush covering the removal of the last
+  reference to them.
+
+W = write, F = flush:
+
+| Operation | Order | A crash leaves |
+|---|---|---|
+| Create | data + FAT marks -> F -> record | nothing (+ leak) or the whole file |
+| Append / extend | (first cluster: F -> record) ; each link from the tail: F (skipped when tail and new cluster share a FAT sector) -> link ; F -> size | old or new file |
+| Delete | W record 0xE5 -> F -> FAT zeros -> F -> discard | intact file, or gone + leak |
+| Truncate to 0 | W record (first 0, size 0) -> F -> zeros -> F -> discard | old, or empty + leak |
+| Shrink | W size -> F -> W FAT[last kept] = EOC -> F -> zeros -> F -> discard | old, new, or new + leak |
+| Rename | W plant dst -> F (skipped when both records share a sector) -> W src 0xE5 -> F | src, both (twin), or dst |
+| Rename over | delete dst (above) -> rename | as above, never neither |
+| Mkdir / dir growth | zeroed cluster + EOC -> F -> record / link | |
+
+Measured flushes per operation (host test `TestFlushCountsPerOp`, no discard
+/ discard): create 1, append 1, shrink 3/4, truncate-to-0 2/3, rename 2,
+delete 2/3, the volume's first mutation of a mount +1, a privileged
+`fs.write` replace about 7.
+
+`Fat32ReleaseChain` is the only path that returns a published chain to the
+pool; `FreeClusterChain` is only the rollback free for clusters an operation
+allocated and never published. A failed flush WARNs and latches the volume's
+**frees-inhibited** flag until the next mount: every later release leaks
+(WARN) instead of freeing, so an unordered write can never alias two files.
+A device with no flush support has no barrier at all: operations proceed in
+issue order with one WARN per mount ("no flush support; crash ordering not
+guaranteed") and frees are not inhibited.
+
+**Dirty flag and mount-time scan.** Before its first metadata write each
+mount clears the FAT[1] clean-shutdown bit (bit 27, both FAT copies) and
+flushes; a clean unmount sets it again unless the mount found shared chains
+or inhibited frees. `Fat32Probe` on a writable volume whose bit is clear runs
+`Fat32ReconcileSharedChains`: an iterative tree walk (depth 32) hashes every
+record's first cluster into a 128 KiB bitset, and a second pass (only when
+something repeated) groups the exact matches. Exactly two regular-file
+records with equal first cluster, size and attributes are a torn rename:
+the second-encountered record is retired without freeing, then a flush.
+Anything else (3+ owners, mismatched size or attributes, a directory, table
+overflow, a walk failure) drops nothing: the chain goes into the volume's
+shared table (32 rows; overflow inhibits frees) and is never freed,
+truncated or appended, and the mount WARNs "needs fsck" and fires the
+(reused) `kStorageDeviceGone` probe. A rename whose source and destination
+share a chain but differ is refused. Whether Windows / Linux honour the
+clean bit is unverified; only our own remount relies on it.
+
+GAPs: cross-links in the middle of a chain need a per-cluster bitmap (the
+scan compares first clusters only); leaked clusters stay allocated until an
+fsck pass exists; the scan is O(tree) after every unclean shutdown; a twin
+retired at mount can leave the trash index naming the retired record.
 
 ## Related Pages
 

@@ -15619,3 +15619,20 @@ _2026-08-13_
 - **Revisit when:** A tamper-resistant monotonic store exists (persist the highest accepted version), the
   production firmware trust root replaces the dev key, or a second client (headless agent) needs its own
   origin/identity table.
+
+### FAT32 / exFAT order metadata durably with flushes, not issue order (w2f2, 2026-12-12)
+
+A write cache may persist any subset of the writes between two flushes, so
+"write the record before freeing the chain" proves nothing on real disks.
+The FAT drivers enforce I1 (publish only clusters whose FAT marks are
+durable) and I2 (free only after the last reference's removal is durable)
+with explicit flushes per operation (delete 2-3, shrink 3-4, rename 2,
+create/append +1). Ruled out: a journal (too large a format change for an
+interop filesystem), relying on issue order (failed review three times), and
+treating a failed flush as success (it latches frees-inhibited for the mount
+instead: leaks, never aliasing). A device with no flush support proceeds in
+issue order with a WARN rather than inhibiting frees. Torn renames are
+settled at mount by a scan gated on the FAT[1] clean-shutdown bit; only an
+exact twin (equal first cluster, size, attributes) is retired, any other
+shared chain is frozen and never freed. See wiki/filesystem/FAT32.md "Crash
+consistency".

@@ -488,6 +488,16 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         }
     }
 
+    // I1: the data clusters, their FAT marks and chain links are durable
+    // before the record that publishes them is written (a write cache may
+    // otherwise persist the record without them: a record over free
+    // clusters that the next allocation hands to another file).
+    if (first_cluster != 0 && !Fat32Barrier(*v))
+    {
+        (void)FreeClusterChain(*v, first_cluster);
+        return -1;
+    }
+
     // Write the entry records. For LFN case, write `lfn_frag_count`
     // fragments (highest ordinal first on disk) followed by the
     // SFN; the SFN sits slot_off + lfn_frag_count * 32 bytes in.
@@ -572,7 +582,6 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
         return false;
     if (!ValidateGeometry(*v, kScratchBytes))
         return false;
-    u8* const scratch = VolumeScratch(v);
     struct FindCtx
     {
         const char* want;
@@ -606,61 +615,31 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name, bool moving
     if (!fc.found)
         return false;
 
-    // Decide the chain's fate while the record still carries its identity:
-    // a referenced file keeps its chain as an orphan.
+    // Durable order (fat32_write_internal.h I2): W record 0xE5 -> F -> zero
+    // the chain's FAT entries -> F -> discard (Fat32ReleaseChain does the
+    // part after the record). A crash anywhere leaves the intact file, or no
+    // record plus (partially) leaked clusters - never a live record over
+    // freed clusters, which the next allocation would hand to another file
+    // (a cross-link: the next delete of that record frees the other file).
+    //
+    // The identity is captured before the write and tracking state is only
+    // touched after it succeeded: a failed write leaves the file exactly as
+    // it was (same slot generation, no orphan row whose later reap would free
+    // the chain of a record that is still live).
     const u64 slot_pos = Fat32SlotPosition(*v, fc.lba, fc.off);
-    const bool keep_chain = moving || Fat32TrackDeleteKeepsChain(*v, slot_pos, Fat32SlotGeneration(*v, slot_pos),
-                                                                 fc.first_cluster, fc.size, fc.attributes);
+    const u64 slot_gen = Fat32SlotGeneration(*v, slot_pos);
+    if (!RetireRecordOnDisk(*v, fc.lba, fc.off))
+        return false;
 
-    // The record in this slot ends here: retire its identity before anything
-    // is released, so even a partial failure below cannot leave a matchable
-    // stale identity (holders of a moved / orphaned file resolve it through
-    // the forward / orphan tables, never through this slot).
+    // The record is gone. A referenced file keeps its chain as an orphan
+    // (POSIX unlink-while-open); a moved record's chain belongs to its new
+    // record. Then retire the slot's identity (holders of a moved / orphaned
+    // file resolve it through the forward / orphan tables, never this slot).
+    const bool keep_chain =
+        moving || Fat32TrackDeleteKeepsChain(*v, slot_pos, slot_gen, fc.first_cluster, fc.size, fc.attributes);
     (void)Fat32SlotGenerationBump(*v, slot_pos);
-
-    // Retire the directory record FIRST, then free the chain. A crash (or a
-    // failed write) between the two can then only leak clusters: no record
-    // points at them, and a leak is recoverable (fsck / a later scan reclaims
-    // it). The reverse order leaves a live record over freed clusters; after a
-    // remount the allocator (whose rover restarts at cluster 2) hands those
-    // clusters to another file, and the next delete of the stale record frees
-    // that other file's live chain - cross-linking, which is not recoverable.
-    //
-    // Patch the SFN entry + any preceding LFN fragments to 0xE5.
-    // FAT doesn't require the LFN trail to be cleaned - readers
-    // skip orphan fragments anyway - but tidying keeps the
-    // directory compact for subsequent FindFreeRunInDir calls
-    // and matches what Windows / mkfs.fat do on delete.
-    //
-    // Strategy: RMW the SFN's sector. Walk BACKWARDS from the
-    // SFN offset; for each entry with attr == 0x0F and first
-    // byte between 0x01 and 0x7F (ord), stamp 0xE5. Stop at the
-    // first non-LFN record. Bounded by 20 slots (FAT LFN max).
-    // GAP: LFN fragments in the previous sector are not stamped (the SFN,
-    // which is what lookups match, always is) - revisit if long-name runs
-    // start straddling sectors in practice.
-    if (drivers::storage::BlockDeviceRead(v->block_handle, fc.lba, 1, scratch) != 0)
-        return false;
-    const u8 sfn_chk = SfnChecksum(scratch + fc.off);
-    scratch[fc.off] = 0xE5;
-    {
-        u32 probe = fc.off;
-        for (u32 step = 0; step < 20 && probe >= 32; ++step)
-        {
-            probe -= 32;
-            const u8* e = scratch + probe;
-            if (e[0] == 0xE5 || e[11] != 0x0F || e[13] != sfn_chk)
-                break;
-            scratch[probe] = 0xE5;
-        }
-    }
-    if (drivers::storage::BlockDeviceWrite(v->block_handle, fc.lba, 1, scratch) != 0)
-        return false;
-
-    // The record is gone, so the delete has happened: a failed free below is
-    // a leak to report, not a reason to tell the caller the file still exists.
-    if (!keep_chain && fc.first_cluster >= 2 && !FreeClusterChain(*v, fc.first_cluster))
-        KLOG_WARN_V("fs/fat32", "delete: chain free failed; clusters leaked from cluster", fc.first_cluster);
+    if (!keep_chain && fc.first_cluster >= 2)
+        Fat32ReleaseChain(*v, fc.first_cluster);
 
     if (dir_cluster == v->root_cluster)
     {
@@ -909,7 +888,9 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     const u32 new_cluster = AllocateFreeCluster(*v);
     if (new_cluster == 0)
         return false;
-    if (!SeedDotEntries(*v, new_cluster, parent_cluster))
+    // I1: the seeded cluster and its EOC mark are durable before the
+    // directory record publishes it.
+    if (!SeedDotEntries(*v, new_cluster, parent_cluster) || !Fat32Barrier(*v))
     {
         FreeClusterChain(*v, new_cluster);
         return false;
@@ -1033,8 +1014,8 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
     if (!staging_ready)
         return Fat32ReplaceStatus::OldPreserved;
     // The recovery copy must reach stable storage before the old name is
-    // touched. Backends without a volatile cache implement Flush as a no-op.
-    if (drivers::storage::BlockDeviceFlush(v->block_handle) != 0)
+    // touched (Fat32Barrier: a device without flush support proceeds).
+    if (!Fat32Barrier(*v))
     {
         (void)Fat32DeleteAtPath(v, staging_path);
         return Fat32ReplaceStatus::OldPreserved;
@@ -1054,7 +1035,7 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
         (void)Fat32DeleteAtPath(v, final_path);
         return Fat32ReplaceStatus::RecoveryStaged;
     }
-    if (drivers::storage::BlockDeviceFlush(v->block_handle) != 0)
+    if (!Fat32Barrier(*v))
         return Fat32ReplaceStatus::RecoveryStaged;
 
     if (!Fat32DeleteAtPath(v, staging_path))
@@ -1122,25 +1103,36 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
     if (dst_exists)
     {
         // The destination is the source record reached through another path
-        // string (LFN vs 8.3 alias): renaming a file onto itself is a
-        // successful no-op, and must not unlink the source below. Case-only
-        // renames are already no-ops above (FAT lookup is case-insensitive).
+        // string (its 8.3 alias, which resolves when the long name's LFN run
+        // fails its checksum - fat32_dir.cpp falls back to the SFN): renaming
+        // a file onto itself is a successful no-op, and must not unlink the
+        // source below. Case-only renames are already no-ops above (FAT
+        // lookup is case-insensitive).
         if (src_entry.slot_pos != 0 && dst_probe.slot_pos == src_entry.slot_pos &&
             dst_probe.slot_gen == src_entry.slot_gen)
             return true;
-        // Both records own the same chain: a rename torn between planting
-        // the destination record and retiring the source (below). Finish it
-        // by retiring the source record WITHOUT freeing the chain - freeing
-        // it (the overwrite path) would leave the destination over freed
-        // clusters. Not an overwrite, so allowed in both modes.
-        if (src_entry.first_cluster >= 2 && dst_probe.first_cluster == src_entry.first_cluster &&
-            (dst_probe.attributes & 0x10) == 0)
+        if (src_entry.first_cluster >= 2 && dst_probe.first_cluster == src_entry.first_cluster)
         {
+            // Both records own the same chain. Only an exact twin (same
+            // size and attributes, regular file) is a rename torn between
+            // planting the destination and retiring the source: finish it by
+            // retiring the source WITHOUT freeing (freeing it - the overwrite
+            // path - would leave the destination over freed clusters). Not an
+            // overwrite, so allowed in both modes. Any other pair is a real
+            // cross-link: touch nothing.
+            if ((dst_probe.attributes & 0x10) != 0 || dst_probe.attributes != src_entry.attributes ||
+                dst_probe.size_bytes != src_entry.size_bytes)
+            {
+                KLOG_WARN_V("fs/fat32", "rename refused: source and destination share a chain but differ (fsck)",
+                            src_entry.first_cluster);
+                return false;
+            }
             u32 src_parent = 0;
             char src_base[128];
             if (!ResolveParentDir(*v, src_path, &src_parent, src_base, sizeof(src_base)) ||
                 !DeleteInDir(v, src_parent, src_base, /*moving=*/true))
                 return false;
+            (void)Fat32Barrier(*v);
             Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, dst_probe.slot_pos, dst_probe.slot_gen);
             if (src_parent == v->root_cluster)
             {
@@ -1165,10 +1157,18 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         !ResolveParentDir(*v, dst_path, &dst_parent, dst_base, sizeof(dst_base)))
         return false;
 
-    // An overwritten destination is unlinked (an orphan if still open).
+    // An overwritten destination is unlinked first (an orphan if still
+    // open): W dst-old 0xE5 -> F -> release its chain -> F (Fat32DeleteAt-
+    // Path), so the old destination's clusters are only free once its
+    // record is durably gone.
     if (dst_exists && !Fat32DeleteAtPath(v, dst_path))
         return false;
 
+    // W plant dst -> F -> W src 0xE5 -> F. A crash leaves the source, both
+    // records (an exact twin pair: the mount-time scan retires one, or a
+    // re-run of this rename finishes it above), or the destination - never
+    // neither. The middle flush is skipped when both records sit in one
+    // sector (that sector persists whole, as one of its written versions).
     if (!PlantDirEntry(*v, dst_parent, dst_base, src_entry.first_cluster, src_entry.size_bytes, src_entry.attributes))
         return false;
     DirEntry moved{};
@@ -1179,11 +1179,20 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
         (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
         return false;
     }
+    const u64 bps = v->bytes_per_sector;
+    const bool same_sector =
+        src_entry.slot_pos != 0 && moved.slot_pos != 0 && (src_entry.slot_pos / bps) == (moved.slot_pos / bps);
+    if (!same_sector && !Fat32Barrier(*v))
+    {
+        (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
+        return false;
+    }
     if (!DeleteInDir(v, src_parent, src_base, /*moving=*/true))
     {
         (void)DeleteInDir(v, dst_parent, dst_base, /*moving=*/true);
         return false;
     }
+    (void)Fat32Barrier(*v);
     Fat32TrackMoved(*v, src_entry.slot_pos, src_entry.slot_gen, moved.slot_pos, moved.slot_gen);
     if (dst_parent == v->root_cluster || src_parent == v->root_cluster)
     {

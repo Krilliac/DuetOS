@@ -338,9 +338,23 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name);
 /// internally on success so a power-cut after the call cannot
 /// leave the on-disk image in a "FAT updated but cache lost"
 /// state. Userland fsync() will route here too once it lands.
-/// Returns true on success, false if the device refuses the
-/// flush (real-disk error, controller wedge).
+/// Returns true when nothing more can be committed: the flush made the
+/// writes durable, OR the device has no flush command at all
+/// (kBlockFlushUnsupported, e.g. virtio-blk without F_FLUSH). False on a
+/// real flush error (controller wedge) or a null volume. Callers that must
+/// tell "durable" from "no barrier exists" use Fat32SyncStatus.
 bool Fat32Sync(const Volume* v);
+
+/// Tri-state flush outcome for callers that report durability.
+enum class Fat32SyncResult : u8
+{
+    Durable,   ///< writes before the call are on non-volatile media
+    NoBarrier, ///< device has no flush; writes are issued, durability unknown
+    Failed,    ///< flush error or null volume
+};
+
+/// Same flush as Fat32Sync, keeping the three outcomes apart.
+Fat32SyncResult Fat32SyncStatus(const Volume* v);
 
 /// Issue a batch TRIM/discard across the volume's free clusters.
 /// Walks the FAT looking for entry == 0 (free) and hands every

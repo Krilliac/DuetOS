@@ -29,7 +29,23 @@
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "sched/sched.h"
+#include "volatile_cache_model.h"
 
+// RED build only: HEAD block.h predates kBlockFlushUnsupported. Qualified lookup
+// prefers block.h's direct declaration, so this is inert once it exists.
+#ifndef DUETOS_FLUSH_RESULT_FALLBACK_DEFINED
+#define DUETOS_FLUSH_RESULT_FALLBACK_DEFINED
+namespace duetos::drivers::storage
+{
+namespace flush_result_fallback
+{
+inline constexpr i32 kBlockFlushUnsupported = 1;
+} // namespace flush_result_fallback
+using namespace flush_result_fallback;
+} // namespace duetos::drivers::storage
+#endif
+
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -56,6 +72,17 @@ constexpr duetos::u32 kMaxTestDisks = 4;
 RamDisk g_disks[kMaxTestDisks];
 duetos::u32 g_disk_count = 0;
 
+// Volatile write-cache model for one disk (volatile_cache_model.h): while
+// g_vcache.on, writes to g_vcache_handle land in the cache, reads overlay
+// it, a flush commits it. g_write_budget >= 0 = writes still allowed before
+// the power cut (then writes and flushes fail); g_write_calls counts writes.
+vcm::Cache g_vcache;
+duetos::u32 g_vcache_handle = 0xFFFFFFFFu;
+long g_write_budget = -1;
+duetos::u64 g_write_calls = 0;
+bool g_flush_unsupported = false; // BlockDeviceFlush reports kBlockFlushUnsupported
+int g_no_flush_warns = 0;
+
 void ResetDisks()
 {
     for (duetos::u32 i = 0; i < kMaxTestDisks; ++i)
@@ -67,6 +94,9 @@ void ResetDisks()
         g_disks[i].flush_count = 0;
     }
     g_disk_count = 0;
+    g_vcache.on = false;
+    g_vcache.Clear();
+    g_write_budget = -1;
     duetos::fs::exfat::ExfatResetRegistry();
 }
 
@@ -128,6 +158,14 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
     const std::size_t len = static_cast<std::size_t>(static_cast<u64>(count) * d.sector_size);
     std::memcpy(buf, d.bytes.data() + off, len);
+    if (handle == g_vcache_handle)
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (const u8* cached = g_vcache.Newest(lba + i))
+                std::memcpy(static_cast<u8*>(buf) + static_cast<std::size_t>(i) * d.sector_size, cached, d.sector_size);
+        }
+    }
     return 0;
 }
 
@@ -140,6 +178,18 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         return -1;
     if (lba > d.sector_count || count > d.sector_count - lba)
         return -1;
+    if (handle == g_vcache_handle && g_write_budget == 0)
+        return -1;
+    if (handle == g_vcache_handle && g_write_budget > 0)
+        --g_write_budget;
+    ++g_write_calls;
+    if (handle == g_vcache_handle && g_vcache.on)
+    {
+        g_vcache.sector_bytes = d.sector_size;
+        for (u32 i = 0; i < count; ++i)
+            g_vcache.Write(lba + i, static_cast<const u8*>(buf) + static_cast<std::size_t>(i) * d.sector_size);
+        return 0;
+    }
     const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
     const std::size_t len = static_cast<std::size_t>(static_cast<u64>(count) * d.sector_size);
     std::memcpy(d.bytes.data() + off, buf, len);
@@ -150,7 +200,19 @@ i32 BlockDeviceFlush(u32 handle)
 {
     if (handle >= g_disk_count)
         return -1;
+    if (handle == g_vcache_handle && g_write_budget == 0)
+        return -1;
+    if (g_flush_unsupported)
+        return ::duetos::drivers::storage::kBlockFlushUnsupported;
     ++g_disks[handle].flush_count;
+    if (handle == g_vcache_handle)
+    {
+        RamDisk& d = g_disks[handle];
+        for (const auto& [lba, versions] : g_vcache.dirty)
+            std::memcpy(d.bytes.data() + static_cast<std::size_t>(lba * d.sector_size), versions.back().bytes.data(),
+                        d.sector_size);
+        g_vcache.Clear();
+    }
     return 0;
 }
 
@@ -170,7 +232,11 @@ const char* ErrorCodeName(ErrorCode)
 {
     return "err";
 }
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void Log(LogLevel level, const char*, const char* msg, const char*, u32)
+{
+    if (level == LogLevel::Warn && msg != nullptr && std::strstr(msg, "no flush support") != nullptr)
+        ++g_no_flush_warns;
+}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 } // namespace duetos::core
 
@@ -1122,6 +1188,239 @@ void TestPartialMultiClusterRollbackAndHardening()
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// Test 8 (w2f2): exFAT shrink under a volatile write cache. A power cut at
+// any write, with the cache persisting any subset of what was issued since
+// the last flush, must leave the old file or the new file (plus at most
+// leaked clusters): every stream extension's chain allocated in the bitmap,
+// no cluster with two owners, size within the chain - and a second writer's
+// file must survive the torn file being released afterwards.
+// ---------------------------------------------------------------------------
+
+// O2 over the durable image: FAT chain (or NoFatChain run) + bitmap.
+bool ExfatFsck(const ExfatLayout& lay, std::string* why)
+{
+    std::vector<u32> owner(lay.cluster_count + 2u, 0u);
+    u32 next_id = 1;
+    auto own = [&](u32 c, u32 id, const char* what) -> bool
+    {
+        if (c < 2u || c >= lay.cluster_count + 2u)
+        {
+            *why = std::string("cluster out of range: ") + what;
+            return false;
+        }
+        if (!RawTestBitmap(lay, c))
+        {
+            *why = std::string("record over a cluster the bitmap calls free: ") + what;
+            return false;
+        }
+        if (owner[c] != 0u)
+        {
+            *why = std::string("cluster owned twice: ") + what;
+            return false;
+        }
+        owner[c] = id;
+        return true;
+    };
+    if (!own(lay.bitmap_cluster, next_id++, "bitmap"))
+        return false;
+    const u32 root_id = next_id++;
+    for (u32 c : RawRootChain(lay))
+    {
+        if (!own(c, root_id, "root"))
+            return false;
+    }
+    const std::vector<u8> stream = RawReadRootStream(lay);
+    const u64 cb = static_cast<u64>(lay.bps) * lay.spc;
+    for (std::size_t i = 0; i + 64u <= stream.size(); i += 32u)
+    {
+        const u8* e = stream.data() + i;
+        if (e[0] == kDirEntryEndOfDir)
+            break;
+        if (e[0] != kDirEntryFile)
+            continue;
+        const u8* se = e + 32;
+        const bool no_fat_chain = (se[1] & 0x02u) != 0;
+        const u32 first = LoadLe32(se + 0x14);
+        u64 size = 0;
+        for (u32 k = 0; k < 8u; ++k)
+            size |= static_cast<u64>(se[0x18 + k]) << (8u * k);
+        if (first < 2u)
+        {
+            if (size != 0)
+            {
+                *why = "size without a chain";
+                return false;
+            }
+            continue;
+        }
+        const u32 id = next_id++;
+        u64 n = 0;
+        if (no_fat_chain)
+        {
+            const u64 need = (size + cb - 1u) / cb;
+            for (u64 k = 0; k < need; ++k)
+            {
+                if (!own(first + static_cast<u32>(k), id, "file (contiguous)"))
+                    return false;
+            }
+            n = need;
+        }
+        else
+        {
+            for (u32 c = first; c >= 2u && c < 0xFFFFFFF7u; c = RawReadFat(lay, c))
+            {
+                if (n > lay.cluster_count || !own(c, id, "file"))
+                {
+                    if (why->empty())
+                        *why = "file chain cyclic";
+                    return false;
+                }
+                ++n;
+            }
+        }
+        if (size > n * cb)
+        {
+            *why = "size past the end of the chain";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string ExfatReadAll(Volume* vol, const char* name)
+{
+    const DirEntry* e = ExfatFindInRoot(vol, name);
+    if (e == nullptr)
+        return "<absent>";
+    std::string out(static_cast<std::size_t>(e->size_bytes), '\0');
+    if (!out.empty() && ExfatReadAt(vol, e, 0, out.data(), out.size()) != static_cast<i64>(out.size()))
+        return "<read error>";
+    return out;
+}
+
+bool ExfatRemount(const ExfatLayout& lay, Volume* vol)
+{
+    ExfatResetRegistry();
+    auto probed = ExfatProbe(lay.handle);
+    if (!probed)
+        return false;
+    *vol = *ExfatVolumeByIndex(probed.value());
+    return true;
+}
+
+u32 ExfatShrinkCrashMatrix(u64 new_size)
+{
+    std::string victim(1500, '\0'); // 3 clusters of 512 B
+    for (std::size_t i = 0; i < victim.size(); ++i)
+        victim[i] = static_cast<char>('a' + (i * 7) % 26);
+    const std::string other(1500, 'K');
+    const std::string after = victim.substr(0, static_cast<std::size_t>(new_size));
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    Volume vol{};
+    if (!ExfatRemount(lay, &vol))
+        return 1;
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "VICTIM.BIN", victim.data(), victim.size()), static_cast<i64>(victim.size()));
+    const std::vector<u8> base = g_disks[lay.handle].bytes;
+    g_vcache_handle = lay.handle;
+
+    auto run_op = [&](long budget)
+    {
+        g_disks[lay.handle].bytes = base;
+        EXPECT_TRUE(ExfatRemount(lay, &vol));
+        g_vcache.Clear();
+        g_vcache.on = true;
+        g_write_budget = budget;
+        const u64 before = g_write_calls;
+        (void)ExfatTruncateInRoot(&vol, "VICTIM.BIN", new_size);
+        g_write_budget = -1;
+        g_vcache.on = false;
+        return g_write_calls - before;
+    };
+    const u64 total = run_op(-1);
+    g_vcache.Clear();
+    u32 bad = 0;
+    u64 states = 0;
+    for (u64 n = 0; n <= total; ++n)
+    {
+        (void)run_op(static_cast<long>(n));
+        const vcm::Cache crash = g_vcache;
+        g_vcache.Clear();
+        const std::vector<u8> at_cut = g_disks[lay.handle].bytes;
+        states += vcm::Enumerate(
+            crash, 0xE7FA7u + static_cast<u32>(n),
+            [&](const vcm::Choice& ch)
+            {
+                RamDisk& d = g_disks[lay.handle];
+                d.bytes = at_cut;
+                vcm::Apply(crash, ch,
+                           [&](u64 lba, const u8* src) {
+                               std::memcpy(d.bytes.data() + static_cast<std::size_t>(lba * d.sector_size), src,
+                                           d.sector_size);
+                           });
+                std::string why;
+                Volume v2{};
+                bool ok = ExfatRemount(lay, &v2);
+                const std::string seen = ok ? ExfatReadAll(&v2, "VICTIM.BIN") : "<no mount>";
+                if (seen != victim && seen != after)
+                {
+                    why = "O1: victim holds neither the old nor the new bytes";
+                    ok = false;
+                }
+                ok = ok && ExfatFsck(lay, &why);
+                if (ok)
+                {
+                    ok = ExfatCreateInRoot(&v2, "OTHER.BIN", other.data(), other.size()) ==
+                             static_cast<i64>(other.size()) &&
+                         ExfatTruncateInRoot(&v2, "VICTIM.BIN", 0) == 0 && ExfatRemount(lay, &v2) &&
+                         ExfatReadAll(&v2, "OTHER.BIN") == other;
+                    if (!ok)
+                        why = "O3: second writer's file damaged by releasing the torn file";
+                    else if (!ExfatFsck(lay, &why))
+                        ok = false;
+                }
+                if (!ok && bad++ < 3)
+                    std::fprintf(stderr, "[exfat shrink %llu] cut after write %llu {%s}: %s\n",
+                                 static_cast<unsigned long long>(new_size), static_cast<unsigned long long>(n),
+                                 vcm::Describe(crash, ch).c_str(), why.c_str());
+            });
+    }
+    std::fprintf(stderr, "exfat shrink-to-%llu volatile crash matrix: %llu writes, %llu states, %u bad\n",
+                 static_cast<unsigned long long>(new_size), static_cast<unsigned long long>(total),
+                 static_cast<unsigned long long>(states), bad);
+    g_vcache_handle = 0xFFFFFFFFu;
+    return bad;
+}
+
+void TestShrinkSurvivesVolatileCache()
+{
+    EXPECT_EQ(ExfatShrinkCrashMatrix(700), 0u);
+    EXPECT_EQ(ExfatShrinkCrashMatrix(0), 0u);
+}
+
+void TestNoFlushDeviceProceeds()
+{
+    // A device without flush support: create / append / grow / shrink still
+    // work (no barrier exists to wait for) and the WARN fires once.
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    Volume vol{};
+    REQUIRE(ExfatRemount(lay, &vol));
+    g_flush_unsupported = true;
+    g_no_flush_warns = 0;
+    const std::string bytes(1500, 'q');
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "NOFLUSH.BIN", bytes.data(), bytes.size()), static_cast<i64>(bytes.size()));
+    EXPECT_EQ(ExfatAppendInRoot(&vol, "NOFLUSH.BIN", bytes.data(), 600), 600);
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "NOFLUSH.BIN", 3000), 3000);
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "NOFLUSH.BIN", 700), 700);
+    EXPECT_EQ(ExfatReadAll(&vol, "NOFLUSH.BIN"), bytes.substr(0, 700));
+    EXPECT_EQ(g_no_flush_warns, 1);
+    g_flush_unsupported = false;
+    std::string why;
+    EXPECT_TRUE(ExfatFsck(lay, &why));
+}
+
 int main()
 {
     TestPureSlotAndChecksumHelpers();
@@ -1131,5 +1430,7 @@ int main()
     TestDeletedInteriorSlotReuseAcrossBoundary();
     TestHostileImagesAndSafetyInvariants();
     TestPartialMultiClusterRollbackAndHardening();
+    TestShrinkSurvivesVolatileCache();
+    TestNoFlushDeviceProceeds();
     return ::duetos_host_test::finish_main("exfat_multisector");
 }

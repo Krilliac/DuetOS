@@ -16,6 +16,8 @@
 
 #include "util/types.h"
 #include "fs/fat32.h"
+#include "drivers/storage/block.h"
+
 
 namespace duetos::fs::fat32::internal_write
 {
@@ -23,12 +25,57 @@ namespace duetos::fs::fat32::internal_write
 // FAT-table mutators. WriteFatEntry preserves the top 4 reserved
 // bits and mirrors to every FAT copy; AllocateFreeCluster scans
 // for the lowest free slot and marks it EOC; ZeroCluster wipes a
-// freshly allocated cluster's data sectors; FreeClusterChain walks
-// a chain releasing each link.
+// freshly allocated cluster's data sectors. FreeClusterChain zeroes
+// a chain's FAT entries with no flush and no discard: it is ONLY the
+// rollback free for clusters this operation allocated and never
+// published (no record or published chain ever pointed at them).
 bool WriteFatEntry(const Volume& v, u32 cluster, u32 value);
 u32 AllocateFreeCluster(const Volume& v);
 bool ZeroCluster(const Volume& v, u32 cluster);
 bool FreeClusterChain(const Volume& v, u32 first_cluster);
+
+// Durable ordering (wiki/filesystem/FAT32.md "Crash consistency"). A write
+// cache may persist any subset of the writes issued between two flushes, so
+// two invariants are enforced with flushes, not with issue order:
+//   I1 publish: a write that makes clusters reachable (a record's first
+//      cluster / size, a FAT link from a published chain) is issued only
+//      after a flush covering those clusters' FAT marks and contents.
+//   I2 release: a write that makes clusters allocatable (FAT entry -> 0,
+//      discard) is issued only after a flush covering the removal of the
+//      last reference to them.
+// Fat32Barrier flushes; a failed flush WARNs and latches the volume's
+// frees-inhibited flag until the next mount (every later release leaks
+// instead of freeing). Fat32ReleaseChain is the only way a published chain
+// goes back to the free pool: barrier, zero the FAT entries, then (discard-
+// capable devices) barrier and discard. It leaks (WARN) when frees are
+// inhibited or `first` heads a chain the mount-time scan found shared.
+// Fat32MarkDirty clears the FAT[1] clean-shutdown bit (both FAT copies) and
+// flushes, once per mount, before the first metadata write; a clean unmount
+// sets it again. Fat32ChainShared: `first` heads a chain the scan found
+// shared (truncate / append refuse it). All under the volume guard.
+// A device without flush support (BlockDeviceFlush returns
+// kBlockFlushUnsupported) has no barrier: Fat32Barrier proceeds (true), WARNs
+// once per mount, and does not inhibit frees (that would leak every free).
+bool Fat32Barrier(const Volume& v);
+void Fat32ReleaseChain(const Volume& v, u32 first_cluster);
+bool Fat32MarkDirty(const Volume& v);
+bool Fat32ChainShared(const Volume& v, u32 first_cluster);
+// Mount-time duplicate-chain reconciliation (Fat32Probe, writable volume
+// whose clean bit is clear; mount + slot guard held). Retires the second
+// record of an exact torn-rename twin pair (equal first cluster, size and
+// attributes) without freeing; records every other shared chain in the
+// volume's shared table (or inhibits frees) and WARNs "needs fsck".
+void Fat32ReconcileSharedChains(const Volume& v);
+// Unmount: set the FAT[1] clean bit iff this mount dirtied the volume, the
+// shared table is empty and frees were never inhibited (called from
+// Fat32TrackResetVolume with unmount = true).
+void Fat32MarkCleanAtUnmount(const Volume& v);
+// Mount / unmount: forget the per-volume durability state (frees-inhibited,
+// dirty-marked, shared table). Called from Fat32TrackResetVolume.
+void Fat32ResetDurability(const Volume& v);
+// Stamp the SFN record at (lba, off) and its same-sector LFN fragments 0xE5
+// in one sector write. Frees nothing and touches no tracking state.
+bool RetireRecordOnDisk(const Volume& v, u64 lba, u32 off);
 
 // On-disk SFN walker. `visit` receives the absolute sector LBA,
 // the 32-byte offset inside that sector, the raw 32-byte record,
@@ -64,9 +111,10 @@ struct RecordLoc
 };
 
 // Open-file tracking (fat32_write.cpp). All under the volume guard.
-// Fat32TrackDeleteKeepsChain: the record (slot_pos, slot_gen) is being
-// deleted; true = it is still referenced, now an orphan: the caller must NOT
-// free its chain. Fat32TrackMoved: a rename moved the record (old -> new
+// Fat32TrackDeleteKeepsChain: the record (slot_pos, slot_gen) was just
+// retired on disk (call only after the 0xE5 write succeeded, with the
+// generation captured before it); true = it is still referenced, now an
+// orphan: the caller must NOT free its chain. Fat32TrackMoved: a rename moved the record (old -> new
 // identity). Fat32TrackReapLocked: drop unreferenced forwards, free
 // unreferenced orphan chains. Fat32TrackResetVolume: mount / unmount (on a
 // writable unmount it first frees unreferenced orphan chains).
