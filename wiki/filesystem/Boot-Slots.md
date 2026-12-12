@@ -120,12 +120,22 @@ loading the record first.
 
 ## Boot-Path Accounting
 
-Two calls in `kernel/fs/updater.cpp`, both driven from the heartbeat
-thread (`kernel/diag/heartbeat.cpp`), run every boot:
+Two calls in `kernel/fs/updater.cpp` run every boot, both through
+`kernel/diag/heartbeat.cpp`:
 
-1. **`UpdaterBeginBootAttempt`** — as soon as the heartbeat thread
-   starts. Loads `/boot/duetos-slot.cfg`, resolves the running slot
-   and applies `BeginBootAttempt`:
+1. **`UpdaterBeginBootAttempt`** — as soon as storage is mounted:
+   `BootBringupDevices` calls `core::BootSlotChargeEarly()` right
+   after the FAT32 probe. That is before the security state, the
+   registry, the desktop and the heartbeat thread, so a pending kernel
+   that panics or hangs later in boot has already spent a try. The
+   heartbeat only finishes a charge the boot thread could not complete:
+   a busy volume, or a persist failure, which it retries by
+   re-persisting the charged record and never by charging again. Boot
+   before storage is not covered: PCI, GPU, USB, audio and the storage
+   drivers themselves run before the probe. A GRUB-side `grubenv`
+   counter would close that gap; it is not built yet (see the `// GAP:`
+   in `boot_slot.cpp`). The step loads `/boot/duetos-slot.cfg`, resolves
+   the running slot and applies `BeginBootAttempt`:
    - booted `pending` with tries left: `tries_remaining - 1`;
    - booted the other slot while an install is pending (GRUB fallback
      after a load failure, a spent budget, or a manual pick):

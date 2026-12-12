@@ -438,6 +438,16 @@ char EntryIndexChar(Slot s)
 
 } // namespace
 
+// GAP: tries are charged only by the kernel, once storage is mounted
+// (BootSlotChargeEarly), so a pending kernel that dies earlier (PCI, GPU, USB,
+// audio, storage-driver init) never spends a try and GRUB keeps selecting it
+// -- revisit with a GRUB-side counter: the installer creates a 1 KiB
+// /boot/grub/grubenv, this generator emits `load_env duetos_tries`, an
+// if-chain decrement (3->2->1->0; GRUB script has no arithmetic) plus
+// `save_env duetos_tries` in the pending entry, and `set default` to the active
+// slot at 0; the kernel then stops charging (GRUB already did) and resets
+// duetos_tries when it installs or confirms. Needs grubenv creation in the
+// installer and a reconcile rule for the two counters.
 u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, u8* buf, u64 buf_cap)
 {
     if (buf == nullptr || buf_cap < 512)

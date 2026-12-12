@@ -2938,6 +2938,11 @@ void BootBringupDevices(bool force_net_smoke)
 
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
     duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    // A/B: charge this boot's attempt now that the ESP is mounted, before
+    // the rest of boot (security state, registry, desktop, heartbeat) can
+    // hang or panic a bad update. Earlier boot (PCI, GPU, USB, audio, the
+    // storage drivers themselves) is not covered; see BootSlotChargeEarly.
+    duetos::core::BootSlotChargeEarly();
     // POSIX open-file semantics for rename / unlink (fat32.h tracking).
     duetos::fs::RegisterFat32IdentityProbes();
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32SelfTest());

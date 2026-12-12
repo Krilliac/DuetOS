@@ -15840,3 +15840,35 @@ out-of-bounds read), and a lock would need every pointer-returning
 with per-session shell state, which would also make `$?` per session
 (today it is a relaxed atomic holding the most recent command's exit code
 on any task).
+
+### Boot slots: the attempt is charged right after storage mounts; no GRUB-side counter yet (w2k, 2026-12-12)
+
+`BootBringupDevices` calls `core::BootSlotChargeEarly()`
+(`kernel/diag/heartbeat.cpp`) right after `Fat32ProbeAllBlockDevices`. That
+is the earliest point at which the ESP record can be read. The call runs
+before the security state, the registry, the desktop and the heartbeat
+thread, so a bad update that dies later in boot has already spent a try.
+The heartbeat only finishes a charge the boot thread could not complete:
+a busy volume, or a persist failure, which it retries by re-persisting the
+charged record.
+
+Ruled out:
+- (A) Charging when the heartbeat starts, the earlier behaviour. Every
+  failure before the end of boot looped forever.
+- (B) Moving storage init earlier. In `BootBringupDevices`, PCI, net, GPU,
+  USB and audio run before NVMe/AHCI. Reordering drivers to serve the boot
+  counter risks the ordering assumptions those drivers already make.
+
+Still uncovered: a kernel that dies before storage mounts. Closing that
+needs GRUB to count:
+- `/boot/grub/grubenv`, created by the installer;
+- `load_env` plus an if-chain decrement (GRUB script has no arithmetic)
+  plus `save_env` in the generated pending entry;
+- a kernel-side reset on install and confirm.
+
+It is a `// GAP:` in `kernel/fs/boot_slot.cpp`, not built here, because it
+needs installer and generator changes and a rule for reconciling two
+counters. Test: `tools/test/test-bootslot-early-charge-contract.py`
+(ordering). Runtime proof: `tools/test/bootslot-early-charge-smoke.sh`, a
+forced panic right after the charge that leaves `tries_remaining=2` on
+disk.

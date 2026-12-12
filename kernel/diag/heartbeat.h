@@ -29,4 +29,14 @@ namespace duetos::core
 /// stats, which is both wasteful and log-spammy).
 void StartHeartbeatThread();
 
+/// Charge this boot's A/B attempt as soon as storage is mounted: called by
+/// BootBringupDevices right after the FAT32 probe, before the rest of
+/// driver init and the desktop, so a pending kernel that panics or hangs
+/// later in boot has already spent a try. Same charge-once semantics as
+/// the heartbeat: a persist failure is retried by the heartbeat thread by
+/// re-persisting the charged record, never by charging again. Cmdline
+/// `bootslot_crash=after_charge` panics right after the charge (test hook
+/// for tools/test/bootslot-early-charge-smoke.sh). Boot thread only.
+void BootSlotChargeEarly();
+
 } // namespace duetos::core

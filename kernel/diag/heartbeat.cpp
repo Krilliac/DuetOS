@@ -57,6 +57,11 @@ constexpr u64 kTimerHz = 100;
 // contended, or a write error with retries left).
 constexpr u32 kBootSlotPersistAttempts = 3;
 
+// Set once this boot's attempt is charged (or cannot be charged at all);
+// written by BootSlotChargeEarly on the boot thread before the heartbeat
+// thread exists, then owned by the heartbeat thread.
+constinit bool g_boot_attempt_charged = false;
+
 // One boot-slot transition, or a re-persist of the one already computed.
 // PersistSlotState writes the slot record before grub.cfg and the flush, so
 // after a persist failure the ESP may already hold the charged record:
@@ -393,17 +398,16 @@ void RegisterHeartbeatKstats()
     // yielding, so a long stall just compresses subsequent
     // heartbeats rather than breaking the loop.
     u64 deadline = sched::SchedNowTicks() + kHeartbeatTicks;
-    // A/B-slot accounting. The boot attempt is charged right here, as
-    // soon as the heartbeat thread starts (the ESP is mounted by now),
-    // so a pending kernel that hangs before its first beat has already
-    // spent one of its tries. Once we've made it past the FIRST
-    // heartbeat delay the boot path is provably reaching steady state,
-    // and the slot is confirmed healthy against the persisted record.
-    // A contended volume defers either step to the next beat; the
+    // A/B-slot accounting. BootSlotChargeEarly normally charged the boot
+    // attempt already, right after storage mounted; this only finishes it
+    // (volume was busy, or a persist failure is being retried by
+    // re-persisting the charged record). Once we've made it past the FIRST
+    // heartbeat delay the boot path is provably reaching steady state, and
+    // the slot is confirmed healthy against the persisted record. The
     // health confirmation never runs before the attempt was charged.
-    static constinit bool s_boot_attempt_charged = false;
     static constinit bool s_marked_healthy = false;
-    s_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+    if (!g_boot_attempt_charged)
+        g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
     // Register all heartbeat-observed counters into the kstat
     // registry on the very first beat. One-shot via a static guard;
     // subsequent beats just walk the registry via `/proc/kstat`.
@@ -420,9 +424,9 @@ void RegisterHeartbeatKstats()
             RegisterHeartbeatKstats();
             s_kstat_registered = true;
         }
-        if (!s_boot_attempt_charged)
+        if (!g_boot_attempt_charged)
         {
-            s_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+            g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
         }
         else if (!s_marked_healthy)
         {
@@ -579,6 +583,13 @@ void RegisterHeartbeatKstats()
 }
 
 } // namespace
+
+void BootSlotChargeEarly()
+{
+    g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+    if (CmdlineMatches(FindBootCmdline(0), "bootslot_crash", "after_charge"))
+        Panic("kheartbeat", "bootslot_crash=after_charge: forced crash after the early boot-attempt charge");
+}
 
 void StartHeartbeatThread()
 {
