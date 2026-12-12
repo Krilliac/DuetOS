@@ -5666,3 +5666,36 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
 )
+
+# Lane w2g (deep-pass review of A-S3): boot self-test credential window
+# lifecycle. Same sources as auth_persist_wave22, built with boot self-tests
+# on so AuthInit opens the window like a debug kernel.
+add_host_test(w2g_auth_window)
+target_compile_definitions(
+    test_w2g_auth_window
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+        DUETOS_BOOT_SELFTESTS=1
+        DUETOS_W2G_AUTH_WINDOW_TEST=1
+)
+target_sources(
+    test_w2g_auth_window
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_w2g_auth_window PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_w2g_auth_window PRIVATE Threads::Threads)

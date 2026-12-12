@@ -4231,8 +4231,9 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
 
     // Security guard. Catches the classic process-injection combo
     // (CreateRemoteThread + WriteProcessMemory), the suspicious-API
-    // multi-match, and packed/no-import PEs. Advisory mode (default)
-    // always allows; Enforce mode prompts the user.
+    // multi-match, and packed/no-import PEs. Enforce (the boot default)
+    // prompts an admin on Warn/Deny and default-denies otherwise; the
+    // operator-only guard=advisory boot logs and allows.
     duetos::security::ImageDescriptor gd{duetos::security::ImageKind::WindowsPE,
                                          program_name != nullptr ? program_name : "(pe)", file, file_len};
     if (!duetos::security::Gate(gd))

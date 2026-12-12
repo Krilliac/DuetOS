@@ -72,6 +72,68 @@ Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped
 on `su` — elevations belong to the previous session.
 
+## First-boot credentials
+
+There is **no well-known default credential** (deep-pass A-S3,
+2026-12-12). The old `admin / admin` seed and the passwordless `guest`
+are gone:
+
+- **admin** — on a fresh store `AuthInit` installs a random 16-character
+  one-time password (32-symbol alphabet, about 80 bits), seals it into
+  the store, and prints it to COM1 only (never klog, never the
+  framebuffer console grid that the Terminal app later renders):
+
+  ```
+  [auth] first-boot admin one-time password: <16 chars>
+  ```
+
+  The TTY banner and the GUI login caption show `FIRST BOOT: admin /
+  <password>` until it is changed. **It cannot open a session:**
+  `AuthLogin` refuses it while `AuthPasswordChangeRequired("admin")` is
+  true. The login gate (TTY and GUI) verifies it, then asks for a new
+  password (8+ characters, different from the one-time one), calls
+  `AuthChangePassword`, and only then logs in. The shell form is
+  `login admin <one-time> <new>`. The change retires and wipes the
+  one-time password, and the TTY gate clears the console grid and its
+  scrollback once the session opens.
+  If the kernel RNG has no hardware backing (no RDRAND/RDSEED), the
+  password is drawn anyway (no other entropy source exists at that
+  point), a `[W]` line says so, and the login screen marks it
+  `WEAK RNG`. The forced change replaces it at first login.
+- **guest** — still exists (RBAC binds it to the `guest` role), but is
+  seeded with a random 48-character password nobody is told, so it is
+  disabled. `guest` with an empty password is refused.
+- **Boot self-test window** — debug builds (`DUETOS_BOOT_SELFTESTS`) seed
+  admin with `kAuthBootSelfTestPassword` so the boot self-tests
+  (`AuthSelfTest`, `BrokerSelfTest`, `AuthBruteForceProbe`) can log in.
+  Boot bringup calls `AuthEndBootSelfTestWindow()` right after
+  `BrokerSelfTest`, before the autologin branch, kbd-reader, network,
+  pentest/fuzz harnesses or any login surface start. It replaces admin's
+  password unconditionally, marks the window closed in the same critical
+  section that installs the new record, and ends any session opened
+  inside the window. While the KDF runs, `AuthLogin` refuses everything,
+  and a login that verified against the window credential is refused
+  once the window has closed. `LoginStart` and `IdleLockTaskStart` call
+  it again as no-op backstops. A restored store that still verifies
+  against the self-test credential is rotated outside the window. Inside
+  the window, a restored store holding an operator password closes the
+  window, and the self-tests print `SKIP` instead of failing. Release
+  builds never install the credential. Pinned by
+  `tests/host/test_w2g_auth_window.cpp`.
+- **Restored stores** — a passwordless `guest` from an older build is given
+  a random password on adoption (disabled), with a `[W]` line.
+- **Tooling** — host harnesses (`tools/security/attack_from_gui.py`,
+  `tools/test/live-os-ux-and-security-suite.py --run-purple`) read the
+  `[auth] first-boot admin one-time password:` line from the serial log.
+  Both complete the forced change with a fresh random password. In-kernel
+  probes never use a literal password: `pentest=gui` uses
+  `AuthFirstBootAdminPassword` and completes the forced change,
+  `guifuzz` re-logs in as its own random-password non-admin account, and
+  the brute-force probe and broker self-test use
+  `AuthSelfTestAdminPassword` (they skip when it is unknown). The GUI
+  pentest asserts that `guest` with an empty password is refused and that
+  its non-admin probes run in a real non-admin session.
+
 ## Input-path gate invariant
 
 The login gate is enforced at the **input-routing layer, not the
@@ -263,7 +325,12 @@ A failure fires `kBootSelftestFail`.
 
 - **Single-tier model.** No `sudo`-without-su; broker is the elevation
   primitive.
-- **No guest account / no fast-user-switching.** v0.
+- **Guest is disabled / no fast-user-switching.** The `guest` row exists
+  with an unknown random password; there is no anonymous login. v0.
+- **The must-change state is not sealed.** If the box reboots before the
+  first admin login, a restored store holds the one-time password's hash
+  as an ordinary password. It is no longer shown or forced, but it stays
+  valid; it was printed only on that earlier boot's COM1. Roadmap.
 - **No PAM-style plugin chain.** Auth is hard-coded to local password.
 - **No 2FA.** TOTP / WebAuthn / FIDO2 — Roadmap.
 - **No Kerberos / domain login.** Local accounts only.

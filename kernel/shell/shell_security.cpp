@@ -351,6 +351,36 @@ void CmdLoginCmd(u32 argc, char** argv)
         ConsoleWriteln("LOGIN: USAGE: LOGIN <USER> <PASSWORD>");
         return;
     }
+    // First-boot one-time password (A-S3): AuthLogin refuses it, so the
+    // shell path, like the login gate, must change it before logging in.
+    if (duetos::core::AuthPasswordChangeRequired(argv[1]))
+    {
+        constexpr u32 kMinNewPasswordChars = 8;
+        if (argc < 4)
+        {
+            ConsoleWriteln("LOGIN: ONE-TIME PASSWORD MUST BE CHANGED: LOGIN <USER> <ONE-TIME> <NEW>");
+            return;
+        }
+        u32 new_len = 0;
+        while (argv[3][new_len] != '\0')
+        {
+            ++new_len;
+        }
+        if (new_len < kMinNewPasswordChars || StrEq(argv[2], argv[3]))
+        {
+            ConsoleWriteln("LOGIN: NEW PASSWORD MUST BE 8+ CHARACTERS AND DIFFER FROM THE ONE-TIME PASSWORD");
+            return;
+        }
+        if (!duetos::core::AuthChangePassword(argv[1], argv[2], argv[3]) || !AuthLogin(argv[1], argv[3]))
+        {
+            ConsoleWriteln("LOGIN: AUTHENTICATION FAILED");
+            return;
+        }
+        ClearShellElevation();
+        ConsoleWrite("LOGIN: PASSWORD CHANGED. WELCOME, ");
+        ConsoleWriteln(argv[1]);
+        return;
+    }
     if (!AuthLogin(argv[1], argv[2]))
     {
         ConsoleWriteln("LOGIN: AUTHENTICATION FAILED");

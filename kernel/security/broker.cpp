@@ -446,18 +446,14 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
 namespace
 {
 
-// Self-test hook: a prompt hook that returns a hard-coded password
-// (whatever the seeded admin account uses, "admin"). Lets the
-// self-test exercise the cache + role gate + verify glue without
-// any actual keyboard input.
+// Self-test hook: a prompt hook that returns the admin password the
+// self-tests may use right now (the boot self-test credential, see
+// AuthSelfTestAdminPassword; there is no well-known default). Lets the
+// self-test exercise the cache + role gate + verify glue without any
+// actual keyboard input.
 bool SelfTestPromptOk(const char* /*reason*/, char* out_pw, u32 cap)
 {
-    const char* p = "admin";
-    u32 i = 0;
-    for (; p[i] != '\0' && i + 1 < cap; ++i)
-        out_pw[i] = p[i];
-    out_pw[i] = '\0';
-    return true;
+    return duetos::core::AuthSelfTestAdminPassword(out_pw, cap);
 }
 
 bool SelfTestPromptBad(const char* /*reason*/, char* out_pw, u32 cap)
@@ -476,6 +472,23 @@ void BrokerSelfTest()
 {
     arch::SerialWrite("[broker] self-test: role gate + verify + cache glue\n");
 
+    // The self-test logs admin in with the boot self-test credential. On a
+    // boot that adopted a store holding an operator password (window
+    // closed by AuthInit) no usable credential exists: skip, don't panic.
+    if (!AuthIsAuthenticated())
+    {
+        char probe_pw[32] = {};
+        const bool usable = duetos::core::AuthSelfTestAdminPassword(probe_pw, sizeof(probe_pw)) &&
+                            !duetos::core::AuthPasswordChangeRequired("admin");
+        for (u32 i = 0; i < sizeof(probe_pw); ++i)
+            static_cast<volatile char*>(probe_pw)[i] = '\0';
+        if (!usable)
+        {
+            arch::SerialWrite("[broker] self-test SKIP (no usable admin self-test credential)\n");
+            return;
+        }
+    }
+
     // Construct a synthetic process with static storage so the full
     // Process authority state and lock are zero-initialized without
     // consuming the boot stack.
@@ -491,14 +504,18 @@ void BrokerSelfTest()
         Panic("broker", "self-test: synthetic authorization create failed");
 
     // Self-test relies on the seeded admin account (auth.cpp init).
-    // The broker is called BEFORE LoginStart in the boot order, so
-    // no session is yet active — temporarily log admin in for the
-    // duration of the test, then log out.
+    // The broker runs inside the boot self-test window, before any
+    // login surface, so no session is yet active: temporarily log admin
+    // in for the duration of the test, then log out.
     const bool had_session = AuthIsAuthenticated();
     if (!had_session)
     {
-        if (!duetos::core::AuthLogin("admin", "admin"))
-            Panic("broker", "self-test: admin/admin verify failed");
+        char admin_pw[32] = {};
+        if (!duetos::core::AuthSelfTestAdminPassword(admin_pw, sizeof(admin_pw)) ||
+            !duetos::core::AuthLogin("admin", admin_pw))
+            Panic("broker", "self-test: admin self-test credential rejected");
+        for (u32 i = 0; i < sizeof(admin_pw); ++i)
+            static_cast<volatile char*>(admin_pw)[i] = '\0';
     }
 
     BrokerSetPromptHook(SelfTestPromptOk);

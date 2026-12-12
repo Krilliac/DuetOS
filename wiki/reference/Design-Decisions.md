@@ -15489,3 +15489,41 @@ _2026-08-13_
   interface + port alone, and accepting spoofed loopback addresses from the wire.
 - **Revisit when:** A real loopback network interface lands (then loopback TCP goes through it, and the
   martian rule stays for physical NICs only).
+
+### No well-known default credential; image guard boots in Enforce; `block_unsigned` fails closed (2026-12-12)
+
+- **Scope & commit:** deep-pass findings A-S3, A-S8, A-S9 (ab028464 + follow-up). Files:
+  `kernel/security/{auth,login,guard,guard_boot_policy.h,guard_mitigations.h}`, `kernel/apps/taskman.cpp`.
+  Pages: [`Auth-and-Login`](../security/Auth-and-Login.md#first-boot-credentials),
+  [`Security-Exceptions`](../security/Security-Exceptions.md#image-guard-boot-mode).
+- **Decision:**
+  1. A fresh account store gets an admin with a random per-boot one-time password. It is printed to COM1
+     only and shown on the login screen until it is changed. It cannot open a session: the login gate and
+     the shell `login` force a change first. Guest gets an unknown random password, so it is disabled; so
+     does a passwordless guest in a restored store. Debug boot self-tests use a self-test credential. Boot
+     bringup rotates it right after the last auth self-test, before any input, network or login surface,
+     closing the window atomically and ending any session from inside it. Without hardware entropy the
+     password is still drawn, but it is flagged weak. Tools read the one-time password from serial;
+     in-kernel probes use an internal API.
+  2. The image guard boots in Enforce. `guard=advisory` is an operator choice, logged as a warning. Unknown
+     `guard=` values fall back to Enforce, and there is no cmdline `guard=off`. A Warn verdict on bytes in
+     kernel `.rodata` is allowed without a prompt; a Deny verdict there still prompts.
+  3. `block_unsigned` treats every PE as unsigned until an Authenticode verifier exists. A certificate
+     table being present is not a signature.
+  4. Task Manager's End task requires an admin session. The guard prompt answers only to an
+     authenticated admin with the login gate down; allow needs `y`/`a` then Enter after a settle period,
+     and typed-ahead input is flushed. The Control Center guard toggle needs an admin session.
+  5. The default mitigation policy stays `Permissive`, so `block_unsigned` applies only through
+     per-image rules until an Authenticode verifier exists.
+- **Why:** `admin / admin` and a passwordless guest give anyone at the console, or on serial, a session.
+  An Advisory default means the guard never blocks anything on an unattended boot. Counting "has a
+  certificate directory" as signed lets any PE pass by adding an empty or forged one.
+- **Rules out:** Any hard-coded or documented default password, including in tests and harnesses.
+  A session opened with the one-time password. Closing the self-test window lazily (at the login gate or
+  idle-lock start). Writing the one-time password into the framebuffer console. A guard prompt that a
+  non-admin, the login screen or a buffered keystroke can answer.
+  Re-enabling a passwordless guest. Advisory or Off as the boot default. A cmdline token that turns the guard
+  off. Trusting `IMAGE_DIRECTORY_ENTRY_SECURITY` presence as a signature.
+- **Revisit when:** The first-boot installer replaces the one-time password, forced password change at
+  first login lands, or a real Authenticode verifier (cert chain + trust anchors) lands, which is when
+  `authenticode_verified` can start being set.

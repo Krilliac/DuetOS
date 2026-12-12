@@ -718,6 +718,9 @@ struct ImageMitigationTable
             entries[i].policy = ImageMitigationPolicy{};
         }
         count = 0u;
+        // GAP: default policy is Permissive (no block_unsigned), so unsigned images load under Enforce
+        // unless a per-image rule sets block_unsigned. With no Authenticode verifier every PE counts as
+        // unsigned and a blocking default would refuse them all - revisit when a verifier lands.
         default_policy = ImageMitigationPolicy::Permissive();
     }
 

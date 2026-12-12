@@ -12,9 +12,11 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
+#include "security/auth.h"
 #include "security/exploit_regression.h"
 #include "security/login.h"
 #include "util/compiler.h"
+#include "util/random.h"
 
 namespace duetos::security
 {
@@ -321,6 +323,28 @@ void ClearLoginFieldsPaced()
         }
     }
 
+    // There is no well-known default credential (deep-pass A-S3), and the
+    // admin one-time password cannot open a session (forced change). The
+    // login-gate recovery below logs in as a dedicated non-admin fuzz
+    // account with a random password minted for this run instead.
+    static constexpr const char* kFuzzUser = "guifuzz";
+    static char fuzz_pw[17] = {};
+    {
+        constexpr char kAlphabet[] = "abcdefghijkmnopqrstuvwxyz2345679";
+        duetos::u8 raw[16] = {};
+        duetos::core::RandomFillBytes(raw, sizeof(raw));
+        for (duetos::u32 i = 0; i < 16; ++i)
+        {
+            fuzz_pw[i] = kAlphabet[raw[i] & 31u];
+        }
+        fuzz_pw[16] = '\0';
+        if (!duetos::core::AuthAddUser(kFuzzUser, fuzz_pw, duetos::core::AuthRole::User))
+        {
+            SerialWrite("[gui-fuzz] WARN: could not create the fuzz login account; gate recovery disabled\n");
+            fuzz_pw[0] = '\0';
+        }
+    }
+
     const duetos::u64 start = duetos::arch::TimerTicks();
     const duetos::u64 deadline = start + static_cast<duetos::u64>(g_cfg.secs) * 100ULL;
     duetos::u64 iters = 0;
@@ -479,21 +503,21 @@ void ClearLoginFieldsPaced()
 
         // Re-entered the login gate (a Ctrl+Alt path or screensaver
         // armed it)? Clear any stray fuzz characters from both fields
-        // first, then type the seeded default creds to climb back to
-        // the desktop instead of wedging on the login gate.
-        if (LoginIsActive())
+        // first, then type the fuzz account's credential to climb back
+        // to the desktop instead of wedging on the login gate.
+        if (LoginIsActive() && fuzz_pw[0] != '\0')
         {
             ClearLoginFieldsPaced();
-            const char* u = "admin";
+            const char* u = kFuzzUser;
             for (duetos::u32 i = 0; u[i] != '\0'; ++i)
             {
                 InjectKey(static_cast<duetos::u16>(u[i]), 0);
             }
             InjectKey(duetos::drivers::input::kKeyTab, 0);
             duetos::sched::SchedSleepTicks(1);
-            for (duetos::u32 i = 0; u[i] != '\0'; ++i)
+            for (duetos::u32 i = 0; fuzz_pw[i] != '\0'; ++i)
             {
-                InjectKey(static_cast<duetos::u16>(u[i]), 0);
+                InjectKey(static_cast<duetos::u16>(fuzz_pw[i]), 0);
             }
             InjectKey(duetos::drivers::input::kKeyEnter, 0);
             duetos::sched::SchedSleepTicks(20);

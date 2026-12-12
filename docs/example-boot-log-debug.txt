@@ -267,7 +267,7 @@ BdsDxe: starting Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1
 [clock] self-test OK (digit mask + row fit)
 [gfxdemo] self-test OK (sin LUT, FxMul, PRNG, Mandelbrot)
 [settings] self-test OK
-[t~0ms] [I] auth : seeded default accounts (admin, guest)
+[t~0ms] [I] auth : seeded accounts: admin holds the boot self-test credential until the window closes
 [t~0ms] [I] auth : self-test OK
 [boot] cmdline: "boot=desktop theme=classic"
 [t~0ms] [I] fs/ramfs : boottrace snapshot bytes   val=0x768 (1896)
@@ -691,7 +691,7 @@ duet$ (no stdin yet — exiting)
 [t=6719.730ms] [I] drivers/ahci : summary   controllers=0x2 (2)   sata_ports_online=0x1 (1)
 [ahci] self-test OK (LBA 0 read + 0x55AA signature present)
 [boot] Starting security guard.
-[guard] init (mode=advisory)
+[guard] init (mode=enforce, source=default)
 [guard] no persistent allowlist (first boot or cleared)
 [guard] self-test OK (clean-elf allowed; injection-pe denied)
 [tmpfs] self-test OK (touch+write+append+read+enum+unlink+validate)

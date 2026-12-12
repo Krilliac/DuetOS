@@ -435,6 +435,17 @@ void TestTaskmanKillNeedsAdmin()
     EXPECT_TRUE(sched::Killed(107));
     EXPECT_FALSE(sched::Killed(1));
     EXPECT_EQ(sched::g_pid_kill_calls, 1u);
+
+    // Protected tasks (pid 0/1) are refused at confirm time too, even for admin.
+    sched::ResetModel();
+    sched::g_tasks.push_back({1, 1, false});
+    duetos::drivers::video::g_last_notify = nullptr;
+    duetos::apps::taskman::g_kill_target_pid = 1;
+    duetos::apps::taskman::OnKillConfirm(DialogResult::Ok, nullptr, nullptr);
+    EXPECT_FALSE(sched::Killed(1));
+    EXPECT_EQ(sched::g_tid_kill_calls + sched::g_pid_kill_calls, 0u);
+    EXPECT_TRUE(duetos::drivers::video::g_last_notify != nullptr &&
+                std::strcmp(duetos::drivers::video::g_last_notify, "taskman: protected task") == 0);
 }
 
 // E-S5b + E-S3: live-update.

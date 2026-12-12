@@ -2330,6 +2330,15 @@ void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/,
     duetos::drivers::video::CompositorUnlock();
     if (r != duetos::drivers::video::DialogResult::Ok || target_pid == 0)
         return;
+    // Re-check the protected-task rule (pid 0/1) at confirm time too; the
+    // dialog path checks it on the selected row, this path trusts nothing.
+    if (target_pid <= 1)
+    {
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShow("taskman: protected task");
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
     if (!duetos::core::AuthIsAdmin())
     {
         duetos::drivers::video::CompositorLock();

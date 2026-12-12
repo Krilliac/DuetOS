@@ -40,6 +40,7 @@
 #include "security/auth.h"
 #include "time/tick.h"
 #include "util/datetime.h"
+#include "util/string.h"
 
 namespace duetos::core
 {
@@ -49,6 +50,8 @@ using duetos::drivers::video::ChromeTextMeasure;
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextRoleHeight;
 using duetos::drivers::video::ChromeTextWeight;
+using duetos::drivers::video::ConsoleClear;
+using duetos::drivers::video::ConsoleRedraw;
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
@@ -96,6 +99,16 @@ struct State
     // successful unlock and on LoginReopen.
     bool locked;
     char locked_user[kUsernameFieldMax];
+
+    // Forced password change at first login (A-S3). The account holds the
+    // first-boot one-time password, which AuthLogin refuses: once it
+    // verifies, `changing` is set, `old_password` keeps it, and the next
+    // submit of the password field is the NEW password.
+    bool changing;
+    char old_password[kPasswordFieldMax];
+    // The TTY banner printed the one-time password into the console grid;
+    // clear the grid (and the mux scrollback) once a session opens.
+    bool otp_on_console;
 };
 
 constinit State g_login = {};
@@ -121,6 +134,73 @@ void ScrubText(char* buf, u32 cap)
 
 // Room for the 16-char one-time password plus NUL (see auth.cpp).
 constexpr u32 kFirstBootPwBuf = 24;
+
+// Minimum length of the password chosen at the forced first-login change.
+constexpr u32 kMinNewPasswordChars = 8;
+
+void EndChangeStage()
+{
+    ScrubText(g_login.old_password, sizeof(g_login.old_password));
+    g_login.changing = false;
+}
+
+enum class SubmitOutcome : u8
+{
+    Opened,          // session open
+    NeedNewPassword, // one-time password verified: collect a new one
+    NewPasswordWeak, // new password too short / same as the old one: ask again
+    Failed,          // wrong credentials, or the change was refused
+};
+
+// Shared by the TTY and GUI submit paths. Runs KDFs (task context).
+SubmitOutcome SubmitCredentialsOrChange()
+{
+    if (g_login.changing)
+    {
+        if (g_login.password_len < kMinNewPasswordChars || StrEqual(g_login.password, g_login.old_password))
+        {
+            ScrubText(g_login.password, sizeof(g_login.password));
+            g_login.password_len = 0;
+            return SubmitOutcome::NewPasswordWeak;
+        }
+        const bool ok = AuthChangePassword(g_login.username, g_login.old_password, g_login.password) &&
+                        AuthLogin(g_login.username, g_login.password);
+        EndChangeStage();
+        if (ok)
+        {
+            KLOG_INFO("login", "first-login password change completed");
+        }
+        return ok ? SubmitOutcome::Opened : SubmitOutcome::Failed;
+    }
+    if (AuthPasswordChangeRequired(g_login.username))
+    {
+        if (!AuthVerify(g_login.username, g_login.password))
+        {
+            return SubmitOutcome::Failed;
+        }
+        for (u32 i = 0; i < sizeof(g_login.old_password); ++i)
+        {
+            g_login.old_password[i] = g_login.password[i];
+        }
+        ScrubText(g_login.password, sizeof(g_login.password));
+        g_login.password_len = 0;
+        g_login.changing = true;
+        return SubmitOutcome::NeedNewPassword;
+    }
+    return AuthLogin(g_login.username, g_login.password) ? SubmitOutcome::Opened : SubmitOutcome::Failed;
+}
+
+// The session is open: drop the one-time password from the console grid
+// and scrollback the TTY banner wrote it into.
+void ScrubConsoleOtp()
+{
+    if (g_login.otp_on_console)
+    {
+        ConsoleClear();
+        ConsoleRedraw();
+        g_login.otp_on_console = false;
+    }
+}
 
 bool LockedSameUser(const char* submitted)
 {
@@ -192,7 +272,12 @@ void TtyPrintBanner()
     {
         ConsoleWrite("  FIRST BOOT: admin / ");
         ConsoleWriteln(otp);
-        ConsoleWriteln("  (ONE-TIME; CHANGE IT WITH PASSWD)");
+        ConsoleWriteln("  (ONE-TIME; A NEW PASSWORD IS REQUIRED AT FIRST LOGIN)");
+        if (AuthFirstBootPasswordWeak())
+        {
+            ConsoleWriteln("  WARNING: DRAWN WITHOUT HARDWARE ENTROPY - TREAT AS WEAK");
+        }
+        g_login.otp_on_console = true;
     }
     ScrubText(otp, sizeof(otp));
     ConsoleWriteln("");
@@ -271,8 +356,18 @@ bool TtySubmit()
         KLOG_WARN("login", "tty unlock attempted for different user");
         return true;
     }
-    if (AuthLogin(g_login.username, g_login.password))
+    const SubmitOutcome outcome = SubmitCredentialsOrChange();
+    if (outcome == SubmitOutcome::NeedNewPassword || outcome == SubmitOutcome::NewPasswordWeak)
     {
+        ConsoleWriteln(outcome == SubmitOutcome::NeedNewPassword
+                           ? "ONE-TIME PASSWORD ACCEPTED. CHOOSE A NEW PASSWORD."
+                           : "NEW PASSWORD MUST BE 8+ CHARACTERS AND DIFFER FROM THE ONE-TIME PASSWORD.");
+        ConsoleWrite("NEW PASSWORD: ");
+        return true;
+    }
+    if (outcome == SubmitOutcome::Opened)
+    {
+        ScrubConsoleOtp();
         ConsoleWrite("WELCOME, ");
         ConsoleWriteln(g_login.username);
         ConsoleWriteln("");
@@ -591,15 +686,23 @@ void GuiRepaint()
     // password on the local screen until it is used or changed.
     {
         char otp[kFirstBootPwBuf];
-        char hint[48];
-        if (AuthFirstBootAdminPassword(otp, sizeof(otp)))
+        char hint[56];
+        if (g_login.changing)
+        {
+            ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, "first login: type a NEW password (8+ chars)",
+                           kHintInk, ThemeCurrent().taskbar_bg);
+        }
+        else if (AuthFirstBootAdminPassword(otp, sizeof(otp)))
         {
             const char* prefix = "first boot: admin / ";
+            const char* suffix = AuthFirstBootPasswordWeak() ? " (WEAK RNG)" : "";
             u32 o = 0;
             for (u32 i = 0; prefix[i] != '\0' && o + 1 < sizeof(hint); ++i)
                 hint[o++] = prefix[i];
             for (u32 i = 0; otp[i] != '\0' && o + 1 < sizeof(hint); ++i)
                 hint[o++] = otp[i];
+            for (u32 i = 0; suffix[i] != '\0' && o + 1 < sizeof(hint); ++i)
+                hint[o++] = suffix[i];
             hint[o] = '\0';
             ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, hint, kHintInk, ThemeCurrent().taskbar_bg);
         }
@@ -718,7 +821,16 @@ bool GuiTrySubmit()
         GuiRepaint();
         return true;
     }
-    if (AuthLogin(g_login.username, g_login.password))
+    const SubmitOutcome outcome = SubmitCredentialsOrChange();
+    if (outcome == SubmitOutcome::NeedNewPassword || outcome == SubmitOutcome::NewPasswordWeak)
+    {
+        g_login.focus = Field::Password;
+        g_login.status =
+            outcome == SubmitOutcome::NewPasswordWeak ? "NEW PASSWORD: 8+ CHARS, NOT THE ONE-TIME ONE" : nullptr;
+        GuiRepaint();
+        return true;
+    }
+    if (outcome == SubmitOutcome::Opened)
     {
         ClearField(g_login.username, &g_login.username_len);
         ClearField(g_login.password, &g_login.password_len);
@@ -811,6 +923,7 @@ void LoginStart(LoginMode mode)
     // The login gate is the first point where a person can type a
     // credential: the boot self-test credential must be gone by now.
     AuthEndBootSelfTestWindow();
+    EndChangeStage();
     g_login.active = true;
     g_login.mode = mode;
     g_login.focus = Field::Username;

@@ -46,6 +46,8 @@
 #include "util/string.h"
 #include "util/types.h"
 #include "drivers/input/ps2kbd.h"
+#include "security/auth.h"
+#include "security/login.h"
 #include "drivers/video/framebuffer.h"
 #include "fs/fat32.h"
 #include "fs/tmpfs.h"
@@ -908,7 +910,7 @@ void DrawModal(const ImageDescriptor& desc, const Report& r)
         fb::FramebufferDrawString(mx + 32, line_y, FindingName(r.findings[i].code), kTextRgb, kBodyRgb);
     }
 
-    fb::FramebufferDrawString(mx + 16, my + mh - 40, "Allow once [y]   Always [a]   Deny [n]   (10s default-deny)",
+    fb::FramebufferDrawString(mx + 16, my + mh - 40, "Once [y Enter]  Always [a Enter]  Deny [n]  (10s deny)",
                               kHeaderRgb, kBodyRgb);
 }
 
@@ -946,12 +948,53 @@ struct GateOptions
     u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
 };
 
+// Ticks after the prompt appears during which allow keys are ignored, so
+// a keystroke the user was already typing (or one a malicious launcher
+// timed) cannot approve an image it never showed. 0.5 s at kTickHz=100.
+constexpr u64 kPromptSettleTicks = 50;
+
+// Drain both prompt channels. Bounded so a stuck RX line cannot wedge us.
+void FlushPromptInput()
+{
+    for (u32 i = 0; i < 512; ++i)
+    {
+        bool any = false;
+        if (SerialRxReady())
+        {
+            (void)SerialRxChar();
+            any = true;
+        }
+        if (duetos::drivers::input::Ps2KeyboardTryReadChar() != 0)
+        {
+            any = true;
+        }
+        if (!any)
+        {
+            return;
+        }
+    }
+}
+
 PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
     // Unified prompt: draws the modal dialog (if framebuffer is
     // live) AND emits the serial text. Answer accepted from
     // whichever channel responds first. 10s default-deny.
     using arch::SerialWrite;
+
+    // Only an authenticated admin with the login gate / lock screen down
+    // may answer. Everyone else (no session, a non-admin session, the
+    // login gate, early boot) gets a default-deny without a prompt: the
+    // prompt reads raw PS/2 + COM1, so otherwise anyone at the console,
+    // or a process timing a spawn while the user types, could approve.
+    if (!GuardPromptAuthorized(duetos::core::AuthIsAuthenticated(), duetos::core::AuthIsAdmin(),
+                               duetos::core::LoginIsActive()))
+    {
+        SerialWrite("[guard] prompt suppressed for ");
+        SerialWrite(desc.name);
+        SerialWrite(": no admin session at the console - default-deny\n");
+        return PromptChoice::Deny;
+    }
 
     // Hold the compositor short-circuit flag for the entire prompt
     // lifetime — `DesktopCompose` returns immediately while this is
@@ -980,8 +1023,10 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         SerialWrite(FindingName(r.findings[i].code));
         SerialWrite("\n");
     }
-    SerialWrite("[guard]  Allow once [y] / Always — add exception [a] / Deny [n] — 10s default-deny. > ");
+    SerialWrite("[guard]  Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. > ");
 
+    // Never honour a keystroke buffered before the prompt existed.
+    FlushPromptInput();
     DrawModal(desc, r);
 
     // Timeout source: arch::TimerTicks() (scheduler-tick counter),
@@ -1000,6 +1045,8 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     const u64 window =
         (timeout_ticks_override != 0) ? timeout_ticks_override : (kPromptTimeoutSecs * ::duetos::time::kTickHz);
     const u64 deadline_ticks = start_ticks + window;
+    const u64 settle_ticks = start_ticks + kPromptSettleTicks;
+    GuardPromptKeys keys{};
     for (;;)
     {
         // Both channels feed the same decision table. `channel` only
@@ -1018,23 +1065,36 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
             channel = " (keyboard)\n";
         }
 
-        if (key == 'y' || key == 'Y')
+        const PromptKeyResult step = keys.Feed(key, arch::TimerTicks() >= settle_ticks);
+        if (step == PromptKeyResult::AllowOnce || step == PromptKeyResult::AllowAlways)
+        {
+            // Re-check authority at decision time: the session may have
+            // ended or been locked while the prompt was up.
+            if (!GuardPromptAuthorized(duetos::core::AuthIsAuthenticated(), duetos::core::AuthIsAdmin(),
+                                       duetos::core::LoginIsActive()))
+            {
+                SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
+                DrawModalDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);
+                return PromptChoice::Deny;
+            }
+        }
+        if (step == PromptKeyResult::AllowOnce)
         {
             SerialWrite("y");
             SerialWrite(channel);
-            SerialWrite("[guard] user ALLOWED once (no exception stored)\n");
+            SerialWrite("[guard] admin ALLOWED once (no exception stored)\n");
             DrawModalDecision("*** ALLOWED ONCE ***", 0x66EE66);
             return PromptChoice::AllowOnce;
         }
-        if (key == 'a' || key == 'A')
+        if (step == PromptKeyResult::AllowAlways)
         {
             SerialWrite("a");
             SerialWrite(channel);
-            SerialWrite("[guard] user ALLOWED and added a persistent exception\n");
-            DrawModalDecision("*** ALLOWED — EXCEPTION ADDED ***", 0x66EE66);
+            SerialWrite("[guard] admin ALLOWED and added a persistent exception\n");
+            DrawModalDecision("*** ALLOWED - EXCEPTION ADDED ***", 0x66EE66);
             return PromptChoice::AllowAlways;
         }
-        if (key == 'n' || key == 'N')
+        if (step == PromptKeyResult::Deny)
         {
             SerialWrite("n");
             SerialWrite(channel);

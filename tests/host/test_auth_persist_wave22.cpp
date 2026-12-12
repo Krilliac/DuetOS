@@ -15,6 +15,7 @@
 #include "security/persistence.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#include "util/random.h"
 
 #include <atomic>
 #include <cstdio>
@@ -61,6 +62,13 @@ bool IsEmulator()
 
 namespace duetos::core
 {
+
+// Entropy tier the auth code sees (first-boot password strength flag).
+EntropyTier g_host_entropy_tier = EntropyTier::Rdrand;
+EntropyTier RandomCurrentTier()
+{
+    return g_host_entropy_tier;
+}
 
 void RandomFillBytes(void* buf, u64 len)
 {
@@ -323,7 +331,7 @@ void TestSnapshotExportImportAndTamper()
     // Mutate live table + establish an active session.
     EXPECT_TRUE(AuthDeleteUser("alice"));
     EXPECT_TRUE(AuthAddUser("bob", "bob-pw", AuthRole::User));
-    EXPECT_TRUE(AuthLogin("admin", admin_pw.c_str()));
+    EXPECT_TRUE(AuthLogin("bob", "bob-pw"));
     EXPECT_TRUE(AuthIsAuthenticated());
 
     AccountView v{};
@@ -831,15 +839,48 @@ void TestNoWellKnownDefaultCredential()
     (void)AuthUnlockUser("admin");
     EXPECT_TRUE(otp == AdminOtp());
 
-    // First admin login works and retires the on-screen hint.
-    EXPECT_TRUE(AuthLogin("admin", otp.c_str()));
+    // In-kernel probes (pentest=gui, guifuzz, brute-force probe, broker
+    // self-test) get the admin password through the self-test credential
+    // path, never a literal: outside a self-test window that is the OTP.
+    {
+        char buf[32] = {};
+        EXPECT_TRUE(AuthSelfTestAdminPassword(buf, sizeof(buf)));
+        EXPECT_TRUE(otp == buf);
+        EXPECT_TRUE(AuthVerify("admin", buf));
+        char tiny[4] = {'x', 'x', 'x', 'x'};
+        EXPECT_FALSE(AuthSelfTestAdminPassword(tiny, sizeof(tiny)));
+        EXPECT_EQ(tiny[0], '\0');
+    }
+
+    // Forced change at first login: the one-time password verifies but can
+    // never open a session; a change retires it and the new one logs in.
+    EXPECT_TRUE(AuthPasswordChangeRequired("admin"));
+    EXPECT_FALSE(AuthPasswordChangeRequired("guest"));
+    EXPECT_FALSE(AuthLogin("admin", otp.c_str()));
+    EXPECT_FALSE(AuthIsAuthenticated());
+    EXPECT_TRUE(AuthVerify("admin", otp.c_str()));
+    EXPECT_FALSE(AuthFirstBootPasswordWeak());
+    EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "w2g-first-change"));
+    EXPECT_FALSE(AuthPasswordChangeRequired("admin"));
+    EXPECT_TRUE(AuthLogin("admin", "w2g-first-change"));
     EXPECT_TRUE(AuthIsAdmin());
     {
         char buf[32] = {'x'};
         EXPECT_FALSE(AuthFirstBootAdminPassword(buf, sizeof(buf)));
         EXPECT_EQ(buf[0], '\0');
+        char st[32] = {'x'};
+        EXPECT_FALSE(AuthSelfTestAdminPassword(st, sizeof(st)));
+        EXPECT_EQ(st[0], '\0');
     }
     AuthLogout();
+
+    // Without hardware entropy the one-time password is flagged weak.
+    g_host_entropy_tier = EntropyTier::Splitmix;
+    ResetCleanAuth();
+    EXPECT_TRUE(AuthFirstBootPasswordWeak());
+    g_host_entropy_tier = EntropyTier::Rdrand;
+    ResetCleanAuth();
+    EXPECT_FALSE(AuthFirstBootPasswordWeak());
 
     // Every boot draws a fresh password; a password change retires the hint.
     ResetCleanAuth();
@@ -866,6 +907,24 @@ void TestNoWellKnownDefaultCredential()
     (void)AuthUnlockUser("admin");
     const std::string otp4 = AdminOtp();
     EXPECT_TRUE(AuthVerify("admin", otp4.c_str()));
+
+    // A restored store with a passwordless guest (older builds) is adopted
+    // with the guest disabled.
+    EXPECT_TRUE(AuthChangePassword("guest", nullptr, ""));
+    {
+        AccountView gv{};
+        EXPECT_TRUE(AuthAccountByName("guest", &gv));
+        EXPECT_FALSE(gv.has_password);
+    }
+    AuthInit(); // adopts the store with the passwordless guest
+    EXPECT_FALSE(AuthVerify("guest", ""));
+    EXPECT_FALSE(AuthLogin("guest", ""));
+    {
+        AccountView gv{};
+        EXPECT_TRUE(AuthAccountByName("guest", &gv));
+        EXPECT_TRUE(gv.has_password);
+    }
+    (void)AuthUnlockUser("guest");
     AuthSetPersistenceBackend(nullptr);
     AuthClearPersistedForTest();
 }
@@ -895,6 +954,7 @@ void TestSelfTestsAndLockContract()
 
 } // namespace
 
+#if !defined(DUETOS_W2G_AUTH_WINDOW_TEST)
 int main()
 {
     TestSnapshotExportImportAndTamper();
@@ -907,3 +967,4 @@ int main()
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
 }
+#endif

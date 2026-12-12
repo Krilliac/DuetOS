@@ -19,13 +19,20 @@ emulated by q35.
 Usage:
     tools/security/attack_from_gui.py [admin|guest] [--preset NAME]
 
-The role selects which seed account to log in as (both ship in the
-kernel image — admin/admin and guest with empty password). Output goes
-to build/<preset>/security/attack-from-gui/.
+The role selects which seed account to drive. There is no well-known
+default credential (deep-pass A-S3): `admin` logs in with the first-boot
+one-time password the kernel prints to serial
+(`[auth] first-boot admin one-time password: X`) and completes the forced
+first-login password change with a fresh random password, and `guest` is seeded
+disabled, so the guest run asserts that an empty-password guest login is
+REFUSED (exit 0 on refusal, 3 if it opened a session). Output goes to
+build/<preset>/security/attack-from-gui/.
 """
 
 import argparse
 import os
+import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -119,6 +126,26 @@ def screendump(sock: socket.socket, dest: Path) -> None:
     send(sock, f"screendump {dest}", delay=0.8)
 
 
+ADMIN_OTP_RE = re.compile(rb"\[auth\] first-boot admin one-time password: ([a-z0-9]+)")
+
+
+def read_admin_otp(serial_log: Path, timeout: float = 30.0) -> str | None:
+    """Return the admin one-time password the kernel printed to serial."""
+    ansi = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if serial_log.is_file():
+            try:
+                blob = ansi.sub(b"", serial_log.read_bytes())
+            except OSError:
+                blob = b""
+            matches = ADMIN_OTP_RE.findall(blob)
+            if matches:
+                return matches[-1].decode()
+        time.sleep(0.5)
+    return None
+
+
 def wait_for_serial_line(serial_log: Path, marker: str, timeout: float) -> bool:
     # Serial log carries ANSI colour escapes + CRLF/CR/LF mixed line
     # terminators (the klog colouriser emits CR+LF inside a single
@@ -202,7 +229,7 @@ def serial_tail(serial_log: Path, n: int = 4096) -> str:
     return text[-n:]
 
 
-def pentest_run(role: str, password: str, preset: str) -> int:
+def pentest_run(role: str, preset: str) -> int:
     workdir = REPO_ROOT / "build" / preset / "security" / f"attack-from-gui-{role}"
     workdir.mkdir(parents=True, exist_ok=True)
     serial_log = workdir / "serial.log"
@@ -218,6 +245,14 @@ def pentest_run(role: str, password: str, preset: str) -> int:
             return 1
         # Settle so the GUI has painted the login panel.
         time.sleep(3.0)
+        password = ""
+        if role == "admin":
+            otp = read_admin_otp(serial_log)
+            if otp is None:
+                log("no first-boot admin one-time password on serial; dumping tail:")
+                sys.stdout.write(serial_tail(serial_log, 2000))
+                return 1
+            password = otp
 
         mon = monitor_connect(monitor_sock)
         try:
@@ -241,6 +276,20 @@ def pentest_run(role: str, password: str, preset: str) -> int:
             send(mon, "sendkey tab")
             type_string(mon, password)
             send(mon, "sendkey ret", delay=1.0)
+            if role == "guest":
+                # The built-in guest is disabled: an empty password must not
+                # open a session.
+                if wait_for_serial_line(serial_log, "session opened", timeout=15):
+                    log("FAIL: built-in guest opened a session with an empty password")
+                    return 3
+                log("PASS: built-in guest refused an empty password")
+                screendump(mon, workdir / "03-guest-refused.ppm")
+                return 0
+            if role == "admin":
+                # Forced change at first login: the gate now wants a new password.
+                time.sleep(2.0)
+                type_string(mon, secrets.token_hex(8))
+                send(mon, "sendkey ret", delay=1.0)
             if not wait_for_serial_line(serial_log, "session opened", timeout=25):
                 log("login never succeeded; dumping tail:")
                 sys.stdout.write(serial_tail(serial_log, 2000))
@@ -313,8 +362,7 @@ def main() -> int:
                     choices=("admin", "guest"))
     ap.add_argument("--preset", default="x86_64-debug")
     args = ap.parse_args()
-    password = "admin" if args.role == "admin" else ""
-    return pentest_run(args.role, password, args.preset)
+    return pentest_run(args.role, args.preset)
 
 
 if __name__ == "__main__":

@@ -165,4 +165,60 @@ enum class GateAction : u8
     return size <= h - b;
 }
 
+/// Who may answer a guard prompt (deep-pass review): only an authenticated
+/// admin session with the login gate / lock screen down. Anyone else gets a
+/// default-deny without a prompt, so a non-admin cannot approve a Deny
+/// verdict by pressing a key, and nothing can be approved at the login gate.
+[[nodiscard]] constexpr bool GuardPromptAuthorized(bool authenticated, bool admin, bool login_gate_active) noexcept
+{
+    return authenticated && admin && !login_gate_active;
+}
+
+enum class PromptKeyResult : u8
+{
+    Pending,
+    Deny,
+    AllowOnce,
+    AllowAlways,
+};
+
+/// Prompt key state machine. Allow needs an explicit two-key sequence
+/// (`y` or `a`, then Enter); any other key disarms. `n` denies at once.
+/// Keys arriving before the prompt has `settled` (typed-ahead or buffered
+/// before the prompt appeared) are ignored, except `n`.
+struct GuardPromptKeys
+{
+    u8 armed = 0; // 0 = nothing, 1 = allow once, 2 = allow always
+
+    [[nodiscard]] constexpr PromptKeyResult Feed(char key, bool settled) noexcept
+    {
+        if (key == 'n' || key == 'N')
+            return PromptKeyResult::Deny;
+        if (key == 0 || !settled)
+            return PromptKeyResult::Pending;
+        if (key == 'y' || key == 'Y')
+        {
+            armed = 1;
+            return PromptKeyResult::Pending;
+        }
+        if (key == 'a' || key == 'A')
+        {
+            armed = 2;
+            return PromptKeyResult::Pending;
+        }
+        if (key == '\r' || key == '\n')
+        {
+            const u8 was = armed;
+            armed = 0;
+            if (was == 1)
+                return PromptKeyResult::AllowOnce;
+            if (was == 2)
+                return PromptKeyResult::AllowAlways;
+            return PromptKeyResult::Pending;
+        }
+        armed = 0;
+        return PromptKeyResult::Pending;
+    }
+};
+
 } // namespace duetos::security

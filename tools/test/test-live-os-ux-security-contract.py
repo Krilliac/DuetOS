@@ -33,6 +33,15 @@ def _load_module(mod_name: str, path: Path):
 
 
 suite_mod = _load_module("live_os_ux_and_security_suite", ROOT / "tools" / "test" / "live-os-ux-and-security-suite.py")
+
+# A-S3: the kernel prints a per-boot admin one-time password to serial; the
+# live purple stage must use it (and the forced change), never admin/admin.
+_PURPLE_OTP = "abcd2345efgh6789"
+_PURPLE_BOOT_SERIAL = (
+    "[purple] self-test PASS\n"
+    "boot : metrics bringup-complete\n"
+    f"[auth] first-boot admin one-time password: {_PURPLE_OTP}\n"
+)
 pentest_mod = _load_module("run_pentest_gui", ROOT / "tools" / "security" / "run_pentest_gui.py")
 import drsh_attack  # noqa: E402
 import drsh_desktop  # noqa: E402
@@ -342,6 +351,7 @@ class _MockQmpServer:
         self.commands: list[dict[str, object]] = []
         self.key_chords: list[tuple[str, ...]] = []
         self.hmp_lines: list[str] = []
+        self.submitted_lines: list[str] = []
         self._frame_seq = 0
         self._light_theme = False
         self._tty_line = ""
@@ -431,6 +441,7 @@ class _MockQmpServer:
                         elif keys == ("ret",):
                             submitted = self._tty_line.strip()
                             self._tty_line = ""
+                            self.submitted_lines.append(submitted)
                             if submitted == "purple":
                                 if self.purple_mode == "pass_20":
                                     self._append_serial(
@@ -566,7 +577,7 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             out_ok = Path(tmp) / "purple_ok"
             out_ok.mkdir(parents=True, exist_ok=True)
             slog_ok = out_ok / "serial.log"
-            slog_ok.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            slog_ok.write_text(_PURPLE_BOOT_SERIAL, encoding="utf-8")
             srv_ok = _MockQmpServer(slog_ok, purple_mode="pass_20")
             try:
                 args = suite_mod.parse_args(
@@ -591,11 +602,51 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0, summary_ok)
             self.assertTrue(summary_ok["ok"])
             self.assertIn("live_admin_purple_scorecard", [s["name"] for s in summary_ok["stages"]])
+            # No well-known credential (A-S3): the stage logs in with the one-time
+            # password from serial and completes the forced change in one line.
+            logins = [ln for ln in srv_ok.submitted_lines if ln.startswith("login admin")]
+            self.assertEqual(len(logins), 1, srv_ok.submitted_lines)
+            parts = logins[0].split()
+            self.assertEqual(parts[:3], ["login", "admin", _PURPLE_OTP])
+            self.assertEqual(len(parts), 4)
+            self.assertNotEqual(parts[3], _PURPLE_OTP)
+            self.assertNotIn("login admin admin", srv_ok.submitted_lines)
+
+            # Without the one-time password line on serial the stage fails closed
+            # instead of guessing a password.
+            out_noopt = Path(tmp) / "purple_no_otp"
+            out_noopt.mkdir(parents=True, exist_ok=True)
+            slog_noopt = out_noopt / "serial.log"
+            slog_noopt.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            srv_noopt = _MockQmpServer(slog_noopt, purple_mode="pass_20")
+            try:
+                args_noopt = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{srv_noopt.port}",
+                        "--serial-log",
+                        str(slog_noopt),
+                        "--out-dir",
+                        str(out_noopt),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                        "--run-purple",
+                    ]
+                )
+                summary_noopt, rc_noopt = suite_mod.run_suite(args_noopt)
+            finally:
+                srv_noopt.close()
+            self.assertEqual(rc_noopt, 1)
+            self.assertIn("live_admin_purple_scorecard", summary_noopt["stages_failed"])
+            self.assertFalse(any(ln.startswith("login") for ln in srv_noopt.submitted_lines))
 
             out_bad = Path(tmp) / "purple_bad"
             out_bad.mkdir(parents=True, exist_ok=True)
             slog_bad = out_bad / "serial.log"
-            slog_bad.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            slog_bad.write_text(_PURPLE_BOOT_SERIAL, encoding="utf-8")
             srv_bad = _MockQmpServer(slog_bad, purple_mode="fail_partial")
             try:
                 args_bad = suite_mod.parse_args(
@@ -624,7 +675,7 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             out_panic = Path(tmp) / "purple_panic"
             out_panic.mkdir(parents=True, exist_ok=True)
             slog_panic = out_panic / "serial.log"
-            slog_panic.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            slog_panic.write_text(_PURPLE_BOOT_SERIAL, encoding="utf-8")
             srv_panic = _MockQmpServer(slog_panic, purple_mode="panic")
             try:
                 args_panic = suite_mod.parse_args(

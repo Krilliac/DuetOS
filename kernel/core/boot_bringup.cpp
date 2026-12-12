@@ -4772,6 +4772,13 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::security::RbacSnapshotSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::GraceCacheSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::BrokerSelfTest());
+    // BrokerSelfTest is the last user of the boot self-test credential.
+    // Close the window here (debug builds rotate admin to a fresh one-time
+    // password; release builds just latch it closed), before the autologin
+    // branch, kbd-reader, network, pentest/fuzz harnesses or any login
+    // surface can reach AuthLogin. LoginStart / IdleLockTaskStart repeat the
+    // call as no-op backstops.
+    duetos::core::AuthEndBootSelfTestWindow();
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::TokenAdjustSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::security::session::MultiuserPkgRdpSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::MultiuserPkgRdpSrvSelfTest());

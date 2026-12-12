@@ -16,6 +16,49 @@ the firewall drops on its default policy. There is no permissive mode,
 no "allow on timeout" switch, and no blanket allow-everything token.
 Every widening of the gate is per-item, explicit, and logged.
 
+## Image guard boot mode
+
+The guard boots in **Enforce** (deep-pass A-S8, 2026-12-12). A Warn or
+Deny verdict opens the prompt above, which default-denies after 10 s. The
+mode comes from `GuardResolveBootMode` in
+`kernel/security/guard_boot_policy.h`:
+
+| Cmdline | Mode | Boot log |
+|---|---|---|
+| (none) | Enforce | `[guard] init (mode=enforce, source=default)` |
+| `guard=enforce` | Enforce | `source=operator cmdline` |
+| `guard=advisory` | Advisory (operator choice) | `source=operator cmdline` plus a `[W]` line; a Deny verdict is logged as `would DENY ... operator choice` and the image loads |
+| any other `guard=` value | Enforce | `source=default; unrecognised guard= value ignored` plus a `[W]` line |
+
+There is no cmdline route to `Off`. The last `guard=` token wins. The
+runtime switches need the same authority: the shell `guard
+advisory|enforce|off` needs `kCapDebug`, and the Control Center guard
+toggle needs an admin session (`AuthIsAdmin`).
+`[guard-default-mode-selftest] PASS` proves a Deny verdict is enforced in
+the default mode (it prints SKIP on an operator `guard=advisory` boot).
+
+**Kernel-embedded images.** A **Warn** verdict on image bytes that lie
+inside the kernel's read-only `[_rodata_start, _rodata_end)` range (for
+example the embedded `ring3-hello-pe` smoke binary) is allowed without a
+prompt and logged as `allowed without prompt (kernel provenance)`. Those
+bytes are covered by the kernel image's own integrity. A **Deny** verdict
+on them still prompts. Bytes loaded from any filesystem never take this
+path.
+
+**`block_unsigned` fails closed.** DuetOS has no Authenticode verifier,
+so a PE with a certificate table is not treated as signed:
+`PeMitigationInfo::has_cert_table` records only that the directory is
+present, `authenticode_verified` is never set, and a rule with
+`block_unsigned` flags every PE as `kViolationUnsigned`. The **default**
+mitigation policy is still `Permissive`, which does not set
+`block_unsigned`. Unsigned images therefore still load under Enforce
+unless a per-image rule (keyed by image name) sets it. Making the default
+block them would refuse every PE in the tree, all of which are unsigned,
+until an Authenticode verifier exists (`// GAP:` in
+`guard_mitigations.h`). The decision
+table and the boot-mode parser are pinned by
+`tests/host/test_w2g_guard_policy.cpp`.
+
 ## Image guard exceptions
 
 ### Identity
@@ -31,14 +74,23 @@ cost this accepts (an updated binary must be re-approved).
 
 | Route | Who can use it | When |
 |---|---|---|
-| Answer `a` at the prompt | anyone at the console/serial | Enforce mode, Warn or Deny verdict |
+| Answer `a` + Enter at the prompt | an authenticated **admin** session, login gate / lock screen down | Enforce mode, Warn or Deny verdict |
 | `guard except add <sha256>` | `kCapDebug` | any time |
 | `guard-allow=<sha256>[,...]` boot token | whoever sets the cmdline | boot, unattended |
 
-The prompt offers three keys, not two:
+The prompt reads raw PS/2 and COM1, so who may answer it is checked first
+(`GuardPromptAuthorized` in `kernel/security/guard_boot_policy.h`). With
+no session, a non-admin session, or the login gate or lock screen up,
+the guard logs `prompt suppressed ... no admin session at the console -
+default-deny` and refuses without prompting. Input buffered before the
+prompt is flushed. For the first 0.5 s allow keys are ignored, so
+typed-ahead keys cannot approve. Allow needs two keys (`y` or `a`, then
+Enter), and any other key disarms. `n` denies at once. Authority is
+checked again at the moment of decision. All of this is pinned by
+`tests/host/test_w2g_guard_policy.cpp`.
 
 ```
-[guard]  Allow once [y] / Always — add exception [a] / Deny [n] — 10s default-deny. >
+[guard]  Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. >
 ```
 
 `y` lets this one load through and stores nothing. `a` also records a

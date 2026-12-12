@@ -3,7 +3,6 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "log/klog.h"
-#include "security/guard.h"
 
 namespace duetos::drivers::gpu::intel
 {
@@ -438,21 +437,9 @@ void IntelGscFwLog(const IntelGscFwParsed& parsed)
 
         KLOG_WARN("drivers/gpu/intel-gsc-fw", "GSC image carries manufacturing partition(s) — production load refused");
 
-        ::duetos::security::ImageDescriptor desc{};
-        desc.kind = ::duetos::security::ImageKind::KernelThread;
-        desc.name = "intel-gsc-fw:manufacturing-partition";
-        desc.bytes = nullptr;
-        desc.size = 0;
-
-        const bool allowed = ::duetos::security::Gate(desc);
-        if (!allowed)
-        {
-            // A guard deny is a refused firmware load, not a kernel bug:
-            // nothing here loads the image, so log and carry on. (This
-            // used to KASSERT, which panicked debug boots once the guard
-            // booted in Enforce; deep-pass A-S8.)
-            KLOG_WARN("drivers/gpu/intel-gsc-fw", "Image-Guard denied GSC manufacturing firmware — image not used");
-        }
+        // No Image-Guard gate here: the load is refused unconditionally
+        // above, and a bytes-less Gate() could open a 10 s operator prompt
+        // in the middle of GPU probe for an image that is never used.
     }
 }
 
@@ -701,9 +688,8 @@ void IntelGscFwSelfTest()
         KASSERT((p.manufacturing_flags & 0x1u) != 0u, "drivers/gpu/intel-gsc-fw",
                 "selftest mfg-detect bit 0 should be set");
 
-        // Safe in every guard mode: a deny on the manufacturing-partition
-        // path is logged, never fatal. (The old precondition here asserted
-        // the guard booted in Advisory, the default deep-pass A-S8 removed.)
+        // The manufacturing-partition path refuses the image and logs; it
+        // no longer consults the guard, so it is safe in every guard mode.
         IntelGscFwLog(p);
     }
 

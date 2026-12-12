@@ -163,11 +163,58 @@ void TestBytesWithin()
 
 } // namespace
 
+// Mythos review: the guard prompt reads raw PS/2 + COM1. Only an admin
+// session with the login gate down may answer; allow needs y/a + Enter
+// after the prompt settled; typed-ahead keys never approve.
+void TestPromptAuthorityAndKeys()
+{
+    using duetos::security::GuardPromptAuthorized;
+    using duetos::security::GuardPromptKeys;
+    using duetos::security::PromptKeyResult;
+
+    EXPECT_TRUE(GuardPromptAuthorized(true, true, false));
+    EXPECT_FALSE(GuardPromptAuthorized(false, false, false)); // no session
+    EXPECT_FALSE(GuardPromptAuthorized(true, false, false));  // non-admin
+    EXPECT_FALSE(GuardPromptAuthorized(true, true, true));    // lock screen / login gate
+    EXPECT_FALSE(GuardPromptAuthorized(false, true, false));
+
+    // Typed-ahead 'y' + Enter before the prompt settled: ignored.
+    {
+        GuardPromptKeys k{};
+        EXPECT_TRUE(k.Feed('y', false) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', false) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', true) == PromptKeyResult::Pending); // nothing armed
+    }
+    // A lone 'y' after settling does not approve; Enter confirms.
+    {
+        GuardPromptKeys k{};
+        EXPECT_TRUE(k.Feed('y', true) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed(0, true) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', true) == PromptKeyResult::AllowOnce);
+    }
+    // 'a' + Enter: allow always. Any other key in between disarms.
+    {
+        GuardPromptKeys k{};
+        EXPECT_TRUE(k.Feed('a', true) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\r', true) == PromptKeyResult::AllowAlways);
+        EXPECT_TRUE(k.Feed('y', true) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('x', true) == PromptKeyResult::Pending);
+        EXPECT_TRUE(k.Feed('\n', true) == PromptKeyResult::Pending);
+    }
+    // 'n' denies immediately, settled or not.
+    {
+        GuardPromptKeys k{};
+        EXPECT_TRUE(k.Feed('n', false) == PromptKeyResult::Deny);
+        EXPECT_TRUE(k.Feed('N', true) == PromptKeyResult::Deny);
+    }
+}
+
 int main()
 {
     TestBlockUnsignedFailsClosed();
     TestBootModeResolution();
     TestGateDecisionTable();
     TestBytesWithin();
+    TestPromptAuthorityAndKeys();
     return ::duetos_host_test::finish_main("tests/host/test_w2g_guard_policy.cpp");
 }

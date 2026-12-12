@@ -14,7 +14,9 @@
 
 Historically the kernel seeded two hardcoded accounts (`admin / admin`,
 `guest / ""`) on every `AuthInit()` and rebuilt role/membership tables on
-every `RbacInit()`. RBAC (`rbac.cpp`, Wave 10) and account records
+every `RbacInit()`. Since deep-pass A-S3 (2026-12-12) neither exists: a
+fresh store gets an admin with a random one-time password and a disabled
+guest (see [Auth-and-Login](Auth-and-Login.md#first-boot-credentials)). RBAC (`rbac.cpp`, Wave 10) and account records
 (`auth.cpp`, Wave 22) now persist sealed snapshots automatically on
 mutations and reload fail-closed at boot; TPM-sealed hardware KEK wrapping
 remains a follow-on. Without persistence:
