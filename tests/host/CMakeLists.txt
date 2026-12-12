@@ -5412,6 +5412,7 @@ if(NOT MSVC)
             test_w2a_${_w2a}
             PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
                     -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-cast-function-type
         )
         target_link_libraries(test_w2a_${_w2a} PRIVATE Threads::Threads)
         add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
