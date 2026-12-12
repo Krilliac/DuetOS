@@ -1,30 +1,43 @@
 #include "debug/probes.h"
-#include "fs/fat32.h"
 #include "log/klog.h"
-#include "mm/kheap.h"
 #include "security/privilege/config.h"
 #include "web/priv_origin_policy.h"
 
+#if defined(DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER)
+// Generated at configure time by the root CMakeLists.txt from the signed file
+// named by DUETOS_PRIV_ORIGIN_POLICY. Defines, in duetos::web::priv::image,
+// `kPolicyBlob[]` and `kPolicyBlobBytes` (<= kPolicyFileMaxBytes).
+#include DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER
+#endif
+
 /*
- * Active privileged-origin policy (DP-22): one latched load per boot from
- * kPolicyPath on the system FAT32 volume, then read-only.
+ * Active privileged-origin policy (DP-22): one latched parse per boot of the
+ * policy embedded in the kernel image, then read-only.
+ *
+ * Source: the blob is `inline constexpr` data in this kernel's .rodata. It is
+ * mapped read-only (W^X) for the whole boot, is part of the kernel ELF that
+ * the boot chain loads (and measures, where measurement is enabled), and has
+ * no file-system path, so no guest - Linux, Win32 or native, with or without
+ * FS-write - can create, replace or delete it. Changing it means building
+ * and booting a different image.
  *
  * Latch: g_state goes Unloaded -> Loading -> Done exactly once (CAS). Only
  * the CAS winner writes g_active / g_status, and it publishes them with a
  * release store of Done; readers acquire-load g_state and see an empty
  * policy until then. A reader racing the loader therefore fails CLOSED.
  *
- * Context: kernel thread (the browser fetch worker). Reads FAT32, so it must
- * not run under a spinlock or CompositorLock. One KMalloc (<= 4 KiB) freed
- * before return.
+ * Latching a failure for the whole boot is deliberate (not a missed retry):
+ * the source is immutable and always present from the first instruction, so a
+ * later attempt would parse the same bytes to the same verdict.
+ *
+ * Context: kernel thread (the browser fetch worker). No I/O and no heap; one
+ * parse (a SHA-256 over <= 4 KiB and one RSA-2048 verify), once per boot.
  */
 
 namespace duetos::web::priv
 {
 namespace
 {
-namespace fat = duetos::fs::fat32;
-
 constexpr duetos::u32 kStateUnloaded = 0;
 constexpr duetos::u32 kStateLoading = 1;
 constexpr duetos::u32 kStateDone = 2;
@@ -37,33 +50,25 @@ duetos::u32 g_state = kStateUnloaded;
 PolicyStatus g_status = PolicyStatus::Missing;
 PrivOriginPolicy g_active{};
 const PrivOriginPolicy k_emptyPolicy{};
-} // namespace
 
-PolicyStatus PrivOriginPolicyReadFromVolume(const fs::fat32::Volume* vol, PrivOriginPolicy* out)
+// The policy bytes this kernel image carries (DUETOS_PRIV_ORIGIN_POLICY), or
+// null with *size = 0 when the build embedded none.
+const duetos::u8* ImagePolicyBlob(duetos::u32* size)
 {
-    if (out == nullptr)
-        return PolicyStatus::ReadError;
-    *out = PrivOriginPolicy{};
-    if (vol == nullptr)
-        return PolicyStatus::Missing;
-    fat::DirEntry e{};
-    if (!fat::Fat32LookupPath(vol, kPolicyPath, &e))
-        return PolicyStatus::Missing;
-    if ((e.attributes & 0x10u) != 0u)
-        return PolicyStatus::ReadError; // a directory squatting on the path
-    if (e.size_bytes == 0u || e.size_bytes > kPolicyFileMaxBytes)
-        return PolicyStatus::BadSize;
-    const duetos::u32 size = e.size_bytes;
-    auto* buf = static_cast<duetos::u8*>(mm::KMalloc(size));
-    if (buf == nullptr)
-        return PolicyStatus::ReadError;
-    const duetos::i64 got = fat::Fat32ReadFile(vol, &e, buf, size);
-    PolicyStatus st = PolicyStatus::ReadError;
-    if (got == static_cast<duetos::i64>(size))
-        st = PrivOriginPolicyParse(buf, size, kPolicyMinVersion, out);
-    mm::KFree(buf);
-    return st;
+#if defined(DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER)
+    static_assert(image::kPolicyBlobBytes > 0u && image::kPolicyBlobBytes <= kPolicyFileMaxBytes,
+                  "embedded privileged-origin policy exceeds the parser ceiling");
+    static_assert(sizeof(image::kPolicyBlob) == image::kPolicyBlobBytes, "embedded policy size mismatch");
+    if (size != nullptr)
+        *size = image::kPolicyBlobBytes;
+    return image::kPolicyBlob;
+#else
+    if (size != nullptr)
+        *size = 0;
+    return nullptr;
+#endif
 }
+} // namespace
 
 PolicyStatus PrivOriginPolicyLoadOnce()
 {
@@ -72,8 +77,8 @@ PolicyStatus PrivOriginPolicyLoadOnce()
         return g_status;
     if (state == kStateLoading)
         return PolicyStatus::Missing; // another thread is loading: no policy yet (fail closed)
-    // Feature off: nothing can be armed, so do not touch the disk and do not
-    // latch (the boot flag is published after BrowserInit).
+    // Feature off: nothing can be armed, so do not parse and do not latch
+    // (the boot flag is published after BrowserInit).
     if (!duetos::security::privilege::PrivConfigCurrent().available)
         return PolicyStatus::FeatureOff;
 
@@ -81,7 +86,9 @@ PolicyStatus PrivOriginPolicyLoadOnce()
     if (!__atomic_compare_exchange_n(&g_state, &expected, kStateLoading, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return (expected == kStateDone) ? g_status : PolicyStatus::Missing;
 
-    const PolicyStatus st = PrivOriginPolicyReadFromVolume(fat::Fat32Volume(0), &g_active);
+    duetos::u32 blobBytes = 0;
+    const duetos::u8* blob = ImagePolicyBlob(&blobBytes);
+    const PolicyStatus st = PrivOriginPolicyFromImage(blob, blobBytes, &g_active);
     g_status = st;
     if (st == PolicyStatus::Ok)
     {
@@ -93,7 +100,7 @@ PolicyStatus PrivOriginPolicyLoadOnce()
         g_active = PrivOriginPolicy{};
         KLOG_WARN_S("web/priv-policy", "privileged-origin policy rejected; no privileged origins (fail closed)",
                     "reason", PolicyStatusName(st));
-        KLOG_DEBUG_S("web/priv-policy", "policy path", "path", kPolicyPath);
+        KLOG_DEBUG_V("web/priv-policy", "embedded policy bytes", blobBytes);
         KBP_PROBE_V(duetos::debug::ProbeId::kSandboxDenialCap, kProbeTag | static_cast<duetos::u64>(st));
     }
     __atomic_store_n(&g_state, kStateDone, __ATOMIC_RELEASE);

@@ -96,6 +96,45 @@ else()
     add_compile_definitions(DUETOS_BUILD_FLAVOR=2)
 endif()
 
+# Signing roots + privileged-origin policy (DP-22). Both default to empty.
+#   DUETOS_FW_TRUST_ROOT_HEADER: header defining duetos::core::kFwProductionTrustRoot
+#     (public key only; contract in kernel/loader/firmware_package_trust.h). A
+#     release build signs privileged-origin policies ONLY with this root; empty
+#     => a release kernel has no privileged-origin root at all.
+#   DUETOS_PRIV_ORIGIN_POLICY: signed policy (tools/build/priv-origin-sign.py)
+#     embedded read-only in the kernel image; empty => no privileged origins.
+set(DUETOS_FW_TRUST_ROOT_HEADER "" CACHE FILEPATH "Production firmware/policy trust-root header (empty: none)")
+set(DUETOS_PRIV_ORIGIN_POLICY "" CACHE FILEPATH "Signed privileged-origin policy to embed (empty: none)")
+if(DUETOS_FW_TRUST_ROOT_HEADER)
+    if(NOT IS_ABSOLUTE "${DUETOS_FW_TRUST_ROOT_HEADER}" OR NOT EXISTS "${DUETOS_FW_TRUST_ROOT_HEADER}")
+        message(FATAL_ERROR "DUETOS_FW_TRUST_ROOT_HEADER must be an existing absolute path")
+    endif()
+    add_compile_definitions("DUETOS_FW_TRUST_ROOT_HEADER=\"${DUETOS_FW_TRUST_ROOT_HEADER}\"")
+endif()
+if(DUETOS_PRIV_ORIGIN_POLICY)
+    if(NOT IS_ABSOLUTE "${DUETOS_PRIV_ORIGIN_POLICY}" OR NOT EXISTS "${DUETOS_PRIV_ORIGIN_POLICY}")
+        message(FATAL_ERROR "DUETOS_PRIV_ORIGIN_POLICY must be an existing absolute path")
+    endif()
+    file(SIZE "${DUETOS_PRIV_ORIGIN_POLICY}" _duetos_pol_size)
+    if(_duetos_pol_size EQUAL 0 OR _duetos_pol_size GREATER 4096) # kPolicyFileMaxBytes
+        message(FATAL_ERROR "DUETOS_PRIV_ORIGIN_POLICY: ${_duetos_pol_size} bytes, must be 1..4096")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DUETOS_PRIV_ORIGIN_POLICY}")
+    file(READ "${DUETOS_PRIV_ORIGIN_POLICY}" _duetos_pol_hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _duetos_pol_bytes "${_duetos_pol_hex}")
+    set(_duetos_pol_header "${CMAKE_BINARY_DIR}/generated/duetos_priv_origin_policy_blob.h")
+    file(CONFIGURE OUTPUT "${_duetos_pol_header}" CONTENT
+"// Generated from DUETOS_PRIV_ORIGIN_POLICY by the root CMakeLists.txt. Do not edit.
+#pragma once
+namespace duetos::web::priv::image
+{
+inline constexpr duetos::u32 kPolicyBlobBytes = ${_duetos_pol_size};
+inline constexpr duetos::u8 kPolicyBlob[] = {${_duetos_pol_bytes}};
+} // namespace duetos::web::priv::image
+" @ONLY)
+    add_compile_definitions("DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER=\"${_duetos_pol_header}\"")
+endif()
+
 # Git short hash + dirty flag baked in at configure time. Surfaced in
 # the About / System Info window via DUETOS_GIT_HASH so a user can
 # match a running build against a commit without booting + checking

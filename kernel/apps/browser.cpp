@@ -10,6 +10,7 @@
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/scrollbar.h"
@@ -644,6 +645,14 @@ duetos::i32 g_priv_origin_idx = -1;
 // The dialog is chrome-drawn + chrome-handled (the page cannot suppress or
 // satisfy it).
 constinit bool g_priv_confirm = false;
+// What the open dialog offers (DP-22): the signed-policy entry index and the
+// binding classes PrivArm would grant (default arm scope AND that entry's
+// bindings), captured when the dialog opened. The dialog draws exactly this,
+// and "Arm access" arms only while the live page still matches the SAME
+// entry, so the user confirms the origin that is actually granted. Same lock
+// discipline as g_priv_confirm. Meaningless while g_priv_confirm is false.
+constinit duetos::i32 g_priv_confirm_idx = -1;
+constinit duetos::u16 g_priv_confirm_bindings = 0;
 // Arm-state epoch, CompositorLock-protected: bumped on every arm / disarm
 // (PrivArm, PrivDisarm, StartFetch's navigation auto-disarm). PrivFetchExec
 // drops CompositorLock across its network I/O and compares this on re-lock,
@@ -973,8 +982,15 @@ ParsedUrl ParseUrl(const char* url)
                     return out;
                 }
                 port = port * 10 + static_cast<u32>(c - '0');
+                // Reject as soon as it leaves the u16 range: checking only
+                // after the loop let a long digit run wrap u32 back into
+                // range (":4294967739" parsed as port 443).
+                if (port > 0xFFFFu)
+                {
+                    return out;
+                }
             }
-            if (port == 0 || port > 0xFFFFu)
+            if (port == 0)
             {
                 return out;
             }
@@ -4665,8 +4681,10 @@ void DrawPrivRibbon(u32 cx, u32 cy, u32 cw)
 // its lower half.
 Rect PrivConfirmDialogRect(const Rect& content)
 {
-    constexpr u32 kDlgW = 420U;
-    constexpr u32 kDlgH = 130U;
+    // Wide enough that the longest policy origin (https:// + 64-byte host +
+    // :65535 + 32-byte prefix = 110 chars) fits in two 8px-glyph lines.
+    constexpr u32 kDlgW = 520U;
+    constexpr u32 kDlgH = 190U;
     const u32 dx = content.x + ((content.w > kDlgW) ? (content.w - kDlgW) / 2U : 0U);
     const u32 dy = content.y + ((content.h > kDlgH) ? (content.h - kDlgH) / 3U : 0U);
     return Rect{dx, dy, kDlgW, kDlgH};
@@ -4678,6 +4696,56 @@ Rect PrivConfirmYesRect(const Rect& dlg)
 Rect PrivConfirmNoRect(const Rect& dlg)
 {
     return Rect{dlg.x + dlg.w - 150U - 24U, dlg.y + dlg.h - 40U, 150U, 26U};
+}
+
+// Draw `text` from (x, y) in lines of at most `maxChars` glyphs, breaking at
+// the last space that fits (hard break when a run has none, e.g. a URL), for
+// at most `maxLines` lines. Returns the y just below the last line drawn.
+u32 DrawWrappedLines(u32 x, u32 y, const char* text, u32 maxChars, u32 maxLines, u32 fg, u32 bg)
+{
+    constexpr u32 kLineH = 14U;
+    char line[96];
+    if (maxChars == 0U || maxChars >= sizeof(line))
+        maxChars = sizeof(line) - 1U;
+    u32 pos = 0;
+    for (u32 n = 0; n < maxLines && text[pos] != '\0'; ++n)
+    {
+        u32 len = 0;
+        while (len < maxChars && text[pos + len] != '\0')
+            ++len;
+        if (text[pos + len] != '\0')
+        {
+            u32 brk = len;
+            while (brk > 0U && text[pos + brk] != ' ')
+                --brk;
+            if (brk > 0U)
+                len = brk;
+        }
+        for (u32 i = 0; i < len; ++i)
+            line[i] = text[pos + i];
+        line[len] = '\0';
+        FramebufferDrawString(x, y, line, fg, bg);
+        y += kLineH;
+        pos += len;
+        while (text[pos] == ' ')
+            ++pos;
+    }
+    return y;
+}
+
+// Open the reconfirm dialog for the live page's policy entry. Does nothing
+// when the page matches no entry (the affordance is hidden then anyway).
+void PrivConfirmOpen()
+{
+    duetos::u16 policyBindings = 0;
+    const duetos::i32 match = PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
+                                                        g_state.page_leaf_spki, &policyBindings);
+    if (match < 0)
+        return;
+    g_priv_confirm_idx = match;
+    g_priv_confirm_bindings =
+        static_cast<duetos::u16>(duetos::security::privilege::DefaultArmScope().bits & policyBindings);
+    g_priv_confirm = true;
 }
 
 void DrawPrivConfirm(const Rect& content)
@@ -4692,10 +4760,26 @@ void DrawPrivConfirm(const Rect& content)
         duetos::drivers::video::FramebufferDrawRoundRect(d.x, d.y, d.w, d.h, tokens::kRadPanel, pal.border);
     FramebufferFillRect(d.x, d.y, d.w, 2U, pal.accent_danger); // danger top-accent
     FramebufferDrawString(d.x + 16U, d.y + 14U, "Arm privileged system access?", pal.ink, pal.panel);
-    FramebufferDrawString(d.x + 16U, d.y + 34U, "This origin will gain scoped fs/proc/kernel/net", pal.ink_mute,
-                          pal.panel);
-    FramebufferDrawString(d.x + 16U, d.y + 48U, "via kernel cap gates. Ctrl+Shift+Esc revokes instantly.", pal.ink_mute,
-                          pal.panel);
+
+    // Name exactly what is granted (DP-22): the policy entry recorded when the
+    // dialog opened, as scheme://host:port + prefix, and its bindings in words.
+    // Both strings come from the signed policy, never from the page.
+    const auto& policy = duetos::web::priv::PrivOriginPolicyActive();
+    char origin[sizeof(duetos::web::priv::PolicyOrigin::label) + 8];
+    char words[128];
+    const bool described = g_priv_confirm_idx >= 0 && static_cast<u32>(g_priv_confirm_idx) < policy.count &&
+                           duetos::web::priv::PrivOriginPolicyDescribe(
+                               policy.origins[static_cast<u32>(g_priv_confirm_idx)], g_priv_confirm_bindings, origin,
+                               sizeof(origin), words, sizeof(words));
+    const u32 maxChars = (d.w > 32U) ? (d.w - 32U) / duetos::drivers::video::kGlyphWidth : 1U;
+    u32 y = d.y + 36U;
+    FramebufferDrawString(d.x + 16U, y, "Origin:", pal.ink_mute, pal.panel);
+    y = DrawWrappedLines(d.x + 16U, y + 14U, described ? origin : "(unknown - do not arm)", maxChars, 2U, pal.ink,
+                         pal.panel);
+    FramebufferDrawString(d.x + 16U, y + 4U, "Will be allowed to:", pal.ink_mute, pal.panel);
+    y = DrawWrappedLines(d.x + 16U, y + 18U, described ? words : "(unknown)", maxChars, 2U, pal.ink, pal.panel);
+    FramebufferDrawString(d.x + 16U, y + 4U, "Kernel cap gates enforce it. Ctrl+Shift+Esc revokes instantly.",
+                          pal.ink_mute, pal.panel);
     const Rect yes = PrivConfirmYesRect(d);
     duetos::drivers::video::FramebufferFillRoundRect(yes.x, yes.y, yes.w, yes.h, tokens::kRadBtn, pal.accent_danger);
     FramebufferDrawString(yes.x + 10U, yes.y + yes.h / 2U - 4U, "Arm access", 0x00FFFFFFU, pal.accent_danger);
@@ -8244,7 +8328,11 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 // Re-check at confirm time. Never arm while fetch_in_flight:
                 // a parked brokered fetch (PrivFetchExec) has a script
                 // suspended on the live context, which must not be rebound.
-                if (PrivArmAffordanceVisible() && !g_state.fetch_in_flight)
+                // Arm only for the entry the dialog named: if the live page
+                // now matches another (or none), the user never saw it.
+                if (PrivArmAffordanceVisible() && !g_state.fetch_in_flight &&
+                    PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
+                                              g_state.page_leaf_spki, nullptr) == g_priv_confirm_idx)
                     PrivArm();
             }
             else
@@ -8334,7 +8422,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 const Rect chip = PrivArmChipRect(EffectivePillRect(tb), pillY, pillH);
                 if (chip.Contains(cx, cy))
                 {
-                    g_priv_confirm = true; // open the reconfirm dialog.
+                    PrivConfirmOpen(); // open the reconfirm dialog for this origin.
                     return;
                 }
             }

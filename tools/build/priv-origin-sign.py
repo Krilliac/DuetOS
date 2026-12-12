@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
 """DuetOS signed privileged-origin policy builder (design decision DP-22).
 
-Builds the policy file the kernel loads from /boot/duetos/privorig.pol on the
-system FAT32 volume (kernel/web/priv_origin_policy.h) and signs it with the
-EXISTING firmware-package signing path: the policy is a DUETFWPK envelope
-(family 0, short_name "duetos-priv-origins") whose payload is the origin
-table, and the FWSG RSA-PKCS1-v1.5 trailer is produced by
-tools/build/fw-sign.py's sign() with the same key handling and key ids. No new
-key format: the default key is the in-tree DEV firmware key
-(tools/build/fw-signing-keys/dev-fw-signing-private.pem, already public).
-A production policy MUST be signed with the production firmware key that
-replaces the dev trust root (see fw-signing-keys/README.md).
+Builds the signed privileged-origin policy and signs it with the EXISTING
+firmware-package signing path: the policy is a DUETFWPK envelope (family 0,
+short_name "duetos-priv-origins") whose payload is the origin table, and the
+FWSG RSA-PKCS1-v1.5 trailer is produced by tools/build/fw-sign.py's sign()
+with the same key handling and key ids.
+
+Where the policy goes: INTO THE KERNEL IMAGE, never onto a disk. Configure the
+kernel with -DDUETOS_PRIV_ORIGIN_POLICY=/abs/path/privorig.pol and the build
+embeds the file in the kernel's read-only .rodata
+(kernel/web/priv_origin_policy_load.cpp). The kernel reads no policy from any
+file system; a build without the option has no privileged origins.
+
+Which key: exactly one root per build may sign a policy
+(kernel/web/priv_origin_policy_trust.h):
+  - Debug kernels (DUETOS_BUILD_FLAVOR=1) accept only the in-tree DEV key
+    (pubkey id 1, tools/build/fw-signing-keys/dev-fw-signing-private.pem). Its
+    private half is public, so a Debug image must never be deployed.
+  - Release kernels accept only the production root supplied with
+    -DDUETOS_FW_TRUST_ROOT_HEADER=/abs/prod_root.h (a header defining
+    duetos::core::kFwProductionTrustRoot; public key only). Sign with the
+    matching private key and --pubkey-id <its id>. Without that header a
+    release kernel has no privileged-origin root and refuses every policy,
+    including dev-signed ones.
 
 Payload (little-endian), wire format spec: wiki/kernel/Privileged-Origin.md
     0   8  magic "DUETPOL1"
@@ -30,8 +43,12 @@ Payload (little-endian), wire format spec: wiki/kernel/Privileged-Origin.md
 Usage:
     priv-origin-sign.py --version 3 --out privorig.pol \\
         --origin "claude.ai:443/code caps=fs.read,fs.write,net pin=<64 hex> pin-cert=leaf.pem"
+    cmake --preset x86_64-debug -DDUETOS_PRIV_ORIGIN_POLICY=$PWD/privorig.pol
 
-    --origin may repeat (max 4). caps=all grants every binding class.
+    --origin may repeat (max 4). caps=all grants every binding class. Two
+    origins on the same host+port must not have overlapping path prefixes
+    (equal, or one a segment-boundary prefix of the other); the kernel refuses
+    such a policy so a URL can never match two entries.
     pin=<hex> is a SHA-256 over the server leaf SubjectPublicKeyInfo DER;
     pin-cert=<pem> derives it from a PEM certificate.
 
@@ -130,6 +147,33 @@ def parse_origin_spec(spec: str) -> dict:
     return entry
 
 
+def prefixes_overlap(a: str, b: str) -> bool:
+    """Mirror of PrefixesOverlap in kernel/web/priv_origin_policy.cpp."""
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return long_.startswith(short) and (short == "/" or long_[len(short)] == "/")
+
+
+def _raw_payload(version: int, entries: list) -> bytes:
+    """Payload bytes with no validation (test fixtures that must be malformed)."""
+    out = bytearray(HEADER_BYTES)
+    out[0:8] = PAYLOAD_MAGIC
+    struct.pack_into("<HHI", out, 8, FORMAT_VERSION, len(entries), version)
+    for e in entries:
+        ent = bytearray(ENTRY_BYTES)
+        host = e["host"].encode("ascii")
+        prefix = e["prefix"].encode("ascii")
+        ent[0 : len(host)] = host
+        ent[64 : 64 + len(prefix)] = prefix
+        struct.pack_into("<HH", ent, 96, e["port"], e["caps"])
+        ent[100] = len(e["pins"])
+        for i, pin in enumerate(e["pins"]):
+            ent[104 + 32 * i : 136 + 32 * i] = pin
+        out += ent
+    return bytes(out)
+
+
 def build_payload(version: int, entries: list) -> bytes:
     if not 1 <= len(entries) <= MAX_ORIGINS:
         raise ValueError(f"need 1..{MAX_ORIGINS} origins")
@@ -148,10 +192,11 @@ def build_payload(version: int, entries: list) -> bytes:
             raise ValueError(f"{e['host']}: caps must be a non-empty subset of {CAP_ALL:#x}")
         if not 1 <= len(e["pins"]) <= MAX_PINS:
             raise ValueError(f"{e['host']}: need 1..{MAX_PINS} SPKI pins")
-        key = (e["host"], e["port"], e["prefix"])
-        if key in seen:
-            raise ValueError(f"duplicate origin {key}")
-        seen.add(key)
+        for host, port, prefix in seen:
+            if host == e["host"] and port == e["port"] and prefixes_overlap(prefix, e["prefix"]):
+                raise ValueError(f"origin {e['host']}:{e['port']}{e['prefix']} overlaps {prefix} "
+                                 "(duplicate or nested prefix on the same host+port)")
+        seen.add((e["host"], e["port"], e["prefix"]))
         ent = bytearray(ENTRY_BYTES)
         host = e["host"].encode("ascii")
         prefix = e["prefix"].encode("ascii")
@@ -189,6 +234,9 @@ def sign_policy(payload: bytes, priv_key, pubkey_id: int, **env) -> bytes:
 # ---- test fixture -----------------------------------------------------------
 
 FIXTURE_VERSION = 7
+# Key id of the throwaway "production" root the host tests compile in through
+# DUETOS_FW_TRUST_ROOT_HEADER (tests/host/priv_origin_prod_root_dp22b.h).
+PROD_TEST_PUBKEY_ID = 0x7E57
 
 
 def _fixture_pin(i: int) -> bytes:
@@ -200,6 +248,15 @@ def _fixture_entries(host0: str = "claude.ai") -> list:
         {"host": host0, "port": 443, "prefix": "/code", "caps": CAP_ALL, "pins": [_fixture_pin(0), _fixture_pin(1)]},
         {"host": "tools.duetos.test", "port": 8443, "prefix": "/console", "caps": CAP_BITS["fs.read"],
          "pins": [_fixture_pin(2)]},
+    ]
+
+
+def _overlap_entries() -> list:
+    """claude.ai:443 "/code" (all) and "/code/admin" (fs.read): nested prefixes."""
+    return [
+        {"host": "claude.ai", "port": 443, "prefix": "/code", "caps": CAP_ALL, "pins": [_fixture_pin(0)]},
+        {"host": "claude.ai", "port": 443, "prefix": "/code/admin", "caps": CAP_BITS["fs.read"],
+         "pins": [_fixture_pin(1)]},
     ]
 
 
@@ -228,6 +285,14 @@ def build_test_fixture(priv_key, pubkey_id: int) -> str:
     bad_entry = sign_policy(bytes(bad), priv_key, pubkey_id)
     # A correctly signed envelope with a firmware type tag, not a policy.
     wrong_type = sign_policy(payload, priv_key, pubkey_id, short_name=b"ath9k-htc-custom", family=3)
+    # A correctly signed policy with two overlapping prefixes on one origin.
+    overlap = sign_policy(_raw_payload(FIXTURE_VERSION, _overlap_entries()), priv_key, pubkey_id)
+    # The valid payload signed by a throwaway "production" key (private half
+    # discarded); its public modulus is emitted so a host test can compile it
+    # in as kFwProductionTrustRoot and prove the release path end to end.
+    prod_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    prod = sign_policy(payload, prod_key, PROD_TEST_PUBKEY_ID)
+    prod_modulus = prod_key.public_key().public_numbers().n.to_bytes(256, "big")
 
     out = [
         "// AUTO-GENERATED by tools/build/priv-origin-sign.py --emit-test-fixture",
@@ -238,6 +303,8 @@ def build_test_fixture(priv_key, pubkey_id: int) -> str:
         "// tools/build/fw-signing-keys/dev-fw-signing-private.pem (pubkey id 1),",
         "// verifiable with kFwTrustRoots in kernel/loader/firmware_package_trust.h.",
         "// kPolicyFixtureWrongKey is signed by a throwaway key generated per run.",
+        "// kPolicyFixtureProd is signed by another throwaway key (id kPolicyFixtureProdPubkeyId,",
+        "// public modulus kPolicyFixtureProdModulus, e=65537) for the release-flavour host tests.",
         "//",
         f"// Valid policy: version {FIXTURE_VERSION};",
         "//   [0] https://claude.ai/code             caps=all     pins={Pin0, Pin1}",
@@ -252,13 +319,15 @@ def build_test_fixture(priv_key, pubkey_id: int) -> str:
         "// Generated byte tables keep the generator's 16-per-row layout.",
         "// clang-format off",
         f"inline constexpr u32 kPolicyFixtureVersion = {FIXTURE_VERSION};",
+        f"inline constexpr u16 kPolicyFixtureProdPubkeyId = 0x{PROD_TEST_PUBKEY_ID:04X};",
         "",
     ]
     for i in range(3):
         out += _c_array(f"kPolicyFixturePin{i}", _fixture_pin(i))
     for name, blob in (("kPolicyFixtureValid", valid), ("kPolicyFixtureWrongKey", wrong_key),
                        ("kPolicyFixtureUnsigned", unsigned), ("kPolicyFixtureBadEntry", bad_entry),
-                       ("kPolicyFixtureWrongType", wrong_type)):
+                       ("kPolicyFixtureWrongType", wrong_type), ("kPolicyFixtureOverlap", overlap),
+                       ("kPolicyFixtureProd", prod), ("kPolicyFixtureProdModulus", prod_modulus)):
         out.append("")
         out += _c_array(name, blob)
     out += ["// clang-format on", "", "} // namespace duetos::web::priv::testvec", ""]
@@ -269,10 +338,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--origin", action="append", default=[], help="origin spec (repeat, max 4)")
     ap.add_argument("--version", type=int, help="monotonic policy version (>= 1)")
-    ap.add_argument("--out", help="output policy file (copy to /boot/duetos/privorig.pol)")
+    ap.add_argument("--out", help="output policy file (embed with -DDUETOS_PRIV_ORIGIN_POLICY=<path>)")
     ap.add_argument("--key", default=str(_HERE / "fw-signing-keys" / "dev-fw-signing-private.pem"),
                     help="RSA private key (PEM, PKCS#8); default: the DEV firmware key")
-    ap.add_argument("--pubkey-id", type=int, default=1, help="firmware trust-root key id (1=dev)")
+    ap.add_argument("--pubkey-id", type=int, default=1,
+                    help="firmware trust-root key id (1=dev: accepted by Debug kernels only)")
     ap.add_argument("--emit-test-fixture", action="store_true",
                     help="emit kernel/web/priv_origin_policy_test_vectors.h on stdout")
     args = ap.parse_args()
@@ -292,6 +362,8 @@ def main() -> int:
         ap.error(str(exc))
     Path(args.out).write_bytes(signed)
     print(f"policy v{args.version}: {len(entries)} origin(s), {len(signed)} bytes -> {args.out}")
+    if args.pubkey_id == 1:
+        print("note: signed with the DEV key id 1 - only Debug kernels accept it; a release kernel refuses it")
     return 0
 
 

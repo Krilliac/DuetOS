@@ -1,6 +1,7 @@
 #include "web/priv_origin_policy.h"
 
 #include "loader/firmware_package.h"
+#include "web/priv_origin_policy_trust.h"
 
 /*
  * Pure parse / authenticate / match for the signed privileged-origin policy
@@ -8,8 +9,9 @@
  * (priv_origin_policy_load.cpp) owns the active policy and the diagnostics.
  *
  * Order of checks: size ceiling -> DUETFWPK envelope + SHA-256 + FWSG RSA
- * verify (FwPackageParse, the firmware trust root) -> signature REQUIRED ->
- * exact layout (no unsigned gap, no trailing bytes) -> type tag -> payload
+ * verify (FwPackageParse, the firmware trust set) -> signature REQUIRED ->
+ * signer is THE privileged-origin root for this build (kPrivOriginTrustRoot)
+ * -> exact layout (no unsigned gap, no trailing bytes) -> type tag -> payload
  * table. Nothing in the payload is interpreted before the signature over it
  * has verified.
  */
@@ -36,7 +38,7 @@ constexpr u32 kPolicyFileMinBytes =
 constexpr u32 kEntHost = 0;
 constexpr u32 kEntPrefix = 64;
 constexpr u32 kEntPort = 96;
-constexpr u32 kEntCaps = 98;
+constexpr u32 kEntBindings = 98;
 constexpr u32 kEntPinCount = 100;
 constexpr u32 kEntReserved = 101;
 constexpr u32 kEntPins = 104;
@@ -153,6 +155,21 @@ u32 Append(char* dst, u32 pos, u32 cap, const char* s)
     return pos;
 }
 
+u32 AppendU32(char* dst, u32 pos, u32 cap, u32 v)
+{
+    char rev[10] = {};
+    u32 nd = 0;
+    do
+    {
+        rev[nd++] = static_cast<char>('0' + v % 10u);
+        v /= 10u;
+    } while (v != 0u && nd < sizeof(rev));
+    char digits[11] = {};
+    for (u32 i = 0; i < nd; ++i)
+        digits[i] = rev[nd - 1u - i];
+    return Append(dst, pos, cap, digits);
+}
+
 void BuildLabel(PolicyOrigin& o)
 {
     const u32 cap = sizeof(o.label);
@@ -160,19 +177,8 @@ void BuildLabel(PolicyOrigin& o)
     pos = Append(o.label, pos, cap, o.host);
     if (o.port != 443u)
     {
-        char digits[7] = {};
-        u32 v = o.port;
-        u32 nd = 0;
-        char rev[6] = {};
-        do
-        {
-            rev[nd++] = static_cast<char>('0' + v % 10u);
-            v /= 10u;
-        } while (v != 0u && nd < sizeof(rev));
-        digits[0] = ':';
-        for (u32 i = 0; i < nd; ++i)
-            digits[1u + i] = rev[nd - 1u - i];
-        pos = Append(o.label, pos, cap, digits);
+        pos = Append(o.label, pos, cap, ":");
+        pos = AppendU32(o.label, pos, cap, o.port);
     }
     Append(o.label, pos, cap, o.prefix);
 }
@@ -188,7 +194,7 @@ PolicyStatus ParseEntry(const u8* e, PolicyOrigin& o)
     o.port = Le16(e + kEntPort);
     if (o.port == 0u)
         return PolicyStatus::BadEntry;
-    o.bindings = Le16(e + kEntCaps);
+    o.bindings = Le16(e + kEntBindings);
     if (o.bindings == 0u || (o.bindings & static_cast<u16>(~kPolicyCapMask)) != 0u)
         return PolicyStatus::BadEntry;
     const u32 pinCount = e[kEntPinCount];
@@ -211,6 +217,26 @@ PolicyStatus ParseEntry(const u8* e, PolicyOrigin& o)
     o.pins.count = pinCount;
     BuildLabel(o);
     return PolicyStatus::Ok;
+}
+
+// Do two prefixes of the same host+port overlap, i.e. could one URL path
+// match both? Prefixes are validated (start '/', no trailing '/' except "/"),
+// and a rule matches a path equal to its prefix or continuing it at a '/'
+// boundary, so they overlap iff one equals the other or is a boundary prefix
+// of it ("/" overlaps everything).
+bool PrefixesOverlap(const char* a, const char* b)
+{
+    u32 i = 0;
+    while (a[i] != '\0' && a[i] == b[i])
+        ++i;
+    if (a[i] == '\0' && b[i] == '\0')
+        return true; // equal
+    const char* longer = (a[i] == '\0') ? b : (b[i] == '\0') ? a : nullptr;
+    if (longer == nullptr)
+        return false; // they diverge before either ends
+    // The shorter one is a byte prefix of the longer: overlap iff it ends at
+    // a segment boundary of the longer (or is the root "/").
+    return i == 1u || longer[i] == '/';
 }
 
 PolicyStatus Reject(PrivOriginPolicy* out, PolicyStatus s)
@@ -255,6 +281,8 @@ const char* PolicyStatusName(PolicyStatus s)
         return "rollback";
     case PolicyStatus::FeatureOff:
         return "feature-off";
+    case PolicyStatus::UntrustedKey:
+        return "untrusted-key";
     }
     return "?";
 }
@@ -280,6 +308,14 @@ PolicyStatus PrivOriginPolicyParse(const u8* blob, u32 size, u32 minVersion, Pri
         return Reject(out, PolicyStatus::Unsigned);
     if (!pkg.signature_verified)
         return Reject(out, PolicyStatus::BadSignature);
+    // 2b. Bind the signer. FwPackageParse accepted ANY firmware root; a policy
+    // must be signed by the single privileged-origin root of this build. In a
+    // release build that is the production root or nothing, never the dev key
+    // (priv_origin_policy_trust.h static_asserts it). The trailer's pubkey_id
+    // is not itself signed, but it only selects the verifying key: ids are
+    // unique, so id == root id means the RSA verify above used that root.
+    if (kPrivOriginTrustRoot == nullptr || pkg.signature_pubkey_id != kPrivOriginTrustRoot->pubkey_id)
+        return Reject(out, PolicyStatus::UntrustedKey);
 
     // 3. Exact layout. The FWSG signature covers header[0..160) + payload, so
     // any gap between the header and the payload, or any byte after the
@@ -332,9 +368,12 @@ PolicyStatus PrivOriginPolicyParse(const u8* blob, u32 size, u32 minVersion, Pri
             return Reject(out, st);
         for (u32 j = 0; j < i; ++j)
         {
+            // Same host+port with overlapping prefixes (incl. duplicates):
+            // one URL could match two entries with different bindings, so
+            // which bindings apply would hinge on file order. Refuse it.
             const PolicyOrigin& prev = out->origins[j];
-            if (prev.port == o.port && StrEq(prev.host, o.host) && StrEq(prev.prefix, o.prefix))
-                return Reject(out, PolicyStatus::BadEntry); // duplicate origin: ambiguous caps
+            if (prev.port == o.port && StrEq(prev.host, o.host) && PrefixesOverlap(prev.prefix, o.prefix))
+                return Reject(out, PolicyStatus::BadEntry);
         }
     }
     out->version = version;
@@ -343,7 +382,17 @@ PolicyStatus PrivOriginPolicyParse(const u8* blob, u32 size, u32 minVersion, Pri
     return PolicyStatus::Ok;
 }
 
-i32 PrivOriginPolicyMatch(const PrivOriginPolicy& policy, const ab::OriginCheck& c, bool lexicalOnly, u16* outCaps)
+PolicyStatus PrivOriginPolicyFromImage(const u8* blob, u32 size, PrivOriginPolicy* out)
+{
+    if (out == nullptr)
+        return PolicyStatus::ReadError;
+    *out = PrivOriginPolicy{};
+    if (blob == nullptr || size == 0u)
+        return PolicyStatus::Missing;
+    return PrivOriginPolicyParse(blob, size, kPolicyMinVersion, out);
+}
+
+i32 PrivOriginPolicyMatch(const PrivOriginPolicy& policy, const ab::OriginCheck& c, bool lexicalOnly, u16* outBindings)
 {
     if (!policy.valid || policy.count == 0u || policy.count > kPolicyMaxOrigins)
         return -1;
@@ -354,12 +403,53 @@ i32 PrivOriginPolicyMatch(const PrivOriginPolicy& policy, const ab::OriginCheck&
         const bool hit = lexicalOnly ? ab::OriginMatchesRuleLexical(c, rule) : ab::OriginMatchesRule(c, rule);
         if (hit)
         {
-            if (outCaps != nullptr)
-                *outCaps = o.bindings;
+            if (outBindings != nullptr)
+                *outBindings = o.bindings;
             return static_cast<i32>(i);
         }
     }
     return -1;
+}
+
+bool PrivOriginPolicyDescribe(const PolicyOrigin& o, u16 bindings, char* origin, u32 originCap, char* words,
+                              u32 wordsCap)
+{
+    if (origin == nullptr || originCap == 0u || words == nullptr || wordsCap == 0u)
+        return false;
+    // Exact origin, port always explicit (the label omits :443).
+    u32 pos = Append(origin, 0u, originCap, "https://");
+    pos = Append(origin, pos, originCap, o.host);
+    pos = Append(origin, pos, originCap, ":");
+    pos = AppendU32(origin, pos, originCap, o.port);
+    pos = Append(origin, pos, originCap, o.prefix);
+    bool fits = pos + 1u < originCap;
+
+    struct Word
+    {
+        u16 bit;
+        const char* text;
+    };
+    constexpr Word kWords[] = {
+        {kPolicyCapFsRead, "read files"},         {kPolicyCapFsWrite, "write files"},
+        {kPolicyCapProcSpawn, "start programs"},  {kPolicyCapKernelRead, "read kernel state"},
+        {kPolicyCapNet, "make network requests"},
+    };
+    static_assert(sizeof(kWords) / sizeof(kWords[0]) == 5u && kPolicyCapMask == 0x1Fu,
+                  "every binding class needs words in the confirm dialog");
+    u32 wpos = 0;
+    words[0] = '\0';
+    for (const Word& w : kWords)
+    {
+        if ((bindings & w.bit) == 0u)
+            continue;
+        if (wpos != 0u)
+            wpos = Append(words, wpos, wordsCap, ", ");
+        wpos = Append(words, wpos, wordsCap, w.text);
+    }
+    if (wpos == 0u)
+        wpos = Append(words, 0u, wordsCap, "nothing");
+    fits = fits && wpos + 1u < wordsCap;
+    return fits;
 }
 
 } // namespace duetos::web::priv

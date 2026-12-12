@@ -5822,3 +5822,31 @@ target_link_libraries(test_ramvol_page_cache_gone_w2h PRIVATE Threads::Threads)
 add_host_test(timekeeper_hpet_watchdog_w2h2)
 target_compile_definitions(test_timekeeper_hpet_watchdog_w2h2 PRIVATE DUETOS_HOST_TEST=1)
 target_link_libraries(test_timekeeper_hpet_watchdog_w2h2 PRIVATE Threads::Threads)
+
+# dp22b (DP-22 review fix): one privileged-origin signing root per build.
+# The dp22 test is the Debug flavour (dev root); the release test is built
+# twice, without and with a stand-in production DUETOS_FW_TRUST_ROOT_HEADER,
+# and proves the committed dev key never authorises a release policy.
+target_compile_definitions(test_priv_origin_policy_dp22 PRIVATE DUETOS_BUILD_FLAVOR=1)
+set(_dp22b_policy_sources
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+foreach(_dp22b_variant priv_origin_policy_release_dp22b priv_origin_policy_release_prodroot_dp22b)
+    add_executable(test_${_dp22b_variant} test_priv_origin_policy_release_dp22b.cpp ${_dp22b_policy_sources})
+    target_link_libraries(test_${_dp22b_variant} PRIVATE host_test_helper)
+    target_include_directories(test_${_dp22b_variant} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+    target_compile_definitions(test_${_dp22b_variant} PRIVATE DUETOS_BUILD_FLAVOR=2)
+    add_test(NAME ${_dp22b_variant} COMMAND test_${_dp22b_variant})
+endforeach()
+target_compile_definitions(
+    test_priv_origin_policy_release_prodroot_dp22b
+    PRIVATE "DUETOS_FW_TRUST_ROOT_HEADER=\"${CMAKE_CURRENT_SOURCE_DIR}/priv_origin_prod_root_dp22b.h\"")
+# dp22b: browser ParseUrl rejects ports > 65535 without u32 wrap-around.
+add_host_test(browser_parse_url_dp22b)
+host_kernel_function(browser_parse_url_dp22b apps/browser.cpp "ParsedUrl ParseUrl" dp22b_parse_url)

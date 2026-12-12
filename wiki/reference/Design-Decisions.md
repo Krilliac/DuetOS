@@ -15595,30 +15595,47 @@ _2026-08-13_
 ### Privileged browser origins come from a signed policy, not code (DP-22, 2026-12-12)
 
 - **Decision:** The origins that may arm `window.duetos.*`, their per-origin binding classes (`fs.read`,
-  `fs.write`, `proc.spawn`, `kernel.read`, `net`) and their SPKI pins live in
-  `/boot/duetos/privorig.pol` on the system FAT32 volume. The file is a `DUETFWPK` envelope
-  (`short_name = "duetos-priv-origins"`) whose `FWSG` RSA trailer must verify against the
-  firmware-package trust root; it is loaded once on first browser use and every failure leaves no
+  `fs.write`, `proc.spawn`, `kernel.read`, `net`) and their SPKI pins live in a signed policy file
+  embedded **read-only in the kernel image** (CMake `DUETOS_PRIV_ORIGIN_POLICY`; no file-system path).
+  The file is a `DUETFWPK` envelope (`short_name = "duetos-priv-origins"`) whose `FWSG` RSA trailer must
+  verify AND name the single privileged-origin root of the build: the dev key in Debug, the production
+  root from `DUETOS_FW_TRUST_ROOT_HEADER` in Release, or no root (no privileged origin) in a Release
+  build without that header. It is parsed once on first browser use and every failure leaves no
   privileged origin (KLOG_WARN + probe). The compiled-in `claude.ai` / `/code` rule and the unsigned
   runtime pin setters (`SpkiPinConfigure*`) are deleted in **every** build flavour; the browser arms with
-  `DefaultArmScope() & entry.bindings`. Format and threat notes: `wiki/kernel/Privileged-Origin.md`.
+  `DefaultArmScope() & entry.bindings`, and the confirm dialog names that entry's exact
+  `https://host:port` origin and bindings. Format and threat notes: `wiki/kernel/Privileged-Origin.md`.
 - **Why:** The pinned origin was a security policy baked into the kernel ABI, and its pin set was always
   empty in production (nothing called `SpkiPinConfigure`), so the compiled list granted nothing and only
-  invited an unsigned "configure a pin" path. Reusing the firmware envelope + trust root adds no crypto
-  primitive, no key format and no second key-rotation story, and `tools/build/fw-sign.py` signs it.
+  invited an unsigned "configure a pin" path. Reusing the firmware envelope adds no crypto primitive, no
+  key format and no second key-rotation story, and `tools/build/fw-sign.py` signs it.
+- **Review amendment (dp22b, 2026-12-12):** the first version (FAIL in security review) trusted the whole
+  firmware set, whose only root was the dev key with its private half committed, and read the policy
+  from `/boot/duetos/privorig.pol` on `Fat32Volume(0)`, which Linux syscalls, shell `wget` and the Files
+  app can write: any process with FS-write could sign a policy for its own origin with every binding and
+  get it after one reboot and one confirm. Fixed by the single-root rule (static_asserts fail a release
+  build that would trust the dev key by id or modulus), the image-only source, and binding the trailer
+  `pubkey_id` to that root (ids are unique; the id is not signed because the FWSG format signs only
+  header + payload, and changing that would break firmware). Firmware keeps trusting the dev root in
+  every flavour (unchanged); it also trusts the production root when one is supplied.
 - **Rules out:** A debug-build compiled-in default (the debug kernel is what every smoke boots, so it
   would make the security policy flavour-dependent and keep a code path no release build exercises);
   any unsigned way to install or extend the policy at runtime (the self-tests parse the dev-signed fixture
-  through the real verifier instead); HMAC-keyed policies (the `duet-pkg` index MAC is symmetric, so the
-  verifying kernel would hold the signing secret); accepting the firmware trailer's unauthenticated
-  reserved field or any byte outside header+payload+trailer (the parser pins one byte encoding); loading
-  the policy under `CompositorLock` or from chrome draw paths (FAT32 I/O runs on the fetch worker).
-- **Consequence:** A fresh image has no privileged origin until an operator installs a signed policy; the
-  in-tree dev firmware key is public, so a dev kernel trusts any dev-signed policy exactly as it trusts
-  dev-signed firmware. Rollback is bounded only by the compiled-in `kPolicyMinVersion`.
-- **Revisit when:** A tamper-resistant monotonic store exists (persist the highest accepted version), the
-  production firmware trust root replaces the dev key, or a second client (headless agent) needs its own
-  origin/identity table.
+  through the real verifier instead); loading the policy from any guest-writable store (any FAT32 /
+  exFAT / ramfs-scratch path, even under `/boot`: the privileged binding refuses `/boot`, but other
+  writers do not); trusting the dev key for privileged origins in a release build; HMAC-keyed policies
+  (the `duet-pkg` index MAC is symmetric, so the verifying kernel would hold the signing secret);
+  accepting the firmware trailer's unauthenticated reserved field or any byte outside
+  header+payload+trailer (the parser pins one byte encoding); overlapping path prefixes on one origin
+  (which bindings apply would depend on file order); a persistent anti-rollback counter (the policy is
+  part of the boot image, so replay is a different-image problem for measured boot / sealing).
+- **Consequence:** A default image has no privileged origin; a Debug image trusts any dev-signed policy
+  and must never be deployed; a Release image needs both the production root header and an embedded
+  policy signed by it. Changing the policy means rebuilding the image. Rollback is bounded in-kernel only
+  by the compiled-in `kPolicyMinVersion`.
+- **Revisit when:** Measured boot is enforced rather than a tripwire (then image rollback is refused at
+  boot), a boot-module / initrd loader exists (the policy could move there if it is measured with the
+  image), or a second client (headless agent) needs its own origin/identity table.
 
 ### FAT32 / exFAT order metadata durably with flushes, not issue order (w2f2, 2026-12-12)
 

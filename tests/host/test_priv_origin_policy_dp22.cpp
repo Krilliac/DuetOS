@@ -10,13 +10,20 @@
 //   - every truncation and any trailing byte / oversize input rejected
 //   - rollback below the floor rejected
 //   - an origin not in the list (or with a foreign pin) is denied
-//   - per-origin capability bits map 1:1 onto the armed CapSet
+//   - per-origin binding bits map 1:1 onto the armed CapSet
+//   (dp22b, built with DUETOS_BUILD_FLAVOR=1 = Debug)
+//   - the build's single privileged-origin root is the dev key; a policy
+//     signed by any other key (the throwaway production fixture) is refused
+//   - overlapping prefixes on one host+port are refused after the signature
+//   - the confirm-dialog description names scheme://host:port + bindings
+//   - an image without a policy has none
 
 #include "host_test_helper.h"
 
 #include "security/privilege/scope.h"
 #include "web/priv_origin_policy.h"
 #include "web/priv_origin_policy_test_vectors.h"
+#include "web/priv_origin_policy_trust.h"
 
 #include <cstdio>
 #include <cstring>
@@ -222,6 +229,74 @@ void TestOriginMatchingAndCaps()
     EXPECT_FALSE(toolsScope.Has(sp::Cap::KernelRead));
     EXPECT_FALSE(toolsScope.Has(sp::Cap::Net));
 }
+void TestDebugRootIsDevKey()
+{
+    EXPECT_TRUE(wp::kPrivOriginDevRootFlavour);
+    EXPECT_TRUE(wp::kPrivOriginTrustRoot != nullptr);
+    if (wp::kPrivOriginTrustRoot != nullptr)
+        EXPECT_EQ(static_cast<u32>(wp::kPrivOriginTrustRoot->pubkey_id),
+                  static_cast<u32>(duetos::core::kFwPubkeyIdDev));
+    // No production header in this build: the firmware set is the dev root
+    // only, so the throwaway-production-signed fixture is an unknown key.
+    EXPECT_FALSE(duetos::core::kFwHasProductionTrustRoot);
+    wp::PrivOriginPolicy p{};
+    EXPECT_EQ(static_cast<u32>(wp::PrivOriginPolicyParse(tv::kPolicyFixtureProd, tv::kPolicyFixtureProdBytes,
+                                                         wp::kPolicyMinVersion, &p)),
+              static_cast<u32>(wp::PolicyStatus::BadSignature));
+    EXPECT_FALSE(p.valid);
+}
+
+void TestOverlappingPrefixesRejected()
+{
+    // Signed by the trusted dev key, but "/code" and "/code/admin" on
+    // claude.ai:443 overlap: a URL under /code/admin would match both.
+    wp::PrivOriginPolicy p{};
+    EXPECT_EQ(static_cast<u32>(wp::PrivOriginPolicyParse(tv::kPolicyFixtureOverlap, tv::kPolicyFixtureOverlapBytes,
+                                                         wp::kPolicyMinVersion, &p)),
+              static_cast<u32>(wp::PolicyStatus::BadEntry));
+    EXPECT_FALSE(p.valid);
+    EXPECT_EQ(p.count, 0u);
+}
+
+void TestDescribeNamesExactOrigin()
+{
+    wp::PrivOriginPolicy p{};
+    if (Parse(Valid(), wp::kPolicyMinVersion, &p) != wp::PolicyStatus::Ok)
+    {
+        EXPECT_TRUE(false);
+        return;
+    }
+    char origin[128];
+    char words[128];
+    // Port spelled out even when it is the https default (the label omits it).
+    EXPECT_TRUE(wp::PrivOriginPolicyDescribe(p.origins[0], p.origins[0].bindings, origin, sizeof(origin), words,
+                                             sizeof(words)));
+    EXPECT_STREQ(origin, "https://claude.ai:443/code");
+    EXPECT_STREQ(words, "read files, write files, start programs, read kernel state, make network requests");
+    EXPECT_TRUE(wp::PrivOriginPolicyDescribe(p.origins[1], p.origins[1].bindings, origin, sizeof(origin), words,
+                                             sizeof(words)));
+    EXPECT_STREQ(origin, "https://tools.duetos.test:8443/console");
+    EXPECT_STREQ(words, "read files");
+    EXPECT_TRUE(wp::PrivOriginPolicyDescribe(p.origins[1], 0u, origin, sizeof(origin), words, sizeof(words)));
+    EXPECT_STREQ(words, "nothing");
+    // Too-small buffers: truncated, NUL-terminated, reported.
+    char tiny[8];
+    EXPECT_FALSE(
+        wp::PrivOriginPolicyDescribe(p.origins[0], p.origins[0].bindings, tiny, sizeof(tiny), words, sizeof(words)));
+    EXPECT_EQ(std::strlen(tiny), sizeof(tiny) - 1u);
+}
+
+void TestImageWithoutPolicyHasNone()
+{
+    wp::PrivOriginPolicy p{};
+    p.valid = true;
+    EXPECT_EQ(static_cast<u32>(wp::PrivOriginPolicyFromImage(nullptr, 0u, &p)),
+              static_cast<u32>(wp::PolicyStatus::Missing));
+    EXPECT_FALSE(p.valid);
+    EXPECT_EQ(
+        static_cast<u32>(wp::PrivOriginPolicyFromImage(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes, &p)),
+        static_cast<u32>(wp::PolicyStatus::Ok));
+}
 } // namespace
 
 int main()
@@ -232,5 +307,9 @@ int main()
     TestTruncatedAndOversizedRejected();
     TestRollbackFloor();
     TestOriginMatchingAndCaps();
+    TestDebugRootIsDevKey();
+    TestOverlappingPrefixesRejected();
+    TestDescribeNamesExactOrigin();
+    TestImageWithoutPolicyHasNone();
     return ::duetos_host_test::finish_main("priv_origin_policy_dp22");
 }

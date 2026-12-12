@@ -2,12 +2,15 @@
 #include "debug/probes.h"
 #include "web/priv_origin_policy.h"
 #include "web/priv_origin_policy_test_vectors.h"
+#include "web/priv_origin_policy_trust.h"
 
 /*
  * Boot self-test for the signed privileged-origin policy (DP-22). Runs the
  * REAL parse + firmware-trust-root verify over the dev-signed fixture, then
  * mutates a stack copy to prove each fail-closed leg. Two RSA-2048 verifies
- * (accept + tamper); everything else is rejected before the RSA step.
+ * (accept + tamper); everything else is rejected before the RSA step. In a
+ * build whose privileged-origin root is not the dev key (release), the only
+ * check is that the dev-signed fixture is REFUSED (UntrustedKey).
  * Chained from PrivBindingSelfTest. Silent on FAIL except the FAIL line +
  * kBootSelftestFail probe; one PASS line on success.
  */
@@ -48,6 +51,21 @@ void PrivOriginPolicySelfTest()
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, c);
     };
 
+    if (!kPrivOriginDevRootFlavour)
+    {
+        // Release: the committed dev key must not authorise any origin.
+        if (PrivOriginPolicyParse(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes, kPolicyMinVersion,
+                                  &g_policy) != PolicyStatus::UntrustedKey ||
+            g_policy.valid)
+        {
+            fail(0x10);
+            return;
+        }
+        g_policy = PrivOriginPolicy{};
+        arch::SerialWrite("[priv-policy-selftest] PASS (release: dev-signed policy refused as untrusted-key)\n");
+        return;
+    }
+
     // 1: the dev-signed fixture verifies against the firmware trust root.
     if (PrivOriginPolicyParse(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes, kPolicyMinVersion, &g_policy) !=
             PolicyStatus::Ok ||
@@ -57,7 +75,7 @@ void PrivOriginPolicySelfTest()
         return;
     }
 
-    // 2: per-origin caps + pins + look-alike rejection on the parsed table.
+    // 2: per-origin bindings + pins + look-alike rejection on the parsed table.
     const ab::SpkiPin pin0 = Pin(tv::kPolicyFixturePin0);
     const ab::SpkiPin pin2 = Pin(tv::kPolicyFixturePin2);
     duetos::u16 caps = 0;
@@ -110,8 +128,12 @@ void PrivOriginPolicySelfTest()
         return;
     }
 
-    // 6: the volume reader fails closed with no volume.
-    if (PrivOriginPolicyReadFromVolume(nullptr, &g_policy) != PolicyStatus::Missing || g_policy.valid)
+    // 6: an image without a policy has none (fail closed), and two entries
+    // with overlapping prefixes on one host+port are refused after the
+    // signature verifies.
+    if (PrivOriginPolicyFromImage(nullptr, 0u, &g_policy) != PolicyStatus::Missing || g_policy.valid ||
+        PrivOriginPolicyParse(tv::kPolicyFixtureOverlap, tv::kPolicyFixtureOverlapBytes, kPolicyMinVersion,
+                              &g_policy) != PolicyStatus::BadEntry)
     {
         fail(6);
         return;
@@ -119,7 +141,7 @@ void PrivOriginPolicySelfTest()
 
     g_policy = PrivOriginPolicy{};
     arch::SerialWrite("[priv-policy-selftest] PASS (dev-signed policy verified via firmware trust root, per-origin "
-                      "caps+pins, tamper/sig-flip/truncate/unsigned/rollback/wrong-type rejected)\n");
+                      "bindings+pins, tamper/sig-flip/truncate/unsigned/rollback/wrong-type/overlap rejected)\n");
 }
 
 } // namespace duetos::web::priv
