@@ -3,19 +3,33 @@
 #include "util/types.h"
 
 /*
- * Where a typed shell line starts carrying a secret, so the line editor can
- * echo `*` instead of the plaintext. Covers the commands that take a
- * password or pre-shared key as an argument:
+ * Which part of a typed shell line carries a secret, so the line editor
+ * echoes `*` instead of the plaintext and history never records the line.
  *
- *   login   <user> <password> [<new password>]
- *   su      <user> <password>
- *   passwd  <user> <old> <new>   |   passwd <user> <new> --force
- *   useradd <name> <password> [role]
- *   drshd   passwd|password <key>
+ * kShellSecretVerbs is the single table of commands that take a password
+ * or key as an argument, with each verb's real argument grammar (the
+ * handlers in shell_security.cpp, shell_drsh.cpp and shell_network.cpp):
  *
- * Everything after the first argument (the user name; for drshd, after the
- * `passwd` word) is masked, including any trailing role / flag words: the
- * echo leaks nothing and the command still receives the real text.
+ *   login   <user> <password> [<new password>]      secret from word 2
+ *   su      <user> <password>                       secret from word 2
+ *   passwd  <old> <new>             (self-service)  secret from word 1
+ *   passwd  <user> <new> --force    (admin reset)   (word 1 masked too: the
+ *                                                    form is not known yet)
+ *   useradd <name> <password> [role]                secret from word 2
+ *   drshd   passwd|password <key>                   secret from word 2
+ *   wifi    connect <ssid> [psk]                    secret from word 3
+ *
+ * Everything from the first secret word to the end of the line is masked
+ * (later words, pipe stages and flags included): the echo can never be
+ * retracted, so masking errs on the side of too much.
+ *
+ * A verb is recognised as ANY word of the line, not only the first: that
+ * covers pipe stages (`ls | login ...`; `|` splits words even without
+ * spaces), wrappers that re-dispatch the rest of the line (`time`,
+ * `repeat N`, `watch S`, `script F`), and lines that merely mention one
+ * (`alias x=login a b`, over-masked, harmless). A word that names an alias
+ * whose expansion mentions a secret verb masks everything after it.
+ * Matching is case-insensitive and ignores one pair of surrounding quotes.
  *
  * Pure, freestanding, no state: safe from any context. Header-only so the
  * hosted tests exercise the exact logic the kernel shell runs.
@@ -26,72 +40,228 @@ namespace duetos::core
 
 inline constexpr u32 kShellNoSecret = 0xFFFFFFFFu;
 
-/// Index of the first secret character in `line[0..len)`, or kShellNoSecret
-/// when the prefix typed so far does not (yet) reach a secret argument. The
-/// returned index may equal `len` (the next typed character is secret).
-[[nodiscard]] constexpr u32 ShellSecretArgsStart(const char* line, u32 len) noexcept
+struct ShellSecretVerb
 {
+    const char* verb;
+    const char* sub_a;     // required second word (nullptr = none)
+    const char* sub_b;     // alternative spelling of sub_a (nullptr = none)
+    u32 first_secret_word; // word index (verb = 0) where the secret starts
+};
+
+inline constexpr ShellSecretVerb kShellSecretVerbs[] = {
+    {"login", nullptr, nullptr, 2u},   {"su", nullptr, nullptr, 2u},        {"passwd", nullptr, nullptr, 1u},
+    {"useradd", nullptr, nullptr, 2u}, {"drshd", "passwd", "password", 2u}, {"wifi", "connect", nullptr, 3u},
+};
+
+/// Alias lookup supplied by the shell: the expansion of the alias named by
+/// `word[0..len)`, or nullptr. May be nullptr (no aliases).
+using ShellAliasLookupFn = const char* (*)(const char* word, u32 len);
+
+namespace secret_line_detail
+{
+
+constexpr bool IsSep(char c)
+{
+    return c == ' ' || c == '\t' || c == '|';
+}
+
+constexpr char Lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// Case-insensitive compare of line[b..e) with `tok`, ignoring one pair of
+// surrounding quotes.
+constexpr bool WordIs(const char* line, u32 b, u32 e, const char* tok)
+{
+    if (tok == nullptr)
+    {
+        return false;
+    }
+    if (e - b >= 2 && (line[b] == '"' || line[b] == '\'') && line[e - 1] == line[b])
+    {
+        ++b;
+        --e;
+    }
+    u32 j = 0;
+    for (; b + j < e; ++j)
+    {
+        if (tok[j] == '\0' || Lower(line[b + j]) != tok[j])
+        {
+            return false;
+        }
+    }
+    return tok[j] == '\0';
+}
+
+constexpr const ShellSecretVerb* VerbAt(const char* line, u32 b, u32 e)
+{
+    for (const ShellSecretVerb& v : kShellSecretVerbs)
+    {
+        if (WordIs(line, b, e, v.verb))
+        {
+            return &v;
+        }
+    }
+    return nullptr;
+}
+
+// True when NUL-terminated `text` contains a secret verb as a word.
+constexpr bool TextMentionsSecretVerb(const char* text)
+{
+    u32 i = 0;
+    while (text[i] != '\0')
+    {
+        while (text[i] != '\0' && IsSep(text[i]))
+        {
+            ++i;
+        }
+        const u32 b = i;
+        while (text[i] != '\0' && !IsSep(text[i]))
+        {
+            ++i;
+        }
+        if (i > b && VerbAt(text, b, i) != nullptr)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace secret_line_detail
+
+/// Index of the first character of `line[0..len)` that must not be echoed
+/// (everything from there on is secret), or kShellNoSecret. The result may
+/// equal `len`: the next typed character is secret. Decisions depend only on
+/// the prefix, so a character judged plain stays plain as the line grows.
+[[nodiscard]] inline u32 ShellSecretArgsStart(const char* line, u32 len, ShellAliasLookupFn alias = nullptr) noexcept
+{
+    using namespace secret_line_detail;
     if (line == nullptr)
     {
         return kShellNoSecret;
     }
-    auto is_ws = [](char c) { return c == ' ' || c == '\t'; };
-    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
-    u32 i = 0;
-    auto skip_ws = [&]()
+    // Word table: [begin, end). kInputMax (256) bounds a line to 128 words;
+    // u16 keeps it at 512 bytes of stack (this runs per keystroke from the
+    // kbd-reader and serial pump). Longer input is clamped to 0xFFFF.
+    constexpr u32 kMaxWords = 128;
+    if (len > 0xFFFFu)
     {
-        while (i < len && is_ws(line[i]))
+        len = 0xFFFFu;
+    }
+    u16 wb[kMaxWords] = {};
+    u16 we[kMaxWords] = {};
+    u32 n = 0;
+    u32 i = 0;
+    while (i < len && n < kMaxWords)
+    {
+        while (i < len && IsSep(line[i]))
         {
             ++i;
         }
-    };
-    // Match `tok` at i, followed by at least one whitespace; advances past
-    // the token (not the whitespace) on success.
-    auto match_word = [&](const char* tok) -> bool
+        if (i >= len)
+        {
+            break;
+        }
+        wb[n] = static_cast<u16>(i);
+        while (i < len && !IsSep(line[i]))
+        {
+            ++i;
+        }
+        we[n] = static_cast<u16>(i);
+        ++n;
+    }
+    // A word is finished once a separator follows it inside the prefix.
+    auto finished = [&](u32 w) { return we[w] < len; };
+    // Start of the text after word w's separator run (or len).
+    auto after = [&](u32 w) -> u32
     {
-        u32 j = 0;
-        while (tok[j] != '\0')
+        u32 p = we[w];
+        while (p < len && IsSep(line[p]))
         {
-            if (i + j >= len || lower(line[i + j]) != tok[j])
-            {
-                return false;
-            }
-            ++j;
+            ++p;
         }
-        if (i + j >= len || !is_ws(line[i + j]))
-        {
-            return false;
-        }
-        i += j;
-        return true;
+        return p;
     };
 
-    skip_ws();
-    if (match_word("login") || match_word("su") || match_word("passwd") || match_word("useradd"))
+    u32 best = kShellNoSecret;
+    for (u32 w = 0; w < n && finished(w); ++w)
     {
-        skip_ws();
-        const u32 user_start = i;
-        while (i < len && !is_ws(line[i]))
+        u32 start = kShellNoSecret;
+        if (const ShellSecretVerb* v = VerbAt(line, wb[w], we[w]); v != nullptr)
+        {
+            bool ok = true;
+            if (v->sub_a != nullptr)
+            {
+                ok = w + 1 < n && finished(w + 1) &&
+                     (WordIs(line, wb[w + 1], we[w + 1], v->sub_a) || WordIs(line, wb[w + 1], we[w + 1], v->sub_b));
+            }
+            // Every word before the first secret word must be complete.
+            for (u32 k = 1; ok && k < v->first_secret_word; ++k)
+            {
+                ok = w + k < n && finished(w + k);
+            }
+            if (ok)
+            {
+                start = after(w + v->first_secret_word - 1u);
+            }
+        }
+        else if (alias != nullptr)
+        {
+            const char* expansion = alias(line + wb[w], we[w] - wb[w]);
+            if (expansion != nullptr && TextMentionsSecretVerb(expansion))
+            {
+                start = after(w);
+            }
+        }
+        if (start < best)
+        {
+            best = start;
+        }
+    }
+    return best;
+}
+
+/// History redaction: true when the complete line mentions a secret verb
+/// (or an alias that expands to one) anywhere, even without arguments.
+[[nodiscard]] inline bool ShellLineHasSecret(const char* line, ShellAliasLookupFn alias = nullptr) noexcept
+{
+    using namespace secret_line_detail;
+    if (line == nullptr)
+    {
+        return false;
+    }
+    u32 i = 0;
+    while (line[i] != '\0')
+    {
+        while (line[i] != '\0' && IsSep(line[i]))
         {
             ++i;
         }
-        if (i == user_start || i >= len)
+        const u32 b = i;
+        while (line[i] != '\0' && !IsSep(line[i]))
         {
-            return kShellNoSecret; // user name not finished yet
+            ++i;
         }
-        skip_ws();
-        return i;
-    }
-    if (match_word("drshd"))
-    {
-        skip_ws();
-        if (match_word("passwd") || match_word("password"))
+        if (i == b)
         {
-            skip_ws();
-            return i;
+            continue;
+        }
+        if (VerbAt(line, b, i) != nullptr)
+        {
+            return true;
+        }
+        if (alias != nullptr)
+        {
+            const char* expansion = alias(line + b, i - b);
+            if (expansion != nullptr && TextMentionsSecretVerb(expansion))
+            {
+                return true;
+            }
         }
     }
-    return kShellNoSecret;
+    return false;
 }
 
 } // namespace duetos::core

@@ -204,6 +204,12 @@ using duetos::u8;
 constexpr u32 kSubHdrBytes = 24u;
 constexpr u32 kAccountRecBytes = 148u;
 
+u32 LoadLE32(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
+}
+
 void StoreLE32(u8* p, u32 v)
 {
     p[0] = static_cast<u8>(v);
@@ -447,10 +453,10 @@ void TestCraftedDautPayloadRejection()
         EXPECT_FALSE(SealAndImportRawPayload(p));
     }
 
-    // 2. Bad format version.
+    // 2. Bad format version (3 is newer than this build: a downgrade).
     {
         std::vector<u8> p(kSubHdrBytes + kAccountRecBytes, 0u);
-        make_header(p, "DAUT", 2u, 1u, kAccountRecBytes);
+        make_header(p, "DAUT", 3u, 1u, kAccountRecBytes);
         WriteValidAccountRow(p.data() + kSubHdrBytes, "admin", AuthRole::Admin, false);
         EXPECT_FALSE(SealAndImportRawPayload(p));
     }
@@ -819,6 +825,155 @@ void TestWriteFailurePropagationAndConcurrentSaveSerialization()
 // Deep-pass A-S3 (lane w2g): no well-known default credential. AuthInit used
 // to seed admin/"admin" and a passwordless guest, and both login screens
 // printed them.
+// Decrypt a sealed store, let `edit` change the plaintext payload, reseal.
+template <typename Edit> std::vector<u8> ResealStore(const std::vector<u8>& env, const char* key, Edit edit)
+{
+    using namespace duetos::security;
+    const u32 key_len = static_cast<u32>(std::strlen(key));
+    std::vector<u8> plain(64u * 1024u, 0u);
+    u32 count = 0u;
+    u32 size = 0u;
+    EXPECT_TRUE(PersistenceDecode(env.data(), static_cast<u32>(env.size()), key, key_len, plain.data(),
+                                  static_cast<u32>(plain.size()), &count, &size));
+    plain.resize(size);
+    edit(plain);
+    const u32 cap = PersistenceEncodedSize(1u, size);
+    std::vector<u8> out(cap, 0u);
+    u32 written = 0u;
+    PersistenceParams pp{16u, 1u, 1u};
+    EXPECT_TRUE(PersistenceEncode(plain.data(), 1u, size, key, key_len, pp, out.data(), cap, &written));
+    out.resize(written);
+    return out;
+}
+
+// Final pass (Mythos review 4, 5, 9): v1 stores migrate to a forced change,
+// an unreadable store is kept (never reset), AuthChangePassword enforces its
+// own rules.
+void TestStoreMigrationUnreadableAndChangeRules()
+{
+    using namespace duetos::core;
+
+    MockAuthStore store{};
+    AuthPersistenceBackend backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&backend);
+    AuthInit();
+    const std::string otp = AdminOtp();
+    EXPECT_TRUE(AuthChangePassword("admin", otp.c_str(), "w2g-admin-chosen"));
+    EXPECT_TRUE(AuthAddUser("carol", "carol-own-pw", AuthRole::Admin));
+    EXPECT_TRUE(AuthAddUser("bob", "bob-own-pw", AuthRole::User));
+    const std::vector<u8> v2_blob = store.blob;
+
+    // --- 9. AuthChangePassword: new == old refused; wrong old counts. ---
+    EXPECT_FALSE(AuthChangePassword("bob", "bob-own-pw", "bob-own-pw"));
+    for (u32 i = 0; i < kAuthLockoutThreshold; ++i)
+    {
+        EXPECT_FALSE(AuthChangePassword("bob", "not-bobs-pw", "bob-next-pw"));
+    }
+    {
+        AccountView bv{};
+        EXPECT_TRUE(AuthAccountByName("bob", &bv));
+        EXPECT_TRUE(bv.locked);
+    }
+    EXPECT_FALSE(AuthChangePassword("bob", "bob-own-pw", "bob-next-pw")); // locked: even the right one
+    EXPECT_TRUE(AuthUnlockUser("bob"));
+    EXPECT_TRUE(AuthVerify("bob", "bob-own-pw"));
+
+    // --- 4. A v1 store (byte +34 reserved) migrates: every admin must change. ---
+    store.blob = ResealStore(v2_blob, store.key,
+                             [](std::vector<u8>& p)
+                             {
+                                 StoreLE32(p.data() + 4u, 1u);
+                                 const u32 n = LoadLE32(p.data() + 8u);
+                                 for (u32 i = 0; i < n; ++i)
+                                     p[kSubHdrBytes + i * kAccountRecBytes + kAuthNameMax + 2u] = 0u;
+                             });
+    AuthInit();
+    EXPECT_FALSE(AuthPersistenceBlocked());
+    EXPECT_EQ(AuthAccountCount(), 4u);
+    // admin may hold an older build's one-time password: it is replaced.
+    EXPECT_TRUE(AuthPasswordChangeRequired("admin"));
+    EXPECT_FALSE(AuthVerify("admin", "w2g-admin-chosen"));
+    EXPECT_FALSE(AuthVerifyOneTimePassword("admin", "w2g-admin-chosen"));
+    (void)AuthUnlockUser("admin");
+    EXPECT_TRUE(AuthVerifyOneTimePassword("admin", AdminOtp().c_str()));
+    // Other admins keep their password but must change it once.
+    EXPECT_TRUE(AuthPasswordChangeRequired("carol"));
+    EXPECT_FALSE(AuthLogin("carol", "carol-own-pw"));
+    EXPECT_TRUE(AuthVerifyOneTimePassword("carol", "carol-own-pw"));
+    EXPECT_TRUE(AuthChangePassword("carol", "carol-own-pw", "carol-new-pw"));
+    EXPECT_FALSE(AuthPasswordChangeRequired("carol"));
+    EXPECT_TRUE(AuthLogin("carol", "carol-new-pw"));
+    AuthLogout();
+    // Non-admins are not flagged.
+    EXPECT_FALSE(AuthPasswordChangeRequired("bob"));
+    EXPECT_TRUE(AuthVerify("bob", "bob-own-pw"));
+    // The migrated store is now sealed as v2 with the flags kept.
+    AuthInit();
+    EXPECT_FALSE(AuthPasswordChangeRequired("carol"));
+    EXPECT_TRUE(AuthVerify("carol", "carol-new-pw"));
+    EXPECT_TRUE(AuthPasswordChangeRequired("admin"));
+    // A v1 store with a non-zero reserved byte is not a v1 store.
+    store.blob = ResealStore(v2_blob, store.key,
+                             [](std::vector<u8>& p)
+                             {
+                                 StoreLE32(p.data() + 4u, 1u);
+                                 p[kSubHdrBytes + kAuthNameMax + 2u] = 0x01u;
+                             });
+    AuthInit();
+    EXPECT_TRUE(AuthPersistenceBlocked());
+
+    // --- 5. An unreadable store is kept, never reset, and nothing is saved. ---
+    struct BadStore
+    {
+        const char* what;
+        std::vector<u8> blob;
+    };
+    std::vector<u8> tampered = v2_blob;
+    tampered[tampered.size() - 20u] ^= 0x40u;
+    const BadStore bad[] = {
+        {"tampered", tampered},
+        {"unknown flag bit",
+         ResealStore(v2_blob, store.key, [](std::vector<u8>& p) { p[kSubHdrBytes + kAuthNameMax + 2u] = 0x80u; })},
+        {"newer format", ResealStore(v2_blob, store.key, [](std::vector<u8>& p) { StoreLE32(p.data() + 4u, 3u); })},
+    };
+    for (const BadStore& b : bad)
+    {
+        std::fprintf(stderr, "[w2g] unreadable store case: %s\n", b.what);
+        store.blob = b.blob;
+        const u32 writes_before = store.write_calls;
+        AuthInit();
+        EXPECT_TRUE(AuthPersistenceBlocked());
+        EXPECT_TRUE(store.blob == b.blob);                // kept byte for byte
+        EXPECT_EQ(store.write_calls, writes_before);      // AuthInit wrote nothing
+        EXPECT_EQ(AuthAccountCount(), 2u);                // RAM-only defaults
+        EXPECT_TRUE(AuthPasswordChangeRequired("admin")); // with a fresh one-time password
+        EXPECT_TRUE(AuthAddUser("tmpuser", "tmp-user-pw", AuthRole::User));
+        EXPECT_FALSE(AuthSavePersisted());
+        EXPECT_EQ(store.write_calls, writes_before); // runtime changes are not saved either
+        EXPECT_TRUE(store.blob == b.blob);
+    }
+    // Admin recovery: only an admin session can replace the store.
+    EXPECT_FALSE(AuthReplaceUnreadableStore());
+    const std::string otp2 = AdminOtp();
+    EXPECT_TRUE(AuthChangePassword("admin", otp2.c_str(), "w2g-recovered-admin"));
+    EXPECT_TRUE(AuthLogin("admin", "w2g-recovered-admin"));
+    const u32 writes_before = store.write_calls;
+    EXPECT_TRUE(AuthReplaceUnreadableStore());
+    EXPECT_FALSE(AuthPersistenceBlocked());
+    EXPECT_TRUE(store.write_calls > writes_before);
+    EXPECT_FALSE(AuthReplaceUnreadableStore()); // nothing left to replace
+    AuthInit();                                 // the replacement is readable
+    EXPECT_FALSE(AuthPersistenceBlocked());
+    EXPECT_TRUE(AuthVerify("admin", "w2g-recovered-admin"));
+    {
+        AccountView tv{};
+        EXPECT_TRUE(AuthAccountByName("tmpuser", &tv));
+    }
+
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
 void TestNoWellKnownDefaultCredential()
 {
     using namespace duetos::core;
@@ -1002,6 +1157,7 @@ int main()
     TestLazyMigrationDoesNotRevertConcurrentPasswordRotation();
     TestWriteFailurePropagationAndConcurrentSaveSerialization();
     TestNoWellKnownDefaultCredential();
+    TestStoreMigrationUnreadableAndChangeRules();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
 }

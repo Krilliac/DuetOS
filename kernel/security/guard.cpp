@@ -1070,6 +1070,9 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         }
         if (key == 0)
         {
+            // GAP: reads the raw PS/2 ring only, so a USB (HID) keyboard cannot answer and the prompt
+            // times out to default-deny on USB-only machines (fail-safe) - revisit when HID keys reach a
+            // kernel-owned console input queue the prompt can read.
             const char c = duetos::drivers::input::Ps2KeyboardTryReadChar();
             if (c != 0 && GuardPromptAcceptsChannel(session_on_serial, false))
             {
@@ -1083,8 +1086,11 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
         {
             // Re-check authority at decision time: the session may have
             // ended or been locked while the prompt was up.
+            // The owning console must not have changed either (a new
+            // session opened from the other channel meanwhile).
             if (!GuardPromptAuthorized(duetos::core::AuthIsAuthenticated(), duetos::core::AuthIsAdmin(),
-                                       duetos::core::LoginIsActive()))
+                                       duetos::core::LoginIsActive()) ||
+                duetos::core::AuthSessionOnSerial() != session_on_serial)
             {
                 SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
                 DrawModalDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);

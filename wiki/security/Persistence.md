@@ -68,7 +68,9 @@ Each `*.duet` file has the same envelope:
 ```
 struct DuetSecretsFile {
     u8 magic[4];            // 'D','S','E','C'
-    u32 format_version;     // = 1 today
+    u32 format_version;     // = 1 today (the envelope; the auth
+                            //   payload inside carries its own
+                            //   version, DAUT v2: see Auth-and-Login)
     u32 record_count;
     u32 record_size;        // bytes per record (locked at write time)
     u8 nonce[12];           // ChaCha20-Poly1305 nonce

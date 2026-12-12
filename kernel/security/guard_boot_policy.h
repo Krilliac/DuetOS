@@ -191,6 +191,15 @@ enum class PromptKeyResult : u8
     return session_on_serial == key_from_serial;
 }
 
+/// Which console owns a session opened at the login gate: COM1 only when
+/// every key fed into the gate since it came up (credentials, Enter, any
+/// earlier failed attempt) came from COM1. Any local key makes it a local
+/// session, so a serial line can never take over a session typed locally.
+[[nodiscard]] constexpr bool LoginSessionOwnedBySerial(bool any_keyboard_key, bool any_serial_key) noexcept
+{
+    return any_serial_key && !any_keyboard_key;
+}
+
 /// Prompt key state machine. Allow needs a sequence ordinary typing cannot
 /// produce: at least `idle_ticks` with no key at all (counted from the
 /// moment the prompt appeared and from every key since), then a lone `y`

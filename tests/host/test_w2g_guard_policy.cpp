@@ -279,41 +279,97 @@ void TestPromptAuthorityAndKeys()
     }
 }
 
-// Item 5: password / key arguments of login, su, passwd, useradd and
-// drshd passwd echo as '*' while typed, so they never reach the console
-// grid, mux scrollback or COM1 mirror.
+// Password / key arguments echo as '*' while typed, per each verb's real
+// argument grammar (kShellSecretVerbs), in any pipe stage, behind wrappers
+// and through aliases, so they never reach the console grid, mux scrollback
+// or COM1 mirror; ShellLineHasSecret keeps such lines out of history.
+namespace
+{
+
+const char* TestAliasLookup(const char* word, duetos::u32 len)
+{
+    auto is = [&](const char* name) { return std::strlen(name) == len && std::strncmp(word, name, len) == 0; };
+    if (is("la"))
+        return "login admin";
+    if (is("ll"))
+        return "ls -la";
+    return nullptr;
+}
+
+// Simulate per-key echo exactly as ShellFeedChar does it.
+std::string Echo(const char* line)
+{
+    using duetos::core::ShellSecretArgsStart;
+    std::string out;
+    const duetos::u32 n = static_cast<duetos::u32>(std::strlen(line));
+    for (duetos::u32 len = 1; len <= n; ++len)
+        out.push_back(len - 1 >= ShellSecretArgsStart(line, len, &TestAliasLookup) ? '*' : line[len - 1]);
+    return out;
+}
+
+} // namespace
+
 void TestShellSecretEcho()
 {
     using duetos::core::kShellNoSecret;
+    using duetos::core::ShellLineHasSecret;
     using duetos::core::ShellSecretArgsStart;
-    auto masked = [](const char* line) -> std::string
-    {
-        // Simulate per-key echo exactly as ShellFeedChar does it.
-        std::string out;
-        const duetos::u32 n = static_cast<duetos::u32>(std::strlen(line));
-        for (duetos::u32 len = 1; len <= n; ++len)
-            out.push_back(len - 1 >= ShellSecretArgsStart(line, len) ? '*' : line[len - 1]);
-        return out;
-    };
-    EXPECT_TRUE(masked("login admin hunter2 newpass1") == "login admin ****************");
-    EXPECT_TRUE(masked("  LOGIN  admin  pw") == "  LOGIN  admin  **");
-    EXPECT_TRUE(masked("su bob s3cret") == "su bob ******");
-    EXPECT_TRUE(masked("passwd admin old new") == "passwd admin *******");
-    EXPECT_TRUE(masked("useradd carol pw user") == "useradd carol *******");
-    EXPECT_TRUE(masked("drshd passwd psk123") == "drshd passwd ******");
-    EXPECT_TRUE(masked("drshd password psk") == "drshd password ***");
+
+    // Every masked verb with its real syntax (shell_security.cpp,
+    // shell_drsh.cpp, shell_network.cpp).
+    EXPECT_TRUE(Echo("login admin hunter2") == "login admin *******");
+    EXPECT_TRUE(Echo("login admin oldpass1 newpass1") == "login admin *****************");
+    EXPECT_TRUE(Echo("su bob s3cret") == "su bob ******");
+    EXPECT_TRUE(Echo("passwd oldpw newpw") == "passwd ***********");             // self-service: old masked
+    EXPECT_TRUE(Echo("passwd bob newpw --force") == "passwd *****************"); // admin reset
+    EXPECT_TRUE(Echo("useradd carol pw user") == "useradd carol *******");
+    EXPECT_TRUE(Echo("drshd passwd psk123") == "drshd passwd ******");
+    EXPECT_TRUE(Echo("drshd password psk") == "drshd password ***");
+    EXPECT_TRUE(Echo("wifi connect HomeNet wpa-secret") == "wifi connect HomeNet **********");
+    EXPECT_TRUE(Echo("  LOGIN  admin  pw") == "  LOGIN  admin  **");
+
+    // Bypasses: pipe stages (with and without spaces), wrappers, aliases.
+    EXPECT_TRUE(Echo("ls | login admin pw") == "ls | login admin **");
+    EXPECT_TRUE(Echo("ls|su root toor") == "ls|su root ****");
+    EXPECT_TRUE(Echo("time login admin pw") == "time login admin **");
+    EXPECT_TRUE(Echo("repeat 2 passwd old new") == "repeat 2 passwd *******");
+    EXPECT_TRUE(Echo("watch 5 wifi connect net psk") == "watch 5 wifi connect net ***");
+    EXPECT_TRUE(Echo("script /tmp/x su a b") == "script /tmp/x su a *");
+    EXPECT_TRUE(Echo("la pw1") == "la ***"); // alias expanding to login
+    EXPECT_TRUE(Echo("time la pw1") == "time la ***");
+    EXPECT_TRUE(Echo("'login' admin pw") == "'login' admin **");
+
     // Not secret-carrying: echoed verbatim.
-    EXPECT_TRUE(masked("ls -la /disk") == "ls -la /disk");
-    EXPECT_TRUE(masked("sudo x y") == "sudo x y");
-    EXPECT_TRUE(masked("loginx a b") == "loginx a b");
-    EXPECT_TRUE(masked("drshd start now") == "drshd start now");
-    EXPECT_TRUE(masked("login admin") == "login admin"); // user name only
+    EXPECT_TRUE(Echo("ls -la /disk") == "ls -la /disk");
+    EXPECT_TRUE(Echo("ll /tmp") == "ll /tmp"); // alias without a secret verb
+    EXPECT_TRUE(Echo("sudo x y") == "sudo x y");
+    EXPECT_TRUE(Echo("loginx a b") == "loginx a b");
+    EXPECT_TRUE(Echo("drshd start now") == "drshd start now");
+    EXPECT_TRUE(Echo("wifi scan now") == "wifi scan now");
+    EXPECT_TRUE(Echo("login admin") == "login admin"); // user name only
     EXPECT_EQ(ShellSecretArgsStart("login", 5), kShellNoSecret);
     EXPECT_EQ(ShellSecretArgsStart("login admin ", 12), 12u); // next key is secret
+    EXPECT_EQ(ShellSecretArgsStart("passwd ", 7), 7u);
     EXPECT_EQ(ShellSecretArgsStart(nullptr, 3), kShellNoSecret);
-    // Redraw path masks from the same offset.
-    const char* line = "su root toor";
-    EXPECT_EQ(ShellSecretArgsStart(line, 12), 8u);
+
+    // History redaction covers the same verbs anywhere in the line.
+    EXPECT_TRUE(ShellLineHasSecret("passwd old new"));
+    EXPECT_TRUE(ShellLineHasSecret("time login a b"));
+    EXPECT_TRUE(ShellLineHasSecret("ls | su a b"));
+    EXPECT_TRUE(ShellLineHasSecret("wifi connect n p"));
+    EXPECT_TRUE(ShellLineHasSecret("la pw", &TestAliasLookup));
+    EXPECT_FALSE(ShellLineHasSecret("ls -la"));
+    EXPECT_FALSE(ShellLineHasSecret("ll /tmp", &TestAliasLookup));
+}
+
+// The console that owns a gate login: COM1 only if every key came from COM1.
+void TestLoginSessionChannel()
+{
+    using duetos::security::LoginSessionOwnedBySerial;
+    EXPECT_TRUE(LoginSessionOwnedBySerial(false, true));
+    EXPECT_FALSE(LoginSessionOwnedBySerial(true, true)); // mixed: local, COM1 cannot answer
+    EXPECT_FALSE(LoginSessionOwnedBySerial(true, false));
+    EXPECT_FALSE(LoginSessionOwnedBySerial(false, false));
 }
 
 int main()
@@ -324,5 +380,6 @@ int main()
     TestBytesWithin();
     TestPromptAuthorityAndKeys();
     TestShellSecretEcho();
+    TestLoginSessionChannel();
     return ::duetos_host_test::finish_main("tests/host/test_w2g_guard_policy.cpp");
 }

@@ -383,6 +383,17 @@ bool AuthSyncPersisted();
 /// absent, tampered, wrong-key, or malformed.
 bool AuthLoadPersisted();
 
+/// True when AuthInit found a sealed store it could not read (wrong key,
+/// tampered, unknown version or flag bits). That boot runs on RAM-only
+/// default accounts, the store is kept untouched, and AuthSavePersisted
+/// refuses until an admin calls AuthReplaceUnreadableStore.
+bool AuthPersistenceBlocked();
+
+/// Admin recovery for an unreadable store: overwrite it with the current
+/// (RAM-only) account table and resume persistence. Requires an active
+/// admin session; false when there is nothing to replace or the save fails.
+bool AuthReplaceUnreadableStore();
+
 /// Clear the built-in persisted sealed store (test helper for simulating a
 /// clean first boot).
 void AuthClearPersistedForTest();

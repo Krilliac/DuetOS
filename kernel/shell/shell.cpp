@@ -233,6 +233,34 @@ void ShellRedrawRearm()
     g_redraw_suppressed = false;
 }
 
+// Alias lookup for the secret-line masking (shell_secret_line.h): the
+// expansion of the alias named by word[0..len), or nullptr.
+static const char* SecretAliasLookup(const char* word, u32 len)
+{
+    char name[kEnvNameMax];
+    if (len == 0 || len >= sizeof(name))
+    {
+        return nullptr;
+    }
+    for (u32 i = 0; i < len; ++i)
+    {
+        name[i] = word[i];
+    }
+    name[len] = '\0';
+    const AliasSlot* a = AliasFind(name);
+    return a != nullptr ? a->expansion : nullptr;
+}
+
+// Volatile wipe of a line buffer, so a typed password does not linger in
+// g_input or a copy of it after the command ran.
+static void WipeLine(char* buf, u32 cap)
+{
+    for (u32 i = 0; i < cap; ++i)
+    {
+        static_cast<volatile char*>(buf)[i] = '\0';
+    }
+}
+
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
@@ -246,7 +274,7 @@ void ShellFeedChar(char c)
     g_input[g_len++] = c;
     // Password / key arguments echo as `*`, so the plaintext never reaches
     // the console grid, the mux session scrollback or the COM1 mirror.
-    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len) ? '*' : c);
+    ConsoleWriteChar(g_len - 1 >= ShellSecretArgsStart(g_input, g_len, &SecretAliasLookup) ? '*' : c);
     // Do NOT re-arm g_redraw_suppressed here — re-arming on every
     // keystroke caused a prompt-prefix to leak into echo whenever
     // a background klog line fires (which is continuous in DuetOS).
@@ -263,50 +291,6 @@ void ShellBackspace()
     g_input[g_len] = '\0';
     ConsoleWriteChar('\b');
     // Same reasoning as ShellFeedChar — no re-arm here.
-}
-
-// Returns true if the typed line carries a plaintext password or
-// pre-shared key (`su`, `login`, `passwd`, `useradd`, `drshd passwd`)
-// so `history` / `!N` never recall credentials verbatim.
-static bool ShellLineHasSecret(const char* line)
-{
-    if (line == nullptr)
-        return false;
-    u32 i = 0;
-    while (line[i] == ' ' || line[i] == '\t')
-        ++i;
-    auto match_tok = [&](u32 pos, const char* tok, u32* next_pos) -> bool
-    {
-        u32 j = 0;
-        while (tok[j] != '\0')
-        {
-            const char a = line[pos + j];
-            const char a_lo = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
-            if (a_lo != tok[j])
-                return false;
-            ++j;
-        }
-        const char after = line[pos + j];
-        if (after != '\0' && after != ' ' && after != '\t')
-            return false;
-        if (next_pos != nullptr)
-            *next_pos = pos + j;
-        return true;
-    };
-    u32 after_cmd = i;
-    if (match_tok(i, "su", nullptr) || match_tok(i, "login", nullptr) || match_tok(i, "passwd", nullptr) ||
-        match_tok(i, "useradd", nullptr))
-    {
-        return true;
-    }
-    if (match_tok(i, "drshd", &after_cmd))
-    {
-        while (line[after_cmd] == ' ' || line[after_cmd] == '\t')
-            ++after_cmd;
-        if (match_tok(after_cmd, "passwd", nullptr) || match_tok(after_cmd, "password", nullptr))
-            return true;
-    }
-    return false;
 }
 
 void ShellSubmit()
@@ -341,14 +325,15 @@ void ShellSubmit()
         g_input[n] = '\0';
         g_len = n;
     }
-    if (!ShellLineHasSecret(g_input))
+    if (!ShellLineHasSecret(g_input, &SecretAliasLookup))
     {
         HistoryPush(g_input);
     }
     g_history_cursor = 0;
     Dispatch(g_input);
     g_len = 0;
-    g_input[0] = '\0';
+    // Every line, not only secret-carrying ones: 256 bytes, once per Enter.
+    WipeLine(g_input, kInputMax);
     Prompt();
 }
 
@@ -383,7 +368,7 @@ void ShellRedrawAfterLogLine()
         return;
     g_redraw_suppressed = true;
     Prompt();
-    const u32 secret_from = ShellSecretArgsStart(g_input, g_len);
+    const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &SecretAliasLookup);
     for (u32 i = 0; i < g_len; ++i)
     {
         ConsoleWriteChar(i >= secret_from ? '*' : g_input[i]);
@@ -499,9 +484,11 @@ bool ShellExecuteInSession(duetos::drivers::video::ConsoleSessionId sid, const c
     const auto prev_sid = ShellActiveSession();
     if (!ShellSwitchSession(sid))
     {
+        WipeLine(cmd_buf, kInputMax);
         return false;
     }
     Dispatch(cmd_buf);
+    WipeLine(cmd_buf, kInputMax);
     (void)ShellSwitchSession(prev_sid);
     return true;
 }
@@ -633,10 +620,30 @@ void ShellSelfTest()
     }
 
     (void)ShellSwitchSession(saved_sid);
+
+    // Every verb in the secret-masking table (shell_secret_line.h) is a real
+    // dispatcher command, so a renamed or removed verb cannot silently leave
+    // its new spelling unmasked.
+    for (const ShellSecretVerb& v : kShellSecretVerbs)
+    {
+        bool known = false;
+        for (u32 i = 0; i < kCommandCount && !known; ++i)
+        {
+            known = StrEq(kCommandSet[i], v.verb);
+        }
+        if (!known)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (secret verb not a command: ");
+            arch::SerialWrite(v.verb);
+            arch::SerialWrite(")\n");
+            ok = false;
+        }
+    }
+
     g_shell_self_test_passed = ok;
     if (ok)
     {
-        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound)\n");
+        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, secret-verbs)\n");
     }
     else
     {

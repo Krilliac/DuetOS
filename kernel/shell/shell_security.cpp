@@ -156,6 +156,10 @@ bool RequireAdmin(const char* cmd)
 
 void CmdUsers()
 {
+    if (duetos::core::AuthPersistenceBlocked())
+    {
+        ConsoleWriteln("AUTH STORE UNREADABLE; CHANGES WILL NOT BE SAVED (ADMIN: UNLOCK --AUTH-STORE)");
+    }
     const u32 n = AuthAccountCount();
     ConsoleWrite("USERS (");
     WriteU64Dec(n);
@@ -203,7 +207,24 @@ void CmdUnlock(u32 argc, char** argv)
     }
     if (argc < 2)
     {
-        ConsoleWriteln("UNLOCK: USAGE: UNLOCK <NAME>");
+        ConsoleWriteln("UNLOCK: USAGE: UNLOCK <NAME> | UNLOCK --auth-store");
+        return;
+    }
+    // Recovery for an unreadable sealed account store (AuthInit kept it and
+    // runs this boot RAM-only): replace it with the current accounts.
+    if (StrEq(argv[1], "--auth-store"))
+    {
+        if (!duetos::core::AuthPersistenceBlocked())
+        {
+            ConsoleWriteln("UNLOCK: AUTH STORE IS READABLE; NOTHING TO REPLACE");
+            return;
+        }
+        if (!duetos::core::AuthReplaceUnreadableStore())
+        {
+            ConsoleWriteln("UNLOCK: FAILED TO SAVE THE AUTH STORE");
+            return;
+        }
+        ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; CHANGES ARE SAVED AGAIN");
         return;
     }
     if (!AuthUnlockUser(argv[1]))

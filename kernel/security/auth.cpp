@@ -59,7 +59,7 @@ constexpr u8 kAccountFlagWeakSecret = 0x02u;
 constexpr u8 kAccountFlagsKnown = kAccountFlagMustChange | kAccountFlagWeakSecret;
 
 // All accesses to `g_accounts`, `g_session`, `g_decoy_record`, `g_initialized`,
-// `g_persist_suspended`, `g_custom_backend`, `g_has_custom_backend`, and
+// `g_persist_suspended`, `g_persist_blocked`, `g_custom_backend`, `g_has_custom_backend`, and
 // `g_fallback_sealed_*` are serialized by `g_auth_lock`.
 //
 // LOCKING CONTRACT: NEVER log (`KLOG_*`, `SerialWrite`), NEVER call
@@ -83,6 +83,13 @@ constinit Session g_session = {};
 
 bool g_initialized = false;
 bool g_persist_suspended = false;
+// Set by AuthInit when a sealed store exists but cannot be read (wrong key,
+// tampered, unknown format or flag bits, newer version). The store is kept
+// untouched and nothing is saved this boot (AuthSavePersisted refuses), so a
+// flipped byte or a downgrade never turns into a factory reset. Cleared by
+// the next AuthInit or by an admin through AuthReplaceUnreadableStore.
+// Guarded by g_auth_lock.
+bool g_persist_blocked = false;
 u32 g_next_password_gen = 1u;
 
 // Serializes snapshot-capture + Argon2id/AEAD sealing + storage I/O strictly
@@ -794,6 +801,16 @@ bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
     return true;
 }
 
+enum class PersistLoad : u8
+{
+    NoStore,    // nothing stored (or the backend could not read anything)
+    Restored,   // adopted
+    Unreadable, // a store exists but failed authentication or parsing
+};
+
+// Defined with the persistence bridge below.
+PersistLoad LoadPersistedImpl();
+
 } // namespace
 
 void AuthInit()
@@ -864,6 +881,7 @@ void AuthInit()
         g_accounts[1].password_gen = NextPasswordGenLocked();
         g_initialized = true;
         g_persist_suspended = true;
+        g_persist_blocked = false;
         SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
         g_first_boot_pw_active = false;
         g_first_boot_admin_gen = 0u;
@@ -887,10 +905,20 @@ void AuthInit()
     // Attempt to load and authenticate any persisted sealed account snapshot
     // (/system/secrets/auth.duet or an installed custom backend). If valid and
     // non-empty, adopt it cleanly; otherwise persist and keep the seeded defaults.
-    const bool restored = AuthLoadPersisted();
+    const PersistLoad load = LoadPersistedImpl();
+    const bool restored = load == PersistLoad::Restored;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         g_persist_suspended = false;
+        g_persist_blocked = load == PersistLoad::Unreadable;
+    }
+    if (load == PersistLoad::Unreadable)
+    {
+        // Never overwrite a store that failed to parse: run this boot on the
+        // RAM-only defaults below (AuthSavePersisted refuses), loudly.
+        KLOG_WARN("auth", "auth store unreadable; changes will not be saved (admin: unlock --auth-store)");
+        duetos::arch::SerialWrite(
+            "[auth] auth store unreadable; changes will not be saved this boot (admin: unlock --auth-store)\n");
     }
     if (restored)
     {
@@ -1073,6 +1101,39 @@ bool AuthIsAdmin()
 namespace
 {
 
+// Count one failed password check against `name` and lock the account at
+// the threshold. Takes g_auth_lock itself; logs and publishes outside it.
+void CountFailedAttempt(const char* name, u64 now_ns)
+{
+    namespace sec = duetos::security;
+    bool just_locked = false;
+    u32 fails = 0;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked(name);
+        if (a != nullptr)
+        {
+            if (a->failed_attempts < 0xFFFFFFFFu)
+            {
+                ++a->failed_attempts;
+            }
+            fails = a->failed_attempts;
+            if (a->failed_attempts >= kAuthLockoutThreshold && a->locked_until_ns == 0)
+            {
+                a->locked_until_ns = now_ns + kAuthLockoutDurationNs;
+                just_locked = true;
+            }
+        }
+    }
+    if (just_locked)
+    {
+        sec::EventRingPublishKind(sec::EventKind::AuthAccountLocked, 0u, static_cast<u64>(fails),
+                                  kAuthLockoutDurationNs, name);
+        KLOG_WARN("auth", "account locked (consecutive failures)");
+    }
+    sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, static_cast<u64>(fails), name);
+}
+
 // Shared verify path. `one_time_only` selects which accounts may succeed:
 // false = ordinary passwords only (a flagged one-time password is refused
 // after the full KDF and counted as a failure); true = only an account
@@ -1157,32 +1218,7 @@ bool VerifyImpl(const char* username, const char* password, bool one_time_only)
     if (!VerifyPasswordOnAccount(&snap, pw, decoy_copy) || one_time_account != one_time_only)
     {
         SecureZero(&snap, sizeof(Account));
-        bool just_locked = false;
-        u32 fails = 0;
-        {
-            duetos::sync::SpinLockGuard guard(g_auth_lock);
-            Account* a = FindAccountLocked(name_buf);
-            if (a != nullptr)
-            {
-                if (a->failed_attempts < 0xFFFFFFFFu)
-                {
-                    ++a->failed_attempts;
-                }
-                fails = a->failed_attempts;
-                if (a->failed_attempts >= kAuthLockoutThreshold && a->locked_until_ns == 0)
-                {
-                    a->locked_until_ns = now_ns + kAuthLockoutDurationNs;
-                    just_locked = true;
-                }
-            }
-        }
-        if (just_locked)
-        {
-            sec::EventRingPublishKind(sec::EventKind::AuthAccountLocked, 0u, static_cast<u64>(fails),
-                                      kAuthLockoutDurationNs, name_buf);
-            KLOG_WARN("auth", "account locked (consecutive failures)");
-        }
-        sec::EventRingPublishKind(sec::EventKind::AuthLoginFailure, 0u, 0ULL, static_cast<u64>(fails), name_buf);
+        CountFailedAttempt(name_buf, now_ns);
         return false;
     }
 
@@ -1460,10 +1496,19 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
         return false;
     }
 
+    // A change must change something: refuse new == old before any KDF.
+    if (old_password != nullptr && StrEqual(old_password, new_password))
+    {
+        return false;
+    }
+
+    const u64 now_ns = NowNs();
     Account snap{};
     duetos::security::PasswordHashRecordV2 decoy_copy{};
     bool found = false;
+    bool locked = false;
     u32 snapshot_gen = 0u;
+    char name_buf[kAuthNameMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         decoy_copy = g_decoy_record;
@@ -1473,6 +1518,8 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
             snap = *a;
             snapshot_gen = a->password_gen;
             found = true;
+            locked = a->locked_until_ns != 0 && now_ns < a->locked_until_ns;
+            StrCopy(name_buf, a->name, kAuthNameMax);
         }
     }
     if (!found)
@@ -1482,10 +1529,17 @@ bool AuthChangePassword(const char* username, const char* old_password, const ch
 
     if (old_password != nullptr)
     {
+        // Same failure accounting and lockout as AuthVerify: a locked
+        // account refuses (after the KDF, so timing does not reveal the
+        // lock), and a wrong old password counts toward the lockout.
         const bool old_ok = VerifyPasswordOnAccount(&snap, old_password, decoy_copy);
-        if (!old_ok)
+        if (!old_ok || locked)
         {
             SecureZero(&snap, sizeof(Account));
+            if (!old_ok)
+            {
+                CountFailedAttempt(name_buf, now_ns);
+            }
             return false;
         }
     }
@@ -1697,7 +1751,7 @@ bool AuthAccountByName(const char* username, AccountView* view)
 //
 //   struct AuthSnapshotPayload {
 //     u8  magic[4];                   // 'D','A','U','T'
-//     u32 format_version;             // = 1
+//     u32 format_version;             // = 2 (1 still loads, see below)
 //     u32 account_count;              // 1..kAuthMaxAccounts
 //     u32 record_size;                // = kAccountSnapshotRecordBytes (148)
 //     u32 reserved[2];                // zero
@@ -1708,7 +1762,8 @@ bool AuthAccountByName(const char* username, AccountView* view)
 //     u8  name[kAuthNameMax];        // 32, NUL-padded
 //     u8  role;                       //  1, AuthRole
 //     u8  has_password;               //  1, 0/1
-//     u8  flags;                      //  1, kAccountFlag* (MustChange, WeakSecret)
+//     u8  flags;                      //  1, kAccountFlag* (MustChange, WeakSecret);
+//                                     //     v1: reserved, must be zero
 //     u8  reserved;                   //  1, zero
 //     PasswordHashRecordV2 record;    // 72, algorithm-tagged KDF record
 //     u64 created_ns;                 //  8
@@ -1729,7 +1784,14 @@ namespace
 {
 
 constexpr u8 kAuthSnapshotMagic[4] = {'D', 'A', 'U', 'T'};
-constexpr u32 kAuthSnapshotFormatVersion = 1;
+// v2 seals kAccountFlag* in record byte +34. A v1 store (byte +34 reserved
+// zero) predates the sealed one-time state and has no "password changed
+// since install" marker, so loading it flags EVERY admin with a password
+// MustChange: one forced change (for `admin`, a fresh one-time password on
+// AuthInit) is the safe default, since any of them may still hold an
+// earlier build's one-time password as an ordinary password.
+constexpr u32 kAuthSnapshotFormatVersion = 2;
+constexpr u32 kAuthSnapshotFormatVersionV1 = 1;
 constexpr u32 kAuthSubHeaderBytes = 24; // magic(4) + ver(4) + count(4) + rec_size(4) + reserved(8)
 constexpr u32 kAccountSnapshotRecordBytes = 148;
 constexpr u32 kAuthMaxPayloadBytes = kAuthSubHeaderBytes + kAuthMaxAccounts * kAccountSnapshotRecordBytes;
@@ -1842,7 +1904,7 @@ bool EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     return off == kAccountSnapshotRecordBytes;
 }
 
-bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
+bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a, u32 format_version)
 {
     a = Account{};
     a.in_use = true;
@@ -1868,11 +1930,22 @@ bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
     }
     a.has_password = (raw_has_pw != 0u);
     const u8 raw_flags = in[kAuthNameMax + 2];
-    if ((raw_flags & static_cast<u8>(~kAccountFlagsKnown)) != 0u)
+    if (format_version == kAuthSnapshotFormatVersionV1)
     {
-        return false; // unknown flag bits: fail closed
+        if (raw_flags != 0u)
+        {
+            return false; // reserved in v1
+        }
+        a.flags = (a.role == AuthRole::Admin && a.has_password) ? kAccountFlagMustChange : 0u;
     }
-    a.flags = raw_flags;
+    else
+    {
+        if ((raw_flags & static_cast<u8>(~kAccountFlagsKnown)) != 0u)
+        {
+            return false; // unknown flag bits: fail closed
+        }
+        a.flags = raw_flags;
+    }
     u32 off = kAuthNameMax + 4;
     a.record.version = LoadU32LE(in + off);
     off += 4;
@@ -2137,7 +2210,7 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
         }
     }
     const u32 ver = LoadU32LE(plain + 4);
-    if (ver != kAuthSnapshotFormatVersion)
+    if (ver != kAuthSnapshotFormatVersion && ver != kAuthSnapshotFormatVersionV1)
     {
         return false;
     }
@@ -2169,7 +2242,7 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     u32 off = kAuthSubHeaderBytes;
     for (u32 i = 0; i < account_count; ++i)
     {
-        if (!DecodeAccount(plain + off, scratch[i]))
+        if (!DecodeAccount(plain + off, scratch[i], ver))
         {
             return false;
         }
@@ -2224,6 +2297,13 @@ void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 bool AuthSavePersisted()
 {
     AuthPersistMutexGuard persist_guard;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_persist_blocked)
+        {
+            return false; // keep the unreadable store as it is
+        }
+    }
 
     const u32 needed = AuthSnapshotEncodedSize();
     if (needed == 0 || needed > kAuthPersistedEnvelopeCap)
@@ -2274,7 +2354,10 @@ bool AuthSyncPersisted()
     return AuthSavePersisted();
 }
 
-bool AuthLoadPersisted()
+namespace
+{
+
+PersistLoad LoadPersistedImpl()
 {
     AuthPersistMutexGuard persist_guard;
 
@@ -2286,7 +2369,7 @@ bool AuthLoadPersisted()
     u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
     if (envelope == nullptr)
     {
-        return false;
+        return PersistLoad::Unreadable; // could not look: never overwrite blindly
     }
     ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
 
@@ -2301,11 +2384,42 @@ bool AuthLoadPersisted()
     {
         got = DefaultBackendRead(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len);
     }
-    if (!got || read_len == 0 || read_len > kAuthPersistedEnvelopeCap)
+    if (!got || read_len == 0)
     {
-        return false;
+        return PersistLoad::NoStore;
     }
-    return AuthImportSnapshot(seal_key, envelope, read_len);
+    if (read_len > kAuthPersistedEnvelopeCap)
+    {
+        return PersistLoad::Unreadable;
+    }
+    return AuthImportSnapshot(seal_key, envelope, read_len) ? PersistLoad::Restored : PersistLoad::Unreadable;
+}
+
+} // namespace
+
+bool AuthLoadPersisted()
+{
+    return LoadPersistedImpl() == PersistLoad::Restored;
+}
+
+bool AuthPersistenceBlocked()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return g_persist_blocked;
+}
+
+bool AuthReplaceUnreadableStore()
+{
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (!g_persist_blocked || !g_session.active || g_session.role != AuthRole::Admin)
+        {
+            return false;
+        }
+        g_persist_blocked = false;
+    }
+    KLOG_WARN("auth", "admin replaced the unreadable auth store with the current accounts");
+    return AuthSavePersisted();
 }
 
 void AuthClearPersistedForTest()
@@ -2466,10 +2580,12 @@ void AuthPersistSelfTest()
         return;
     }
 
-    // Simulated reboot against tampered blob MUST fail closed to clean defaults.
+    // Simulated reboot against tampered blob MUST fail closed to clean
+    // defaults, keep the bad store and save nothing (persistence blocked).
+    duetos::arch::SerialWrite("[auth-persist-selftest] next 'auth store unreadable' WARN is the deliberate tamper\n");
     AuthInit();
-    if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)) || AuthAccountByName("w22cust", &v) ||
-        AuthAccountCount() != 2u || !SelfTestVerifyAdmin(admin_pw))
+    if (!AuthPersistenceBlocked() || AuthSavePersisted() || !SelfTestAdminPassword(admin_pw, sizeof(admin_pw)) ||
+        AuthAccountByName("w22cust", &v) || AuthAccountCount() != 2u || !SelfTestVerifyAdmin(admin_pw))
     {
         cleanup_default();
         EmitAuthPersistFail("tamper-reboot-fallback");
@@ -2480,7 +2596,8 @@ void AuthPersistSelfTest()
     AuthSetPersistenceBackend(nullptr);
     AuthInit();
     (void)AuthUnlockUser("admin");
-    if (AuthAccountByName("w22probe", &v) || !AuthAccountByName("admin", &v) || !AuthAccountByName("guest", &v))
+    if (AuthPersistenceBlocked() || AuthAccountByName("w22probe", &v) || !AuthAccountByName("admin", &v) ||
+        !AuthAccountByName("guest", &v))
     {
         EmitAuthPersistFail("post-restore");
         return;

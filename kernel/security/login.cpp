@@ -38,6 +38,7 @@
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/auth.h"
+#include "security/guard_boot_policy.h"
 #include "time/tick.h"
 #include "util/datetime.h"
 #include "util/string.h"
@@ -113,7 +114,16 @@ struct State
     // clear the grid (and the mux scrollback) once a session opens.
     bool otp_on_console;
     ConsoleSessionId otp_session; // console mux session that printed the OTP banner
+    // Input channels (kChannel*) that fed any key into the gate since it
+    // last came up. A session is tagged as a COM1 session only when every
+    // key came from COM1; mixed input is a local session (COM1 cannot then
+    // answer its guard prompts). Fed from the kbd-reader and the serial
+    // pump, both under the compositor lock.
+    u8 input_channels;
 };
+
+constexpr u8 kChannelKeyboard = 0x01u;
+constexpr u8 kChannelSerial = 0x02u;
 
 constinit State g_login = {};
 
@@ -308,6 +318,10 @@ void TtyPrintBanner()
         }
         g_login.otp_on_console = true;
         g_login.otp_session = ConsoleActiveSession();
+    }
+    if (AuthPersistenceBlocked())
+    {
+        ConsoleWriteln("  AUTH STORE UNREADABLE; CHANGES WILL NOT BE SAVED (ADMIN: unlock --auth-store)");
     }
     ScrubText(otp, sizeof(otp));
     ConsoleWriteln("");
@@ -954,12 +968,13 @@ void LoginStart(LoginMode mode)
     // credential: the boot self-test credential must be gone by now.
     AuthEndBootSelfTestWindow();
     EndChangeStage();
+    g_login.input_channels = 0u;
     LoginActiveStore(true);
     g_login.mode = mode;
     g_login.focus = Field::Username;
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
-    g_login.status = nullptr;
+    g_login.status = AuthPersistenceBlocked() ? "AUTH STORE UNREADABLE: CHANGES NOT SAVED" : nullptr;
     g_login.attempts = 0;
     if (mode == LoginMode::Gui)
     {
@@ -983,12 +998,11 @@ LoginMode LoginCurrentMode()
     return g_login.mode;
 }
 
-bool LoginFeedKey(u16 code)
+namespace
 {
-    if (!LoginActiveLoad())
-    {
-        return false;
-    }
+
+bool FeedKeyImpl(u16 code)
+{
     if (g_login.mode == LoginMode::Gui)
     {
         return GuiFeedKey(code);
@@ -1019,13 +1033,32 @@ bool LoginFeedKey(u16 code)
     return true;
 }
 
+} // namespace
+
+bool LoginFeedKey(u16 code)
+{
+    if (!LoginActiveLoad())
+    {
+        return false;
+    }
+    g_login.input_channels |= kChannelKeyboard;
+    return FeedKeyImpl(code);
+}
+
 bool LoginFeedKeyFromSerial(u16 code)
 {
-    const bool was_active = LoginActiveLoad();
-    const bool still_active = LoginFeedKey(code);
-    if (was_active && !still_active && AuthIsAuthenticated())
+    if (!LoginActiveLoad())
     {
-        // This keystroke opened the session: it lives on COM1.
+        return false;
+    }
+    g_login.input_channels |= kChannelSerial;
+    const bool still_active = FeedKeyImpl(code);
+    if (!still_active && AuthIsAuthenticated() &&
+        duetos::security::LoginSessionOwnedBySerial((g_login.input_channels & kChannelKeyboard) != 0,
+                                                    (g_login.input_channels & kChannelSerial) != 0))
+    {
+        // This keystroke opened the session and every key of it (and of
+        // any earlier attempt since the gate came up) came from COM1.
         AuthMarkSessionSerialConsole();
     }
     return still_active;

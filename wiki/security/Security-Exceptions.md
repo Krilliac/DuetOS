@@ -86,7 +86,12 @@ default-deny` and refuses without prompting. Only the console that owns
 the admin session may answer (`GuardPromptAcceptsChannel`): a session
 opened at the COM1 login gate answers on COM1 only, any other session on
 the local keyboard only, so a serial line (IPMI SOL, a BMC) cannot
-approve for a local admin. Input buffered before the prompt is flushed.
+approve for a local admin. A gate login counts as a COM1 session only if
+every key typed into the gate since it came up came from COM1; mixed
+input is a local session. The owning console is checked again at the
+moment of decision. Known limit: the prompt reads the raw PS/2 ring, so a
+USB (HID) keyboard cannot answer and the prompt times out to deny on
+USB-only machines (`// GAP:` in `guard.cpp`). Input buffered before the prompt is flushed.
 Allow needs a sequence ordinary typing cannot produce: at least 1 s with
 no key at all (from the prompt appearing, and from every key since),
 then a lone `y` or `a`, then Enter with no key in between. Any other key

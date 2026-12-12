@@ -213,11 +213,32 @@ flagged, the sealed one-time password (shown only on an earlier boot) is
 retired and a fresh one is issued, announced on COM1 and shown at the
 local gate, so a COM1 capture from that earlier boot is worthless.
 
-Shell commands that take a password argument (`login`, `su`, `passwd`,
-`useradd`, `drshd passwd`) echo everything after the user name as `*`
-(`kernel/shell/shell_secret_line.h`), so the plaintext never reaches the
-console grid, mux scrollback or the COM1 mirror; history already skips
-those lines.
+The account snapshot is format v2 (the flags byte). A v1 store has no
+"changed since install" marker, so loading one flags every admin with a
+password `MustChange`: `admin` gets a fresh one-time password, other
+admins change theirs once at the next login. A store that exists but
+cannot be read (wrong key, tampered, unknown flag bits, a newer format)
+is kept byte for byte, never reset: that boot runs on RAM-only default
+accounts with a fresh one-time password, logs `auth store unreadable;
+changes will not be saved`, shows it at the login gate and in `users`,
+and saves nothing until an admin runs `unlock --auth-store`, which
+overwrites the bad store with the current accounts.
+
+`AuthChangePassword` enforces its own rules for every caller: the new
+password must differ from the old one, and a wrong old password counts
+toward the lockout (a locked account refuses even the right one).
+
+Shell commands that take a password or key echo it as `*`
+(`kernel/shell/shell_secret_line.h`, table `kShellSecretVerbs`, checked
+against the dispatcher's command list by the shell self-test):
+`login <user> <pw> [<new>]`, `su <user> <pw>`, `passwd <old> <new>` and
+`passwd <user> <new> --force` (everything after `passwd` is masked, since
+the form is not known while typing), `useradd <name> <pw> [role]`,
+`drshd passwd <key>`, `wifi connect <ssid> [psk]`. The verb is matched
+as any word of the line, so pipe stages, `time` / `repeat` / `watch` /
+`script` wrappers and aliases that expand to a secret verb are masked
+too, and such lines never enter history. The input line is wiped
+(volatile) after every command.
 
 The persistence envelope's key is derived via Argon2id from a
 device-bound secret — see the Persistence page for the KEK derivation
