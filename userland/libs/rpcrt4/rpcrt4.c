@@ -38,6 +38,7 @@ typedef long RPC_STATUS;
 #define RPC_S_INVALID_STRING_UUID 1705L
 #define RPC_S_NO_BINDING 1718L
 #define RPC_S_CANNOT_SUPPORT 1764L
+#define RPC_S_UUID_NO_ADDRESS 1739L
 #define RPC_X_BAD_STUB_DATA 1783L
 
 typedef struct DUET_UUID
@@ -202,32 +203,17 @@ static void rpc_wr32(BYTE* p, DWORD v)
  * RFC 4122 UUIDs (v4 random + v1 sequential)
  * ------------------------------------------------------------------ */
 
-static unsigned long long g_rpc_prng_state = 0x9E3779B97F4A7C15ULL;
 static unsigned long long g_rpc_seq_time = 0x01DB000000000001ULL;
 static WORD g_rpc_seq_clock = 0x1337u;
 static BYTE g_rpc_seq_node[6] = {0x02u, 0x44u, 0x75u, 0x65u, 0x74u, 0x01u};
 static int g_rpc_seq_seeded = 0;
 
-static unsigned long long rpc_next_u64(void)
+/* 16 bytes from the kernel CSPRNG (SYS_RANDOM_BYTES returns the count
+ * written). Returns 1 only on a full fill; there is deliberately no
+ * fallback generator, so a v4 UUID is never predictable. */
+static int rpc_fill_random16(BYTE out[16])
 {
-    unsigned long long z = (g_rpc_prng_state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
-static void rpc_fill_random16(BYTE out[16])
-{
-    if (rpc_random_bytes(out, 16) == 0)
-        return;
-    g_rpc_prng_state ^= rpc_perf_counter();
-    unsigned long long a = rpc_next_u64();
-    unsigned long long b = rpc_next_u64();
-    for (int i = 0; i < 8; ++i)
-    {
-        out[i] = (BYTE)((a >> (i * 8)) & 0xFFu);
-        out[8 + i] = (BYTE)((b >> (i * 8)) & 0xFFu);
-    }
+    return rpc_random_bytes(out, 16) == 16;
 }
 
 __declspec(dllexport) RPC_STATUS UuidCreate(DUET_UUID* Uuid)
@@ -235,7 +221,8 @@ __declspec(dllexport) RPC_STATUS UuidCreate(DUET_UUID* Uuid)
     if (!Uuid)
         return RPC_S_INVALID_ARG;
     BYTE raw[16];
-    rpc_fill_random16(raw);
+    if (!rpc_fill_random16(raw))
+        return RPC_S_UUID_NO_ADDRESS;
     Uuid->Data1 = rpc_rd32(raw);
     Uuid->Data2 = rpc_rd16(raw + 4);
     /* RFC 4122 version 4 (random) */
@@ -254,7 +241,8 @@ __declspec(dllexport) RPC_STATUS UuidCreateSequential(DUET_UUID* Uuid)
     if (!g_rpc_seq_seeded)
     {
         BYTE seed[16];
-        rpc_fill_random16(seed);
+        if (!rpc_fill_random16(seed))
+            return RPC_S_UUID_NO_ADDRESS;
         g_rpc_seq_clock = (WORD)(rpc_rd16(seed) & 0x3FFFu);
         for (int i = 0; i < 6; ++i)
             g_rpc_seq_node[i] = seed[2 + i];

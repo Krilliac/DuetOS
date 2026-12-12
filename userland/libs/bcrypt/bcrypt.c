@@ -1,10 +1,11 @@
 /*
  * userland/libs/bcrypt/bcrypt.c — minimal CNG implementation.
- * SHA-256 is real (FIPS 180-4 reference); other algorithms still
- * route through STATUS_SUCCESS sentinels — they accept a hash
- * handle, ingest data, and produce a deterministic but
- * crypto-meaningless digest. BCryptGenRandom is RDRAND/RDSEED
- * backed via SYS_RAND_BYTES.
+ * Hashes: SHA-1, SHA-256/384/512 and MD5 (real implementations), each
+ * also as RFC 2104 HMAC via BCRYPT_ALG_HANDLE_HMAC_FLAG. Symmetric:
+ * AES-CBC/ECB. Unknown algorithms are refused (STATUS_NOT_FOUND /
+ * STATUS_NOT_SUPPORTED), never served by a placeholder digest.
+ * BCryptGenRandom is RDRAND-backed, otherwise the kernel CSPRNG
+ * (SYS_RANDOM_BYTES).
  *
  * NOTE: kernel/crypto/sha256.cpp has a parallel implementation
  * for kernel-side hashing. They are kept separate intentionally —
@@ -27,9 +28,12 @@ typedef unsigned short wchar_t16;
 #define STATUS_INVALID_PARAMETER 0xC000000DUL
 #define STATUS_UNSUCCESSFUL 0xC0000001UL
 #define STATUS_NOT_SUPPORTED 0xC00000BBUL
+#define STATUS_INVALID_HANDLE 0xC0000008UL
 
 /* BCryptOpenAlgorithmProvider dwFlags (bcrypt.h). */
 #define BCRYPT_ALG_HANDLE_HMAC_FLAG 0x00000008UL
+/* BCryptCreateHash dwFlags (bcrypt.h): the object restarts after Finish. */
+#define BCRYPT_HASH_REUSABLE_FLAG 0x00000020UL
 
 /* SHA-256 reference. ~80 lines. Hash state is stored per handle
  * below so different Win32 threads can hash concurrently without
@@ -892,6 +896,10 @@ static int IsAes(const wchar_t16* algid)
 {
     return wstr_eq(algid, "AES");
 }
+static int IsRng(const wchar_t16* algid)
+{
+    return wstr_eq(algid, "RNG");
+}
 
 /* Hash/key handles are process-local tagged integers backed by small
  * static slot pools. That keeps this freestanding DLL heap-free while
@@ -915,14 +923,14 @@ typedef enum
 #define BCRYPT_ALG_SHA384 ((HANDLE)0x2004)
 #define BCRYPT_ALG_SHA512 ((HANDLE)0x2005)
 #define BCRYPT_ALG_AES ((HANDLE)0x2006)
-#define BCRYPT_ALG_GENERIC ((HANDLE)0x2000)
+/* BCRYPT_RNG_ALGORITHM: only meaningful as the BCryptGenRandom provider,
+ * which draws from the kernel CSPRNG whatever handle it is given. */
+#define BCRYPT_ALG_RNG ((HANDLE)0x2007)
 
 /* HMAC variants of the hash providers: BCryptOpenAlgorithmProvider with
  * BCRYPT_ALG_HANDLE_HMAC_FLAG returns the base hash handle with this bit
  * set, so BCryptCreateHash knows to key the object (RFC 2104). */
 #define BCRYPT_ALG_HMAC_BIT 0x100ULL
-
-#define BCRYPT_HASH_GENERIC ((HANDLE)0x3000)
 
 #define BCRYPT_HASH_HANDLE_BASE 0x30000000ULL
 #define BCRYPT_HASH_HANDLE_STRIDE 0x100ULL
@@ -947,13 +955,24 @@ typedef union
 typedef struct
 {
     volatile int in_use;
+    /* Bumped on every release, before in_use clears. A handle carries the
+     * generation it was issued under, so a stale handle (for example
+     * Destroy after another thread reused the slot) never matches. */
+    volatile unsigned int gen;
     HashKind kind;
     HashState u;
     /* HMAC (RFC 2104): when hmac != 0, `u` is the inner hash, already fed
      * (K0 xor ipad), and opad_key holds (K0 xor opad) for the outer pass
-     * in BCryptFinishHash. Key material is wiped on finish/destroy. */
+     * in BCryptFinishHash. Key material is wiped on destroy. */
     int hmac;
     unsigned char opad_key[BCRYPT_MAX_HASH_BLOCK];
+    /* BCryptFinishHash ends a non-reusable object: later Hash/Finish fail
+     * until BCryptDestroyHash frees the slot. */
+    int finished;
+    /* BCRYPT_HASH_REUSABLE_FLAG: `u` as it stood right after creation
+     * (including HMAC keying), restored after each Finish. */
+    int reusable;
+    HashState reuse_init;
 } HashSlot;
 
 typedef struct
@@ -966,15 +985,23 @@ typedef struct
 
 static HashSlot g_hash_slots[BCRYPT_MAX_HASH_SLOTS];
 
-static HANDLE make_hash_handle(unsigned int slot, HashKind kind)
+/* Handle layout: low 32 bits = BASE + slot*STRIDE + kind, high 32 bits =
+ * the slot generation at issue time. */
+static HANDLE make_hash_handle(unsigned int slot, HashKind kind, unsigned int gen)
 {
-    return (HANDLE)(ULONG_PTR)(BCRYPT_HASH_HANDLE_BASE + ((ULONG_PTR)slot * BCRYPT_HASH_HANDLE_STRIDE) +
-                               (ULONG_PTR)kind);
+    return (
+        HANDLE)(ULONG_PTR)(((ULONG_PTR)gen << 32) |
+                           (BCRYPT_HASH_HANDLE_BASE + ((ULONG_PTR)slot * BCRYPT_HASH_HANDLE_STRIDE) + (ULONG_PTR)kind));
+}
+
+static unsigned int hash_handle_gen(HANDLE h)
+{
+    return (unsigned int)((ULONG_PTR)h >> 32);
 }
 
 static int decode_hash_handle(HANDLE h, unsigned int* slot_out, HashKind* kind_out)
 {
-    const ULONG_PTR v = (ULONG_PTR)h;
+    const ULONG_PTR v = (ULONG_PTR)h & 0xFFFFFFFFULL;
     if (v < BCRYPT_HASH_HANDLE_BASE)
         return 0;
     const ULONG_PTR off = v - BCRYPT_HASH_HANDLE_BASE;
@@ -994,7 +1021,7 @@ static HashSlot* hash_slot_from_handle(HANDLE h, HashKind want)
     if (!decode_hash_handle(h, &slot, &kind))
         return 0;
     HashSlot* s = &g_hash_slots[slot];
-    if (!s->in_use || s->kind != kind || (want != HK_NONE && kind != want))
+    if (!s->in_use || s->gen != hash_handle_gen(h) || s->kind != kind || (want != HK_NONE && kind != want))
         return 0;
     return s;
 }
@@ -1070,8 +1097,15 @@ __declspec(dllexport) NTSTATUS BCryptOpenAlgorithmProvider(HANDLE* h, const wcha
         *h = BCRYPT_ALG_MD5;
     else if (IsAes(algid))
         *h = BCRYPT_ALG_AES;
+    else if (IsRng(algid))
+        *h = BCRYPT_ALG_RNG;
     else
-        *h = BCRYPT_ALG_GENERIC;
+    {
+        /* Unknown algorithm: no provider, rather than a handle that would
+         * later produce an all-zero "digest". */
+        *h = (HANDLE)0;
+        return STATUS_NOT_FOUND;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1155,6 +1189,21 @@ static ULONG hash_state_final(HashState* u, HashKind kind, unsigned char* out)
     return 0;
 }
 
+static ULONG digest_size_for_kind(HashKind kind)
+{
+    if (kind == HK_SHA256)
+        return 32;
+    if (kind == HK_SHA384)
+        return 48;
+    if (kind == HK_SHA512)
+        return 64;
+    if (kind == HK_SHA1)
+        return 20;
+    if (kind == HK_MD5)
+        return 16;
+    return 0;
+}
+
 static unsigned int hash_block_for_kind(HashKind kind)
 {
     return (kind == HK_SHA384 || kind == HK_SHA512) ? 128u : 64u;
@@ -1174,6 +1223,15 @@ static void hash_slot_init(HashSlot* slot, HashKind kind)
     slot->kind = kind;
     slot->hmac = 0;
     hash_state_init(&slot->u, kind);
+}
+
+/* Byte copy of a hash state (explicit loop: this DLL has no memcpy). */
+static void hash_state_copy(HashState* dst, const HashState* src)
+{
+    unsigned char* d = (unsigned char*)dst;
+    const unsigned char* p = (const unsigned char*)src;
+    for (unsigned int i = 0; i < (unsigned int)sizeof(HashState); ++i)
+        d[i] = p[i];
 }
 
 /* RFC 2104 keying: K0 = key (hashed first if longer than the block),
@@ -1217,13 +1275,18 @@ static void hash_slot_init_hmac(HashSlot* slot, HashKind kind, const unsigned ch
     bcrypt_wipe(k0, sizeof(k0));
 }
 
-/* Release a slot: wipe any HMAC key and digest state, then publish free. */
+/* Release a slot: wipe any HMAC key and digest state, retire the
+ * generation so outstanding handles go stale, then publish free. */
 static void hash_slot_release(HashSlot* slot)
 {
     bcrypt_wipe(slot->opad_key, sizeof(slot->opad_key));
     bcrypt_wipe(&slot->u, sizeof(slot->u));
+    bcrypt_wipe(&slot->reuse_init, sizeof(slot->reuse_init));
     slot->hmac = 0;
+    slot->finished = 0;
+    slot->reusable = 0;
     slot->kind = HK_NONE;
+    slot->gen = slot->gen + 1u;
     __sync_synchronize();
     slot->in_use = 0;
 }
@@ -1233,8 +1296,9 @@ __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsign
 {
     (void)obj;
     (void)obj_len;
-    (void)flags;
     if (hash == 0)
+        return STATUS_INVALID_PARAMETER;
+    if ((flags & ~BCRYPT_HASH_REUSABLE_FLAG) != 0)
         return STATUS_INVALID_PARAMETER;
 
     const int hmac = alg_is_hmac(alg);
@@ -1249,19 +1313,25 @@ __declspec(dllexport) NTSTATUS BCryptCreateHash(HANDLE alg, HANDLE* hash, unsign
     const HashKind kind = hash_kind_for_alg(alg);
     if (kind == HK_NONE)
     {
-        *hash = BCRYPT_HASH_GENERIC;
-        return STATUS_SUCCESS;
+        /* AES, RNG or an unknown handle: there is no hash to create. */
+        *hash = (HANDLE)0;
+        return STATUS_NOT_SUPPORTED;
     }
 
     for (unsigned int i = 0; i < BCRYPT_MAX_HASH_SLOTS; ++i)
     {
-        if (__sync_bool_compare_and_swap(&g_hash_slots[i].in_use, 0, 1))
+        HashSlot* slot = &g_hash_slots[i];
+        if (__sync_bool_compare_and_swap(&slot->in_use, 0, 1))
         {
             if (hmac)
-                hash_slot_init_hmac(&g_hash_slots[i], kind, secret, secret_len);
+                hash_slot_init_hmac(slot, kind, secret, secret_len);
             else
-                hash_slot_init(&g_hash_slots[i], kind);
-            *hash = make_hash_handle(i, kind);
+                hash_slot_init(slot, kind);
+            slot->finished = 0;
+            slot->reusable = (flags & BCRYPT_HASH_REUSABLE_FLAG) != 0;
+            if (slot->reusable)
+                hash_state_copy(&slot->reuse_init, &slot->u);
+            *hash = make_hash_handle(i, kind, slot->gen);
             return STATUS_SUCCESS;
         }
     }
@@ -1276,8 +1346,8 @@ __declspec(dllexport) NTSTATUS BCryptHashData(HANDLE h, unsigned char* in, ULONG
         return STATUS_INVALID_PARAMETER;
 
     HashSlot* slot = hash_slot_from_handle(h, HK_NONE);
-    if (slot == 0)
-        return (h == BCRYPT_HASH_GENERIC) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    if (slot == 0 || slot->finished)
+        return STATUS_INVALID_HANDLE;
 
     hash_state_update(&slot->u, slot->kind, in, len);
     return STATUS_SUCCESS;
@@ -1290,14 +1360,11 @@ __declspec(dllexport) NTSTATUS BCryptFinishHash(HANDLE h, unsigned char* out, UL
         return STATUS_INVALID_PARAMETER;
 
     HashSlot* slot = hash_slot_from_handle(h, HK_NONE);
-    if (slot == 0)
-    {
-        if (h != BCRYPT_HASH_GENERIC)
-            return STATUS_INVALID_PARAMETER;
-        for (ULONG i = 0; i < len; ++i)
-            out[i] = 0;
-        return STATUS_SUCCESS;
-    }
+    if (slot == 0 || slot->finished)
+        return STATUS_INVALID_HANDLE;
+    /* cbOutput must be exactly the hash/MAC size; never truncate. */
+    if (len != digest_size_for_kind(slot->kind))
+        return STATUS_INVALID_PARAMETER;
 
     unsigned char tmp[BCRYPT_MAX_DIGEST];
     ULONG digest_len = hash_state_final(&slot->u, slot->kind, tmp);
@@ -1311,20 +1378,27 @@ __declspec(dllexport) NTSTATUS BCryptFinishHash(HANDLE h, unsigned char* out, UL
         digest_len = hash_state_final(&slot->u, slot->kind, tmp);
     }
 
-    const ULONG cap = (len < digest_len) ? len : digest_len;
-    for (ULONG i = 0; i < cap; ++i)
+    for (ULONG i = 0; i < digest_len; ++i)
         out[i] = tmp[i];
     bcrypt_wipe(tmp, sizeof(tmp));
 
-    hash_slot_release(slot);
+    /* The slot stays allocated until BCryptDestroyHash. */
+    if (slot->reusable)
+        hash_state_copy(&slot->u, &slot->reuse_init);
+    else
+    {
+        bcrypt_wipe(&slot->u, sizeof(slot->u));
+        slot->finished = 1;
+    }
     return STATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS BCryptDestroyHash(HANDLE h)
 {
     HashSlot* slot = hash_slot_from_handle(h, HK_NONE);
-    if (slot != 0)
-        hash_slot_release(slot);
+    if (slot == 0)
+        return STATUS_INVALID_HANDLE;
+    hash_slot_release(slot);
     return STATUS_SUCCESS;
 }
 

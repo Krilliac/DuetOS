@@ -48,6 +48,25 @@ static void test_https_url_fails_without_fake_or_plaintext(void)
     InternetCloseHandle(sess);
 }
 
+static void test_http_url_with_secure_flag_fails(void)
+{
+    /* http:// scheme but INTERNET_FLAG_SECURE: TLS is still required. */
+    w2a_sock_reset();
+    w2a_sock_set_reply("HTTP/1.1 200 OK\r\n\r\nshould-never-be-read");
+    HANDLE sess = open_session();
+    g_w2a_last_error = 0;
+    W2A_EXPECT(InternetOpenUrlA(sess, "http://bank.example/login", (const char*)0, 0, 0x00800000u, 0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 12157u);
+    W2A_EXPECT(g_w2a_sock.op_count[W2A_SOP_CREATE] == 0);
+    W2A_EXPECT(g_w2a_sock.wire_len == 0);
+    static const wchar_t16 kUrlW[] = {'h', 't', 't', 'p', ':', '/', '/', 'b', '.', 'e', 'x', '/', 0};
+    g_w2a_last_error = 0;
+    W2A_EXPECT(InternetOpenUrlW(sess, kUrlW, (const wchar_t16*)0, 0, 0x00800000u, 0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 12157u);
+    W2A_EXPECT(g_w2a_sock.wire_len == 0);
+    InternetCloseHandle(sess);
+}
+
 static void test_secure_flag_request_fails(void)
 {
     w2a_sock_reset();
@@ -167,6 +186,7 @@ static void test_wide_header_length_honoured(void)
 int main(void)
 {
     test_https_url_fails_without_fake_or_plaintext();
+    test_http_url_with_secure_flag_fails();
     test_secure_flag_request_fails();
     test_dns_failure_is_not_200();
     test_connect_send_and_reply_failures();

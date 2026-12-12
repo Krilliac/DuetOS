@@ -209,11 +209,44 @@ static void test_header_length_honoured(void)
     close_chain(&c);
 }
 
+static int count_occurrences(const char* hay, const char* needle)
+{
+    int n = 0;
+    const size_t len = strlen(needle);
+    for (const char* p = strstr(hay, needle); p; p = strstr(p + len, needle))
+        ++n;
+    return n;
+}
+
+static void test_resend_does_not_duplicate_headers(void)
+{
+    static const wchar_t16 kAdded[] = {'X', '-', 'K', ':', ' ', 'a', 0};
+    static const wchar_t16 kSent[] = {'X', '-', 'S', ':', ' ', 'b', 0};
+    w2a_sock_reset();
+    w2a_sock_set_reply("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    Chain c = open_chain(80, 0);
+    W2A_EXPECT(WinHttpAddRequestHeaders(c.request, kAdded, 0xFFFFFFFFu, 0) == 1);
+    W2A_EXPECT(WinHttpSendRequest(c.request, kSent, 0xFFFFFFFFu, (void*)0, 0, 0, 0) == 1);
+    W2A_EXPECT(WinHttpReceiveResponse(c.request, (void*)0) == 1);
+    /* Resend, e.g. after the auth challenge. */
+    w2a_sock_set_reply("HTTP/1.1 200 OK\r\n\r\nok");
+    g_w2a_sock.wire_len = 0;
+    g_w2a_sock.wire[0] = 0;
+    W2A_EXPECT(WinHttpSendRequest(c.request, kSent, 0xFFFFFFFFu, (void*)0, 0, 0, 0) == 1);
+    W2A_EXPECT(count_occurrences(g_w2a_sock.wire, "X-K: a\r\n") == 1);
+    W2A_EXPECT(count_occurrences(g_w2a_sock.wire, "X-S: b\r\n") == 1);
+    W2A_EXPECT(WinHttpReceiveResponse(c.request, (void*)0) == 1);
+    BOOL ok = 0;
+    W2A_EXPECT(query_status(c.request, &ok) == 200u);
+    close_chain(&c);
+}
+
 int main(void)
 {
     test_secure_request_never_plaintext();
     test_dns_failure_is_not_200();
     test_connect_and_socket_failures();
     test_header_length_honoured();
+    test_resend_does_not_duplicate_headers();
     return w2a_finish("w2a_winhttp");
 }

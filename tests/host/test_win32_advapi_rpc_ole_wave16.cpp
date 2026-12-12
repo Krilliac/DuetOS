@@ -47,9 +47,15 @@ static void rpc_free(void* p)
     std::free(p);
 }
 
-static long long rpc_random_bytes(void*, unsigned long long)
+static long long rpc_random_bytes(void* dst, unsigned long long len)
 {
-    return -1; // Exercise deterministic SplitMix64 fallback cleanly.
+    // Deterministic stand-in for SYS_RANDOM_BYTES: a full fill, as the
+    // kernel returns. rpcrt4 has no fallback generator any more.
+    static unsigned char ctr = 0x5Au;
+    unsigned char* p = static_cast<unsigned char*>(dst);
+    for (unsigned long long i = 0; i < len; ++i)
+        p[i] = ctr++;
+    return static_cast<long long>(len);
 }
 
 static unsigned long long rpc_perf_counter(void)
@@ -71,7 +77,6 @@ namespace host_ole32
 {
 #define DUETOS_OLE32_HOST_TEST 1
 
-static uint64_t g_ole_perf = 5000ULL;
 static std::unordered_map<std::string, std::vector<uint8_t>> g_mock_vfs;
 struct MockFd
 {
@@ -105,12 +110,6 @@ static void* ole_sys_heap_realloc(void* pv, unsigned long long cb)
 static unsigned long long ole_sys_heap_size(void*)
 {
     return 0ULL;
-}
-
-static unsigned long long ole_sys_perf_counter(void)
-{
-    g_ole_perf += 13ULL;
-    return g_ole_perf;
 }
 
 static long long ole_sys_file_create(const char* path)

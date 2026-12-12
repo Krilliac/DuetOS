@@ -75,9 +75,10 @@ enum class SmokeProfile : duetos::u8
     /// Win32 networking surface a real browser uses (InternetOpenUrlA
     /// / HttpQueryInfoA / InternetReadFile and WSAStartup / socket /
     /// connect / send / recv) over the kernel socket pool. The qemu
-    /// SLIRP NIC has a DHCP lease by bringup so the fetch is live;
-    /// wininet falls back to a fixed body if egress is blocked so the
-    /// profile stays deterministic. Sentinel + exit.
+    /// SLIRP NIC has a DHCP lease by bringup so the fetch is live.
+    /// wininet no longer fabricates a response: if egress is blocked
+    /// the fetch fails with a WinInet error (no fallback body). Sentinel
+    /// + exit.
     Browser,
 
     /// `smoke=cancellation-smp`: run the post-bringup, process-backed

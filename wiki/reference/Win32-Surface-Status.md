@@ -1136,7 +1136,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   read against the in-kernel service registry; writes log but
   don't actually start services.
 - BCrypt-equivalents: `CryptAcquireContextA/W`,
-  `CryptGenRandom` — back into bcrypt's RNG.
+  `CryptGenRandom`, `SystemFunction036` (`RtlGenRandom`) — fill from
+  the kernel CSPRNG (`SYS_RANDOM_BYTES`, 212) in chunks of at most
+  1 MiB; a short fill fails (`NTE_FAIL`) instead of degrading to a
+  tick-seeded counter. ntdll `RtlGenRandom` uses the same path.
 
 **STUB / GAP:**
 - LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
@@ -2521,10 +2524,14 @@ exports per-process residency telemetry).
 
 ### wininet.dll  (~1700 LOC, ~50 exports)
 
-> **Status:** HTTP/1.1 GET works end-to-end (browser_pe + mini_browser
-> PEs use it via WinInet and raw WinSock respectively). Cookies REAL
-> via in-process LRU table. RFC 1123 time format / parse REAL. FTP /
-> cache / async — STUB.
+> **Status:** plaintext HTTP/1.1 GET works end-to-end (browser_pe +
+> mini_browser PEs use it via WinInet and raw WinSock respectively).
+> Cookies REAL via in-process LRU table. RFC 1123 time format / parse
+> REAL. FTP / cache / async — STUB. GAP: no userland TLS — an
+> `https://` URL or `INTERNET_FLAG_SECURE` (on `HttpOpenRequest` or
+> `InternetOpenUrl`) fails with `ERROR_INTERNET_SECURITY_CHANNEL_ERROR`
+> (12157) before any socket is opened; revisit when an SChannel/TLS
+> provider exists.
 
 `InternetOpenA/W`, `InternetConnectA/W`, `HttpOpenRequestA/W`,
 `HttpSendRequestA/W`, `HttpAddRequestHeadersA/W`,
@@ -2532,10 +2539,11 @@ exports per-process residency telemetry).
 `InternetCloseHandle`, `InternetQueryDataAvailable` — REAL: full HTTP/1.1
 GET via the kernel socket pool (SYS_SOCKET_OP, same path ws2_32 uses).
 Handle pool of 8 slots; encoding `0x4000 | (kind<<8) | slot` so handles
-never collide with NULL or INVALID_HANDLE_VALUE. On DNS / connect /
-send / first-recv failure the slot transparently falls back to a fixed
-"HTTP/1.1 200 OK" / "DuetOS hello" body so ABI-shape smokes pass on
-hosts with no live Internet. `InternetReadFile` transparently decodes
+never collide with NULL or INVALID_HANDLE_VALUE. DNS / connect / send
+failures and a reply without a valid `HTTP/` status line fail the call
+with the matching WinINet error (12007 / 12029 / 12030 / 12152); there
+is no synthesized response. Caller header lengths are honoured
+(`-1` = NUL-terminated). `InternetReadFile` transparently decodes
 `Transfer-Encoding: chunked` responses (hex size lines, chunk
 extensions, inter-chunk + terminal CRLFs stripped) so the caller
 only ever sees the entity body — matching the Win32 contract. This
@@ -2570,13 +2578,19 @@ persistence).
 ### winhttp.dll  (~690 LOC, ~35 exports)
 
 > **Status:** session / connect / open-request / send-request
-> / read-data REAL. WebSocket / async I/O STUB.
+> / read-data REAL over plaintext HTTP. WebSocket / async I/O STUB.
+> GAP: no userland TLS — a `WINHTTP_FLAG_SECURE` request fails with
+> `ERROR_WINHTTP_SECURE_FAILURE` (12175) before any socket is opened;
+> revisit when an SChannel/TLS provider exists.
 
 `WinHttpOpen`, `WinHttpConnect`, `WinHttpOpenRequest`,
 `WinHttpSendRequest`, `WinHttpReceiveResponse`,
 `WinHttpReadData`, `WinHttpQueryDataAvailable`,
 `WinHttpQueryHeaders`, `WinHttpAddRequestHeaders`,
-`WinHttpCloseHandle` — REAL.
+`WinHttpCloseHandle` — REAL. Network failures and malformed replies
+fail with the WinHTTP error (12007 / 12029 / 12030 / 12152); there is
+no synthesized response. Header lengths are honoured; a resend keeps
+`AddRequestHeaders` headers once and replaces the previous send's.
 
 `WinHttpWebSocket*`, `WinHttpSetStatusCallback`,
 `WinHttpQueryAuthSchemes`, `WinHttpSetCredentials` — STUB.
@@ -2584,7 +2598,9 @@ persistence).
 ### crypt32.dll  (~1 330 LOC, ~50 exports)
 
 > **Status:** thin certificate-store wrapper. PFX parsing is
-> partial. Certificate-chain validation is STUB.
+> partial. Certificate-chain validation is not implemented and fails
+> closed. `CryptGenRandom` draws from the kernel CSPRNG
+> (`SYS_RANDOM_BYTES`, chunked to 1 MiB; a short fill fails).
 
 `CertOpenStore`, `CertCloseStore`,
 `CertFindCertificateInStore`, `CertEnumCertificatesInStore`,
@@ -2594,8 +2610,13 @@ REAL (Base64 + hex encodings).
 `CryptDecodeObject{,Ex}`, `CryptEncodeObject{,Ex}` — REAL for
 a small ASN.1 subset (X.509 fields).
 
-`CertGetCertificateChain`, `CertVerifyCertificateChainPolicy`
-— STUB. PFX import / export — STUB.
+`CertGetCertificateChain` — STUB. `CertVerifyCertificateChainPolicy`
+— fails closed: reports `CERT_E_UNTRUSTEDROOT` in the policy status
+and returns FALSE with `NTE_NOT_SUPPORTED`; it never reports a chain
+as trusted. `CryptVerifyCertificateSignature{,Ex}` — fail closed
+(FALSE, `NTE_NOT_SUPPORTED`). GAP: real chain building and signature
+verification; revisit with an ASN.1/RSA/ECDSA verifier. PFX import /
+export — STUB.
 `CryptSignAndEncryptMessage`, `CryptDecryptAndVerifyMessageSignature`
 — STUB.
 
@@ -2636,7 +2657,17 @@ short syscall result fails the request.
 `BCryptOpenAlgorithmProvider`, `BCryptCloseAlgorithmProvider`,
 `BCryptCreateHash`, `BCryptHashData`, `BCryptFinishHash`,
 `BCryptDestroyHash`, `BCryptGetProperty`, `BCryptGenRandom`
-— REAL for SHA-256, SHA-384, SHA-512, SHA-1, MD5, RNG.
+— REAL for SHA-256, SHA-384, SHA-512, SHA-1, MD5, RNG, and for
+HMAC over each hash (`BCRYPT_ALG_HANDLE_HMAC_FLAG`, RFC 2104; the
+key is wiped on Finish/Destroy). Verified against RFC 4231 / RFC 2202
+vectors. Unknown algorithms fail (`OpenAlgorithmProvider` →
+`STATUS_NOT_FOUND`; `CreateHash` on a non-hash provider →
+`STATUS_NOT_SUPPORTED`) instead of yielding a placeholder digest.
+Hash handles carry a slot generation: after `FinishHash` the object
+refuses further use until `DestroyHash` frees it, so a stale handle
+cannot touch a reused slot. `BCRYPT_HASH_REUSABLE_FLAG` restarts the
+object after Finish. `FinishHash` requires `cbOutput` equal to the
+digest size (`STATUS_INVALID_PARAMETER` otherwise).
 SHA-384 and SHA-512 share one FIPS 180-4 §6.4 core; SHA-384
 differs only in the eight initial-hash values and the
 truncated 48-byte output.
@@ -3089,7 +3120,13 @@ cleanly — many apps then fall back to D3D11.
 `CoTaskMemFree`, `CoTaskMemRealloc` — REAL (forward to
 HeapAlloc / HeapFree).
 `CLSIDFromString`, `IIDFromString`, `StringFromCLSID`,
-`StringFromGUID2` — REAL.
+`StringFromGUID2` — REAL. `CoCreateGuid` — REAL: RFC 4122 v4 GUID
+from the kernel CSPRNG (`SYS_RANDOM_BYTES`); fails with
+`HRESULT_FROM_WIN32(RPC_S_UUID_NO_ADDRESS)` if the kernel cannot
+supply 16 bytes (no fallback generator; same in `ole32_32`). rpcrt4
+`UuidCreate` (and `rpcrt4_32`) likewise: v4 UUID from
+`SYS_RANDOM_BYTES`, `RPC_S_UUID_NO_ADDRESS` on failure;
+`UuidCreateSequential` seeds its clock sequence/node the same way.
 `CoGetClassObject`, `CoCreateInstance{,Ex}` — REAL for
 registered in-process class factories plus built-in factory
 registrations for StdComponentCategoriesMgr / FileOpenDialog /

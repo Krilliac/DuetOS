@@ -180,13 +180,6 @@ static SIZE_T ole_sys_heap_size(void* pv)
     return (SIZE_T)rv;
 }
 
-static unsigned long long ole_sys_perf_counter(void)
-{
-    long long ticks = 0;
-    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
-    return (unsigned long long)ticks;
-}
-
 static long long ole_sys_file_create(const char* path)
 {
     size_t len = 0;
@@ -4076,21 +4069,40 @@ __declspec(dllexport) HRESULT DoDragDrop(void* pDataObj, void* pDropSource, DWOR
     return 0x00040101UL; /* DRAGDROP_S_CANCEL */
 }
 
+/* HRESULT_FROM_WIN32(RPC_S_UUID_NO_ADDRESS): what CoCreateGuid reports
+ * when UuidCreate cannot produce a UUID. */
+#define OLE_E_UUID_NO_ADDRESS 0x800706CBu
+
+#ifndef DUETOS_OLE32_RANDOM_HOST_TEST
+/* SYS_RANDOM_BYTES (212): returns the byte count written from the kernel
+ * CSPRNG. Host tests (DUETOS_OLE32_RANDOM_HOST_TEST) supply their own. */
+static long long ole_sys_random_bytes(void* buf, unsigned long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)212), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+#endif
+
+/* CoCreateGuid: RFC 4122 v4 GUID from the kernel CSPRNG. There is
+ * deliberately no fallback generator; if the kernel cannot supply 16
+ * bytes the call fails and *pguid is left untouched. */
 __declspec(dllexport) HRESULT CoCreateGuid(struct Guid* pguid)
 {
     if (!pguid)
         return E_POINTER;
-    static unsigned long long s_guid_seq = 0x447565744F530001ULL;
-    const unsigned long long ticks = ole_sys_perf_counter();
-    s_guid_seq = s_guid_seq * 6364136223846793005ULL + ticks + 1442695040888963407ULL;
-    unsigned long long lo = s_guid_seq;
-    s_guid_seq = s_guid_seq * 6364136223846793005ULL + 1442695040888963407ULL;
-    unsigned long long hi = s_guid_seq;
-    pguid->data1 = (unsigned int)(lo & 0xFFFFFFFFu);
-    pguid->data2 = (unsigned short)((lo >> 32) & 0xFFFFu);
-    pguid->data3 = (unsigned short)(((lo >> 48) & 0x0FFFu) | 0x4000u); /* UUID v4 */
+    unsigned char b[16];
+    if (ole_sys_random_bytes(b, 16) != 16)
+        return OLE_E_UUID_NO_ADDRESS;
+    pguid->data1 =
+        (unsigned int)b[0] | ((unsigned int)b[1] << 8) | ((unsigned int)b[2] << 16) | ((unsigned int)b[3] << 24);
+    pguid->data2 = (unsigned short)((unsigned int)b[4] | ((unsigned int)b[5] << 8));
+    pguid->data3 = (unsigned short)((((unsigned int)b[6] | ((unsigned int)b[7] << 8)) & 0x0FFFu) | 0x4000u); /* v4 */
     for (int i = 0; i < 8; ++i)
-        pguid->data4[i] = (unsigned char)((hi >> (i * 8)) & 0xFFu);
+        pguid->data4[i] = b[8 + i];
     pguid->data4[0] = (unsigned char)((pguid->data4[0] & 0x3Fu) | 0x80u); /* RFC 4122 variant */
     return S_OK;
 }

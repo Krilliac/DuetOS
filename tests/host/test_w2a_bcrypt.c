@@ -6,6 +6,11 @@
  *          refused instead of silently returning an unkeyed digest.
  *   E-S10 sibling: BCryptGenRandom's kernel path is chunked to the 1 MiB
  *          per-call cap instead of failing every request above it.
+ *   Review cycle 1: hash handles carry a slot generation, Finish leaves the
+ *          object allocated (finished) until Destroy, so a stale handle can
+ *          never destroy another caller's reused slot; BCRYPT_HASH_REUSABLE_
+ *          FLAG restarts the object; cbOutput must equal the digest size;
+ *          unknown algorithms are refused instead of yielding a zero digest.
  * Includes the shipping bcrypt.c with its SYS_RANDOM_BYTES wrapper and
  * RDRAND probe replaced (DUETOS_BCRYPT_HOST_TEST). */
 #include "w2a_c_check.h"
@@ -73,6 +78,8 @@ static int hmac_matches(const wchar_t16* alg_name, const unsigned char* key, uns
     memset(got, 0, sizeof(got));
     if (BCryptFinishHash(h, got, want_len, 0) != STATUS_SUCCESS)
         return 0;
+    if (BCryptDestroyHash(h) != STATUS_SUCCESS)
+        return 0;
     (void)BCryptCloseAlgorithmProvider(alg, 0);
     return memcmp(got, want, want_len) == 0;
 }
@@ -121,6 +128,7 @@ static void test_plain_hash_unchanged_and_secret_refused(void)
     W2A_EXPECT(BCryptFinishHash(h, got, sizeof(got), 0) == STATUS_SUCCESS);
     unhex("cc6d5896d770101ef0280c943a2d3c3f24cd5b11464a5186daf7a238477162ac", want);
     W2A_EXPECT(memcmp(got, want, sizeof(want)) == 0);
+    W2A_EXPECT(BCryptDestroyHash(h) == STATUS_SUCCESS);
 
     /* A secret on a non-HMAC provider would yield an unkeyed "MAC". */
     unsigned char key[4] = {1, 2, 3, 4};
@@ -145,7 +153,7 @@ static void test_plain_hash_unchanged_and_secret_refused(void)
     W2A_EXPECT(out[0] == 48 && out[1] == 0);
 }
 
-static void test_hmac_key_wiped_on_finish(void)
+static void test_finish_then_destroy_lifecycle(void)
 {
     HANDLE alg = 0;
     W2A_EXPECT(BCryptOpenAlgorithmProvider(&alg, kSha256, (const wchar_t16*)0, BCRYPT_ALG_HANDLE_HMAC_FLAG) ==
@@ -158,11 +166,92 @@ static void test_hmac_key_wiped_on_finish(void)
     W2A_EXPECT(decode_hash_handle(h, &slot, &kind) == 1);
     unsigned char out[32];
     W2A_EXPECT(BCryptFinishHash(h, out, sizeof(out), 0) == STATUS_SUCCESS);
+    /* Finished, not freed: the slot cannot be handed to anyone else yet,
+     * and the object refuses further use. */
+    W2A_EXPECT(g_hash_slots[slot].in_use == 1);
+    W2A_EXPECT(BCryptHashData(h, out, 4, 0) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(BCryptFinishHash(h, out, sizeof(out), 0) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(BCryptDestroyHash(h) == STATUS_SUCCESS);
     int all_zero = 1;
     for (unsigned int i = 0; i < sizeof(g_hash_slots[slot].opad_key); ++i)
         all_zero &= g_hash_slots[slot].opad_key[i] == 0;
     W2A_EXPECT(all_zero);
     W2A_EXPECT(g_hash_slots[slot].in_use == 0);
+
+    /* Another caller reuses the slot; the first caller's stale handle must
+     * neither destroy nor feed it. */
+    HANDLE h2 = 0;
+    W2A_EXPECT(BCryptCreateHash(alg, &h2, (unsigned char*)0, 0, key, sizeof(key), 0) == STATUS_SUCCESS);
+    unsigned int slot2 = 99;
+    W2A_EXPECT(decode_hash_handle(h2, &slot2, &kind) == 1);
+    W2A_EXPECT(slot2 == slot);
+    W2A_EXPECT(h2 != h);
+    W2A_EXPECT(BCryptDestroyHash(h) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(BCryptHashData(h, out, 4, 0) == STATUS_INVALID_HANDLE);
+    W2A_EXPECT(g_hash_slots[slot].in_use == 1);
+    W2A_EXPECT(g_hash_slots[slot].hmac == 1);
+    W2A_EXPECT(BCryptHashData(h2, (unsigned char*)"Hi There", 8, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptFinishHash(h2, out, sizeof(out), 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptDestroyHash(h2) == STATUS_SUCCESS);
+}
+
+static void test_output_size_and_reusable(void)
+{
+    HANDLE alg = 0;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&alg, kSha256, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
+    HANDLE h = 0;
+    W2A_EXPECT(BCryptCreateHash(alg, &h, (unsigned char*)0, 0, (unsigned char*)0, 0, 0) == STATUS_SUCCESS);
+    unsigned char out[64];
+    W2A_EXPECT(BCryptFinishHash(h, out, 16, 0) == STATUS_INVALID_PARAMETER); /* would truncate */
+    W2A_EXPECT(BCryptFinishHash(h, out, 64, 0) == STATUS_INVALID_PARAMETER);
+    W2A_EXPECT(BCryptFinishHash(h, out, 32, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptDestroyHash(h) == STATUS_SUCCESS);
+
+    /* Reusable HMAC: after Finish the object restarts keyed, so the same
+     * input gives the same MAC twice. */
+    unsigned char k0b[20];
+    memset(k0b, 0x0b, sizeof(k0b));
+    HANDLE hm = 0;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&hm, kSha256, (const wchar_t16*)0, BCRYPT_ALG_HANDLE_HMAC_FLAG) ==
+               STATUS_SUCCESS);
+    W2A_EXPECT(BCryptCreateHash(hm, &h, (unsigned char*)0, 0, k0b, sizeof(k0b), 0x20 /* REUSABLE */) == STATUS_SUCCESS);
+    unsigned char want[32];
+    unhex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", want);
+    for (int round = 0; round < 2; ++round)
+    {
+        W2A_EXPECT(BCryptHashData(h, (unsigned char*)"Hi There", 8, 0) == STATUS_SUCCESS);
+        memset(out, 0, sizeof(out));
+        W2A_EXPECT(BCryptFinishHash(h, out, 32, 0) == STATUS_SUCCESS);
+        W2A_EXPECT(memcmp(out, want, 32) == 0);
+    }
+    W2A_EXPECT(BCryptDestroyHash(h) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptCreateHash(hm, &h, (unsigned char*)0, 0, k0b, sizeof(k0b), 0x40) == STATUS_INVALID_PARAMETER);
+}
+
+static void test_unknown_algorithm_refused(void)
+{
+    static const wchar_t16 kBogus[] = {'S', 'H', 'A', '9', '9', '9', 0};
+    static const wchar_t16 kRng[] = {'R', 'N', 'G', 0};
+    HANDLE alg = (HANDLE)1;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&alg, kBogus, (const wchar_t16*)0, 0) == STATUS_NOT_FOUND);
+    W2A_EXPECT(alg == (HANDLE)0);
+    HANDLE h = (HANDLE)1;
+    W2A_EXPECT(BCryptCreateHash((HANDLE)0x2000, &h, (unsigned char*)0, 0, (unsigned char*)0, 0, 0) ==
+               STATUS_NOT_SUPPORTED);
+    W2A_EXPECT(h == (HANDLE)0);
+    HANDLE aes = 0;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&aes, kAes, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(BCryptCreateHash(aes, &h, (unsigned char*)0, 0, (unsigned char*)0, 0, 0) == STATUS_NOT_SUPPORTED);
+    unsigned char out[32];
+    W2A_EXPECT(BCryptHashData((HANDLE)0x3000, out, 4, 0) != STATUS_SUCCESS);
+    W2A_EXPECT(BCryptFinishHash((HANDLE)0x3000, out, sizeof(out), 0) != STATUS_SUCCESS);
+    /* The RNG provider is real: BCryptGenRandom works with its handle. */
+    HANDLE rng = 0;
+    W2A_EXPECT(BCryptOpenAlgorithmProvider(&rng, kRng, (const wchar_t16*)0, 0) == STATUS_SUCCESS);
+    g_w2a_has_rdrand = 0;
+    w2a_rng_reset();
+    W2A_EXPECT(BCryptGenRandom(rng, out, 16, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(g_w2a_rng_calls == 1);
 }
 
 static void test_genrandom_kernel_path_chunked(void)
@@ -188,7 +277,9 @@ int main(void)
 {
     test_rfc4231_vectors();
     test_plain_hash_unchanged_and_secret_refused();
-    test_hmac_key_wiped_on_finish();
+    test_finish_then_destroy_lifecycle();
+    test_output_size_and_reusable();
+    test_unknown_algorithm_refused();
     test_genrandom_kernel_path_chunked();
     return w2a_finish("w2a_bcrypt");
 }

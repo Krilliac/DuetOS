@@ -5382,18 +5382,31 @@ target_sources(
 )
 
 # w2a (E-S10, E-S11, E-S12, E-S9/S15/S16): freestanding Win32 DLL sources
-# (advapi32/ntdll RNG, crypt32, bcrypt, winhttp, wininet) compiled verbatim
+# (advapi32/ntdll RNG, crypt32, bcrypt, winhttp, wininet, and the
+# rpcrt4/rpcrt4_32/ole32/ole32_32 UUID/GUID generators) compiled verbatim
 # into C host tests with their int-0x80 syscall wrappers swapped for
 # recording mocks (DUETOS_<LIB>_HOST_TEST). GNU inline asm elsewhere in those
 # TUs keeps them off MSVC; the production code is LLP64 Win32 C, so the
 # strict host conversion/pedantic warnings are relaxed for these targets.
 if(NOT MSVC)
-    foreach(_w2a advapi32_rng ntdll_rng crypt32 bcrypt winhttp wininet)
+    foreach(
+        _w2a
+        advapi32_rng
+        ntdll_rng
+        crypt32
+        bcrypt
+        winhttp
+        wininet
+        uuid_rpcrt4
+        uuid_rpcrt4_32
+        uuid_ole32
+        uuid_ole32_32
+    )
         add_executable(test_w2a_${_w2a} test_w2a_${_w2a}.c)
         target_compile_options(
             test_w2a_${_w2a}
             PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
-                    -Wno-unused-function -Wno-unused-variable
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
         )
         add_test(NAME w2a_${_w2a} COMMAND test_w2a_${_w2a})
     endforeach()

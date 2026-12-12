@@ -554,6 +554,8 @@ static int wininet_perform_request(WininetSlot* s)
     if (s->request_sent)
         return 1;
     s->request_sent = 1;
+    /* GAP: no userland TLS client - revisit when an SChannel/TLS provider
+     * exists. Refuse secure requests before any socket is opened. */
     if (s->secure)
         return wininet_fail(s, WININET_ERROR_SECURITY_CHANNEL_ERROR);
     unsigned long ip_be = 0;
@@ -879,7 +881,7 @@ __declspec(dllexport) BOOL InternetCloseHandle(HANDLE h)
 
 /* Common back-end for the one-shot variant: parse URL, alloc a request
  * slot directly (no separate session-connect chain), and fire. */
-static HANDLE wininet_open_url_common(HANDLE session, const char* url, const char* hdrs, DWORD hlen)
+static HANDLE wininet_open_url_common(HANDLE session, const char* url, const char* hdrs, DWORD hlen, DWORD flags)
 {
     int sess = wininet_decode_handle(session, WININET_KIND_SESSION);
     if (sess < 0 || !url)
@@ -895,7 +897,8 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
         wininet_slot_free(slot);
         return (HANDLE)0;
     }
-    g_pool[slot].secure = https;
+    /* TLS is required by an https:// scheme or by INTERNET_FLAG_SECURE. */
+    g_pool[slot].secure = https || (flags & INTERNET_FLAG_SECURE) != 0;
     g_pool[slot].verb[0] = 'G';
     g_pool[slot].verb[1] = 'E';
     g_pool[slot].verb[2] = 'T';
@@ -911,7 +914,8 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
             g_pool[slot].extra_headers[i] = hdrs[i];
         g_pool[slot].extra_headers[nh] = 0;
     }
-    /* https needs TLS, which this DLL lacks: wininet_perform_request
+    /* GAP: no userland TLS client - revisit when an SChannel/TLS provider
+     * exists. https needs TLS, so wininet_perform_request
      * fails it with ERROR_INTERNET_SECURITY_CHANNEL_ERROR before any
      * socket exists, so nothing is ever sent in cleartext. */
     if (!wininet_perform_request(&g_pool[slot]))
@@ -927,15 +931,13 @@ static HANDLE wininet_open_url_common(HANDLE session, const char* url, const cha
 __declspec(dllexport) HANDLE InternetOpenUrlA(HANDLE h, const char* url, const char* hdrs, DWORD hlen, DWORD flags,
                                               unsigned long long ctx)
 {
-    (void)flags;
     (void)ctx;
-    return wininet_open_url_common(h, url, hdrs, hlen);
+    return wininet_open_url_common(h, url, hdrs, hlen, flags);
 }
 
 __declspec(dllexport) HANDLE InternetOpenUrlW(HANDLE h, const wchar_t16* url, const wchar_t16* hdrs, DWORD hlen,
                                               DWORD flags, unsigned long long ctx)
 {
-    (void)flags;
     (void)ctx;
     char url_a[1024];
     char hdr_a[WININET_HEADERS_MAX];
@@ -944,7 +946,7 @@ __declspec(dllexport) HANDLE InternetOpenUrlW(HANDLE h, const wchar_t16* url, co
     hdr_a[0] = 0;
     if (hdrs && hlen != 0)
         hdr_n = wininet_w2a_n(hdr_a, sizeof(hdr_a), hdrs, hlen);
-    return wininet_open_url_common(h, url_a, hdr_n ? hdr_a : (const char*)0, hdr_n);
+    return wininet_open_url_common(h, url_a, hdr_n ? hdr_a : (const char*)0, hdr_n, flags);
 }
 
 __declspec(dllexport) HANDLE InternetConnectW(HANDLE h, const wchar_t16* server, unsigned short port,

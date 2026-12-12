@@ -1040,7 +1040,9 @@ typedef struct
     void* pvExtraPolicyStatus;
 } Crypt32ChainPolicyStatus;
 
-/* CertVerifyCertificateChainPolicy fails closed. This DLL has no X.509
+/* GAP: X.509 chain building, trust store and policy evaluation are
+ * missing - revisit when an ASN.1 + RSA/ECDSA verifier lands.
+ * CertVerifyCertificateChainPolicy fails closed. This DLL has no X.509
  * chain builder, trust store or signature verifier (CertGetCertificateChain
  * never produces a chain), so no policy can ever be shown to hold. The
  * status always reports CERT_E_UNTRUSTEDROOT and the call returns FALSE
@@ -1277,7 +1279,9 @@ __declspec(dllexport) const void* CertDuplicateCertificateContext(const void* ct
     return ctx;
 }
 
-/* CryptVerifyCertificateSignature / Ex fail closed. This DLL has no
+/* GAP: certificate signature verification is missing - revisit when an
+ * ASN.1 + RSA/ECDSA verifier lands.
+ * CryptVerifyCertificateSignature / Ex fail closed. This DLL has no
  * X.509 parser or public-key signature verifier, so a signature can never
  * be shown valid: both return FALSE with NTE_NOT_SUPPORTED for every
  * input. Reporting "valid" here would let any caller accept a forged

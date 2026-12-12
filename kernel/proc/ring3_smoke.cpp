@@ -3380,8 +3380,9 @@ void StartRing3SmokeTask()
     // browser PE. browser_pe.exe drives InternetOpenA /
     // InternetOpenUrlA / HttpQueryInfoA / InternetReadFile; the
     // kernel wininet thunks do a real HTTP/1.1 GET over the socket
-    // pool (qemu SLIRP has a DHCP lease by bringup), falling back
-    // to a fixed body when egress is blocked. mini_browser.exe
+    // pool (qemu SLIRP has a DHCP lease by bringup); with egress
+    // blocked the fetch fails with a WinInet error, since wininet
+    // no longer fabricates a fallback body. mini_browser.exe
     // drives the raw WSAStartup / gethostbyname / socket / connect
     // / send / recv path. Runs under emulator (unlike the legacy
     // !emulator zoo below) because it's the explicit `smoke=browser`

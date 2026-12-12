@@ -70,6 +70,10 @@ typedef struct
     char verb[16];
     char path[512];
     char extra_headers[512];
+    /* extra_headers[0, added_hdr_len) came from WinHttpAddRequestHeaders and
+     * persists across sends; anything after it belongs to the latest
+     * WinHttpSendRequest and is dropped before a resend appends its own. */
+    unsigned long added_hdr_len;
     SOCKET sock;
     int secure; /* WINHTTP_FLAG_SECURE: needs TLS, which this DLL lacks */
     int sent;
@@ -90,14 +94,6 @@ static void whttp_zero(void* p, unsigned long n)
     unsigned char* b = (unsigned char*)p;
     for (unsigned long i = 0; i < n; ++i)
         b[i] = 0;
-}
-
-static unsigned long whttp_strlen(const char* s)
-{
-    unsigned long n = 0;
-    while (s && s[n])
-        ++n;
-    return n;
 }
 
 static void whttp_w2a(char* dst, unsigned long cap, const wchar_t16* src)
@@ -215,6 +211,17 @@ static void whttp_append(char* dst, unsigned long cap, unsigned long* pos, const
         dst[*pos] = '\0';
 }
 
+/* Append one caller header block and terminate it with CRLF, so blocks
+ * from separate calls never run together into one header line. */
+static void whttp_append_header_block(char* dst, unsigned long cap, unsigned long* pos, const char* s)
+{
+    if (!s || !*s)
+        return;
+    whttp_append(dst, cap, pos, s);
+    if (*pos >= 1 && dst[*pos - 1] != '\n')
+        whttp_append(dst, cap, pos, "\r\n");
+}
+
 __declspec(dllexport) HANDLE WinHttpOpen(const wchar_t16* agent, DWORD accessType, const wchar_t16* proxy,
                                          const wchar_t16* bypass, DWORD flags)
 {
@@ -303,15 +310,17 @@ __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, D
     req->rxlen = 0;
     req->rxpos = 0;
     req->sent = 1;
+    req->extra_headers[req->added_hdr_len] = '\0';
     if (hdrs && hlen != 0)
     {
         char add[256];
         whttp_w2a_n(add, sizeof(add), hdrs, hlen);
-        unsigned long pos = whttp_strlen(req->extra_headers);
-        whttp_append(req->extra_headers, sizeof(req->extra_headers), &pos, add);
+        unsigned long pos = req->added_hdr_len;
+        whttp_append_header_block(req->extra_headers, sizeof(req->extra_headers), &pos, add);
     }
 
-    /* No TLS client here: refuse rather than send plaintext. */
+    /* GAP: no userland TLS client - revisit when an SChannel/TLS provider
+     * exists. Until then refuse rather than send plaintext. */
     if (req->secure)
         return whttp_fail(req, WHTTP_ERROR_SECURE_FAILURE);
 
@@ -567,8 +576,11 @@ __declspec(dllexport) BOOL WinHttpAddRequestHeaders(HANDLE h, const wchar_t16* h
     {
         char add[256];
         whttp_w2a_n(add, sizeof(add), hdrs, len);
-        unsigned long pos = whttp_strlen(g_whttp_pool[s].extra_headers);
-        whttp_append(g_whttp_pool[s].extra_headers, sizeof(g_whttp_pool[s].extra_headers), &pos, add);
+        WinHttpSlot* req = &g_whttp_pool[s];
+        unsigned long pos = req->added_hdr_len;
+        req->extra_headers[pos] = '\0';
+        whttp_append_header_block(req->extra_headers, sizeof(req->extra_headers), &pos, add);
+        req->added_hdr_len = pos;
     }
     return 1;
 }
