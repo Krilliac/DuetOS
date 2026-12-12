@@ -57,23 +57,26 @@ typedef struct
     UINT Type, CPUPageProperty, MemoryPoolPreference, CreationNodeMask, VisibleNodeMask;
 } HeapProps;
 
-/* D3D12_RESOURCE_DESC partial layout d3d12.c reads:
- *   +0  Dimension       UINT
- *   +4  Alignment       UINT
- *   +8  Width           UINT64
- *   +16 Height          UINT
- *   +20 DepthOrArraySize WORD
- *   +22 MipLevels       WORD
- *   +24 Format          UINT
- * Total used by us: 28 bytes (rest can be zero). */
+/* D3D12_RESOURCE_DESC, canonical Win SDK x64 layout (56 bytes):
+ *   +0  Dimension        UINT (1 = BUFFER, 3 = TEXTURE2D)
+ *   +8  Alignment        UINT64
+ *   +16 Width            UINT64
+ *   +24 Height           UINT
+ *   +28 DepthOrArraySize WORD
+ *   +30 MipLevels        WORD
+ *   +32 Format           UINT
+ *   +36 SampleDesc       Count, Quality
+ *   +44 Layout (1 = ROW_MAJOR), +48 Flags */
 typedef struct
 {
-    UINT Dimension, Alignment;
+    UINT Dimension;
+    UINT64 Alignment;
     UINT64 Width;
     UINT Height;
     WORD DepthOrArraySize, MipLevels;
     UINT Format;
-    UINT _rest[10]; /* SampleDesc + Layout + Flags — not read */
+    UINT SampleCount, SampleQuality;
+    UINT Layout, Flags;
 } ResDesc;
 
 void __cdecl mainCRTStartup(void)
@@ -141,7 +144,8 @@ void __cdecl mainCRTStartup(void)
     BYTE* p = (BYTE*)&rd;
     for (UINT i = 0; i < sizeof(rd); ++i)
         p[i] = 0;
-    rd.Dimension = 4; /* TEXTURE2D */
+    rd.Dimension = 3; /* TEXTURE2D */
+    rd.SampleCount = 1;
     /* 32x32 BGRA8 = 4 KiB — fits in 64 KiB Win32 heap. */
     rd.Width = 32;
     rd.Height = 32;
@@ -153,6 +157,11 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_CreateRes)dev_vt[27])(dev, &hp, 0, &rd, 4 /*RENDER_TARGET*/, NULL, NULL, &res);
     Out("[d3d12_smoke] CreateCommittedRes    = ");
     Out((hr == 0 && res) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !res)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createcommittedres\r\n");
+        ExitProcess(1);
+    }
 
     /* Get heap CPU handle (slot 9 of heap vtable) */
     void** heap_vt = *(void***)heap;
@@ -206,10 +215,17 @@ void __cdecl mainCRTStartup(void)
     vb_desc.DepthOrArraySize = 1;
     vb_desc.MipLevels = 1;
     vb_desc.Format = 0;
+    vb_desc.SampleCount = 1;
+    vb_desc.Layout = 1; /* ROW_MAJOR */
     void* vb_res = NULL;
     hr = ((PFN_CreateRes)dev_vt[27])(dev, &hp_upload, 0, &vb_desc, 0, NULL, NULL, &vb_res);
     Out("[d3d12_smoke] CreateBufRes(36B)     = ");
     Out((hr == 0 && vb_res) ? "PASS\r\n" : "FAIL\r\n");
+    if (hr != 0 || !vb_res)
+    {
+        Out("[ring3-d3d12-smoke] FAIL createbufres\r\n");
+        ExitProcess(1);
+    }
 
     /* Map + copy the vertices in. Resource vtable: slot 8 = Map. */
     void** vbres_vt = *(void***)vb_res;

@@ -896,9 +896,8 @@ _Static_assert(__builtin_offsetof(D9Caps9C, MaxPixelShader30InstructionSlots) ==
  * pixel-shader-2.0 / vertex-shader-2.0 caps. Real GPUs report
  * a richer cap set; v0 reports the minimum that most games
  * accept as "fixed-function + PS2". */
-static HRESULT d9d_GetDeviceCaps(D9DeviceImpl* self, void* caps)
+static HRESULT d9_fill_caps(void* caps)
 {
-    (void)self;
     if (!caps)
         return DX_E_POINTER;
     D9Caps9C* c = (D9Caps9C*)caps;
@@ -907,10 +906,32 @@ static HRESULT d9d_GetDeviceCaps(D9DeviceImpl* self, void* caps)
     c->AdapterOrdinal = 0;
     c->MaxTextureWidth = 8192;
     c->MaxTextureHeight = 8192;
+    c->MaxStreams = 16;             /* D3D9 requires >= 1 (16 on every SM2+ part) */
+    c->MaxPrimitiveCount = 0xFFFFF; /* D3D9 minimum for a HAL device */
+    c->MaxVertexIndex = 0xFFFFF;
+    c->MaxStreamStride = 255;
+    c->NumSimultaneousRTs = 1;
+    c->PixelShader1xMaxValue = 1.0f;
     c->VertexShaderVersion = 0xFFFE0200u; /* D3DVS_VERSION(2, 0) */
     c->MaxVertexShaderConst = 256;
     c->PixelShaderVersion = 0xFFFF0200u; /* D3DPS_VERSION(2, 0) */
     return DX_S_OK;
+}
+
+static HRESULT d9d_GetDeviceCaps(D9DeviceImpl* self, void* caps)
+{
+    (void)self;
+    return d9_fill_caps(caps);
+}
+
+/* IDirect3D9::GetDeviceCaps(adapter, devType, D3DCAPS9*) — slot 14. */
+static HRESULT d9_GetDeviceCaps(void* self, UINT adapter, DWORD dev_type, void* caps)
+{
+    (void)self;
+    (void)dev_type;
+    if (adapter != 0)
+        return 0x8876086cUL; /* D3DERR_INVALIDCALL */
+    return d9_fill_caps(caps);
 }
 
 /* GetDisplayMode — slot 8. Fill D3DDISPLAYMODE (16 bytes):
@@ -1219,6 +1240,7 @@ static void d9_init_vtbl_once(void)
     g_d9_vtbl[1] = (void*)d9_AddRef;
     g_d9_vtbl[2] = (void*)d9_Release;
     g_d9_vtbl[4] = (void*)d9_GetAdapterCount;
+    g_d9_vtbl[14] = (void*)d9_GetDeviceCaps;
     g_d9_vtbl[16] = (void*)d9_CreateDevice;
 }
 

@@ -110,6 +110,7 @@ int main(void)
         W2A_EXPECT(get32(exact, 32) == 0); /* Format */
         W2A_EXPECT(get32(exact, 36) == 1); /* SampleDesc.Count */
         W2A_EXPECT(get32(exact, 48) == 0); /* Flags */
+        W2A_EXPECT(get32(exact, 44) == 1); /* Layout = ROW_MAJOR */
         free(exact);
         res_Release(r);
     }

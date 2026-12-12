@@ -5615,6 +5615,8 @@ if(NOT MSVC)
         )
         add_test(NAME w2n_${_w2n} COMMAND test_w2n_${_w2n})
     endforeach()
+else()
+    message(STATUS "w2n DX/DirectSound host tests skipped: MSVC builds cannot compile the GNU inline asm in the DLL TUs")
 endif()
 
 # --- wave-2 lane w2m (append-only block) ---------------------------------

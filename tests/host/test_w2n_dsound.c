@@ -46,12 +46,24 @@ int main(void)
     /* Wrong dwSize: refused, and nothing is written. */
     unsigned char bad[32];
     memset(bad, 0xEE, sizeof(bad));
-    unsigned int wrong = 32;
+    unsigned int wrong = 12;
     memcpy(bad, &wrong, 4);
     W2A_EXPECT(dsb_GetCaps(&buf, bad) == DX_E_INVALIDARG);
     memcpy(&u, bad + 4, 4);
     W2A_EXPECT(u == 0xEEEEEEEEu);
     W2A_EXPECT(dsb_GetCaps(&buf, NULL) == DX_E_INVALIDARG);
+    /* A larger caller dwSize is accepted; still exactly 20 bytes written. */
+    unsigned char larger[32];
+    memset(larger, 0xEE, sizeof(larger));
+    {
+        unsigned int bigsz = 32;
+        memcpy(larger, &bigsz, 4);
+    }
+    W2A_EXPECT(dsb_GetCaps(&buf, larger) == DX_S_OK);
+    for (int i = 20; i < 32; ++i)
+        W2A_EXPECT(larger[i] == 0xEE);
+    memcpy(&u, larger + 4, 4);
+    W2A_EXPECT(u == 0x8); /* DSBCAPS_LOCSOFTWARE */
 
     /* IDirectSound::GetCaps / DSCAPS = 96 bytes. */
     DsImpl ds;

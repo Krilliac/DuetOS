@@ -39,7 +39,22 @@ int main(void)
     W2A_EXPECT(rd(c, 200) == 256);         /* MaxVertexShaderConst */
     W2A_EXPECT(rd(c, 204) == 0xFFFF0200u); /* PixelShaderVersion */
     W2A_EXPECT(rd(c, 300) == 0);           /* last member zeroed, not 0xCC */
+    W2A_EXPECT(rd(c, 188) >= 1);           /* MaxStreams */
+    W2A_EXPECT(rd(c, 240) >= 1);           /* NumSimultaneousRTs */
+    W2A_EXPECT(rd(c, 180) >= 65535);       /* MaxPrimitiveCount */
+    W2A_EXPECT(rd(c, 184) >= 65535);       /* MaxVertexIndex */
+    W2A_EXPECT(rd(c, 208) == 0x3F800000u); /* PixelShader1xMaxValue = 1.0f */
     free(c);
+    /* IDirect3D9::GetDeviceCaps fills the same 304 bytes. */
+    {
+        unsigned char gb[304 + GUARD];
+        memset(gb, 0xA5, sizeof(gb));
+        W2A_EXPECT(d9_GetDeviceCaps(NULL, 0, 1, gb) == DX_S_OK);
+        W2A_EXPECT(rd(gb, 88) == 8192);
+        for (int i = 304; i < 304 + GUARD; ++i)
+            W2A_EXPECT(gb[i] == 0xA5);
+        W2A_EXPECT(d9_GetDeviceCaps(NULL, 1, 1, gb) != DX_S_OK);
+    }
     W2A_EXPECT(d9d_GetDeviceCaps(NULL, NULL) == DX_E_POINTER);
     return w2a_finish("w2n_d3d9");
 }

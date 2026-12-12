@@ -347,16 +347,18 @@ _Static_assert(__builtin_offsetof(DsCapsC, dwPrimaryBuffers) == 16, "DSCAPS::dwP
 _Static_assert(__builtin_offsetof(DsCapsC, dwReserved2) == 92, "DSCAPS::dwReserved2");
 
 /* DSERR_INVALIDPARAM is E_INVALIDARG. Like DirectSound, the caller's
- * dwSize must equal sizeof(DSBCAPS); we write exactly that many bytes. */
+ * dwSize must be >= sizeof(DSBCAPS); we write exactly sizeof(DSBCAPS) bytes. */
 static HRESULT dsb_GetCaps(DsBufferImpl* self, void* caps)
 {
     if (!caps)
         return DX_E_INVALIDARG;
     DsBCapsC* c = (DsBCapsC*)caps;
-    if (c->dwSize != sizeof(DsBCapsC))
+    DWORD caller_size = c->dwSize;
+    if (caller_size < sizeof(DsBCapsC))
         return DX_E_INVALIDARG;
     dx_memzero(c, sizeof(*c));
-    c->dwSize = sizeof(DsBCapsC);
+    c->dwSize = caller_size;
+    c->dwFlags = 0x00000008u; /* DSBCAPS_LOCSOFTWARE */
     c->dwBufferBytes = self ? self->bytes : 0u;
     return DX_S_OK;
 }
@@ -514,10 +516,11 @@ static HRESULT ds_GetCaps(DsImpl* self, void* caps)
     if (!caps)
         return DX_E_INVALIDARG;
     DsCapsC* c = (DsCapsC*)caps;
-    if (c->dwSize != sizeof(DsCapsC))
+    DWORD caller_size = c->dwSize;
+    if (caller_size < sizeof(DsCapsC))
         return DX_E_INVALIDARG;
     dx_memzero(c, sizeof(*c));
-    c->dwSize = sizeof(DsCapsC);
+    c->dwSize = caller_size;
     return DX_S_OK;
 }
 static HRESULT ds_Initialize(DsImpl* self, const void* guid)
