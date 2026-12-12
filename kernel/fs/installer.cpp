@@ -29,6 +29,7 @@
 #include "fs/gpt.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
+#include "fs/system_reserved.h"
 #include "log/klog.h"
 #include "util/random.h"
 
@@ -231,6 +232,9 @@ bool WriteSystemSentinel(const fat32::Volume* vol, const u8* explicit_kern_bytes
 {
     if (vol == nullptr)
         return false;
+    // /boot is system-reserved (fs/system_reserved.h): the installer is one
+    // of the kernel writers allowed through the FAT32 gate.
+    SystemFileWriteScope system_scope(vol);
     if (!EnsureEspDir(vol, "/boot"))
         return false;
     const u64 sentinel_len = sizeof(kSystemSentinelPayload) - 1;
@@ -260,6 +264,9 @@ bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* byt
 {
     if (vol == nullptr || path == nullptr || bytes == nullptr || len == 0)
         return false;
+    // Slot kernels live under the system-reserved /boot (also the updater's
+    // entry point, which holds no scope of its own here).
+    SystemFileWriteScope system_scope(vol);
     if (!WriteFileReplacing(vol, path, bytes, len))
         return false;
     fat32::DirEntry entry{};
@@ -287,6 +294,10 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     namespace bs = fs::boot_slot;
     if (esp_vol == nullptr)
         return false;
+    // The ESP is DuetOS-formatted, so it can be the system volume whose
+    // /boot the FAT32 gate reserves: the whole skeleton + slot staging runs
+    // as a kernel system-file writer.
+    SystemFileWriteScope system_scope(esp_vol);
 
     const bool allow_fallback = (artifacts == nullptr) ? true : artifacts->allow_ramfs_fallback;
     const u8* efi_bytes = (artifacts != nullptr) ? artifacts->efi_bytes : nullptr;
@@ -480,6 +491,9 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
         }
         return false;
     }
+    // duetos-slot.cfg and grub.cfg are system-reserved: the slot persist
+    // (heartbeat, updater, shell bootslot) is a kernel system-file writer.
+    SystemFileWriteScope system_scope(vol);
     struct Ctx
     {
         const fat32::Volume* vol;

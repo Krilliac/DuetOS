@@ -5937,3 +5937,66 @@ target_compile_definitions(test_w2k_installer_duetfs_probe PRIVATE DUETOS_HOST_T
 host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "bool DuetFsProbeConfirms" w2k_duetfs_probe_confirms)
 # w2k (review): heartbeat persist retries re-persist the charged record.
 host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "::duetos::fs::updater::UpdateStatus BootSlotTransition" w2k_boot_slot_transition)
+
+# w2r: sealing lane slice 1 - the system-reserved path gate inside the FAT32
+# mutators (fs/system_reserved.{h,cpp}, fs/fat32_reserved.cpp). Real FAT32 on
+# two RAM disks; guard.cpp SaveDiskExceptions and tpm_baseline_boot.cpp
+# SaveStore compiled verbatim; a source scan proves no syscall / subsystem /
+# file_route TU takes SystemFileWriteScope.
+add_host_test(system_reserved_w2r)
+target_compile_definitions(
+    test_system_reserved_w2r
+    PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1 W2R_KERNEL_DIR="${CMAKE_SOURCE_DIR}/../../kernel"
+)
+target_sources(
+    test_system_reserved_w2r
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+)
+target_link_libraries(test_system_reserved_w2r PRIVATE Threads::Threads)
+host_kernel_function(system_reserved_w2r security/guard.cpp "const fs::fat32::Volume* FindDuetOsVolume" w2r_guard_find_volume)
+host_kernel_function(system_reserved_w2r security/guard.cpp "void SaveDiskExceptions" w2r_guard_save_disk_exceptions)
+host_kernel_function(system_reserved_w2r drivers/tpm/tpm_baseline_boot.cpp "const fs::fat32::Volume* FindDuetOsVolume" w2r_tpm_find_volume)
+host_kernel_function(system_reserved_w2r drivers/tpm/tpm_baseline_boot.cpp "bool SaveStore" w2r_tpm_save_store)
+target_sources(test_system_reserved_w2r PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp")
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteFileReplacing" w2r_inst_write_file_replacing)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool EnsureEspDir" w2r_inst_ensure_esp_dir)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteEspBootSkeleton" w2r_inst_write_esp_boot_skeleton)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageFileVerified" w2r_inst_stage_file_verified)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w2r_inst_has_boot_layout)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageBootArtifacts" w2r_inst_stage_boot_artifacts)
+# The gate's state and checks live in kernel/fs/fat32_reserved.cpp, which
+# every target compiling the FAT32 mutators must link. Deferred to the end of
+# this directory so targets other lanes append after this block are covered.
+function(w2r_link_fat32_reserved)
+    get_property(_w2r_targets DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_w2r_t IN LISTS _w2r_targets)
+        get_target_property(_w2r_srcs ${_w2r_t} SOURCES)
+        if(NOT _w2r_srcs)
+            continue()
+        endif()
+        string(FIND "${_w2r_srcs}" "kernel/fs/fat32_write.cpp" _w2r_write)
+        string(FIND "${_w2r_srcs}" "kernel/fs/fat32_reserved.cpp" _w2r_have)
+        if(_w2r_write GREATER -1 AND _w2r_have EQUAL -1)
+            target_sources(${_w2r_t} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_reserved.cpp")
+        endif()
+        # installer.cpp / updater.cpp take fs::SystemFileWriteScope; targets
+        # that compile them over a stubbed FAT32 (no fat32.cpp) get a no-op.
+        string(FIND "${_w2r_srcs}" "kernel/fs/updater.cpp" _w2r_upd)
+        string(FIND "${_w2r_srcs}" "kernel/fs/installer.cpp" _w2r_ins)
+        string(FIND "${_w2r_srcs}" "kernel/fs/system_reserved.cpp" _w2r_real)
+        if((_w2r_upd GREATER -1 OR _w2r_ins GREATER -1) AND _w2r_real EQUAL -1)
+            target_sources(${_w2r_t} PRIVATE "${CMAKE_SOURCE_DIR}/test_system_reserved_scope_stub_w2r.cpp")
+        endif()
+    endforeach()
+endfunction()
+cmake_language(DEFER CALL w2r_link_fat32_reserved)

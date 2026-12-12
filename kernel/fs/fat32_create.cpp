@@ -827,6 +827,8 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
     if (v == nullptr || v->read_only)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, name))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = CreateInDir(v, v->root_cluster, name, buf, len);
     if (rc >= 0)
@@ -839,6 +841,8 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -855,6 +859,8 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name)
     if (v == nullptr || v->read_only)
         return false;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, name))
+        return false;
     internal::Fat32InvalidatePathCache(v);
     if (!DeleteInDir(v, v->root_cluster, name))
         return false;
@@ -868,6 +874,8 @@ bool Fat32DeleteAtPath(const Volume* v, const char* path)
     if (v == nullptr || v->read_only || path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return false;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -889,6 +897,8 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     if (!ValidateGeometry(*v, kScratchBytes))
         return false;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return false;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -933,6 +943,8 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
     if (!ValidateGeometry(*v, kScratchBytes))
         return false;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return false;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -959,6 +971,9 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
         (buf == nullptr && len != 0))
         return Fat32ReplaceStatus::Invalid;
     Fat32VolumeGuard guard(v);
+    // Nothing is touched yet, so a refusal reports the old final as preserved.
+    if (Fat32ReservedPathRefused(*v, final_path) || Fat32ReservedPathRefused(*v, staging_path))
+        return Fat32ReplaceStatus::OldPreserved;
     internal::Fat32InvalidatePathCache(v);
 
     const char* final_key = final_path;
@@ -1101,6 +1116,10 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
     if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
         return false;
     Fat32VolumeGuard guard(v);
+    // Moving a reserved file away and moving anything onto a reserved name
+    // (or into /boot) are both refused.
+    if (Fat32ReservedPathRefused(*v, src_path) || Fat32ReservedPathRefused(*v, dst_path))
+        return false;
     internal::Fat32InvalidatePathCache(v);
 
     // Resolve src — must exist + be a regular file.

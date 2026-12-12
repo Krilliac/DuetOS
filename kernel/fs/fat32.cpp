@@ -653,6 +653,9 @@ void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out)
 namespace
 {
 
+// Every registry change (probe, foreign mount, forget) ends here, so it is
+// also where the system volume the reserved-path gate protects is
+// republished (fs/system_reserved.h).
 void RecomputeVolumeHighWater()
 {
     u32 high = 0;
@@ -662,6 +665,7 @@ void RecomputeVolumeHighWater()
             high = i + 1;
     }
     AtomicStoreRelease(&g_volume_count, high);
+    Fat32PublishSystemVolume(Fat32SystemVolume());
 }
 
 // Find the lowest free registry slot in [min_slot, kMaxVolumes).
@@ -1145,6 +1149,39 @@ const Volume* Fat32Volume(u32 index)
     return &g_volumes[index];
 }
 
+const Volume* Fat32SystemVolume()
+{
+    // The one selection rule (see fat32.h). Same walk security/guard.cpp's
+    // FindDuetOsVolume used to do on its own.
+    const u32 count = Fat32VolumeCount();
+    for (u32 i = 0; i < count; ++i)
+    {
+        const Volume* v = Fat32Volume(i);
+        if (Fat32VolumeIsDuetOsOwned(v))
+            return v;
+    }
+    return nullptr;
+}
+
+namespace internal
+{
+
+u32 Fat32ScopeLockVolume(const Volume* v, bool* owns_out)
+{
+    const u32 slot = ResolveVolumeSlot(v);
+    const bool owns = LockVolumeSlot(slot, CurrentReturnAddress());
+    if (owns_out != nullptr)
+        *owns_out = owns;
+    return slot;
+}
+
+void Fat32ScopeUnlockVolume(u32 slot)
+{
+    UnlockVolumeSlot(slot);
+}
+
+} // namespace internal
+
 bool Fat32ForgetVolume(u32 block_handle)
 {
     Fat32MountGuard guard;
@@ -1201,6 +1238,7 @@ bool Fat32ForgetVolume(u32 block_handle)
             VZero(&g_volumes[i], sizeof(g_volumes[i]));
         }
         AtomicStoreRelease(&g_volume_count, 0u);
+        Fat32PublishSystemVolume(nullptr);
         Fat32InvalidateFatCache(nullptr);
         Fat32InvalidatePathCache(nullptr);
     }

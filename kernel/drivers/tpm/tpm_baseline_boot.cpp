@@ -28,6 +28,7 @@
 #include "drivers/tpm/tpm_baseline_store.h"
 #include "drivers/tpm/tpm_crb.h"
 #include "fs/fat32.h"
+#include "fs/system_reserved.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "util/result.h"
@@ -42,15 +43,11 @@ constexpr u32 kMaxEventLogBytes = 256u * 1024u;
 
 constinit TpmBaselineScratch g_scratch{};
 
+// The system volume (fat32.h Fat32SystemVolume): the one selection rule the
+// reserved-path gate also uses.
 const fs::fat32::Volume* FindDuetOsVolume()
 {
-    for (u32 i = 0; i < fs::fat32::Fat32VolumeCount(); ++i)
-    {
-        const auto* v = fs::fat32::Fat32Volume(i);
-        if (fs::fat32::Fat32VolumeIsDuetOsOwned(v))
-            return v;
-    }
-    return nullptr;
+    return fs::fat32::Fat32SystemVolume();
 }
 
 TpmStoreLoad LoadStore(void*, u8* buf, u32 cap, u32* out_len)
@@ -76,6 +73,9 @@ bool SaveStore(void*, const u8* buf, u32 len)
     const auto* vol = FindDuetOsVolume();
     if (vol == nullptr)
         return false;
+    // TPMBASE.DAT is system-reserved (fs/system_reserved.h); the scope also
+    // holds the volume lock so the absence check and the create are atomic.
+    fs::SystemFileWriteScope system_scope(vol);
     fs::fat32::DirEntry entry{};
     if (fs::fat32::Fat32LookupPath(vol, kTpmBaselineStoreFile, &entry))
         return false; // create-only: an existing store is never overwritten

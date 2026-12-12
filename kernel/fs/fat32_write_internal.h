@@ -143,4 +143,21 @@ bool Fat32RecordLoad(const Volume& v, const RecordLoc& loc, DirEntry* out);
 bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32 first_cluster, bool set_size,
                       u32 size);
 
+// System-reserved gate (fs/system_reserved.h), called by every public
+// mutator with `v`'s volume guard held, before anything is modified.
+// Fat32ReservedPathRefused: `path` (volume-relative, as the caller passed
+// it) is reserved on the system volume and no SystemFileWriteScope is open
+// on `v` -> true, refuse. Fat32ReservedSlotRefused: the same for the
+// identity-addressed mutators: the live record at `loc` is a reserved root
+// file, the /boot directory record, or a record inside the /boot subtree (an
+// orphan is linked nowhere and is never reserved; an I/O error or an
+// over-deep /boot tree fails closed). Fat32ReservedUnidentifiedRefused:
+// Fat32WriteInPlace of an entry WITHOUT a slot identity (raw first cluster)
+// on the system volume outside a scope: the clusters cannot be tied to a
+// file, so the write fails closed. All three log a rate-limited WARN.
+// Implemented in fat32_reserved.cpp.
+bool Fat32ReservedPathRefused(const Volume& v, const char* path);
+bool Fat32ReservedSlotRefused(const Volume& v, const RecordLoc& loc);
+bool Fat32ReservedUnidentifiedRefused(const Volume& v);
+
 } // namespace duetos::fs::fat32::internal_write

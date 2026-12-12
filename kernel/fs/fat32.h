@@ -153,6 +153,18 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index);
 u32 Fat32VolumeCount();
 const Volume* Fat32Volume(u32 index);
 
+/// The volume that holds the DuetOS system files (GUARD.DAT, TPMBASE.DAT,
+/// /boot/**; see fs/system_reserved.h): the only volume whose
+/// system-reserved paths the FAT32 mutators protect. The single selection
+/// rule for it: today the first DuetOS-owned volume in registry order (what
+/// security/guard.cpp and drivers/tpm/tpm_baseline_boot.cpp persist to).
+/// nullptr when none is mounted. Lock-free; every registry change (probe,
+/// foreign mount, forget, shutdown) republishes the result the mutators use.
+// GAP: first-owned selection lets a marker-carrying removable volume that
+// probes first become the system volume; sealing lane slice 2 replaces this
+// with the install-GUID lookup.
+const Volume* Fat32SystemVolume();
+
 /// Best-effort scope for DIAGNOSTIC / TELEMETRY writers.
 ///
 /// Real filesystem users must block on the volume lock — losing a user's

@@ -15766,3 +15766,47 @@ No migration path exists, for three reasons:
   start from a fresh volume.
 
 The one-time cost is that an existing dev hive's values are not reloaded.
+
+### System-reserved paths: one predicate enforced inside the FAT32 mutators, opened only by a kernel write scope (w2r, 2026-12-12)
+
+A process with `kCapFsWrite` could rewrite `GUARD.DAT`, `TPMBASE.DAT`,
+`/boot/grub/grub.cfg` and `/boot/duetos-slot.cfg` on the system volume. The
+Linux fallback to `Fat32Volume(0)` and the native / Win32 `/disk/<idx>/`
+route both reached the FAT32 mutators after checking only read-only,
+`CanaryCheck` and `PersistenceCheck`. The fix is one predicate
+(`fs::IsSystemReservedPath`, `kernel/fs/system_reserved.h`), enforced inside
+every FAT32 mutator, including the identity-addressed writes of open fds.
+Only a `fs::SystemFileWriteScope`, taken by the kernel's own system-file
+writers, gets past it.
+
+Ruled out:
+- **Per-call-site checks in the syscall layers.** There are at least four
+  front-ends: Linux `syscall_fs_mut` / `syscall_io` / mmap writeback /
+  `copy_file_range`, `file_route`, the kernel shell, and in-kernel apps.
+  The next one would forget the check. That is the whitelist-incompleteness
+  shape.
+- **A caller-class parameter on every mutator.** It touches about 100 call
+  sites. Any caller could pass "kernel" as easily as it can take a scope,
+  so it buys no extra safety.
+- **Trust by calling context** (kernel task = trusted). The kernel shell
+  and `file_route` run on kernel tasks for console commands. A
+  console-typed `rm /disk/0/GUARD.DAT` would pass, and so would any kernel
+  worker acting for a user process.
+- **A per-task scope flag.** It would need a `sched::Task` field and a
+  scheduler dependency in every FAT32 host test. The scope instead holds the
+  volume's own exclusive lock, so the mark is visible only to the holder's
+  task by construction.
+
+Consequences:
+- The scope lives in a kernel-only header. A host test scans
+  `kernel/subsystems/`, `kernel/syscall/` and `fs/file_route` and fails if
+  any of them mentions it.
+- The system volume has one selection function, `Fat32SystemVolume()`
+  (first DuetOS-owned volume), republished on every registry change, so
+  slice 2 can swap in install-GUID selection in one place.
+- exFAT needs no gate: it never holds the system volume.
+- `Fat32Format` stamps every volume DuetOS-owned, so an installed ESP can be
+  the system volume. The installer's ESP writers and the boot-slot persist
+  (`StageBootArtifacts`, `PersistSlotStateWithRoot`, `StageFileVerified`,
+  `WriteSystemSentinel`, updater `EnsureEspDirectory`) each take the scope
+  at their entry point rather than in each caller.

@@ -99,6 +99,15 @@ When reviewing a patch that touches `kernel/subsystems/*` or
   Leases may authorize an operation but never become durable child caps.
 - Is a new stack (TCP, VFS, registry, compositor) being introduced
   parallel to the existing one?
+- Does the patch construct `fs::SystemFileWriteScope`? Only the kernel's
+  own system-file writers may (guard, TPM baseline, installer / updater).
+  Without it, every FAT32 mutator refuses the system-reserved paths
+  (`/boot/**`, `GUARD.DAT`, `TPMBASE.DAT`, ...; see
+  [FAT32](../filesystem/FAT32.md#system-reserved-paths-enforced-inside-the-mutators)),
+  whichever front-end calls it. A subsystem that takes the scope hands a
+  guest binary the boot chain. `test_system_reserved_w2r` fails the build
+  when a TU under `kernel/subsystems/`, `kernel/syscall/` or
+  `fs/file_route.cpp` mentions it.
 
 If a violation makes it past review, fix the underlying gate — do
 not extend the violation. The reviewable test is "could a malicious

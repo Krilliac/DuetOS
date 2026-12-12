@@ -329,6 +329,26 @@ void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 // invalidates every volume slot.
 void Fat32InvalidatePathCache(const Volume* v = nullptr);
 
+// System-reserved write protection (fs/system_reserved.h).
+//
+// Fat32PublishSystemVolume: fat32.cpp republishes Fat32SystemVolume() here on
+// every registry change; the mutators compare against the published pointer
+// (nullptr = no system volume, nothing is reserved). Defined in
+// fat32_write.cpp so every TU set that links the mutators links the state.
+// Fat32SystemWriteEnter / Leave: SystemFileWriteScope marks / unmarks volume
+// slot `slot` (caller holds that slot's volume lock). Fat32SystemWriteActive:
+// true iff a scope is open on `v`'s slot (caller holds `v`'s volume lock).
+// Fat32ScopeLockVolume / Fat32ScopeUnlockVolume (fat32.cpp): take / drop
+// `v`'s volume lock for a scope; the lock is recursive, `*owns_out` is false
+// when the caller already held it. Returns the slot index.
+void Fat32PublishSystemVolume(const Volume* v);
+const Volume* Fat32PublishedSystemVolume();
+void Fat32SystemWriteEnter(u32 slot);
+void Fat32SystemWriteLeave(u32 slot);
+bool Fat32SystemWriteActive(const Volume& v);
+u32 Fat32ScopeLockVolume(const Volume* v, bool* owns_out);
+void Fat32ScopeUnlockVolume(u32 slot);
+
 // Name predicates used by every walker.
 bool IsDotEntry(const char* n);
 bool NameIEqual(const char* a, const char* b);

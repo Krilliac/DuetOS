@@ -8,6 +8,7 @@
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
 #include "fs/installer.h"
+#include "fs/system_reserved.h"
 #include "log/klog.h"
 
 namespace duetos::fs::updater
@@ -70,6 +71,9 @@ void Sha256UpdateU64(crypto::Sha256Ctx& ctx, const u8* data, u64 len)
 
 bool EnsureEspDirectory(const fat32::Volume* vol, const char* path)
 {
+    // /boot is system-reserved (fs/system_reserved.h); the updater is a
+    // kernel system-file writer.
+    SystemFileWriteScope system_scope(vol);
     fat32::DirEntry e{};
     if (fat32::Fat32LookupPath(vol, path, &e))
         return (e.attributes & 0x10u) != 0;

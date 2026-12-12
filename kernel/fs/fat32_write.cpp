@@ -2097,7 +2097,13 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         RecordLoc loc{0, 0, kNoOrphan};
         if (!Fat32TrackResolve(*v, e->slot_pos, e->slot_gen, &loc) || !Fat32RecordLoad(*v, loc, &live))
             return -1;
+        if (Fat32ReservedSlotRefused(*v, loc))
+            return -1;
         e = &live;
+    }
+    else if (Fat32ReservedUnidentifiedRefused(*v))
+    {
+        return -1;
     }
     u64 write_end = 0;
     if (!internal::CheckedWriteEnd(offset, len, e->size_bytes, &write_end))
@@ -2305,6 +2311,8 @@ i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 le
     if (v == nullptr || v->read_only)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, name))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = AppendInDir(v, v->root_cluster, name, buf, len);
     if (rc >= 0)
@@ -2317,6 +2325,8 @@ i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 le
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -2333,6 +2343,8 @@ i64 Fat32WriteAtPath(const Volume* v, const char* path, u64 offset, const void* 
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -2349,6 +2361,8 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
     if (v == nullptr || v->read_only)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, name))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = TruncateInDir(v, v->root_cluster, name, new_size);
     if (rc >= 0)
@@ -2364,6 +2378,8 @@ i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     Fat32VolumeGuard guard(v);
+    if (Fat32ReservedPathRefused(*v, path))
+        return -1;
     internal::Fat32InvalidatePathCache(v);
     u32 parent_cluster = 0;
     char basename[128];
@@ -2459,7 +2475,7 @@ i64 Fat32AppendAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, const void* b
         return 0;
     Fat32VolumeGuard guard(v);
     RecordLoc loc{0, 0, kNoOrphan};
-    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc))
+    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || Fat32ReservedSlotRefused(*v, loc))
         return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = AppendAtLoc(v, loc, buf, len);
@@ -2481,7 +2497,7 @@ i64 Fat32TruncateAtSlot(const Volume* v, u64 slot_pos, u64 slot_gen, u64 new_siz
         return -1;
     Fat32VolumeGuard guard(v);
     RecordLoc loc{0, 0, kNoOrphan};
-    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc))
+    if (!Fat32TrackResolve(*v, slot_pos, slot_gen, &loc) || Fat32ReservedSlotRefused(*v, loc))
         return -1;
     internal::Fat32InvalidatePathCache(v);
     const i64 rc = TruncateAtLoc(v, loc, new_size);

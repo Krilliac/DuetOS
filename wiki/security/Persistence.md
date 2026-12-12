@@ -175,6 +175,25 @@ The wizard runs in user-mode (`userland/init/installer`) and uses
 the same kernel APIs (`AuthAddUser`, `RbacAddMembership`) the
 shell uses today.
 
+## System-reserved files are kernel-write-only
+
+The persisted trust files on the system volume are `GUARD.DAT`,
+`TPMBASE.DAT`, and later `SEALKEY.DAT` and `AUTH.DUE` / `AUTH.DUET`. The
+same protection covers the boot chain under `/boot`. These are
+system-reserved: every FAT32 mutator refuses them unless the caller holds
+`fs::SystemFileWriteScope`. The rule and its mechanism are documented in
+[FAT32](../filesystem/FAT32.md#system-reserved-paths-enforced-inside-the-mutators).
+
+A process with `kCapFsWrite` can therefore no longer rewrite the guard
+allowlist, the TPM baseline, or the A/B slot record and `grub.cfg`. The
+persistence-drop detector (`security/canary.cpp`) flags the same set through
+the same predicate. In Deny mode it also refuses them on any volume.
+
+This closes the write side only. A crafted volume that probes first can
+still supply these files, because the system volume is the first
+DuetOS-owned one. The files themselves carry no MAC yet. Both are later
+slices of the sealing lane.
+
 ## What's wired up today
 
 | Surface                              | State                                                                  |

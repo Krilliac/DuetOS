@@ -17,6 +17,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "diag/runtime_checker.h"
+#include "fs/system_reserved.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -315,7 +316,10 @@ void RenderDynamicCanaryName(char* out, u32 cap, u32 slot_random_low)
 //   - Win32 registry "Run" key paths (the registry surface is
 //     a path namespace inside DuetOS — see kernel/subsystems/
 //     win32/registry.cpp).
-//   - Boot-config files that survive reboot.
+//   - Boot-config files that survive reboot. The DuetOS boot chain and
+//     trust files (/boot/**, GUARD.DAT, TPMBASE.DAT, ...) are not listed
+//     here: PersistenceMatchesPath matches them through
+//     fs::PathIsSystemReservedShape, the predicate the FAT32 gate uses.
 constexpr const char* kPersistencePaths[] = {
     "/etc/init.d/",
     "/etc/rc.d/",
@@ -484,6 +488,13 @@ bool PersistenceMatchesPath(const char* path)
 {
     if (path == nullptr || path[0] == '\0')
         return false;
+    // The system-reserved set (/boot/**, GUARD.DAT, TPMBASE.DAT, SEALKEY.DAT,
+    // AUTH.DUE and their temp names) is the most durable persistence target
+    // there is. Matched by the same predicate the FAT32 mutators enforce
+    // (fs/system_reserved.h), so the two lists cannot drift; the detector is
+    // volume-agnostic, the FAT32 gate refuses on the system volume.
+    if (fs::PathIsSystemReservedShape(path))
+        return true;
     char norm[1024];
     if (NormalizeMatchPath(path, norm, sizeof(norm)) == 0)
         return false;

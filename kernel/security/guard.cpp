@@ -50,6 +50,7 @@
 #include "security/login.h"
 #include "drivers/video/framebuffer.h"
 #include "fs/fat32.h"
+#include "fs/system_reserved.h"
 #include "fs/tmpfs.h"
 
 // Bounds of the kernel's read-only image (kernel/arch/x86_64/linker.ld).
@@ -627,20 +628,14 @@ bool RemoveAllowedHash(const u8 h[32])
 // the shell `guard except` surface or the interactive prompt).
 // ---------------------------------------------------------------
 
-/// Find the first DuetOS-owned FAT32 volume, or nullptr if none
-/// has been probed yet. The search runs every time rather than
-/// caching, because the volume index can shift if a volume is
-/// forgotten (e.g. after the ownership self-test's RAM disk is
-/// retracted).
+/// The volume that holds the DuetOS system files, or nullptr if none
+/// has been probed yet. One selection rule for every system-file
+/// writer and for the FAT32 reserved-path gate (fat32.h
+/// Fat32SystemVolume); asked every time because the answer moves when
+/// a volume is forgotten (e.g. the ownership self-test's RAM disk).
 const fs::fat32::Volume* FindDuetOsVolume()
 {
-    for (u32 i = 0; i < fs::fat32::Fat32VolumeCount(); ++i)
-    {
-        const auto* v = fs::fat32::Fat32Volume(i);
-        if (fs::fat32::Fat32VolumeIsDuetOsOwned(v))
-            return v;
-    }
-    return nullptr;
+    return fs::fat32::Fat32SystemVolume();
 }
 
 /// Load exceptions from GUARD.DAT on the DuetOS-owned FAT32 volume.
@@ -729,7 +724,9 @@ void SaveDiskExceptions()
     if (snap_count == 0)
     {
         // Empty list: delete the file if it exists so a reboot doesn't
-        // reload stale entries.
+        // reload stale entries. GUARD.DAT is system-reserved: only a
+        // SystemFileWriteScope may change it.
+        fs::SystemFileWriteScope system_scope(vol);
         (void)fs::fat32::Fat32DeleteInRoot(vol, kDiskAllowlistFile);
         return;
     }
@@ -749,6 +746,9 @@ void SaveDiskExceptions()
     // Delete + create rather than in-place overwrite: the file size
     // may have changed (entries added or removed), and
     // Fat32WriteInPlace rejects writes past the existing size.
+    // GUARD.DAT is system-reserved (fs/system_reserved.h); the scope
+    // also holds the volume lock across delete + create + sync.
+    fs::SystemFileWriteScope system_scope(vol);
     (void)fs::fat32::Fat32DeleteInRoot(vol, kDiskAllowlistFile);
     const i64 created = fs::fat32::Fat32CreateInRoot(vol, kDiskAllowlistFile, disk_buf, bytes);
     if (created < 0 || static_cast<u64>(created) != bytes)
