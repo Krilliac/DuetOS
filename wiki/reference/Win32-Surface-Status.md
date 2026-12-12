@@ -1140,14 +1140,23 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   the kernel CSPRNG (`SYS_RANDOM_BYTES`, 212) in chunks of at most
   1 MiB; a short fill fails (`NTE_FAIL`) instead of degrading to a
   tick-seeded counter. ntdll `RtlGenRandom` uses the same path.
+- CryptoAPI hashes: `CryptCreateHash`, `CryptHashData`,
+  `CryptGetHashParam`, `CryptDestroyHash` — REAL for `CALG_MD5`,
+  `CALG_SHA1`, `CALG_SHA_256` (the MD5/SHA-1/SHA-256 cores shared with
+  bcrypt in `userland/libs/common/duet_hash.h`; RFC 1321 / FIPS 180
+  vectors). `HP_HASHVAL` (first read fixes the digest, then
+  `CryptHashData` fails `NTE_BAD_HASH_STATE`), `HP_HASHSIZE`, `HP_ALGID`;
+  short buffers fail `ERROR_MORE_DATA`. Any other ALG_ID (incl. keyed
+  MAC/HMAC) fails `NTE_BAD_ALGID`; handles carry a slot generation.
 
 **STUB / GAP:**
 - LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
   `LsaLookupSids`, `LsaLookupNames` — all STUB
 - Security: `AccessCheck`, `PrivilegeCheck` always return
   ALLOWED — STUB (kCap* gating in the kernel is the real check)
-- Crypto containers: `CryptCreateHash` (advapi-side,
-  legacy CAPI) — GAP for non-SHA2 algorithms
+- Crypto containers: CryptoAPI keys and signing (`CryptGetUserKey`,
+  `CryptSignHashW`, `CryptSetHashParam`) — not supported; hashes beyond
+  MD5/SHA-1/SHA-256 fail `NTE_BAD_ALGID`
 - Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
 - WMI client: every Wmi* call — STUB
 - `GetTokenInformation` for **every class except TokenUser** —
@@ -1503,6 +1512,11 @@ C++ stdlib stubs. `?uncaught_exception@std@@YA_NXZ`,
 the safest default (false / no-throw / null). Real STL
 containers do work because their methods are inline-templated
 in the PE and don't actually call back here.
+`?_Random_device@std@@YAIXZ` (`std::random_device`) — REAL: 4 bytes
+from the kernel CSPRNG (`SYS_RANDOM_BYTES`); if the kernel cannot
+supply them it takes the `_Xruntime_error` path (process terminate,
+as for every throw helper here) instead of returning a predictable
+value.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -2659,7 +2673,8 @@ short syscall result fails the request.
 `BCryptDestroyHash`, `BCryptGetProperty`, `BCryptGenRandom`
 — REAL for SHA-256, SHA-384, SHA-512, SHA-1, MD5, RNG, and for
 HMAC over each hash (`BCRYPT_ALG_HANDLE_HMAC_FLAG`, RFC 2104; the
-key is wiped on Finish/Destroy). Verified against RFC 4231 / RFC 2202
+key is wiped on Destroy, and already on Finish unless the object is
+`BCRYPT_HASH_REUSABLE_FLAG`). Verified against RFC 4231 / RFC 2202
 vectors. Unknown algorithms fail (`OpenAlgorithmProvider` →
 `STATUS_NOT_FOUND`; `CreateHash` on a non-hash provider →
 `STATUS_NOT_SUPPORTED`) instead of yielding a placeholder digest.

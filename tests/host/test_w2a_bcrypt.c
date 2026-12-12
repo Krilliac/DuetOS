@@ -169,6 +169,11 @@ static void test_finish_then_destroy_lifecycle(void)
     /* Finished, not freed: the slot cannot be handed to anyone else yet,
      * and the object refuses further use. */
     W2A_EXPECT(g_hash_slots[slot].in_use == 1);
+    /* One-shot object: the HMAC key is gone as soon as Finish returns. */
+    int key_wiped = 1;
+    for (unsigned int i = 0; i < sizeof(g_hash_slots[slot].opad_key); ++i)
+        key_wiped &= g_hash_slots[slot].opad_key[i] == 0;
+    W2A_EXPECT(key_wiped);
     W2A_EXPECT(BCryptHashData(h, out, 4, 0) == STATUS_INVALID_HANDLE);
     W2A_EXPECT(BCryptFinishHash(h, out, sizeof(out), 0) == STATUS_INVALID_HANDLE);
     W2A_EXPECT(BCryptDestroyHash(h) == STATUS_SUCCESS);
@@ -188,6 +193,14 @@ static void test_finish_then_destroy_lifecycle(void)
     W2A_EXPECT(h2 != h);
     W2A_EXPECT(BCryptDestroyHash(h) == STATUS_INVALID_HANDLE);
     W2A_EXPECT(BCryptHashData(h, out, 4, 0) == STATUS_INVALID_HANDLE);
+    /* Nor may it read the reused slot's properties. */
+    static const wchar_t16 kDigestLen[] = {'H', 'a', 's', 'h', 'D', 'i', 'g', 'e', 's',
+                                           't', 'L', 'e', 'n', 'g', 't', 'h', 0};
+    unsigned char prop[4] = {0};
+    ULONG got_len = 0;
+    W2A_EXPECT(BCryptGetProperty(h, kDigestLen, prop, sizeof(prop), &got_len, 0) != STATUS_SUCCESS);
+    W2A_EXPECT(BCryptGetProperty(h2, kDigestLen, prop, sizeof(prop), &got_len, 0) == STATUS_SUCCESS);
+    W2A_EXPECT(got_len == 4 && prop[0] == 32);
     W2A_EXPECT(g_hash_slots[slot].in_use == 1);
     W2A_EXPECT(g_hash_slots[slot].hmac == 1);
     W2A_EXPECT(BCryptHashData(h2, (unsigned char*)"Hi There", 8, 0) == STATUS_SUCCESS);

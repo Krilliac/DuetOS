@@ -76,12 +76,22 @@ static void dcom_guid_to_uuid(const Ole32Guid* g, RpcUuid* u)
         u->Data4[i] = g->Data4[i];
 }
 
+#ifndef DUETOS_OLE32_32_DCOM_HOST_TEST
+/* 16 bytes from the kernel CSPRNG (SYS_RANDOM_BYTES returns the count
+ * written); 1 only on a full fill. Host tests
+ * (DUETOS_OLE32_32_DCOM_HOST_TEST) supply their own definition. */
+static int dcom_random16(unsigned char b[16])
+{
+    return duet_syscall2(DCOM_SYS_RANDOM_BYTES, (unsigned)(unsigned long)b, 16u) == 16;
+}
+#endif
+
 /* Causality IDs come only from the kernel CSPRNG; there is no
  * tick-seeded fallback. Returns 0 when the kernel cannot fill them. */
 static int dcom_new_cid(RpcUuid* cid)
 {
     unsigned char b[16];
-    if (duet_syscall2(DCOM_SYS_RANDOM_BYTES, (unsigned)(unsigned long)b, 16u) != 16)
+    if (!dcom_random16(b))
         return 0;
     b[7] = (unsigned char)((b[7] & 0x0Fu) | 0x40u); /* RFC 4122 v4, little-endian Data3 */
     b[8] = (unsigned char)((b[8] & 0x3Fu) | 0x80u);

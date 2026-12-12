@@ -181,7 +181,20 @@ static unsigned long long sys_get_proc_address(unsigned long long, const char*)
     return 0ULL;
 }
 
+// SYS_RANDOM_BYTES stand-in (CoCreateGuid): a full fill, as the kernel
+// returns, so no real int 0x80 wrapper is compiled into the host binary.
+#define DUETOS_OLE32_RANDOM_HOST_TEST 1
+static long long ole_sys_random_bytes(void* buf, unsigned long long len)
+{
+    static unsigned char ctr = 0xA5u;
+    unsigned char* p = static_cast<unsigned char*>(buf);
+    for (unsigned long long i = 0; i < len; ++i)
+        p[i] = ctr++;
+    return static_cast<long long>(len);
+}
+
 #include "../../userland/libs/ole32/ole32.c"
+#undef DUETOS_OLE32_RANDOM_HOST_TEST
 #undef DUETOS_OLE32_HOST_TEST
 } // namespace host_ole32
 

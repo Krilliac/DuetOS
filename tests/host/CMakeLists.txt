@@ -5401,6 +5401,9 @@ if(NOT MSVC)
         uuid_rpcrt4_32
         uuid_ole32
         uuid_ole32_32
+        advapi32_crypthash
+        msvcp140_random_device
+        ole32_32_dcom_cid
     )
         add_executable(test_w2a_${_w2a} test_w2a_${_w2a}.c)
         target_compile_options(

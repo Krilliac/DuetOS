@@ -975,12 +975,38 @@ __declspec(dllexport) void msvcp_crt_delete(void* p)
     msvcp_free(p);
 }
 
+#ifndef DUETOS_MSVCP140_HOST_TEST
+/* SYS_RANDOM_BYTES (212): returns the byte count written from the kernel
+ * CSPRNG. Host tests (DUETOS_MSVCP140_HOST_TEST) supply their own. */
+static long long msvcp_random_bytes(void* buf, unsigned long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)212), "D"((long long)(unsigned long long)buf), "S"((long long)len)
+                     : "memory");
+    return rv;
+}
+
+/* std::random_device failure. MSVC's STL throws std::runtime_error via
+ * _Xruntime_error, which this DLL maps to msvcp_terminate (no C++ EH
+ * here); take the same path. */
+static NORETURN void msvcp_random_device_failed(void)
+{
+    msvcp_terminate();
+}
+#endif
+
+/* ?_Random_device@std@@YAIXZ -- std::random_device::operator(). Every
+ * value comes from the kernel CSPRNG; if it cannot supply 4 bytes the
+ * call fails like the STL's throw instead of returning a predictable
+ * value. */
 __declspec(dllexport) unsigned int msvcp_random_device(void)
 {
-    static unsigned long long s_rng = 0x9E3779B97F4A7C15ULL;
-    s_rng ^= msvcp_perf_counter();
-    s_rng = s_rng * 6364136223846793005ULL + 1442695040888963407ULL;
-    return (unsigned int)(s_rng >> 32);
+    unsigned char b[4];
+    if (msvcp_random_bytes(b, sizeof(b)) != (long long)sizeof(b))
+        msvcp_random_device_failed();
+    return (unsigned int)b[0] | ((unsigned int)b[1] << 8) | ((unsigned int)b[2] << 16) | ((unsigned int)b[3] << 24);
 }
 
 __declspec(dllexport) long long msvcp_return_one(void)

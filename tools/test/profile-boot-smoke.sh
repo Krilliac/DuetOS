@@ -415,11 +415,14 @@ case "${PROFILE}" in
         )
         ;;
     browser)
+        # Each PE passes only when its fetch returned HTTP data or failed
+        # with a network error code (no egress on CI); the "outcome=" tail
+        # names which, so a bare legacy "PASS" no longer satisfies it.
         scenario=(
             'pe spawn name="ring3-browser-pe"'
-            "[ring3-browser-pe] PASS"
+            "[ring3-browser-pe] PASS outcome="
             'pe spawn name="ring3-mini-browser"'
-            "[ring3-mini-browser] PASS"
+            "[ring3-mini-browser] PASS outcome="
         )
         ;;
     cancellation-smp)
