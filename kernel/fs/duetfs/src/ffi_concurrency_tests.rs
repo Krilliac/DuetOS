@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use crate::ffi::{
-    duetfs_create_path, duetfs_fsck, duetfs_lookup, duetfs_mkfs, duetfs_rename, duetfs_rename_noreplace, DuetFsDevice,
-    DuetFsFsckReport, DuetFsLookupResult,
+    duetfs_create_path, duetfs_fsck, duetfs_lookup, duetfs_mkfs, duetfs_rename, duetfs_rename_noreplace,
+    duetfs_truncate, duetfs_write_at, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{BLOCK_SIZE, NODE_KIND_FILE};
 
@@ -181,4 +181,75 @@ fn rename_noreplace_refuses_an_existing_target() {
         );
         assert_eq!(lookup(&desc, b).1.node_id, ida);
     }
+}
+
+#[test]
+fn refused_metadata_lock_fails_the_call_closed() {
+    const BLOCKS: u32 = 128;
+    const STATUS_INVALID: u32 = 1;
+    let dev = SharedDev {
+        blocks: Mutex::new(alloc::vec![[0u8; BLOCK_SIZE]; BLOCKS as usize]),
+    };
+    let desc = desc_for(&dev, BLOCKS);
+    let a = c"/a".to_bytes_with_nul();
+    assert_eq!(unsafe { duetfs_mkfs(&desc) }, STATUS_OK);
+
+    // The kernel refuses the lock to a caller inside a critical section; the
+    // call must fail without touching the volume, never run unlocked.
+    crate::meta_lock::set_refuse_for_test(true);
+    let mut id = 0u32;
+    let st = unsafe { duetfs_create_path(&desc, a.as_ptr(), a.len(), NODE_KIND_FILE, &mut id) };
+    crate::meta_lock::set_refuse_for_test(false);
+    assert_eq!(st, STATUS_INVALID);
+    assert_eq!(lookup(&desc, a).0, STATUS_NOT_FOUND);
+
+    // Normal calls proceed again.
+    assert_eq!(
+        unsafe { duetfs_create_path(&desc, a.as_ptr(), a.len(), NODE_KIND_FILE, &mut id) },
+        STATUS_OK
+    );
+}
+
+#[test]
+fn per_call_cap_bounds_work_not_file_size() {
+    // Largest image (128 MiB): room for files far past one 4 MiB transfer.
+    const BLOCKS: u32 = crate::format::MAX_TOTAL_BLOCKS;
+    const STATUS_INVALID: u32 = 1;
+    const MIB: u32 = 1024 * 1024;
+    let dev = SharedDev {
+        blocks: Mutex::new(alloc::vec![[0u8; BLOCK_SIZE]; BLOCKS as usize]),
+    };
+    let desc = desc_for(&dev, BLOCKS);
+    let f = c"/f".to_bytes_with_nul();
+    let mut id = 0u32;
+    assert_eq!(unsafe { duetfs_mkfs(&desc) }, STATUS_OK);
+    assert_eq!(
+        unsafe { duetfs_create_path(&desc, f.as_ptr(), f.len(), NODE_KIND_FILE, &mut id) },
+        STATUS_OK
+    );
+
+    // A 4 KiB write at 5 MiB: past the per-call cap as an offset, inside it
+    // as work. The file grows past 4 MiB.
+    let page = alloc::vec![0x5Au8; 4096];
+    let mut wrote = 0usize;
+    let st = unsafe { duetfs_write_at(&desc, id, 5 * MIB, page.as_ptr().cast(), page.len(), &mut wrote) };
+    assert_eq!(st, STATUS_OK, "4 KiB write at 5 MiB");
+    assert_eq!(wrote, 4096);
+    assert_eq!(lookup(&desc, f).1.size_bytes, 5 * MIB + 4096);
+
+    // One 5 MiB transfer exceeds the per-call work cap: refused whole.
+    let big = alloc::vec![0u8; 5 * MIB as usize];
+    let st = unsafe { duetfs_write_at(&desc, id, 0, big.as_ptr().cast(), big.len(), &mut wrote) };
+    assert_eq!(st, STATUS_INVALID, "single 5 MiB write");
+    assert_eq!(lookup(&desc, f).1.size_bytes, 5 * MIB + 4096);
+
+    // Truncate to 100 MiB works while the volume has room.
+    assert_eq!(unsafe { duetfs_truncate(&desc, id, 100 * MIB) }, STATUS_OK, "truncate to 100 MiB");
+    assert_eq!(lookup(&desc, f).1.size_bytes, 100 * MIB);
+
+    // An end offset past the u32 format limit is refused (no wrap).
+    let two = [1u8, 2u8];
+    let st = unsafe { duetfs_write_at(&desc, id, u32::MAX - 1, two.as_ptr().cast(), 2, &mut wrote) };
+    assert_eq!(st, STATUS_INVALID, "write ending past u32::MAX");
+    assert_eq!(lookup(&desc, f).1.size_bytes, 100 * MIB);
 }

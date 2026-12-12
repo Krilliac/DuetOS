@@ -57,13 +57,18 @@ const STATUS_SYMLINK_LOOP: u32 = 16;
 
 // Keep native lengths from expanding into unbounded slice validity or
 // work requirements. Path resolution has a matching 4-KiB scratch cap.
-// FFI_MAX_IO_BYTES bounds a single read/write transfer (and the file
-// offset a write may reach) at 4 MiB — deliberately NOT the 128 MiB
-// MAX_TOTAL_BLOCKS image span, so one hostile call cannot pin a huge
-// slice or drive work proportional to the whole volume. Mirrored by
-// kMaxIoBytes = 1024 * kBlockSize in include/duetfs.h.
+// FFI_MAX_IO_BYTES bounds the bytes ONE read/write call moves at 4 MiB —
+// deliberately NOT the 128 MiB MAX_TOTAL_BLOCKS image span — so one hostile
+// call cannot pin a huge slice. Mirrored by kMaxIoBytes = 1024 * kBlockSize
+// in include/duetfs.h. It is a per-call work cap, not a file-size cap: a
+// file ends at the format limit FFI_MAX_FILE_BYTES (the u32
+// Node::size_bytes; kMaxFileBytes in duetfs.h), the same for a write's end
+// offset and a truncate's size (a u32 parameter, so always within it).
+// Before 2026-12-12 a write could not END past 4 MiB, so no DuetFS file
+// written through the FFI could exceed 4 MiB.
 const FFI_PATH_CSTRING_MAX: usize = 4096 + 1;
 const FFI_MAX_IO_BYTES: usize = (CRC_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE;
+const FFI_MAX_FILE_BYTES: usize = u32::MAX as usize;
 const _: () = assert!(FFI_MAX_IO_BYTES == 4 * 1024 * 1024);
 const _: () = assert!(FFI_MAX_IO_BYTES <= (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE);
 
@@ -236,8 +241,9 @@ unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
         },
         read_only: d.read_only != 0,
     };
+    // A refused lock (caller in a critical section) fails the call closed.
     Some(FfiDev {
-        _meta: MetaLockGuard::acquire(),
+        _meta: MetaLockGuard::acquire()?,
         dev,
     })
 }
@@ -553,7 +559,7 @@ pub unsafe extern "C" fn duetfs_write_at(
     let Some(write_end) = (offset as usize).checked_add(src_max) else {
         return STATUS_INVALID;
     };
-    if (src.is_null() && src_max != 0) || src_max > FFI_MAX_IO_BYTES || write_end > FFI_MAX_IO_BYTES {
+    if (src.is_null() && src_max != 0) || src_max > FFI_MAX_IO_BYTES || write_end > FFI_MAX_FILE_BYTES {
         return STATUS_INVALID;
     }
     if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_written, 1)])

@@ -248,12 +248,64 @@ side reads `src/ffi.rs`.
 | `duetfs_create_symlink(dev, path, path_max, target, target_max, out_node_id)` | Create a symlink; target stored inline. |
 | `duetfs_readlink(dev, node_id, dst, dst_max, out_copied)` | Read a symlink's target. |
 | `duetfs_link(dev, existing, existing_max, new, new_max)` | Create a hard link (increments target's link_count). |
+| `duetfs_rename(dev, old, old_max, new, new_max)` | POSIX `rename`: move a name, replacing an existing target under the POSIX type rules. The kernel calls it through `DuetFsRenameTracked`, which retires a replaced node's generation. |
+| `duetfs_rename_noreplace(dev, old, old_max, new, new_max)` | Linux `RENAME_NOREPLACE`: as `duetfs_rename`, but any existing target (even `old` itself) fails with `kStatusNameExists` and nothing changes. Check and move are one call. |
 
 All ops take a `Device` descriptor with `cookie` + `read` + `write`
 callbacks. The crate constructs an internal `Fs` from the
 descriptor on each call, performs the op, and lets the `Fs` drop —
 no state retained across calls. Bitmap mutations auto-flush, so a
 successful return leaves the device consistent.
+
+**Metadata lock.** Every call that takes a `Device` holds one global
+DuetFS metadata lock for the whole call (`src/meta_lock.rs`, backed by a
+sleeping `sched::Mutex` in `kernel/fs/duetfs_block_dev.cpp`). Because each
+call opens its own `Fs` and scans the node table and bitmap privately, two
+unlocked creates used to pick the same free inode and publish over each
+other; only single 4 KiB transfers were serialized. With the lock, each
+call (open, allocate, directory update, journal commit) is atomic with
+respect to every other. Lock order: metadata lock, then the block-I/O
+bounce-buffer mutex. Calls may sleep. Two cases take no lock: early
+boot with no scheduler task (single-threaded) and a nested call by the
+lock's owner. A call from inside a critical section, which cannot sleep
+on the mutex, is **refused**: the lock reports `kMetaLockRefused`, the
+FFI call fails with `kStatusInvalid` without touching the volume, and a
+once-WARN (`FFI call inside a critical section refused`) names the
+caller bug. It never runs unlocked. A 2026-12-12 scan of all 181 kernel
+call sites found none under a spin lock or IRQ-off section. Host proof:
+`ffi_concurrency_tests.rs` (four threads creating files on one shared
+device; every inode is distinct and fsck is clean; a refused lock fails
+the call) and `tests/host/test_w2j_duetfs_meta_lock.cpp`.
+
+**Size limits.** Two different limits:
+
+- **Per-call work cap:** `kMaxIoBytes` / `FFI_MAX_IO_BYTES` (4 MiB) bounds
+  the bytes one read or write call moves, so one hostile call cannot pin a
+  huge slice.
+- **File-size ceiling:** the format limit. The on-disk `Node::size_bytes` is
+  `u32`, so a file ends at `kMaxFileBytes` (4 GiB - 1; `FFI_MAX_FILE_BYTES`
+  in `ffi.rs`). A write's end offset (overflow-checked) and a truncate's
+  size share it; in practice free space binds first (images are at most
+  128 MiB).
+
+`tools/test/test-rust-ingress-hardening-contract.py` pins both checks.
+Until 2026-12-12 the FFI refused any write *ending* past 4 MiB, so no file
+written through it could pass 4 MiB (truncate could still grow one).
+GAP marker on `duetfs_write_at`: files past 4 GiB - 1 need a node format
+with u64 sizes and u64 FFI offsets. Callers hold u64 positions and must
+range-check before narrowing. Linux: a write starting at 4 GiB - 1 or past
+it is `EFBIG`, one crossing it is shortened to end there
+(`LinuxRegularWriteClamp`); truncate past it is `EFBIG` and a negative
+length `EINVAL`; a size the file cannot hold is `EFBIG` (extent table full)
+or `ENOSPC` (volume full); reads past 4 GiB return end-of-file. The Win32
+router fails the call.
+`tools/test/test-w2j-duetfs-offset-width-contract.py` fails if any
+`static_cast<u32>` of an offset or size reaches these calls unguarded.
+
+**Linux `renameat2`.** `RENAME_NOREPLACE` goes through
+`duetfs_rename_noreplace` (atomic under the metadata lock).
+`RENAME_EXCHANGE` returns `ENOENT` if either name is missing, otherwise
+`EINVAL`, a GAP: DuetFS has no atomic two-name swap yet.
 
 ## VFS routing
 
@@ -344,8 +396,6 @@ support and automatic reclamation when shrinking `<= 8` extents).
 
 Remaining work tracked in [`Roadmap.md`](../reference/Roadmap.md):
 
-- Multi-block directories (raise the 1024-child cap).
-- Separate dirent table (decouples hard-link names from the inode's `name`; supports `new_path` ≠ target's name).
 - B-tree directory index (when first directory grows past ~1000 entries).
 - **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed).
 - Re-enable on-disk auto-mount under an emulator (`duetfs.cpp:213` GAP).

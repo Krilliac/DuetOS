@@ -43,6 +43,7 @@ namespace
 constexpr u64 kRenameNoreplace = 0x1;
 constexpr u64 kRenameExchange = 0x2;
 constexpr u64 kRenameWhiteout = 0x4;
+constexpr i64 kRenameEBUSY = -16; // EBUSY; syscall_internal.h has no shared constant
 
 // Subsystem isolation gate. Every Linux-ABI FS-mutation handler in this
 // TU calls this first; on miss it records the denial and returns -EACCES.
@@ -211,9 +212,25 @@ i64 LinuxTruncateLengthError(u64 length)
 {
     if (static_cast<i64>(length) < 0)
         return kEINVAL;
+    static_assert(fs::duetfs::kMaxFileBytes == 0xFFFFFFFFu, "DuetFS file ceiling must match the fd size mirror");
     if (length > 0xFFFFFFFFull)
         return kEFBIG;
     return 0;
+}
+
+// errno for a failed duetfs_truncate (length already within kMaxFileBytes,
+// the u32 on-disk size, by LinuxTruncateLengthError). A file that cannot
+// grow further (per-file extent table full) is EFBIG, as Linux reports a
+// size the filesystem cannot hold; a full volume is ENOSPC; else EIO.
+i64 DuetFsTruncateErrno(u32 st)
+{
+    if (st == fs::duetfs::kStatusNoSpaceExtents)
+        return kEFBIG;
+    if (st == fs::duetfs::kStatusNoSpaceData)
+        return kENOSPC;
+    if (st == fs::duetfs::kStatusReadOnly)
+        return kEROFS;
+    return kEIO;
 }
 
 // Helper for ftruncate on memfd fds (state 14) so DoFtruncate's regular-file
@@ -497,8 +514,18 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             break;
         case fs::RamVolRenameStatus::Exists:
             return kEEXIST;
-        case fs::RamVolRenameStatus::Refused:
+        case fs::RamVolRenameStatus::Invalid:
             return kEINVAL;
+        case fs::RamVolRenameStatus::NotEmpty:
+            return kENOTEMPTY;
+        case fs::RamVolRenameStatus::IsDir:
+            return kEISDIR;
+        case fs::RamVolRenameStatus::NotDir:
+            return kENOTDIR;
+        case fs::RamVolRenameStatus::Busy:
+            return kRenameEBUSY; // Linux: renaming a mount point
+        case fs::RamVolRenameStatus::Sealed:
+            return kEPERM; // Linux: renaming an immutable inode
         case fs::RamVolRenameStatus::NotFound:
         default:
             return kENOENT;
@@ -532,10 +559,6 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             return kEACCES;
         if (::duetos::security::PersistenceCheck(new_duet_sub, "rename-dst"))
             return kEACCES;
-        // GAP: DuetFS has no atomic two-name swap -- RENAME_EXCHANGE is EINVAL
-        // (as Linux on a filesystem without it) until ops.rs grows one.
-        if ((flags & kRenameExchange) != 0)
-            return kEINVAL;
         const auto dev = fs::duetfs::DeviceForMountHandle(old_duet_h);
         if (dev.read == nullptr)
             return kEIO;
@@ -543,6 +566,18 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         const u8* new_path = reinterpret_cast<const u8*>(new_duet_sub);
         const usize old_max = static_cast<usize>(MutPathLen(old_duet_sub) + 1);
         const usize new_max = static_cast<usize>(MutPathLen(new_duet_sub) + 1);
+        if ((flags & kRenameExchange) != 0)
+        {
+            // Linux resolves both names before asking the filesystem: a
+            // missing one is ENOENT.
+            fs::duetfs::LookupResult probe{};
+            if (fs::duetfs::duetfs_lookup(&dev, old_path, old_max, &probe) != fs::duetfs::kStatusOk ||
+                fs::duetfs::duetfs_lookup(&dev, new_path, new_max, &probe) != fs::duetfs::kStatusOk)
+                return kENOENT;
+            // GAP: DuetFS has no atomic two-name swap -- RENAME_EXCHANGE is
+            // EINVAL (as Linux on a filesystem without it) until ops.rs grows one.
+            return kEINVAL;
+        }
         // NOREPLACE checks and moves in one FFI call (one metadata-lock
         // hold). It replaces nothing, so no node needs the tracked retire.
         const u32 st = (flags & kRenameNoreplace) != 0
@@ -577,15 +612,22 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         return kEACCES;
     if (::duetos::security::PersistenceCheck(new_leaf, "rename-dst"))
         return kEACCES;
-    // GAP: FAT32 has no atomic two-name swap -- RENAME_EXCHANGE is EINVAL.
     if ((flags & kRenameExchange) != 0)
+    {
+        // Both names must exist (Linux resolves them first): else ENOENT.
+        fs::fat32::DirEntry probe{};
+        if (!fs::fat32::Fat32LookupPath(old_v, old_leaf, &probe) ||
+            !fs::fat32::Fat32LookupPath(old_v, new_leaf, &probe))
+            return kENOENT;
+        // GAP: FAT32 has no atomic two-name swap -- RENAME_EXCHANGE is EINVAL.
         return kEINVAL;
+    }
     if ((flags & kRenameNoreplace) != 0)
     {
         // The pre-check reports any existing target (directories included);
         // the guarded rename's veto closes the window after it for regular
-        // files, and a directory created there makes the rename fail anyway
-        // (the overwrite rename never replaces a directory).
+        // files. A directory created there makes the overwrite rename fail
+        // (it never replaces a directory); that failure is classified below.
         fs::fat32::DirEntry probe{};
         if (fs::fat32::Fat32LookupPath(old_v, new_leaf, &probe))
             return kEEXIST;
@@ -597,7 +639,16 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         if (gst == fs::fat32::Fat32GuardedStatus::Vetoed)
             return kEEXIST;
         if (gst != fs::fat32::Fat32GuardedStatus::Ok)
+        {
+            // Nothing was renamed; classify the errno only. A target that
+            // exists now appeared after the pre-check: EEXIST, as NOREPLACE
+            // promises, not a generic I/O error.
+            if (fs::fat32::Fat32LookupPath(old_v, new_leaf, &probe))
+                return kEEXIST;
+            if (!fs::fat32::Fat32LookupPath(old_v, old_leaf, &probe))
+                return kENOENT;
             return kEIO;
+        }
     }
     else if (!fs::fat32::Fat32RenameAtPathOverwrite(old_v, old_leaf, new_leaf))
     {
@@ -723,8 +774,9 @@ i64 DoTruncate(u64 user_path, u64 length)
             return kENOENT;
         if (probe.kind != fs::duetfs::kKindFile)
             return kEISDIR;
-        if (fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length)) != fs::duetfs::kStatusOk)
-            return kEIO;
+        const u32 tst = fs::duetfs::duetfs_truncate(&dev, probe.node_id, static_cast<u32>(length));
+        if (tst != fs::duetfs::kStatusOk)
+            return DuetFsTruncateErrno(tst);
         fs::PageCacheNoteBackingTruncate(
             fs::BackingIdentityOf(core::Process::kLinuxFdBackingDuetFs, duet_handle, probe.node_id,
                                   fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id)),
@@ -819,14 +871,16 @@ i64 DoFtruncate(u64 fd, u64 length)
     {
         const auto dev = fs::duetfs::DeviceForMountHandle(acquired.snapshot.vfs_volume);
         // A retired node id may belong to another file now: never touch it.
-        if (dev.read == nullptr ||
-            fs::duetfs::DuetFsNodeGeneration(fresh.vfs_volume, fresh.first_cluster) != fresh.vfs_generation ||
-            fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster, static_cast<u32>(length)) !=
-                fs::duetfs::kStatusOk)
+        const bool live = dev.read != nullptr && fs::duetfs::DuetFsNodeGeneration(
+                                                     fresh.vfs_volume, fresh.first_cluster) == fresh.vfs_generation;
+        const u32 tst =
+            live ? fs::duetfs::duetfs_truncate(&dev, acquired.snapshot.first_cluster, static_cast<u32>(length))
+                 : fs::duetfs::kStatusIo;
+        if (tst != fs::duetfs::kStatusOk)
         {
             core::LinuxFdIoGuardExit(&guard);
             core::LinuxFdAcquiredRelease(&acquired);
-            return kEIO;
+            return DuetFsTruncateErrno(tst);
         }
     }
     else if (acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)

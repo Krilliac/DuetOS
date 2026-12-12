@@ -204,8 +204,12 @@ class RustIngressHardeningContract(unittest.TestCase):
         read_file = function_body(self.ffi, "duetfs_read_file")
         self.assertIn("min(dst_max, FFI_MAX_IO_BYTES)", read_file)
         write_at = function_body(self.ffi, "duetfs_write_at")
-        for marker in ("checked_add(src_max)", "src_max > FFI_MAX_IO_BYTES", "write_end > FFI_MAX_IO_BYTES"):
+        # Per-call work cap on the bytes moved, plus an overflow-checked end
+        # offset bounded by the u32 on-disk file size (a file-size cap of
+        # 4 MiB would be a functional limit, not a work cap).
+        for marker in ("checked_add(src_max)", "src_max > FFI_MAX_IO_BYTES", "write_end > FFI_MAX_FILE_BYTES"):
             self.assertIn(marker, write_at)
+        self.assertIn("const FFI_MAX_FILE_BYTES: usize = u32::MAX as usize;", self.ffi)
         readdir = function_body(self.ffi, "duetfs_readdir")
         self.assertIn("core::cmp::min(out_max, BLOCK_SIZE / size_of::<u32>())", readdir)
         self.assertIn("ffi_range(out, bounded_out_max)", readdir)

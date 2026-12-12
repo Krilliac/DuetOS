@@ -127,7 +127,7 @@ syscall table:
 
 | Family | Source | What it covers |
 |--------|--------|----------------|
-| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. A watch is resolved like the caller's `open()` (namespace root, cwd, symlinks; `IN_DONT_FOLLOW` honoured) and keyed on the backend volume plus backend path, so a jailed process never sees events from outside its jail and a watch on one volume never sees another volume's events. A missing path is `-ENOENT`. GAP: Linux `unlink`/`mkdir`/`rmdir`/`rename` (`syscall_fs_mut.cpp`) still publish without a volume, so those events match on path alone. |
+| inotify | [`inotify.cpp`](../../kernel/subsystems/linux/inotify.cpp) | `inotify_init1` / `add_watch` / `rm_watch` filesystem-event watches. A watch is resolved like the caller's `open()` (namespace root, cwd, symlinks; `IN_DONT_FOLLOW` honoured) and keyed on the backend volume plus backend path, so a jailed process never sees events from outside its jail and a watch on one volume never sees another volume's events. A missing path is `-ENOENT`. Every Linux and Win32 FS-mutation publisher (including `syscall_fs_mut.cpp` unlink / mkdir / rmdir / rename / symlink) sends its volume with the event, and FAT32 event paths carry their leading `/` like the watch keys. |
 | fanotify | [`fanotify.cpp`](../../kernel/subsystems/linux/fanotify.cpp) | `fanotify_init` / `fanotify_mark` access-notification surface. |
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |
@@ -208,6 +208,21 @@ Static-linked simple Linux binaries run today — the per-boot
 binaries (`glibc` that scans `AT_SYSINFO_EHDR` for vDSO exports)
 still need the dynamic-loader path and the promoted ELF-`.so` vDSO;
 that is its own slice (see the vDSO GAP above).
+
+## File Mutation Semantics
+
+`kernel/subsystems/linux/syscall_fs_mut.cpp` (plus the write path in
+`syscall_io.cpp`):
+
+| Call | Behaviour |
+|------|-----------|
+| `renameat2` flags | Checked before either path is read. Unknown bits, `RENAME_EXCHANGE` combined with `RENAME_NOREPLACE` or `RENAME_WHITEOUT`, and `RENAME_WHITEOUT` itself (no backend has overlay whiteouts) are `-EINVAL`. A flag a backend cannot honour fails; it never falls back to the replacing rename. |
+| `renameat2` RamVol (`/tmp`, `/run`) | `RENAME_NOREPLACE` and `RENAME_EXCHANGE` are both native and atomic (`RamVolRenameEx`, one hold of the RamVol lock). An exchange publishes a move each way. Each refusal has Linux's errno (`RamVolRenameStatus`): missing source, destination parent or exchange target `-ENOENT`; directory over a non-empty directory `-ENOTEMPTY`; file over directory `-EISDIR`; directory over file `-ENOTDIR`; directory into its own subtree (or exchanged with its descendant) `-EINVAL`; a sealed node `-EPERM`; the RamVol root `-EBUSY`. |
+| `renameat2` DuetFS | `RENAME_NOREPLACE` is atomic (`duetfs_rename_noreplace`, one call under the DuetFS metadata lock). `RENAME_EXCHANGE`: `-ENOENT` if either name is missing, else GAP `-EINVAL` (no atomic swap in DuetFS yet). |
+| `renameat2` FAT32 | `RENAME_NOREPLACE`: an existence pre-check, then the guarded rename (`Fat32RenameAtPathOverwriteIf`) vetoes any regular file that appeared at the target after it, inside the volume-guard hold; a directory that appeared there makes the rename fail, reported as `-EEXIST`. `RENAME_EXCHANGE`: `-ENOENT` if either name is missing, else GAP `-EINVAL`. |
+| `truncate` / `ftruncate` | A negative length is `-EINVAL`; a length above 4 GiB - 1 is `-EFBIG` (the fd size mirror and the FAT32 / DuetFS size fields are u32). Before this check, `truncate(path, 4 GiB)` reached the backends as `truncate(path, 0)`. A DuetFS size the file cannot hold is `-EFBIG` (extent table full) or `-ENOSPC` (volume full). memfd keeps its own sizing. |
+| `write` / `pwrite64` | Linux limit semantics against the 4 GiB - 1 file ceiling (DuetFS included): a write starting at or past it is `-EFBIG`; one crossing it is shortened to end there (checked without wrapping for offsets past 4 GiB). A DuetFS write the volume cannot hold is `-EFBIG` (extent table full) or `-ENOSPC`. Reads past a DuetFS file's u32 range return 0 (end of file). |
+| `exit` / `exit_group` | `exit` ends only the calling thread; `exit_group` ends the whole process through the native process-wide kill (`sched::SchedKillByProcess`). The group exit status is write-once: the first group termination fixes it. |
 
 ## Known Limits / GAPs / STUBs
 

@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
+#include "fs/page_cache_identity.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -979,18 +980,24 @@ bool RamVolTruncate(const char* path, u64 new_size)
 
 bool RamVolUnlink(const char* path)
 {
-    sync::SpinLockRecursiveGuard g(g_ram_lock);
-    RamNode* f = RamWalk(path, false, nullptr, nullptr);
-    if (f == nullptr || (f->kind != RamKind::File && f->kind != RamKind::Symlink) || f->sealed)
     {
-        return false;
+        sync::SpinLockRecursiveGuard g(g_ram_lock);
+        RamNode* f = RamWalk(path, false, nullptr, nullptr);
+        if (f == nullptr || (f->kind != RamKind::File && f->kind != RamKind::Symlink) || f->sealed)
+        {
+            return false;
+        }
+        RamFreeFrames(f);
+        if (f->parent != nullptr)
+        {
+            RamUnlinkChild(f->parent, f);
+        }
+        mm::KFree(f);
     }
-    RamFreeFrames(f);
-    if (f->parent != nullptr)
-    {
-        RamUnlinkChild(f->parent, f);
-    }
-    mm::KFree(f);
+    // After the spinlock (the page cache sleeps on its mutex): the page
+    // cache keys RamVol files by path, so the name must stop matching the
+    // dead file before anything is created under it again.
+    PageCacheNoteRamVolGone(path, /*subtree=*/false);
     return true;
 }
 
@@ -1030,15 +1037,19 @@ bool RamIsAncestorOf(const RamNode* maybe_ancestor, const RamNode* node)
 // relink and cannot fail half-way.
 RamVolRenameStatus RamExchangeLocked(RamNode* a, RamNode* b)
 {
-    if (b == g_ram_root || b->sealed)
+    if (b == g_ram_root)
     {
-        return RamVolRenameStatus::Refused;
+        return RamVolRenameStatus::Busy;
+    }
+    if (b->sealed)
+    {
+        return RamVolRenameStatus::Sealed;
     }
     // Swapping a directory with something inside its own subtree would
     // detach both from the tree (Linux: EINVAL).
     if (RamIsAncestorOf(a, b) || RamIsAncestorOf(b, a))
     {
-        return RamVolRenameStatus::Refused;
+        return RamVolRenameStatus::Invalid;
     }
     RamNode* const a_parent = a->parent;
     RamNode* const b_parent = b->parent;
@@ -1064,21 +1075,53 @@ bool RamVolRename(const char* src_path, const char* dst_path)
     return RamVolRenameEx(src_path, dst_path, RamVolRenameMode::Replace) == RamVolRenameStatus::Ok;
 }
 
+namespace
+{
+RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_path, RamVolRenameMode mode);
+} // namespace
+
 RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, RamVolRenameMode mode)
 {
     if (src_path == nullptr || dst_path == nullptr)
     {
         return RamVolRenameStatus::NotFound;
     }
-    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamVolRenameStatus st = RamVolRenameStatus::NotFound;
+    {
+        sync::SpinLockRecursiveGuard g(g_ram_lock);
+        st = RamVolRenameExLocked(src_path, dst_path, mode);
+    }
+    if (st == RamVolRenameStatus::Ok)
+    {
+        // Path-keyed page cache: both names now denote other objects (the
+        // source moved away; the destination was replaced or exchanged).
+        // A mapping of either keeps its pages but never writes them back
+        // to the wrong file. Directories take their cached subtree along.
+        PageCacheNoteRamVolGone(src_path, /*subtree=*/false);
+        PageCacheNoteRamVolGone(src_path, /*subtree=*/true);
+        PageCacheNoteRamVolGone(dst_path, /*subtree=*/false);
+        PageCacheNoteRamVolGone(dst_path, /*subtree=*/true);
+    }
+    return st;
+}
+
+namespace
+{
+// RamVolRenameEx body; g_ram_lock held by the caller.
+RamVolRenameStatus RamVolRenameExLocked(const char* src_path, const char* dst_path, RamVolRenameMode mode)
+{
     RamNode* src = RamWalk(src_path, false, nullptr, nullptr);
     if (src == nullptr)
     {
         return RamVolRenameStatus::NotFound;
     }
-    if (src == g_ram_root || src->sealed)
+    if (src == g_ram_root)
     {
-        return RamVolRenameStatus::Refused;
+        return RamVolRenameStatus::Busy;
+    }
+    if (src->sealed)
+    {
+        return RamVolRenameStatus::Sealed;
     }
     RamNode* dst_existing = RamWalk(dst_path, false, nullptr, nullptr);
     if (mode == RamVolRenameMode::NoReplace && dst_existing != nullptr)
@@ -1110,24 +1153,32 @@ RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, Ra
     }
     if (src->kind == RamKind::Dir && RamIsAncestorOf(src, dst_parent))
     {
-        return RamVolRenameStatus::Refused; // cannot move directory into its own subtree
+        return RamVolRenameStatus::Invalid; // cannot move directory into its own subtree
     }
     if (dst_existing != nullptr)
     {
-        if (dst_existing == g_ram_root || dst_existing->sealed)
+        if (dst_existing == g_ram_root)
         {
-            return RamVolRenameStatus::Refused;
+            return RamVolRenameStatus::Busy;
+        }
+        if (dst_existing->sealed)
+        {
+            return RamVolRenameStatus::Sealed;
         }
         if (src->kind == RamKind::Dir)
         {
-            if (dst_existing->kind != RamKind::Dir || dst_existing->child != nullptr)
+            if (dst_existing->kind != RamKind::Dir)
             {
-                return RamVolRenameStatus::Refused;
+                return RamVolRenameStatus::NotDir;
+            }
+            if (dst_existing->child != nullptr)
+            {
+                return RamVolRenameStatus::NotEmpty;
             }
         }
         else if (dst_existing->kind == RamKind::Dir)
         {
-            return RamVolRenameStatus::Refused;
+            return RamVolRenameStatus::IsDir;
         }
         RamFreeFrames(dst_existing);
         if (dst_existing->parent != nullptr)
@@ -1146,6 +1197,7 @@ RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, Ra
     dst_parent->child = src;
     return RamVolRenameStatus::Ok;
 }
+} // namespace
 
 bool RamVolSymlink(const char* path, const char* target)
 {

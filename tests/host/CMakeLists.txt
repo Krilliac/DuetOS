@@ -5600,7 +5600,7 @@ host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut
 host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" w2j_rename_flags_error)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" w2j_rename_canonical)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
-host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteFits" w2j_regular_write_fits)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteClamp" w2j_regular_write_clamp)
 
 # w2n (E-B14/B15/B26/B27/B28): the DX/DirectSound userland DLLs compiled
 # verbatim into C host tests that check caller-struct sizes and offsets
@@ -5745,3 +5745,17 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
 target_link_libraries(test_dp23_service_readiness PRIVATE Threads::Threads)
+# w2h (review B1 of 3c8c4006): a deleted / renamed-over RamVol file's
+# path-keyed page-cache object is never revived for, or written back into,
+# a new file under the same name. Real tmpfs.cpp + page_cache.cpp verbatim.
+add_host_test(ramvol_page_cache_gone_w2h)
+target_compile_definitions(test_ramvol_page_cache_gone_w2h PRIVATE DUETOS_HOST_TEST=1)
+# w2j: the kernel half of the DuetFS metadata lock refuses (fail closed)
+# inside a critical section instead of letting the FFI call run unlocked.
+add_host_test(w2j_duetfs_meta_lock)
+target_compile_definitions(test_w2j_duetfs_meta_lock PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" u32 duetos_duetfs_meta_lock" w2j_meta_lock)
+host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" void duetos_duetfs_meta_unlock" w2j_meta_unlock)
+# w2j review follow-up: DuetFS truncate errnos and ftruncate in w2j_rename_fswatch.
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" w2j_duetfs_truncate_errno)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" w2j_do_ftruncate)

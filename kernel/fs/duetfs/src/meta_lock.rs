@@ -15,9 +15,12 @@
 //
 // Kernel builds call two C symbols the kernel defines
 // (kernel/fs/duetfs_block_dev.cpp, backed by a sleeping `sched::Mutex`):
-//   u32  duetos_duetfs_meta_lock()          -> 1 if this call took the
-//        mutex, 0 if it did not need to (same task already holds it, or
-//        no scheduler task exists yet in early boot);
+//   u32  duetos_duetfs_meta_lock()          -> LOCK_TAKEN if this call took
+//        the mutex, LOCK_NOT_NEEDED if it did not need to (same task
+//        already holds it, or no scheduler task exists yet in early boot),
+//        LOCK_REFUSED if the caller is inside a critical section, where the
+//        mutex cannot be slept on: the FFI call then fails (make_dev
+//        returns None -> STATUS_INVALID) instead of running unlocked;
 //   void duetos_duetfs_meta_unlock(u32 taken) releases only when taken.
 // Hosted tests (`cfg(test)`) use an equivalent re-entrant std lock so the
 // concurrency test exercises the same guard placement.
@@ -31,14 +34,26 @@ extern "C" {
     fn duetos_duetfs_meta_unlock(taken: u32);
 }
 
+// Return values of duetos_duetfs_meta_lock (mirrored in duetfs_block_dev.cpp).
+const LOCK_NOT_NEEDED: u32 = 0;
+const LOCK_TAKEN: u32 = 1;
+const LOCK_REFUSED: u32 = 2;
+
 /// RAII hold of the DuetFS metadata lock for one FFI call.
 pub(crate) struct MetaLockGuard {
     taken: u32,
 }
 
 impl MetaLockGuard {
-    pub(crate) fn acquire() -> Self {
-        Self { taken: lock_impl() }
+    /// `None` when the lock was refused: the FFI call must fail closed.
+    pub(crate) fn acquire() -> Option<Self> {
+        match lock_impl() {
+            LOCK_TAKEN => Some(Self { taken: LOCK_TAKEN }),
+            LOCK_NOT_NEEDED => Some(Self { taken: LOCK_NOT_NEEDED }),
+            // LOCK_REFUSED, and any value this crate does not know.
+            LOCK_REFUSED => None,
+            _ => None,
+        }
     }
 }
 
@@ -65,30 +80,45 @@ fn unlock_impl(taken: u32) {
 
 #[cfg(test)]
 mod host {
+    use std::cell::Cell;
     use std::sync::{Condvar, Mutex};
     use std::thread::ThreadId;
 
     pub(super) static OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
     pub(super) static FREED: Condvar = Condvar::new();
+    std::thread_local! {
+        // Test hook: this thread's next lock attempts are refused, as the
+        // kernel refuses a caller inside a critical section.
+        pub(super) static REFUSE: Cell<bool> = const { Cell::new(false) };
+    }
+}
+
+/// Hosted tests only: make this thread's lock attempts report LOCK_REFUSED.
+#[cfg(test)]
+pub(crate) fn set_refuse_for_test(refuse: bool) {
+    host::REFUSE.with(|r| r.set(refuse));
 }
 
 #[cfg(test)]
 fn lock_impl() -> u32 {
+    if host::REFUSE.with(|r| r.get()) {
+        return LOCK_REFUSED;
+    }
     let me = std::thread::current().id();
     let mut owner = host::OWNER.lock().unwrap_or_else(|e| e.into_inner());
     if *owner == Some(me) {
-        return 0;
+        return LOCK_NOT_NEEDED;
     }
     while owner.is_some() {
         owner = host::FREED.wait(owner).unwrap_or_else(|e| e.into_inner());
     }
     *owner = Some(me);
-    1
+    LOCK_TAKEN
 }
 
 #[cfg(test)]
 fn unlock_impl(taken: u32) {
-    if taken == 0 {
+    if taken != LOCK_TAKEN {
         return;
     }
     let mut owner = host::OWNER.lock().unwrap_or_else(|e| e.into_inner());

@@ -214,36 +214,43 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
 constinit sched::Mutex g_meta_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
 
+// duetos_duetfs_meta_lock results; mirrored as LOCK_* in src/meta_lock.rs.
+constexpr u32 kMetaLockNotNeeded = 0;
+constexpr u32 kMetaLockTaken = 1;
+constexpr u32 kMetaLockRefused = 2;
+
 } // namespace
 
-// Returns 1 when this call took g_meta_mutex (the caller passes it back to
-// duetos_duetfs_meta_unlock), 0 when no lock was taken: no scheduler task
-// yet (single-threaded early boot), the calling task already owns it (a
-// nested call), or the caller is inside a critical section where sleeping
-// is forbidden (warned once; such a caller is a bug to fix at its site).
+// kMetaLockTaken when this call took g_meta_mutex (the caller passes it back
+// to duetos_duetfs_meta_unlock). kMetaLockNotNeeded when no scheduler task
+// exists yet (single-threaded early boot) or the calling task already owns
+// it (a nested call). kMetaLockRefused inside a critical section, where the
+// mutex cannot be slept on: the Rust side then FAILS the FFI call (fail
+// closed) rather than run it unlocked and race another task's allocation.
+// Such a caller is a bug to fix at its site; the WARN names it once.
 extern "C" u32 duetos_duetfs_meta_lock()
 {
     sched::Task* me = sched::CurrentTask();
     if (me == nullptr)
     {
-        return 0;
+        return kMetaLockNotNeeded;
     }
     if (__atomic_load_n(&g_meta_mutex.owner, __ATOMIC_ACQUIRE) == me)
     {
-        return 0;
+        return kMetaLockNotNeeded;
     }
     if (cpu::CriticalNesting() != 0)
     {
-        KLOG_ONCE_WARN("duetfs", "FFI call inside a critical section; metadata lock skipped");
-        return 0;
+        KLOG_ONCE_WARN("duetfs", "FFI call inside a critical section refused (metadata lock cannot sleep)");
+        return kMetaLockRefused;
     }
     sched::MutexLock(&g_meta_mutex);
-    return 1;
+    return kMetaLockTaken;
 }
 
 extern "C" void duetos_duetfs_meta_unlock(u32 taken)
 {
-    if (taken != 0)
+    if (taken == kMetaLockTaken)
     {
         sched::MutexUnlock(&g_meta_mutex);
     }

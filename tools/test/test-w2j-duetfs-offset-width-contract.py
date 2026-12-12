@@ -8,9 +8,10 @@ WHY
     write at offset 0 that reports success, pread at 4 GiB into a read of the
     file prefix, and truncate(path, 4 GiB) into truncate(path, 0) (deep-pass
     B1). Every such cast must be dominated, earlier in the same function, by
-    a guard on that same expression: `EXPR > 0xFFFFFFFF...` or one of the
-    Linux range gates that bound it (LinuxRegularWriteFits for writes,
-    LinuxTruncateLengthError for truncate).
+    a guard on that same expression: `EXPR > 0xFFFFFFFF...`,
+    `EXPR > ...kMaxFileBytes`, or one of the Linux range gates that bound it
+    (LinuxRegularWriteClamp for writes, LinuxTruncateLengthError for
+    truncate).
 
 USAGE
     python tools/test/test-w2j-duetfs-offset-width-contract.py
@@ -36,7 +37,7 @@ FILES = (
 
 CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|truncate)\s*\(")
 CAST_RE = re.compile(r"static_cast<u32>\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
-GATES = ("LinuxRegularWriteFits", "LinuxTruncateLengthError")
+GATES = ("LinuxRegularWriteClamp", "LinuxTruncateLengthError")
 
 
 def call_args(text: str, open_paren: int) -> str:
@@ -59,7 +60,7 @@ def function_start(text: str, pos: int) -> int:
 
 def guarded(region: str, expr: str) -> bool:
     e = re.escape(expr)
-    if re.search(e + r"\s*>\s*0x[fF]{8}", region):
+    if re.search(e + r"\s*>\s*(0x[fF]{8}|(?:[A-Za-z_][A-Za-z0-9_]*::)*kMaxFileBytes\b)", region):
         return True
     return any(re.search(gate + r"\s*\(\s*" + e + r"\b", region) for gate in GATES)
 

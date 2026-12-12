@@ -15565,3 +15565,23 @@ _2026-08-13_
   `MARK_READY`), or the manifest gains optional dependencies (a service whose optional dependency is
   Dormant would itself declare Dormant with `optional-dependency-unmet`).
 
+### One global DuetFS metadata lock, not per-volume locks or a shared mounted Fs (2026-12-12)
+
+- **Decision:** Every DuetFS FFI call that takes a `Device` holds a single global sleeping mutex for the
+  whole call (`kernel/fs/duetfs/src/meta_lock.rs` -> `duetos_duetfs_meta_lock` in
+  `kernel/fs/duetfs_block_dev.cpp`). The lock lives in the device value `make_dev` returns, so no FFI entry
+  can forget it. Lock order: metadata lock, then the block-I/O bounce-buffer mutex.
+- **Why:** Each FFI call opens its own `Fs` and scans the node table and bitmap privately; two concurrent
+  creates picked the same free inode and published over each other. Every block transfer already goes
+  through one global 4 KiB DMA bounce buffer behind one mutex, so DuetFS I/O across all volumes is
+  serialized anyway: per-volume metadata locks would add a lock table and keying by device cookie for no
+  parallelism. A shared, long-lived mounted `Fs` per volume would remove the re-open cost but needs a
+  mount-lifetime owner, invalidation on unmount and a transaction lock anyway; that is a larger redesign
+  than the race needed.
+- **Rules out:** Per-call locking at C++ call sites (over 100 call sites; one missed site reopens the race),
+  spin locks around FFI calls (calls sleep in block I/O), per-volume locks while the bounce buffer is
+  global, and running a call unlocked when the lock cannot be taken: a caller inside a critical section is
+  refused (the call fails with `kStatusInvalid`), never let through.
+- **Revisit when:** Block I/O stops sharing one bounce buffer (per-device DMA buffers), or DuetFS moves to a
+  shared mounted `Fs` with its own transaction lock; then per-volume locking buys real parallelism.
+

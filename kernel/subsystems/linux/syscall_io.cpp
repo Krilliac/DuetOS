@@ -59,6 +59,10 @@ namespace
 // write path so behaviour stays predictable across ABIs.
 constexpr u64 kLinuxIoMax = 4096;
 
+// LinuxFd::vfs_subkind of /dev/tty under kLinuxFdBackingVirtualDev (the
+// subkind table lives in syscall_file.cpp, which opens /dev/*).
+constexpr u8 kDevTty = 5;
+
 constexpr u32 kOAccmode = 0x3;
 constexpr u32 kOWronly = 0x1;
 constexpr u32 kOAppend = 0x400;
@@ -188,15 +192,29 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
     return FinishRegularIo(&guard, acquired, static_cast<i64>(to_copy));
 }
 
-// Largest file end a Linux regular-file write may produce: the OFD size
+// Largest file end any Linux regular-file write may produce: the OFD size
 // mirror (LinuxFdRegularMetadataCommit::size) and the FAT32 / DuetFS size
-// fields are u32. Checking `offset` first keeps `kMaxFileEnd - offset` from
-// wrapping for an offset at or past 4 GiB (which used to pass the check and
-// reach the backends narrowed to u32, i.e. write at offset - 4 GiB).
-bool LinuxRegularWriteFits(u64 offset, u64 len)
+// fields are u32.
+constexpr u64 kLinuxMaxFileEnd = 0xFFFFFFFFull;
+static_assert(kLinuxMaxFileEnd == fs::duetfs::kMaxFileBytes, "DuetFS file ceiling must match the fd size mirror");
+
+// Linux generic_write_check_limits against a backend's largest file end
+// `max_end`: a write starting at or past it is EFBIG (returns false); one
+// crossing it is shortened to end there (a short write). Checking `offset`
+// first keeps `max_end - offset` from wrapping for an offset past the limit
+// (which used to reach the backends narrowed to u32, i.e. write at offset -
+// 4 GiB).
+bool LinuxRegularWriteClamp(u64 offset, u64* len, u64 max_end)
 {
-    constexpr u64 kMaxFileEnd = 0xFFFFFFFFull;
-    return offset <= kMaxFileEnd && len <= kMaxFileEnd - offset;
+    if (offset > max_end)
+        return false;
+    if (*len > max_end - offset)
+    {
+        if (offset == max_end)
+            return false;
+        *len = max_end - offset;
+    }
+    return true;
 }
 
 i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* acquired, u64 user_buf, u64 len,
@@ -374,7 +392,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     u64 to_copy = len;
     if (to_copy > kLinuxIoMax)
         to_copy = kLinuxIoMax;
-    if (!LinuxRegularWriteFits(offset, to_copy))
+    if (!LinuxRegularWriteClamp(offset, &to_copy, kLinuxMaxFileEnd))
         return FinishRegularIo(&guard, acquired, kEFBIG);
 
     u8 kbuf[kLinuxIoMax];
@@ -425,13 +443,17 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         // A retired node id may belong to another file now: never write it.
         if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
             return FinishRegularIo(&guard, acquired, kEIO);
-        // DuetFS files end at kMaxIoBytes (the furthest offset write_at may
-        // reach); past it the file cannot grow: EFBIG, as Linux reports.
-        if (offset + to_copy > fs::duetfs::kMaxIoBytes)
-            return FinishRegularIo(&guard, acquired, kEFBIG);
+        // LinuxRegularWriteClamp above already bounds offset + to_copy by
+        // kMaxFileBytes (the u32 on-disk size), and to_copy <= kLinuxIoMax
+        // is within one FFI transfer, so the narrowing below is exact.
+        static_assert(kLinuxIoMax <= fs::duetfs::kMaxIoBytes, "one Linux write must fit one DuetFS transfer");
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);
+        if (st == fs::duetfs::kStatusNoSpaceExtents)
+            return FinishRegularIo(&guard, acquired, kEFBIG); // the file cannot grow further
+        if (st == fs::duetfs::kStatusNoSpaceData)
+            return FinishRegularIo(&guard, acquired, kENOSPC);
         if (st != fs::duetfs::kStatusOk)
             return FinishRegularIo(&guard, acquired, kEIO);
         const u64 written = static_cast<u64>(duet_written);
@@ -1508,7 +1530,7 @@ bool SendfileOutIsReservedTty(core::Process* process, u64 fd)
     const core::Process::LinuxFd& snap = acquired.snapshot;
     const bool reserved_tty = snap.state == 1 && (masked_fd == 1 || masked_fd == 2);
     const bool dev_tty =
-        snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev && snap.vfs_subkind == 5;
+        snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev && snap.vfs_subkind == kDevTty;
     core::LinuxFdAcquiredRelease(&acquired);
     return reserved_tty || dev_tty;
 }

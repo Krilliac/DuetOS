@@ -267,7 +267,12 @@ enum class RamVolRenameStatus : u8
     Ok,
     NotFound, ///< source missing; destination parent missing; Exchange: destination missing
     Exists,   ///< NoReplace and the destination exists
-    Refused,  ///< sealed node, root, kind mismatch, non-empty dir, dir into its own subtree
+    Invalid,  ///< directory into its own subtree; Exchange of a directory with its own descendant
+    NotEmpty, ///< directory over a non-empty directory
+    IsDir,    ///< non-directory over a directory
+    NotDir,   ///< directory over a non-directory
+    Busy,     ///< the RamVol root (its mount point) as source or destination
+    Sealed,   ///< a sealed (immutable) node as source or destination
 };
 
 /// RamVolRename with an explicit mode. The existence check and the

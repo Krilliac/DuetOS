@@ -68,6 +68,11 @@ inline constexpr u32 kXattrNameMax = 255;
 inline constexpr u32 kXattrValueMax = 1024;
 inline constexpr u32 kPathMax = 4096;
 inline constexpr u32 kMaxIoBytes = 1024 * kBlockSize;
+// Largest DuetFS file: the on-disk Node::size_bytes is u32. Bounds
+// duetfs_write_at's end offset and duetfs_truncate's size alike (mirrored by
+// FFI_MAX_FILE_BYTES in src/ffi.rs). kMaxIoBytes caps the bytes one call
+// moves, not the file.
+inline constexpr u32 kMaxFileBytes = 0xFFFFFFFFu;
 // Legacy single-block CRC-table (<= 4 MiB, crc_table_blocks == 1) layout LBAs
 // used by the 256 KiB boot RAM disk and <= 4 MiB self-tests. Larger images
 // (up to 128 MiB / 32768 blocks, 2..=32 CRC blocks) derive layout dynamically
@@ -234,7 +239,16 @@ extern "C"
     /// Write `src_max` bytes from `src` to `node_id` starting at
     /// `offset`. Auto-grows the file (realloc + copy) if the write
     /// extends past the current extent. On success writes the byte
-    /// count to `*out_written`.
+    /// count to `*out_written`. `src_max` above kMaxIoBytes or a
+    /// write ending past kMaxFileBytes is kStatusInvalid.
+    ///
+    /// Offsets and sizes here are u32 because the on-disk
+    /// Node::size_bytes is u32. Callers hold u64 positions: range-check
+    /// BEFORE narrowing (EFBIG / EOF), never static_cast a raw u64
+    /// (tools/test/test-w2j-duetfs-offset-width-contract.py enforces this).
+    // GAP: no DuetFS file exceeds kMaxFileBytes (4 GiB - 1, the u32 on-disk
+    // size) — revisit with a node format that stores u64 sizes, and widen
+    // the u32 offsets of duetfs_read_file / write_at / truncate with it.
     u32 duetfs_write_at(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max, usize* out_written);
 
     /// Create a file (kind=kKindFile) or directory (kind=kKindDir)
@@ -251,9 +265,10 @@ extern "C"
     u32 duetfs_node_link_count(const Device* dev, u32 node_id, u32* out_link_count);
 
     /// Set a file's logical size to `new_size`, growing or shrinking
-    /// the underlying extent as needed. Grow allocates additional
-    /// blocks; shrink does NOT free extent blocks (free-on-shrink
-    /// lands in a follow-up slice).
+    /// the underlying extents as needed. Grow allocates zeroed blocks;
+    /// shrink frees full tail blocks and zeroes the retained partial
+    /// tail. `new_size` is u32, so always within kMaxFileBytes (the
+    /// ceiling duetfs_write_at's end offset shares).
     u32 duetfs_truncate(const Device* dev, u32 node_id, u32 new_size);
 
     /// Walk the metadata, recompute the should-be bitmap, verify

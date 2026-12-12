@@ -9,6 +9,11 @@
 //       overwrites (RamVol under its lock, DuetFS through the one-call
 //       duetfs_rename_noreplace, FAT32 through the guarded veto).
 //   B1  truncate(path, >= 4 GiB) narrowed the length to u32 (4 GiB -> 0).
+//   Review of 8e7b7d9c: each RamVol rename refusal has its own errno;
+//       EXCHANGE on DuetFS / FAT32 with a missing name is ENOENT; a FAT32
+//       directory created after the NOREPLACE pre-check is EEXIST; a write
+//       crossing the 4 GiB - 1 limit is shortened, not refused; a DuetFS
+//       truncate the file cannot hold is EFBIG / ENOSPC (truncate + ftruncate).
 //   fs_watch: unlink / mkdir / rmdir / rename events carry their volume, so
 //       a watch on one volume never fires for the same relative path on
 //       another (FAT32 events also gained their leading '/').
@@ -22,6 +27,7 @@
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/file_route.h"
 #include "fs/fs_watch.h"
 #include "fs/page_cache_identity.h"
 #include "fs/tmpfs.h"
@@ -33,8 +39,10 @@
 #include "proc/process.h"
 #include "security/canary.h"
 #include "subsystems/linux/cgroup_linux.h"
+#include "subsystems/linux/linux_file_mmap.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
+#include "util/nospec.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +86,11 @@ std::string g_fat_hide_once;
 fs::fat32::Volume g_fat_volumes[2] = {};
 core::Process g_proc{};
 core::CapSet g_caps{};
+
+// DoFtruncate fakes: one open regular fd (fd 3) whose backing the test sets.
+core::Process::LinuxFd g_fd3{};
+u32 g_fd_committed_size = 0;
+bool g_fd_committed = false;
 } // namespace
 
 namespace duetos::sync
@@ -124,6 +137,32 @@ u64 RecordSandboxDenial(Cap)
     return 1;
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
+bool LinuxFdAcquire(Process*, u32 fd, u8, LinuxFdAcquired* acquired)
+{
+    if (fd != 3)
+        return false;
+    *acquired = LinuxFdAcquired{};
+    acquired->snapshot = g_fd3;
+    return true;
+}
+void LinuxFdAcquiredRelease(LinuxFdAcquired*) {}
+bool LinuxFdIoGuardEnter(const LinuxFdAcquired*, LinuxFdIoGuard*)
+{
+    return true;
+}
+void LinuxFdIoGuardExit(LinuxFdIoGuard*) {}
+bool LinuxFdRefreshRetainedRegular(const LinuxFdAcquired* acquired, const LinuxFdIoGuard*, Process::LinuxFd* out)
+{
+    *out = acquired->snapshot;
+    return true;
+}
+bool LinuxFdCommitRegularMetadataAcquired(Process*, u32, const LinuxFdAcquired*, const LinuxFdIoGuard*,
+                                          const LinuxFdRegularMetadataCommit* commit)
+{
+    g_fd_committed = commit->update_size;
+    g_fd_committed_size = commit->size;
+    return true;
+}
 void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
 } // namespace duetos::core
 
@@ -164,6 +203,7 @@ void* PhysToVirt(PhysAddr phys)
     return it == g_frames.end() ? nullptr : it->second;
 }
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
+void PageCacheNoteFileGone(const PageCacheFileIdentity&, bool) {}
 } // namespace duetos::mm
 
 namespace duetos::security
@@ -176,6 +216,7 @@ bool PersistenceCheck(const char*, const char*)
 {
     return false;
 }
+void CanaryTrip(const char*, const char*) {}
 } // namespace duetos::security
 
 namespace duetos::fs
@@ -303,6 +344,12 @@ extern "C" u32 duetfs_rename_noreplace(const Device* dev, const u8* old_path, us
 }
 extern "C" u32 duetfs_truncate(const Device* dev, u32 node_id, u32 new_size)
 {
+    // Sizes the fake volume cannot hold: per-file extent table full from
+    // 2 GiB, volume full from 1 GiB. Anything smaller fits.
+    if (new_size >= 0x80000000u)
+        return kStatusNoSpaceExtents;
+    if (new_size >= 0x40000000u)
+        return kStatusNoSpaceData;
     for (auto& kv : DuetTree(dev))
         if (kv.second.slot == node_id)
         {
@@ -365,6 +412,9 @@ bool Fat32RenameAtPathOverwrite(const Volume* v, const char* src_path, const cha
     FakeTree& t = FatTree(v);
     if (t.find(src_path) == t.end())
         return false;
+    auto dst = t.find(dst_path);
+    if (dst != t.end() && dst->second.dir && dst_path != std::string(src_path))
+        return false; // the overwrite rename never replaces a directory
     FakeRename(t, src_path, dst_path);
     return true;
 }
@@ -383,6 +433,15 @@ Fat32GuardedStatus Fat32RenameAtPathOverwriteIf(const Volume* v, const char* src
 Fat32CheckedStatus Fat32TruncateChecked(const Volume*, const char*, u64, u64, u64, DirEntry*, DirEntry*)
 {
     return Fat32CheckedStatus::Ok;
+}
+i64 Fat32TruncateAtSlot(const Volume*, u64, u64, u64)
+{
+    return 0;
+}
+bool Fat32EntryAtSlot(const Volume*, u64, u64, DirEntry* out)
+{
+    *out = DirEntry{};
+    return true;
 }
 } // namespace duetos::fs::fat32
 
@@ -412,6 +471,13 @@ namespace
 [[maybe_unused]] constexpr u64 kRenameNoreplace = 0x1;
 [[maybe_unused]] constexpr u64 kRenameExchange = 0x2;
 [[maybe_unused]] constexpr u64 kRenameWhiteout = 0x4;
+[[maybe_unused]] constexpr i64 kRenameEBUSY = -16;
+
+// DoFtruncate's memfd hook: no fd in this test is a memfd.
+i64 TryFtruncateMemfd(core::Process*, u32, u64)
+{
+    return 1;
+}
 
 // Path mapping fakes: /tmp, /run -> RamVol; /da, /db -> DuetFS handles 1, 2;
 // /fa, /fb -> FAT32 volumes 0, 1. Same out-parameter contracts as the
@@ -460,13 +526,14 @@ const fs::fat32::Volume* ResolveFat32ForMutation(const core::Process*, const cha
 #include "w2j_publish_duetfs.inc"
 #include "w2j_publish_fat32.inc"
 #include "w2j_truncate_length_error.inc"
+#include "w2j_duetfs_truncate_errno.inc"
 #include "w2j_unlink_canonical.inc"
 #include "w2j_mkdir_canonical.inc"
 #include "w2j_rmdir_canonical.inc"
 #include "w2j_fat32_noreplace_allow.inc"
 #include "w2j_rename_flags_error.inc"
 #include "w2j_rename_canonical.inc"
-#include "w2j_regular_write_fits.inc"
+#include "w2j_regular_write_clamp.inc"
 } // namespace
 
 i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256], bool)
@@ -475,7 +542,10 @@ i64 CopyAndCanonicalizeLinuxPath(core::Process*, u64 user_path, char (&out)[256]
     return 0;
 }
 
+void LinuxPageCacheNoteTruncate(const core::Process::LinuxFd&, u64) {}
+
 #include "w2j_do_truncate.inc"
+#include "w2j_do_ftruncate.inc"
 } // namespace duetos::subsystems::linux::internal
 
 // ------------------------------------------------------------------ tests
@@ -652,17 +722,156 @@ void TestTruncateLengthNotNarrowed()
     EXPECT_EQ(g_duet[1]["/f"].size, 4096ull);
 }
 
-// B1, write side (syscall_io.cpp): a write ending past 4 GiB - 1 is EFBIG;
-// an offset at / past 4 GiB must not wrap `kMax - offset` into a pass.
-void TestWriteRangeFits()
+// B1, write side (syscall_io.cpp), Linux generic_write_check_limits: a
+// write starting at / past the backend's file limit is EFBIG (false); one
+// crossing it is shortened to end at the limit; an offset past the limit
+// must not wrap `max_end - offset` into a pass.
+bool Clamp(u64 offset, u64 len, u64* out_len, u64 max_end = 0xFFFFFFFFull)
 {
-    EXPECT_TRUE(LinuxRegularWriteFits(0, 4096));
-    EXPECT_TRUE(LinuxRegularWriteFits(0xFFFFFFFFull - 4096, 4096));
-    EXPECT_TRUE(LinuxRegularWriteFits(0xFFFFFFFFull, 0));
-    EXPECT_FALSE(LinuxRegularWriteFits(0xFFFFFFFFull - 4095, 4096));
-    EXPECT_FALSE(LinuxRegularWriteFits(1ull << 32, 1));
-    EXPECT_FALSE(LinuxRegularWriteFits((1ull << 32) + 7, 4096));
-    EXPECT_FALSE(LinuxRegularWriteFits(~0ull, 4096));
+    *out_len = len;
+    return LinuxRegularWriteClamp(offset, out_len, max_end);
+}
+
+void TestWriteRangeClamp()
+{
+    u64 n = 0;
+    EXPECT_TRUE(Clamp(0, 4096, &n));
+    EXPECT_EQ(n, 4096ull);
+    EXPECT_TRUE(Clamp(0xFFFFFFFFull - 4096, 4096, &n));
+    EXPECT_EQ(n, 4096ull);
+    EXPECT_TRUE(Clamp(0xFFFFFFFFull, 0, &n));
+    EXPECT_EQ(n, 0ull);
+    // Crossing the limit: a short write up to it.
+    EXPECT_TRUE(Clamp(0xFFFFFFFFull - 4095, 4096, &n));
+    EXPECT_EQ(n, 4095ull);
+    EXPECT_TRUE(Clamp(0xFFFFFFFFull - 1, 4096, &n));
+    EXPECT_EQ(n, 1ull);
+    // At / past the limit: EFBIG.
+    EXPECT_FALSE(Clamp(0xFFFFFFFFull, 1, &n));
+    EXPECT_FALSE(Clamp(1ull << 32, 1, &n));
+    EXPECT_FALSE(Clamp((1ull << 32) + 7, 4096, &n));
+    EXPECT_FALSE(Clamp(~0ull, 4096, &n));
+
+    // An explicit lower ceiling follows the same rule.
+    EXPECT_TRUE(Clamp(1000, 4096, &n, 1100));
+    EXPECT_EQ(n, 100ull);
+    EXPECT_FALSE(Clamp(1100, 1, &n, 1100));
+    EXPECT_FALSE(Clamp(1101, 0, &n, 1100));
+    // DuetFS shares the u32 ceiling: a 4 KiB write at 5 MiB passes whole.
+    static_assert(fs::duetfs::kMaxFileBytes == 0xFFFFFFFFu);
+    EXPECT_TRUE(Clamp(5ull << 20, 4096, &n));
+    EXPECT_EQ(n, 4096ull);
+}
+
+// Every RamVol rename refusal carries Linux's errno, not a blanket EINVAL.
+void TestRamVolRenameErrnos()
+{
+    Reset();
+    EXPECT_TRUE(fs::RamVolMkdir("/tmp/d1"));
+    EXPECT_TRUE(fs::RamVolMkdir("/tmp/d2"));
+    PutRam("/tmp/d2/inner", "I");
+    PutRam("/tmp/f", "F");
+    EXPECT_EQ(Rename("/tmp/d1", "/tmp/d2", 0), kENOTEMPTY);  // dir over non-empty dir
+    EXPECT_EQ(Rename("/tmp/f", "/tmp/d1", 0), kEISDIR);      // file over dir
+    EXPECT_EQ(Rename("/tmp/d1", "/tmp/f", 0), kENOTDIR);     // dir over file
+    EXPECT_EQ(Rename("/tmp/d2", "/tmp/d2/sub", 0), kEINVAL); // dir into itself
+    EXPECT_EQ(Rename("/tmp/nope", "/tmp/x", 0), kENOENT);    // missing source
+    EXPECT_EQ(Rename("/tmp/f", "/tmp/nodir/x", 0), kENOENT); // missing dst parent
+    EXPECT_EQ(ReadRam("/tmp/f"), std::string("F"));
+    EXPECT_EQ(ReadRam("/tmp/d2/inner"), std::string("I"));
+
+    // Sealed (immutable) source or target: EPERM, as Linux for an immutable inode.
+    PutRam("/tmp/s", "S");
+    EXPECT_TRUE(fs::RamVolSeal("/tmp/s"));
+    EXPECT_EQ(Rename("/tmp/s", "/tmp/s2", 0), kEPERM);
+    EXPECT_EQ(Rename("/tmp/f", "/tmp/s", 0), kEPERM);
+    EXPECT_EQ(Rename("/tmp/f", "/tmp/s", kRenameExchange), kEPERM);
+    EXPECT_EQ(ReadRam("/tmp/s"), std::string("S"));
+    EXPECT_EQ(ReadRam("/tmp/f"), std::string("F"));
+
+    // The RamVol root is its mount point: Busy (EBUSY), either side.
+    EXPECT_EQ(fs::RamVolRenameEx("/", "/tmp/r", fs::RamVolRenameMode::Replace), fs::RamVolRenameStatus::Busy);
+    EXPECT_EQ(fs::RamVolRenameEx("/tmp/f", "/", fs::RamVolRenameMode::Exchange), fs::RamVolRenameStatus::Busy);
+    EXPECT_TRUE(g_events.empty());
+
+    // A dir over an EMPTY dir still replaces it.
+    EXPECT_EQ(Rename("/tmp/d2", "/tmp/d1", 0), 0);
+    EXPECT_EQ(ReadRam("/tmp/d1/inner"), std::string("I"));
+    (void)fs::RamVolUnlink("/tmp/d1/inner");
+    (void)fs::RamVolRmdir("/tmp/d1");
+    (void)fs::RamVolUnlink("/tmp/f");
+}
+
+// EXCHANGE on a backend without it: a missing name is ENOENT (Linux resolves
+// both names first); only an existing pair reaches the EINVAL GAP.
+void TestExchangeMissingNameIsEnoent()
+{
+    Reset();
+    g_duet[1]["/a"] = FakeNode{false, 1, 3};
+    EXPECT_EQ(Rename("/da/missing", "/da/a", kRenameExchange), kENOENT);
+    EXPECT_EQ(Rename("/da/a", "/da/missing", kRenameExchange), kENOENT);
+    g_fat[0]["a"] = FakeNode{false, 11, 0};
+    EXPECT_EQ(Rename("/fa/missing", "/fa/a", kRenameExchange), kENOENT);
+    EXPECT_EQ(Rename("/fa/a", "/fa/missing", kRenameExchange), kENOENT);
+    EXPECT_EQ(g_duet[1]["/a"].slot, 1ull);
+    EXPECT_EQ(g_fat[0]["a"].slot, 11ull);
+}
+
+// FAT32 NOREPLACE: a DIRECTORY created at the target after the pre-check
+// makes the rename fail; that is EEXIST, not EIO.
+void TestFat32NoReplaceLateDirectory()
+{
+    Reset();
+    g_fat[0]["c"] = FakeNode{false, 11, 0};
+    g_fat[0]["d"] = FakeNode{true, 13, 0};
+    g_fat_hide_once = "d";
+    EXPECT_EQ(Rename("/fa/c", "/fa/d", kRenameNoreplace), kEEXIST);
+    EXPECT_EQ(g_fat[0]["c"].slot, 11ull);
+    EXPECT_TRUE(g_fat[0]["d"].dir);
+    g_fat_hide_once.clear();
+}
+
+// DuetFS truncate: past the u32 format limit EFBIG (never narrowed); a size
+// the extent table cannot hold EFBIG; a full volume ENOSPC; never EIO. A
+// size far past one 4 MiB transfer works when it fits.
+void TestDuetFsTruncateErrnos()
+{
+    Reset();
+    g_duet[1]["/f"] = FakeNode{false, 7, 10};
+    const char* path = "/da/f";
+    const u64 user_path = reinterpret_cast<u64>(path);
+    EXPECT_EQ(DoTruncate(user_path, 0x100000000ull), kEFBIG); // past u32::MAX
+    EXPECT_EQ(DoTruncate(user_path, 0x80000000ull), kEFBIG);  // extent table full
+    EXPECT_EQ(DoTruncate(user_path, 0x40000000ull), kENOSPC); // volume full
+    EXPECT_EQ(g_duet[1]["/f"].size, 10ull);
+    EXPECT_EQ(DoTruncate(user_path, 100ull << 20), 0); // 100 MiB fits
+    EXPECT_EQ(g_duet[1]["/f"].size, 100ull << 20);
+}
+
+// ftruncate(fd): the same length gate and the same DuetFS errnos, and the
+// committed OFD size is the new length.
+void TestDoFtruncate()
+{
+    Reset();
+    g_duet[1]["/f"] = FakeNode{false, 7, 10};
+    g_fd3 = core::Process::LinuxFd{};
+    g_fd3.state = 2;
+    g_fd3.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
+    g_fd3.vfs_volume = 1;
+    g_fd3.first_cluster = 7;
+    g_fd3.vfs_generation = 0;
+    g_fd_committed = false;
+    EXPECT_EQ(DoFtruncate(3, 1ull << 32), kEFBIG);
+    EXPECT_EQ(DoFtruncate(3, ~0ull), kEINVAL);
+    EXPECT_EQ(DoFtruncate(3, 0x80000000ull), kEFBIG);
+    EXPECT_EQ(DoFtruncate(3, 0x40000000ull), kENOSPC);
+    EXPECT_EQ(g_duet[1]["/f"].size, 10ull);
+    EXPECT_FALSE(g_fd_committed);
+    EXPECT_EQ(DoFtruncate(3, 100ull << 20), 0); // 100 MiB fits
+    EXPECT_EQ(g_duet[1]["/f"].size, 100ull << 20);
+    EXPECT_TRUE(g_fd_committed);
+    EXPECT_EQ(g_fd_committed_size, 100u << 20);
+    EXPECT_EQ(DoFtruncate(4, 0), kEBADF);
 }
 } // namespace
 
@@ -754,9 +963,19 @@ int main()
     TestDuetFsFlags();
     TestFat32Flags();
     TestTruncateLengthNotNarrowed();
-    TestWriteRangeFits();
+    TestWriteRangeClamp();
+    TestRamVolRenameErrnos();
+    TestExchangeMissingNameIsEnoent();
+    TestFat32NoReplaceLateDirectory();
+    TestDuetFsTruncateErrnos();
+    TestDoFtruncate();
     TestWatchVolumeScopingDuetFs();
     TestWatchVolumeScopingFat32();
     TestWatchVolumeScopingRamVol();
+    // The sealed /tmp/s cannot be unlinked; release every frame still backing
+    // a RamVol file so LeakSanitizer sees a clean exit.
+    for (auto& kv : g_frames)
+        std::free(kv.second);
+    g_frames.clear();
     return duetos_host_test::finish_main("w2j_rename_fswatch");
 }
