@@ -57,8 +57,8 @@
  *
  *   (with its own modulus / exponent arrays). Only PUBLIC key material
  *   goes in it; the private key stays offline with whoever signs. The
- *   build refuses a modulus shorter than RSA-2048 (256 bytes) or longer
- *   than RSA-4096, and an exponent that is even or below 65537.
+ *   build refuses a modulus that is not exactly 2048, 3072 or 4096 bits
+ *   (top bit set) or is even, and an exponent that is even or below 65537.
  *
  *   Who trusts what:
  *     - Firmware packages (`FwPackageParse`): kFwTrustRoots. Debug
@@ -136,11 +136,14 @@ inline constexpr FwTrustRoot kFwDevTrustRoot = {kFwPubkeyIdDev, kFwTrustRootModu
 namespace duetos::core
 {
 
-// RSA public-key shape a trust root must have: 2048..4096-bit modulus with a
-// non-zero top byte, odd exponent >= 65537 (big-endian, leading zeros ok).
+// RSA public-key shape a trust root must have: a modulus of EXACTLY 2048,
+// 3072 or 4096 bits (top bit of the first byte set) that is odd, and an odd
+// exponent >= 65537 (big-endian, leading zeros ok).
 consteval bool FwTrustRootKeyShapeOk(const FwTrustRoot& r)
 {
-    if (r.modulus_be == nullptr || r.modulus_len < 256u || r.modulus_len > 512u || r.modulus_be[0] == 0u)
+    if (r.modulus_be == nullptr || (r.modulus_len != 256u && r.modulus_len != 384u && r.modulus_len != 512u))
+        return false;
+    if ((r.modulus_be[0] & 0x80u) == 0u || (r.modulus_be[r.modulus_len - 1u] & 1u) == 0u)
         return false;
     if (r.exponent_be == nullptr || r.exponent_len == 0u || (r.exponent_be[r.exponent_len - 1u] & 1u) == 0u)
         return false;
@@ -161,7 +164,8 @@ inline constexpr bool kFwHasProductionTrustRoot = true;
 static_assert(kFwProductionTrustRoot.pubkey_id != kFwPubkeyIdDev,
               "DUETOS_FW_TRUST_ROOT_HEADER: the production root must not reuse the dev pubkey id");
 static_assert(FwTrustRootKeyShapeOk(kFwProductionTrustRoot),
-              "DUETOS_FW_TRUST_ROOT_HEADER: the production root must be RSA-2048..4096 with an odd exponent >= 65537");
+              "DUETOS_FW_TRUST_ROOT_HEADER: the production root modulus must be exactly 2048, 3072 or 4096 "
+              "bits and odd, with an odd exponent >= 65537");
 #else
 inline constexpr bool kFwHasProductionTrustRoot = false;
 #endif

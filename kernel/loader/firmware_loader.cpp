@@ -1,5 +1,6 @@
 #include "loader/firmware_loader.h"
 #include "loader/firmware_package.h"
+#include "loader/firmware_package_trust.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/ramfs.h"
@@ -105,20 +106,62 @@ bool BlobSizeAccepted(const FwLoadRequest& req, u64 bytes)
     return true;
 }
 
+// One WARN per refused package, naming the firmware and why. The parser is
+// silent by design (self-tests and the privileged-origin policy also call
+// it), so every real refusal is reported here and none can be masked.
+void WarnPackageRefused(const FwLoadRequest& req, const FwPackageParsed& pkg)
+{
+    const char* why = "unsigned package and this build requires signed firmware (DUETOS_FW_REQUIRE_SIGNATURE)";
+    if (kFwTrustRootCount == 0u)
+        why = "this build trusts no signing root (non-Debug build without DUETOS_FW_TRUST_ROOT_HEADER)";
+    else if (pkg.has_signature && !pkg.signature_verified)
+        why = "signature is not from a trusted root or failed to verify";
+    else if (pkg.signature_verified || !FwPackageSignatureRequired())
+        why = "lab-only package without explicit opt-in";
+    KLOG_WARN_S("core/fw-loader", "firmware package REFUSED", "basename", req.basename);
+    KLOG_WARN_S("core/fw-loader", "  reason", "why", why);
+    KLOG_DEBUG_V("core/fw-loader", "  trailer pubkey_id", pkg.signature_pubkey_id);
+}
+
+// Trust basis (wiki/kernel/Loader.md "Firmware Loader"):
+//   - DUETFWPK package: SHA-256 digest always; FWSG signature against
+//     kFwTrustRoots, REQUIRED unless DUETOS_FW_REQUIRE_SIGNATURE=0 (Debug).
+//   - Raw (non-package) blob: trusted BY THE IMAGE. FwLoad resolves only
+//     through RamfsTrustedRoot(), and this function refuses any mutable
+//     (runtime-created) ramfs node, so a raw blob can only be a constinit
+//     node baked into the kernel image at build time
+//     (DUETOS_FIRMWARE_STAGING_DIR -> gen-firmware-ramfs.py). It is returned
+//     with verified=false; its authenticity is the image's.
 ::duetos::core::Result<FwBlob> PrepareFirmwareBlob(const FwLoadRequest& req, const fs::RamfsNode* n)
 {
     if (n == nullptr || n->type != fs::RamfsNodeType::kFile || n->file_bytes == nullptr)
         return ::duetos::core::Err{ErrorCode::Corrupt};
     if (n->file_size > 0xFFFFFFFFu)
         return ::duetos::core::Err{ErrorCode::Corrupt};
+    if (fs::RamfsIsNodeMutable(n))
+    {
+        // Not image-baked: nothing vouches for it. Never firmware.
+        KLOG_WARN_S("core/fw-loader", "firmware REFUSED: runtime-created ramfs node, not part of the image", "basename",
+                    req.basename);
+        return ::duetos::core::Err{ErrorCode::PermissionDenied};
+    }
 
     const u32 file_size = static_cast<u32>(n->file_size);
     if (FwPackageLooksLike(n->file_bytes, file_size))
     {
         FwPackageParsed pkg{};
-        RESULT_TRY(FwPackageParse(n->file_bytes, file_size, &pkg));
+        const auto parsed = FwPackageParse(n->file_bytes, file_size, &pkg);
+        if (!parsed.has_value())
+        {
+            if (parsed.error() == ErrorCode::PermissionDenied)
+                WarnPackageRefused(req, pkg);
+            return ::duetos::core::Err{parsed.error()};
+        }
         if (!FwPackageLoadAllowed(pkg, req.allow_custom_lab_image))
+        {
+            WarnPackageRefused(req, pkg);
             return ::duetos::core::Err{ErrorCode::PermissionDenied};
+        }
         if (!BlobSizeAccepted(req, pkg.payload_size))
             return ::duetos::core::Err{ErrorCode::Corrupt};
 
@@ -221,6 +264,8 @@ void FwLoaderInit()
             arch::SerialWrite(path);
             if (r.value().packaged)
                 arch::SerialWrite(" (duetfw package)");
+            else
+                arch::SerialWrite(" (raw, trusted by image)");
             arch::SerialWrite("\n");
             return r;
         }

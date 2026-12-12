@@ -5827,7 +5827,7 @@ target_link_libraries(test_timekeeper_hpet_watchdog_w2h2 PRIVATE Threads::Thread
 # The dp22 test is the Debug flavour (dev root); the release test is built
 # twice, without and with a stand-in production DUETOS_FW_TRUST_ROOT_HEADER,
 # and proves the committed dev key never authorises a release policy.
-target_compile_definitions(test_priv_origin_policy_dp22 PRIVATE DUETOS_BUILD_FLAVOR=1)
+target_compile_definitions(test_priv_origin_policy_dp22 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
 set(_dp22b_policy_sources
     "${CMAKE_SOURCE_DIR}/../../kernel/web/priv_origin_policy.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/privileged/origin_predicate.cpp"
@@ -5884,3 +5884,15 @@ host_kernel_function(ramvol_page_cache_gone_w2h subsystems/linux/linux_file_mmap
 add_host_test(timekeeper_hpet_glitch_w2h2)
 target_compile_definitions(test_timekeeper_hpet_glitch_w2h2 PRIVATE DUETOS_HOST_TEST=1)
 target_link_libraries(test_timekeeper_hpet_glitch_w2h2 PRIVATE Threads::Threads)
+# dp22b: RSA-4096 (the widest legal trust root) verifies through the real
+# 128-limb BigInt; flipped signature / message / modulus bits do not.
+add_host_test(rsa4096_bigint_dp22b)
+target_include_directories(test_rsa4096_bigint_dp22b BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(
+    test_rsa4096_bigint_dp22b
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")

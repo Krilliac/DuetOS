@@ -15631,7 +15631,12 @@ _2026-08-13_
   header + payload, and changing that would break firmware). Second review: firmware got the same
   split - the dev root is a firmware root only in Debug, `DUETOS_FW_REQUIRE_SIGNATURE` (CMake, default ON
   outside Debug) refuses unsigned packages, and production roots must be RSA-2048..4096 with an odd
-  exponent >= 65537; an embedded policy signed by the wrong key fails the build.
+  exponent >= 65537; an embedded policy signed by the wrong key fails the build. Third pass: the CMake
+  default re-derives when the flavour changes unless set explicitly (and warns when OFF outside Debug); a
+  TU without the define requires signatures; production moduli must be exactly 2048/3072/4096 bits and
+  odd; the package parser no longer logs (a self-test refusal had consumed the one-per-boot WARN), the
+  loader WARNs on every refused package; raw blobs are trusted-by-image - the loader refuses mutable
+  ramfs nodes - chosen over a name allow-list, which would duplicate the image staging list.
 - **Rules out:** A debug-build compiled-in default (the debug kernel is what every smoke boots, so it
   would make the security policy flavour-dependent and keep a code path no release build exercises);
   any unsigned way to install or extend the policy at runtime (the self-tests parse the dev-signed fixture

@@ -43,8 +43,9 @@ What trusts what:
   kernel never accepts a dev-signed policy
   (`kernel/web/priv_origin_policy_trust.h`).
 
-Production roots must be RSA-2048..4096 with an odd exponent >= 65537
-(the build refuses anything else).
+Production roots must have a modulus of exactly 2048, 3072 or 4096 bits
+(top bit set, odd) and an odd exponent >= 65537 (the build refuses
+anything else).
 
 ## Regenerating the dev keypair
 

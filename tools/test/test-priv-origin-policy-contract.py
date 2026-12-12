@@ -118,17 +118,29 @@ def firmware_flavour_split() -> None:
     check("DUETOS_BUILD_FLAVOR == 1" in fwt[:split], "firmware_package_trust.h: the dev root split is not on Debug")
     check("kFwDevRootTrusted || !FwTrustRootsContainDevKey()" in fwt,
           "firmware_package_trust.h: the release static_assert against the dev firmware key is gone")
-    check("static_assert(FwTrustRootKeyShapeOk(kFwProductionTrustRoot)" in fwt and "r.modulus_len < 256u" in fwt
+    check("static_assert(FwTrustRootKeyShapeOk(kFwProductionTrustRoot)" in fwt and "r.modulus_len != 256u" in fwt
+          and "(r.modulus_be[0] & 0x80u) == 0u" in fwt and "(r.modulus_be[r.modulus_len - 1u] & 1u) == 0u" in fwt
           and "e >= 65537u" in fwt, "firmware_package_trust.h: production root key-shape static_assert is gone")
     cmake = read("CMakeLists.txt")
-    m = re.search(r"if\(_duetos_is_debug\)\s*option\(DUETOS_FW_REQUIRE_SIGNATURE [^)]*OFF\)\s*else\(\)\s*"
-                  r"option\(DUETOS_FW_REQUIRE_SIGNATURE [^)]*ON\)", cmake)
+    m = re.search(r"if\(_duetos_is_debug\)\s*set\(_duetos_fw_sig_default OFF\)\s*else\(\)\s*"
+                  r"set\(_duetos_fw_sig_default ON\)", cmake)
     check(m is not None, "root CMakeLists.txt: DUETOS_FW_REQUIRE_SIGNATURE must default OFF in Debug, ON otherwise")
+    check("option(DUETOS_FW_REQUIRE_SIGNATURE" not in cmake and "_DUETOS_FW_SIG_AUTO" in cmake,
+          "root CMakeLists.txt: the signature default is cache-sticky across flavour changes again")
+    check(re.search(r"if\(NOT _duetos_is_debug AND NOT DUETOS_FW_REQUIRE_SIGNATURE\)\s*message\(WARNING", cmake)
+          is not None, "root CMakeLists.txt: no warning when a non-Debug build turns firmware signatures off")
     check("add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=1)" in cmake,
           "root CMakeLists.txt does not pass DUETOS_FW_REQUIRE_SIGNATURE to the compiler")
     check("file(TO_CMAKE_PATH \"${DUETOS_FW_TRUST_ROOT_HEADER}\"" in cmake,
           "root CMakeLists.txt: the trust-root header path is not normalised to forward slashes")
     fwp = read("kernel/loader/firmware_package.cpp")
+    check("#if defined(DUETOS_FW_REQUIRE_SIGNATURE) && !DUETOS_FW_REQUIRE_SIGNATURE" in fwp,
+          "FwPackageSignatureRequired must fail closed when DUETOS_FW_REQUIRE_SIGNATURE is undefined")
+    check("KLOG_" not in re.sub(r"//[^\n]*", "", fwp),
+          "firmware_package.cpp logs again: a self-test refusal could mask a later real one")
+    ldr = read("kernel/loader/firmware_loader.cpp")
+    check("fs::RamfsIsNodeMutable(n)" in ldr and "WarnPackageRefused(req, pkg)" in ldr,
+          "firmware_loader.cpp: raw blobs must be image-only and every refused package must WARN")
     check("if (!kFwDevRootTrusted)" in fwp and "if (FwPackageSignatureRequired())" in fwp,
           "FwPackageSelfTest is not flavour-aware (would panic a release+selftests boot)")
     load = read("kernel/web/priv_origin_policy_load.cpp")

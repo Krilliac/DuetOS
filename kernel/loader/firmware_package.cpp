@@ -6,7 +6,6 @@
 #include "crypto/sha256.h"
 #include "loader/firmware_package_test_vectors.h"
 #include "loader/firmware_package_trust.h"
-#include "log/klog.h"
 
 namespace duetos::core
 {
@@ -153,40 +152,18 @@ const char* FwPackageSourceKindName(FwPackageSourceKind source_kind)
 
 bool FwPackageSignatureRequired()
 {
-#if defined(DUETOS_FW_REQUIRE_SIGNATURE) && DUETOS_FW_REQUIRE_SIGNATURE
-    return true;
-#else
+    // Fail closed: only an explicit DUETOS_FW_REQUIRE_SIGNATURE=0 (the root
+    // CMake option, Debug default) turns the requirement off. A TU built
+    // without the define (a hosted harness, a forgotten flag) requires it.
+#if defined(DUETOS_FW_REQUIRE_SIGNATURE) && !DUETOS_FW_REQUIRE_SIGNATURE
     return false;
+#else
+    return true;
 #endif
 }
 
 namespace
 {
-
-// One WARN per boot for the first package refused for want of a trusted
-// signature, so a release image without a production root says WHY its
-// firmware does not load. A flag, not a counter: later refusals stay quiet
-// (each caller already gets PermissionDenied). Any thread; relaxed atomic.
-bool g_untrusted_warned = false;
-
-void WarnUntrustedOnce(u16 pubkey_id, bool had_signature)
-{
-    (void)pubkey_id; // only consumed by KLOG_WARN_V, which a host shim may compile out
-    if (__atomic_exchange_n(&g_untrusted_warned, true, __ATOMIC_RELAXED))
-        return;
-    if (kFwTrustRootCount == 0u)
-        KLOG_WARN("loader/firmware_package",
-                  "DUETFWPK package refused: this build trusts no signing root (release build without "
-                  "DUETOS_FW_TRUST_ROOT_HEADER) - every firmware package fails closed");
-    else if (had_signature)
-        KLOG_WARN_V("loader/firmware_package",
-                    "DUETFWPK package refused: signature missing a trusted root or failed to verify; pubkey_id",
-                    pubkey_id);
-    else
-        KLOG_WARN("loader/firmware_package",
-                  "DUETFWPK package refused: unsigned, and this build requires signed firmware "
-                  "(DUETOS_FW_REQUIRE_SIGNATURE)");
-}
 
 const FwTrustRoot* LookupTrustRoot(u16 pubkey_id)
 {
@@ -359,17 +336,14 @@ bool FwPackageLooksLike(const u8* blob, u32 blob_size)
     // already matched above, so we know any signature failure here
     // is an authenticity problem (wrong key, forged sig, malformed
     // trailer fields), not a transport corruption.
+    // Refusals are reported by the caller (firmware_loader.cpp WARNs per
+    // refused load); the parser stays silent so self-tests and the policy
+    // parser cannot mask a later real refusal.
     if (!VerifyTrailer(blob, blob_size, payload_offset, payload_size, parsed))
-    {
-        WarnUntrustedOnce(parsed->signature_pubkey_id, true);
         return ::duetos::core::Err{ErrorCode::PermissionDenied};
-    }
 
     if (FwPackageSignatureRequired() && !parsed->signature_verified)
-    {
-        WarnUntrustedOnce(0, false);
         return ::duetos::core::Err{ErrorCode::PermissionDenied};
-    }
 
     return ::duetos::core::Result<void>{};
 }

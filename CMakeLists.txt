@@ -108,10 +108,43 @@ endif()
 #     release build without DUETOS_FW_TRUST_ROOT_HEADER refuses every package.
 set(DUETOS_FW_TRUST_ROOT_HEADER "" CACHE FILEPATH "Production firmware/policy trust-root header (empty: none)")
 set(DUETOS_PRIV_ORIGIN_POLICY "" CACHE FILEPATH "Signed privileged-origin policy to embed (empty: none)")
+# The default follows the flavour. A plain option() would stick in the cache,
+# so a Debug dir reconfigured as Release would silently keep OFF: track the
+# value we derived (_DUETOS_FW_SIG_AUTO) and re-derive on a flavour change
+# unless the user changed it (cache value != last derived value => explicit).
 if(_duetos_is_debug)
-    option(DUETOS_FW_REQUIRE_SIGNATURE "Refuse firmware packages without a trusted signature" OFF)
+    set(_duetos_fw_sig_default OFF)
 else()
-    option(DUETOS_FW_REQUIRE_SIGNATURE "Refuse firmware packages without a trusted signature" ON)
+    set(_duetos_fw_sig_default ON)
+endif()
+if(NOT DEFINED DUETOS_FW_REQUIRE_SIGNATURE)
+    set(DUETOS_FW_REQUIRE_SIGNATURE ${_duetos_fw_sig_default} CACHE BOOL
+        "Refuse firmware packages without a trusted signature (default: ON unless Debug)")
+    set(_DUETOS_FW_SIG_AUTO ${_duetos_fw_sig_default} CACHE INTERNAL "last flavour-derived FW signature default")
+else()
+    if(DUETOS_FW_REQUIRE_SIGNATURE)
+        set(_duetos_fw_sig_current ON)
+    else()
+        set(_duetos_fw_sig_current OFF)
+    endif()
+    # No tracking yet. A fresh -D on the command line (cache TYPE still
+    # UNINITIALIZED) is explicit. A cache written by the old option() is
+    # adopted as derived when it matches this flavour's default.
+    get_property(_duetos_fw_sig_type CACHE DUETOS_FW_REQUIRE_SIGNATURE PROPERTY TYPE)
+    if(NOT DEFINED _DUETOS_FW_SIG_AUTO AND NOT _duetos_fw_sig_type STREQUAL "UNINITIALIZED"
+       AND _duetos_fw_sig_current STREQUAL _duetos_fw_sig_default)
+        set(_DUETOS_FW_SIG_AUTO ${_duetos_fw_sig_default} CACHE INTERNAL "last flavour-derived FW signature default")
+    endif()
+    if(DEFINED _DUETOS_FW_SIG_AUTO AND _duetos_fw_sig_current STREQUAL _DUETOS_FW_SIG_AUTO
+       AND NOT _duetos_fw_sig_default STREQUAL _DUETOS_FW_SIG_AUTO)
+        set(DUETOS_FW_REQUIRE_SIGNATURE ${_duetos_fw_sig_default} CACHE BOOL
+            "Refuse firmware packages without a trusted signature (default: ON unless Debug)" FORCE)
+        set(_DUETOS_FW_SIG_AUTO ${_duetos_fw_sig_default} CACHE INTERNAL "last flavour-derived FW signature default")
+    endif()
+endif()
+if(NOT _duetos_is_debug AND NOT DUETOS_FW_REQUIRE_SIGNATURE)
+    message(WARNING "DUETOS_FW_REQUIRE_SIGNATURE is OFF in a non-Debug build: this kernel accepts UNSIGNED "
+                    "firmware packages. Reconfigure with -DDUETOS_FW_REQUIRE_SIGNATURE=ON unless that is intended.")
 endif()
 if(DUETOS_FW_REQUIRE_SIGNATURE)
     add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=1)

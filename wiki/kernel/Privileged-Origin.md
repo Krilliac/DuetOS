@@ -110,21 +110,22 @@ selected root's id (ids are unique, `static_assert` in
 root); the id itself is not in the signed bytes (the FWSG format signs
 header + payload only, and changing that would break firmware). The
 production header is public key material only; its contract is documented in
-`firmware_package_trust.h`; the build refuses a production root shorter than
-RSA-2048, longer than RSA-4096, or with an even exponent or one below 65537.
+`firmware_package_trust.h`; the build requires a production root modulus of
+exactly 2048, 3072 or 4096 bits (top bit set) that is odd, with an odd
+exponent >= 65537.
 
 **Firmware follows the same split.** `kFwTrustRoots` holds the dev root only
 in Debug (plus the production root when supplied); in every other flavour it
 holds the production root or nothing, and a `static_assert` fails a release
 build that would trust the dev key. `DUETOS_FW_REQUIRE_SIGNATURE` is a real
 root-CMake option, default OFF in Debug and ON otherwise, so a release build
-without a production root refuses every `DUETFWPK` package, with one
-`KLOG_WARN [loader/firmware_package]` per boot naming why. The default QEMU
-images embed no firmware (`/lib/firmware` is empty unless
-`DUETOS_FIRMWARE_STAGING_DIR` is set), so debug boots are unaffected. Raw
-(non-`DUETFWPK`) blobs staged into `/lib/firmware` are still accepted
-unverified by `firmware_loader.cpp`; they come only from the read-only image
-ramfs.
+without a production root refuses every `DUETFWPK` package, and the firmware
+loader logs a `[W] core/fw-loader ... REFUSED` line with the reason for each
+refused load. The default QEMU images embed no firmware (`/lib/firmware` is
+empty unless `DUETOS_FIRMWARE_STAGING_DIR` is set), so debug boots are
+unaffected. Raw (non-`DUETFWPK`) blobs are trusted by the image: the loader
+refuses runtime-created ramfs nodes, so only image-baked blobs load
+(`wiki/kernel/Loader.md` "Firmware Loader").
 
 **When it loads.** Once per boot, on first browser use: `DoFetch` (the
 browser-fetch worker, never under `CompositorLock`) calls
