@@ -133,6 +133,11 @@ with the allocation bitmap as the authority for "free":
   operation, sets the boot sector's VolumeFlags.VolumeDirty bit (offset 106,
   bit 1; outside the boot checksum) so Windows / fsck.exfat check the volume;
   DuetOS never clears it.
+- GAP: VolumeDirty is set only after a leak or failed flush, not before the
+  first metadata change of every mutating operation (and cleared at a clean
+  unmount) - so a crash mid-operation leaves the bit clear.
+  exFAT has no clean-unmount hook yet (only `ExfatForgetVolume`, also used on
+  device loss); revisit when one lands.
 - **Shrink** (`TruncateLoc`): (flush if materialized) -> W Stream Extension
   -> flush -> W FAT[last kept] = EOC -> flush -> free the tail (FAT + bitmap)
   -> flush. A failed flush stops before any release (the tail leaks, WARN).

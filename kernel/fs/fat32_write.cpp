@@ -703,8 +703,8 @@ struct ScanCandidate
 
 struct ScanState
 {
-    u32 window_base; // window covers clusters [window_base, window_end)
-    u32 window_end;
+    u64 window_base; // window covers clusters [window_base, window_end)
+    u64 window_end;
     u32 floor; // pass 1 collects only repeats above this cluster
     u32 batch_count;
     bool batch_more; // pass 1 dropped a repeat: walk the window again
@@ -717,6 +717,7 @@ struct ScanTotals
     u64 cluster_end; // first cluster number past the volume
     u64 io;          // budget consumed
     bool bad_first_cluster;
+    bool window_overflow;                // a first cluster past the windows: fail closed
     u32 window_records[kScanMaxWindows]; // counting walk: first clusters per window (saturating)
 };
 
@@ -855,7 +856,13 @@ void ScanVisitCount(u64 /*lba*/, u32 /*off*/, const DirEntry& e, ScanState& /*st
         g_scan_totals.bad_first_cluster = true;
         return;
     }
-    u32& n = g_scan_totals.window_records[(c - 2u) / kScanWindowClusters];
+    const u64 window = (u64(c) - 2u) / kScanWindowClusters;
+    if (window >= kScanMaxWindows)
+    {
+        g_scan_totals.window_overflow = true;
+        return;
+    }
+    u32& n = g_scan_totals.window_records[window];
     if (n != 0xFFFFFFFFu)
         ++n;
 }
@@ -868,7 +875,7 @@ void ScanVisitFindRepeats(u64 /*lba*/, u32 /*off*/, const DirEntry& e, ScanState
     const u32 c = e.first_cluster;
     if (c < st.window_base || c >= st.window_end)
         return;
-    const u32 bit = c - st.window_base;
+    const u32 bit = static_cast<u32>(c - st.window_base); // < kScanWindowClusters
     const u8 mask = static_cast<u8>(1u << (bit & 7u));
     if ((g_scan_window[bit >> 3] & mask) == 0)
     {
@@ -994,6 +1001,13 @@ void Fat32ReconcileSharedChains(const Volume& v)
         ScanIncomplete(v, why);
         return;
     }
+    // CheckGeometry caps the volume at kMaxDataClusters, which the windows
+    // cover; this is the fail-closed backstop for every window index below.
+    if (g_scan_totals.window_overflow || g_scan_totals.cluster_end - 2u > u64(kScanMaxWindows) * kScanWindowClusters)
+    {
+        ScanIncomplete(v, "cluster numbers beyond the scan windows");
+        return;
+    }
     if (g_scan_totals.bad_first_cluster)
     {
         KLOG_WARN("fs/fat32", "mount: a record names a cluster outside the volume; volume needs fsck");
@@ -1011,8 +1025,8 @@ void Fat32ReconcileSharedChains(const Volume& v)
         for (;;)
         {
             VZero(&st, sizeof(st));
-            st.window_base = static_cast<u32>(base);
-            st.window_end = static_cast<u32>(end);
+            st.window_base = base;
+            st.window_end = end;
             st.floor = floor;
             VZero(g_scan_window, static_cast<u32>((end - base + 7u) / 8u));
             if (!ScanTree(v, &ScanVisitFindRepeats, st, &why) ||
@@ -1578,7 +1592,8 @@ bool Fat32RecordLoad(const Volume& v, const RecordLoc& loc, DirEntry* out)
         return false;
     FormatShortName(raw, out->name);
     out->attributes = raw[11];
-    out->first_cluster = static_cast<u32>(LeU16(raw + 26)) | (static_cast<u32>(LeU16(raw + 20)) << 16);
+    out->first_cluster =
+        (static_cast<u32>(LeU16(raw + 26)) | (static_cast<u32>(LeU16(raw + 20)) << 16)) & kClusterNumberMask;
     out->size_bytes = LeU32(raw + 28);
     out->mtime_time = LeU16(raw + 22);
     out->mtime_date = LeU16(raw + 24);

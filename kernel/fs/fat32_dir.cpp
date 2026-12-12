@@ -29,6 +29,7 @@
 
 #include "fs/fat32.h"
 
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_internal.h"
 #include "fs/object_generation.h"
@@ -189,7 +190,7 @@ void DecodeEntry(const u8* e, DirEntry& out)
     out.attributes = e[11];
     const u16 cl_lo = LeU16(e + 26);
     const u16 cl_hi = LeU16(e + 20);
-    out.first_cluster = (u32(cl_hi) << 16) | u32(cl_lo);
+    out.first_cluster = ((u32(cl_hi) << 16) | u32(cl_lo)) & kClusterNumberMask;
     out.size_bytes = LeU32(e + 28);
     out.mtime_time = LeU16(e + 22); // FAT write-time (WrtTime)
     out.mtime_date = LeU16(e + 24); // FAT write-date (WrtDate)

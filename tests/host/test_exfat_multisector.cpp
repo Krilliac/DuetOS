@@ -1367,10 +1367,10 @@ void CreateExfatVictimWithStaleSlack(Volume* vol, const ExfatLayout& lay)
     std::memset(d.bytes.data() + cluster_off + (kExfatVictim.size() % 512u), 0xEE, 512u - kExfatVictim.size() % 512u);
 }
 
-// Fill the one-sector root cluster to slot 14 (victim 3 + filler 3 + two
-// long-named files of 4 slots each), so the next 3-slot set takes slots 14
-// and 15 and the first slot of a newly grown root cluster: a dirent set that
-// spans two sectors.
+// Fill slots 1-14 of the one-sector (16-slot) root cluster - slot 0 is the
+// Allocation Bitmap entry; victim 3 + filler 3 + two long-named files of 4
+// slots each - so the next 3-slot set takes slot 15 and the first two slots
+// of a newly grown root cluster: a dirent set that spans two sectors.
 void CreateExfatVictimAndFillRoot(Volume* vol, const ExfatLayout& lay)
 {
     CreateExfatVictim(vol, lay);

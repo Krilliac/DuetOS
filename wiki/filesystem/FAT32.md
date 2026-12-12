@@ -219,7 +219,10 @@ and the mount WARNs "needs fsck" and fires the (reused)
 and the scan stops. A scan that cannot finish (I/O error, malformed or
 cyclic directory, exhausted budget - e.g. a crafted cross-linked
 directory DAG) inhibits frees for that mount (WARN + probe); the next
-mount scans again. A rename whose source and destination share a chain
+mount scans again. The probe refuses a BPB claiming more than 0x0FFFFFF5
+data clusters (`GeometryStatus::TooManyClusters`: cluster numbers are
+28-bit), dirent first clusters are masked to 28 bits, and the scan fails
+closed (incomplete) on any first cluster past its 256 windows. A rename whose source and destination share a chain
 but differ is refused. Whether Windows / Linux honour the clean bit is
 unverified. Host test: `test_fat32_mount_scan_w2f2` (5 GiB sparse
 volume, 12,000 files, 6,000 pairs 2^20 clusters apart, 100 twins, a

@@ -27,6 +27,12 @@ namespace duetos::fs::fat32
 
 inline constexpr u32 kMinSectorBytes = 512u;
 inline constexpr u32 kDefaultScratchBytes = 4096u;
+// FAT32 cluster numbers are 28-bit; the top nibble of a FAT entry or a
+// dirent's first cluster is reserved and ignored (Microsoft FAT spec).
+inline constexpr u32 kClusterNumberMask = 0x0FFFFFFFu;
+// Most data clusters a FAT32 volume can have (cluster numbers 2..0x0FFFFFF6;
+// 0x0FFFFFF7 is the bad-cluster mark). Larger counts are not FAT32.
+inline constexpr u64 kMaxDataClusters = 0x0FFFFFF5u;
 
 enum class GeometryStatus : u8
 {
@@ -41,6 +47,7 @@ enum class GeometryStatus : u8
     DataStartOverflow,
     DataStartMismatch,
     TotalSectorsTooSmall,
+    TooManyClusters,
 };
 
 struct Geometry
@@ -103,6 +110,10 @@ struct Geometry
         return GeometryStatus::DataStartMismatch;
     if (g.total_sectors < g.data_start_sector)
         return GeometryStatus::TotalSectorsTooSmall;
+    // Every cluster number must fit in 28 bits; per-volume tables (e.g. the
+    // mount scan's windows) are sized from this bound.
+    if ((static_cast<u64>(g.total_sectors) - g.data_start_sector) / g.sectors_per_cluster > kMaxDataClusters)
+        return GeometryStatus::TooManyClusters;
 
     return GeometryStatus::Ok;
 }
@@ -174,6 +185,8 @@ template <typename Vol>
         return "DataStartMismatch";
     case GeometryStatus::TotalSectorsTooSmall:
         return "TotalSectorsTooSmall";
+    case GeometryStatus::TooManyClusters:
+        return "TooManyClusters";
     }
     return "Unknown";
 }

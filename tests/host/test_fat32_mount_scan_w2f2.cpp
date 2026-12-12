@@ -489,6 +489,42 @@ void TestCrossLinkedDirectoryDagHitsTheBudget()
     EXPECT_FALSE(CleanBit(g));
 }
 
+// FAT32 cluster numbers are 28-bit: the top nibble of a record's first
+// cluster is reserved and ignored. A record naming 0xF0000000 | c owns c,
+// so beside file 0's record over c (a different size: not a torn-rename
+// twin) it is a shared chain, not "outside the volume".
+void TestReservedClusterBitsAreMasked()
+{
+    const Geo g = BuildImage(&AliasFirst);
+    PlantRecord(g, g.root_cluster, kDirs, "HIGH    BIN", 0x20, 0xF0000000u | AliasFirst(0), 200);
+    const Volume* v = Remount();
+    REQUIRE(v != nullptr);
+    EXPECT_EQ(CountWarns("outside the volume"), 0u);
+    EXPECT_EQ(CountWarns("owned by several records"), 1u);
+    EXPECT_TRUE(Fat32DeleteAtPath(v, "/HIGH.BIN"));
+    EXPECT_EQ(GetFat(g, AliasFirst(0)), 0x0FFFFFFFu); // shared: never freed
+    (void)Fat32Shutdown();
+}
+
+// Crafted geometry: spc 1 and total_sectors near 2^32 claim ~2^32 clusters,
+// past FAT32's 28-bit range, and a record names cluster 2 + 256 * 2^20 (the
+// first cluster past the scan's 256 counting windows). The probe must refuse
+// the volume; before the fix it mounted and the counting walk wrote past
+// window_records (ASan: global-buffer-overflow). Last: aborts under ASan
+// on the unfixed scan.
+void TestOversizedGeometryIsRefused()
+{
+    const Geo g = BuildImage(&AliasFirst);
+    PlantRecord(g, g.root_cluster, kDirs, "HIGH    BIN", 0x20, 0x10000002u, 100);
+    u8* bs = SectorForWrite(0);
+    bs[13] = 1; // sectors per cluster
+    const u32 total = 0xFFFFFFF0u;
+    for (u32 i = 0; i < 4; ++i)
+        bs[32 + i] = static_cast<u8>(total >> (8u * i));
+    EXPECT_TRUE(Remount() == nullptr);
+    (void)Fat32Shutdown();
+}
+
 } // namespace
 
 int main()
@@ -497,7 +533,9 @@ int main()
     TestTwinsBeyondOneBatchAreAllRetired();
     TestIncompleteScanIsNotPermanent();
     TestDirectoryReachedTwiceKeepsItsFiles();
-    TestCrossLinkedDirectoryDagHitsTheBudget(); // last: never terminates on the unbounded scan
+    TestCrossLinkedDirectoryDagHitsTheBudget();
+    TestReservedClusterBitsAreMasked();
+    TestOversizedGeometryIsRefused(); // last: overflows a static array on the unfixed scan
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("fat32_mount_scan_w2f2");
 }
