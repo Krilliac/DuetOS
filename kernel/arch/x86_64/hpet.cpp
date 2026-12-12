@@ -45,6 +45,8 @@ void HpetResetAndEnableCounter()
     Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) | kConfigEnableCnf;
 }
 
+} // namespace
+
 // The single "no usable HPET" transition. Every consumer gates on
 // HpetPeriodFemtoseconds() != 0 (timekeeper, LAPIC calibration, AHCI/NVMe
 // deadlines, pcspk), and HpetReadCounter() returns 0 once g_mmio is null, so
@@ -56,8 +58,6 @@ void HpetDisable()
     g_mmio = nullptr;
     g_period_fs = 0;
 }
-
-} // namespace
 
 void HpetInit()
 {

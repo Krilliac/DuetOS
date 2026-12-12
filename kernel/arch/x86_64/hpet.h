@@ -58,6 +58,13 @@ u64 HpetReadCounter();
 /// ~69841279 fs. Returns 0 if HpetInit wasn't called successfully.
 u32 HpetPeriodFemtoseconds();
 
+/// Mark the HPET unusable: drops the MMIO window AND the period together,
+/// so every consumer gated on HpetPeriodFemtoseconds() != 0 falls back
+/// instead of waiting on a counter that reads 0. Used by HpetInit /
+/// HpetSelfTest and by the timekeeper when its bounded calibration finds
+/// the counter stalled, backwards or jumping. Idempotent. Boot (BSP).
+void HpetDisable();
+
 /// Basic sanity check: read the counter twice (with a bounded busy-
 /// wait between) and verify it advanced and did not go backwards.
 /// Panics on failure — a broken HPET counter is a firmware or

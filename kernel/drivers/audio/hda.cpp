@@ -113,6 +113,20 @@ inline u64 MonotonicNs()
     g_host_ns += 1000000ULL;
     return g_host_ns;
 }
+// Same one-read-per-arm / one-read-per-check shape as the kernel's
+// time::SpinDeadline, over the fake clock above.
+struct SpinDeadline
+{
+    u64 deadline_ns;
+};
+inline SpinDeadline SpinDeadlineAfterNs(u64 ns)
+{
+    return SpinDeadline{MonotonicNs() + ns};
+}
+inline bool SpinDeadlineExpired(const SpinDeadline& d)
+{
+    return MonotonicNs() >= d.deadline_ns;
+}
 } // namespace time
 
 #define KLOG_WARN(subsys, msg)                                                                                         \
@@ -800,10 +814,12 @@ bool SameControllerBdf(const AudioControllerInfo& lhs, const AudioControllerInfo
 u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
 {
     *timed_out = false;
-    const u64 idle_deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
+    // SpinDeadline, not a raw MonotonicNs() deadline: it stays bounded
+    // when no clocksource exists (MonotonicNs() frozen at 0).
+    const time::SpinDeadline idle_deadline = time::SpinDeadlineAfterNs(kHdaVerbTimeoutNs);
     while ((Mmio16(a, kHdaRegIcis) & kHdaIcisIcb) != 0)
     {
-        if (time::MonotonicNs() >= idle_deadline)
+        if (time::SpinDeadlineExpired(idle_deadline))
         {
             *timed_out = true;
             return 0;
@@ -816,7 +832,7 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
     Mmio32Write(a, kHdaRegIcoi, verb);
     Mmio16Write(a, kHdaRegIcis, kHdaIcisIcb);
 
-    const u64 deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(kHdaVerbTimeoutNs);
     for (;;)
     {
         const u16 ics = Mmio16(a, kHdaRegIcis);
@@ -826,7 +842,7 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
             Mmio16Write(a, kHdaRegIcis, kHdaIcisIrv); // ack IRV
             return resp;
         }
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
         {
             *timed_out = true;
             return 0;
@@ -887,7 +903,7 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
     mm::DmaSyncForDevice(g.dma, kHdaCorbOffset, kHdaCorbBytes);
     Mmio16Write(ctrl, kHdaRegCorbwp, g.corb_wp);
 
-    const u64 deadline = time::MonotonicNs() + kHdaVerbTimeoutNs;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(kHdaVerbTimeoutNs);
     for (;;)
     {
         const u16 rirb_wp_now = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
@@ -927,7 +943,7 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
                 return solicited;
             continue; // only unsolicited traffic so far; keep waiting
         }
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
         {
             // One-time, kept (gated) diagnostic — the CORB stall
             // fingerprint a future regression in this area needs.
@@ -1308,11 +1324,11 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
 }
 
 // Busy-wait for `ns` of monotonic time with I/O-port delays (lets an
-// emulator advance its clock).
+// emulator advance its clock). Bounded without a clocksource too.
 void SpinWaitNs(u64 ns)
 {
-    const u64 deadline = time::MonotonicNs() + ns;
-    while (time::MonotonicNs() < deadline)
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(ns);
+    while (!time::SpinDeadlineExpired(deadline))
     {
         arch::Inb(0x80);
         CpuPause();
@@ -1322,12 +1338,12 @@ void SpinWaitNs(u64 ns)
 // Poll `offset` until (value & mask) == want or `timeout_ns` passes.
 bool WaitReg32(const AudioControllerInfo& a, u64 offset, u32 mask, u32 want, u64 timeout_ns)
 {
-    const u64 deadline = time::MonotonicNs() + timeout_ns;
+    const time::SpinDeadline deadline = time::SpinDeadlineAfterNs(timeout_ns);
     for (;;)
     {
         if ((Mmio32(a, offset) & mask) == want)
             return true;
-        if (time::MonotonicNs() >= deadline)
+        if (time::SpinDeadlineExpired(deadline))
             return false;
         arch::Inb(0x80);
         CpuPause();
@@ -1529,8 +1545,8 @@ void TeardownMsi(const AudioControllerInfo& a)
     u16 statests = Mmio16(target, kHdaRegStatests);
     if (statests == 0u)
     {
-        const u64 wake_deadline = time::MonotonicNs() + kHdaStatestsWaitNs;
-        while (time::MonotonicNs() < wake_deadline)
+        const time::SpinDeadline wake_deadline = time::SpinDeadlineAfterNs(kHdaStatestsWaitNs);
+        while (!time::SpinDeadlineExpired(wake_deadline))
         {
             statests = Mmio16(target, kHdaRegStatests);
             if (statests != 0u)

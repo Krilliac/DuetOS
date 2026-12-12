@@ -134,6 +134,7 @@ struct FakeBacking
 {
     std::vector<u8> bytes;
     bool fail_writes = false;
+    i64 fail_errno = -5; // what a failing write returns (-EIO: transient)
     u32 write_calls = 0;
 };
 
@@ -157,7 +158,7 @@ i64 FakeWrite(void* ctx, u64 off, const void* src, u64 len, u64)
     auto* b = static_cast<Ctx*>(ctx)->backing;
     ++b->write_calls;
     if (b->fail_writes)
-        return -5; // EIO: device error, disk full, ...
+        return b->fail_errno; // -EIO: device error; -ENOENT: backing gone
     if (b->bytes.size() < off + len)
         b->bytes.resize(off + len);
     std::memcpy(b->bytes.data() + off, src, len);
@@ -318,6 +319,99 @@ void TestCleanReleaseStillTearsDown()
     EXPECT_FALSE(PageCacheFileIdentityInUse(0, 4, 0));
 }
 
+void TestPermanentErrorIsNotRetained()
+{
+    static FakeBacking b{};
+    b.bytes.assign(4096, 0x00);
+    b.fail_writes = true;
+    b.fail_errno = -2; // ENOENT: no retry can ever deliver it
+    static Ctx ctx{&b, 0};
+    PageCacheFile* f = PageCacheFileOpen(MakeId(5), 4096, &kOps, &ctx);
+    EXPECT_TRUE(f != nullptr);
+    if (f == nullptr)
+        return;
+    DirtyPage(f, 0, 0x51);
+    const u64 dropped_before = PageCacheStatsRead().dropped_dirty_pages;
+    PageCacheFileRelease(f);
+    EXPECT_EQ(ctx.destroys, 1u);
+    EXPECT_EQ(b.write_calls, 1u);
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+    EXPECT_EQ(PageCacheStatsRead().dropped_dirty_pages, dropped_before + 1u);
+}
+
+void TestSeveralRetainedFilesAllRetried()
+{
+    // Three failing files are retained; once the device recovers, the
+    // oldest-first retry reaches every one of them (no starvation behind
+    // the newest): two retries per unrelated open + release.
+    static FakeBacking b[3]{};
+    static Ctx ctx[3]{};
+    for (u32 i = 0; i < 3; ++i)
+    {
+        b[i].bytes.assign(4096, 0x00);
+        b[i].fail_writes = true;
+        ctx[i] = Ctx{&b[i], 0};
+        PageCacheFile* f = PageCacheFileOpen(MakeId(10 + i), 4096, &kOps, &ctx[i]);
+        EXPECT_TRUE(f != nullptr);
+        if (f == nullptr)
+            return;
+        DirtyPage(f, 0, static_cast<u8>(0x60 + i));
+        PageCacheFileRelease(f);
+    }
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 3u);
+    for (u32 i = 0; i < 3; ++i)
+        b[i].fail_writes = false;
+    ReleaseUnrelatedCleanFile(300);
+    ReleaseUnrelatedCleanFile(301);
+    for (u32 i = 0; i < 3; ++i)
+    {
+        EXPECT_EQ(ctx[i].destroys, 1u);
+        EXPECT_EQ(b[i].bytes[0], static_cast<u8>(0x60 + i));
+    }
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+}
+
+void TestRetainedBacklogIsCapped()
+{
+    // More failing files than the backlog cap: retention never exceeds it,
+    // the overflow is dropped loudly (counted), and nothing leaks.
+    constexpr u32 kFiles = 24;
+    constexpr u64 kCapFiles = 16; // mirrors kMaxRetainedFiles
+    static FakeBacking b[kFiles]{};
+    static Ctx ctx[kFiles]{};
+    const u64 evictions_before = PageCacheStatsRead().retained_evictions;
+    for (u32 i = 0; i < kFiles; ++i)
+    {
+        b[i].bytes.assign(4096, 0x00);
+        b[i].fail_writes = true;
+        ctx[i] = Ctx{&b[i], 0};
+        PageCacheFile* f = PageCacheFileOpen(MakeId(400 + i), 4096, &kOps, &ctx[i]);
+        EXPECT_TRUE(f != nullptr);
+        if (f == nullptr)
+            return;
+        DirtyPage(f, 0, 0x70);
+        PageCacheFileRelease(f);
+        EXPECT_TRUE(PageCacheStatsRead().retained_files <= kCapFiles);
+    }
+    u64 destroyed = 0;
+    for (u32 i = 0; i < kFiles; ++i)
+        destroyed += ctx[i].destroys;
+    EXPECT_EQ(destroyed + PageCacheStatsRead().retained_files, static_cast<u64>(kFiles));
+    // The overflow left through the cap (eviction) or, for files retried
+    // most often while the backlog grew, through their retry budget.
+    EXPECT_TRUE(PageCacheStatsRead().retained_evictions > evictions_before);
+    // Recovery drains the rest.
+    for (u32 i = 0; i < kFiles; ++i)
+        b[i].fail_writes = false;
+    for (u32 i = 0; i < kCapFiles; ++i)
+        ReleaseUnrelatedCleanFile(500 + i);
+    EXPECT_EQ(PageCacheStatsRead().retained_files, 0u);
+    destroyed = 0;
+    for (u32 i = 0; i < kFiles; ++i)
+        destroyed += ctx[i].destroys;
+    EXPECT_EQ(destroyed, static_cast<u64>(kFiles));
+}
+
 } // namespace
 
 int main()
@@ -326,5 +420,8 @@ int main()
     TestRetainedFileRetriedByLaterRelease();
     TestPermanentFailureIsBoundedAndCounted();
     TestCleanReleaseStillTearsDown();
+    TestPermanentErrorIsNotRetained();
+    TestSeveralRetainedFilesAllRetried();
+    TestRetainedBacklogIsCapped();
     return duetos_host_test::finish_main("mm_page_cache_retain_w2h");
 }

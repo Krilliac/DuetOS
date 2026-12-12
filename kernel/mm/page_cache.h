@@ -88,9 +88,12 @@ void PageCacheFileRetain(PageCacheFile* file);
 /// dirty), the file object is RETAINED instead -- frames, dirty data and ctx
 /// kept, identity still "in use" -- and retried: a reopen of the same
 /// identity resurrects it, and each later last release of any file retries
-/// one retained file. After a bounded number of failed retries the dirty
-/// pages are dropped with a KLOG_ERROR and PageCacheStats::
-/// dropped_dirty_pages counts them. Also retries one retained file.
+/// one retained file (as do opens, PageCacheWriteback and a once-a-second
+/// retry thread, oldest first). Only transient errors retain: a permanent
+/// one (ENOENT, ESTALE, EROFS, ...) or a gone backing object drops the
+/// data. After a bounded number of failed retries, or when the retained
+/// backlog exceeds its file / page caps (oldest dropped first), the dirty
+/// pages are dropped with a KLOG_ERROR and PageCacheStats counts them.
 void PageCacheFileRelease(PageCacheFile* file);
 
 u64 PageCacheFileSize(const PageCacheFile* file);
@@ -136,6 +139,17 @@ void PageCacheNoteFileWrite(const PageCacheFileIdentity& id, u64 offset, const v
 /// new size report BeyondEof (SIGBUS). No-op when the file is not cached.
 void PageCacheNoteFileTruncate(const PageCacheFileIdentity& id, u64 new_size);
 
+/// The backing object named by `id` is gone (unlinked, replaced by a
+/// rename, its volume unmounted). Retires the cached object's identity so a
+/// later open of the same name never sees its pages, and drops its dirty
+/// data (nowhere to write it; a path-keyed writeback would land in the next
+/// file created under that name). Mappings that still hold the object keep
+/// reading its pages; their stores are never written back. No-op when the
+/// file is not cached. `subtree`: `id.name` is a DIRECTORY that was
+/// removed / renamed: every name-keyed object of `id.dev` under it goes.
+/// Task context, no fs spinlock held (takes the cache mutex).
+void PageCacheNoteFileGone(const PageCacheFileIdentity& id, bool subtree = false);
+
 /// True while a cached file object exists whose identity has backing class
 /// `backing` (the top 16 bits of PageCacheFileIdentity::dev), `ino` and
 /// `gen` -- i.e. a mapping (or dirty pages still to write back) references
@@ -154,6 +168,7 @@ struct PageCacheStats
     u64 writeback_errors;
     u64 retained_files;      // released files kept for a writeback retry (current)
     u64 dropped_dirty_pages; // dirty pages dropped after the retry budget ran out (total)
+    u64 retained_evictions;  // retained files dropped because the backlog caps were hit (total)
 };
 PageCacheStats PageCacheStatsRead();
 

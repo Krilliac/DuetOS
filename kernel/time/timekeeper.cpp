@@ -10,12 +10,15 @@
 
 #include "time/timekeeper.h"
 
+#include "acpi/acpi.h"
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "log/klog.h"
 #include "time/clocksource.h"
 #include "time/hpet_scale.h"
@@ -151,6 +154,83 @@ TscCalibrationResult CalibrateTscFreqHz()
                                         });
 }
 
+// Same bounded calibration against the ACPI PM timer (3.579545 MHz, FADT
+// pm_tmr_blk): the rate source of last resort on a box with no HPET and no
+// CPUID TSC rate (QEMU q35 with hpet=off, HPET disabled by HpetInit /
+// HpetSelfTest). The 24/32-bit counter wraps, so the reference accumulates
+// wrap-safe deltas; the window is far shorter than one wrap (~4.7 s).
+TscCalibrationResult CalibrateTscAgainstPmTimer()
+{
+    const u32 port32 = acpi::PmTimerPort();
+    if (port32 == 0u || port32 > 0xFFFFu)
+    {
+        return TscCalibrationResult{0, TscCalibrationStatus::ReferenceStalled, 0};
+    }
+    const u16 port = static_cast<u16>(port32);
+    const bool is_32bit = acpi::PmTimerIs32Bit();
+    u32 last = arch::Inl(port);
+    u64 ticks = 0;
+    return TscCalibrateAgainstReference(
+        [&]()
+        {
+            const u32 now = arch::Inl(port);
+            ticks += arch::TimerPmTimerDelta(last, now, is_32bit);
+            last = now;
+            // ticks stays below ~2e7 inside the calibration bounds, so the
+            // product fits u64.
+            return (ticks * 1'000'000'000ULL) / arch::kAcpiPmTimerHz;
+        },
+        []() { return ReadTsc(); },
+        []() {
+            asm volatile("pause" ::: "memory");
+        });
+}
+
+// Calibration results that indict the HPET itself (vs. the TSC or the
+// arguments): the counter must not be trusted as a clocksource.
+bool HpetReferenceBroken(TscCalibrationStatus st)
+{
+    return st == TscCalibrationStatus::ReferenceStalled || st == TscCalibrationStatus::ReferenceBackwards ||
+           st == TscCalibrationStatus::ReferenceJumped || st == TscCalibrationStatus::Timeout;
+}
+
+// TSC rate a hypervisor publishes in CPUID 0x40000010 EAX (kHz): the leaf
+// VMware defined and KVM / QEMU (`vmware-cpuid-freq`) expose. Only trusted
+// for those vendor signatures; 0 when absent or implausible.
+u64 HypervisorTscHz()
+{
+    u32 a = 0, b = 0, c = 0, d = 0;
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1U), "c"(0U));
+    if ((c & (1U << 31)) == 0)
+    {
+        return 0; // not running under a hypervisor
+    }
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x40000000U), "c"(0U));
+    const bool vmware = b == 0x61774D56U && c == 0x4D566572U && d == 0x65726177U; // "VMwareVMware"
+    const bool kvm = b == 0x4B4D564BU && c == 0x564B4D56U && d == 0x0000004DU;    // "KVMKVMKVM\0\0\0"
+    if ((!vmware && !kvm) || a < 0x40000010U)
+    {
+        return 0;
+    }
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x40000010U), "c"(0U));
+    const u64 hz = static_cast<u64>(a) * 1000ULL;
+    constexpr u64 kMinHz = 100'000'000ULL;
+    constexpr u64 kMaxHz = 20'000'000'000ULL;
+    return (hz >= kMinHz && hz <= kMaxHz) ? hz : 0;
+}
+
+// Probe value: which reference failed in bits 8+, the status in bits 0-7.
+constexpr u64 kProbeRefHpet = 1;
+constexpr u64 kProbeRefPmTimer = 2;
+
+void ReportCalibrationFailure(const char* msg, u64 reference, const TscCalibrationResult& cal)
+{
+    KLOG_WARN("time", msg);
+    KLOG_DEBUG_V("time", "  calibration status", static_cast<u64>(cal.status));
+    KLOG_DEBUG_V("time", "  calibration iterations", cal.iterations);
+    KBP_PROBE_V(debug::ProbeId::kTscCalibrationFailed, (reference << 8) | static_cast<u64>(cal.status));
+}
+
 } // namespace
 
 u64 ReadTsc()
@@ -178,9 +258,68 @@ bool TscCalibrated()
     return g_tsc_freq_hz != 0;
 }
 
+SpinDeadline SpinDeadlineAfterNs(u64 ns)
+{
+    SpinDeadline d{};
+    d.use_clock = ClocksourceCurrent() != nullptr;
+    // Best known TSC rate: the timekeeper's own calibration, else the
+    // LAPIC-timer bring-up's (HPET / PM timer / PIT), else none.
+    const u64 known_hz = (g_tsc_freq_hz != 0) ? g_tsc_freq_hz : arch::TimerTscFrequencyHz();
+    d.tsc_budget = SpinDeadlineBudgetCycles(ns, known_hz, d.use_clock);
+    if (d.use_clock)
+    {
+        const u64 now = MonotonicNs();
+        d.clock_deadline_ns = (now > ~u64{0} - ns) ? ~u64{0} : now + ns;
+    }
+    d.tsc_start = ReadTsc();
+    return d;
+}
+
+bool SpinDeadlineExpired(const SpinDeadline& deadline)
+{
+    if (deadline.use_clock && MonotonicNs() >= deadline.clock_deadline_ns)
+    {
+        return true;
+    }
+    return ReadTsc() - deadline.tsc_start >= deadline.tsc_budget;
+}
+
+void SpinDelayNs(u64 ns)
+{
+    const SpinDeadline d = SpinDeadlineAfterNs(ns);
+    while (!SpinDeadlineExpired(d))
+    {
+        asm volatile("pause" ::: "memory");
+    }
+}
+
 void TimekeeperInit()
 {
-    const bool hpet_ok = arch::HpetPeriodFemtoseconds() != 0;
+    bool hpet_ok = arch::HpetPeriodFemtoseconds() != 0;
+    u64 hpet_tsc_hz = 0;
+    if (hpet_ok)
+    {
+        // Prove the HPET counts BEFORE registering it: the bounded
+        // calibration window doubles as the liveness check release builds
+        // lack (HpetSelfTest is a boot self-test). A frozen / backwards /
+        // jumping counter registered as the clocksource would freeze
+        // MonotonicNs() and with it every deadline in the kernel.
+        const TscCalibrationResult cal = CalibrateTscFreqHz();
+        if (cal.status == TscCalibrationStatus::Ok)
+        {
+            hpet_tsc_hz = cal.freq_hz;
+        }
+        else
+        {
+            ReportCalibrationFailure("TSC calibration against HPET failed", kProbeRefHpet, cal);
+            if (HpetReferenceBroken(cal.status))
+            {
+                arch::HpetDisable();
+                hpet_ok = false;
+                KLOG_WARN("time", "HPET counter unusable; HPET disabled and not registered as a clocksource");
+            }
+        }
+    }
     if (hpet_ok)
     {
         auto r = ClocksourceRegister(&g_hpet_clocksource);
@@ -191,31 +330,24 @@ void TimekeeperInit()
         }
     }
 
-    // TSC clocksource (plan A2-followup). Registered only if the
-    // CPU advertises the invariant-TSC bit AND a frequency is known.
-    // Rating 300 outranks HPET so a successful registration causes
-    // ClocksourceSelectBest to pick TSC; falling back to HPET on
-    // older silicon is automatic. The frequency comes from a bounded
-    // HPET calibration; without a working HPET it falls back to the
-    // CPUID 0x15 (crystal ratio) / 0x16 (base MHz) rate CpuInfoProbe
-    // derived, so a no-HPET box still gets a monotonic clock.
-    if (CpuHasInvariantTsc())
+    // TSC clocksource (plan A2-followup). With an HPET it is registered
+    // only if the CPU advertises the invariant-TSC bit AND a frequency is
+    // known; rating 300 outranks HPET so ClocksourceSelectBest picks it,
+    // and older silicon stays on HPET. WITHOUT an HPET the TSC is the only
+    // clocksource left, so it is registered even without the invariant bit:
+    // a clock that may drift with P-states beats MonotonicNs() frozen at 0,
+    // which turns every `while (MonotonicNs() < deadline)` wait into a
+    // hang (deep-pass U7 follow-up: HDA init hung under hpet=off).
+    // Rate sources, in order: bounded HPET calibration, CPUID 0x15/0x16
+    // (Intel; AMD parts report neither), hypervisor leaf 0x40000010
+    // (VMware / KVM), bounded ACPI PM timer calibration.
+    // GAP: a box with no HPET, no PM timer (HW-reduced ACPI) and no CPUID /
+    // hypervisor rate still gets no clocksource — revisit with a PIT ch2
+    // calibration; SpinDeadline keeps busy-waits bounded meanwhile.
+    const bool invariant_tsc = CpuHasInvariantTsc();
+    if (invariant_tsc || !hpet_ok)
     {
-        u64 freq_hz = 0;
-        if (hpet_ok)
-        {
-            const TscCalibrationResult cal = CalibrateTscFreqHz();
-            if (cal.status == TscCalibrationStatus::Ok)
-            {
-                freq_hz = cal.freq_hz;
-            }
-            else
-            {
-                KLOG_WARN("time", "TSC calibration against HPET failed; trying the CPUID TSC rate");
-                KLOG_DEBUG_V("time", "  calibration status", static_cast<u64>(cal.status));
-                KLOG_DEBUG_V("time", "  calibration iterations", cal.iterations);
-            }
-        }
+        u64 freq_hz = hpet_tsc_hz;
         if (freq_hz == 0)
         {
             freq_hz = arch::CpuInfoGet().tsc_hz_cpuid;
@@ -223,6 +355,34 @@ void TimekeeperInit()
             {
                 KLOG_WARN_V("time", "TSC rate taken from CPUID 0x15/0x16 (uncalibrated), freq_hz", freq_hz);
             }
+        }
+        if (freq_hz == 0)
+        {
+            freq_hz = HypervisorTscHz();
+            if (freq_hz != 0)
+            {
+                KLOG_WARN_V("time", "TSC rate taken from hypervisor CPUID 0x40000010, freq_hz", freq_hz);
+            }
+        }
+        if (freq_hz == 0)
+        {
+            const TscCalibrationResult cal = CalibrateTscAgainstPmTimer();
+            if (cal.status == TscCalibrationStatus::Ok)
+            {
+                freq_hz = cal.freq_hz;
+                KLOG_WARN_V("time", "TSC rate calibrated against the ACPI PM timer, freq_hz", freq_hz);
+            }
+            else
+            {
+                ReportCalibrationFailure("TSC calibration against the ACPI PM timer failed", kProbeRefPmTimer, cal);
+            }
+        }
+        if (freq_hz > 0 && !invariant_tsc)
+        {
+            // GAP: non-invariant TSC as the only clocksource drifts across
+            // P-/C-state changes — revisit with a PM-timer clocksource fed
+            // by the scheduler tick (wrap accumulation).
+            KLOG_WARN("time", "no HPET: using a non-invariant TSC clocksource (rate may drift)");
         }
         if (freq_hz > 0)
         {
@@ -247,7 +407,7 @@ void TimekeeperInit()
             KLOG_WARN("time", "no TSC frequency available; TSC clocksource not registered");
         }
     }
-    else if (hpet_ok)
+    else
     {
         KLOG_INFO("time", "no invariant TSC; staying on HPET");
     }

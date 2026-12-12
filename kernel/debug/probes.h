@@ -385,6 +385,14 @@ enum class ProbeId : u8
     // red.
     kElfUnwindSmpNoise,
 
+    // Fired from time::TimekeeperInit when the bounded TSC calibration
+    // (time/tsc_calibrate.h) against the HPET or the ACPI PM timer ends
+    // without a rate: the reference stalled, went backwards, jumped, or a
+    // hard bound tripped. ArmedLog: a healthy box never trips it. Caller
+    // passes (reference << 8) | TscCalibrationStatus as `value`
+    // (reference 1 = HPET, 2 = ACPI PM timer).
+    kTscCalibrationFailed,
+
     kCount, // sentinel
 };
 

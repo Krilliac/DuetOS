@@ -210,4 +210,19 @@ inline void PageCacheNoteBackingTruncate(const BackingFileIdentity& file, const 
     mm::PageCacheNoteFileTruncate(PageCacheIdentityFor(file, path), new_size);
 }
 
+/// The object at `path` on a path-keyed backend (RamVol) is gone: unlinked,
+/// renamed away or replaced. `subtree`: `path` was a directory, so every
+/// cached file under it goes too. Retires the cache identity so a file
+/// created later under the same name never sees the old pages or receives
+/// their writeback (see mm::PageCacheNoteFileGone). Call with no fs
+/// spinlock held.
+inline void PageCacheNoteRamVolGone(const char* path, bool subtree)
+{
+    if (path == nullptr || path[0] == '\0')
+        return;
+    // Same identity file_route.cpp's write / truncate notes use.
+    mm::PageCacheNoteFileGone(
+        PageCacheIdentityFor(BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, 0, 0), path), subtree);
+}
+
 } // namespace duetos::fs

@@ -113,6 +113,57 @@ u64 TscToNanos(u64 cycles);
 /// reporting). Cheap (one global load).
 bool TscCalibrated();
 
+/// Bounded busy-wait deadline for code that may run before or without a
+/// clocksource (early boot, no HPET + no usable TSC rate, a clock that
+/// froze). `while (MonotonicNs() < deadline)` spins forever when
+/// MonotonicNs() is stuck at 0; a SpinDeadline always ends:
+///   - with a live clocksource: at the MonotonicNs() deadline, or after a
+///     TSC backstop of kSpinBackstopFactor x the requested time;
+///   - without one: after the requested time in TSC cycles at the known TSC
+///     rate, or at kSpinAssumedMaxTscHz when no rate is known (so the wait
+///     is never SHORTER than requested on any CPU up to that rate).
+/// The TSC is a baseline feature (CpuMinimumFeatureGate), so the bound
+/// holds on every supported CPU. Context: any; no locks, no allocation.
+struct SpinDeadline
+{
+    u64 clock_deadline_ns; // MonotonicNs() deadline when use_clock
+    u64 tsc_start;
+    u64 tsc_budget; // cycles after tsc_start at which the wait ends regardless
+    bool use_clock;
+};
+
+inline constexpr u64 kSpinAssumedMaxTscHz = 10'000'000'000ULL;
+inline constexpr u64 kSpinBackstopFactor = 4;
+
+/// TSC cycles a SpinDeadline of `ns` may take. `known_tsc_hz` 0 = unknown.
+/// Saturates instead of overflowing.
+constexpr u64 SpinDeadlineBudgetCycles(u64 ns, u64 known_tsc_hz, bool clock_live)
+{
+    constexpr u64 kNsPerSec = 1'000'000'000ULL;
+    constexpr u64 kMax = ~u64{0};
+    const u64 hz = (known_tsc_hz != 0) ? known_tsc_hz : kSpinAssumedMaxTscHz;
+    const u64 whole = ns / kNsPerSec;
+    const u64 frac = ns % kNsPerSec;
+    if (whole != 0 && hz > kMax / whole)
+        return kMax;
+    u64 cycles = whole * hz;
+    // frac < 1e9 and hz <= ~1.8e10 keep frac * (hz / 1e9 + 1) well inside u64.
+    const u64 frac_cycles = (frac / 1000ULL) * (hz / 1'000'000ULL) + ((frac % 1000ULL) * hz) / kNsPerSec;
+    cycles = (cycles > kMax - frac_cycles) ? kMax : cycles + frac_cycles;
+    if (clock_live)
+        cycles = (cycles > kMax / kSpinBackstopFactor) ? kMax : cycles * kSpinBackstopFactor;
+    return cycles;
+}
+
+/// Arm a deadline `ns` from now (see SpinDeadline).
+SpinDeadline SpinDeadlineAfterNs(u64 ns);
+
+/// True once the deadline passed (clock or TSC budget, whichever first).
+bool SpinDeadlineExpired(const SpinDeadline& deadline);
+
+/// Busy-wait at least ~`ns` (bounded as SpinDeadline). Spins with `pause`.
+void SpinDelayNs(u64 ns);
+
 /// Boot-time self-test. Verifies that after `TimekeeperInit`:
 ///   - `MonotonicNs()` returns a non-zero, strictly-increasing
 ///     value across two reads (with a tiny busy-wait in between).

@@ -19,6 +19,7 @@
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "time/hpet_scale.h"
+#include "time/timekeeper.h"
 #include "time/tsc_calibrate.h"
 
 #include <array>
@@ -282,6 +283,24 @@ void TestCalibrationBadWindow()
     EXPECT_EQ(r.iterations, 0u);
 }
 
+// --- SpinDeadline budget (no-clocksource busy-wait bound) -------------------
+
+void TestSpinDeadlineBudget()
+{
+    // Known rate, no clock: exactly the requested time in cycles.
+    EXPECT_EQ(SpinDeadlineBudgetCycles(1'000'000, 3'000'000'000ULL, false), 3'000'000u);
+    EXPECT_EQ(SpinDeadlineBudgetCycles(2'500'000'000ULL, 2'000'000'000ULL, false), 5'000'000'000ULL);
+    // Unknown rate, no clock: priced at the assumed maximum so the wait is
+    // never shorter than requested on a slower CPU.
+    EXPECT_EQ(SpinDeadlineBudgetCycles(1'000'000, 0, false), 1'000'000 * (kSpinAssumedMaxTscHz / 1'000'000'000ULL));
+    // Live clock: the TSC budget is only a backstop for a frozen clock.
+    EXPECT_EQ(SpinDeadlineBudgetCycles(1'000'000, 3'000'000'000ULL, true), 3'000'000u * kSpinBackstopFactor);
+    // Never zero for a nonzero wait, never overflows.
+    EXPECT_TRUE(SpinDeadlineBudgetCycles(1, 0, false) != 0);
+    EXPECT_EQ(SpinDeadlineBudgetCycles(~u64{0}, 0, true), ~u64{0});
+    EXPECT_EQ(SpinDeadlineBudgetCycles(0, 3'000'000'000ULL, false), 0u);
+}
+
 } // namespace
 
 int main()
@@ -298,5 +317,6 @@ int main()
     TestCalibrationHealthy();
     TestCalibrationSlowReferenceStillOk();
     TestCalibrationBadWindow();
+    TestSpinDeadlineBudget();
     return duetos_host_test::finish_main("hpet_tsc_calibrate_w2h");
 }
