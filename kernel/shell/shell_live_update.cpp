@@ -339,8 +339,8 @@ void SubcmdReload(u32 argc, char** argv)
 
     // tmpfs source copies into a stack scratch so the spawn path
     // sees a stable buffer for the duration of the parse. Sized
-    // to the writable tmpfs ceiling. ramfs source bypasses the
-    // copy; ResolveImage hands back the raw node pointer.
+    // to the writable tmpfs ceiling. Only an embedded /bin image
+    // bypasses the copy; ResolveImage hands back its node pointer.
     char scratch[duetos::fs::kTmpFsContentMax];
     const u8* bytes = nullptr;
     u64 len = 0;
@@ -362,7 +362,7 @@ void SubcmdReload(u32 argc, char** argv)
     // async; the scheduler reaps on next slot.
     RetirePriorPid(slot);
 
-    // Trust follows the image's origin. Immutable (constinit ramfs)
+    // Trust follows the image's origin. Embedded /bin (constinit ramfs)
     // images keep the historical trusted profile. Bytes from a
     // writable store get the SEC-008 user-launch profile PEEXEC,
     // Files and the Start menu use: no kCapDebug / kCapDiag /

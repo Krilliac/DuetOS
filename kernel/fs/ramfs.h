@@ -230,8 +230,8 @@ bool RamfsNodeRequiresDiagCap(const RamfsNode* n);
 u64 RamfsFileSize(const RamfsNode* n);
 
 /// Synchronised copy-out of up to `len` bytes from `n` starting at `offset`
-/// into `dst`. Returns bytes copied (0 at/past EOF). Dynamic `/proc/*`
-/// snapshot nodes copy under the snapshot lock to prevent torn reads while
+/// into `dst`. Returns bytes copied (0 at/past EOF). Dynamic `/proc/*` and
+/// `/sys/*` snapshot nodes copy under the snapshot lock to prevent torn reads while
 /// heartbeat refreshers publish new buffers.
 u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len);
 

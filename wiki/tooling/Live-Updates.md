@@ -160,8 +160,9 @@ branch doesn't scroll past the verdict at the bottom.
 `<path>` is either a writable tmpfs slot (`/tmp/<leaf>`, capped at
 512 B per the v0 tmpfs ceiling) or a ramfs path. An embedded `/bin`
 image (any size) feeds its bytes to the loader directly; any other
-ramfs file (`/scratch`, `/proc`, `/sys`) is copied out under its
-lock, capped at 512 B like tmpfs.
+ramfs file (`/scratch`, `/proc`, `/sys`, `/lib`, `/etc`) is copied
+out first, capped at 512 B like tmpfs; runtime-republished `/proc`
+and `/sys` snapshot nodes are copied under the snapshot lock.
 
 The implementation is a slim wrapper around the same `SpawnElfFile`
 / `SpawnPeFile` paths the existing `exec` command uses, plus an
@@ -183,7 +184,7 @@ Caps follow the image's origin, not the operator:
   (`CapSetTrusted`, trusted ramfs root, `kFrameBudgetTrusted`,
   `kTickBudgetTrusted`).
 - Anything from a writable or runtime-generated store (tmpfs `/tmp`,
-  ramfs `/scratch`, `/proc` and `/sys` snapshot nodes) spawns with the
+  every ramfs file outside the embedded `/bin` set) spawns with the
   SEC-008 user-launch profile used by PEEXEC, Files and the Start menu:
   `CapSetUserLaunch`, the sandbox ramfs root, 16384 frames. The shell
   prints `[live-update] writable source, spawning untrusted` when this
