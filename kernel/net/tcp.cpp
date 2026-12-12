@@ -555,6 +555,51 @@ TcbId Listen(u32 iface_index, Ipv4Address local_ip, u16 local_port, u32 backlog)
     return MakeId(idx, gen);
 }
 
+namespace
+{
+
+// A queued child is accept()able once its handshake completed, including
+// after the peer half-closed it before accept() (RFC 9293 3.10.7.4: a FIN
+// in ESTABLISHED moves to CLOSE-WAIT). Its received data and the EOF still
+// belong to whoever accepts it.
+bool ChildAcceptable(const internal::Tcb& ct)
+{
+    return ct.state == State::Established || ct.state == State::CloseWait;
+}
+
+// Caller holds g_tcb_lock. Pops the listener's accept ring until it finds
+// an acceptable child of the listener's family. A stale ID (child already
+// dropped) is discarded. A child still allocated but no longer acceptable
+// is reset and dropped here: its only reference was the ring slot just
+// popped, so leaving it would leak the TCB slot and its buffers.
+TcbId PopAcceptableChild(internal::Tcb& lp)
+{
+    using namespace internal;
+    while (lp.backlog_count != 0)
+    {
+        const TcbId child_id = lp.backlog_ring[lp.backlog_tail];
+        lp.backlog_tail = (lp.backlog_tail + 1) % kListenBacklogMax;
+        --lp.backlog_count;
+        Tcb* ct = TcbFromId(child_id);
+        if (ct == nullptr || !ct->in_use)
+            continue; // child was dropped after being queued
+        if (!ct->is_listener && ct->is_ipv6 == lp.is_ipv6 && ChildAcceptable(*ct))
+            return child_id;
+        if (!ct->is_listener)
+        {
+            if (ct->state != State::Closed && ct->state != State::TimeWait)
+            {
+                SendSegment(*ct, kFlagRst | kFlagAck, ct->snd_nxt, ct->rcv_nxt, nullptr, 0);
+                ++g_stats.rst_tx;
+            }
+            DropTcb(u32(ct - &g_tcbs[0]));
+        }
+    }
+    return kInvalidTcbId;
+}
+
+} // namespace
+
 TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_port)
 {
     using namespace internal;
@@ -565,14 +610,10 @@ TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_
         sync::SpinLockRelease(g_tcb_lock, flags);
         return kInvalidTcbId;
     }
-    while (lp->backlog_count != 0)
+    const TcbId child_id = PopAcceptableChild(*lp);
+    if (child_id != kInvalidTcbId)
     {
-        const TcbId child_id = lp->backlog_ring[lp->backlog_tail];
-        lp->backlog_tail = (lp->backlog_tail + 1) % kListenBacklogMax;
-        --lp->backlog_count;
         Tcb* ct = TcbFromId(child_id);
-        if (ct == nullptr || !ct->in_use || ct->state != State::Established)
-            continue; // child was dropped after being queued; discard stale ID
         if (out_peer_ip != nullptr)
             *out_peer_ip = ct->peer_ip;
         if (out_peer_port != nullptr)
@@ -842,24 +883,12 @@ void Close(TcbId id)
         sync::SpinLockRelease(g_tcb_lock, flags);
         return;
     }
+    // Queue the FIN behind every byte already in sndbuf (RFC 9293
+    // 3.10.4). DrainSendBuffer sends what the windows allow now and emits
+    // the FIN once sndbuf is empty -- here, or from a later ACK / window
+    // update -- moving the TCB to FinWait1 / LastAck at that point.
     t->tx_closed = true;
-    // Flush any queued data first; the FIN follows.
     DrainSendBuffer(*t);
-    // Send FIN+ACK after the last data byte.
-    if (t->state == State::Established)
-    {
-        SendSegment(*t, kFlagAck | kFlagFin, t->snd_nxt, t->rcv_nxt, nullptr, 0);
-        ++t->snd_nxt; // FIN consumes one
-        t->state = State::FinWait1;
-        t->rtx_deadline = NowTicks() + t->rto_ticks;
-    }
-    else if (t->state == State::CloseWait)
-    {
-        SendSegment(*t, kFlagAck | kFlagFin, t->snd_nxt, t->rcv_nxt, nullptr, 0);
-        ++t->snd_nxt;
-        t->state = State::LastAck;
-        t->rtx_deadline = NowTicks() + t->rto_ticks;
-    }
     sync::SpinLockRelease(g_tcb_lock, flags);
     SocketNotifyActivity();
 }
@@ -920,23 +949,10 @@ void Release(TcbId id)
         }
         else if (!t->tx_closed)
         {
-            // Inject a FIN if the user hadn't already half-closed.
+            // Inject a FIN if the user hadn't already half-closed. As in
+            // Close(), DrainSendBuffer queues it behind unsent data.
             t->tx_closed = true;
             DrainSendBuffer(*t);
-            if (t->state == State::Established)
-            {
-                SendSegment(*t, kFlagAck | kFlagFin, t->snd_nxt, t->rcv_nxt, nullptr, 0);
-                ++t->snd_nxt;
-                t->state = State::FinWait1;
-                t->rtx_deadline = NowTicks() + t->rto_ticks;
-            }
-            else if (t->state == State::CloseWait)
-            {
-                SendSegment(*t, kFlagAck | kFlagFin, t->snd_nxt, t->rcv_nxt, nullptr, 0);
-                ++t->snd_nxt;
-                t->state = State::LastAck;
-                t->rtx_deadline = NowTicks() + t->rto_ticks;
-            }
             notified_release = true;
         }
     }
@@ -977,7 +993,7 @@ u32 BacklogCount(TcbId listener)
         const TcbId child_id = lp->backlog_ring[cursor];
         cursor = (cursor + 1) % kListenBacklogMax;
         Tcb* ct = TcbFromId(child_id);
-        if (ct != nullptr && ct->in_use && ct->state == State::Established)
+        if (ct != nullptr && ct->in_use && !ct->is_listener && ct->is_ipv6 == lp->is_ipv6 && ChildAcceptable(*ct))
             ++ready;
     }
     return ready;
@@ -1122,14 +1138,10 @@ TcbId AcceptNonblockingV6(TcbId listener, Ipv6Address* out_peer_ip6, u16* out_pe
         sync::SpinLockRelease(g_tcb_lock, flags);
         return kInvalidTcbId;
     }
-    while (lp->backlog_count != 0)
+    const TcbId child_id = PopAcceptableChild(*lp);
+    if (child_id != kInvalidTcbId)
     {
-        const TcbId child_id = lp->backlog_ring[lp->backlog_tail];
-        lp->backlog_tail = (lp->backlog_tail + 1) % kListenBacklogMax;
-        --lp->backlog_count;
         Tcb* ct = TcbFromId(child_id);
-        if (ct == nullptr || !ct->in_use || !ct->is_ipv6 || ct->state != State::Established)
-            continue;
         if (out_peer_ip6 != nullptr)
             *out_peer_ip6 = ct->remote_ip6;
         if (out_peer_port != nullptr)

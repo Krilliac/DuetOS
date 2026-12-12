@@ -74,7 +74,13 @@ u32 OoSegmentCount(const Tcb& t)
 // SYN includes MSS + window scale + SACK-permitted + timestamps;
 // ESTABLISHED only includes timestamps + SACK blocks (when we have
 // out-of-order RX state to report).
-static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, bool* out_emitted_accecn)
+// `opt_budget` caps the bytes the optional, droppable options (SACK
+// blocks, the AccECN option) may grow the block to, so a full-sized data
+// segment still fits its frame. MSS, window scale, SACK-permitted (SYN
+// only) and timestamps (mandatory on every segment once negotiated,
+// RFC 7323 3.2) are never dropped; callers size the payload so those
+// always fit (see SegmentPayloadCap).
+static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, u32 opt_budget, bool* out_emitted_accecn)
 {
     if (out_emitted_accecn != nullptr)
         *out_emitted_accecn = false;
@@ -133,13 +139,16 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, bool* out_em
     // inserts at the first empty slot so a forward walk would
     // bias toward stale entries.
     constexpr u32 kMaxTcpOptBytes = 40;
+    // Word-aligned ceiling for the droppable options below.
+    const u32 opt_cap = (opt_budget < kMaxTcpOptBytes) ? (opt_budget & ~3u) : kMaxTcpOptBytes;
     if (!syn && t.peer_supports_sack)
     {
         const u32 oo_count = OoSegmentCount(t);
-        // Space check: 2 NOP pad + 2 hdr + 8 * emit <= kMaxTcpOptBytes - i.
-        // With Timestamps (12 bytes) already emitted above, 28 bytes remain,
-        // so at most 3 SACK blocks (4 + 24 = 28 -> total 40 bytes) fit.
-        const u32 rem = (kMaxTcpOptBytes > i + 4u) ? (kMaxTcpOptBytes - i - 4u) : 0u;
+        // Space check: 2 NOP pad + 2 hdr + 8 * emit <= opt_cap - i.
+        // With Timestamps (12 bytes) already emitted above and no budget
+        // limit, 28 bytes remain, so at most 3 SACK blocks
+        // (4 + 24 = 28 -> total 40 bytes) fit.
+        const u32 rem = (opt_cap > i + 4u) ? (opt_cap - i - 4u) : 0u;
         const u32 max_blocks = rem / 8u;
         u32 emit = oo_count;
         if (emit > 4u)
@@ -183,9 +192,13 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, bool* out_em
     {
         const bool is_synack = syn && ((flags & kFlagAck) != 0);
         const bool is_ack_change = !syn && ((flags & kFlagAck) != 0) && t.accecn.option_pending;
-        if ((is_synack || is_ack_change) && (kMaxTcpOptBytes - i) >= kAccEcnOptionFullLen)
+        // Room for the option plus its NOP pad to the next word. When it
+        // does not fit, option_pending stays set and the next ACK with
+        // room (a pure ACK always has it) carries the counters.
+        constexpr u32 kAccEcnPaddedLen = (kAccEcnOptionFullLen + 3u) & ~3u;
+        if ((is_synack || is_ack_change) && opt_cap >= i && (opt_cap - i) >= kAccEcnPaddedLen)
         {
-            const u32 written = AccEcnBuildOption(t.accecn, t.accecn.emit_order1, opts + i, kMaxTcpOptBytes - i);
+            const u32 written = AccEcnBuildOption(t.accecn, t.accecn.emit_order1, opts + i, opt_cap - i);
             if (written > 0u)
             {
                 i += written;
@@ -202,7 +215,7 @@ static u32 BuildOptionsWithAccEcn(const Tcb& t, u8 flags, u8* opts, bool* out_em
 
 u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
 {
-    return BuildOptionsWithAccEcn(t, flags, opts, nullptr);
+    return BuildOptionsWithAccEcn(t, flags, opts, 40u, nullptr);
 }
 
 // Parse inbound options. Updates the TCB's peer_supports_* fields
@@ -528,9 +541,15 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
 {
     if (payload_len > kSegmentBytes)
         return false;
+    // Bytes the TCP header + options may use after this payload inside one
+    // Ethernet frame. The droppable options shrink to fit it.
+    const u32 ip_header_len = t.is_ipv6 ? static_cast<u32>(kIpv6HeaderBytes) : 20u;
+    const u32 max_tcp_bytes = static_cast<u32>(kEthFrameMaxBytes) - 14u - ip_header_len;
+    if (payload_len + 20u > max_tcp_bytes)
+        return false;
     u8 opt_block[40];
     bool emitted_accecn = false;
-    const u32 opt_len = BuildOptionsWithAccEcn(t, flags, opt_block, &emitted_accecn);
+    const u32 opt_len = BuildOptionsWithAccEcn(t, flags, opt_block, max_tcp_bytes - 20u - payload_len, &emitted_accecn);
     if (opt_len > sizeof(opt_block))
         return false;
     const u32 tcp_header_len = 20 + opt_len;
@@ -759,13 +778,43 @@ bool PawsReject(const Tcb& t, u32 seg_tsval, u8 flags, bool has_timestamp)
     return static_cast<i32>(seg_tsval - t.ts_recent) < 0;
 }
 
+// Largest payload one data segment may carry. RFC 9293 3.7.1 /
+// RFC 6691: the MSS counts payload only, so the sender subtracts the
+// option bytes every segment carries. Timestamps (12 bytes) ride on
+// every segment once negotiated (RFC 7323 3.2); the optional SACK
+// blocks and AccECN option shrink to the remaining frame room inside
+// SendSegment, so this cap alone keeps every frame <= kEthFrameMaxBytes
+// (1460 MSS + 12 TS + 20 TCP + 20 IPv4 + 14 Eth = 1526 without it).
+// Segments queued for retransmit keep this size, so a retransmit fits too.
+static u32 SegmentPayloadCap(const Tcb& t)
+{
+    constexpr u32 kTimestampOptBytes = 12u;
+    const u32 ts_bytes = t.peer_supports_timestamps ? kTimestampOptBytes : 0u;
+    const u32 ip_header_len = t.is_ipv6 ? static_cast<u32>(kIpv6HeaderBytes) : 20u;
+    const u32 frame_room = static_cast<u32>(kEthFrameMaxBytes) - 14u - ip_header_len - 20u - ts_bytes;
+    u32 cap = (t.mss_send > ts_bytes) ? (t.mss_send - ts_bytes) : 1u;
+    if (cap > frame_room)
+        cap = frame_room;
+    if (cap > kSegmentBytes)
+        cap = kSegmentBytes;
+    return cap;
+}
+
 // Push contiguous bytes from sndbuf onto the wire, honoring snd_wnd,
 // cwnd, and rtx queue depth. Each chunk gets a SegmentBuf entry +
-// rtx_deadline arm.
+// rtx_deadline arm. A chunk is committed (sequenced + queued for
+// retransmit) before it is handed to SendSegment, so a failed transmit
+// is recovered by the retransmit timer like any lost segment.
+//
+// Also owns the deferred FIN of a local close (RFC 9293 3.10.4 CLOSE:
+// "queue this until all preceding SENDs have been segmentized"). Close /
+// Release only set tx_closed; the FIN goes out here once sndbuf is empty,
+// so it always follows the last queued byte.
 void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
 {
     if (t.state != State::Established && t.state != State::CloseWait)
         return;
+    const u32 seg_cap = SegmentPayloadCap(t);
     while (t.sndbuf_count > 0 && t.rtx_count < kRtxQueueMax)
     {
         // How many bytes are still allowed by the receiver window
@@ -776,8 +825,8 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
             break;
         const u32 send_room = wnd - in_flight;
         u32 take = t.sndbuf_count;
-        if (take > t.mss_send)
-            take = t.mss_send;
+        if (take > seg_cap)
+            take = seg_cap;
         if (take > send_room)
             take = send_room;
         if (take == 0)
@@ -809,9 +858,19 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
         t.sndbuf_count -= take;
         ++t.rtx_count;
         t.snd_nxt += take;
-        SendSegment(t, sb.flags, sb.seq, t.rcv_nxt, sb.data, sb.len);
+        if (!SendSegment(t, sb.flags, sb.seq, t.rcv_nxt, sb.data, sb.len))
+            KLOG_DEBUG_V("net/tcp", "data segment transmit failed; left to retransmit timer", sb.seq);
         if (t.rtx_deadline == 0)
             t.rtx_deadline = NowTicks() + t.rto_ticks;
+    }
+    // Deferred FIN: every queued byte is sequenced, so the FIN can take
+    // the next sequence number.
+    if (t.tx_closed && t.sndbuf_count == 0)
+    {
+        SendSegment(t, kFlagAck | kFlagFin, t.snd_nxt, t.rcv_nxt, nullptr, 0);
+        ++t.snd_nxt; // FIN consumes one
+        t.state = (t.state == State::Established) ? State::FinWait1 : State::LastAck;
+        t.rtx_deadline = NowTicks() + t.rto_ticks;
     }
     // Wake any waiter blocked on space.
     if (kSndBufBytes - t.sndbuf_count >= t.mss_send)
@@ -2037,6 +2096,18 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     }
     const Ipv4Address local_ip = interface.ip;
 
+    // RFC 1122 3.2.1.3(g): 127/8 must never appear outside a host. Every
+    // OnSegment caller is a physical NIC (loopback TCP never leaves the
+    // socket layer), so a 127/8 source here is spoofed. Drop it silently:
+    // no RST, no TCB match, no listener.
+    if (peer_ip.octets[0] == 127)
+    {
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        KLOG_ONCE_WARN_V("net/tcp", "dropped martian 127/8-source segment arriving on a NIC (dst port)", dst_port);
+        KLOG_DEBUG_V("net/tcp", "martian loopback-source segment, iface", iface_index);
+        return;
+    }
+
     // Look up an existing TCB by exact 5-tuple.
     const u32 idx = LookupExact(interface.binding, local_ip, dst_port, peer_ip, src_port);
     if (idx != kTcbCap)
@@ -2047,9 +2118,22 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     }
 
     // No matching TCB. If it's a SYN aimed at a listener, accept.
+    bool refused_bound_listener = false;
+    [[maybe_unused]] u8 refused_listener_ip0 = 0; // only read by the DEBUG detail line
     if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) == 0)
     {
-        const u32 lidx = LookupListener(interface.binding, dst_port);
+        u32 lidx = LookupListener(interface.binding, dst_port);
+        // A listener bound to a specific address only serves segments
+        // addressed to it. The interface address is the destination this
+        // NIC path accepts, so a listener bound elsewhere (a loopback or
+        // stale address) must not see wire SYNs: the SYN falls through to
+        // the RST below like any closed port.
+        if (lidx != kTcbCap && !IpZero(g_tcbs[lidx].local_ip) && !IpEq(g_tcbs[lidx].local_ip, local_ip))
+        {
+            refused_bound_listener = true;
+            refused_listener_ip0 = g_tcbs[lidx].local_ip.octets[0];
+            lidx = kTcbCap;
+        }
         if (lidx != kTcbCap)
         {
             const u8* opts = tcp + 20;
@@ -2066,6 +2150,11 @@ void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip,
     if ((flags & kFlagRst) == 0)
         SendStandaloneRst(interface, peer_mac, peer_ip, src_port, dst_port, seq, ack, flags);
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
+    if (refused_bound_listener)
+    {
+        KLOG_ONCE_WARN_V("net/tcp", "refused wire SYN for listener bound to another address (port)", dst_port);
+        KLOG_DEBUG_V("net/tcp", "address-bound listener mismatch, listener ip[0]", refused_listener_ip0);
+    }
 }
 
 void OnSegmentV6(u32 iface_index, const MacAddress& peer_mac, const Ipv6Address& peer_ip6, const Ipv6Address& dst_ip6,

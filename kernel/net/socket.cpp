@@ -1032,6 +1032,18 @@ bool SocketListen(u32 idx, u32 backlog)
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
     }
+    if (s.local_ip.octets[0] == 127)
+    {
+        // Loopback-bound listener (127/8, or ::ffff:127/8 on a dual-stack
+        // socket): served only by the in-kernel loopback short-circuit in
+        // SocketConnect. Never register a wire TCB for it -- 127/8 has no
+        // interface of its own, and a TCB on the active NIC would let LAN
+        // peers reach a service that asked for loopback-only exposure
+        // (RFC 1122 3.2.1.3(g)).
+        s.listening = true;
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return true;
+    }
     if (backlog == 0)
         backlog = 1;
     const u32 cap = (backlog > tcp::kListenBacklogMax) ? tcp::kListenBacklogMax : backlog;
@@ -1045,13 +1057,15 @@ bool SocketListen(u32 idx, u32 backlog)
         if (!InterfaceForLocalAddress(ip, &iface_index) &&
             !ActiveIpv4ConfigRead(&iface_index, &config, Ipv4ConfigRequirement::AddressOnly))
         {
-            if (ip.octets[0] != 127 && !is_v6)
+            // A dual-stack wildcard listener can still serve IPv6 loopback
+            // without an IPv4 interface; an IPv4 listener cannot.
+            if (!is_v6)
                 return false;
             iface_index = 0;
         }
     }
     const tcp::TcbId tcb = tcp::Listen(iface_index, ip, port, cap);
-    if (tcb == tcp::kInvalidTcbId && ip.octets[0] != 127 && !is_v6)
+    if (tcb == tcp::kInvalidTcbId && !is_v6)
         return false;
     flags = sync::SpinLockAcquire(g_sock_lock);
     // The pool lock was dropped across tcp::Listen — a close or a

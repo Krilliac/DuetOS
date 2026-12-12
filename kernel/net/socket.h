@@ -417,7 +417,8 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port);
 
 /// Mark socket as listening (TCP). Allocates a tcp::TcbId via
 /// tcp::Listen with the requested backlog (clamped to
-/// tcp::kListenBacklogMax).
+/// tcp::kListenBacklogMax). A socket bound to 127/8 (or ::ffff:127/8)
+/// gets no wire TCB: only the in-kernel loopback path can reach it.
 bool SocketListen(u32 idx, u32 backlog);
 
 /// Accept the next ready connection. Blocks on the listener's
