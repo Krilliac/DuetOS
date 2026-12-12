@@ -217,12 +217,15 @@ The account snapshot is format v2 (the flags byte). A v1 store has no
 "changed since install" marker, so loading one flags every admin with a
 password `MustChange`: `admin` gets a fresh one-time password, other
 admins change theirs once at the next login. A store that exists but
-cannot be read (wrong key, tampered, unknown flag bits, a newer format)
-is kept byte for byte, never reset: that boot runs on RAM-only default
+cannot be read (empty, a directory, oversized, a short read, wrong key,
+tampered, unknown flag bits, a newer format) is kept byte for byte,
+never reset; only a store that is definitely absent gets fresh defaults: that boot runs on RAM-only default
 accounts with a fresh one-time password, logs `auth store unreadable;
 changes will not be saved`, shows it at the login gate and in `users`,
 and saves nothing until an admin runs `unlock --auth-store`, which
-overwrites the bad store with the current accounts.
+overwrites the bad store with the current accounts (persistence resumes
+only once that write succeeded; it publishes a `PersistenceModeChanged`
+event).
 
 `AuthChangePassword` enforces its own rules for every caller: the new
 password must differ from the old one, and a wrong old password counts
@@ -234,11 +237,15 @@ against the dispatcher's command list by the shell self-test):
 `login <user> <pw> [<new>]`, `su <user> <pw>`, `passwd <old> <new>` and
 `passwd <user> <new> --force` (everything after `passwd` is masked, since
 the form is not known while typing), `useradd <name> <pw> [role]`,
-`drshd passwd <key>`, `wifi connect <ssid> [psk]`. The verb is matched
+`drshd passwd <key>`, `wifi connect <ssid> [psk]`,
+`bt passkey <handle> <n>`. The verb is matched
 as any word of the line, so pipe stages, `time` / `repeat` / `watch` /
 `script` wrappers and aliases that expand to a secret verb are masked
-too, and such lines never enter history. The input line is wiped
-(volatile) after every command.
+too, and such lines never enter history; every redraw of the line being
+edited (log-line redraw, tab completion) goes through the same mask. The
+local line editor's buffer (`g_input`) is wiped after every command, and
+the drsh remote shell wipes its line and frame buffers after each line
+and on every exit from the session (`drsh_shell.cpp`).
 
 The persistence envelope's key is derived via Argon2id from a
 device-bound secret — see the Persistence page for the KEK derivation

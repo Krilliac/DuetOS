@@ -15,6 +15,7 @@
 #include "mm/kheap.h"
 #include "security/event_ring.h"
 #include "security/password_hash.h"
+#include "security/auth_store_read.h"
 #include "security/persistence.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -661,11 +662,14 @@ const char* ResolveSealKey(bool has_custom, const AuthPersistenceBackend& backen
     return kAuthDefaultBootSealKey;
 }
 
-bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
+// Read the sealed store from the default backend. NotFound only when no
+// store exists anywhere; an existing store that cannot be read whole is
+// Unreadable (auth_store_read.h), never mistaken for "no store".
+AuthStoreRead DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
 {
     if (out == nullptr || out_len == nullptr || cap == 0)
     {
-        return false;
+        return AuthStoreRead::Unreadable;
     }
 #if !defined(DUETOS_HOST_TEST)
     if (path != nullptr)
@@ -674,55 +678,56 @@ bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
         bool is_dir = false;
         if (duetos::fs::RamVolStat(path, &sz, &is_dir, nullptr))
         {
-            // Persisted file exists on RamVol: fail closed on empty, directory,
-            // oversized, or unreadable state — never fall back to an older mirror.
-            if (is_dir || sz == 0 || sz > cap)
+            // Persisted file exists on RamVol: never fall back to an older
+            // mirror, and never call an unreadable one "absent".
+            const AuthStoreRead node = AuthStoreClassifyNode(true, is_dir, sz, cap);
+            if (node != AuthStoreRead::Ok)
             {
-                return false;
+                return node;
             }
             const i64 got = duetos::fs::RamVolRead(path, 0, out, sz);
-            if (got != static_cast<i64>(sz))
+            if (AuthStoreClassifyRead(sz, got) != AuthStoreRead::Ok)
             {
-                return false;
+                return AuthStoreRead::Unreadable;
             }
             *out_len = static_cast<u32>(sz);
-            return true;
+            return AuthStoreRead::Ok;
         }
         const duetos::fs::RamfsNode* node = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), path, 64);
         if (node != nullptr)
         {
-            if (node->type != duetos::fs::RamfsNodeType::kFile)
+            const bool is_file = node->type == duetos::fs::RamfsNodeType::kFile;
+            const u64 fsz = is_file ? duetos::fs::RamfsFileSize(node) : 0u;
+            const AuthStoreRead cls = AuthStoreClassifyNode(true, !is_file, fsz, cap);
+            if (cls != AuthStoreRead::Ok)
             {
-                return false;
-            }
-            const u64 fsz = duetos::fs::RamfsFileSize(node);
-            if (fsz == 0 || fsz > cap)
-            {
-                return false;
+                return cls;
             }
             const u64 copied = duetos::fs::RamfsCopyFileBytes(node, 0, out, fsz);
-            if (copied != fsz)
+            if (AuthStoreClassifyRead(fsz, static_cast<i64>(copied)) != AuthStoreRead::Ok)
             {
-                return false;
+                return AuthStoreRead::Unreadable;
             }
             *out_len = static_cast<u32>(fsz);
-            return true;
+            return AuthStoreRead::Ok;
         }
     }
 #else
     (void)path;
 #endif
+    // In-memory fallback (no RamVol yet, or host tests).
     duetos::sync::SpinLockGuard guard(g_auth_lock);
-    if (g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
+    const AuthStoreRead cls = AuthStoreClassifyNode(g_fallback_sealed_len != 0, false, g_fallback_sealed_len, cap);
+    if (cls != AuthStoreRead::Ok)
     {
-        return false;
+        return cls;
     }
     for (u32 i = 0; i < g_fallback_sealed_len; ++i)
     {
         out[i] = g_fallback_sealed_blob[i];
     }
     *out_len = g_fallback_sealed_len;
-    return true;
+    return AuthStoreRead::Ok;
 }
 
 bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
@@ -810,6 +815,7 @@ enum class PersistLoad : u8
 
 // Defined with the persistence bridge below.
 PersistLoad LoadPersistedImpl();
+bool SavePersistedImpl(bool replace_unreadable);
 
 } // namespace
 
@@ -2296,10 +2302,21 @@ void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 
 bool AuthSavePersisted()
 {
+    return SavePersistedImpl(false);
+}
+
+namespace
+{
+
+// `replace_unreadable`: the admin recovery path. Writes over a blocked
+// (unreadable) store and lifts the block only once the write succeeded,
+// all under the persist mutex so no other save interleaves.
+bool SavePersistedImpl(bool replace_unreadable)
+{
     AuthPersistMutexGuard persist_guard;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        if (g_persist_blocked)
+        if (g_persist_blocked && !replace_unreadable)
         {
             return false; // keep the unreadable store as it is
         }
@@ -2346,8 +2363,15 @@ bool AuthSavePersisted()
     {
         ok = false;
     }
+    if (ok && replace_unreadable)
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_persist_blocked = false;
+    }
     return ok;
 }
+
+} // namespace
 
 bool AuthSyncPersisted()
 {
@@ -2374,21 +2398,24 @@ PersistLoad LoadPersistedImpl()
     ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
 
     u32 read_len = 0;
-    bool got = false;
+    AuthStoreRead read = AuthStoreRead::NotFound;
     if (has_custom)
     {
-        got = (backend.read != nullptr) &&
-              backend.read(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len, backend.ctx);
+        // GAP: the custom backend's bool read cannot say "exists but unreadable", so false counts as
+        // absent - revisit when a real custom backend (TPM-sealed store) defines a tri-state read.
+        const bool got = (backend.read != nullptr) &&
+                         backend.read(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len, backend.ctx);
+        read = !got ? AuthStoreRead::NotFound : AuthStoreClassifyNode(true, false, read_len, kAuthPersistedEnvelopeCap);
     }
     else
     {
-        got = DefaultBackendRead(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len);
+        read = DefaultBackendRead(kAuthPersistedPath, envelope, kAuthPersistedEnvelopeCap, &read_len);
     }
-    if (!got || read_len == 0)
+    if (read == AuthStoreRead::NotFound)
     {
         return PersistLoad::NoStore;
     }
-    if (read_len > kAuthPersistedEnvelopeCap)
+    if (read == AuthStoreRead::Unreadable)
     {
         return PersistLoad::Unreadable;
     }
@@ -2410,16 +2437,26 @@ bool AuthPersistenceBlocked()
 
 bool AuthReplaceUnreadableStore()
 {
+    char admin_name[kAuthNameMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         if (!g_persist_blocked || !g_session.active || g_session.role != AuthRole::Admin)
         {
             return false;
         }
-        g_persist_blocked = false;
+        StrCopy(admin_name, g_session.name, kAuthNameMax);
+    }
+    // The block is lifted inside SavePersistedImpl only after the write.
+    if (!SavePersistedImpl(true))
+    {
+        KLOG_WARN("auth", "replacing the unreadable auth store failed; persistence stays blocked");
+        return false;
     }
     KLOG_WARN("auth", "admin replaced the unreadable auth store with the current accounts");
-    return AuthSavePersisted();
+    // aux1 = 1: auth store replaced and persistence resumed (tag = admin).
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::PersistenceModeChanged, 0u, 1ULL, 0ULL,
+                                           admin_name);
+    return true;
 }
 
 void AuthClearPersistedForTest()

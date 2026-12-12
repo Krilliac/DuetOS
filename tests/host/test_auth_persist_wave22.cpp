@@ -957,6 +957,12 @@ void TestStoreMigrationUnreadableAndChangeRules()
     const std::string otp2 = AdminOtp();
     EXPECT_TRUE(AuthChangePassword("admin", otp2.c_str(), "w2g-recovered-admin"));
     EXPECT_TRUE(AuthLogin("admin", "w2g-recovered-admin"));
+    // A failed replacement leaves persistence blocked and the store intact.
+    store.fail_writes = true;
+    EXPECT_FALSE(AuthReplaceUnreadableStore());
+    EXPECT_TRUE(AuthPersistenceBlocked());
+    EXPECT_FALSE(AuthSavePersisted());
+    store.fail_writes = false;
     const u32 writes_before = store.write_calls;
     EXPECT_TRUE(AuthReplaceUnreadableStore());
     EXPECT_FALSE(AuthPersistenceBlocked());

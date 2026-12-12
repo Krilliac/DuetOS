@@ -12,6 +12,7 @@
 // it must fail closed.
 #include "host_test_helper.h"
 #include "security/guard_boot_policy.h"
+#include "security/auth_store_read.h"
 #include "security/guard_mitigations.h"
 #include "shell/shell_secret_line.h"
 #include "util/types.h"
@@ -327,6 +328,9 @@ void TestShellSecretEcho()
     EXPECT_TRUE(Echo("drshd password psk") == "drshd password ***");
     EXPECT_TRUE(Echo("wifi connect HomeNet wpa-secret") == "wifi connect HomeNet **********");
     EXPECT_TRUE(Echo("  LOGIN  admin  pw") == "  LOGIN  admin  **");
+    EXPECT_TRUE(Echo("bt passkey 12 123456") == "bt passkey 12 ******");
+    EXPECT_TRUE(Echo("bluetooth passkey 3 999999") == "bluetooth passkey 3 ******");
+    EXPECT_TRUE(Echo("bt scan 10") == "bt scan 10");
 
     // Bypasses: pipe stages (with and without spaces), wrappers, aliases.
     EXPECT_TRUE(Echo("ls | login admin pw") == "ls | login admin **");
@@ -362,6 +366,26 @@ void TestShellSecretEcho()
     EXPECT_FALSE(ShellLineHasSecret("ll /tmp", &TestAliasLookup));
 }
 
+// Default-backend store reads: only a definite "not found" may let AuthInit
+// seed and save defaults; an existing store that cannot be read whole is
+// Unreadable (kept, persistence blocked), never a silent factory reset.
+void TestAuthStoreReadClassification()
+{
+    using duetos::core::AuthStoreClassifyNode;
+    using duetos::core::AuthStoreClassifyRead;
+    using duetos::core::AuthStoreRead;
+    constexpr duetos::u32 kCap = 8192;
+    EXPECT_TRUE(AuthStoreClassifyNode(false, false, 0, kCap) == AuthStoreRead::NotFound);
+    EXPECT_TRUE(AuthStoreClassifyNode(true, false, 0, kCap) == AuthStoreRead::Unreadable);        // empty
+    EXPECT_TRUE(AuthStoreClassifyNode(true, false, kCap + 1, kCap) == AuthStoreRead::Unreadable); // oversized
+    EXPECT_TRUE(AuthStoreClassifyNode(true, true, 512, kCap) == AuthStoreRead::Unreadable);       // directory
+    EXPECT_TRUE(AuthStoreClassifyNode(true, false, kCap, kCap) == AuthStoreRead::Ok);
+    EXPECT_TRUE(AuthStoreClassifyRead(512, 511) == AuthStoreRead::Unreadable); // short read
+    EXPECT_TRUE(AuthStoreClassifyRead(512, -1) == AuthStoreRead::Unreadable);  // read error
+    EXPECT_TRUE(AuthStoreClassifyRead(512, 513) == AuthStoreRead::Unreadable);
+    EXPECT_TRUE(AuthStoreClassifyRead(512, 512) == AuthStoreRead::Ok);
+}
+
 // The console that owns a gate login: COM1 only if every key came from COM1.
 void TestLoginSessionChannel()
 {
@@ -381,5 +405,6 @@ int main()
     TestPromptAuthorityAndKeys();
     TestShellSecretEcho();
     TestLoginSessionChannel();
+    TestAuthStoreReadClassification();
     return ::duetos_host_test::finish_main("tests/host/test_w2g_guard_policy.cpp");
 }

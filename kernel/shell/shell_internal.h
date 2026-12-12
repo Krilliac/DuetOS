@@ -259,6 +259,10 @@ void Dispatch(char* line);
 // tab-completer (shell_complete.cpp) can call it after dispatch
 // or after a multi-candidate completion list.
 void Prompt();
+// Re-echo the line being edited (g_input[0..g_len)) with password / key
+// arguments shown as `*` (shell_secret_line.h). Every redraw of g_input
+// goes through this, never a raw ConsoleWrite(g_input).
+void ShellEchoInputMasked();
 
 // Canonical built-in command list. Single source of truth used
 // by the dispatcher (`which` matches against it) and the

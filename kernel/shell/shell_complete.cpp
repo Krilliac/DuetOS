@@ -113,7 +113,7 @@ void CompleteCommandName()
         }
     }
     Prompt();
-    ConsoleWrite(g_input);
+    ShellEchoInputMasked();
 }
 
 // Walk-time candidate record used by the path completer. A
@@ -262,7 +262,7 @@ void CompletePath(u32 partial_start)
         }
     }
     Prompt();
-    ConsoleWrite(g_input);
+    ShellEchoInputMasked();
 }
 
 } // namespace

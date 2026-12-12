@@ -1,5 +1,6 @@
 #include "net/drsh/drsh_internal.h"
 
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "log/klog.h"
 #include "shell/shell_internal.h"
@@ -88,6 +89,16 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
     char line_buf[kDrshMaxPayload + 1];
 
     u8 payload[kDrshMaxPayload];
+    // A line may carry a password (login / su / passwd / ...): wipe both
+    // buffers on every exit from the session loop.
+    struct WipeOnExit
+    {
+        void* p;
+        u64 n;
+        ~WipeOnExit() { duetos::crypto::VolatileZero(p, n); }
+    };
+    WipeOnExit wipe_line{line_buf, sizeof(line_buf)};
+    WipeOnExit wipe_payload{payload, sizeof(payload)};
     u32 plen = 0;
     u8 type = 0;
     u8 chan = 0;
@@ -131,6 +142,7 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
             // Oversize line — refuse cleanly rather than silently
             // truncate. A truncated command would execute the
             // wrong thing.
+            duetos::crypto::VolatileZero(payload, sizeof(payload));
             const char msg[] = "drsh: line too long\n";
             if (!SendShellLine(t, s, channel_id, msg, sizeof(msg) - 1))
                 return false;
@@ -169,6 +181,9 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         if (captured)
             duetos::core::shell::internal::Dispatch(line_buf);
         duetos::drivers::video::ConsoleEndCapture();
+        // The line has run: drop it and the frame it came from now.
+        duetos::crypto::VolatileZero(line_buf, sizeof(line_buf));
+        duetos::crypto::VolatileZero(payload, sizeof(payload));
         if (!captured)
         {
             const char busy[] = "drsh: console capture busy, command not run\n";

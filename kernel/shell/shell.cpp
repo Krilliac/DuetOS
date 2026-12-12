@@ -103,6 +103,7 @@
 #include "power/reboot.h"
 #include "diag/runtime_checker.h"
 #include "apps/terminal.h"
+#include "crypto/wipe.h"
 #include "shell/shell_internal.h"
 #include "shell/shell_secret_line.h"
 
@@ -251,16 +252,6 @@ static const char* SecretAliasLookup(const char* word, u32 len)
     return a != nullptr ? a->expansion : nullptr;
 }
 
-// Volatile wipe of a line buffer, so a typed password does not linger in
-// g_input or a copy of it after the command ran.
-static void WipeLine(char* buf, u32 cap)
-{
-    for (u32 i = 0; i < cap; ++i)
-    {
-        static_cast<volatile char*>(buf)[i] = '\0';
-    }
-}
-
 void ShellFeedChar(char c)
 {
     if (c < 0x20 || c > 0x7E)
@@ -333,7 +324,7 @@ void ShellSubmit()
     Dispatch(g_input);
     g_len = 0;
     // Every line, not only secret-carrying ones: 256 bytes, once per Enter.
-    WipeLine(g_input, kInputMax);
+    duetos::crypto::VolatileZero(g_input, kInputMax);
     Prompt();
 }
 
@@ -368,6 +359,11 @@ void ShellRedrawAfterLogLine()
         return;
     g_redraw_suppressed = true;
     Prompt();
+    ShellEchoInputMasked();
+}
+
+void shell::internal::ShellEchoInputMasked()
+{
     const u32 secret_from = ShellSecretArgsStart(g_input, g_len, &SecretAliasLookup);
     for (u32 i = 0; i < g_len; ++i)
     {
@@ -484,11 +480,11 @@ bool ShellExecuteInSession(duetos::drivers::video::ConsoleSessionId sid, const c
     const auto prev_sid = ShellActiveSession();
     if (!ShellSwitchSession(sid))
     {
-        WipeLine(cmd_buf, kInputMax);
+        duetos::crypto::VolatileZero(cmd_buf, kInputMax);
         return false;
     }
     Dispatch(cmd_buf);
-    WipeLine(cmd_buf, kInputMax);
+    duetos::crypto::VolatileZero(cmd_buf, kInputMax);
     (void)ShellSwitchSession(prev_sid);
     return true;
 }

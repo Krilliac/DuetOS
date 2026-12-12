@@ -18,6 +18,7 @@
  *   useradd <name> <password> [role]                secret from word 2
  *   drshd   passwd|password <key>                   secret from word 2
  *   wifi    connect <ssid> [psk]                    secret from word 3
+ *   bt | bluetooth  passkey <handle> <000000-999999> secret from word 3
  *
  * Everything from the first secret word to the end of the line is masked
  * (later words, pipe stages and flags included): the echo can never be
@@ -49,8 +50,9 @@ struct ShellSecretVerb
 };
 
 inline constexpr ShellSecretVerb kShellSecretVerbs[] = {
-    {"login", nullptr, nullptr, 2u},   {"su", nullptr, nullptr, 2u},        {"passwd", nullptr, nullptr, 1u},
-    {"useradd", nullptr, nullptr, 2u}, {"drshd", "passwd", "password", 2u}, {"wifi", "connect", nullptr, 3u},
+    {"login", nullptr, nullptr, 2u},   {"su", nullptr, nullptr, 2u},          {"passwd", nullptr, nullptr, 1u},
+    {"useradd", nullptr, nullptr, 2u}, {"drshd", "passwd", "password", 2u},   {"wifi", "connect", nullptr, 3u},
+    {"bt", "passkey", nullptr, 3u},    {"bluetooth", "passkey", nullptr, 3u},
 };
 
 /// Alias lookup supplied by the shell: the expansion of the alias named by
