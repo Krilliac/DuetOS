@@ -64,6 +64,7 @@ struct BalloonState
     mm::PhysAddr pfn_buf_phys;
     u32* pfn_buf_virt;
     u32 held_count;
+    bool reset_leak_warned; // one WARN per boot for an unacknowledged reset
     u64 irq_notifications;
     mm::PhysAddr held_frames[virtio_irq_contract::kBalloonMaxInflatedFrames];
 };
@@ -206,7 +207,8 @@ u32 VirtioBalloonReconcile()
             // Only a batch the device never saw goes straight back to the
             // allocator. An in-flight (timed-out) batch stays in
             // held_frames: the host may already have taken those pages.
-            if (SubmitPfnBatch(&g_balloon.inflateq, allocated) == PfnSubmit::kNotPublished)
+            const PfnSubmit result = SubmitPfnBatch(&g_balloon.inflateq, allocated);
+            if (result == PfnSubmit::kNotPublished)
             {
                 for (u32 i = 0; i < allocated; ++i)
                 {
@@ -214,7 +216,10 @@ u32 VirtioBalloonReconcile()
                     mm::FreeFrame(phys);
                 }
             }
-            WriteActualPages(g_balloon.held_count);
+            // `actual` tells the host how many pages the guest has given
+            // up; report only acknowledged ones. An in-flight batch stays
+            // held but is not claimed as inflated.
+            WriteActualPages(result == PfnSubmit::kInFlight ? g_balloon.held_count - allocated : g_balloon.held_count);
         }
     }
     else if (plan.action == virtio_irq_contract::BalloonAction::Deflate && plan.step_pages > 0)
@@ -334,13 +339,39 @@ void VirtioBalloonQuiesce()
     }
     // Disable BME and reset device BEFORE clearing the IDT slot or freeing
     // queue/scratch DMA frames.
-    VirtioPciParkUnclaimed(&g_balloon.layout);
+    const bool reset_acked = VirtioPciParkUnclaimed(&g_balloon.layout);
     if (g_balloon.irq_vector != 0)
     {
         duetos::arch::IrqInstall(g_balloon.irq_vector, nullptr);
         g_balloon.irq_vector = 0;
     }
     auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
+    if (!reset_acked)
+    {
+        // The device never acknowledged the reset, so it may still act on
+        // a PFN list (or ring) it already fetched: discarding a page the
+        // guest has since reallocated. Keep every balloon frame, the PFN
+        // scratch page and the queue rings allocated for the rest of the
+        // boot (forget them, never FreeFrame). Bounded leak: at most
+        // kBalloonMaxInflatedFrames + 1 scratch + the ring pages.
+        if (!g_balloon.reset_leak_warned)
+        {
+            g_balloon.reset_leak_warned = true;
+            KLOG_WARN_V("drivers/virtio/balloon", "device reset not acknowledged; frames kept allocated",
+                        static_cast<u64>(g_balloon.held_count));
+        }
+        for (u32 i = 0; i < g_balloon.held_count; ++i)
+            g_balloon.held_frames[i] = mm::kNullFrame;
+        g_balloon.held_count = 0;
+        g_balloon.inflateq = {};
+        g_balloon.deflateq = {};
+        g_balloon.pfn_buf_phys = mm::kNullFrame;
+        g_balloon.pfn_buf_virt = nullptr;
+        g_balloon.layout = {};
+        g_balloon.q_done = 0;
+        sync::SpinLockRelease(g_balloon.vq_lock, flags);
+        return;
+    }
     for (u32 i = 0; i < g_balloon.held_count; ++i)
     {
         if (g_balloon.held_frames[i] != mm::kNullFrame)

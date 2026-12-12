@@ -174,10 +174,12 @@ bool DisplaySetMode(u32 width, u32 height)
     //    path feasibility-probes the new backing before touching the
     //    live resource (so an allocation shortfall is safe), and if the
     //    post-teardown device-command setup fails it rebuilds the
-    //    PREVIOUS mode on the same backing frames. The old backing is
-    //    only freed once a new-mode scanout on fresh frames is live, so
-    //    step 2 must rebind whenever a scanout is live — not only on the
-    //    requested-mode success.
+    //    PREVIOUS mode on the same backing frames. On success the old
+    //    backing is retired, not freed: virtio_gpu.cpp releases it only
+    //    once FramebufferGet() has moved off it (the rebind in step 2),
+    //    because the lock-free BSOD painter may draw through the
+    //    framebuffer at any time. Step 2 must rebind whenever a scanout
+    //    is live — not only on the requested-mode success.
     const bool applied = VirtioGpuResetScanout(width, height);
     const auto& sc = VirtioGpuScanoutInfo();
 

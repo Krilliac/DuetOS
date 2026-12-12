@@ -60,6 +60,7 @@ u64 g_pfn_page_phys = 0;
 
 u32 g_publishes = 0;
 bool g_device_completes = false;
+bool g_park_acks = true; // VirtioPciParkUnclaimed: device acknowledged reset
 u32 g_pending_completions = 0;
 
 duetos::drivers::virtio::VirtqDesc g_desc[2][256];
@@ -88,6 +89,7 @@ void Reset()
     g_live.clear();
     g_publishes = 0;
     g_device_completes = false;
+    g_park_acks = true;
     g_pending_completions = 0;
     g_pfn_page_phys = 0;
     g_device_cfg[0] = 0;
@@ -216,9 +218,10 @@ u8 VirtioBindQueuesMsix(VirtioPciLayout*, VirtioQueue* const*, u32, void (*)())
 
 void VirtioMarkDriverOk(VirtioPciLayout*) {}
 
-void VirtioPciParkUnclaimed(VirtioPciLayout*)
+bool VirtioPciParkUnclaimed(VirtioPciLayout*)
 {
     g_events.push_back(Event{Ev::Park, 0});
+    return g_park_acks;
 }
 
 bool VirtioPciDeviceGone(const VirtioPciLayout*)
@@ -242,7 +245,8 @@ void TestInflateTimeoutKeepsFramesHeld()
     // 16 balloon frames + the PFN scratch page, none returned.
     EXPECT_EQ(FreesSinceMark(0), 0u);
     EXPECT_EQ(static_cast<u32>(g_live.size()), 17u);
-    EXPECT_EQ(g_device_cfg[1], 16u);
+    // `actual` reports only acknowledged pages: none were.
+    EXPECT_EQ(g_device_cfg[1], 0u);
 
     // A later reconcile must not republish over the in-flight chain.
     EXPECT_EQ(VirtioBalloonReconcile(), 16u);
@@ -257,6 +261,35 @@ void TestInflateTimeoutKeepsFramesHeld()
         EXPECT_TRUE(g_events[mark].kind == Ev::Park);
     EXPECT_EQ(FreesSinceMark(mark), 17u);
     EXPECT_EQ(static_cast<u32>(g_live.size()), 0u);
+}
+
+// Inflate in flight AND the device never acknowledges the teardown reset:
+// it may still discard pages from the PFN list it fetched, so nothing it
+// could reference goes back to the allocator.
+void TestUnacknowledgedResetKeepsFramesAllocated()
+{
+    Reset();
+    g_device_cfg[0] = 16;
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    EXPECT_EQ(static_cast<u32>(g_live.size()), 17u);
+
+    g_park_acks = false;
+    const usize mark = g_events.size();
+    VirtioBalloonQuiesce();
+    EXPECT_TRUE(g_events.size() > mark);
+    if (g_events.size() > mark)
+        EXPECT_TRUE(g_events[mark].kind == Ev::Park);
+    EXPECT_EQ(FreesSinceMark(mark), 0u);
+    EXPECT_EQ(static_cast<u32>(g_live.size()), 17u);
+
+    // The driver detached cleanly: a new device can attach afresh.
+    g_park_acks = true;
+    g_device_cfg[0] = 0;
+    EXPECT_TRUE(VirtioBalloonProbe(MakeLayout()));
+    VirtioBalloonQuiesce();
+    // Only the new probe's scratch page came back; the 17 stay leaked.
+    EXPECT_EQ(static_cast<u32>(g_live.size()), 17u);
+    g_live.clear();
 }
 
 // Inflate acknowledged, deflate never completes: frames stay held and the
@@ -311,5 +344,6 @@ int main()
     TestAckedDeflateReturnsFrames();
     TestDeflateTimeoutKeepsFramesHeld();
     TestInflateTimeoutKeepsFramesHeld();
+    TestUnacknowledgedResetKeepsFramesAllocated();
     return finish_main("virtio_balloon_inflight");
 }

@@ -322,33 +322,39 @@ bool VirtioPciDeviceGone(const VirtioPciLayout* L)
     return false;
 }
 
-void VirtioPciParkUnclaimed(VirtioPciLayout* L)
+bool VirtioPciParkUnclaimed(VirtioPciLayout* L)
 {
     if (L == nullptr)
-        return;
+        return false;
     // W1C-safe PCI Command write FIRST: clear Bus Master Enable without
     // echoing upper-word Status W1C bits, stopping any further inbound DMA
     // or MSI-X memory writes before resetting the function or removing an ISR.
     const u16 raw_cmd = pci::PciConfigRead16(L->addr, 0x04);
     if (VirtioMmioGone16(raw_cmd))
-        return;
+        return false;
     const u16 cmd = static_cast<u16>(raw_cmd & ~kPciCmdBusMaster);
     pci::PciConfigWrite32(L->addr, 0x04, static_cast<u32>(cmd));
-    if (L->common_cfg != nullptr)
+    if (L->common_cfg == nullptr)
+        return false; // no reset register: BME cleared, reset unconfirmed
+    if (VirtioStatusGone(RdStatus(L)))
+        return false;
+    WrStatus(L, 0);
+    bool reset_acked = false;
+    for (u32 i = 0; i < 10000; ++i)
     {
-        if (VirtioStatusGone(RdStatus(L)))
-            return;
-        WrStatus(L, 0);
-        for (u32 i = 0; i < 10000; ++i)
+        const u8 st = RdStatus(L);
+        if (st == 0)
         {
-            const u8 st = RdStatus(L);
-            if (st == 0 || VirtioStatusGone(st))
-                break;
-            asm volatile("pause" ::: "memory");
+            reset_acked = true;
+            break;
         }
-        if (!VirtioStatusGone(RdStatus(L)))
-            WrStatus(L, kStatusFailed);
+        if (VirtioStatusGone(st))
+            break;
+        asm volatile("pause" ::: "memory");
     }
+    if (!VirtioStatusGone(RdStatus(L)))
+        WrStatus(L, kStatusFailed);
+    return reset_acked;
 }
 
 } // namespace duetos::drivers::virtio

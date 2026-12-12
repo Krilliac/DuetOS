@@ -129,12 +129,7 @@ def high_dpi_mouse() -> bytes:
 
 
 
-def huge_report_count_mouse() -> bytes:
-    # Regression seed: boot-style mouse whose Wheel Input item declares a
-    # 4-byte Report Count of 0xFFFFFFFF. The mouse-layout pass walks one
-    # iteration per declared field, so an uncapped count stalls the
-    # harness for ~4.3e9 iterations (libFuzzer -timeout fires); with the
-    # shared 4096 cap the walk is bounded.
+def _mouse_with_wheel(size: int, count: int) -> bytes:
     return bytes([
         0x05, 0x01,        # Usage Page (Generic Desktop)
         0x09, 0x02,        # Usage (Mouse)
@@ -149,11 +144,28 @@ def huge_report_count_mouse() -> bytes:
         0x95, 0x02,        #     Report Count (2)
         0x81, 0x06,        #     Input (Data, Var, Rel)
         0x09, 0x38,        #     Usage (Wheel)
-        0x97, 0xFF, 0xFF, 0xFF, 0xFF,  # Report Count (0xFFFFFFFF)
+        0x75, size,        #     Report Size
+        0x97, *count.to_bytes(4, "little"),  # Report Count (4-byte)
         0x81, 0x06,        #     Input (Data, Var, Rel)
         0xC0,              #   End Collection
         0xC0,              # End Collection
     ])
+
+
+def huge_report_count_mouse() -> bytes:
+    # Regression seed: boot-style mouse whose 1-bit Wheel Input item
+    # declares a 4-byte Report Count of 0xFFFFFFFF. Clamped to 4096 the
+    # layout (16 + 4096 bits) is valid, so the mouse-layout pass walks its
+    # per-field loop; uncapped, that loop runs ~4.3e9 iterations and
+    # libFuzzer -timeout fires.
+    return _mouse_with_wheel(1, 0xFFFFFFFF)
+
+
+def over_limit_input_mouse() -> bytes:
+    # Regression seed: same layout with an 8-bit Wheel field, so even the
+    # clamped count gives 16 + 32768 Input bits, past the 32768-bit limit
+    # both Rust passes (and hid_gamepad.cpp) reject.
+    return _mouse_with_wheel(8, 0xFFFFFFFF)
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/usbhid"
@@ -163,6 +175,7 @@ def main():
     open(os.path.join(out, "boot_mouse.bin"), "wb").write(boot_mouse())
     open(os.path.join(out, "high_dpi_mouse.bin"), "wb").write(high_dpi_mouse())
     open(os.path.join(out, "huge_report_count_mouse.bin"), "wb").write(huge_report_count_mouse())
+    open(os.path.join(out, "over_limit_input_mouse.bin"), "wb").write(over_limit_input_mouse())
 
     print(f"seeded {out}: {len(os.listdir(out))} files")
 

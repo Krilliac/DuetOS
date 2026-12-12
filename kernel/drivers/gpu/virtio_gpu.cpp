@@ -30,6 +30,7 @@
 #include "log/klog.h"
 #include "drivers/gpu/gpu_resources.h"
 #include "drivers/pci/pci.h"
+#include "drivers/video/framebuffer.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
@@ -939,6 +940,24 @@ struct PendingResourceCleanup
 
 constinit PendingResourceCleanup g_pending_cleanup = {};
 
+// Old scanout backing retired by a successful mode reset. The device let
+// go of it at the RESOURCE_UNREF ACK, but the CPU framebuffer
+// (framebuffer.cpp g_info.virt) keeps pointing at it until DisplaySetMode
+// rebinds it to the new backing, and not every framebuffer writer is
+// serialised by the compositor lock DisplaySetMode holds: the BSOD painter
+// (diag/bsod.cpp) draws through FramebufferGet() from any CPU with no
+// lock. So the frames are freed only once FramebufferGet() is observed to
+// have moved off them (TryReleaseRetiredBacking), never inside the reset.
+struct RetiredBacking
+{
+    bool active;
+    ::duetos::mm::PhysAddr phys;
+    u64 bytes;
+    void* va;
+};
+
+constinit RetiredBacking g_retired_backing = {};
+
 constexpr u32 kScanoutResourceId = 1;
 constexpr u32 kScanoutId = 0;
 constexpr u64 kPageSize = 4096;
@@ -989,6 +1008,23 @@ void FreeScanoutBacking(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes)
 {
     const u64 pages = (backing_bytes + kPageSize - 1) / kPageSize;
     ::duetos::mm::FreeContiguousFrames(backing_phys, pages);
+}
+
+// Free the retired backing once the CPU framebuffer no longer maps it.
+// Called from the scanout entry points; a no-op while the framebuffer
+// still points anywhere inside the retired run.
+void TryReleaseRetiredBacking()
+{
+    if (!g_retired_backing.active)
+        return;
+    const auto fb = ::duetos::drivers::video::FramebufferGet();
+    const auto* fb_va = static_cast<const u8*>(fb.virt);
+    const auto* lo = static_cast<const u8*>(g_retired_backing.va);
+    if (fb_va != nullptr && fb_va >= lo && fb_va < lo + g_retired_backing.bytes)
+        return;
+    FreeScanoutBacking(g_retired_backing.phys, g_retired_backing.bytes);
+    g_retired_backing = {};
+    arch::SerialWrite("[virtio-gpu] resource-lifecycle: framebuffer rebound; retired backing released\n");
 }
 
 bool TryReleasePendingResource()
@@ -1208,11 +1244,13 @@ bool SetupScanoutOn(u32 width, u32 height, const ExistingBacking* existing)
 
 bool VirtioGpuSetupScanout(u32 width, u32 height)
 {
+    TryReleaseRetiredBacking();
     return SetupScanoutOn(width, height, nullptr);
 }
 
 bool VirtioGpuResetScanout(u32 width, u32 height)
 {
+    TryReleaseRetiredBacking();
     if (g_scanout.ready && g_scanout.width == width && g_scanout.height == height)
         return true;
     if (!g_scanout.ready)
@@ -1311,10 +1349,21 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
     if (SetupScanoutOn(width, height, nullptr))
     {
         // The new scanout lives on fresh frames and the device dropped the
-        // old ones at the UNREF ACK. The caller (DisplaySetMode, under the
-        // compositor lock, so no compose is mid-flight) rebinds the
-        // framebuffer to the new backing before anything writes again.
-        FreeScanoutBacking(old_backing.phys, old_backing.bytes);
+        // old ones at the UNREF ACK, but the CPU framebuffer still maps
+        // them until the caller rebinds it. Retire them; the next scanout
+        // entry point (normally the compose's flush) frees them once
+        // FramebufferGet() has moved to the new backing.
+        if (g_retired_backing.active)
+        {
+            // An earlier retired run is still framebuffer-mapped (its
+            // rebind never happened). Keep this one allocated too rather
+            // than guess which the framebuffer will land on.
+            arch::SerialWrite("[virtio-gpu] reset-scanout: retired slot busy; old backing kept allocated\n");
+        }
+        else
+        {
+            g_retired_backing = {true, old_backing.phys, old_backing.bytes, old_backing.va};
+        }
         return true;
     }
 
@@ -1334,10 +1383,11 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
     // Nothing could be rebuilt. The framebuffer still points at the old
     // frames and there is no live scanout to repoint it at, so keep them
     // allocated for the boot: returning them would let the compositor's
-    // blits land in whatever the allocator hands out next. Nothing in this
-    // TU can observe a later framebuffer rebind, so the run is never
-    // reclaimed; it is bounded to one framebuffer on a path that already
-    // left the display dark.
+    // blits land in whatever the allocator hands out next. The run is
+    // never reclaimed, so every such double failure (new mode AND
+    // previous-mode rebuild both fail) leaks one framebuffer-sized run.
+    // In practice that is one per boot: with the scanout down,
+    // DisplayModesetAvailable() is false and no further reset is issued.
     arch::SerialWrite("[virtio-gpu] reset-scanout: RECOVERY FAILED — scanout is down; old backing retained "
                       "(framebuffer still maps it) phys=");
     arch::SerialWriteHex(old_backing.phys);
@@ -1354,6 +1404,10 @@ const VirtioScanoutInfo& VirtioGpuScanoutInfo()
 
 bool VirtioGpuFlushScanout(u32 x, u32 y, u32 w, u32 h)
 {
+    // The compose that calls this has already presented into the live
+    // framebuffer, so after a mode reset this is where the retired backing
+    // is normally released.
+    TryReleaseRetiredBacking();
     if (!g_scanout.ready)
         return false;
     // When the scanout has been detached via SET_SCANOUT(resource=0)
@@ -1457,6 +1511,7 @@ bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder)
     g_cq = {};
     g_scanout = {};
     g_pending_cleanup = {};
+    g_retired_backing = {};
     g_scanout_enabled = true;
     g_scanout_surface = kInvalidGpuResource;
     g_scanout_vram = kInvalidGpuResource;

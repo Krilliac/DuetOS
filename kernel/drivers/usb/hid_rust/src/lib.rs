@@ -67,6 +67,30 @@ fn cap_report_count(data: u32) -> u32 {
     data.min(MAX_REPORT_COUNT)
 }
 
+// Largest Input payload (all Input items summed, in bits) a descriptor may
+// describe: 4 KiB, far past any interrupt-IN report an xHCI endpoint can
+// deliver (at most 3 KiB per service interval). Both passes reject a
+// descriptor whose Input items add up to more, instead of saturating u32
+// bit offsets.
+//
+// Kept equal BY HAND to kGamepadMaxInputReportBits in
+// kernel/drivers/input/hid_gamepad.h (a separate literal on the C++
+// side); tools/test/test-hid-report-limits-contract.py fails if the two
+// (or the two Report Count caps) drift apart.
+const MAX_INPUT_REPORT_BITS: u32 = 4096 * 8;
+
+// Add one Input item's `report_size * report_count` bits to `total`.
+// None when the sum exceeds MAX_INPUT_REPORT_BITS. Computed in u64, so a
+// device-chosen u32 report_size cannot wrap or saturate the product.
+fn add_input_bits(total: u32, report_size: u32, report_count: u32) -> Option<u32> {
+    let sum = u64::from(total) + u64::from(report_size) * u64::from(report_count);
+    if sum > u64::from(MAX_INPUT_REPORT_BITS) {
+        None
+    } else {
+        Some(sum as u32)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DuetosUsbHidReportSummary {
@@ -373,7 +397,12 @@ pub unsafe extern "C" fn duetos_usbhid_parse_descriptor(
                     let bits = gs.report_size.saturating_mul(gs.report_count);
                     let is_constant = (data & 0x01) != 0;
                     if tag == MAIN_INPUT {
-                        out.input_bits_total = out.input_bits_total.saturating_add(bits);
+                        let Some(total) = add_input_bits(out.input_bits_total, gs.report_size, gs.report_count) else {
+                            // Input layout larger than any deliverable report.
+                            out.bytes_consumed = off as u32;
+                            return false;
+                        };
+                        out.input_bits_total = total;
                         if !is_constant && gs.usage_page == USAGE_PAGE_BUTTON {
                             out.button_field_count += 1;
                         }
@@ -541,9 +570,18 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
                     have_usage_min = false;
                 }
                 MAIN_INPUT => {
-                    let bits = gs.report_size.saturating_mul(gs.report_count);
                     let is_constant = (data_u & 0x01) != 0;
                     if in_mouse_collection {
+                        // The summary pass above already rejects an Input
+                        // layout over MAX_INPUT_REPORT_BITS (it sums every
+                        // Input item, a superset of this collection's), so
+                        // this is defence in depth: past it, bit_cursor +
+                        // bits fits the limit and nothing below saturates.
+                        let Some(next_cursor) = add_input_bits(bit_cursor, gs.report_size, gs.report_count) else {
+                            *out = DuetosUsbHidMouseLayout::default();
+                            return false;
+                        };
+                        let bits = next_cursor - bit_cursor;
                         if !is_constant && gs.report_size > 0 && gs.report_size <= 32 {
                             let size = gs.report_size;
                             let is_axis_signed = logical_min < 0;
@@ -579,7 +617,7 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
                                 }
                             }
                         }
-                        bit_cursor = bit_cursor.saturating_add(bits);
+                        bit_cursor = next_cursor;
                         if out.report_size_bits < bit_cursor {
                             out.report_size_bits = bit_cursor;
                         }
@@ -606,9 +644,9 @@ pub unsafe extern "C" fn duetos_usbhid_extract_mouse_layout(
 mod tests {
     use super::*;
 
-    // Boot-style mouse: X/Y as two signed 8-bit fields, then a Wheel
-    // Input item whose 4-byte Report Count is `count`.
-    fn mouse_with_wheel_count(count: u32) -> [u8; 35] {
+    // Boot-style mouse: X/Y as two signed 8-bit fields (16 bits), then a
+    // Wheel Input item with Report Size `size` and a 4-byte Report Count.
+    fn mouse_with_wheel(size: u8, count: u32) -> [u8; 37] {
         let c = count.to_le_bytes();
         [
             0x05, 0x01, // Usage Page (Generic Desktop)
@@ -624,6 +662,7 @@ mod tests {
             0x95, 0x02, // Report Count (2)
             0x81, 0x06, // Input (Data, Var, Rel)
             0x09, 0x38, // Usage (Wheel)
+            0x75, size, // Report Size
             0x97, c[0], c[1], c[2], c[3], // Report Count (4-byte)
             0x81, 0x06, // Input (Data, Var, Rel)
             0xC0, // End Collection
@@ -639,20 +678,26 @@ mod tests {
         (ok, out)
     }
 
+    fn summarize(desc: &[u8]) -> (bool, DuetosUsbHidReportSummary) {
+        let mut summary = DuetosUsbHidReportSummary::default();
+        // SAFETY: as in `extract`.
+        let ok = unsafe { duetos_usbhid_parse_descriptor(desc.as_ptr(), desc.len() as u32, &mut summary) };
+        (ok, summary)
+    }
+
     #[test]
     fn mouse_pass_caps_report_count_like_summary_pass() {
-        // 0x10000 fields: above the cap, small enough that an uncapped
-        // walk still finishes, so the observable is the bit total.
-        let desc = mouse_with_wheel_count(0x1_0000);
+        // 0x10000 one-bit fields: above the count cap, so the observable
+        // is the capped bit total (uncapped it would also blow the
+        // Input-bits limit and be rejected).
+        let desc = mouse_with_wheel(1, 0x1_0000);
         let (ok, out) = extract(&desc);
         assert!(ok);
         assert!(out.x.present && out.y.present && out.wheel.present);
         assert_eq!(out.wheel.bit_offset, 16);
-        assert_eq!(out.report_size_bits, 16 + 8 * MAX_REPORT_COUNT);
+        assert_eq!(out.report_size_bits, 16 + MAX_REPORT_COUNT);
 
-        let mut summary = DuetosUsbHidReportSummary::default();
-        // SAFETY: as in `extract`.
-        let parsed = unsafe { duetos_usbhid_parse_descriptor(desc.as_ptr(), desc.len() as u32, &mut summary) };
+        let (parsed, summary) = summarize(&desc);
         assert!(parsed);
         assert_eq!(summary.input_bits_total, out.report_size_bits);
     }
@@ -660,10 +705,64 @@ mod tests {
     #[test]
     fn mouse_pass_bounds_u32_max_report_count() {
         // Uncapped, this walks about 4.3e9 fields during enumeration.
-        let desc = mouse_with_wheel_count(u32::MAX);
+        let desc = mouse_with_wheel(1, u32::MAX);
         let (ok, out) = extract(&desc);
         assert!(ok);
-        assert_eq!(out.report_size_bits, 16 + 8 * MAX_REPORT_COUNT);
+        assert_eq!(out.report_size_bits, 16 + MAX_REPORT_COUNT);
+    }
+
+    #[test]
+    fn input_layout_at_limit_is_accepted() {
+        // 16 + 8 * 4094 == 32768 bits: exactly MAX_INPUT_REPORT_BITS.
+        let desc = mouse_with_wheel(8, 4094);
+        let (parsed, summary) = summarize(&desc);
+        assert!(parsed);
+        assert_eq!(summary.input_bits_total, MAX_INPUT_REPORT_BITS);
+        let (ok, out) = extract(&desc);
+        assert!(ok);
+        assert_eq!(out.report_size_bits, MAX_INPUT_REPORT_BITS);
+    }
+
+    #[test]
+    fn input_layout_over_limit_is_rejected_by_both_passes() {
+        // 16 + 8 * 4096 == 32784 bits: the same layout hid_gamepad.cpp's
+        // kGamepadMaxInputReportBits check rejects.
+        let desc = mouse_with_wheel(8, 4096);
+        let (parsed, summary) = summarize(&desc);
+        assert!(!parsed);
+        assert!(!summary.parse_ok);
+        let (ok, out) = extract(&desc);
+        assert!(!ok);
+        assert!(!out.valid);
+    }
+
+    #[test]
+    fn huge_report_size_is_rejected_not_saturated() {
+        // Report Size 0x00100000 * Report Count 0x1000 == 2^32: wraps a
+        // u32 product to 0 and saturated before the limit.
+        let desc = [
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x02, // Usage (Mouse)
+            0xA1, 0x01, // Collection (Application)
+            0x77, 0x00, 0x00, 0x10, 0x00, // Report Size (0x00100000)
+            0x96, 0x00, 0x10, // Report Count (0x1000)
+            0x81, 0x03, // Input (Const)
+            0xC0, // End Collection
+        ];
+        let (parsed, _) = summarize(&desc);
+        assert!(!parsed);
+    }
+
+    #[test]
+    fn input_bits_helper_boundaries() {
+        assert_eq!(add_input_bits(0, 8, 4096), Some(MAX_INPUT_REPORT_BITS));
+        assert_eq!(add_input_bits(1, 8, 4096), None);
+        assert_eq!(add_input_bits(16, 1, 4096), Some(16 + 4096));
+        assert_eq!(add_input_bits(0, u32::MAX, MAX_REPORT_COUNT), None);
+        assert_eq!(
+            add_input_bits(MAX_INPUT_REPORT_BITS, 0, u32::MAX),
+            Some(MAX_INPUT_REPORT_BITS)
+        );
     }
 
     #[test]

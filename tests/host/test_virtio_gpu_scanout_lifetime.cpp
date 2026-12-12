@@ -26,6 +26,7 @@
 #include "drivers/gpu/gpu_resources.h"
 #include "drivers/gpu/virtio_gpu.h"
 #include "drivers/pci/pci.h"
+#include "drivers/video/framebuffer.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -57,6 +58,8 @@ struct FakeRun
 
 std::vector<FakeRun> g_runs;
 u64 g_next_phys = 0x40000000ull;
+// What FramebufferGet() reports: the CPU framebuffer's live target.
+void* g_fb_virt = nullptr;
 
 FakeRun* FindRun(u64 phys)
 {
@@ -177,6 +180,7 @@ Snapshot BootMode()
     const auto& sc = VirtioGpuScanoutInfo();
     EXPECT_TRUE(sc.ready);
     std::memset(sc.backing_va, 0xA5, 64);
+    g_fb_virt = sc.backing_va; // boot rebinds the framebuffer onto it
     return Snapshot{sc.backing_va, sc.backing_phys};
 }
 
@@ -235,9 +239,11 @@ void TestRecoveryTransportFailureKeepsOldBacking()
     EXPECT_TRUE(RunLiveForVa(old.va));
 }
 
-// New mode succeeds: the old backing is released exactly once, the new
-// scanout lives on fresh frames.
-void TestSuccessReleasesOldBacking()
+// New mode succeeds: the new scanout lives on fresh frames, and the old
+// backing stays allocated until the framebuffer has been rebound off it
+// (a lock-free writer such as the BSOD painter may still draw through the
+// old pointer), then is released exactly once.
+void TestSuccessReleasesOldBackingAfterRebind()
 {
     using namespace duetos::drivers::gpu;
     Arm();
@@ -250,7 +256,21 @@ void TestSuccessReleasesOldBacking()
     EXPECT_EQ(sc.height, 768u);
     EXPECT_TRUE(sc.backing_va != old.va);
     EXPECT_TRUE(RunLiveForVa(sc.backing_va));
+
+    // Not yet rebound: a write through the old framebuffer VA must land
+    // in memory the driver still owns, and a flush must not free it.
+    EXPECT_TRUE(RunLiveForVa(old.va));
+    if (RunLiveForVa(old.va))
+        std::memset(old.va, 0x3C, 64);
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16));
+    EXPECT_TRUE(RunLiveForVa(old.va));
+
+    // DisplaySetMode rebinds the framebuffer; the next flush releases it.
+    g_fb_virt = sc.backing_va;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16));
     EXPECT_FALSE(RunLiveForVa(old.va));
+    EXPECT_TRUE(RunLiveForVa(sc.backing_va));
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16)); // no double free
 }
 
 } // namespace
@@ -327,6 +347,16 @@ Bar PciReadBar(DeviceAddress, u8)
 }
 } // namespace duetos::drivers::pci
 
+namespace duetos::drivers::video
+{
+FramebufferInfo FramebufferGet()
+{
+    FramebufferInfo fb{};
+    fb.virt = g_fb_virt;
+    return fb;
+}
+} // namespace duetos::drivers::video
+
 namespace duetos::drivers::gpu
 {
 GpuResourceHandle GpuSurfaceRegister(u64, u64, const char*)
@@ -343,7 +373,7 @@ void GpuVramRelease(GpuResourceHandle) {}
 
 int main()
 {
-    TestSuccessReleasesOldBacking();
+    TestSuccessReleasesOldBackingAfterRebind();
     TestRecoveryReusesOldBacking();
     TestRecoveryTransportFailureKeepsOldBacking();
     TestTotalFailureKeepsOldBackingAllocated();

@@ -294,7 +294,15 @@ void VirtioMarkDriverOk(VirtioPciLayout* L);
 /// Park a probed VirtIO PCI function that no class driver claimed or whose
 /// probe aborted: sets `kStatusFailed` in common_cfg and clears PCI Bus Master
 /// Enable using a W1C-safe command-register write.
-void VirtioPciParkUnclaimed(VirtioPciLayout* L);
+///
+/// Returns true only when the device acknowledged the reset (device_status
+/// read back 0 within the bounded poll), i.e. it has dropped every queue and
+/// buffer it held. False when `L` is null, the function reads as gone, there
+/// is no common_cfg, or the reset poll timed out: the device may still act on
+/// buffers it already fetched, so a caller that hands the device guest pages
+/// (virtio-balloon) must not return them to the allocator. Callers that only
+/// park may ignore the result.
+bool VirtioPciParkUnclaimed(VirtioPciLayout* L);
 
 /// Live PCI config + common_cfg surprise-removal check. Returns true when
 /// `L` is absent, PCI Vendor/Device reads `0xFFFF`/`0xFFFFFFFF`, or the
