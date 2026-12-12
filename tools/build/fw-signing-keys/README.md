@@ -32,16 +32,19 @@ is held offline (HSM, signing CI, etc.). The mechanism is:
 
 What trusts what:
 
-- **Firmware packages:** the dev root in every build flavour (this is
-  unchanged), plus the production root when one is supplied.
+- **Firmware packages:** the dev root in Debug builds only, plus the
+  production root when one is supplied. Outside Debug the dev root is
+  never trusted, and `DUETOS_FW_REQUIRE_SIGNATURE` (root CMake option,
+  default ON unless Debug) refuses unsigned packages, so a release build
+  without a production root refuses every firmware package.
 - **Privileged-origin policies (DP-22):** exactly one root per build.
   Debug kernels: the dev key. Release kernels: the production root, or
   none at all without `DUETOS_FW_TRUST_ROOT_HEADER`, so a release
   kernel never accepts a dev-signed policy
   (`kernel/web/priv_origin_policy_trust.h`).
 
-Production builds should set `DUETOS_FW_REQUIRE_SIGNATURE=1` so
-unsigned firmware packages are refused at parse time.
+Production roots must be RSA-2048..4096 with an odd exponent >= 65537
+(the build refuses anything else).
 
 ## Regenerating the dev keypair
 

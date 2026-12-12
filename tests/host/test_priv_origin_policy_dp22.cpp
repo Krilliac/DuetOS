@@ -239,6 +239,8 @@ void TestDebugRootIsDevKey()
     // No production header in this build: the firmware set is the dev root
     // only, so the throwaway-production-signed fixture is an unknown key.
     EXPECT_FALSE(duetos::core::kFwHasProductionTrustRoot);
+    EXPECT_TRUE(duetos::core::kFwDevRootTrusted);
+    EXPECT_EQ(duetos::core::kFwTrustRootCount, 1u);
     wp::PrivOriginPolicy p{};
     EXPECT_EQ(static_cast<u32>(wp::PrivOriginPolicyParse(tv::kPolicyFixtureProd, tv::kPolicyFixtureProdBytes,
                                                          wp::kPolicyMinVersion, &p)),

@@ -100,7 +100,7 @@ syscalls, shell `wget` and the Files app can write.)
 |---|---|---|
 | Debug (`DUETOS_BUILD_FLAVOR=1`) | dev key, id 1 | Self-tests and dev images. The dev private key is committed (`tools/build/fw-signing-keys/`), so **a Debug image must never be deployed**. |
 | Release, `-DDUETOS_FW_TRUST_ROOT_HEADER=/abs/prod_root.h` | that header's `kFwProductionTrustRoot` | Only policies signed by the production key are accepted. |
-| Release, no header | none | Every policy is refused (`UntrustedKey`), dev-signed ones included. |
+| Release, no header | none | Every policy is refused, dev-signed ones included (the dev key is no root at all there: `BadSignature`). |
 
 The release branch never names the dev root, and two `static_assert`s fail the
 build if the dev key (by id **or** modulus) becomes a release
@@ -110,9 +110,21 @@ selected root's id (ids are unique, `static_assert` in
 root); the id itself is not in the signed bytes (the FWSG format signs
 header + payload only, and changing that would break firmware). The
 production header is public key material only; its contract is documented in
-`firmware_package_trust.h`. **Firmware is unchanged:** `kFwTrustRoots` keeps
-the dev root in every flavour and gains the production root when one is
-supplied.
+`firmware_package_trust.h`; the build refuses a production root shorter than
+RSA-2048, longer than RSA-4096, or with an even exponent or one below 65537.
+
+**Firmware follows the same split.** `kFwTrustRoots` holds the dev root only
+in Debug (plus the production root when supplied); in every other flavour it
+holds the production root or nothing, and a `static_assert` fails a release
+build that would trust the dev key. `DUETOS_FW_REQUIRE_SIGNATURE` is a real
+root-CMake option, default OFF in Debug and ON otherwise, so a release build
+without a production root refuses every `DUETFWPK` package, with one
+`KLOG_WARN [loader/firmware_package]` per boot naming why. The default QEMU
+images embed no firmware (`/lib/firmware` is empty unless
+`DUETOS_FIRMWARE_STAGING_DIR` is set), so debug boots are unaffected. Raw
+(non-`DUETFWPK`) blobs staged into `/lib/firmware` are still accepted
+unverified by `firmware_loader.cpp`; they come only from the read-only image
+ramfs.
 
 **When it loads.** Once per boot, on first browser use: `DoFetch` (the
 browser-fetch worker, never under `CompositorLock`) calls

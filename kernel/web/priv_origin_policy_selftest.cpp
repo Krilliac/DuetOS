@@ -9,8 +9,9 @@
  * REAL parse + firmware-trust-root verify over the dev-signed fixture, then
  * mutates a stack copy to prove each fail-closed leg. Two RSA-2048 verifies
  * (accept + tamper); everything else is rejected before the RSA step. In a
- * build whose privileged-origin root is not the dev key (release), the only
- * check is that the dev-signed fixture is REFUSED (UntrustedKey).
+ * build whose privileged-origin root is not the dev key (release), the
+ * checks are that the dev-signed fixture is REFUSED (its key is not trusted
+ * at all outside Debug -> BadSignature) and that no image policy => none.
  * Chained from PrivBindingSelfTest. Silent on FAIL except the FAIL line +
  * kBootSelftestFail probe; one PASS line on success.
  */
@@ -53,16 +54,19 @@ void PrivOriginPolicySelfTest()
 
     if (!kPrivOriginDevRootFlavour)
     {
-        // Release: the committed dev key must not authorise any origin.
+        // Release: the committed dev key is neither a firmware root nor the
+        // policy root, so its signature does not verify (BadSignature), and
+        // an image without a policy has none.
         if (PrivOriginPolicyParse(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes, kPolicyMinVersion,
-                                  &g_policy) != PolicyStatus::UntrustedKey ||
-            g_policy.valid)
+                                  &g_policy) != PolicyStatus::BadSignature ||
+            g_policy.valid || PrivOriginPolicyFromImage(nullptr, 0u, &g_policy) != PolicyStatus::Missing)
         {
             fail(0x10);
             return;
         }
         g_policy = PrivOriginPolicy{};
-        arch::SerialWrite("[priv-policy-selftest] PASS (release: dev-signed policy refused as untrusted-key)\n");
+        arch::SerialWrite("[priv-policy-selftest] PASS (release: dev-signed policy refused, no image policy => "
+                          "none)\n");
         return;
     }
 

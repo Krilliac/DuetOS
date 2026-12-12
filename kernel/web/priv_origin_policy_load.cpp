@@ -2,6 +2,7 @@
 #include "log/klog.h"
 #include "security/privilege/config.h"
 #include "web/priv_origin_policy.h"
+#include "web/priv_origin_policy_trust.h"
 
 #if defined(DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER)
 // Generated at configure time by the root CMakeLists.txt from the signed file
@@ -50,6 +51,41 @@ duetos::u32 g_state = kStateUnloaded;
 PolicyStatus g_status = PolicyStatus::Missing;
 PrivOriginPolicy g_active{};
 const PrivOriginPolicy k_emptyPolicy{};
+
+#if defined(DUETOS_PRIV_ORIGIN_POLICY_BLOB_HEADER)
+// Build-time check (so a wrong-key policy fails the build, not the boot): the
+// embedded file's FWSG trailer must name THIS build's privileged-origin root.
+// Reads the envelope's payload_size (LE32 at 24) and payload_offset (LE32 at
+// 20); the trailer starts right after the payload and holds pubkey_id at +12.
+// Anything malformed returns 0, which is never a valid root id. The boot-time
+// parse still does the full verify.
+consteval duetos::u32 EmbeddedPolicyPubkeyId()
+{
+    constexpr duetos::u32 n = image::kPolicyBlobBytes;
+    auto le32 = [](duetos::u32 off)
+    {
+        return static_cast<duetos::u32>(image::kPolicyBlob[off]) |
+               (static_cast<duetos::u32>(image::kPolicyBlob[off + 1u]) << 8) |
+               (static_cast<duetos::u32>(image::kPolicyBlob[off + 2u]) << 16) |
+               (static_cast<duetos::u32>(image::kPolicyBlob[off + 3u]) << 24);
+    };
+    if (n < 28u)
+        return 0u;
+    const duetos::u32 off = le32(20u);
+    const duetos::u32 size = le32(24u);
+    if (off > n || size > n - off || n - off - size < 16u)
+        return 0u;
+    const duetos::u32 trailer = off + size;
+    return static_cast<duetos::u32>(image::kPolicyBlob[trailer + 12u]) |
+           (static_cast<duetos::u32>(image::kPolicyBlob[trailer + 13u]) << 8);
+}
+static_assert(kPrivOriginTrustRoot != nullptr,
+              "DUETOS_PRIV_ORIGIN_POLICY is set but this build has no privileged-origin root (a release build "
+              "needs DUETOS_FW_TRUST_ROOT_HEADER)");
+static_assert(kPrivOriginTrustRoot == nullptr || EmbeddedPolicyPubkeyId() == kPrivOriginTrustRoot->pubkey_id,
+              "DUETOS_PRIV_ORIGIN_POLICY is not signed by this build's privileged-origin root (dev key id 1 in "
+              "Debug, the DUETOS_FW_TRUST_ROOT_HEADER root otherwise)");
+#endif
 
 // The policy bytes this kernel image carries (DUETOS_PRIV_ORIGIN_POLICY), or
 // null with *size = 0 when the build embedded none.

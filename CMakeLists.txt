@@ -103,15 +103,32 @@ endif()
 #     => a release kernel has no privileged-origin root at all.
 #   DUETOS_PRIV_ORIGIN_POLICY: signed policy (tools/build/priv-origin-sign.py)
 #     embedded read-only in the kernel image; empty => no privileged origins.
+#   DUETOS_FW_REQUIRE_SIGNATURE: refuse unsigned firmware packages. Default ON
+#     unless Debug. Outside Debug the dev root is never a firmware root, so a
+#     release build without DUETOS_FW_TRUST_ROOT_HEADER refuses every package.
 set(DUETOS_FW_TRUST_ROOT_HEADER "" CACHE FILEPATH "Production firmware/policy trust-root header (empty: none)")
 set(DUETOS_PRIV_ORIGIN_POLICY "" CACHE FILEPATH "Signed privileged-origin policy to embed (empty: none)")
+if(_duetos_is_debug)
+    option(DUETOS_FW_REQUIRE_SIGNATURE "Refuse firmware packages without a trusted signature" OFF)
+else()
+    option(DUETOS_FW_REQUIRE_SIGNATURE "Refuse firmware packages without a trusted signature" ON)
+endif()
+if(DUETOS_FW_REQUIRE_SIGNATURE)
+    add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=1)
+else()
+    add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=0)
+endif()
 if(DUETOS_FW_TRUST_ROOT_HEADER)
-    if(NOT IS_ABSOLUTE "${DUETOS_FW_TRUST_ROOT_HEADER}" OR NOT EXISTS "${DUETOS_FW_TRUST_ROOT_HEADER}")
+    # Forward slashes: the path lands in a string literal for `#include MACRO`,
+    # where a Windows backslash would be read as an escape.
+    file(TO_CMAKE_PATH "${DUETOS_FW_TRUST_ROOT_HEADER}" _duetos_fw_root_header)
+    if(NOT IS_ABSOLUTE "${_duetos_fw_root_header}" OR NOT EXISTS "${_duetos_fw_root_header}")
         message(FATAL_ERROR "DUETOS_FW_TRUST_ROOT_HEADER must be an existing absolute path")
     endif()
-    add_compile_definitions("DUETOS_FW_TRUST_ROOT_HEADER=\"${DUETOS_FW_TRUST_ROOT_HEADER}\"")
+    add_compile_definitions("DUETOS_FW_TRUST_ROOT_HEADER=\"${_duetos_fw_root_header}\"")
 endif()
 if(DUETOS_PRIV_ORIGIN_POLICY)
+    file(TO_CMAKE_PATH "${DUETOS_PRIV_ORIGIN_POLICY}" DUETOS_PRIV_ORIGIN_POLICY)
     if(NOT IS_ABSOLUTE "${DUETOS_PRIV_ORIGIN_POLICY}" OR NOT EXISTS "${DUETOS_PRIV_ORIGIN_POLICY}")
         message(FATAL_ERROR "DUETOS_PRIV_ORIGIN_POLICY must be an existing absolute path")
     endif()

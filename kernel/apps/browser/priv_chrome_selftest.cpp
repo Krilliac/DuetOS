@@ -7,6 +7,7 @@
 #include "security/privilege/scope.h"
 #include "web/priv_origin_policy.h"
 #include "web/priv_origin_policy_test_vectors.h"
+#include "web/priv_origin_policy_trust.h"
 
 /*
  * Privileged-Origin Mode — browser chrome + arm/disarm flow + kill switch +
@@ -25,7 +26,11 @@
  *      flag) the arm affordance predicate is false — no privileged UI at all
  *   5. the lexical privileged-origin check has no compiled-in origin and, against
  *      the dev-signed policy fixture, accepts its listed origins and
- *      rejects look-alikes (subdomain, http, wrong path)
+ *      rejects look-alikes (subdomain, http, wrong path, wrapped port). In a
+ *      build whose policy root is not the dev key (release / release-audit)
+ *      the fixture must be REFUSED (any non-Ok status); the lexical checks then run
+ *      against the same two origins entered by hand (they test ParseUrl +
+ *      the predicate, not the signature).
  */
 
 namespace duetos::apps::browser
@@ -154,12 +159,35 @@ void BrowserPrivChromeSelfTest()
             fail(20);
             return;
         }
-        if (duetos::web::priv::PrivOriginPolicyParse(
-                duetos::web::priv::testvec::kPolicyFixtureValid, duetos::web::priv::testvec::kPolicyFixtureValidBytes,
-                duetos::web::priv::kPolicyMinVersion, &s_policy) != duetos::web::priv::PolicyStatus::Ok)
+        namespace wp = duetos::web::priv;
+        const wp::PolicyStatus parsed = wp::PrivOriginPolicyParse(
+            wp::testvec::kPolicyFixtureValid, wp::testvec::kPolicyFixtureValidBytes, wp::kPolicyMinVersion, &s_policy);
+        if (wp::kPrivOriginDevRootFlavour ? parsed != wp::PolicyStatus::Ok
+                                          : (parsed == wp::PolicyStatus::Ok || s_policy.valid))
         {
             fail(21);
             return;
+        }
+        if (!wp::kPrivOriginDevRootFlavour)
+        {
+            // Release: the dev-signed fixture is refused, so enter the same two
+            // origins by hand for the lexical (pin-free) checks below.
+            auto setOrigin = [](wp::PolicyOrigin& o, const char* host, const char* prefix, duetos::u16 port)
+            {
+                o = wp::PolicyOrigin{};
+                for (duetos::u32 i = 0; host[i] != '\0' && i < wp::kPolicyHostBytes; ++i)
+                    o.host[i] = host[i];
+                for (duetos::u32 i = 0; prefix[i] != '\0' && i < wp::kPolicyPrefixBytes; ++i)
+                    o.prefix[i] = prefix[i];
+                o.port = port;
+                o.bindings = wp::kPolicyCapFsRead;
+            };
+            s_policy = wp::PrivOriginPolicy{};
+            setOrigin(s_policy.origins[0], "claude.ai", "/code", 443u);
+            setOrigin(s_policy.origins[1], "tools.duetos.test", "/console", 8443u);
+            s_policy.count = 2u;
+            s_policy.version = wp::testvec::kPolicyFixtureVersion;
+            s_policy.valid = true;
         }
         if (!priv_chrome_test::UrlIsPrivileged(s_policy, "https://claude.ai/code"))
         {
@@ -191,6 +219,12 @@ void BrowserPrivChromeSelfTest()
             priv_chrome_test::UrlIsPrivileged(s_policy, "https://tools.duetos.test/console"))
         {
             fail(19);
+            return;
+        }
+        // 2^32 + 443: a port that wrapped u32 used to land on the policy port.
+        if (priv_chrome_test::UrlIsPrivileged(s_policy, "https://claude.ai:4294967739/code"))
+        {
+            fail(22);
             return;
         }
     }

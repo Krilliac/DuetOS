@@ -7,9 +7,9 @@
  * DuetOS - the ONE root that may sign a privileged-origin policy (DP-22).
  *
  * A policy is a DUETFWPK firmware envelope, so FwPackageParse verifies its
- * FWSG trailer against the whole firmware set (kFwTrustRoots). That set keeps
- * the dev root in every flavour for firmware; the privileged-origin path is
- * narrower: PrivOriginPolicyParse additionally requires the trailer's
+ * FWSG trailer against the whole firmware set (kFwTrustRoots: dev root in
+ * Debug only, plus the production root when supplied). The privileged-origin
+ * path is narrower: PrivOriginPolicyParse additionally requires the trailer's
  * pubkey_id to equal kPrivOriginTrustRoot->pubkey_id, so exactly one key can
  * authorise privileged origins in a given build:
  *

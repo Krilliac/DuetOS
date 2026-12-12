@@ -5841,7 +5841,7 @@ foreach(_dp22b_variant priv_origin_policy_release_dp22b priv_origin_policy_relea
     add_executable(test_${_dp22b_variant} test_priv_origin_policy_release_dp22b.cpp ${_dp22b_policy_sources})
     target_link_libraries(test_${_dp22b_variant} PRIVATE host_test_helper)
     target_include_directories(test_${_dp22b_variant} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
-    target_compile_definitions(test_${_dp22b_variant} PRIVATE DUETOS_BUILD_FLAVOR=2)
+    target_compile_definitions(test_${_dp22b_variant} PRIVATE DUETOS_BUILD_FLAVOR=2 DUETOS_FW_REQUIRE_SIGNATURE=1)
     add_test(NAME ${_dp22b_variant} COMMAND test_${_dp22b_variant})
 endforeach()
 target_compile_definitions(

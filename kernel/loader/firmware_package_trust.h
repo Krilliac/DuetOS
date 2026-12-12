@@ -56,12 +56,18 @@
  *         <exponent BE>, <exponent len>};
  *
  *   (with its own modulus / exponent arrays). Only PUBLIC key material
- *   goes in it; the private key stays offline with whoever signs.
+ *   goes in it; the private key stays offline with whoever signs. The
+ *   build refuses a modulus shorter than RSA-2048 (256 bytes) or longer
+ *   than RSA-4096, and an exponent that is even or below 65537.
  *
  *   Who trusts what:
- *     - Firmware packages (`FwPackageParse`): kFwTrustRoots = the dev root
- *       in every flavour (unchanged firmware behaviour), plus the
- *       production root when one is supplied.
+ *     - Firmware packages (`FwPackageParse`): kFwTrustRoots. Debug
+ *       (DUETOS_BUILD_FLAVOR=1): the dev root, plus the production root
+ *       when supplied. Any other flavour: the production root or NOTHING;
+ *       the dev root is never trusted outside Debug. Signatures are also
+ *       REQUIRED outside Debug by default (CMake DUETOS_FW_REQUIRE_SIGNATURE,
+ *       default ON unless Debug), so a release build without a production
+ *       root refuses every firmware package.
  *     - Privileged-origin policies (DP-22): exactly ONE root per build,
  *       chosen in kernel/web/priv_origin_policy_trust.h — the dev root in a
  *       Debug build (DUETOS_BUILD_FLAVOR=1), the production root in any
@@ -130,31 +136,92 @@ inline constexpr FwTrustRoot kFwDevTrustRoot = {kFwPubkeyIdDev, kFwTrustRootModu
 namespace duetos::core
 {
 
+// RSA public-key shape a trust root must have: 2048..4096-bit modulus with a
+// non-zero top byte, odd exponent >= 65537 (big-endian, leading zeros ok).
+consteval bool FwTrustRootKeyShapeOk(const FwTrustRoot& r)
+{
+    if (r.modulus_be == nullptr || r.modulus_len < 256u || r.modulus_len > 512u || r.modulus_be[0] == 0u)
+        return false;
+    if (r.exponent_be == nullptr || r.exponent_len == 0u || (r.exponent_be[r.exponent_len - 1u] & 1u) == 0u)
+        return false;
+    u32 first = 0;
+    while (first < r.exponent_len && r.exponent_be[first] == 0u)
+        ++first;
+    if (r.exponent_len - first > 3u)
+        return true; // >= 2^24, above 65537
+    u32 e = 0;
+    for (u32 i = first; i < r.exponent_len; ++i)
+        e = (e << 8) | r.exponent_be[i];
+    return e >= 65537u;
+}
+static_assert(FwTrustRootKeyShapeOk(kFwDevTrustRoot), "dev trust root shape");
+
 #if defined(DUETOS_FW_TRUST_ROOT_HEADER)
 inline constexpr bool kFwHasProductionTrustRoot = true;
 static_assert(kFwProductionTrustRoot.pubkey_id != kFwPubkeyIdDev,
               "DUETOS_FW_TRUST_ROOT_HEADER: the production root must not reuse the dev pubkey id");
-static_assert(kFwProductionTrustRoot.modulus_be != nullptr && kFwProductionTrustRoot.modulus_len != 0u &&
-                  kFwProductionTrustRoot.exponent_be != nullptr && kFwProductionTrustRoot.exponent_len != 0u,
-              "DUETOS_FW_TRUST_ROOT_HEADER: the production root needs a modulus and an exponent");
-inline constexpr FwTrustRoot kFwTrustRoots[] = {kFwDevTrustRoot, kFwProductionTrustRoot};
+static_assert(FwTrustRootKeyShapeOk(kFwProductionTrustRoot),
+              "DUETOS_FW_TRUST_ROOT_HEADER: the production root must be RSA-2048..4096 with an odd exponent >= 65537");
 #else
 inline constexpr bool kFwHasProductionTrustRoot = false;
-inline constexpr FwTrustRoot kFwTrustRoots[] = {kFwDevTrustRoot};
 #endif
 
+// The dev root's private key is committed: trust it for firmware ONLY in a
+// Debug build. Preprocessor-level so a release TU never references it here.
+#if defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 1
+inline constexpr bool kFwDevRootTrusted = true;
+#if defined(DUETOS_FW_TRUST_ROOT_HEADER)
+inline constexpr FwTrustRoot kFwTrustRoots[] = {kFwDevTrustRoot, kFwProductionTrustRoot};
+#else
+inline constexpr FwTrustRoot kFwTrustRoots[] = {kFwDevTrustRoot};
+#endif
 inline constexpr u32 kFwTrustRootCount = sizeof(kFwTrustRoots) / sizeof(kFwTrustRoots[0]);
+#else
+inline constexpr bool kFwDevRootTrusted = false;
+#if defined(DUETOS_FW_TRUST_ROOT_HEADER)
+inline constexpr FwTrustRoot kFwTrustRoots[] = {kFwProductionTrustRoot};
+inline constexpr u32 kFwTrustRootCount = 1;
+#else
+// No root at all: a one-element array keeps the type well-formed (C++ has no
+// zero-length arrays). The placeholder has no modulus, which every walker
+// skips, and kFwTrustRootCount = 0: every signed package fails verification.
+inline constexpr FwTrustRoot kFwTrustRoots[] = {{0u, nullptr, 0u, nullptr, 0u}};
+inline constexpr u32 kFwTrustRootCount = 0;
+#endif
+#endif
 
 // LookupTrustRoot returns the FIRST entry with a given id, so a duplicate id
 // would silently shadow a root. Refuse it at compile time.
 consteval bool FwTrustRootIdsUnique()
 {
-    for (u32 i = 0; i < kFwTrustRootCount; ++i)
-        for (u32 j = i + 1; j < kFwTrustRootCount; ++j)
-            if (kFwTrustRoots[i].pubkey_id == kFwTrustRoots[j].pubkey_id)
+    constexpr u32 n = sizeof(kFwTrustRoots) / sizeof(kFwTrustRoots[0]);
+    for (u32 i = 0; i < n; ++i)
+        for (u32 j = i + 1; j < n; ++j)
+            if (kFwTrustRoots[i].modulus_be != nullptr && kFwTrustRoots[i].pubkey_id == kFwTrustRoots[j].pubkey_id)
                 return false;
     return true;
 }
 static_assert(FwTrustRootIdsUnique(), "firmware trust roots must have unique pubkey ids");
+
+// No release-flavour firmware root may be the committed dev key, by id or by
+// modulus (a production header that copied the dev modulus counts).
+consteval bool FwTrustRootsContainDevKey()
+{
+    for (const FwTrustRoot& r : kFwTrustRoots)
+    {
+        if (r.modulus_be == nullptr)
+            continue; // the no-root placeholder
+        if (r.pubkey_id == kFwPubkeyIdDev)
+            return true;
+        bool same = r.modulus_len == kFwTrustRootModulusLen;
+        for (u32 b = 0; same && b < kFwTrustRootModulusLen; ++b)
+            same = r.modulus_be[b] == kFwTrustRootModulusBE[b];
+        if (same)
+            return true;
+    }
+    return false;
+}
+static_assert(kFwDevRootTrusted || !FwTrustRootsContainDevKey(),
+              "release build: the committed dev key must not be a firmware trust root");
 
 } // namespace duetos::core

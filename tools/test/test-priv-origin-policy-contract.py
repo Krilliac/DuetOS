@@ -18,6 +18,10 @@
    CMake option that reaches the compiler.
 6. (dp22b) The arm confirmation dialog names the exact origin and bindings
    (PrivOriginPolicyDescribe), for the entry recorded when it opened.
+7. (dp22b review 2) Firmware: the dev root is a firmware root only in Debug,
+   DUETOS_FW_REQUIRE_SIGNATURE is a real CMake option defaulting ON outside
+   Debug, production roots must be RSA-2048+ with an odd e >= 65537, and an
+   embedded policy signed by the wrong key fails the build.
 
 Needs python3 `cryptography` (same dependency as tools/build/fw-sign.py).
 """
@@ -103,13 +107,51 @@ def single_root_per_build() -> None:
           "root CMakeLists.txt lacks a working DUETOS_FW_TRUST_ROOT_HEADER option")
 
 
+def firmware_flavour_split() -> None:
+    fwt = read("kernel/loader/firmware_package_trust.h")
+    split = fwt.find("inline constexpr bool kFwDevRootTrusted = true;")
+    other = fwt.find("inline constexpr bool kFwDevRootTrusted = false;")
+    check(0 <= split < other, "firmware_package_trust.h: no Debug/other split for kFwDevRootTrusted")
+    release = fwt[other:fwt.find("#endif\n#endif", other)]
+    check(release != "" and "kFwDevTrustRoot" not in release,
+          "firmware_package_trust.h: a non-Debug firmware root set names the dev root")
+    check("DUETOS_BUILD_FLAVOR == 1" in fwt[:split], "firmware_package_trust.h: the dev root split is not on Debug")
+    check("kFwDevRootTrusted || !FwTrustRootsContainDevKey()" in fwt,
+          "firmware_package_trust.h: the release static_assert against the dev firmware key is gone")
+    check("static_assert(FwTrustRootKeyShapeOk(kFwProductionTrustRoot)" in fwt and "r.modulus_len < 256u" in fwt
+          and "e >= 65537u" in fwt, "firmware_package_trust.h: production root key-shape static_assert is gone")
+    cmake = read("CMakeLists.txt")
+    m = re.search(r"if\(_duetos_is_debug\)\s*option\(DUETOS_FW_REQUIRE_SIGNATURE [^)]*OFF\)\s*else\(\)\s*"
+                  r"option\(DUETOS_FW_REQUIRE_SIGNATURE [^)]*ON\)", cmake)
+    check(m is not None, "root CMakeLists.txt: DUETOS_FW_REQUIRE_SIGNATURE must default OFF in Debug, ON otherwise")
+    check("add_compile_definitions(DUETOS_FW_REQUIRE_SIGNATURE=1)" in cmake,
+          "root CMakeLists.txt does not pass DUETOS_FW_REQUIRE_SIGNATURE to the compiler")
+    check("file(TO_CMAKE_PATH \"${DUETOS_FW_TRUST_ROOT_HEADER}\"" in cmake,
+          "root CMakeLists.txt: the trust-root header path is not normalised to forward slashes")
+    fwp = read("kernel/loader/firmware_package.cpp")
+    check("if (!kFwDevRootTrusted)" in fwp and "if (FwPackageSignatureRequired())" in fwp,
+          "FwPackageSelfTest is not flavour-aware (would panic a release+selftests boot)")
+    load = read("kernel/web/priv_origin_policy_load.cpp")
+    check("EmbeddedPolicyPubkeyId() == kPrivOriginTrustRoot->pubkey_id" in load,
+          "an embedded policy signed by the wrong key no longer fails the build")
+    chrome = read("kernel/apps/browser/priv_chrome_selftest.cpp")
+    check("kPrivOriginDevRootFlavour" in chrome,
+          "priv_chrome_selftest.cpp expects the dev-signed fixture to parse in every flavour")
+
+
 def confirm_names_origin() -> None:
     browser = (ROOT / "kernel/apps/browser.cpp").read_text(encoding="utf-8")
-    start = browser.find("void DrawPrivConfirm(")
-    body = browser[start:browser.find("\n}\n", start)]
-    check(start >= 0 and "PrivOriginPolicyDescribe(" in body,
+    def body_of(sig: str) -> str:
+        start = browser.find(sig)
+        return browser[start:browser.find("\n}\n", start)] if start >= 0 else ""
+    draw = body_of("void DrawPrivConfirm(")
+    describe = body_of("bool PrivConfirmDescribe(")
+    check("PrivConfirmDescribe(" in draw and "PrivOriginPolicyDescribe(" in describe,
           "DrawPrivConfirm does not name the exact origin + bindings (PrivOriginPolicyDescribe)")
-    check("g_priv_confirm_idx" in body, "DrawPrivConfirm does not describe the entry recorded at open time")
+    check("g_priv_confirm_idx" in describe, "the confirm dialog does not describe the entry recorded at open time")
+    check("described ? pal.accent_danger" in draw, "DrawPrivConfirm no longer disables Arm when nothing is described")
+    click = browser[browser.find("if (yes.Contains(cx, cy))"):]
+    check("PrivConfirmDescribe(" in click[:1200], "the Arm click no longer refuses an undescribable dialog")
 
 
 def header_arrays(text: str) -> dict[str, bytes]:
@@ -199,6 +241,7 @@ def main() -> int:
     image_only_source()
     single_root_per_build()
     confirm_names_origin()
+    firmware_flavour_split()
     try:
         import cryptography  # noqa: F401
     except ImportError:

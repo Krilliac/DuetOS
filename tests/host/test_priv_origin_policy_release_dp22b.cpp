@@ -6,13 +6,15 @@
 //                                             tests/host/priv_origin_prod_root_dp22b.h
 // Both link the REAL parser, firmware-package verifier and crypto.
 //
-// Release without a production root: there is NO privileged-origin root, so
-// even a correctly dev-signed policy is refused (UntrustedKey) - the exploit
-// "sign a policy with the committed dev key" yields nothing. The firmware set
-// still holds the dev root (firmware behaviour unchanged).
+// Both are built with DUETOS_FW_REQUIRE_SIGNATURE=1, the release default.
 //
-// Release with a production root: only a policy signed by THAT key is
-// accepted; the dev-signed one is still UntrustedKey.
+// Release without a production root: no firmware root and no
+// privileged-origin root at all, so a correctly dev-signed policy or firmware
+// package is refused (unknown key) - the exploit "sign with the committed dev
+// key" yields nothing - and an unsigned package is refused too.
+//
+// Release with a production root: only packages/policies signed by THAT key
+// are accepted; dev-signed ones are still refused.
 
 #include "host_test_helper.h"
 
@@ -44,18 +46,28 @@ void TestDevKeyIsNotAPolicyRoot()
                     std::memcmp(wp::kPrivOriginTrustRoot->modulus_be, core::kFwTrustRootModulusBE,
                                 core::kFwTrustRootModulusLen) != 0);
     }
-    // The dev-signed policy verifies as a firmware package (the firmware set
-    // keeps the dev root) but is refused as a privileged-origin policy.
+    // Outside Debug the dev key is not a firmware root either: a dev-signed
+    // DUETFWPK package fails as an unknown key, and so does the policy.
+    EXPECT_FALSE(core::kFwDevRootTrusted);
+    EXPECT_TRUE(core::FwPackageSignatureRequired());
+    for (const core::FwTrustRoot& r : core::kFwTrustRoots)
+        EXPECT_TRUE(r.modulus_be == nullptr || r.pubkey_id != core::kFwPubkeyIdDev);
     core::FwPackageParsed pkg{};
-    EXPECT_TRUE(core::FwPackageParse(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes, &pkg).has_value());
-    EXPECT_TRUE(pkg.signature_verified);
-    EXPECT_EQ(static_cast<u32>(pkg.signature_pubkey_id), static_cast<u32>(core::kFwPubkeyIdDev));
+    const auto fw = core::FwPackageParse(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes, &pkg);
+    EXPECT_FALSE(fw.has_value());
+    EXPECT_TRUE(!fw.has_value() && fw.error() == core::ErrorCode::PermissionDenied);
+    EXPECT_FALSE(pkg.signature_verified);
+    EXPECT_FALSE(core::FwPackageLoadAllowed(pkg, /*allow_custom_lab_image=*/true));
     wp::PrivOriginPolicy p{};
     EXPECT_EQ(static_cast<u32>(wp::PrivOriginPolicyParse(tv::kPolicyFixtureValid, tv::kPolicyFixtureValidBytes,
                                                          wp::kPolicyMinVersion, &p)),
-              static_cast<u32>(wp::PolicyStatus::UntrustedKey));
+              static_cast<u32>(wp::PolicyStatus::BadSignature));
     EXPECT_FALSE(p.valid);
     EXPECT_EQ(p.count, 0u);
+    // Unsigned packages are refused (signature required).
+    core::FwPackageParsed unsignedPkg{};
+    const auto un = core::FwPackageParse(tv::kPolicyFixtureUnsigned, tv::kPolicyFixtureUnsignedBytes, &unsignedPkg);
+    EXPECT_TRUE(!un.has_value() && un.error() == core::ErrorCode::PermissionDenied);
 }
 
 void TestProductionRoot()
@@ -65,7 +77,7 @@ void TestProductionRoot()
         wp::PrivOriginPolicyParse(tv::kPolicyFixtureProd, tv::kPolicyFixtureProdBytes, wp::kPolicyMinVersion, &p);
 #if defined(DUETOS_FW_TRUST_ROOT_HEADER)
     EXPECT_TRUE(core::kFwHasProductionTrustRoot);
-    EXPECT_EQ(core::kFwTrustRootCount, 2u);
+    EXPECT_EQ(core::kFwTrustRootCount, 1u);
     EXPECT_TRUE(wp::kPrivOriginTrustRoot == &core::kFwProductionTrustRoot);
     EXPECT_EQ(static_cast<u32>(st), static_cast<u32>(wp::PolicyStatus::Ok));
     EXPECT_TRUE(p.valid);
@@ -78,10 +90,10 @@ void TestProductionRoot()
     EXPECT_EQ(static_cast<u32>(wp::PrivOriginPolicyParse(copy, sizeof(copy), wp::kPolicyMinVersion, &p)),
               static_cast<u32>(wp::PolicyStatus::BadSignature));
 #else
-    // No production root compiled in: no privileged-origin root at all, and
-    // the production-signed policy is an unknown key to the firmware set.
+    // No production root compiled in: no firmware root, no privileged-origin
+    // root, and the production-signed policy is an unknown key.
     EXPECT_FALSE(core::kFwHasProductionTrustRoot);
-    EXPECT_EQ(core::kFwTrustRootCount, 1u);
+    EXPECT_EQ(core::kFwTrustRootCount, 0u);
     EXPECT_TRUE(wp::kPrivOriginTrustRoot == nullptr);
     EXPECT_EQ(static_cast<u32>(st), static_cast<u32>(wp::PolicyStatus::BadSignature));
     EXPECT_FALSE(p.valid);

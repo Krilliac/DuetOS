@@ -15628,8 +15628,10 @@ _2026-08-13_
   get it after one reboot and one confirm. Fixed by the single-root rule (static_asserts fail a release
   build that would trust the dev key by id or modulus), the image-only source, and binding the trailer
   `pubkey_id` to that root (ids are unique; the id is not signed because the FWSG format signs only
-  header + payload, and changing that would break firmware). Firmware keeps trusting the dev root in
-  every flavour (unchanged); it also trusts the production root when one is supplied.
+  header + payload, and changing that would break firmware). Second review: firmware got the same
+  split - the dev root is a firmware root only in Debug, `DUETOS_FW_REQUIRE_SIGNATURE` (CMake, default ON
+  outside Debug) refuses unsigned packages, and production roots must be RSA-2048..4096 with an odd
+  exponent >= 65537; an embedded policy signed by the wrong key fails the build.
 - **Rules out:** A debug-build compiled-in default (the debug kernel is what every smoke boots, so it
   would make the security policy flavour-dependent and keep a code path no release build exercises);
   any unsigned way to install or extend the policy at runtime (the self-tests parse the dev-signed fixture

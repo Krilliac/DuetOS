@@ -4733,6 +4733,19 @@ u32 DrawWrappedLines(u32 x, u32 y, const char* text, u32 maxChars, u32 maxLines,
     return y;
 }
 
+// Text of the open dialog: the recorded policy entry's exact origin and the
+// bindings it would get. False (nothing armable) when the recorded entry is
+// gone or does not fit the buffers; the dialog then disables "Arm access".
+constexpr u32 kPrivConfirmOriginCap = sizeof(duetos::web::priv::PolicyOrigin::label) + 8U;
+constexpr u32 kPrivConfirmWordsCap = 128U;
+bool PrivConfirmDescribe(char* origin, u32 originCap, char* words, u32 wordsCap)
+{
+    const auto& policy = duetos::web::priv::PrivOriginPolicyActive();
+    return g_priv_confirm_idx >= 0 && static_cast<u32>(g_priv_confirm_idx) < policy.count &&
+           duetos::web::priv::PrivOriginPolicyDescribe(policy.origins[static_cast<u32>(g_priv_confirm_idx)],
+                                                       g_priv_confirm_bindings, origin, originCap, words, wordsCap);
+}
+
 // Open the reconfirm dialog for the live page's policy entry. Does nothing
 // when the page matches no entry (the affordance is hidden then anyway).
 void PrivConfirmOpen()
@@ -4764,13 +4777,9 @@ void DrawPrivConfirm(const Rect& content)
     // Name exactly what is granted (DP-22): the policy entry recorded when the
     // dialog opened, as scheme://host:port + prefix, and its bindings in words.
     // Both strings come from the signed policy, never from the page.
-    const auto& policy = duetos::web::priv::PrivOriginPolicyActive();
-    char origin[sizeof(duetos::web::priv::PolicyOrigin::label) + 8];
-    char words[128];
-    const bool described = g_priv_confirm_idx >= 0 && static_cast<u32>(g_priv_confirm_idx) < policy.count &&
-                           duetos::web::priv::PrivOriginPolicyDescribe(
-                               policy.origins[static_cast<u32>(g_priv_confirm_idx)], g_priv_confirm_bindings, origin,
-                               sizeof(origin), words, sizeof(words));
+    char origin[kPrivConfirmOriginCap];
+    char words[kPrivConfirmWordsCap];
+    const bool described = PrivConfirmDescribe(origin, sizeof(origin), words, sizeof(words));
     const u32 maxChars = (d.w > 32U) ? (d.w - 32U) / duetos::drivers::video::kGlyphWidth : 1U;
     u32 y = d.y + 36U;
     FramebufferDrawString(d.x + 16U, y, "Origin:", pal.ink_mute, pal.panel);
@@ -4780,9 +4789,13 @@ void DrawPrivConfirm(const Rect& content)
     y = DrawWrappedLines(d.x + 16U, y + 18U, described ? words : "(unknown)", maxChars, 2U, pal.ink, pal.panel);
     FramebufferDrawString(d.x + 16U, y + 4U, "Kernel cap gates enforce it. Ctrl+Shift+Esc revokes instantly.",
                           pal.ink_mute, pal.panel);
+    // Nothing to name => nothing to arm: the button is drawn disabled and the
+    // click handler refuses it on the same predicate.
     const Rect yes = PrivConfirmYesRect(d);
-    duetos::drivers::video::FramebufferFillRoundRect(yes.x, yes.y, yes.w, yes.h, tokens::kRadBtn, pal.accent_danger);
-    FramebufferDrawString(yes.x + 10U, yes.y + yes.h / 2U - 4U, "Arm access", 0x00FFFFFFU, pal.accent_danger);
+    const u32 yesBg = described ? pal.accent_danger : pal.panel_hi;
+    const u32 yesFg = described ? 0x00FFFFFFU : pal.ink_mute;
+    duetos::drivers::video::FramebufferFillRoundRect(yes.x, yes.y, yes.w, yes.h, tokens::kRadBtn, yesBg);
+    FramebufferDrawString(yes.x + 10U, yes.y + yes.h / 2U - 4U, "Arm access", yesFg, yesBg);
     const Rect no = PrivConfirmNoRect(d);
     duetos::drivers::video::FramebufferFillRoundRect(no.x, no.y, no.w, no.h, tokens::kRadBtn, pal.panel_hi);
     if (pal.light)
@@ -5552,6 +5565,10 @@ void StartFetch(const char* url)
     {
         g_priv.OnNavigation(still_priv);
     }
+    // Any navigation dismisses an open "arm?" dialog, armed tab or not: it
+    // described the page being left, and its entry check at confirm time is
+    // a backstop, not a reason to keep a stale prompt on screen.
+    g_priv_confirm = false;
     g_state.page_redirected = false;
     g_state.page_has_spki = false;
     g_state.page_leaf_spki = priv::SpkiPin{};
@@ -8330,7 +8347,12 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 // suspended on the live context, which must not be rebound.
                 // Arm only for the entry the dialog named: if the live page
                 // now matches another (or none), the user never saw it.
-                if (PrivArmAffordanceVisible() && !g_state.fetch_in_flight &&
+                // The dialog's own predicate decides whether "Arm access" is
+                // enabled; a disabled button arms nothing.
+                char origin[kPrivConfirmOriginCap];
+                char words[kPrivConfirmWordsCap];
+                if (PrivConfirmDescribe(origin, sizeof(origin), words, sizeof(words)) && PrivArmAffordanceVisible() &&
+                    !g_state.fetch_in_flight &&
                     PageMatchPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki,
                                               g_state.page_leaf_spki, nullptr) == g_priv_confirm_idx)
                     PrivArm();

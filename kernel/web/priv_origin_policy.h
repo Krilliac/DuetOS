@@ -93,8 +93,10 @@ enum class PolicyStatus : duetos::u8
     BadEntry,     // an origin entry failed validation
     Rollback,     // policy_version below the floor
     FeatureOff,   // boot flag absent: policy never loaded (not an error)
-    UntrustedKey, // signed and verified, but not by THE privileged-origin root
-                  // for this build (e.g. the dev key in a release build)
+    UntrustedKey, // signed and verified by a firmware root that is not THE
+                  // privileged-origin root (e.g. a production-signed policy in a
+                  // Debug build); outside Debug the dev key is no root at all, so
+                  // a dev-signed policy there is BadSignature
 };
 
 const char* PolicyStatusName(PolicyStatus s);
