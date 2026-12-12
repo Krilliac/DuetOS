@@ -33,7 +33,10 @@
  * capture is active, the local framebuffer console doesn't display
  * the output — that's intentional: we don't want a remote command
  * to spew on the operator's screen, and we don't want the remote
- * output to also tee through the local serial mirror.
+ * output to also tee through the local serial mirror. Capture is
+ * per task, so only output written by this drsh task is captured:
+ * a local command running at the same time stays on the local
+ * console and never reaches the remote client.
  */
 
 namespace duetos::net::drsh::internal
@@ -158,10 +161,20 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         }
 
         // Run the line under output capture; flush to client.
+        // Capture is per task, so only this task's output reaches the
+        // remote client; a local command running meanwhile stays local.
+        // No free capture slot: refuse rather than run uncaptured.
         chunk_len = 0;
-        duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
-        duetos::core::shell::internal::Dispatch(line_buf);
+        const bool captured = duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
+        if (captured)
+            duetos::core::shell::internal::Dispatch(line_buf);
         duetos::drivers::video::ConsoleEndCapture();
+        if (!captured)
+        {
+            const char busy[] = "drsh: console capture busy, command not run\n";
+            if (!SendShellLine(t, s, channel_id, busy, sizeof(busy) - 1))
+                return false;
+        }
         if (!FlushCapturedOutput(t, s, channel_id, chunk_buf, &chunk_len))
             return false;
         if (!SendShellPrompt(t, s, channel_id))

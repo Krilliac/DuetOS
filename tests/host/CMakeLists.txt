@@ -5798,3 +5798,14 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
+
+# w2m: console capture is per task (a drsh capture never takes another
+# task's output) and nests per task.
+add_host_test(console_capture_w2m)
+target_sources(test_console_capture_w2m PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp")
+target_compile_definitions(test_console_capture_w2m PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_console_capture_w2m PRIVATE Threads::Threads)
+
+# w2m: the Files trash worker slot runs one job at a time and refuses the rest.
+add_host_test(files_job_w2m)
+target_link_libraries(test_files_job_w2m PRIVATE Threads::Threads)

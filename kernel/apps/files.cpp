@@ -1,6 +1,7 @@
 #include "apps/files.h"
 
 #include "apps/files_filter.h"
+#include "apps/files_job.h"
 #include "apps/files_path.h"
 #include "apps/imageview.h"
 #include "apps/notes.h"
@@ -1208,6 +1209,14 @@ void RescanTrash()
     CommitTrashEntries(tmp, count);
 }
 
+// Largest exact volume path Files builds (kMaxDepth folders + leaf).
+constexpr u32 kFat32PathCap = fpath::MaxExactPathBytes(kMaxDepth, sizeof(fs::fat32::DirEntry::name));
+
+// Exact volume path of `name` in the directory being browsed (defined
+// below). Caller holds CompositorLock (reads the folder stack).
+fpath::PathStatus BuildFat32EntryPath(const char* name, char* out, u32 out_cap, bool slash_at_root = true);
+const char* PathStatusMessage(fpath::PathStatus st, const char* overflow_msg);
+
 // Refresh FAT32 listing (and optionally notify) from an unlocked context.
 void RefreshFat32OutsideLock(const char* notify_msg)
 {
@@ -1247,12 +1256,28 @@ void CreateFat32EntryFromDialog(duetos::drivers::video::DialogResult r, const ch
         duetos::drivers::video::CompositorUnlock();
         return;
     }
-    char path[24];
-    path[0] = '/';
-    u32 pi = 1;
-    for (u32 i = 0; text[i] != '\0' && pi + 1 < sizeof(path); ++i)
-        path[pi++] = text[i];
-    path[pi] = '\0';
+    // Create in the folder being browsed (not always the root), from the
+    // exact folder stack; a name that is invalid, or a path that is
+    // inexact or does not fit, is refused rather than cut. The folder
+    // stack is read under the lock; the FAT32 work runs outside it.
+    const auto name_st = ux::ValidateNewFilename(text);
+    char path[kFat32PathCap];
+    duetos::drivers::video::CompositorLock();
+    const fpath::PathStatus path_st = (name_st == ux::RenameRejectReason::Ok)
+                                          ? BuildFat32EntryPath(text, path, sizeof(path))
+                                          : fpath::PathStatus::Invalid;
+    if (path_st != fpath::PathStatus::Ok)
+    {
+        duetos::drivers::video::NotifyShowKind(
+            name_st != ux::RenameRejectReason::Ok
+                ? (is_dir ? "new folder: invalid name" : "new file: invalid name")
+                : PathStatusMessage(path_st, is_dir ? "new folder: path too long" : "new file: path too long"),
+            duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::SoundCueError();
+        return;
+    }
+    duetos::drivers::video::CompositorUnlock();
     const bool ok = is_dir ? fat::Fat32MkdirAtPath(v, path) : (fat::Fat32CreateAtPath(v, path, nullptr, 0) >= 0);
     if (ok)
     {
@@ -3049,10 +3074,6 @@ bool MaybeLaunchRamfsExe(const duetos::fs::RamfsNode* sel)
     return MaybeLaunchRamfsBytes(sel->name, sel->file_bytes, sel->file_size);
 }
 
-// Exact volume path of `name` in the directory being browsed (defined below).
-fpath::PathStatus BuildFat32EntryPath(const char* name, char* out, u32 out_cap, bool slash_at_root = true);
-const char* PathStatusMessage(fpath::PathStatus st, const char* overflow_msg);
-
 // FAT32 counterpart: launch an operator-selected .EXE via SpawnPeFromFat32
 // (streaming large binaries directly into user frames with no 8 MiB staging
 // cap) or an .ELF via SpawnElfFile. Preserves SEC-008 UserLaunchCaps() and
@@ -3089,7 +3110,7 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     // inexact path would load DLLs from (or launch) a different file:
     // sized for the deepest exact path, and refused rather than cut. (An
     // ELF launch reads the listed entry directly and needs no path.)
-    char origin_path[fpath::MaxExactPathBytes(kMaxDepth, sizeof(duetos::fs::fat32::DirEntry::name))];
+    char origin_path[kFat32PathCap];
     const fpath::PathStatus origin_st =
         BuildFat32EntryPath(e.name, origin_path, sizeof(origin_path), /*slash_at_root=*/false);
     if (is_exe && origin_st != fpath::PathStatus::Ok)
@@ -3173,9 +3194,26 @@ bool OpenFat32Raw(u32 raw_idx)
         }
         return true;
     }
-    if (EndsWithCi(e.name, ".BMP"))
+    // BMP / TXT open the listed file by its exact path in the folder being
+    // browsed (a bare name opened a same-named root file, or nothing).
+    // Root entries stay bare names so ImageView keeps its root list.
+    const bool open_bmp = EndsWithCi(e.name, ".BMP");
+    const bool open_txt = EndsWithCi(e.name, ".TXT");
+    char open_path[kFat32PathCap];
+    open_path[0] = '\0';
+    if (open_bmp || open_txt)
     {
-        if (duetos::apps::imageview::ImageViewSelectByName(e.name))
+        const fpath::PathStatus st = BuildFat32EntryPath(e.name, open_path, sizeof(open_path), /*slash_at_root=*/false);
+        if (st != fpath::PathStatus::Ok)
+        {
+            duetos::drivers::video::NotifyShowKind(PathStatusMessage(st, "open: path too long"),
+                                                   duetos::drivers::video::NotifyKind::Error);
+            return true;
+        }
+    }
+    if (open_bmp)
+    {
+        if (duetos::apps::imageview::ImageViewSelectByName(open_path))
         {
             const duetos::drivers::video::WindowHandle iv =
                 duetos::drivers::video::ThemeRoleWindow(duetos::drivers::video::ThemeRole::ImageView);
@@ -3185,8 +3223,12 @@ bool OpenFat32Raw(u32 raw_idx)
             }
             duetos::drivers::video::NotifyShow("opened in image viewer");
             duetos::arch::SerialWrite("[files] open BMP -> ImageView: ");
-            duetos::arch::SerialWrite(e.name);
+            duetos::arch::SerialWrite(open_path);
             duetos::arch::SerialWrite("\n");
+        }
+        else
+        {
+            duetos::drivers::video::NotifyShow("image viewer: open failed");
         }
         return true;
     }
@@ -3194,9 +3236,9 @@ bool OpenFat32Raw(u32 raw_idx)
     {
         return true;
     }
-    if (EndsWithCi(e.name, ".TXT"))
+    if (open_txt)
     {
-        if (duetos::apps::notes::NotesLoadFile(e.name))
+        if (duetos::apps::notes::NotesLoadFile(open_path))
         {
             const duetos::drivers::video::WindowHandle nh =
                 duetos::drivers::video::ThemeRoleWindow(duetos::drivers::video::ThemeRole::Notes);
@@ -3206,7 +3248,7 @@ bool OpenFat32Raw(u32 raw_idx)
             }
             duetos::drivers::video::NotifyShow("opened in notes");
             duetos::arch::SerialWrite("[files] open TXT -> Notes: ");
-            duetos::arch::SerialWrite(e.name);
+            duetos::arch::SerialWrite(open_path);
             duetos::arch::SerialWrite("\n");
         }
         else
@@ -3236,10 +3278,11 @@ bool OpenFat32Selected()
 // worker task that runs with no compositor lock held and takes the lock
 // only to publish the result (the browser image-fetch worker pattern).
 //
-// g_trash_job / g_trash_job_busy are guarded by CompositorLock. While
-// busy, the worker alone reads g_trash_job (without the lock); nothing
-// writes it until the worker clears busy under the lock. One job at a
-// time: a second request while busy is refused with a notify.
+// g_trash_slot is driven under CompositorLock; while busy the worker
+// alone reads the job, without the lock (SingleJobSlot, files_job.h).
+// One job at a time: a second request while busy is refused with a
+// notify. Every trash entry point (Y-confirm, F4, context menu, the
+// Files drop target) goes through KickTrashJob.
 enum class TrashJobKind : u8
 {
     Move,    // path = volume path of the listed file; expect = that entry
@@ -3249,12 +3292,11 @@ enum class TrashJobKind : u8
 struct TrashJob
 {
     TrashJobKind kind;
-    char path[fpath::MaxExactPathBytes(kMaxDepth, sizeof(fs::fat32::DirEntry::name))];
+    char path[kFat32PathCap];
     fs::fat32::DirEntry expect;
 };
 
-constinit TrashJob g_trash_job = {};
-constinit bool g_trash_job_busy = false;
+constinit SingleJobSlot<TrashJob> g_trash_slot;
 
 // The entry Files started dragging (FilesBeginDragSelection) and its
 // payload text; the Files trash drop target only moves that incarnation.
@@ -3266,14 +3308,15 @@ void TrashJobWorker(void* /*arg*/)
 {
     namespace fat = fs::fat32;
     namespace trash = duetos::apps::trash;
+    const TrashJob& job = g_trash_slot.Current();
     const fat::Volume* v = fat::Fat32Volume(0);
-    const bool is_move = g_trash_job.kind == TrashJobKind::Move;
+    const bool is_move = job.kind == TrashJobKind::Move;
     trash::MoveResult rc = trash::MoveResult::Failed;
     if (v != nullptr)
     {
         if (is_move)
-            rc = trash::TrashMove(v, g_trash_job.path, &g_trash_job.expect);
-        else if (trash::TrashRestore(v, g_trash_job.path))
+            rc = trash::TrashMove(v, job.path, &job.expect);
+        else if (trash::TrashRestore(v, job.path))
             rc = trash::MoveResult::Ok;
     }
     const bool ok = rc == trash::MoveResult::Ok;
@@ -3300,7 +3343,7 @@ void TrashJobWorker(void* /*arg*/)
         duetos::drivers::video::NotifyShowKind(is_move ? "trash: move failed" : "restore failed",
                                                duetos::drivers::video::NotifyKind::Error);
     }
-    g_trash_job_busy = false;
+    g_trash_slot.Finish(); // `job` is not touched after this
     duetos::drivers::video::CompositorUnlock();
     if (!ok)
         duetos::drivers::video::SoundCueError();
@@ -3309,34 +3352,37 @@ void TrashJobWorker(void* /*arg*/)
 
 // Caller holds CompositorLock. Queue one trash move / restore on a worker
 // task. `expect` (Move only) is the listed entry; nullptr = no identity.
-void KickTrashJob(TrashJobKind kind, const char* path, const fs::fat32::DirEntry* expect)
+// True when the job was handed to a worker.
+bool KickTrashJob(TrashJobKind kind, const char* path, const fs::fat32::DirEntry* expect)
 {
-    if (g_trash_job_busy)
-    {
-        duetos::drivers::video::NotifyShowKind("trash: busy, try again", duetos::drivers::video::NotifyKind::Warning);
-        return;
-    }
+    TrashJob job{};
     u32 i = 0;
     for (; path[i] != '\0'; ++i)
     {
-        if (i + 1 >= sizeof(g_trash_job.path))
+        if (i + 1 >= sizeof(job.path))
         {
             duetos::drivers::video::NotifyShowKind("trash: path too long", duetos::drivers::video::NotifyKind::Error);
-            return;
+            return false;
         }
-        g_trash_job.path[i] = path[i];
+        job.path[i] = path[i];
     }
-    g_trash_job.path[i] = '\0';
-    g_trash_job.kind = kind;
-    g_trash_job.expect = (expect != nullptr) ? *expect : fs::fat32::DirEntry{};
-    g_trash_job_busy = true;
+    job.path[i] = '\0';
+    job.kind = kind;
+    if (expect != nullptr)
+        job.expect = *expect;
+    if (!g_trash_slot.TryStart(job))
+    {
+        duetos::drivers::video::NotifyShowKind("trash: busy, try again", duetos::drivers::video::NotifyKind::Warning);
+        return false;
+    }
     if (!sched::SchedCreate(TrashJobWorker, nullptr, "files-trash").created)
     {
-        g_trash_job_busy = false;
+        g_trash_slot.Abort();
         duetos::drivers::video::NotifyShowKind("trash: cannot start worker", duetos::drivers::video::NotifyKind::Error);
-        return;
+        return false;
     }
     duetos::drivers::video::NotifyShow(kind == TrashJobKind::Move ? "moving to trash..." : "restoring...");
+    return true;
 }
 
 // Soft-delete the selected disk-view item by moving it to the
@@ -3364,7 +3410,7 @@ bool TrashSelectedFat32()
     // browsed ("/SUB/A.TXT"), never a bare root-relative leaf: the
     // leaf alone trashed /A.TXT (or nothing) while browsing SUB.
     // The full name is used, not a 16-byte truncated copy.
-    char src_path[sizeof(g_trash_job.path)];
+    char src_path[kFat32PathCap];
     const fpath::PathStatus st = BuildFat32EntryPath(e.name, src_path, sizeof(src_path));
     if (st != fpath::PathStatus::Ok)
     {
@@ -4181,48 +4227,25 @@ void FilesInit(duetos::drivers::video::WindowHandle handle)
             // Only the entry Files itself started dragging is trashed, and
             // only that incarnation (identity check in TrashMove). The drop
             // callback runs without the compositor lock; the drag record is
-            // written under it.
-            fat::DirEntry expect{};
+            // written under it. The move runs on the one trash worker, like
+            // every other trash entry point.
             duetos::drivers::video::CompositorLock();
             const bool known = QuickLookStrEqual(g_drag_text, p.text);
+            bool queued = false;
             if (known)
-                expect = g_drag_entry;
-            duetos::drivers::video::CompositorUnlock();
-            if (!known)
             {
-                duetos::drivers::video::CompositorLock();
+                const fat::DirEntry expect = g_drag_entry;
+                queued = KickTrashJob(TrashJobKind::Move, p.text, &expect);
+            }
+            else
+            {
                 duetos::drivers::video::NotifyShowKind("trash: unknown drag source",
                                                        duetos::drivers::video::NotifyKind::Error);
-                duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::SoundCueError();
-                return false;
             }
-            const auto rc = duetos::apps::trash::TrashMove(v, p.text, &expect);
-            if (rc == duetos::apps::trash::MoveResult::Ok)
-            {
-                RefreshFat32OutsideLock(nullptr);
-                fat::DirEntry staged[fat::kMaxDirEntries];
-                const u32 trash_n = StageTrashEntries(staged, fat::kMaxDirEntries);
-                duetos::drivers::video::CompositorLock();
-                CommitTrashEntries(staged, trash_n);
-                duetos::drivers::video::NotifyShow("moved to trash");
-                duetos::drivers::video::CompositorUnlock();
-                return true;
-            }
-            if (rc == duetos::apps::trash::MoveResult::Collision)
-            {
-                duetos::drivers::video::CompositorLock();
-                duetos::drivers::video::NotifyShowKind("trash: name collision",
-                                                       duetos::drivers::video::NotifyKind::Warning);
-                duetos::drivers::video::CompositorUnlock();
-                duetos::drivers::video::SoundCueError();
-                return false;
-            }
-            duetos::drivers::video::CompositorLock();
-            duetos::drivers::video::NotifyShowKind("trash: failed", duetos::drivers::video::NotifyKind::Error);
             duetos::drivers::video::CompositorUnlock();
-            duetos::drivers::video::SoundCueError();
-            return false;
+            if (!queued)
+                duetos::drivers::video::SoundCueError();
+            return queued;
         },
         1u << static_cast<duetos::u32>(duetos::drivers::video::DndKind::FileEntry));
 }
