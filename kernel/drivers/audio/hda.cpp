@@ -670,6 +670,7 @@ struct HdaState
     // __atomic builtins and read from task context.
     u8 msi_cap;
     u8 msi_vector;
+    bool msi_intx_was_disabled; // PCI command bit 10 before SetupMsi set it
     u32 intctl_shadow;
     u64 irq_count;
     u64 sd_ioc_count[kHdaPosBufMaxStreams];
@@ -1447,6 +1448,7 @@ bool SetupMsi(const AudioControllerInfo& a)
 
     // INTx disable while MSI is active, then MSI enable with one message.
     const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
+    g.msi_intx_was_disabled = (cmd_status == 0xFFFFFFFFu) || (cmd_status & (1u << 10)) != 0u;
     if (cmd_status != 0xFFFFFFFFu)
         pci::PciConfigWrite32(addr, 0x04, cmd_status | (1u << 10));
     msg_ctrl = static_cast<u16>((msg_ctrl & ~(0x7u << 4)) | 0x1u);
@@ -1470,8 +1472,16 @@ void TeardownMsi(const AudioControllerInfo& a)
     const u32 hdr = pci::PciConfigRead32(addr, g.msi_cap);
     if (hdr != 0xFFFFFFFFu && (hdr & 0xFFu) == pci::kPciCapMsi)
         pci::PciConfigWrite32(addr, g.msi_cap, hdr & ~(1u << 16));
+    // IrqFreeVector clears the slot and waits until no CPU is still inside
+    // HdaIrqHandler (MSI targets the BSP; teardown may run elsewhere), so g.*
+    // may be torn down once it returns.
     arch::IrqFreeVector(g.msi_vector);
     g.msi_vector = 0u;
+    // Hand INTx back as SetupMsi found it (Write32 at offset 0x04 writes 0 to
+    // the RW1C status half, which leaves it unchanged).
+    const u32 cmd_status = pci::PciConfigRead32(addr, 0x04);
+    if (cmd_status != 0xFFFFFFFFu && !g.msi_intx_was_disabled)
+        pci::PciConfigWrite32(addr, 0x04, (cmd_status & 0x0000FFFFu) & ~(1u << 10));
     g.msi_cap = 0u;
 }
 #endif

@@ -18,10 +18,12 @@
 
 #include "host_test_helper.h"
 
+#include "acpi/acpi.h"
 #include "arch/x86_64/irq_vector_pool.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
+#include "cpu/percpu.h"
 #include "drivers/storage/block.h"
 #include "fs/gpt.h"
 #include "log/klog.h"
@@ -34,6 +36,7 @@
 #include "drivers/virtio/virtio_blk.cpp"
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -534,12 +537,21 @@ void TestIrqVectorPool()
 // The real IrqInstall / IrqAllocVector / IrqFreeVector bodies, extracted from
 // kernel/arch/x86_64/traps.cpp by host_kernel_function, over host copies of
 // the state they touch.
+namespace duetos::cpu
+{
+PerCpu* CurrentCpu()
+{
+    return nullptr; // host: every caller is "CPU 0"
+}
+} // namespace duetos::cpu
+
 namespace duetos::arch
 {
 namespace
 {
 IrqHandler g_irq_handlers[256] = {};
 IrqVectorPool g_irq_vector_pool{};
+u32 g_irq_inflight_per_cpu[acpi::kMaxCpus][kIrqPoolLast - kIrqPoolFirst + 1] = {};
 
 bool IsDispatchedVector(u64 vector)
 {
@@ -549,6 +561,7 @@ bool IsDispatchedVector(u64 vector)
 
 #include "w2l_irq_install.inc"
 #include "w2l_irq_alloc_vector.inc"
+#include "w2l_irq_drain_vector.inc"
 #include "w2l_irq_free_vector.inc"
 } // namespace duetos::arch
 
@@ -598,6 +611,42 @@ void TestVirtioBlkFlushPolicy()
     EXPECT_TRUE(VirtioBlkDecideFlush(false, false, true) == VirtioBlkFlushAction::Fail);
     EXPECT_TRUE(VirtioBlkDecideFlush(false, true, false) == VirtioBlkFlushAction::Fail);
     EXPECT_TRUE(VirtioBlkDecideFlush(true, true, false) == VirtioBlkFlushAction::NoOpSuccess);
+}
+
+// IrqFreeVector must not return while another CPU is still inside a handler
+// it loaded for the vector (hda TeardownMsi tears g.* down right after), and
+// must not wait on the caller's own CPU row (freeing from inside the handler).
+void TestIrqFreeDrainsInFlightHandler()
+{
+    using namespace duetos::arch;
+    ResetIrqState();
+    const u8 v = IrqAllocVector();
+    IrqInstall(v, &Handler<1>);
+    const u32 idx = u32(v) - kIrqPoolFirst;
+
+    g_irq_inflight_per_cpu[3][idx] = 1; // CPU 3 is mid-handler
+    std::atomic<bool> released{false};
+    std::thread cpu3(
+        [&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            released.store(true);
+            __atomic_store_n(&g_irq_inflight_per_cpu[3][idx], 0u, __ATOMIC_RELEASE);
+        });
+    IrqFreeVector(v);
+    EXPECT_TRUE(released.load()); // returned only after CPU 3 left the handler
+    EXPECT_TRUE(g_irq_handlers[v] == nullptr);
+    EXPECT_FALSE(g_irq_vector_pool.IsAllocated(v));
+    cpu3.join();
+
+    // Own row (CPU 0 on the host) busy: freeing from inside the handler
+    // returns instead of waiting on itself.
+    const u8 w = IrqAllocVector();
+    IrqInstall(w, &Handler<2>);
+    g_irq_inflight_per_cpu[0][u32(w) - kIrqPoolFirst] = 1;
+    IrqFreeVector(w);
+    EXPECT_FALSE(g_irq_vector_pool.IsAllocated(w));
+    g_irq_inflight_per_cpu[0][u32(w) - kIrqPoolFirst] = 0;
 }
 
 void TestIrqTrapsFunctions()
@@ -722,5 +771,6 @@ int main()
     TestIrqTrapsFunctions();
     TestVirtioBlkFlushPolicy();
     TestIrqAllocFreeStress();
+    TestIrqFreeDrainsInFlightHandler();
     return duetos_host_test::finish_main("block_dma_bounce_irq_pool");
 }

@@ -54,6 +54,10 @@ struct RaidArray
     u64 member_data_sectors[kRaidMaxMembers];
     u64 member_superblock_lba[kRaidMaxMembers];
     RaidMemberHealth member_health[kRaidMaxMembers];
+    // Rebuilt but never flushed durable (member reported kBlockFlushUnsupported):
+    // the mirror / parity copy is complete but not known to be on media.
+    // Cleared by the member's first successful flush.
+    bool member_not_durable[kRaidMaxMembers];
     u8 array_uuid[16];
     u32 next_read_rr;
     u64 failover_count;
@@ -644,6 +648,8 @@ i32 RaidBlockFlush(void* cookie)
                 continue;
             }
             const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+            if (rc == 0)
+                arr.member_not_durable[m] = false;
             if (rc >= 0)
             {
                 ++flushed;
@@ -668,6 +674,8 @@ i32 RaidBlockFlush(void* cookie)
             {
                 return -1;
             }
+            if (rc == 0)
+                arr.member_not_durable[m] = false;
             any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
         }
         return any_unsupported ? kBlockFlushUnsupported : 0;
@@ -685,6 +693,8 @@ i32 RaidBlockFlush(void* cookie)
     {
         const u32 m = segs[i].member_idx;
         const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+        if (rc == 0)
+            arr.member_not_durable[m] = false;
         if (rc >= 0)
         {
             ++succeeded;
@@ -898,6 +908,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
                 arr.member_data_sectors[i] = data_sectors[i];
                 arr.member_superblock_lba[i] = sb_lbas[i];
                 arr.member_health[i] = RaidMemberHealth::Online;
+                arr.member_not_durable[i] = false;
             }
             else
             {
@@ -905,6 +916,7 @@ u32 RaidCreateArray(const RaidArrayConfig& cfg)
                 arr.member_data_sectors[i] = 0u;
                 arr.member_superblock_lba[i] = 0u;
                 arr.member_health[i] = RaidMemberHealth::Faulted;
+                arr.member_not_durable[i] = false;
             }
         }
         if (IsZeroUuid(cfg.array_uuid))
@@ -1027,6 +1039,7 @@ bool RaidArrayInfo(u32 array_id, RaidArrayInfoDesc* out)
         out->member_data_sectors[i] = arr.member_data_sectors[i];
         out->member_superblock_lba[i] = arr.member_superblock_lba[i];
         out->member_health[i] = arr.member_health[i];
+        out->member_not_durable[i] = arr.member_not_durable[i];
     }
     for (u32 i = 0u; i < 16u; ++i)
     {
@@ -1243,11 +1256,18 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
         return false;
     }
 
-    if (BlockDeviceFlush(dst_handle) < 0) // Unsupported is no barrier, not a fault
+    const i32 flush_rc = BlockDeviceFlush(dst_handle);
+    if (flush_rc < 0)
     {
         arr.member_health[member_idx] = RaidMemberHealth::Faulted;
         return false;
     }
+    // Unsupported is no barrier, not a fault: the copy is complete and the
+    // member serves I/O again, but nothing proves it reached media, so the
+    // member is recorded as not durable until a flush of it succeeds.
+    arr.member_not_durable[member_idx] = (flush_rc == kBlockFlushUnsupported);
+    if (flush_rc == kBlockFlushUnsupported)
+        KLOG_WARN_V("drivers/raid", "rebuild complete, not durable: member has no flush support", member_idx);
 
     arr.member_health[member_idx] = RaidMemberHealth::Online;
     ++arr.generation;

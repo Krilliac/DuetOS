@@ -974,6 +974,10 @@ struct RaidArrayInfoDesc
     u64 member_data_sectors[kRaidMaxMembers];
     u64 member_superblock_lba[kRaidMaxMembers];
     RaidMemberHealth member_health[kRaidMaxMembers];
+    /// Rebuilt member whose copy is complete but not known durable (its flush
+    /// reported kBlockFlushUnsupported); redundancy through it is not durable
+    /// until a later flush of that member succeeds.
+    bool member_not_durable[kRaidMaxMembers];
     u8 array_uuid[16];
     u64 failover_count;
     u64 rebuild_count;
@@ -1009,7 +1013,9 @@ bool RaidSetMemberHealth(u32 array_id, u32 member_idx, RaidMemberHealth health);
 /// Then transitions `member_idx` back to `Online`, bumps metadata
 /// `generation`, and persists updated superblocks. If no complete source
 /// exists the array is left unchanged; a failed pass leaves the member
-/// Faulted. Holds the array lock for the whole pass (array I/O blocks).
+/// Faulted. A member without flush support still rebuilds (returns true) but
+/// is reported `member_not_durable` with one WARN. Holds the array lock for
+/// the whole pass (array I/O blocks).
 bool RaidRebuildMember(u32 array_id, u32 member_idx);
 
 /// Verify mirror consistency (RAID-1) or stripe XOR parity (RAID-5) across

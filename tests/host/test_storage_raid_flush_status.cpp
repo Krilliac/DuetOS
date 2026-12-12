@@ -2,7 +2,8 @@
 // RaidBlockFlush) against the BlockDeviceFlush contract in block.h:
 //   0 = durable, kBlockFlushUnsupported = no barrier (not an error),
 //   negative = I/O error. Any member Unsupported -> array Unsupported; an
-//   array-level error wins; an Unsupported member is never faulted.
+//   array-level error wins; an Unsupported member is never faulted. A rebuild
+//   onto a no-flush member completes but is reported member_not_durable.
 // The block layer is shimmed (as in test_storage_raid5_runtime.cpp) so each
 // member's flush status can be scripted.
 
@@ -305,6 +306,60 @@ void TestErrorWins()
     EXPECT_TRUE(RaidDestroyArray(r5.id));
 }
 
+bool NotDurable(const Fixture& f, u32 m)
+{
+    RaidArrayInfoDesc info{};
+    return RaidArrayInfo(f.id, &info) && info.member_not_durable[m];
+}
+
+RaidMemberHealth Health(const Fixture& f, u32 m)
+{
+    RaidArrayInfoDesc info{};
+    (void)RaidArrayInfo(f.id, &info);
+    return info.member_health[m];
+}
+
+// A rebuild onto a member without flush support completes (usable, Online)
+// but is recorded not durable until a later flush of that member succeeds;
+// a flush error still faults the rebuilt member.
+void TestRebuildDurability()
+{
+    for (const RaidLevel level : {RaidLevel::Raid1, RaidLevel::Raid5})
+    {
+        const u32 members = (level == RaidLevel::Raid1) ? 2u : 3u;
+        Fixture f;
+        EXPECT_TRUE(Create(level, members, &f));
+        EXPECT_FALSE(NotDurable(f, 1));
+
+        EXPECT_TRUE(RaidSetMemberHealth(f.id, 1, RaidMemberHealth::Faulted));
+        g_dev[f.members[1]].flush_rc = kBlockFlushUnsupported;
+        EXPECT_TRUE(RaidRebuildMember(f.id, 1));
+        EXPECT_TRUE(Health(f, 1) == RaidMemberHealth::Online);
+        EXPECT_TRUE(NotDurable(f, 1));
+        EXPECT_FALSE(NotDurable(f, 0));
+
+        // Still no barrier: the array flush says so and the flag stays.
+        EXPECT_EQ(BlockDeviceFlush(f.handle), kBlockFlushUnsupported);
+        EXPECT_TRUE(NotDurable(f, 1));
+        // First durable flush of that member clears it.
+        g_dev[f.members[1]].flush_rc = 0;
+        EXPECT_EQ(BlockDeviceFlush(f.handle), 0);
+        EXPECT_FALSE(NotDurable(f, 1));
+
+        // Flush error on the rebuilt member: rebuild fails, member Faulted.
+        EXPECT_TRUE(RaidSetMemberHealth(f.id, 1, RaidMemberHealth::Faulted));
+        g_dev[f.members[1]].flush_rc = -1;
+        EXPECT_FALSE(RaidRebuildMember(f.id, 1));
+        EXPECT_TRUE(Health(f, 1) == RaidMemberHealth::Faulted);
+        g_dev[f.members[1]].flush_rc = 0;
+
+        // A durable rebuild leaves the flag clear.
+        EXPECT_TRUE(RaidRebuildMember(f.id, 1));
+        EXPECT_FALSE(NotDurable(f, 1));
+        EXPECT_TRUE(RaidDestroyArray(f.id));
+    }
+}
+
 } // namespace
 
 int main()
@@ -314,5 +369,6 @@ int main()
     TestLevel(RaidLevel::Raid1, 2);
     TestLevel(RaidLevel::Raid5, 4);
     TestErrorWins();
+    TestRebuildDurability();
     return duetos_host_test::finish_main("storage_raid_flush_status");
 }

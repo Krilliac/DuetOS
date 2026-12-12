@@ -5668,6 +5668,7 @@ target_sources(
 )
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqInstall" w2l_irq_install)
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "u8 IrqAllocVector" w2l_irq_alloc_vector)
+host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqDrainVector" w2l_irq_drain_vector)
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqFreeVector" w2l_irq_free_vector)
 target_link_libraries(test_block_dma_bounce_irq_pool PRIVATE Threads::Threads)
 # block.cpp now translates through mm::TryVirtToPhys; this older target links

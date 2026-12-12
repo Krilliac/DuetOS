@@ -332,6 +332,14 @@ static inline bool ClaimVectorWarnSlot(u64 (&bitmap)[4], u8 vector)
 // footprint matters for the IPI/wake hot path).
 constinit u64 g_irq_counts_per_cpu[acpi::kMaxCpus][256] = {};
 
+// Per-CPU count of pool-vector (IrqAllocVector) handlers executing right now,
+// so IrqFreeVector can wait out a handler that loaded its slot before the
+// slot was cleared (IrqDrainVector). Only pool vectors are tracked: they are
+// the only ones freed and re-granted, and the timer / IPI vectors stay off
+// this path. Rows are per CPU so the hot-path RMW stays on a local line;
+// cpu_id < kMaxCpus always (smp.cpp brings up at most kMaxCpus - 1 APs).
+constinit u32 g_irq_inflight_per_cpu[acpi::kMaxCpus][kIrqPoolLast - kIrqPoolFirst + 1] = {};
+
 // Per-CPU live IRQ/trap nesting depth. Incremented at TrapDispatch
 // entry and decremented at every normal-return exit via the RAII
 // IrqNestScope below; saved/restored PER TASK across context
@@ -1621,8 +1629,16 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         {
             ++g_irq_counts_per_cpu[cpu_id][v];
         }
-        // Acquire pairs with IrqInstall / IrqFreeVector's release stores.
-        const IrqHandler h = __atomic_load_n(&g_irq_handlers[v], __ATOMIC_ACQUIRE);
+        // In-flight count BEFORE the slot load, both seq_cst: paired with
+        // IrqDrainVector's clear + seq_cst fence, either this load sees the
+        // cleared slot or the drain sees the count (Dekker). The load also
+        // acquires IrqInstall's release store of the handler.
+        u32* const inflight = (IrqVectorIsPoolAllocatable(v) && cpu_id < acpi::kMaxCpus)
+                                  ? &g_irq_inflight_per_cpu[cpu_id][v - kIrqPoolFirst]
+                                  : nullptr;
+        if (inflight != nullptr)
+            __atomic_fetch_add(inflight, 1u, __ATOMIC_SEQ_CST);
+        const IrqHandler h = __atomic_load_n(&g_irq_handlers[v], __ATOMIC_SEQ_CST);
         // Sanity-check `h` is in kernel .text before the indirect call.
         // A corrupted entry (concurrent IrqInstall scribble, table-
         // adjacent overflow, slab class collision) lands here. The
@@ -1658,9 +1674,13 @@ extern "C" void TrapDispatch(TrapFrame* frame)
                 ::duetos::core::PanicWithValue("arch/traps", "irq handler out of kernel text range", fn);
             }
         }
+        if (h == nullptr && inflight != nullptr)
+            __atomic_fetch_sub(inflight, 1u, __ATOMIC_RELEASE);
         if (h != nullptr)
         {
             h();
+            if (inflight != nullptr)
+                __atomic_fetch_sub(inflight, 1u, __ATOMIC_RELEASE);
             // Only EOI for vectors with a registered handler. Software-
             // triggered `int n` (boot self-test at vector 0x42, debug
             // probes, etc.) arrives with no LAPIC ISR bit set — EOIing
@@ -2912,6 +2932,33 @@ u8 IrqAllocVector()
     return 0;
 }
 
+namespace
+{
+
+// Wait until no other CPU is still running a handler it loaded for pool
+// vector `vector` before the caller cleared the slot. The seq_cst fence pairs
+// with the dispatcher's seq_cst count-then-load. Each CPU row is awaited on
+// its own (it drops to 0 between interrupts, so a busy vector cannot starve
+// the wait). This CPU's row is skipped: handlers run with IRQs off, so a
+// non-zero count there means the caller is that very handler, and waiting
+// would never end.
+void IrqDrainVector(u8 vector)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const u32 idx = u32(vector) - kIrqPoolFirst;
+    const cpu::PerCpu* pc = cpu::CurrentCpu();
+    const u64 self = (pc != nullptr) ? pc->cpu_id : 0u;
+    for (u64 row = 0; row < acpi::kMaxCpus; ++row)
+    {
+        if (row == self)
+            continue;
+        while (__atomic_load_n(&g_irq_inflight_per_cpu[row][idx], __ATOMIC_ACQUIRE) != 0u)
+            asm volatile("pause" ::: "memory");
+    }
+}
+
+} // namespace
+
 void IrqFreeVector(u8 vector)
 {
     if (!IrqVectorIsPoolAllocatable(vector) || !g_irq_vector_pool.IsAllocated(vector))
@@ -2929,6 +2976,10 @@ void IrqFreeVector(u8 vector)
     // vector is undetectable (the second free releases the new owner's grant)
     // -- revisit if IrqAllocVector ever returns a generation-tagged handle.
     __atomic_store_n(&g_irq_handlers[vector], nullptr, __ATOMIC_RELEASE);
+    // Quiesce: a handler another CPU loaded before the clear may still be
+    // running against its driver's state; wait it out so the caller may tear
+    // that state down, and so the vector is never re-granted mid-handler.
+    IrqDrainVector(vector);
     if (!g_irq_vector_pool.Free(vector))
         KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
 }
