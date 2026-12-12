@@ -28,6 +28,7 @@
 #include "debug/breakpoints.h"
 
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/user_rflags.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "mm/address_space.h"
@@ -893,21 +894,11 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     tf->rip = in->rip;
     tf->rsp = in->rsp;
 
-    // RFLAGS sanitisation — same shape as SYS_THREAD_SET_CONTEXT
-    // (kernel/syscall/syscall.cpp around the SetContext handler).
-    // Force IF=1 (otherwise the target wakes with interrupts off
-    // and the next timer tick deadlocks), force IOPL=0 (no port-
-    // IO privilege gift), clear NT (no nested-task chains) and TF
-    // (no surprise single-step). Operator-chosen arithmetic /
-    // comparison flags pass through.
-    constexpr u64 kRflagsIf = 1ULL << 9;
-    constexpr u64 kRflagsTf = 1ULL << 8;
-    constexpr u64 kRflagsNt = 1ULL << 14;
-    constexpr u64 kRflagsIoplMask = 0x3ULL << 12;
-    u64 new_flags = in->rflags;
-    new_flags |= kRflagsIf;
-    new_flags &= ~(kRflagsTf | kRflagsNt | kRflagsIoplMask);
-    tf->rflags = new_flags;
+    // RFLAGS: the shared ring-3 allow-list (arch/x86_64/user_rflags.h),
+    // same as SYS_THREAD_SET_CONTEXT and rt_sigreturn. Operator-chosen
+    // arithmetic flags and DF pass through; IF and reserved bit 1 are
+    // forced; IOPL, NT, TF, RF, VM, AC and ID are cleared.
+    tf->rflags = arch::SanitizeUserRflags(in->rflags);
 
     // Force ring-3 selectors. A malicious operator (or a buggy
     // GUI binding edit-fields to wide ints) passing kernel

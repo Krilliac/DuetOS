@@ -1578,6 +1578,7 @@ void GdbServerEnterAndWait(StopReason reason)
     // existing tooling for reading peer-CPU snapshots applies.
     if (cpu::BspInstalled())
     {
+        // Stop loop: IF=0 on the stopped CPU, so the id cannot go stale.
         const u32 self_id = cpu::CurrentCpu() ? cpu::CurrentCpu()->cpu_id : 0;
         const u32 limit = arch::SmpCpuIdLimit();
         for (u32 id = 0; id < limit; ++id)
@@ -1888,6 +1889,8 @@ bool RouteToStopLoop(arch::TrapFrame* frame, StopReason reason, bool rollback_ri
     // selection is dropped — peers from a previous stop are
     // either still frozen (next broadcast captures fresh state)
     // or long resumed.
+    // Trap context with IF=0 (the stop loop is single-CPU, IRQs masked), so
+    // the id names the CPU that took the stop for the whole session.
     const u32 cpu_id = cpu::BspInstalled() && cpu::CurrentCpu() ? cpu::CurrentCpu()->cpu_id : 0;
     g_running_thread_id = cpu_id + 1;
     g_current_thread_id = g_running_thread_id;

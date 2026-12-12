@@ -14,13 +14,11 @@
 
 #include "proc/spawn.h"
 
-#include "arch/x86_64/gdt.h"
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/usermode.h"
 #include "core/init.h"
 #include "core/panic.h"
-#include "cpu/percpu.h"
 #include "debug/inspect.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
@@ -177,16 +175,14 @@ namespace duetos::core
     using arch::SerialWrite;
     using arch::SerialWriteHex;
 
-    const u64 kstack_top = sched::SchedCurrentKernelStackTop();
+    // TSS.RSP0 + the per-CPU slot the Linux-ABI syscall entry stub reads,
+    // published with IRQs masked across the read and both stores (this
+    // runs with IF=1 after the trampoline's sti). See sched.h.
+    const u64 kstack_top = sched::SchedPublishCurrentKernelStackTop();
     if (kstack_top == 0)
     {
-        Panic("core/ring3", "SchedCurrentKernelStackTop returned 0");
+        Panic("core/ring3", "SchedPublishCurrentKernelStackTop returned 0");
     }
-    arch::TssSetRsp0(kstack_top);
-    // Mirror into the per-CPU slot used by the Linux-ABI syscall
-    // entry stub. See kernel/cpu/percpu.h for the field; same
-    // pattern as the scheduler's context-switch path.
-    cpu::CurrentCpu()->kernel_rsp = kstack_top;
 
     Process* proc = CurrentProcess();
     if (proc == nullptr)

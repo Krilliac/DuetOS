@@ -3573,7 +3573,12 @@ u64 AddressSpaceCreatedTotal()
 
 AddressSpace* AddressSpaceCurrent()
 {
-    return cpu::CurrentCpu()->current_as;
+    // Pinned: resolved with IF=1 and loaded after a preempt + steal, the
+    // slot was the OLD CPU's, i.e. the AddressSpace of whatever task runs
+    // there now. Inside the pin the CPU runs this task, whose AS every
+    // switch-in activates, so the value stays this task's after a migration.
+    cpu::CurrentCpuPinned pcpu;
+    return pcpu->current_as;
 }
 
 PhysAddr AddressSpaceLookupUserFrame(const AddressSpace* as, u64 virt)

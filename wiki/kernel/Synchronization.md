@@ -185,6 +185,35 @@ id at DEBUG; the panic itself fires `kPanicEnter`. The host test
 against a two-CPU model and fires the migration at every interrupt window of a
 Lock/Unlock pair.
 
+**Per-CPU access rule (`cpu::CurrentCpuPinned`).** The same two-step shape
+(resolve the per-CPU block, then load or store one of its fields) is unsafe
+anywhere it runs with IF=1. `cpu::CurrentCpuPinned` (`kernel/cpu/percpu.h`) is
+the one primitive for it: it saves RFLAGS, clears IF, resolves `CurrentCpu()`,
+and restores IF on scope exit only if it was set. Inside the scope the task
+cannot be preempted, so the pointer is the executing CPU. A value read inside
+stays correct afterwards only if it travels with the task: its identity, its
+own AddressSpace (every switch-in activates it), its kernel-stack top. Users:
+`sched::Current()` (a pinned value read; the context switch and `SchedInit`
+write the slot through `CurrentSlotIrqOff()` under `g_sched_lock`),
+`mm::AddressSpaceCurrent()`, `SetNeedResched` / `TakeNeedResched`, the per-CPU
+task counters (the reaper bumps them with IF=1), and
+`sched::SchedPublishCurrentKernelStackTop()`. That last one is the ring-3 entry
+preamble used by `Ring3UserEntry`, `LinuxCloneEntry` and `Ring3ThreadEntry`,
+which run with IF=1 after the trampoline's `sti`: the task read, `TssSetRsp0`
+and the `kernel_rsp` store share one pin. Unpinned, the stack top went into the
+TSS of the CPU the task had left, and the next user trap of whatever task ran
+there landed on a foreign kernel stack. After the pin drops, a migration is
+harmless because every switch-in republishes both slots. The resume half of the
+context switch writes `MSR_FS_BASE` and `IA32_KERNEL_GS_BASE` under one pin
+(`RestoreResumedUserSegmentBases`), and a refused user GS base is reported only
+after the pin drops. A bare `CurrentCpu()->cpu_id` read is still fine as a
+hint (logging, placement). Code that indexes a per-CPU slot and then writes it
+reads the id with IRQs off, as lockdep's `CriticalSection` and the soft-lockup
+tick do. The host test `sched_percpu_pinned_w2p` compiles the production
+functions and fires a preempt-and-migrate at every interrupt window they
+expose; `user_gs_base_sched_w2p` covers the GS-base setter and the resume
+restore.
+
 Normal use requires task context after `SchedInit`: lock may sleep, so it is
 not IRQ-safe and must not run with preemption disabled. The single-threaded
 BSP may use a complete `Lock`/`Unlock` pair before `SchedInit`; those calls are

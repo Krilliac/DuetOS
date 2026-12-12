@@ -38,12 +38,10 @@
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
 
-#include "arch/x86_64/gdt.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "arch/x86_64/usermode.h"
 #include "core/panic.h"
-#include "cpu/percpu.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -148,23 +146,22 @@ struct LinuxCloneDesc
     // Mirror Ring3ThreadEntry's preamble: pin the new task's
     // kernel stack into the TSS (so subsequent syscalls from
     // this ring-3 thread land on the right kernel stack)
-    // before iretq.
-    const u64 kstack_top = sched::SchedCurrentKernelStackTop();
+    // before iretq. IRQs are masked across the read and both stores
+    // inside the helper (this runs with IF=1).
+    const u64 kstack_top = sched::SchedPublishCurrentKernelStackTop();
     if (kstack_top == 0)
     {
         // See win32 Ring3ThreadEntry for the rationale: debug
         // hard-panics; release frees the descriptor and routes
         // this single task to SchedExit, leaving the rest of the
         // kernel running.
-        ::duetos::core::DebugPanicOrWarn("linux/clone", "SchedCurrentKernelStackTop returned 0");
+        ::duetos::core::DebugPanicOrWarn("linux/clone", "SchedPublishCurrentKernelStackTop returned 0");
         if (arg != nullptr)
         {
             mm::KFree(arg);
         }
         sched::SchedExit();
     }
-    arch::TssSetRsp0(kstack_top);
-    cpu::CurrentCpu()->kernel_rsp = kstack_top;
 
     if (arg == nullptr)
     {

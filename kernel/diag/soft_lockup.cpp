@@ -82,6 +82,8 @@ constinit PerCpuState g_per_cpu[kSoftLockupCpuMax] = {};
 // Current-CPU slot accessor. Reads CurrentCpu()->cpu_id via
 // CurrentCpuIdOrBsp() (falling back to slot 0 pre-BSP-install) and clamps
 // strictly `< acpi::kMaxCpus` so every online CPU indexes its own slot.
+// The slot is then written, so callers must not be migratable: the timer
+// tick runs with IF=0, the self-test runs before any AP is online.
 inline u32 CurrentSoftLockupSlot()
 {
     return SoftLockupClampCpuSlot(::duetos::cpu::CurrentCpuIdOrBsp(), kSoftLockupCpuMax);
@@ -344,7 +346,9 @@ void SoftLockupSelfTest()
     // even if a prior caller already advanced counters. Uses the
     // executing CPU's actual slot (via CurrentSoftLockupSlot())
     // rather than hardcoding slot 0 so shell-driven re-runs on
-    // any AP stay isolated to their own slot.
+    // any AP stay isolated to their own slot. The slot cannot go stale:
+    // the only caller is the boot self-test, which runs before SmpStartAps
+    // (no peer CPU can steal this task), and the timer path is gated off.
     const u32 self_slot = CurrentSoftLockupSlot();
     const u64 saved_warnings = __atomic_load_n(&g_warnings_total, __ATOMIC_RELAXED);
     PerCpuState& state = g_per_cpu[self_slot];

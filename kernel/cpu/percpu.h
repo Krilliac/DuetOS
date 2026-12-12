@@ -494,10 +494,66 @@ void PerCpuInitBsp();
 /// Reads GSBASE — constant-time, no locks. Safe from IRQ context.
 PerCpu* CurrentCpu();
 
+/// RAII pin of the executing CPU for a short per-CPU access.
+///
+/// `CurrentCpu()` (an RDMSR of GSBASE) and a later load or store through
+/// the returned pointer are separate instructions. With IF=1 a timer IRQ
+/// between them can preempt the task and a peer CPU can steal it, so the
+/// access lands on the CPU the task USED to run on: another task's
+/// `current_task`, `current_as`, `kernel_rsp` or counter. While a
+/// `CurrentCpuPinned` is alive local IRQs are masked, the task cannot be
+/// preempted, and `Get()` is the executing CPU for the whole scope. IF is
+/// restored only if it was set, so an IF=0 caller never has IRQs enabled.
+///
+/// Context: kernel, any IRQ level. Keep the scope to a few loads/stores: no
+/// blocking, no sleeping lock. A value read inside the scope stays correct
+/// after it only if it travels with the task (its identity, its own
+/// AddressSpace, its kernel-stack top), never "this CPU's" state.
+/// Non-copyable, non-movable; the pointer means nothing on another CPU.
+class CurrentCpuPinned
+{
+  public:
+    CurrentCpuPinned() : m_restore_if(SaveFlagsAndMaskIrqs()), m_cpu(CurrentCpu()) {}
+    ~CurrentCpuPinned()
+    {
+        if (m_restore_if)
+        {
+            asm volatile("sti" ::: "memory");
+        }
+    }
+
+    CurrentCpuPinned(const CurrentCpuPinned&) = delete;
+    CurrentCpuPinned& operator=(const CurrentCpuPinned&) = delete;
+    CurrentCpuPinned(CurrentCpuPinned&&) = delete;
+    CurrentCpuPinned& operator=(CurrentCpuPinned&&) = delete;
+
+    PerCpu* Get() const { return m_cpu; }
+    PerCpu* operator->() const { return m_cpu; }
+
+  private:
+    // pushfq + cli in one asm block; the "memory" clobber keeps the
+    // compiler from hoisting the guarded per-CPU access above the cli.
+    static bool SaveFlagsAndMaskIrqs()
+    {
+        u64 rflags = 0;
+        asm volatile("pushfq\n\tpop %0\n\tcli" : "=r"(rflags) : : "memory");
+        constexpr u64 kRflagsIf = 1ULL << 9;
+        return (rflags & kRflagsIf) != 0;
+    }
+
+    bool m_restore_if;
+    PerCpu* m_cpu;
+};
+
 /// Convenience wrapper. Returns `CurrentCpu()->cpu_id` if GSBASE is
 /// set, or 0 (BSP) if it isn't. Used by very-early code (e.g. the
 /// spinlock primitive during BSP bring-up, before PerCpuInitBsp has
 /// run) so that lock-owner tracking still produces a meaningful value.
+/// With IF=1 the id is a HINT (the CPU this task ran on at some instant
+/// during the call): fine for logging and placement, never for indexing a
+/// per-CPU slot that is then written. Such writers read it with IRQs off
+/// (lockdep's CriticalSection, the soft-lockup tick) or use
+/// CurrentCpuPinned.
 u32 CurrentCpuIdOrBsp();
 
 /// True iff `PerCpuInitBsp` has run. Subsystems that touch per-CPU

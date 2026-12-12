@@ -59,6 +59,7 @@
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/user_rflags.h"
 #include "debug/bp_syscall.h"
 #include "debug/breakpoints.h"
 #include "debug/probes.h"
@@ -3874,21 +3875,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
         {
             task_frame.rip = ctx.Rip;
             task_frame.rsp = ctx.Rsp;
-            // RFLAGS sanitisation: keep IF on (otherwise the
-            // target wakes with interrupts disabled and the
-            // kernel deadlocks at the next timer tick), force
-            // IOPL = 0 (no port-IO privilege gift), clear NT
-            // and TF (no nested-task chains, no single-step
-            // surprises). The caller's choice of arithmetic /
-            // comparison flags is preserved.
-            constexpr u64 kRflagsIf = 1ULL << 9;
-            constexpr u64 kRflagsTf = 1ULL << 8;
-            constexpr u64 kRflagsNt = 1ULL << 14;
-            constexpr u64 kRflagsIoplMask = 0x3ULL << 12;
-            u64 new_flags = static_cast<u64>(ctx.EFlags);
-            new_flags |= kRflagsIf;
-            new_flags &= ~(kRflagsTf | kRflagsNt | kRflagsIoplMask);
-            task_frame.rflags = new_flags;
+            // RFLAGS: the shared ring-3 allow-list (arch/x86_64/
+            // user_rflags.h). The caller's arithmetic flags and DF
+            // survive; IF and reserved bit 1 are forced; IOPL, NT,
+            // TF, RF, VM, AC and ID are cleared. A clear-list here
+            // used to pass AC (SMAP off at CPL 0 until the next
+            // RFLAGS reload), VM, RF and ID through to iretq.
+            task_frame.rflags = arch::SanitizeUserRflags(static_cast<u64>(ctx.EFlags));
             // Force ring-3 selectors matching the target's execution mode so a
             // caller cannot pass kernel selectors (ring 0) or promote a compat
             // 32-bit thread (0x3B/0x43) into 64-bit long mode (0x2B/0x33).

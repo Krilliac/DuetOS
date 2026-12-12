@@ -16052,3 +16052,40 @@ the kept accounts, and it was gated only by "an admin session exists".
 - **The shell derives the channel from the submitting task.** The COM1 pump
   runs `ShellSubmit` on the `serial-input` kernel task. Ruled out: a global
   "last key came from serial" flag, which the other console could race.
+
+### Per-CPU accesses: one IRQ-off pin, not preempt-disable; one ring-3 RFLAGS allow-list (w2p, 2026-12-12)
+
+f1754438 fixed `sched::CurrentTask()`, which resolved the per-CPU block and
+loaded `current_task` as two steps with IF=1. The same shape was in
+`sched::Current()` (about 55 readers), `mm::AddressSpaceCurrent()`, the
+need-resched flag, the per-CPU task counters and the ring-3 entry preamble.
+
+- **`cpu::CurrentCpuPinned` masks IRQs; it does not use
+  `cpu::CriticalEnter`.** Ruled out: preempt-disable. `CriticalEnter` itself
+  resolves `CurrentCpu()` and bumps `critnest` (it masks IRQs internally for
+  exactly this reason), so it costs more than the access it would guard, and
+  its exit can run `Schedule()`. A pin covers a few loads and stores, so a cli
+  window of that length is cheaper and needs no deferred-preempt drain.
+- **Fix the accessor, not the call sites.** `sched::Current()` became a
+  pinned value read, and the slot reference is a separate
+  `CurrentSlotIrqOff()` with two writers under `g_sched_lock`. Ruled out:
+  classifying each of the ~55 readers as "lock held" or "IRQs off" and
+  patching the rest. That proof decays with every edit, and an IF=0 caller
+  pays only one `pushfq` and a `cli`.
+- **The ring-3 entry pins only the read and the two stores, not "until
+  iretq".** `SchedPublishCurrentKernelStackTop()` holds one pin across the task
+  read, `TssSetRsp0` and the `kernel_rsp` store. Ruled out: keeping IRQs off
+  through to `iretq`. `EnterUserMode*` first calls
+  `SchedUserBootstrapComplete`, which can finalize a pending cancellation and
+  must not run with IRQs forced off. It is also unnecessary: every switch-in
+  republishes both slots for the incoming task, so a migration after the pin
+  drops leaves both CPUs correct.
+- **One RFLAGS allow-list for every user-supplied ring-3 frame**
+  (`arch/x86_64/user_rflags.h`: keep `0x0CD5`, force `0x0202`).
+  `SYS_THREAD_SET_CONTEXT` and the debugger register write now use the same
+  helper as rt_sigreturn. Ruled out: the clear-list they had (IF on; IOPL, NT,
+  TF off). It let AC through, which turns SMAP off at CPL 0 until the next
+  RFLAGS reload, and it let VM, RF and ID through as well.
+- **A refused AP is a degraded mode, not a debug panic.** When
+  `AllocateApGdt` fails (OOM, or KPTI cannot map the CPU's entry area), every
+  build now logs a WARN and fires `kSmpApRefused`, and the AP stays offline.

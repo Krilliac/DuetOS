@@ -408,6 +408,13 @@ enum class ProbeId : u8
     // base for the kernel's. Always a kernel bug. ArmedLog; value = GS base.
     kUserGsBaseRefused,
 
+    // SmpStartAps could not build an AP's GDT/TSS/IST bundle: heap or frame
+    // exhaustion, or KPTI refused the CPU (its entry area could not be mapped
+    // into the trampoline tree). A degraded mode, not a bug: the AP stays
+    // offline and the boot continues on the CPUs that came up. ArmedLog;
+    // value = the refused cpu_id.
+    kSmpApRefused,
+
     kCount, // sentinel
 };
 

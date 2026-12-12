@@ -1563,7 +1563,13 @@ u64 SmpStartAps()
         ApGdtBundle* bundle = AllocateApGdt(ap_pcpu);
         if (bundle == nullptr)
         {
-            core::DebugPanicOrWarn("arch/smp", "AllocateApGdt failed");
+            // Out of memory, or KPTI refused this CPU (full trampoline
+            // range table / entry area not mappable). A legitimate degraded
+            // mode in every build: WARN + probe, the AP stays offline and
+            // the boot continues on the CPUs already up.
+            KLOG_WARN_V("arch/smp", "AP refused: GDT/TSS bundle unavailable (OOM or KPTI); AP stays offline",
+                        static_cast<u64>(cpu_id));
+            KBP_PROBE_V(::duetos::debug::ProbeId::kSmpApRefused, cpu_id);
             KptiFreeApPercpu(ap_pcpu);
             g_ap_percpus[cpu_id] = nullptr;
             continue;

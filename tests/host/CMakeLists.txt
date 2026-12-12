@@ -6081,3 +6081,32 @@ target_sources(
 )
 # w2s: Dispatch's Tokenize (reports a token past kMaxArgs) for the trace test.
 host_kernel_function(shell_trace_w2s shell/shell_dispatch.cpp "u32 Tokenize" w2s_tokenize)
+# w2p: per-CPU "resolve, then access" sequences pinned with
+# cpu::CurrentCpuPinned (IRQs masked across resolve + access). The real
+# sched.cpp / address_space.cpp functions run against a two-CPU model that
+# preempts and migrates the task at every interrupt window they expose.
+add_host_test(sched_percpu_pinned_w2p)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "inline Task* Current" w2p_current)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "void MaybeFinalizeCurrentCancellation" w2p_maybe_finalize)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "bool CancellationDeferEnterCurrent" w2p_defer_enter)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "void CancellationDeferLeaveCurrent" w2p_defer_leave)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "u32 SchedCurrentTaskTakeUserWork" w2p_take_user_work)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "u64 SchedCurrentKernelStackTop" w2p_kstack_top)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "u64 SchedPublishCurrentKernelStackTop" w2p_publish_kstack)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "ScopedSyscallServiceAccounting::ScopedSyscallServiceAccounting" w2p_syscall_acct_ctor)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "ScopedSyscallServiceAccounting::~ScopedSyscallServiceAccounting" w2p_syscall_acct_dtor)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "void SetNeedResched" w2p_set_need_resched)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "bool TakeNeedResched" w2p_take_need_resched)
+host_kernel_function(sched_percpu_pinned_w2p sched/sched.cpp "DUETOS_NO_SANITIZE_WRAP inline void SchedCpuIncLive" w2p_inc_live)
+host_kernel_function(sched_percpu_pinned_w2p mm/address_space.cpp "AddressSpace* AddressSpaceCurrent" w2p_as_current)
+# w2p (dp21 follow-up): the real sched.cpp user GS-base setter, entry clamp
+# and resume-side MSR restore (pinned; refusal reported after the pin).
+add_host_test(user_gs_base_sched_w2p)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "void ReportRefusedUserGsBase" w2p_gs_report)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "bool SchedSetUserGsOverride" w2p_gs_set_override)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "u64 SchedSanitizeEntryGsBase" w2p_gs_sanitize_entry)
+host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "void RestoreResumedUserSegmentBases" w2p_gs_restore)
+# w2p: one ring-3 RFLAGS allow-list (arch/x86_64/user_rflags.h) for
+# rt_sigreturn, SYS_THREAD_SET_CONTEXT and the debugger register write.
+add_host_test(user_rflags_w2p)
+target_compile_definitions(test_user_rflags_w2p PRIVATE W2P_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")

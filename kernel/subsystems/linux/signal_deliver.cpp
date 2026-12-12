@@ -18,6 +18,7 @@
 
 #include "arch/x86_64/fpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/user_rflags.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -830,9 +831,9 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // reserved bit 1 and IF on. Everything else is cleared, so IOPL, NT, AC,
     // RF, VM and TF cannot be set from ring 3. execve sanitises the same
     // register one directory over with a flat frame->rflags = 0x202.
-    constexpr u64 kUserFlagsMask = 0x0CD5u; // CF PF AF ZF SF DF OF
-    constexpr u64 kForcedFlags = 0x0202u;   // reserved bit 1 + IF
-    frame->rflags = (stage.saved_rflags & kUserFlagsMask) | kForcedFlags;
+    // The allow-list is shared with SYS_THREAD_SET_CONTEXT and the debugger
+    // register write (arch/x86_64/user_rflags.h).
+    frame->rflags = arch::SanitizeUserRflags(stage.saved_rflags);
     frame->rsp = stage.saved_rsp;
     // cs / ss intentionally not restored — they should already be
     // user selectors and re-loading user-controlled values into

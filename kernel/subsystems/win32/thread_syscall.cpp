@@ -3,12 +3,11 @@
 #include "subsystems/win32/custom.h"
 
 #include "arch/x86_64/cpu.h"
-#include "arch/x86_64/gdt.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
+#include "arch/x86_64/user_gs_base.h"
 #include "arch/x86_64/usermode.h"
 #include "cpu/critical.h"
-#include "cpu/percpu.h"
 #include "log/klog.h"
 #include "core/panic.h"
 #include "proc/process.h"
@@ -79,7 +78,14 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
     sched::SchedPrepareOwnedUserStack(task, context->user_stack, context->stack_reservation);
 
     if (context->user_gs_base != 0)
-        sched::SchedSetUserGsOverride(task, context->user_gs_base);
+    {
+        // DoThreadCreate refuses a GS base outside the user ceiling before
+        // any Task exists, so the setter's refusal is unreachable here; a
+        // refusal would leave a published thread entering ring 3 on the
+        // process TEB instead of its own.
+        const bool gs_installed = sched::SchedSetUserGsOverride(task, context->user_gs_base);
+        KASSERT(gs_installed, "win32/thread", "per-thread GS base refused after the create-time ceiling check");
+    }
 
     core::Process* process = context->process;
     context->tid = sched::TaskId(task);
@@ -108,7 +114,9 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
     using arch::SerialWrite;
     using arch::SerialWriteHex;
 
-    const u64 kstack_top = sched::SchedCurrentKernelStackTop();
+    // TSS.RSP0 + PerCpu::kernel_rsp, published with IRQs masked across the
+    // read and both stores (this runs with IF=1). See sched.h.
+    const u64 kstack_top = sched::SchedPublishCurrentKernelStackTop();
     if (kstack_top == 0)
     {
         // Debug: panic — kernel-stack bookkeeping is broken before
@@ -116,15 +124,13 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
         // task. The SchedExit/KFree below is dead code in debug
         // (Panic is [[noreturn]]); in release it cleans up the
         // descriptor heap allocation and routes to the reaper.
-        ::duetos::core::DebugPanicOrWarn("win32/thread", "SchedCurrentKernelStackTop returned 0");
+        ::duetos::core::DebugPanicOrWarn("win32/thread", "SchedPublishCurrentKernelStackTop returned 0");
         if (arg != nullptr)
         {
             mm::KFree(arg);
         }
         sched::SchedExit();
     }
-    arch::TssSetRsp0(kstack_top);
-    cpu::CurrentCpu()->kernel_rsp = kstack_top;
 
     if (arg == nullptr)
     {
@@ -1182,6 +1188,22 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
              !SetupPerThreadTls(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va))
     {
         SerialWrite("[thread] create FAIL private TEB/TLS setup\n");
+        pages.Unmap(proc->as);
+        mm::KFree(desc);
+        unwind_stack();
+        release_claimed_slot();
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+
+    // The per-thread TEB becomes the Task's user GS override. A value at or
+    // above the user ceiling would defeat the CPL0 swapgs gate, and the
+    // setter refuses it (arch/x86_64/user_gs_base.h). Check here, before any
+    // Task or process reference exists, so a refusal unwinds like every other
+    // create failure instead of leaving a published, half-configured thread.
+    if (desc->user_gs_base != 0 && !arch::UserGsBaseAllowed(desc->user_gs_base))
+    {
+        SerialWrite("[thread] create FAIL per-thread GS base above the user ceiling\n");
         pages.Unmap(proc->as);
         mm::KFree(desc);
         unwind_stack();

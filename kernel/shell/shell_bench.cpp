@@ -389,6 +389,8 @@ void WakeupWorkerEntry(void* arg)
 BenchResult RunWakeup(u64 iters)
 {
     const u32 online = static_cast<u32>(::duetos::arch::SmpCpusOnline());
+    // A hint only (IF=1: the shell task may migrate after the read). It
+    // picks a peer id for the cross-CPU wakeup; no per-CPU slot is written.
     const u32 self_cpu = ::duetos::cpu::CurrentCpu()->cpu_id;
     bool cross_cpu = false;
     u32 peer_cpu = self_cpu;

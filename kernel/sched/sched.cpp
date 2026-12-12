@@ -781,41 +781,52 @@ constinit u64 g_context_switches = 0;
 // cpu::CurrentCpu()'s per-CPU slot. Increments and decrements may
 // land on different CPUs but the cross-CPU sum stays correct.
 
-// Per-CPU stat counter accessors. Inlined to keep the hot
-// scheduler paths compact; cpu::CurrentCpu() lowers to a single
-// gs:[0] load on x86, so this is byte-equivalent to the prior
-// global increment.
+// Per-CPU stat counter accessors. Each update pins the CPU
+// (cpu::CurrentCpuPinned) across resolve + read-modify-write: only
+// the owning CPU ever writes its slot, and a local IRQ cannot split
+// the ++/--. Not every caller holds g_sched_lock: the reaper bumps
+// sched_tasks_reaped with IF=1 (asserted). Unpinned, a preempt + steal between the
+// RDMSR and the ++ raced the OLD CPU's own update (lost counts).
+// Cross-CPU readers sum best-effort, so no lock prefix is needed.
 DUETOS_NO_SANITIZE_WRAP inline void SchedCpuIncLive()
 {
-    ++cpu::CurrentCpu()->sched_tasks_live;
+    cpu::CurrentCpuPinned pcpu;
+    ++pcpu->sched_tasks_live;
 }
 DUETOS_NO_SANITIZE_WRAP inline void SchedCpuDecLive()
 {
-    --cpu::CurrentCpu()->sched_tasks_live;
+    cpu::CurrentCpuPinned pcpu;
+    --pcpu->sched_tasks_live;
 }
 DUETOS_NO_SANITIZE_WRAP inline void SchedCpuIncSleeping()
 {
-    ++cpu::CurrentCpu()->sched_tasks_sleeping;
+    cpu::CurrentCpuPinned pcpu;
+    ++pcpu->sched_tasks_sleeping;
 }
 DUETOS_NO_SANITIZE_WRAP inline void SchedCpuDecSleeping()
 {
-    --cpu::CurrentCpu()->sched_tasks_sleeping;
+    cpu::CurrentCpuPinned pcpu;
+    --pcpu->sched_tasks_sleeping;
 }
 DUETOS_NO_SANITIZE_WRAP inline void SchedCpuIncBlocked()
 {
-    ++cpu::CurrentCpu()->sched_tasks_blocked;
+    cpu::CurrentCpuPinned pcpu;
+    ++pcpu->sched_tasks_blocked;
 }
 DUETOS_NO_SANITIZE_WRAP inline void SchedCpuDecBlocked()
 {
-    --cpu::CurrentCpu()->sched_tasks_blocked;
+    cpu::CurrentCpuPinned pcpu;
+    --pcpu->sched_tasks_blocked;
 }
 inline void SchedCpuIncCreated()
 {
-    ++cpu::CurrentCpu()->sched_tasks_created;
+    cpu::CurrentCpuPinned pcpu;
+    ++pcpu->sched_tasks_created;
 }
 inline void SchedCpuIncReaped()
 {
-    ++cpu::CurrentCpu()->sched_tasks_reaped;
+    cpu::CurrentCpuPinned pcpu;
+    ++pcpu->sched_tasks_reaped;
 }
 
 // Cross-CPU sum walks for read-side. Used by SchedStatsRead; cold
@@ -1043,18 +1054,28 @@ constinit u64 g_b2_try_balance_attempts = 0;
 constinit u64 g_b2_try_balance_successes = 0;
 constinit u64 g_b2_try_balance_contended_skips = 0;
 
-// Current() and NeedResched() moved to cpu::PerCpu. Per-CPU accessors
-// keep call sites terse and read unambiguously: Current() is the
-// currently-running task on THIS CPU; NeedResched() is THIS CPU's
-// pending-reschedule flag. BSP's slot is initialised in SchedInit;
-// APs initialise their own in the AP bring-up trampoline.
-inline Task*& Current()
+// The running task lives in cpu::PerCpu::current_task. Current() is the
+// migration-safe READ: resolving the per-CPU block and loading the slot
+// happen inside one CurrentCpuPinned (IRQs masked), so whichever CPU runs
+// both steps is running this task and the result is this task's identity,
+// even after a later migration. Unpinned, a timer preempt plus a
+// work-steal between the two steps returned the OLD CPU's task: another
+// task's cancellation depth, pending user work or kernel-stack top (the
+// f1754438 AdaptiveMutex panic was the same shape in CurrentTask()). From
+// an IF=0 caller the pin costs one pushfq and a cli.
+//
+// CurrentSlotIrqOff() is the slot itself, for its two writers (SchedInit's
+// boot task and the context switch), which run with IRQs off under
+// g_sched_lock. This CPU's need_resched flag is reached only through
+// SetNeedResched() / TakeNeedResched(), which pin the CPU the same way.
+inline Task* Current()
+{
+    cpu::CurrentCpuPinned pcpu;
+    return pcpu->current_task;
+}
+inline Task*& CurrentSlotIrqOff()
 {
     return cpu::CurrentCpu()->current_task;
-}
-inline bool& NeedResched()
-{
-    return cpu::CurrentCpu()->need_resched;
 }
 
 inline u8 TaskPiBoostLoad(const Task* t)
@@ -1134,7 +1155,7 @@ inline void MlfqChargeRunningTick(Task* cur)
     cur->band = pi::EffectiveDispatchBand(cur->mlfq.effective_band, pi_boost);
     if (demoted || base_changed)
     {
-        NeedResched() = true;
+        SetNeedResched();
     }
 }
 
@@ -3263,7 +3284,7 @@ void SchedInit()
     // g_sched_lock.
     __atomic_store_n(&boot_task->on_cpu, 1u, __ATOMIC_RELEASE);
 
-    Current() = boot_task;
+    CurrentSlotIrqOff() = boot_task; // SchedInit: BSP only, no peer CPU exists to steal
     SchedCpuIncCreated();
     SchedCpuIncLive();
     // Push the boot task onto the global "all live tasks" list.
@@ -3640,8 +3661,8 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     // Default affinity: spawn on the spawning CPU. The wake path
     // routes via this field; first ContextSwitch into the task
     // updates it to whichever CPU actually picks the task off the
-    // runqueue (in v0 same as spawn CPU since tasks don't migrate
-    // until commit-6 work-stealing).
+    // runqueue. With IF=1 the id is a placement hint (the creator may
+    // migrate right after the read); no per-CPU slot is written with it.
     t->last_cpu = cpu::CurrentCpu()->cpu_id;
     // Default: no affinity restriction. SchedSetAffinityMask /
     // the Linux sched_setaffinity thunk narrow this later.
@@ -4286,7 +4307,7 @@ void FlagCurrentForKill(KillReason reason, u32 exit_code)
         // stray policy hook, and pre-SchedInit callers are a true no-op.
         return;
     }
-    NeedResched() = true;
+    SetNeedResched();
 }
 
 void SchedRequestCurrentExit(KillReason reason, u32 exit_code)
@@ -4380,6 +4401,54 @@ void Schedule()
     sync::IrqFlags lock_flags = sync::SpinLockAcquire(g_sched_lock);
     ScheduleLockedHandoff(lock_flags);
 }
+
+namespace
+{
+
+// Resume-side half of the per-task segment-base handoff, run by
+// ScheduleLockedHandoff right after SchedFinishTaskSwitch, i.e. with
+// g_sched_lock already released and IF restored to the resumed task's own
+// value (often 1).
+//
+// MSR_FS_BASE gets the task's saved fs_base (musl's TLS anchor for Linux
+// tasks; 0 for everyone else). IA32_KERNEL_GS_BASE gets the user GS base
+// that the return-to-user swapgs loads: the task's per-thread TEB override
+// if set, else its Process's shared TEB, else 0 (native/Linux/kernel tasks
+// never read a TEB, and 0 is what EnterUserMode gives them). GSBASE itself
+// (the kernel per-CPU pointer) is untouched. A kernel-half value is never
+// loaded (arch/x86_64/user_gs_base.h): isr_common's CPL0 swapgs gate would
+// mistake it for the kernel's.
+//
+// Both MSRs are per-CPU state, so the task read and both writes share one
+// CurrentCpuPinned: an unpinned read of the current-task slot after a
+// preempt + steal used to hand this task ANOTHER task's FS/GS bases. The
+// refusal report (klog + probe) runs only after the pin is dropped, so no
+// logging sink runs with the MSR restore half done or with IRQs forced off.
+void RestoreResumedUserSegmentBases()
+{
+    constexpr u32 kMsrFsBaseRestore = 0xC0000100;
+    constexpr u32 kMsrKernelGsBase = 0xC0000102;
+    bool refused = false;
+    u64 refused_gs = 0;
+    {
+        cpu::CurrentCpuPinned pcpu;
+        const Task* const cur = pcpu->current_task;
+        const u64 process_gs = (cur->process != nullptr) ? cur->process->user_gs_base : 0;
+        const u64 gs = arch::ResolveResumeUserGsBase(cur->user_gs_base_override, process_gs, refused);
+        if (refused) [[unlikely]]
+        {
+            refused_gs = (cur->user_gs_base_override != 0) ? cur->user_gs_base_override : process_gs;
+        }
+        arch::WriteMsr(kMsrFsBaseRestore, cur->fs_base);
+        arch::WriteMsr(kMsrKernelGsBase, gs);
+    }
+    if (refused) [[unlikely]]
+    {
+        ReportRefusedUserGsBase("context restore", refused_gs);
+    }
+}
+
+} // namespace
 
 // Same scheduler step as Schedule(), but the caller already holds
 // g_sched_lock (and passes the flags its SpinLockAcquire returned).
@@ -4611,7 +4680,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
 
     next->state = TaskState::Running;
     next->last_cpu = cpu::CurrentCpu()->cpu_id; // pin affinity to this CPU for next wake
-    Current() = next;
+    CurrentSlotIrqOff() = next;                 // g_sched_lock held, IF=0
     ++g_context_switches;
 
     // Cross-CPU diagnostic on-CPU handoff. Cleared on the outgoing
@@ -5079,40 +5148,7 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     // the task that has just resumed. It therefore restores that task's own
     // pre-handoff IF state, not the unrelated source task that switched it in.
     SchedFinishTaskSwitch(lock_flags.rflags);
-    {
-        const u64 v = Current()->fs_base;
-        const u32 lo = static_cast<u32>(v);
-        const u32 hi = static_cast<u32>(v >> 32);
-        asm volatile("wrmsr" : : "c"(kMsrFsBase), "a"(lo), "d"(hi));
-    }
-    // Restore this task's user GSBASE into the KERNEL_GS_BASE MSR
-    // (0xC0000102). While in the kernel the user gs base is parked
-    // there (the entry swapgs put it there); the return-to-user
-    // swapgs loads it back. Writing it per-resume makes the TEB
-    // base correct per-task: the resolved value is the task's
-    // per-thread TEB override if set, else its Process's shared
-    // TEB (every existing PE main thread — unchanged behaviour),
-    // else 0 for native/Linux/kernel tasks (they enter with gs=0
-    // and never read a TEB, so 0 is the same value EnterUserMode
-    // already gives them). GSBASE itself (the kernel per-CPU
-    // pointer) is untouched. A kernel-half value is never loaded
-    // (arch/x86_64/user_gs_base.h): it would make the CPL0 swapgs
-    // gate in isr_common mistake a user GS base for the kernel's.
-    {
-        constexpr u32 kMsrKernelGsBase = 0xC0000102;
-        Task* cur = Current();
-        bool refused = false;
-        const u64 gs = arch::ResolveResumeUserGsBase(
-            cur->user_gs_base_override, (cur->process != nullptr) ? cur->process->user_gs_base : 0, refused);
-        if (refused) [[unlikely]]
-        {
-            ReportRefusedUserGsBase("context restore", (cur->user_gs_base_override != 0) ? cur->user_gs_base_override
-                                                                                         : cur->process->user_gs_base);
-        }
-        const u32 lo = static_cast<u32>(gs);
-        const u32 hi = static_cast<u32>(gs >> 32);
-        asm volatile("wrmsr" : : "c"(kMsrKernelGsBase), "a"(lo), "d"(hi));
-    }
+    RestoreResumedUserSegmentBases();
 }
 
 void SchedYield()
@@ -5371,15 +5407,20 @@ namespace
     SchedExitTerminal(TaskTerminalContext::TrampolineReturn);
 }
 
+// Both pin the CPU: resolved with IF=1 and written after a preempt +
+// steal, the flag landed on the old CPU (a spurious reschedule there, a
+// lost one here), and the read-and-clear could consume a peer's request.
 void SetNeedResched()
 {
-    NeedResched() = true;
+    cpu::CurrentCpuPinned pcpu;
+    pcpu->need_resched = true;
 }
 
 bool TakeNeedResched()
 {
-    const bool v = NeedResched();
-    NeedResched() = false;
+    cpu::CurrentCpuPinned pcpu;
+    const bool v = pcpu->need_resched;
+    pcpu->need_resched = false;
     return v;
 }
 
@@ -5497,8 +5538,7 @@ void OnApTimerTick()
 void SchedApTickSelfTest()
 {
     using arch::SerialWrite;
-    cpu::PerCpu* self = cpu::CurrentCpu();
-    if (self == nullptr || Current() == nullptr)
+    if (cpu::CurrentCpu() == nullptr || Current() == nullptr)
     {
         SerialWrite("[sched-aptick-selftest] SKIP (no CurrentCpu/task — pre-Schedule)\n");
         return;
@@ -5507,6 +5547,10 @@ void SchedApTickSelfTest()
     constexpr u64 kRflagsIf = 1ULL << 9;
     const bool was_enabled = (arch::ReadRflags() & kRflagsIf) != 0;
     arch::Cli();
+    // Resolve the CPU only now: resolved before the cli, a preempt + steal
+    // in between left `self` naming the old CPU and the +1 check below read
+    // a peer's counter (a spurious FAIL).
+    cpu::PerCpu* const self = cpu::CurrentCpu();
 
     // Assert ONLY on this CPU's private counter + this CPU's
     // need_resched flag. Both are written exclusively by the current
@@ -5517,16 +5561,16 @@ void SchedApTickSelfTest()
     // ticks, so an exact delta there races under SMP (observed FAIL on
     // SMP=4, PASS on SMP=1 before this was tightened).
     const u64 before_self = self->sched_total_ticks;
-    const bool prev_resched = NeedResched();
-    NeedResched() = false; // prove OnApTimerTick sets it
+    const bool prev_resched = self->need_resched;
+    self->need_resched = false; // prove OnApTimerTick sets it
 
     OnApTimerTick();
 
     const u64 after_self = self->sched_total_ticks;
-    const bool resched_set = NeedResched();
+    const bool resched_set = self->need_resched;
 
     // Restore: never lose a pending reschedule that predated the test.
-    NeedResched() = prev_resched || resched_set;
+    self->need_resched = prev_resched || resched_set;
 
     if (was_enabled)
     {
@@ -5618,7 +5662,7 @@ void OnTimerTick(u64 now_ticks)
             arch::SerialWrite("[sched] tick budget exhausted pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite("\n");
-            NeedResched() = true;
+            SetNeedResched();
         }
     }
 
@@ -5690,7 +5734,7 @@ void OnTimerTick(u64 now_ticks)
 
     if (woke_any)
     {
-        NeedResched() = true;
+        SetNeedResched();
     }
 
     // Periodic active load balancer. Runs every `kBalancePeriodTicks`
@@ -7854,6 +7898,22 @@ u64 SchedCurrentKernelStackTop()
     return reinterpret_cast<u64>(self->stack_base) + self->stack_size;
 }
 
+u64 SchedPublishCurrentKernelStackTop()
+{
+    // One pin from the task read through both stores: TssSetRsp0 resolves
+    // the CPU again internally, and IRQs stay masked so that is this CPU.
+    cpu::CurrentCpuPinned pcpu;
+    const Task* const self = pcpu->current_task;
+    if (self == nullptr || self->stack_base == nullptr)
+    {
+        return 0;
+    }
+    const u64 top = reinterpret_cast<u64>(self->stack_base) + self->stack_size;
+    arch::TssSetRsp0(top);
+    pcpu->kernel_rsp = top;
+    return top;
+}
+
 u8 CpuBusyPctFromTicks(u64 total_delta, u64 idle_delta)
 {
     if (total_delta == 0)
@@ -9544,7 +9604,7 @@ bool SchedSetTaskLinuxRtPolicy(u64 tid, u32 linux_policy, i32 rt_priority)
         cpu::PerCpu* self_cpu = cpu::CurrentCpu();
         if (self_cpu != nullptr && self_cpu->current_task == target)
         {
-            NeedResched() = true;
+            SetNeedResched();
         }
         else
         {
@@ -11106,7 +11166,7 @@ Task* WaitQueueWakeOne(WaitQueue* wq)
     // it's from IRQ context, the dispatcher already checks need_resched
     // after EOI. Either path converges. need_resched is per-CPU, so
     // setting it outside the lock is safe.
-    NeedResched() = true;
+    SetNeedResched();
     return t;
 }
 
@@ -11132,7 +11192,7 @@ u64 WaitQueueWakeAll(WaitQueue* wq)
     }
     if (count != 0)
     {
-        NeedResched() = true;
+        SetNeedResched();
     }
     return count;
 }
@@ -11612,7 +11672,7 @@ MutexAcquireResult MutexLockTimedCancellable(Mutex* m, u64 ticks)
 
     if (handed_off_after_cancel)
     {
-        NeedResched() = true;
+        SetNeedResched();
     }
     if (result == MutexAcquireResult::Acquired)
     {
@@ -11641,7 +11701,7 @@ bool MutexAbandon(Mutex* m)
     }
     if (handed_off)
     {
-        NeedResched() = true;
+        SetNeedResched();
     }
     return true;
 }
@@ -11730,7 +11790,7 @@ void MutexUnlock(Mutex* m)
     // mirrors what the public WaitQueueWakeOne did for us before.
     if (handed_off || released_last_for_kill)
     {
-        NeedResched() = true;
+        SetNeedResched();
     }
 
     ::duetos::diag::EventTrace(::duetos::diag::kEventMutexRelease, reinterpret_cast<u64>(m), CurrentTaskId());
@@ -12760,8 +12820,11 @@ void SchedB2Steps3b4SelfTest()
         SchedYield();
         SchedSetPercpuFastpath(before.enabled);
 
-        cpu::PerCpu* self = cpu::CurrentCpu();
-        if (self == nullptr || self->ctxsw_lock_depth != 0u || self->ctxsw_lock_to_release != nullptr)
+        // Pinned: resolved with IF=1, a preempt + steal before the reads left
+        // `self` naming a CPU that could be mid-switch (depth != 0), a
+        // spurious FAIL. While pinned, this CPU is running us, not switching.
+        cpu::CurrentCpuPinned self;
+        if (self.Get() == nullptr || self->ctxsw_lock_depth != 0u || self->ctxsw_lock_to_release != nullptr)
         {
             fastpath_gate_ok = false;
         }
