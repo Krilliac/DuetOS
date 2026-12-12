@@ -357,6 +357,29 @@ State Rollback(const State& cur)
     return next;
 }
 
+State BeginBootAttempt(const State& cur, Slot running)
+{
+    const bool has_pending = (cur.pending == Slot::kA || cur.pending == Slot::kB);
+    if (!has_pending || (running != Slot::kA && running != Slot::kB))
+        return cur;
+    State next = cur;
+    if (running == cur.pending)
+    {
+        // Booting the pending image: spend one attempt before it can hang.
+        // An exhausted budget (manual pick from the GRUB menu) is left
+        // alone; MarkHealthy still promotes it if it comes up healthy.
+        if (cur.tries_remaining > 0)
+            next.tries_remaining = static_cast<u8>(cur.tries_remaining - 1u);
+        return next;
+    }
+    // Running the other slot while an install is pending: the pending
+    // image failed to come up this boot.
+    if (cur.tries_remaining <= 1)
+        return Rollback(cur);
+    next.tries_remaining = static_cast<u8>(cur.tries_remaining - 1u);
+    return next;
+}
+
 namespace
 {
 // In-RAM current state. Default at boot; SetCurrentState replaces
@@ -387,13 +410,6 @@ void SetCurrentState(const State& state)
 {
     g_current = state;
     g_current_initialised = true;
-}
-
-State MarkHealthyNow()
-{
-    EnsureInitialised();
-    g_current = MarkHealthy(g_current, g_current.active);
-    return g_current;
 }
 
 const char* SlotKernelPath(Slot s)
@@ -754,6 +770,26 @@ void SelfTest()
         bad_cfg.esp_fs_uuid = "CAFE;reboot";
         if (GrubCfgGenerateWithRoot(Default(), &bad_cfg, root_cfg_buf, sizeof(root_cfg_buf)) != 0)
             ::duetos::core::Panic("fs/boot_slot", "self-test: GrubCfgGenerateWithRoot accepted injected UUID");
+    }
+
+    // 11. BeginBootAttempt: pending boots spend tries until GRUB stops
+    //     selecting the pending slot; a fallback boot on the active slot
+    //     with the budget spent rolls back; steady state is untouched.
+    {
+        State pend = BeginInstallWithEpoch(Default(), Slot::kB, 7);
+        for (u32 boot = 0; boot < 3; ++boot)
+            pend = BeginBootAttempt(pend, Slot::kB);
+        if (pend.pending != Slot::kB || pend.tries_remaining != 0)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt didn't spend pending tries");
+        const u64 cfg_spent = GrubCfgGenerate(pend, cfg, sizeof(cfg));
+        if (cfg_spent == 0 || !Contains(cfg, cfg_spent, "set default=0"))
+            ::duetos::core::Panic("fs/boot_slot", "self-test: spent pending slot still GRUB default");
+        const State rolled = BeginBootAttempt(pend, Slot::kA);
+        if (rolled.active != Slot::kA || rolled.pending != Slot::kInvalid || rolled.pending_epoch != 0)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt didn't roll back spent install");
+        const State steady = BeginBootAttempt(Default(), Slot::kA);
+        if (steady.tries_remaining != Default().tries_remaining || steady.active != Slot::kA)
+            ::duetos::core::Panic("fs/boot_slot", "self-test: BeginBootAttempt touched steady state");
     }
 
     KLOG_INFO("fs/boot_slot", "self-test PASS");

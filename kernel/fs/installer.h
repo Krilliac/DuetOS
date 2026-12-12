@@ -208,7 +208,7 @@ void InstallerSelfTest();
 // FAT32-backed boot-slot persistence. boot_slot itself is FS-
 // agnostic (callback-based SaveVia/LoadVia); these two helpers are
 // the single FAT32 bridge every persist site shares — the
-// installer at install time, the heartbeat after MarkHealthyNow,
+// installer at install time, the heartbeat boot-slot accounting,
 // and the `bootslot` shell commands.
 // ---------------------------------------------------------------
 

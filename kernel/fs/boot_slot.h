@@ -31,9 +31,13 @@
  *   - active           — slot the next boot will try first.
  *   - pending          — slot just installed; if it boots
  *                        healthy, becomes active.
- *   - tries_remaining  — boot loader decrements on each
- *                        attempt; when it reaches 0 without
- *                        a healthy mark, falls back to
+ *   - tries_remaining  — boot attempts left for `pending`.
+ *                        The running kernel charges one
+ *                        attempt early in every boot
+ *                        (`BeginBootAttempt`, persisted, which
+ *                        regenerates grub.cfg); at 0 GRUB
+ *                        stops selecting `pending` and the
+ *                        next boot rolls back to
  *                        `last_healthy`.
  *   - last_healthy     — most recent slot that completed a
  *                        boot and called `BootSlotMarkHealthy`.
@@ -112,6 +116,18 @@ State MarkHealthy(const State& cur, Slot running);
 /// for `pending`. Roll back to `last_healthy` and clear pending.
 State Rollback(const State& cur);
 
+/// State transition: a kernel booted from `running` and is about to
+/// run its boot path (called once per boot, BEFORE `MarkHealthy`).
+/// Charges one attempt against an in-flight install:
+///   - `running == pending`, tries > 0: tries_remaining - 1. At 0
+///     GrubCfgGenerate stops selecting `pending`, so a pending kernel
+///     that hangs before confirming itself cannot boot forever.
+///   - `running != pending` (GRUB fallback after a load failure, an
+///     exhausted budget, or a manual pick): the pending image did not
+///     come up this boot. tries <= 1 -> `Rollback`, else tries - 1.
+///   - no pending install, or `running` invalid: unchanged.
+State BeginBootAttempt(const State& cur, Slot running);
+
 /// Boot-time self-test. Drives a Default → BeginInstall(B) →
 /// MarkHealthy(B) → BeginInstall(A) → Rollback → loops through
 /// Serialise/Parse round-trip. Panics on any invariant violation.
@@ -119,15 +135,16 @@ State Rollback(const State& cur);
 void SelfTest();
 
 // ---------------------------------------------------------------
-// In-RAM "current state" — single source of truth for "which slot
-// is this kernel running from?". Initialised to Default() at
-// kernel start; the bootloader hand-off (cmdline param `slot=`
-// or a multiboot2 module carrying the on-disk state file) will
-// `SetCurrentState` before any consumer reads it.
+// In-RAM "current state". Initialised to Default() at kernel
+// start; the cmdline hand-off (`slot=`) overrides `active` early in
+// boot, and the heartbeat's boot-slot accounting
+// (updater::UpdaterBeginBootAttempt / UpdaterConfirmBootHealthy)
+// replaces it with the persisted ESP record reconciled against the
+// running slot. The ESP record, not this copy, is authoritative:
+// never persist this state without loading the record first.
 //
-// Consumers: `slotinfo` shell command, the future watchdog that
-// calls `MarkHealthyNow()` once the boot path completes, the
-// installer's "is it safe to flip the active slot?" check.
+// Consumers: `slotinfo` shell command, the updater's fallback when
+// the ESP has no state file, the installer.
 // ---------------------------------------------------------------
 
 /// Snapshot of the current boot-slot state. Cheap (struct copy).
@@ -138,13 +155,6 @@ State CurrentState();
 /// hand-off path once it has parsed cmdline / loaded the on-disk
 /// state file. Idempotent on the same value.
 void SetCurrentState(const State& state);
-
-/// Convenience: apply `MarkHealthy` against the in-RAM state with
-/// `CurrentState().active` as the running slot. Returns the new
-/// state. The watchdog hook calls this once the boot path
-/// completes — pending → active promotion + tries_remaining
-/// refill all happen here.
-State MarkHealthyNow();
 
 /// Canonical on-disk paths the installer + bootloader integrate
 /// against. The kernel does NOT consume them directly — they

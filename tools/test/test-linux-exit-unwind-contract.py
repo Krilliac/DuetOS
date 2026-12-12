@@ -68,7 +68,9 @@ class LinuxExitUnwindContractTests(unittest.TestCase):
             "LinuxExit still promises not to return after cooperative cancellation",
         )
         body = function_body(self.linux_cpp, r"i64\s+LinuxExit")
-        require_pattern(body, r"\breturn\s+DoExitGroup\s*\(\s*status\s*\)\s*;", "LinuxExit drops the exit result")
+        # LinuxExit is the current-task exit the NT translator's
+        # NtTerminateThread uses: it must not end the whole thread group.
+        require_pattern(body, r"\breturn\s+DoExit\s*\(\s*status\s*\)\s*;", "LinuxExit drops the exit result")
         reject_pattern(body, r"\b(?:SchedExit|DEBUG_UNREACHABLE)\b", "LinuxExit abandons or panics on a live frame")
 
     def test_linux_dispatch_propagates_both_exit_results(self) -> None:
@@ -95,6 +97,32 @@ class LinuxExitUnwindContractTests(unittest.TestCase):
         returned = require_pattern(body, r"\breturn\s+0\s*;", "exit_group does not return through its dispatcher")
         self.assertLess(request.start(), returned.start(), "exit_group returns before publishing exit intent")
         reject_pattern(body, r"\bSchedExit\s*\(", "exit_group still abandons the current kernel frame")
+
+    def test_exit_group_terminates_every_thread_and_exit_only_the_caller(self) -> None:
+        # B-B18: exit_group must end every CLONE_THREAD sibling through the
+        # kernel's process-wide kill (no runqueue mutation from the Linux
+        # TU), after the caller's own request so its status wins.
+        group = function_body(self.proc_cpp, r"i64\s+DoExitGroup")
+        request = require_pattern(group, r"\bSchedRequestCurrentExit\s*\(", "exit_group lost its own exit request")
+        kill = require_pattern(
+            group,
+            r"\bsched::SchedKillByProcess\s*\(\s*p\s*,\s*static_cast<u32>\s*\(\s*status\s*&\s*0xFF\s*\)\s*\)",
+            "exit_group does not terminate the rest of the thread group",
+        )
+        self.assertLess(request.start(), kill.start(), "sibling kill would claim the caller's exit reason")
+        single = function_body(self.proc_cpp, r"i64\s+DoExit")
+        require_pattern(
+            single,
+            r"\bSchedRequestCurrentExit\s*\(\s*sched::KillReason::ExplicitExit\s*,",
+            "exit does not publish the calling thread's exit",
+        )
+        reject_pattern(single, r"\b(?:DoExitGroup|SchedKillByProcess)\b", "exit (one thread) ends the whole group")
+        dispatch = function_body(self.linux_cpp, r'extern\s+"C"\s+void\s+LinuxSyscallDispatch')
+        reject_pattern(
+            dispatch,
+            r"nr\s*==\s*kSysExitGroup\s*\|\|\s*sched::SchedProcessReadyForExec\s*\(\s*proc\s*\)\s*\)\s*\)\s*\{\s*fs::IoUringDetachProcess",
+            "exit_group tears down io_uring while flagged siblings may still run",
+        )
 
     def test_nt_termination_helpers_return_through_the_translator(self) -> None:
         for name in ("NtDoTerminateThread", "NtDoTerminateProcess"):

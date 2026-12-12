@@ -13,9 +13,11 @@
 #include "fs/boot_slot.h"
 #include "fs/fat32.h" // Fat32BeginBestEffort — the heartbeat must not block on I/O
 #include "fs/installer.h"
+#include "fs/updater.h"
 #include "fs/ramfs.h"
 #include "security/fault_domain.h"
 #include "log/klog.h"
+#include "core/boot_cmdline.h"
 #include "core/panic.h"
 #include "diag/fault_react.h"
 #include "diag/fma/diagnose.h"
@@ -38,25 +40,32 @@ namespace
 constexpr u64 kHeartbeatTicks = 500;
 constexpr u64 kTimerHz = 100;
 
-// FAT32-backed persistence shim for the boot-slot state file. Called
-// once per boot, right after MarkHealthyNow() flips us to healthy, so
-// the next boot sees `last_healthy` + a refilled `tries_remaining`
-// even after a clean shutdown. Routes through the shared
-// `installer::PersistSlotState` bridge, which replaces the existing
-// state file (the old local Fat32CreateAtPath writer failed whenever
-// the file already existed — i.e. on every installed disk) and
-// regenerates grub.cfg so `set default` follows the promotion.
-// Failures are logged + swallowed: a freshly-formatted disk without
-// an ESP shouldn't brick the heartbeat, and the next clean boot will
-// re-attempt persistence.
-bool PersistBootSlotState(const ::duetos::fs::boot_slot::State& st)
+// A/B boot-slot accounting step, run from the heartbeat thread. Phase 1
+// (`confirm_healthy == false`) charges this boot's attempt against an
+// in-flight install; phase 2 confirms the running slot healthy. Both
+// load the persisted /boot/duetos-slot.cfg first and reconcile it with
+// the slot the bootloader booted (`slot=` on the cmdline), so the
+// anti-rollback epoch and the pending record survive every boot (the
+// in-RAM state is only Default() plus the cmdline slot). Persistence
+// goes through `installer::PersistSlotState`, which also regenerates
+// grub.cfg so `set default` follows the record.
+//
+// Returns true when the step is done (persisted, nothing to persist, or
+// it cannot persist at all: no FAT32 volume, read-only ESP, write
+// error), false only when the volume lock was contended and the step
+// should be retried on the next beat.
+bool BootSlotStep(bool confirm_healthy)
 {
+    namespace bs = ::duetos::fs::boot_slot;
+    namespace upd = ::duetos::fs::updater;
+    const char* cmdline = FindBootCmdline(0); // cached copy; never re-walks Multiboot2
+    bs::Slot cmdline_slot = bs::Slot::kInvalid;
+    if (CmdlineMatches(cmdline, "slot", "b"))
+        cmdline_slot = bs::Slot::kB;
+    else if (CmdlineMatches(cmdline, "slot", "a"))
+        cmdline_slot = bs::Slot::kA;
+
     const auto* vol = ::duetos::fs::installer::FindBootSlotVolume();
-    if (vol == nullptr)
-    {
-        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot persist: no FAT32 vol", 0);
-        return false;
-    }
     // The heartbeat drives HungTaskTick(), so it must never block on the
     // filesystem: an I/O hang here silences the detector whose entire job
     // is to report I/O hangs. That is not hypothetical — on 2026-08-03 a
@@ -65,23 +74,38 @@ bool PersistBootSlotState(const ::duetos::fs::boot_slot::State& st)
     // so a task hung for 459 s produced zero warnings and CI saw only an
     // opaque qemu_timeout.
     //
-    // Take the volume lock with a bound and skip the write if it is
-    // contended. Losing a boot-slot state update is cheap and self-heals
-    // on the next beat; losing the watchdog is not.
-    if (!::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
+    // Take the volume lock with a bound and retry on the next beat if it
+    // is contended. Delaying a boot-slot update is cheap; losing the
+    // watchdog is not.
+    if (vol != nullptr && !::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
     {
-        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot persist: volume busy, skipped", 0);
+        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);
         return false;
     }
-    const bool persisted = ::duetos::fs::installer::PersistSlotState(vol, st);
-    ::duetos::fs::fat32::Fat32EndBestEffort();
-    if (!persisted)
+    bs::State st{};
+    const upd::UpdateStatus rc = confirm_healthy ? upd::UpdaterConfirmBootHealthy(vol, cmdline_slot, &st)
+                                                 : upd::UpdaterBeginBootAttempt(vol, cmdline_slot, &st);
+    if (vol != nullptr)
     {
-        LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot persist: write failed", 1);
-        return false;
+        ::duetos::fs::fat32::Fat32EndBestEffort();
     }
-    LogWithString(LogLevel::Info, "kheartbeat", "boot-slot persisted", "path",
-                  ::duetos::fs::boot_slot::kSlotStateFilePath);
+    if (confirm_healthy)
+    {
+        LogWithString(LogLevel::Info, "kheartbeat", "boot-slot healthy", "active", bs::Name(st.active));
+    }
+    else if (st.pending == bs::Slot::kA || st.pending == bs::Slot::kB)
+    {
+        LogWithValue(LogLevel::Info, "kheartbeat", "boot-slot attempt charged: tries_remaining", st.tries_remaining);
+    }
+    if (rc != upd::UpdateStatus::Ok)
+    {
+        LogWithString(LogLevel::Warn, "kheartbeat", "boot-slot step not persisted", "status",
+                      upd::UpdateStatusName(rc));
+    }
+    else if (confirm_healthy)
+    {
+        LogWithString(LogLevel::Info, "kheartbeat", "boot-slot persisted", "path", bs::kSlotStateFilePath);
+    }
     return true;
 }
 
@@ -293,13 +317,17 @@ void RegisterHeartbeatKstats()
     // yielding, so a long stall just compresses subsequent
     // heartbeats rather than breaking the loop.
     u64 deadline = sched::SchedNowTicks() + kHeartbeatTicks;
-    // A/B-slot watchdog: once we've made it past the FIRST heartbeat
-    // delay, the boot path is provably reaching steady state. Mark
-    // the current slot healthy so the next boot has a fresh
-    // tries_remaining + last_healthy pin, and a botched kernel update
-    // can't run away with the active flag. Idempotent: subsequent
-    // beats are no-ops via the static guard.
+    // A/B-slot accounting. The boot attempt is charged right here, as
+    // soon as the heartbeat thread starts (the ESP is mounted by now),
+    // so a pending kernel that hangs before its first beat has already
+    // spent one of its tries. Once we've made it past the FIRST
+    // heartbeat delay the boot path is provably reaching steady state,
+    // and the slot is confirmed healthy against the persisted record.
+    // A contended volume defers either step to the next beat; the
+    // health confirmation never runs before the attempt was charged.
+    static constinit bool s_boot_attempt_charged = false;
     static constinit bool s_marked_healthy = false;
+    s_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
     // Register all heartbeat-observed counters into the kstat
     // registry on the very first beat. One-shot via a static guard;
     // subsequent beats just walk the registry via `/proc/kstat`.
@@ -316,19 +344,16 @@ void RegisterHeartbeatKstats()
             RegisterHeartbeatKstats();
             s_kstat_registered = true;
         }
-        if (!s_marked_healthy)
+        if (!s_boot_attempt_charged)
         {
-            const auto st = ::duetos::fs::boot_slot::MarkHealthyNow();
-            LogWithString(LogLevel::Info, "kheartbeat", "boot-slot healthy", "active",
-                          ::duetos::fs::boot_slot::Name(st.active));
-            // Persist the post-MarkHealthy state to /boot/duetos-slot.cfg
-            // so the next bootloader pass sees a refilled tries_remaining
-            // and the up-to-date last_healthy. Without this, a clean
-            // shutdown of an A/B-deployed kernel loses the healthy mark
-            // and the next boot decrements tries_remaining as if the
-            // previous attempt had failed.
-            PersistBootSlotState(st);
-            s_marked_healthy = true;
+            s_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+        }
+        else if (!s_marked_healthy)
+        {
+            // Persist the confirmed record to /boot/duetos-slot.cfg so the
+            // next bootloader pass sees a refilled tries_remaining, the
+            // promoted pending slot and the up-to-date last_healthy.
+            s_marked_healthy = BootSlotStep(/*confirm_healthy=*/true);
         }
 
         const auto sched_stats = sched::SchedStatsRead();

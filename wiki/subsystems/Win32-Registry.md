@@ -142,21 +142,34 @@ this on write; the loader rejects malformed lines.
 Forward-compatibility: unknown lines are silently skipped on load.
 That keeps old kernels readable against new hives.
 
-## Persistence Throttling
+## Persistence and Crash Safety
 
-`RegistryHiveSave()` is **throttled** to avoid drumming the FAT32 layer
-on every keystroke from the settings app:
+`RegistryHiveSave()` runs synchronously from the success leg of every
+value set / delete and key delete, so each mutation reaches the disk
+before the syscall returns. Two rules keep that cheap and safe:
 
-- A pending-save flag is set by every mutation.
-- A worker thread polls the flag every ~5 seconds. If set, it
-  serialises the active pool into a candidate buffer.
-- The candidate is byte-compared against the last successfully written
-  payload. If identical, the FAT32 write is skipped (no-op).
-- If different, the write goes through and the last-written buffer is
-  updated.
+- **Throttle.** The pool is serialised into a candidate buffer and
+  byte-compared against the last successfully written payload; an
+  identical payload skips the FAT32 write entirely.
+- **Never delete before the replacement is durable.** The new payload
+  is written to `REGISTRY.TMP`, read back byte-for-byte and flushed
+  before `REGISTRY.HIV` is touched
+  (`fat32::Fat32ReplaceAtPathPreservingOld`, the same primitive
+  `SESSION.CFG` uses). A failed create or a power cut at any step leaves
+  either the previous hive or the verified staging copy. On failure the
+  in-RAM value change stands (Windows flushes hives lazily too) and the
+  last-written buffer is left alone, so the next mutation retries.
 
-The result: a busy mutation period (user dragging a slider) condenses
-into a single FAT32 write seconds later, not a write per slider step.
+`RegistryHiveLoad()` treats `REGISTRY.HIV` as authoritative whenever it
+exists and deletes a stale `REGISTRY.TMP` beside it. When only
+`REGISTRY.TMP` exists (the save stopped after removing the old hive),
+the loader applies the staging copy and promotes it back to
+`REGISTRY.HIV`. A save also drops a stale `REGISTRY.TMP` first while
+the final hive is present, since the replace primitive refuses to
+overwrite a non-matching staging file.
+
+Host test: `tests/host/test_w2k_registry_hive_atomic.cpp` (create
+failures on either name, staging recovery, stale staging cleanup).
 
 ## Capability Gates
 

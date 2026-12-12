@@ -1152,9 +1152,11 @@ i64 LinuxSchedYield()
     sched::SchedYield();
     return 0;
 }
+// Current-task exit (see syscall.h): the NT translator's NtTerminateThread
+// lands here, so this must not take the whole thread group down.
 i64 LinuxExit(u64 status)
 {
-    return DoExitGroup(status);
+    return DoExit(status);
 }
 i64 LinuxGetPid()
 {
@@ -2444,9 +2446,19 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     {
         LinuxOnThreadExitClearTid();
         LinuxSchedOnTaskExit(sched::CurrentTaskId());
-        if (proc != nullptr && (nr == kSysExitGroup || sched::SchedProcessReadyForExec(proc)))
-        {
+        // Only the sole remaining task may tear down process-wide state
+        // early. exit_group's siblings are flagged but may still be running
+        // (or inside io_uring_enter); the kernel's last-task process destroy
+        // detaches io_uring for them.
+        const bool sole_task = proc != nullptr && sched::SchedProcessReadyForExec(proc);
+        if (sole_task)
             fs::IoUringDetachProcess(proc->pid);
+        if (proc != nullptr && (nr == kSysExitGroup || sole_task))
+        {
+            // GAP: exit_group raises SIGCHLD here, before flagged CLONE_THREAD
+            // siblings are reaped; wait4 itself only reports the child once
+            // the kernel's last-task reap marks the relation Exited -- revisit
+            // with a kernel last-task exit notification for Linux parents.
             core::Process* parent = proc->linux_parent;
             if (parent != nullptr)
             {

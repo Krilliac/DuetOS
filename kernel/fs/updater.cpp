@@ -655,6 +655,66 @@ UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool
     return UpdateStatus::Ok;
 }
 
+namespace
+{
+
+// The slot this kernel was booted from: the bootloader's `slot=` when it
+// passed one, else the record's active slot (a dev / legacy boot without
+// `slot=` runs whatever the record calls active).
+boot_slot::Slot ResolveRunningSlot(const boot_slot::State& record, boot_slot::Slot cmdline_slot)
+{
+    if (cmdline_slot == boot_slot::Slot::kA || cmdline_slot == boot_slot::Slot::kB)
+        return cmdline_slot;
+    return record.active;
+}
+
+// Install `next` in RAM and, when `write` is set and the ESP is writable,
+// persist it (slot record + regenerated grub.cfg).
+UpdateStatus PublishBootSlotState(const fat32::Volume* esp_vol, const boot_slot::State& next, bool write,
+                                  boot_slot::State* out_state)
+{
+    boot_slot::SetCurrentState(next);
+    if (out_state != nullptr)
+        *out_state = next;
+    if (esp_vol == nullptr)
+        return UpdateStatus::PersistStateFailed;
+    if (fat32::Fat32VolumeIsReadOnly(esp_vol))
+        return UpdateStatus::EspReadOnly;
+    if (write && !installer::PersistSlotState(esp_vol, next))
+        return UpdateStatus::PersistStateFailed;
+    return UpdateStatus::Ok;
+}
+
+bool SameSlotRecord(const boot_slot::State& a, const boot_slot::State& b)
+{
+    return a.active == b.active && a.pending == b.pending && a.last_healthy == b.last_healthy &&
+           a.tries_remaining == b.tries_remaining && a.installed_epoch == b.installed_epoch &&
+           a.pending_epoch == b.pending_epoch;
+}
+
+} // namespace
+
+UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                     boot_slot::State* out_state)
+{
+    // The persisted record is the source of truth (B13): the in-RAM state is
+    // Default() plus the cmdline slot at this point, and saving that would
+    // reset installed_epoch (the anti-rollback floor) and drop `pending`.
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    const boot_slot::State next = boot_slot::BeginBootAttempt(cur, ResolveRunningSlot(cur, cmdline_slot));
+    return PublishBootSlotState(esp_vol, next, !SameSlotRecord(cur, next), out_state);
+}
+
+UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                       boot_slot::State* out_state)
+{
+    const boot_slot::State cur = ResolveCurrentStateForEsp(esp_vol);
+    const boot_slot::State next = boot_slot::MarkHealthy(cur, ResolveRunningSlot(cur, cmdline_slot));
+    // Always written: refreshes last_healthy / tries on disk and regenerates
+    // grub.cfg from the record, matching the pre-existing heartbeat persist.
+    return PublishBootSlotState(esp_vol, next, true, out_state);
+}
+
 void UpdaterSelfTest()
 {
     // Deterministic RFC 8032 TEST 1 signing keypair (test-only; never used for

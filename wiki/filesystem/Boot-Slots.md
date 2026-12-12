@@ -64,7 +64,7 @@ last_healthy=a
 |-------------------|----------------------------------------------------------------------------------------------------------------------|
 | `active`          | Slot the next boot tries first.                                                                                      |
 | `pending`         | Slot just installed; if it boots healthy, becomes the new `active`. `invalid` when no install is in flight.          |
-| `tries_remaining` | Bootloader decrements on each attempt. At 0 without a healthy mark → rollback to `last_healthy`.                     |
+| `tries_remaining` | Attempts left for `pending`. The kernel charges one early in each boot; at 0 GRUB boots `active` and that boot rolls back to `last_healthy`. |
 | `last_healthy`    | Most recent slot that completed a boot and called `BootSlotMarkHealthy`.                                             |
 
 ## State Transitions
@@ -98,27 +98,55 @@ The transition helpers are pure functions over `State`:
 | `BeginInstall(state, target)`   | Set `pending=target`, refill `tries=3`; preserve `last_healthy`.        |
 | `MarkHealthy(state, running)`   | Promote `pending` if it matches `running`; refill `tries`.              |
 | `Rollback(state)`               | Reset `active` to `last_healthy`; clear `pending`.                      |
+| `BeginBootAttempt(state, running)` | Charge one boot attempt (see [Boot-Path Accounting](#boot-path-accounting)). |
 
 The caller is responsible for serialising the new state and
 writing it back to the ESP. The helpers don't touch I/O.
 
 ## In-RAM Current State
 
-`boot_slot` also maintains a single in-RAM `State` value that
-answers the question "which slot is this kernel running from?".
-The bootloader hand-off (cmdline param `slot=` or a multiboot2
-module carrying the on-disk state file) calls `SetCurrentState`
-before any consumer reads it.
+`boot_slot` also keeps an in-RAM `State`. It starts as `Default()`;
+`kernel/core/boot_bringup.cpp` overrides `active` from the `slot=`
+cmdline arg, and the heartbeat's boot-path accounting then replaces it
+with the persisted ESP record reconciled against the running slot. The
+ESP record is authoritative: the in-RAM copy is never persisted without
+loading the record first.
 
 | Reader                                | Purpose                                                          |
 |---------------------------------------|------------------------------------------------------------------|
 | `slotinfo` shell command              | One-screen status read.                                          |
-| Watchdog hook (`MarkHealthyNow`)      | Promote `pending` once boot completes.                           |
+| `updater::ResolveCurrentStateForEsp`  | Fallback when the ESP has no state file (fresh / dev volume).    |
 | Installer "safe to flip?" check       | Refuses to start an install while a slot is still `pending`.     |
 
-`MarkHealthyNow` is the convenience that does
-`MarkHealthy(CurrentState(), CurrentState().active)` and writes
-the result back into the in-RAM state.
+## Boot-Path Accounting
+
+Two calls in `kernel/fs/updater.cpp`, both driven from the heartbeat
+thread (`kernel/diag/heartbeat.cpp`), run every boot:
+
+1. **`UpdaterBeginBootAttempt`** — as soon as the heartbeat thread
+   starts. Loads `/boot/duetos-slot.cfg`, resolves the running slot
+   (`slot=` from the cmdline, else the record's `active`) and applies
+   `BeginBootAttempt`:
+   - booted `pending` with tries left: `tries_remaining - 1`;
+   - booted the other slot while an install is pending (GRUB fallback
+     after a load failure, a spent budget, or a manual pick):
+     `Rollback` when tries <= 1, else `tries_remaining - 1`;
+   - otherwise unchanged (no write).
+   A changed record is persisted, which regenerates grub.cfg, so once
+   the budget hits 0 GRUB stops selecting the pending slot.
+2. **`UpdaterConfirmBootHealthy`** — after the first heartbeat delay
+   (the boot path reached steady state). Re-loads the record and applies
+   `MarkHealthy(record, running)`: a healthy pending boot is promoted
+   with its `pending_epoch` and a full budget; a steady-state boot
+   refreshes `last_healthy`. Always persisted.
+
+Both steps take the FAT32 best-effort lock and retry on the next beat
+if it is contended, so the hung-task watchdog never blocks on the
+filesystem; the confirm step never runs before the attempt was charged.
+With no FAT32 volume or a read-only ESP the transition is applied in
+RAM only. Host test: `tests/host/test_w2k_boot_slot_accounting.cpp`
+(epoch survives a healthy boot, pending promotion carries its epoch,
+three hung pending boots fall back and roll back).
 
 ## Callback-Based Persistence
 
@@ -141,12 +169,13 @@ resolution. `boot_slot` only knows the byte-level format.
 The single FAT32 bridge every persist site shares is
 `installer::PersistSlotState(vol, state)`
 ([`kernel/fs/installer.cpp`](../../kernel/fs/installer.h)): it
-writes the state file through `SaveVia` (same-size in-place
-overwrite, else delete + create — the bounded-write tier), then
+writes the state file through `SaveVia` (staged at
+`duetos-slot.cfg.tmp`, verified, then replaced), then
 **regenerates `/boot/grub/grub.cfg` from the same state** when the
 volume carries a `/boot/grub` directory, and flushes the volume.
-Its callers: the installer at install time, the heartbeat after
-`MarkHealthyNow`, and the `bootslot` shell subcommands.
+Its callers: the installer at install time, the updater (including
+the heartbeat's boot-path accounting), and the `bootslot` shell
+subcommands.
 `installer::FindBootSlotVolume()` picks the volume that already
 holds the state file (the ESP), falling back to volume 0 on dev
 boots.
@@ -175,10 +204,9 @@ menuentry "DuetOS (legacy single-kernel, system partition)" {  # entry 2
 
 `set default` points at `pending` while an install with
 `tries_remaining > 0` is in flight, otherwise `active`. The
-`slot=a` / `slot=b` cmdline arg is parsed at boot
-(`kernel/core/boot_bringup.cpp`) into the in-RAM `CurrentState`,
-so `MarkHealthyNow` promotes the slot the kernel actually booted
-from.
+`slot=a` / `slot=b` cmdline arg tells the boot-path accounting
+which slot the kernel actually booted from, so only that slot is
+charged an attempt or promoted.
 
 ## Installer Integration
 
@@ -206,26 +234,25 @@ state stays `Default()` so GRUB never defaults to an empty slot.
    pending-else-active (including the exhausted-tries shape), both
    slot entries carry their `slot=` cmdline, invalid states and
    undersized buffers are refused.
+8. `BeginBootAttempt`: three pending boots spend the budget and GRUB
+   defaults back to `active`; the next active boot rolls back; a
+   steady-state record is untouched.
 
 Any invariant violation panics. Adding a new transition? Add its
 case to the self-test.
 
 ## Known Limits / GAPs
 
-- **GRUB does not decrement `tries_remaining`.** The cfg is a
-  static artifact regenerated at persist time; rollback decisions
-  are made by the kernel (`Rollback`, `bootslot force-fail`) and
-  by GRUB's `set fallback` chain for missing/corrupt slot images.
-  A kernel that loads but hangs before the heartbeat's
-  mark-healthy needs a manual menu pick of the other slot.
-- **`(hd0,gptN)` disk assumption.** The generated cfg assumes the
-  install disk enumerates as GRUB's first disk; multi-disk
-  installs need a search-by-UUID line.
-- **State-file replace is non-atomic when the size changes.**
-  Same-size persists go through `Fat32WriteInPlace`; a size change
-  is delete + create, so a power cut in that window leaves the
-  path absent until the next persist (GRUB then falls back to the
-  generated defaults already in the cfg).
+- **Attempts are charged at heartbeat-thread start, not by GRUB.**
+  The cfg is a static artifact regenerated at persist time. A pending
+  kernel that hangs before the heartbeat thread starts (early boot,
+  before the scheduler and FAT32 are up) is not charged and needs a
+  manual menu pick of the other slot; charging earlier needs a call
+  right after the FAT32 probe in `kernel/core/boot_bringup.cpp`.
+- **Root hints default to `(hd0,gpt1)` / `(hd0,gpt2)`.** `PersistSlotState`
+  emits them with a `search --no-floppy --file` sentinel fallback
+  (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a
+  caller supplies the volume UUIDs.
 - **Single state file.** No redundancy. A corrupted state file
   forces a manual recovery boot. The bootloader could verify a
   checksum line, but that's a v1 detail.

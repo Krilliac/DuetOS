@@ -5699,3 +5699,24 @@ if(NOT MSVC)
     target_compile_options(test_w2g_auth_window PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 target_link_libraries(test_w2g_auth_window PRIVATE Threads::Threads)
+# w2k (B-B15): REGISTRY.HIV is staged at REGISTRY.TMP and verified before the
+# live hive is replaced; load recovers from the staging copy. Real
+# registry_hive.cpp against an in-memory FAT32 root with create faults.
+add_host_test(w2k_registry_hive_atomic)
+target_compile_definitions(test_w2k_registry_hive_atomic PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_w2k_registry_hive_atomic
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+)
+# w2k (B-B13, B-B14): boot-path A/B accounting loads the persisted ESP record
+# before confirming health (epoch / pending survive) and charges a boot
+# attempt per pending-slot boot (tries reach 0, GRUB falls back, rollback).
+add_host_test(w2k_boot_slot_accounting)
+target_sources(
+    test_w2k_boot_slot_accounting
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/updater.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"

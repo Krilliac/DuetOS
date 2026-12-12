@@ -206,6 +206,27 @@ UpdateStatus UpdaterRollback(const fat32::Volume* esp_vol, boot_slot::State* out
 UpdateStatus UpdaterCommitOrRollbackFromTries(const fat32::Volume* esp_vol, bool boot_healthy,
                                               boot_slot::State* out_state = nullptr);
 
+/// Boot-path A/B accounting, phase 1: call once per boot after the ESP is
+/// mounted and BEFORE the boot is declared healthy. Loads the persisted
+/// `/boot/duetos-slot.cfg` (falling back to the in-RAM state when the ESP has
+/// none), resolves the running slot (`cmdline_slot` = the bootloader's
+/// `slot=`, or the record's active slot when it passed none), applies
+/// `boot_slot::BeginBootAttempt`, persists the record (and grub.cfg) only when
+/// it changed, and installs the result as the in-RAM current state.
+/// `esp_vol == nullptr` or a read-only ESP: the transition is applied in RAM
+/// only and `PersistStateFailed` / `EspReadOnly` is returned.
+UpdateStatus UpdaterBeginBootAttempt(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                     boot_slot::State* out_state = nullptr);
+
+/// Boot-path A/B accounting, phase 2: the boot reached steady state.
+/// Re-loads the persisted record (never trusting the in-RAM copy over it),
+/// applies `boot_slot::MarkHealthy(record, running)` -- promoting `pending`
+/// with its epoch only when this boot ran the pending slot, refreshing
+/// `last_healthy` when it ran the active slot -- persists, and installs the
+/// result in RAM. Same null / read-only handling as phase 1.
+UpdateStatus UpdaterConfirmBootHealthy(const fat32::Volume* esp_vol, boot_slot::Slot cmdline_slot,
+                                       boot_slot::State* out_state = nullptr);
+
 /// Boot-time self-test (`[updater-selftest] PASS`): exercises a real signed
 /// RFC 8032 Ed25519 bundle round-trip, payload/signature tamper rejection,
 /// wrong-key & untrusted key-table rejection, malformed bounds rejection, and

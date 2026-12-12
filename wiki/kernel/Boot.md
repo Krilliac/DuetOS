@@ -104,15 +104,17 @@ kernel into the inactive slot (byte-for-byte read-back validation),
 flips `pending` via `BeginInstall`, and persists both files through
 the shared `installer::PersistSlotState` bridge. The running kernel
 learns its slot from the `slot=` cmdline arg
-(`kernel/core/boot_bringup.cpp`), calls
-`boot_slot::MarkHealthyNow()` from the first heartbeat tick
-(`kernel/diag/heartbeat.cpp`) — proving the boot path reached
-steady state — and re-persists, which regenerates the cfg so
-`set default` follows the promotion. If the kernel never reaches
-that point, the cfg keeps its previous default/fallback shape and a
-missing/corrupt slot image degrades through the fallback chain;
-GRUB itself does not decrement `tries_remaining` (see
-[Boot Slots](../filesystem/Boot-Slots.md) for the limits).
+(`kernel/core/boot_bringup.cpp`). When the heartbeat thread starts
+(`kernel/diag/heartbeat.cpp`) it loads the persisted record and
+charges this boot one attempt against a pending install
+(`updater::UpdaterBeginBootAttempt`); after the first heartbeat delay
+— the boot path reached steady state — it confirms the running slot
+healthy against the reloaded record (`UpdaterConfirmBootHealthy`) and
+re-persists, which regenerates the cfg so `set default` follows the
+promotion. A pending kernel that hangs before confirming spends its
+`tries_remaining`; at 0 the cfg defaults to the active slot and that
+boot rolls the install back. GRUB itself never decrements anything
+(see [Boot Slots](../filesystem/Boot-Slots.md) for the limits).
 
 ### Inspecting + administering slots
 
@@ -133,7 +135,8 @@ The kernel shell exposes:
 | File | Purpose |
 |---|---|
 | `kernel/fs/boot_slot.{h,cpp}` | State machine, serialise / parse, `LoadVia` / `SaveVia` callback ABI, `GrubCfgGenerate`, self-test. |
-| `kernel/diag/heartbeat.cpp`   | `PersistBootSlotState()` persists the post-`MarkHealthyNow` state (shared FAT32 bridge). |
+| `kernel/diag/heartbeat.cpp`   | `BootSlotStep()` drives the boot-path accounting (attempt charge, health confirm) under the FAT32 best-effort lock. |
+| `kernel/fs/updater.cpp`       | `UpdaterBeginBootAttempt` / `UpdaterConfirmBootHealthy`: load the ESP record, reconcile with the running slot, persist. |
 | `kernel/shell/shell_bootslot.cpp` | `slotinfo` + `bootslot` shell commands. |
 | `kernel/fs/installer.cpp`     | Stages the inactive-slot kernel, `FindBootSlotVolume` + `PersistSlotState` (state file + generated `grub.cfg`). |
 | `boot/grub/grub.cfg`          | Dev-build (ISO) grub.cfg — appended static slot-a / slot-b entries for QEMU exercises. |

@@ -406,6 +406,10 @@ case "${PROFILE}" in
             # banner; the exact line depends on the smoke impls, so we
             # look for the marker always logged from SpawnRing3Linux*.
             'linux'
+            # exit_group ends every CLONE_THREAD sibling: synfull's forked
+            # child spins a user-mode thread then exit_groups; wait4 only
+            # returns once the kernel reaped all of the child's tasks.
+            "[full] exit_group-threads: PASS"
             # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64
             # communication over a single DuetOS kernel pipe (KPipe) with clean
             # EOF propagation and zero leaked handles/tasks.
