@@ -953,22 +953,40 @@ void TestStoreMigrationUnreadableAndChangeRules()
         EXPECT_TRUE(store.blob == b.blob);
     }
     // Admin recovery: only an admin session can replace the store.
-    EXPECT_FALSE(AuthReplaceUnreadableStore());
+    constexpr const char* kRecoveredPw = "w2g-recovered-admin";
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::NotAdmin);
     const std::string otp2 = AdminOtp();
-    EXPECT_TRUE(AuthChangePassword("admin", otp2.c_str(), "w2g-recovered-admin"));
-    EXPECT_TRUE(AuthLogin("admin", "w2g-recovered-admin"));
+    EXPECT_TRUE(AuthChangePassword("admin", otp2.c_str(), kRecoveredPw));
+    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw)); // a local (keyboard) session
+    // w2r slice 3: the request must come from the console that owns the
+    // session, and the admin must re-enter the password. Every refusal
+    // leaves the kept store untouched.
+    const u32 writes_gate = store.write_calls;
+    EXPECT_TRUE(AuthReplaceUnreadableStore(true, kRecoveredPw) == AuthReplaceResult::WrongChannel);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, "not-the-password") == AuthReplaceResult::BadPassword);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, nullptr) == AuthReplaceResult::BadPassword);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, "") == AuthReplaceResult::BadPassword);
+    EXPECT_TRUE(AuthPersistenceBlocked());
+    EXPECT_EQ(store.write_calls, writes_gate);
+    EXPECT_TRUE(store.blob == bad[sizeof(bad) / sizeof(bad[0]) - 1u].blob);
+    // A COM1-owned session: only COM1 may act for it.
+    AuthMarkSessionSerialConsole();
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::WrongChannel);
+    EXPECT_EQ(store.write_calls, writes_gate);
+    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw)); // back to a local session (the failures above did not lock it)
     // A failed replacement leaves persistence blocked and the store intact.
     store.fail_writes = true;
-    EXPECT_FALSE(AuthReplaceUnreadableStore());
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::SaveFailed);
     EXPECT_TRUE(AuthPersistenceBlocked());
     EXPECT_FALSE(AuthSavePersisted());
     store.fail_writes = false;
     const u32 writes_before = store.write_calls;
-    EXPECT_TRUE(AuthReplaceUnreadableStore());
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::Replaced);
     EXPECT_FALSE(AuthPersistenceBlocked());
     EXPECT_TRUE(store.write_calls > writes_before);
-    EXPECT_FALSE(AuthReplaceUnreadableStore()); // nothing left to replace
-    AuthInit();                                 // the replacement is readable
+    // nothing left to replace
+    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::NotBlocked);
+    AuthInit(); // the replacement is readable
     EXPECT_FALSE(AuthPersistenceBlocked());
     EXPECT_TRUE(AuthVerify("admin", "w2g-recovered-admin"));
     {

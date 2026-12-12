@@ -329,9 +329,32 @@ void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 // invalidates every volume slot.
 void Fat32InvalidatePathCache(const Volume* v = nullptr);
 
+// System-volume selection (fs/system_volume.cpp decides; fat32.cpp holds
+// the latch). Fat32SetSelectedVolumes: record the selected system volume and
+// ESP (registry pointers or nullptr) and latch the decision for this
+// registry generation (Fat32Shutdown clears it). Fat32SelectionLatched:
+// a decision was made. Fat32IsSelectedHandle: `block_handle` backs the
+// selected system volume or ESP (the gate keys on the handle, so a Volume
+// copy with altered marker fields is still gated). Fat32SetSelectionHook:
+// Fat32ProbeAllBlockDevices calls `fn` after a probe pass until a decision
+// is latched.
+using Fat32SelectionHook = void (*)();
+void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp);
+bool Fat32SelectionLatched();
+bool Fat32IsSelectedHandle(u32 block_handle);
+void Fat32SetSelectionHook(Fat32SelectionHook fn);
+// Fat32ReservedSetSelectedHandles: fat32.cpp publishes the selected volumes'
+// block handles to the gate (fat32_reserved.cpp, which also defines
+// Fat32IsSelectedHandle and Fat32VolumeIsDuetOsOwned so the mutator TU set
+// needs nothing from fat32.cpp).
+inline constexpr u32 kNoSelectedHandle = 0xFFFFFFFFu;
+void Fat32ReservedSetSelectedHandles(u32 system_handle, u32 esp_handle);
+
 // System-reserved write protection (fs/system_reserved.h).
 //
-// The gate applies to every writable volume (no system-volume input).
+// The gate applies to every volume that carries the DuetOS ownership marker
+// plus the selected system volume and ESP (by block handle); a foreign
+// writable volume (a user's boot stick) is not gated.
 // Fat32ReservedRegistryChanged: fat32.cpp calls it on every registry change
 // (probe, foreign mount, forget, shutdown) so a reused slot never answers
 // from another volume's cached identity verdicts. Defined in

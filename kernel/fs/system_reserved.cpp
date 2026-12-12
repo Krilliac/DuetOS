@@ -21,6 +21,8 @@ bool IsSystemReservedPath(u32 volume_index, const char* path)
     const fat32::Volume* v = fat32::Fat32Volume(volume_index);
     if (v == nullptr || fat32::Fat32VolumeIsReadOnly(v))
         return false;
+    if (!fat32::Fat32VolumeIsDuetOsOwned(v) && !fat32::internal::Fat32IsSelectedHandle(v->block_handle))
+        return false;
     return PathIsSystemReservedShape(path);
 }
 

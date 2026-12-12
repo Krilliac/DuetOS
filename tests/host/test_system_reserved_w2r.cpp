@@ -32,6 +32,7 @@
 #include "drivers/storage/block.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
+#include "fs/fat32_internal.h"
 #include "fs/installer.h"
 #include "fs/system_reserved.h"
 #include "host_test_helper.h"
@@ -302,7 +303,11 @@ const Volume* FreshSystemVolume()
     EXPECT_EQ(idx, 0u);
     const Volume* v = Fat32Volume(idx);
     EXPECT_TRUE(v != nullptr);
+    // Selection (fs/system_volume.cpp, tested in test_system_volume_w2r)
+    // would pick this volume; latch it directly here.
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(v, v);
     EXPECT_TRUE(Fat32SystemVolume() == v);
+    EXPECT_TRUE(Fat32EspVolume() == v);
     {
         SystemFileWriteScope scope(v);
         EXPECT_TRUE(Fat32MkdirAtPath(v, "/boot"));
@@ -699,21 +704,23 @@ void TestEveryWritableVolumeGated()
     EXPECT_EQ(Fat32WriteInPlace(&copy, &e, 0, kEvil, 4), -1);
     ExpectContent(esp, "/boot/duetos-slot.cfg", kPayload);
 
-    // Forget slot 0: the ESP's gate does not change (it never depended on
-    // selection); the system-file volume follows the registry.
+    // Forget the selected volume: the latch does not move to another
+    // volume (a later probe never re-selects); the ESP's gate (ownership
+    // marker) does not change.
     EXPECT_TRUE(Fat32ForgetVolume(0u));
-    EXPECT_TRUE(Fat32SystemVolume() == esp);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
     EXPECT_FALSE(Fat32DeleteAtPath(esp, "/boot/duetos-slot.cfg"));
     (void)Fat32Shutdown();
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
 
-    // A read-only owned mount is never the system-file volume.
+    // A read-only owned mount never resolves as the system-file volume.
     FormatDisk(0u);
     duetos::drivers::storage::g_disk_read_only[0].store(true);
     u32 ro_idx = 99u;
     EXPECT_TRUE(Fat32Probe(0u, &ro_idx));
     EXPECT_TRUE(Fat32VolumeIsReadOnly(Fat32Volume(ro_idx)));
     EXPECT_TRUE(Fat32VolumeIsDuetOsOwned(Fat32Volume(ro_idx)));
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(Fat32Volume(ro_idx), nullptr);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
     duetos::drivers::storage::g_disk_read_only[0].store(false);
     (void)Fat32Shutdown();

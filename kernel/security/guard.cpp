@@ -628,11 +628,11 @@ bool RemoveAllowedHash(const u8 h[32])
 // the shell `guard except` surface or the interactive prompt).
 // ---------------------------------------------------------------
 
-/// The volume that holds the DuetOS system files, or nullptr if none
-/// has been probed yet. One selection rule for every system-file
-/// writer and for the FAT32 reserved-path gate (fat32.h
-/// Fat32SystemVolume); asked every time because the answer moves when
-/// a volume is forgotten (e.g. the ownership self-test's RAM disk).
+/// The volume that holds the DuetOS system files: the install-recorded
+/// system volume (fat32.h Fat32SystemVolume, fs/system_volume.h), or
+/// nullptr before selection, when no unique recorded volume exists, or
+/// after it was forgotten. Asked every time (the answer can become
+/// nullptr; it never moves to another volume).
 const fs::fat32::Volume* FindDuetOsVolume()
 {
     return fs::fat32::Fat32SystemVolume();

@@ -5974,6 +5974,27 @@ host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w
 host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageBootArtifacts" w2r_inst_stage_boot_artifacts)
+# w2r slice 2: system-volume selection from the install record (SYSVOL.DAT,
+# fs/system_volume.cpp) on five RAM disks (three GPT partitions, two
+# whole-device), GPT registry and partition mapping stubbed; and the gate
+# narrowed to marker volumes plus the selected system volume / ESP.
+add_host_test(system_volume_w2r)
+target_compile_definitions(test_system_volume_w2r PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_system_volume_w2r
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_system_volume_w2r PRIVATE Threads::Threads)
 # The gate's state and checks live in kernel/fs/fat32_reserved.cpp, which
 # every target compiling the FAT32 mutators must link. Deferred to the end of
 # this directory so targets other lanes append after this block are covered.

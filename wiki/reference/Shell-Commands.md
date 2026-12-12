@@ -374,7 +374,7 @@ All write-side FAT operations are admin-gated.
 | `su <user> <pw>` | Switch session to another user | |
 | `login <u> <p>` | Log in non-interactively | |
 | `logout` | End session + reopen login gate | |
-| `unlock <user>` | Clear failed-login lockout on an account (admin) | |
+| `unlock <user>` / `unlock --auth-store <password>` | Clear failed-login lockout on an account (admin); `--auth-store` replaces an unreadable durable auth store after re-entering the caller's password on the console the session logged in on | The `--auth-store` password is masked in echo and kept out of history; wrong passwords count toward lockout |
 | `idlelock [secs\|off]` | Configure or inspect idle session auto-lock timeout | |
 | `roles`, `roleadd`, `roledel` | Inspect or modify RBAC role definitions (admin for mutations) | |
 | `elevate <cap>` | Request temporary capability elevation through the elevation broker | |

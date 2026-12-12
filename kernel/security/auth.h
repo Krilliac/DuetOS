@@ -389,10 +389,27 @@ bool AuthLoadPersisted();
 /// refuses until an admin calls AuthReplaceUnreadableStore.
 bool AuthPersistenceBlocked();
 
+/// Outcome of AuthReplaceUnreadableStore.
+enum class AuthReplaceResult : u8
+{
+    Replaced,       // store overwritten, persistence resumed
+    NotBlocked,     // the store is readable: nothing to replace
+    NotAdmin,       // no active admin session
+    WrongChannel,   // the request did not come from the console owning the session
+    BadPassword,    // the admin's password re-entry failed (counts toward lockout)
+    SessionChanged, // the session ended / changed while the password was checked
+    SaveFailed,     // the write failed; persistence stays blocked, store intact
+};
+
 /// Admin recovery for an unreadable store: overwrite it with the current
-/// (RAM-only) account table and resume persistence. Requires an active
-/// admin session; false when there is nothing to replace or the save fails.
-bool AuthReplaceUnreadableStore();
+/// (RAM-only) account table and resume persistence. This destroys the kept
+/// store, so it requires, checked together under the auth lock: an active
+/// admin session, persistence blocked, and `from_serial` (the console the
+/// request came in on: COM1 or local) equal to the console that owns the
+/// session (the GuardPromptAcceptsChannel rule: a serial line can never act
+/// for a local admin, nor the reverse). Then the session's admin must
+/// re-enter `password`; the session is re-checked unchanged before the save.
+AuthReplaceResult AuthReplaceUnreadableStore(bool from_serial, const char* password);
 
 /// Clear the built-in persisted sealed store (test helper for simulating a
 /// clean first boot).

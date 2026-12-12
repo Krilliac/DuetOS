@@ -315,6 +315,14 @@ bool BlockDeviceIsRamBacked(u32 handle);
 /// partition-relative LBA 0/1.
 bool BlockDeviceIsPartition(u32 handle);
 
+/// When `handle` is a partition view, writes its parent handle and its first
+/// LBA on that parent (one level; a view over a view reports the inner view)
+/// and returns true. False for a whole disk, a RAM device or a dead handle;
+/// the outputs are then untouched. Used to tie a FAT32 volume to its GPT
+/// partition entry (fs/system_volume.cpp). Task or IRQ context (snapshot
+/// under the registry spinlock, no allocation).
+bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out);
+
 /// Read `count` sectors starting at `lba` into `buf`. Returns
 /// 0 on success, -1 on failure. The layer bounds-checks lba +
 /// count against sector_count before dispatch.

@@ -2435,28 +2435,49 @@ bool AuthPersistenceBlocked()
     return g_persist_blocked;
 }
 
-bool AuthReplaceUnreadableStore()
+AuthReplaceResult AuthReplaceUnreadableStore(bool from_serial, const char* password)
 {
     char admin_name[kAuthNameMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        if (!g_persist_blocked || !g_session.active || g_session.role != AuthRole::Admin)
-        {
-            return false;
-        }
+        if (!g_persist_blocked)
+            return AuthReplaceResult::NotBlocked;
+        if (!g_session.active || g_session.role != AuthRole::Admin)
+            return AuthReplaceResult::NotAdmin;
+        // Same rule as the guard prompt (GuardPromptAcceptsChannel): only the
+        // console that owns the admin session may destroy the kept store.
+        if (g_session.on_serial != from_serial)
+            return AuthReplaceResult::WrongChannel;
         StrCopy(admin_name, g_session.name, kAuthNameMax);
+    }
+    // Re-authenticate the session's own admin. A wrong password counts
+    // toward that account's lockout like any failed login.
+    if (password == nullptr || !VerifyImpl(admin_name, password, false))
+    {
+        KLOG_WARN("auth", "unreadable auth store NOT replaced: admin password re-entry failed");
+        return AuthReplaceResult::BadPassword;
+    }
+    {
+        // The session may have ended, switched user or moved console while
+        // the (slow) password hash ran.
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (!g_persist_blocked)
+            return AuthReplaceResult::NotBlocked;
+        if (!g_session.active || g_session.role != AuthRole::Admin || g_session.on_serial != from_serial ||
+            !StrEqual(g_session.name, admin_name))
+            return AuthReplaceResult::SessionChanged;
     }
     // The block is lifted inside SavePersistedImpl only after the write.
     if (!SavePersistedImpl(true))
     {
         KLOG_WARN("auth", "replacing the unreadable auth store failed; persistence stays blocked");
-        return false;
+        return AuthReplaceResult::SaveFailed;
     }
     KLOG_WARN("auth", "admin replaced the unreadable auth store with the current accounts");
     // aux1 = 1: auth store replaced and persistence resumed (tag = admin).
     duetos::security::EventRingPublishKind(duetos::security::EventKind::PersistenceModeChanged, 0u, 1ULL, 0ULL,
                                            admin_name);
-    return true;
+    return AuthReplaceResult::Replaced;
 }
 
 void AuthClearPersistedForTest()

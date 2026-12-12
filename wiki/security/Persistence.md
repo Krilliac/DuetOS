@@ -190,10 +190,12 @@ allowlist, the TPM baseline, or the A/B slot record and `grub.cfg`. The
 persistence-drop detector (`security/canary.cpp`) flags the same set through
 the same predicate. In Deny mode it also refuses them on any volume.
 
-This closes the write side only. A crafted volume that probes first can
-still supply these files, because guard and the TPM baseline read from the
-first writable DuetOS-owned volume. The files themselves carry no MAC yet. Both are later
-slices of the sealing lane.
+Guard and the TPM baseline read and write these files only on the system
+volume chosen from the install record (`SYSVOL.DAT`; see
+[FAT32](../filesystem/FAT32.md#system-volume-selection-install-record)),
+never on another marker-carrying volume, whatever the probe order. The
+files themselves carry no MAC yet, and the record is trusted on its own
+until sealing slice 4 binds it into the sealed key blob.
 
 ## What's wired up today
 

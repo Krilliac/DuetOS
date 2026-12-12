@@ -40,7 +40,8 @@ trusts that the gate already ran. See
 ### System-reserved paths (enforced inside the mutators)
 
 `kCapFsWrite` is not enough to touch the boot chain or the persisted trust
-state. On **every writable FAT32 volume** these paths are reserved:
+state. On **every volume carrying the DuetOS ownership marker, plus the
+selected system volume and ESP** these paths are reserved:
 
 - `/boot` and everything below it (`grub/grub.cfg`, `duetos-slot.cfg`, the
   staged slot kernels, `.duetos-installed`);
@@ -55,12 +56,43 @@ The predicate is `fs::PathIsSystemReservedShape` /
 segments case-insensitively, skips `.`, collapses `..`, and counts a path as
 reserved when any prefix of that walk is.
 
-The gate has no "which volume is the system volume" input. Ownership
-markers can be forged offline and probe order decides slot numbers, so a
-gate tied to one selected volume would leave some ESP's `/boot` or `/EFI`
-open in some layout (for example an owned scratch volume that probes before
-the ESP). `Fat32SystemVolume()` (the first writable DuetOS-owned volume)
-only decides where `guard.cpp` and `tpm_baseline_boot.cpp` persist.
+Every marker volume is gated whether or not selection picked it, so probe
+order and the window before selection never leave a DuetOS boot chain
+ungated. The selected system volume and ESP are also gated by block handle,
+so a `Volume` copy with altered marker fields is still refused. A foreign
+writable FAT32 volume (a user's own stick being made into a boot stick) is
+not gated.
+
+### System-volume selection (install record)
+
+`Fat32SystemVolume()` and `Fat32EspVolume()` come from one selection pass
+(`kernel/fs/system_volume.{h,cpp}`). It runs after the first FAT32 probe
+pass that finds DuetOS volumes and latches for the boot. The installer
+records each volume's identity in a reserved root file, `SYSVOL.DAT` (64
+bytes: magic, roles System / Esp, identity kind, partition GUID, a random
+install id shared by the ESP and system volume of one install, CRC32). The
+system volume is the one writable owned volume whose record names its own
+GPT partition GUID. Probe order and removable vs fixed play no part:
+DuetOS may run from USB.
+
+- **A copied record** on another partition does not match its GUID and is
+  ignored with a WARN.
+- **Two self-consistent system records** (a stick forging its own): nothing
+  is selected. The system files stay RAM-only that boot. The result is
+  denial, never takeover.
+- **Records present, none matching:** nothing is selected and no migration
+  runs.
+- **No record anywhere** (installs that predate this): legacy migration
+  adopts the first writable owned volume (and the first one holding
+  `/boot/duetos-slot.cfg` as ESP), writes their records once, and WARNs.
+  This is trust on first use; sealing slice 4 binds the identity into the
+  sealed key blob.
+- **Non-GPT media** (whole-device FAT32; there is no MBR partition parser):
+  the record's install id is the only distinguishing value. Copying
+  `SYSVOL.DAT` to another such stick forges it, and selection then turns
+  ambiguous and picks nothing.
+- **Hotplug:** volumes probed later are never selected. Forgetting the
+  selected volume leaves no selection.
 
 Every public mutator runs the gate with the volume guard held, before it
 changes anything (`kernel/fs/fat32_reserved.cpp`). That covers create, write
@@ -166,11 +198,10 @@ sticks), use the explicit opt-in read-only helpers:
   [Crash consistency](#crash-consistency-durable-ordering)). The final name
   remains authoritative when both exist (the delete-old boundary was not
   crossed); staging is used only when the final name is absent.
-- **System-file volume selection is first-owned.** `Fat32SystemVolume()`
-  picks the first writable DuetOS-owned volume. A marker-carrying volume
-  that probes first would supply its own `GUARD.DAT` (it cannot write
-  anyone else's: the write gate covers every volume). The sealing lane's
-  install-GUID selection replaces this rule. A Linux caller refused by the reserved-path gate sees the mutator's
+- **Selection trusts the volume's own record** until sealing slice 4. A
+  forged record on a GPT stick needs a GPT entry with the system
+  partition's GUID; on non-GPT media a copied `SYSVOL.DAT` suffices (see
+  [System-volume selection](#system-volume-selection-install-record)). A Linux caller refused by the reserved-path gate sees the mutator's
   generic errno (`ENOENT` / `EIO`), not `EACCES`, unless the
   persistence detector runs in Deny mode.
 - **No FAT16 / FAT12 fallback.** FAT32 only.

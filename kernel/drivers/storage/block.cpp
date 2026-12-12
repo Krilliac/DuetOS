@@ -435,6 +435,21 @@ bool BlockDeviceIsPartition(u32 handle)
     return d.ops == &kPartitionBlockOps || d.ops == &kPartitionBlockOpsRO;
 }
 
+bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out)
+{
+    BlockDesc d{};
+    if (parent_out == nullptr || first_lba_out == nullptr || !SnapshotAliveDesc(handle, &d))
+        return false;
+    if (d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
+        return false;
+    const auto* p = static_cast<const PartitionBlock*>(d.cookie);
+    if (p == nullptr)
+        return false;
+    *parent_out = p->parent_handle;
+    *first_lba_out = p->first_lba;
+    return true;
+}
+
 bool BlockDescNeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count)
 {
     // Only backends that DMA straight from the caller buffer opt in; everything

@@ -222,10 +222,17 @@ tampered, unknown flag bits, a newer format) is kept byte for byte,
 never reset; only a store that is definitely absent gets fresh defaults: that boot runs on RAM-only default
 accounts with a fresh one-time password, logs `auth store unreadable;
 changes will not be saved`, shows it at the login gate and in `users`,
-and saves nothing until an admin runs `unlock --auth-store`, which
-overwrites the bad store with the current accounts (persistence resumes
-only once that write succeeded; it publishes a `PersistenceModeChanged`
-event).
+and saves nothing until an admin runs `unlock --auth-store <password>`,
+which overwrites the bad store with the current accounts (persistence
+resumes only once that write succeeded; it publishes a
+`PersistenceModeChanged` event). Because that destroys the kept store,
+`AuthReplaceUnreadableStore` checks, in the same auth-lock block as the
+admin-session check, that the command came from the console that owns the
+session (the `GuardPromptAcceptsChannel` rule: a COM1 line can never act for
+a local admin, nor the reverse). It then requires the session's admin to
+re-enter the password (a wrong one counts toward lockout) and re-checks the
+session before saving. The shell takes the channel from the task that
+submitted the line (`serial-input` for COM1).
 
 `AuthChangePassword` enforces its own rules for every caller: the new
 password must differ from the old one, and a wrong old password counts

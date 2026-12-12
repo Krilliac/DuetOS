@@ -43,8 +43,8 @@ constexpr u32 kMaxEventLogBytes = 256u * 1024u;
 
 constinit TpmBaselineScratch g_scratch{};
 
-// The system volume (fat32.h Fat32SystemVolume): the one selection rule the
-// reserved-path gate also uses.
+// The install-recorded system volume (fat32.h Fat32SystemVolume,
+// fs/system_volume.h); nullptr means no persistence this boot.
 const fs::fat32::Volume* FindDuetOsVolume()
 {
     return fs::fat32::Fat32SystemVolume();

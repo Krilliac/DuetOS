@@ -155,14 +155,18 @@ const Volume* Fat32Volume(u32 index);
 
 /// The volume that holds the DuetOS system files (GUARD.DAT, TPMBASE.DAT;
 /// see fs/system_reserved.h): where security/guard.cpp and
-/// drivers/tpm/tpm_baseline_boot.cpp persist. The single selection rule for
-/// it: today the first writable DuetOS-owned volume in registry order.
-/// nullptr when none is mounted. The FAT32 reserved-path gate does NOT
-/// depend on it (it protects every writable volume).
-// GAP: first-owned selection lets a marker-carrying removable volume that
-// probes first become the system volume; sealing lane slice 2 replaces this
-// with the install-GUID lookup.
+/// drivers/tpm/tpm_baseline_boot.cpp persist. Chosen once per boot by
+/// fs/system_volume.cpp from the install records (SYSVOL.DAT: the volume
+/// whose GPT partition GUID matches the one recorded at install), never by
+/// probe order, removable/fixed or the public ownership marker. nullptr
+/// before selection, when selection found no unique match, or after the
+/// selected volume was forgotten (a later probe never re-selects).
 const Volume* Fat32SystemVolume();
+
+/// The ESP of the same install (boot-slot record, grub.cfg, /EFI). Same
+/// selection pass and lifetime as Fat32SystemVolume(); may be the same
+/// volume (DuetFS system partition or a legacy install). nullptr if none.
+const Volume* Fat32EspVolume();
 
 /// Best-effort scope for DIAGNOSTIC / TELEMETRY writers.
 ///

@@ -7,17 +7,18 @@
  * boots and what it trusts, and the kernel-internal write scope that alone
  * may change them.
  *
- * Reserved on EVERY writable FAT32 volume (DuetOS-owned or not, registered
- * or a stray copy): there is no "which volume is the system volume" input
- * to the gate, so a probe-order surprise, a forged ownership marker or a
- * window before system-volume selection can never leave a boot chain
- * ungated:
+ * Reserved on every FAT32 volume that carries the DuetOS ownership marker,
+ * plus the selected system volume and ESP (fs/system_volume.h). Every
+ * marker volume is gated whether or not selection picked it, so a
+ * probe-order surprise or the window before selection never leaves a
+ * DuetOS boot chain ungated; a foreign writable volume (a user's own boot
+ * stick) is not gated:
  *   - `/boot` and everything below it (grub.cfg, duetos-slot.cfg, the
  *     staged kernels, the installer sentinel);
  *   - `/EFI` and everything below it (the firmware-loaded
  *     /EFI/BOOT/BOOTX64.EFI the installer / updater stage);
- *   - the root files GUARD.DAT, TPMBASE.DAT, SEALKEY.DAT, AUTH.DUE and
- *     AUTH.DUET (8.3 and long form), plus any temp / staging name built
+ *   - the root files GUARD.DAT, TPMBASE.DAT, SEALKEY.DAT, AUTH.DUE,
+ *     AUTH.DUET and SYSVOL.DAT (8.3 and long form), plus any temp / staging name built
  *     from one of them (`GUARD.DAT.tmp`, `GUARD.DAT~`, ...).
  *
  * Enforcement lives INSIDE the FAT32 mutators (create, write, append,
@@ -55,6 +56,7 @@ inline constexpr const char* kSystemReservedRootFiles[] = {
     "SEALKEY.DAT", // sealed install root key (sealing lane, slice 4)
     "AUTH.DUE",    // durable auth store, 8.3 form (sealing lane, slice 4)
     "AUTH.DUET",   // durable auth store, long form
+    "SYSVOL.DAT",  // install record that selects the system volume / ESP (fs/system_volume.h)
 };
 
 /// Top-level directories reserved together with everything below them
@@ -190,7 +192,8 @@ inline bool PathIsSystemReservedShape(const char* path)
 }
 
 /// Volume-qualified predicate: true iff `volume_index` names a registered,
-/// writable FAT32 volume and `path` is reserved on it. This is what the
+/// writable FAT32 volume the gate covers (ownership marker, or the selected
+/// system volume / ESP) and `path` is reserved on it. This is what the
 /// FAT32 mutators enforce; front-ends may call it to report a precise error
 /// before reaching the mutator.
 bool IsSystemReservedPath(u32 volume_index, const char* path);

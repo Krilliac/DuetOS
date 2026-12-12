@@ -28,6 +28,7 @@
 #include "security/rbac.h"
 #include "log/klog.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 
 namespace duetos::core::shell::internal
 {
@@ -38,6 +39,18 @@ namespace
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+
+// Which console submitted the command being run: the serial-input pump
+// (core/serial_input.cpp, kernel task "serial-input") runs ShellSubmit on
+// its own task for a line ended on COM1; every other console (PS/2 / HID
+// keyboard reader, drsh) runs it on its own task. A user process can never
+// run a kernel shell command, so the task identity is the channel.
+bool CommandSubmittedOnSerial()
+{
+    const sched::Task* t = sched::CurrentTask();
+    const char* name = (t != nullptr) ? sched::TaskName(t) : nullptr;
+    return name != nullptr && StrEq(name, "serial-input");
+}
 
 const char* RoleName(AuthRole r)
 {
@@ -207,7 +220,7 @@ void CmdUnlock(u32 argc, char** argv)
     }
     if (argc < 2)
     {
-        ConsoleWriteln("UNLOCK: USAGE: UNLOCK <NAME> | UNLOCK --auth-store");
+        ConsoleWriteln("UNLOCK: USAGE: UNLOCK <NAME> | UNLOCK --auth-store <ADMIN-PASSWORD>");
         return;
     }
     // Recovery for an unreadable sealed account store (AuthInit kept it and
@@ -219,12 +232,37 @@ void CmdUnlock(u32 argc, char** argv)
             ConsoleWriteln("UNLOCK: AUTH STORE IS READABLE; NOTHING TO REPLACE");
             return;
         }
-        if (!duetos::core::AuthReplaceUnreadableStore())
+        // Overwriting the kept store destroys it: the admin re-enters their
+        // password, from the console that owns the session.
+        if (argc < 3)
         {
-            ConsoleWriteln("UNLOCK: FAILED TO SAVE THE AUTH STORE");
+            ConsoleWriteln("UNLOCK: --auth-store OVERWRITES THE KEPT STORE AND NEEDS YOUR PASSWORD");
+            ConsoleWriteln("UNLOCK: USAGE: UNLOCK --auth-store <ADMIN-PASSWORD>");
             return;
         }
-        ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; CHANGES ARE SAVED AGAIN");
+        using duetos::core::AuthReplaceResult;
+        switch (duetos::core::AuthReplaceUnreadableStore(CommandSubmittedOnSerial(), argv[2]))
+        {
+        case AuthReplaceResult::Replaced:
+            ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; CHANGES ARE SAVED AGAIN");
+            return;
+        case AuthReplaceResult::WrongChannel:
+            ConsoleWriteln("UNLOCK: REFUSED: RUN IT FROM THE CONSOLE THAT OWNS THE ADMIN SESSION");
+            return;
+        case AuthReplaceResult::BadPassword:
+            ConsoleWriteln("UNLOCK: REFUSED: WRONG PASSWORD");
+            return;
+        case AuthReplaceResult::NotBlocked:
+            ConsoleWriteln("UNLOCK: AUTH STORE IS READABLE; NOTHING TO REPLACE");
+            return;
+        case AuthReplaceResult::NotAdmin:
+        case AuthReplaceResult::SessionChanged:
+            ConsoleWriteln("UNLOCK: REFUSED: ADMIN SESSION CHANGED");
+            return;
+        case AuthReplaceResult::SaveFailed:
+            break;
+        }
+        ConsoleWriteln("UNLOCK: FAILED TO SAVE THE AUTH STORE");
         return;
     }
     if (!AuthUnlockUser(argv[1]))

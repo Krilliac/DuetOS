@@ -15962,3 +15962,73 @@ choices; the store wiring is a later slice.
   of step with the store epoch. It runs only with `tpm_nv_selftest=1`:
   a default boot sends no NV commands (no owner-NV use or wear on a
   shared TPM).
+
+### System volume from an install-recorded GPT GUID; gate narrowed to marker plus selected volumes (w2r slice 2, 2026-12-12)
+
+`Fat32SystemVolume()` was the first writable volume carrying the DuetOS
+ownership marker, so a marker-carrying stick that probed first supplied
+`GUARD.DAT`, `TPMBASE.DAT` and the auth seal. Selection now comes from
+`SYSVOL.DAT`, a 64-byte record (`fs/system_volume.h`) that the installer
+writes on the system volume and on the ESP.
+
+- **The identity is the GPT partition unique GUID.** It is resolved through
+  the partition view's parent handle and first LBA (`BlockDevicePartitionOf`)
+  in the GPT table that the kernel itself parsed. Ruled out: the FAT volume
+  serial (it is the fixed marker `0xCAFEBABE` on every DuetOS volume),
+  removable-vs-fixed (DuetOS may run from USB), and probe order.
+- **The record must name the volume it sits on.** A copied record does not
+  match its new partition's GUID, so it is ignored. Two self-consistent
+  system records, which a forged stick would need, select nothing. That boot
+  keeps its system files RAM-only, so the attack yields denial rather than
+  takeover. Ruled out: preferring fixed disks or the first match. Either rule
+  lets a planted stick win on some machine.
+- **Records present but none matching means no selection and no
+  migration**, so moving a disk's partitions cannot re-trigger trust on
+  first use.
+- **Legacy installs (no record anywhere) migrate once by trust on first
+  use.** The first writable owned volume is adopted, plus the first owned
+  volume holding `/boot/duetos-slot.cfg` as the ESP. Both get records with
+  one random install id, and the migration WARNs. Sealing slice 4 binds the
+  identity into the sealed key blob; until then the record is trusted on its
+  own.
+- **Non-GPT media use the kind `NoPartitionTable` and are spoofable.** No
+  MBR parser exists, so the install id is the only distinguishing value, and
+  copying the file forges it. The result is ambiguity and no selection. When
+  an MBR parser lands, the identifier becomes disk signature plus start LBA.
+- **The selection latches once per registry generation and never moves.**
+  Forgetting the selected volume leaves no selection, and a volume
+  hot-plugged later is never selected. Ruled out: re-running selection on
+  every probe, which would let a later probe change where the trust state
+  lives mid-boot.
+- **The gate covers {every ownership-marker volume, the selected system
+  volume, the selected ESP}**, the selected ones by block handle. An ordinary
+  FAT32 stick with an `/EFI` folder therefore stays writable by apps, because
+  making a boot stick is a legitimate task. Gating every marker volume, not
+  only the selected ones, closes the window before selection and keeps any
+  DuetOS boot chain protected whatever the probe order. Ruled out: keeping
+  "every writable volume". That was the interim rule from the review fixes,
+  in place only until selection existed. `test_system_volume_w2r` proves
+  that a foreign volume's `/EFI` is writable while the system ESP's, and a
+  marker-stripped copy of it, are refused.
+
+### Unreadable-store replacement needs the owning console and a password re-entry (w2r slice 3, 2026-12-12)
+
+`unlock --auth-store` overwrites a sealed auth store that the kernel kept
+byte for byte because it could not read it. That is the one way to destroy
+the kept accounts, and it was gated only by "an admin session exists".
+
+- **The request must come from the console that owns the session**
+  (`g_session.on_serial == from_serial`). This is checked in the same
+  `g_auth_lock` block as the admin and blocked checks. It is the
+  `GuardPromptAcceptsChannel` rule, so a COM1 line (IPMI SOL, a BMC) cannot
+  act for a local admin, nor the reverse. Ruled out: checking the channel in
+  the shell before the call, which leaves a window in which the session can
+  change.
+- **The session's admin re-enters the password** (`VerifyImpl`, so a wrong
+  one counts toward lockout). The session is re-checked unchanged (same
+  name, role and console) after the slow hash and before the save. Ruled
+  out: trusting an unattended logged-in console for a destructive one-shot
+  action.
+- **The shell derives the channel from the submitting task.** The COM1 pump
+  runs `ShellSubmit` on the `serial-input` kernel task. Ruled out: a global
+  "last key came from serial" flag, which the other console could race.

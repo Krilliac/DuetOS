@@ -8,11 +8,13 @@
  * TPMBASE.DAT, ...). The only way through is a fs::SystemFileWriteScope
  * (fs/system_reserved.h), which the kernel's own system-file writers take.
  *
- * The gate applies to EVERY volume a mutator can write (the mutators refuse
- * read-only volumes before reaching it). It has no "is this the system
- * volume" input on purpose: ownership markers are forgeable offline and the
- * probe order decides slot numbers, so any selection-dependent gate would
- * leave some ESP's /boot or /EFI ungated in some layout.
+ * Gated volumes: every volume that carries the DuetOS ownership marker
+ * (read from the volume's own BPB fields, so it holds for any Volume copy),
+ * plus the selected system volume and ESP (by block handle, so a copy with
+ * altered marker fields is still gated). That covers every volume DuetOS
+ * formats or boots from without depending on which of them selection
+ * picked; a foreign writable volume (a user's ordinary FAT32 stick being
+ * turned into a boot stick) is not DuetOS's boot chain and stays writable.
  *
  * State (all here so every TU set that links the mutators links it too):
  *   - one scope depth per volume slot, written by SystemFileWriteScope with
@@ -73,7 +75,25 @@ struct VerdictCache
 
 constinit VerdictCache g_verdicts[kMaxVolumes] = {};
 
+// Block handles of the selected system volume / ESP (fat32.cpp's
+// Fat32SetSelectedVolumes publishes them; kNoSelectedHandle = none).
+constinit u32 g_selected_handles[2] = {kNoSelectedHandle, kNoSelectedHandle};
+
 } // namespace
+
+void Fat32ReservedSetSelectedHandles(u32 system_handle, u32 esp_handle)
+{
+    AtomicStoreRelease(&g_selected_handles[0], system_handle);
+    AtomicStoreRelease(&g_selected_handles[1], esp_handle);
+}
+
+bool Fat32IsSelectedHandle(u32 block_handle)
+{
+    if (block_handle == kNoSelectedHandle)
+        return false;
+    return AtomicLoadAcquire(&g_selected_handles[0]) == block_handle ||
+           AtomicLoadAcquire(&g_selected_handles[1]) == block_handle;
+}
 
 void Fat32ReservedRegistryChanged()
 {
@@ -106,6 +126,30 @@ bool Fat32SystemWriteActive(const Volume& v)
 } // namespace internal
 
 using namespace internal;
+
+// The public ownership-marker predicate (fat32.h). Lives here, next to the
+// gate that keys on it, so every TU set that links the mutators has it.
+bool Fat32VolumeIsDuetOsOwned(const Volume* v)
+{
+    if (v == nullptr)
+        return false;
+    if (v->volume_id != kDuetOsVolumeId)
+        return false;
+    u32 i = 0;
+    for (; kDuetOsVolumeLabel[i] != '\0'; ++i)
+    {
+        if (v->volume_label[i] != kDuetOsVolumeLabel[i])
+            return false;
+    }
+    for (; i < 11; ++i)
+    {
+        const char c = v->volume_label[i];
+        if (c != ' ' && c != '\0')
+            return false;
+    }
+    return true;
+}
+
 
 namespace internal_write
 {
@@ -248,6 +292,11 @@ Verdict ComputeSlotVerdict(const Volume& v, const RecordLoc& loc)
 
 // Cached front of ComputeSlotVerdict (caller holds the volume guard, which
 // serialises every access to this slot's cache).
+bool VolumeIsGated(const Volume& v)
+{
+    return Fat32VolumeIsDuetOsOwned(&v) || Fat32IsSelectedHandle(v.block_handle);
+}
+
 bool SlotRecordReserved(const Volume& v, const RecordLoc& loc)
 {
     const u32 slot = VolumeSlotIndex(&v);
@@ -273,7 +322,7 @@ bool SlotRecordReserved(const Volume& v, const RecordLoc& loc)
 
 bool Fat32ReservedPathRefused(const Volume& v, const char* path)
 {
-    if (!PathIsSystemReservedShape(path) || Fat32SystemWriteActive(v))
+    if (!VolumeIsGated(v) || !PathIsSystemReservedShape(path) || Fat32SystemWriteActive(v))
     {
         // The mutation proceeds and may move records or grow a directory:
         // retire every cached identity verdict for this volume slot.
@@ -290,7 +339,7 @@ bool Fat32ReservedPathRefused(const Volume& v, const char* path)
 
 bool Fat32ReservedSlotRefused(const Volume& v, const RecordLoc& loc)
 {
-    if (loc.orphan != kNoOrphan || Fat32SystemWriteActive(v))
+    if (!VolumeIsGated(v) || loc.orphan != kNoOrphan || Fat32SystemWriteActive(v))
         return false;
     if (!SlotRecordReserved(v, loc))
         return false;
@@ -303,7 +352,7 @@ bool Fat32ReservedSlotRefused(const Volume& v, const RecordLoc& loc)
 
 bool Fat32ReservedUnidentifiedRefused(const Volume& v)
 {
-    if (Fat32SystemWriteActive(v))
+    if (!VolumeIsGated(v) || Fat32SystemWriteActive(v))
         return false;
     if (ShouldLogRefusal())
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32",

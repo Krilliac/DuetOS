@@ -186,6 +186,18 @@ void TestHistoryReplaceLineMasks()
 
 } // namespace
 
+// `unlock --auth-store <password>` re-enters the caller's password; the
+// plain `unlock <user>` form echoes unmasked. (ShellLineHasSecret is the
+// coarse any-secret-verb check that keeps a line out of history, so it is
+// true for `unlock alice` too, like `drshd status`: over-excluded, harmless.)
+void TestUnlockAuthStoreMasked()
+{
+    ResetTables();
+    EXPECT_TRUE(HasSecret("unlock --auth-store hunter2"));
+    EXPECT_EQ(Masked("unlock --auth-store hunter2"), std::string("unlock --auth-store ") + std::string(7u, '*') + "\n");
+    EXPECT_EQ(Masked("unlock alice"), std::string("unlock alice\n"));
+}
+
 int main()
 {
     TestEnvVarNamingSecretVerb();
@@ -194,5 +206,6 @@ int main()
     TestLookupBudgetFailsClosed();
     TestPlainLinesUnchanged();
     TestHistoryReplaceLineMasks();
+    TestUnlockAuthStoreMasked();
     return duetos_host_test::finish_main("shell_secret_w2s");
 }
