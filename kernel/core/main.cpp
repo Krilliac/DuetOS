@@ -686,8 +686,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
                     if (n > 0)
                     {
                         SerialWrite("[boot] Spawning /fat/LINUX.ELF via SpawnElfLinux.\n");
-                        duetos::core::SpawnElfLinux("fat-linux-elf", elf_buf, static_cast<duetos::u64>(n),
-                                                    duetos::core::CapSetEmpty(), duetos::fs::RamfsSandboxRoot(),
+                        // The payload (tools/qemu/make-gpt-image.py) prints to fd 1,
+                        // which reaches COM1 only with kCapSerialConsole; grant
+                        // that and nothing else, matching the printing Linux smokes.
+                        duetos::core::CapSet elf_caps = duetos::core::CapSetEmpty();
+                        duetos::core::CapSetAdd(elf_caps, duetos::core::kCapSerialConsole);
+                        duetos::core::SpawnElfLinux("fat-linux-elf", elf_buf, static_cast<duetos::u64>(n), elf_caps,
+                                                    duetos::fs::RamfsSandboxRoot(),
                                                     /*frame_budget=*/16, duetos::core::kTickBudgetSandbox);
                     }
                     else
