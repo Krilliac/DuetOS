@@ -121,6 +121,9 @@ inline constexpr u32 kStatusCorrupt = 13;
 inline constexpr u32 kStatusNotASymlink = 14;
 inline constexpr u32 kStatusXdevLink = 15;
 inline constexpr u32 kStatusSymlinkLoop = 16;
+// duetfs_probe result: could not probe (metadata lock refused inside a
+// critical section). Not a verdict on the device. Mirrors PROBE_REFUSED.
+inline constexpr u32 kProbeRefused = 2;
 
 // ----------------------------------------------------------------
 // Device descriptor
@@ -196,8 +199,10 @@ static_assert(alignof(FsckReport) == 4);
 // ----------------------------------------------------------------
 extern "C"
 {
-    /// Probe a device for a DuetFS v1 superblock. Returns 1 if valid,
-    /// 0 otherwise. Cheap — only inspects block 0.
+    /// Probe a device for a DuetFS superblock. Returns 1 if valid, 0 if
+    /// not DuetFS, kProbeRefused if it could not look (called inside a
+    /// critical section, where the metadata lock is refused). Cheap —
+    /// only inspects block 0.
     u32 duetfs_probe(const Device* dev);
 
     /// Format a fresh DuetFS image on the device. Wipes the

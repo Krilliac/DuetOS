@@ -54,6 +54,9 @@ const STATUS_CORRUPT: u32 = 13;
 const STATUS_NOT_A_SYMLINK: u32 = 14;
 const STATUS_XDEV_LINK: u32 = 15;
 const STATUS_SYMLINK_LOOP: u32 = 16;
+// duetfs_probe: 1 valid, 0 not DuetFS, PROBE_REFUSED could not look
+// (metadata lock refused inside a critical section). Mirrors kProbeRefused.
+const PROBE_REFUSED: c_uint = 2;
 
 // Keep native lengths from expanding into unbounded slice validity or
 // work requirements. Path resolution has a matching 4-KiB scratch cap.
@@ -230,7 +233,26 @@ unsafe fn ffi_write_optional<T: Copy>(out: *mut T, value: T) -> bool {
 // with respect to every other FFI call. `Fs` values are declared after
 // the device, so they drop (and finish any write-back) before the lock.
 unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
-    ffi_range(desc, 1)?;
+    match unsafe { make_dev_or_refused(desc) } {
+        DevOpen::Ready(dev) => Some(dev),
+        DevOpen::BadDescriptor | DevOpen::LockRefused => None,
+    }
+}
+
+enum DevOpen {
+    Ready(FfiDev),
+    BadDescriptor,
+    /// Caller inside a critical section: the metadata lock cannot be taken.
+    LockRefused,
+}
+
+/// make_dev, telling a refused lock apart from a bad descriptor (probe
+/// must not report a real volume as "not DuetFS" just because it could
+/// not look).
+unsafe fn make_dev_or_refused(desc: *const DuetFsDevice) -> DevOpen {
+    if ffi_range(desc, 1).is_none() {
+        return DevOpen::BadDescriptor;
+    }
     let d = unsafe { &*desc };
     let dev = ExternBlockDevice {
         cookie: d.cookie,
@@ -242,10 +264,10 @@ unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
         read_only: d.read_only != 0,
     };
     // A refused lock (caller in a critical section) fails the call closed.
-    Some(FfiDev {
-        _meta: MetaLockGuard::acquire()?,
-        dev,
-    })
+    match MetaLockGuard::acquire() {
+        Some(meta) => DevOpen::Ready(FfiDev { _meta: meta, dev }),
+        None => DevOpen::LockRefused,
+    }
 }
 
 /// Device of one FFI call plus its hold of the metadata lock. Owned by
@@ -287,8 +309,10 @@ unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[
 /// for the duration of the call; DuetFS never retains them after returning.
 #[no_mangle]
 pub unsafe extern "C" fn duetfs_probe(desc: *const DuetFsDevice) -> c_uint {
-    let Some(dev) = (unsafe { make_dev(desc) }) else {
-        return 0;
+    let dev = match unsafe { make_dev_or_refused(desc) } {
+        DevOpen::Ready(dev) => dev,
+        DevOpen::BadDescriptor => return 0,
+        DevOpen::LockRefused => return PROBE_REFUSED,
     };
     if dev.block_count() < MIN_TOTAL_BLOCKS {
         return 0;
@@ -556,6 +580,15 @@ pub unsafe extern "C" fn duetfs_write_at(
     src_max: usize,
     out_written: *mut usize,
 ) -> c_uint {
+    // Work bound: FFI_MAX_IO_BYTES caps the bytes copied, but a write past
+    // EOF also zero-fills the hole [old size, offset) with allocated CoW
+    // blocks (as truncate-grow does). POSIX requires that hole, and the
+    // extent format has no unallocated-extent form, so the fill is bounded
+    // only by the volume: at most MAX_TOTAL_BLOCKS (128 MiB) per call,
+    // under the metadata lock.
+    // GAP: no sparse holes — a write far past EOF fills up to the whole
+    // volume in one call — revisit with an unallocated-extent marker (holes
+    // read as zeros, allocated on first write), then cap fill per call.
     let Some(write_end) = (offset as usize).checked_add(src_max) else {
         return STATUS_INVALID;
     };

@@ -357,7 +357,7 @@ bool ProbeBlockHandle(u32 block_handle)
         }
     }
     const Device dev = MakeBlockHandleDevice(block_handle);
-    return duetfs_probe(&dev) != 0;
+    return duetfs_probe(&dev) == 1; // kProbeRefused is "could not look", not a volume
 }
 
 } // namespace duetos::fs::duetfs

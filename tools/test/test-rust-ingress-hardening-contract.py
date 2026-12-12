@@ -210,6 +210,15 @@ class RustIngressHardeningContract(unittest.TestCase):
         for marker in ("checked_add(src_max)", "src_max > FFI_MAX_IO_BYTES", "write_end > FFI_MAX_FILE_BYTES"):
             self.assertIn(marker, write_at)
         self.assertIn("const FFI_MAX_FILE_BYTES: usize = u32::MAX as usize;", self.ffi)
+        # Hole zero-fill is volume-bounded (no sparse extents): the bound and
+        # its GAP marker must stay documented at the write entry point, and
+        # the allocator must stay clamped to MAX_TOTAL_BLOCKS.
+        start = self.ffi.index("pub unsafe extern \"C\" fn duetfs_write_at(")
+        entry = self.ffi[start : self.ffi.index("checked_add(src_max)", start)]
+        self.assertIn("GAP: no sparse holes", entry)
+        self.assertIn("MAX_TOTAL_BLOCKS", entry)
+        bitmap = (ROOT / "kernel" / "fs" / "duetfs" / "src" / "alloc_bitmap.rs").read_text(encoding="utf-8")
+        self.assertIn("total_blocks.min(MAX_TOTAL_BLOCKS)", bitmap)
         readdir = function_body(self.ffi, "duetfs_readdir")
         self.assertIn("core::cmp::min(out_max, BLOCK_SIZE / size_of::<u32>())", readdir)
         self.assertIn("ffi_range(out, bounded_out_max)", readdir)

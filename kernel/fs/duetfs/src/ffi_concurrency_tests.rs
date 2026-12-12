@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::vec::Vec;
 
 use crate::ffi::{
-    duetfs_create_path, duetfs_fsck, duetfs_lookup, duetfs_mkfs, duetfs_rename, duetfs_rename_noreplace,
+    duetfs_create_path, duetfs_fsck, duetfs_lookup, duetfs_mkfs, duetfs_probe, duetfs_rename, duetfs_rename_noreplace,
     duetfs_truncate, duetfs_write_at, DuetFsDevice, DuetFsFsckReport, DuetFsLookupResult,
 };
 use crate::format::{BLOCK_SIZE, NODE_KIND_FILE};
@@ -199,8 +199,12 @@ fn refused_metadata_lock_fails_the_call_closed() {
     crate::meta_lock::set_refuse_for_test(true);
     let mut id = 0u32;
     let st = unsafe { duetfs_create_path(&desc, a.as_ptr(), a.len(), NODE_KIND_FILE, &mut id) };
+    // Probe reports "could not look" (2), never "not DuetFS" (0).
+    let probe_refused = unsafe { duetfs_probe(&desc) };
     crate::meta_lock::set_refuse_for_test(false);
     assert_eq!(st, STATUS_INVALID);
+    assert_eq!(probe_refused, 2, "refused probe");
+    assert_eq!(unsafe { duetfs_probe(&desc) }, 1, "probe of a real volume");
     assert_eq!(lookup(&desc, a).0, STATUS_NOT_FOUND);
 
     // Normal calls proceed again.

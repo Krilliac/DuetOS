@@ -5757,7 +5757,7 @@ target_compile_definitions(test_w2j_duetfs_meta_lock PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" u32 duetos_duetfs_meta_lock" w2j_meta_lock)
 host_kernel_function(w2j_duetfs_meta_lock fs/duetfs_block_dev.cpp "extern \"C\" void duetos_duetfs_meta_unlock" w2j_meta_unlock)
 # w2j review follow-up: DuetFS truncate errnos and ftruncate in w2j_rename_fswatch.
-host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" w2j_duetfs_truncate_errno)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DuetFsTruncateErrno" w2j_duetfs_truncate_errno)
 host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoFtruncate" w2j_do_ftruncate)
 # w2m: Dispatch recursion caps are per invocation chain, not shared statics
 # (Dispatch runs on several tasks: ShellSubmit input paths and drsh).
