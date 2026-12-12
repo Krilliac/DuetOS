@@ -88,7 +88,17 @@ typedef struct DxGuid
 
 typedef const DxGuid* REFIID;
 
+// Keep the byte loops below from being turned back into memset/memcpy calls
+// (the DLLs link no libc). Clang spells this no_builtin; GCC (the host-test
+// compiler) ignores that attribute with a -Werror=attributes warning, so it
+// gets the equivalent loop-pattern switch instead.
+#if defined(__clang__)
 #define DX_NO_BUILTIN __attribute__((no_builtin("memset", "memcpy", "memcmp", "memmove")))
+#elif defined(__GNUC__)
+#define DX_NO_BUILTIN __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define DX_NO_BUILTIN
+#endif
 
 static DX_NO_BUILTIN inline void dx_memzero(void* p, SIZE_T n)
 {
