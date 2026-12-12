@@ -26,6 +26,7 @@
  */
 
 #include "security/guard.h"
+#include "security/guard_boot_policy.h"
 
 #include "arch/x86_64/cpu.h"
 #include "security/event_ring.h"
@@ -49,6 +50,13 @@
 #include "fs/fat32.h"
 #include "fs/tmpfs.h"
 
+// Bounds of the kernel's read-only image (kernel/arch/x86_64/linker.ld).
+// Bytes inside [_rodata_start, _rodata_end) were compiled into the kernel
+// and are mapped read-only; see guard_boot_policy.h for how the gate uses
+// that provenance.
+extern "C" const duetos::u8 _rodata_start[];
+extern "C" const duetos::u8 _rodata_end[];
+
 namespace duetos::security
 {
 
@@ -62,7 +70,11 @@ namespace
 // not a policy input.
 // ---------------------------------------------------------------
 
-constinit u8 g_mode_raw = static_cast<u8>(Mode::Advisory);
+// Enforce until GuardInit resolves the boot mode (A-S8): a gate that runs
+// before init must not fall back to "log and allow".
+constinit u8 g_mode_raw = static_cast<u8>(Mode::Enforce);
+// How GuardInit chose the boot mode; read by the default-mode self-test.
+constinit GuardBootModeSource g_boot_mode_source = GuardBootModeSource::Default;
 constinit u64 g_scan_count = 0;
 constinit u64 g_allow_count = 0;
 constinit u64 g_warn_count = 0;
@@ -930,7 +942,7 @@ enum class PromptChoice : u8
 struct GateOptions
 {
     bool override_mode = false;
-    Mode mode = Mode::Advisory;
+    Mode mode = Mode::Enforce;    // read only when override_mode is set
     u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
 };
 
@@ -1197,31 +1209,77 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
         IrRunbookEmit(EventKind::ImageRejected, 0);
     }
 
-    switch (r.verdict)
-    {
-    case Verdict::Allow:
+    if (r.verdict == Verdict::Allow)
         ++g_allow_count;
+    else if (r.verdict == Verdict::Warn)
+        ++g_warn_count;
+    else if (r.verdict == Verdict::Deny)
+        ++g_deny_count;
+
+    // Decision table lives in guard_boot_policy.h so the host tests run it.
+    const bool kernel_image_bytes = GuardBytesWithin(desc.bytes, desc.size, _rodata_start, _rodata_end);
+    switch (GuardGateDecision(r.verdict, effective_mode, kernel_image_bytes))
+    {
+    case GateAction::Allow:
+        if (r.verdict == Verdict::Warn && kernel_image_bytes)
+            arch::SerialWrite("[guard] warn on kernel-embedded image: allowed without prompt (kernel provenance)\n");
         return true;
 
-    case Verdict::Warn:
-        ++g_warn_count;
-        if (effective_mode == Mode::Advisory)
-            return true;
+    case GateAction::AllowAdvisory:
+        // Only reachable when the operator chose Advisory (guard=advisory
+        // on the cmdline, shell `guard advisory`, or the Lab profile).
+        arch::SerialWrite("[guard] advisory: would DENY (mode=Advisory, operator choice, allowing)\n");
+        return true;
+
+    case GateAction::Prompt:
         return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
 
-    case Verdict::Deny:
-        ++g_deny_count;
-        if (effective_mode == Mode::Advisory)
-        {
-            arch::SerialWrite("[guard] advisory: would DENY (mode=Advisory, allowing)\n");
-            return true;
-        }
-        return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
-
+    case GateAction::Deny:
     default:
-        // Fail closed on any unexpected Verdict enum value.
+        // Fail closed on any unexpected verdict or mode value.
         return false;
     }
+}
+
+// A-S8 regression: the mode the guard boots in must refuse a Deny
+// verdict. Gates a Deny fixture through the LIVE global mode (no
+// override) with a short prompt timeout, so the default-deny-on-timeout
+// path is what decides. Under the old Advisory boot default this image
+// loaded.
+void DefaultModeSelfTest()
+{
+    using arch::SerialWrite;
+    if (GuardResolveBootMode("").mode != Mode::Enforce || GuardResolveBootMode(nullptr).mode != Mode::Enforce)
+    {
+        SerialWrite("[guard-default-mode-selftest] FAIL: boot default resolves to a non-enforcing mode\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 20);
+        return;
+    }
+    const Mode live = GuardMode();
+    if (live != Mode::Enforce)
+    {
+        if (g_boot_mode_source == GuardBootModeSource::OperatorCmdline)
+        {
+            SerialWrite("[guard-default-mode-selftest] SKIP (operator chose guard=advisory on the cmdline)\n");
+            return;
+        }
+        SerialWrite("[guard-default-mode-selftest] FAIL: guard booted in a non-enforcing mode without an operator "
+                    "override\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 21);
+        return;
+    }
+    static u8 pe_deny[512];
+    MakeSuspiciousPe(pe_deny, sizeof(pe_deny), 0xC3);
+    const ImageDescriptor d{ImageKind::WindowsPE, "test-default-mode-deny-pe", pe_deny, sizeof(pe_deny)};
+    const GateOptions live_mode_opts{/*override_mode=*/false, Mode::Enforce, ::duetos::time::kTickHz / 5};
+    if (GateWithOptions(d, live_mode_opts))
+    {
+        SerialWrite("[guard-default-mode-selftest] FAIL: Deny verdict loaded under the boot default mode\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 22);
+        return;
+    }
+    SerialWrite("[guard] DENY enforced (boot default mode=enforce)\n");
+    SerialWrite("[guard-default-mode-selftest] PASS (Deny fixture refused under the boot default mode)\n");
 }
 
 // Prove BOTH directions of the exception mechanism through `GateWithOptions()`
@@ -1392,17 +1450,33 @@ void MitigationSelfTest()
     MakeSyntheticPe64ForMitigation(pe_weak, 0u, 0u, /*wx_section=*/true, /*signed_dir=*/false);
 
     const char* const kTestName = "selftest-mitig-pe.exe";
+    const char* const kSigTestName = "selftest-mitig-sig.exe";
+    const char* const kWeakTestName = "selftest-mitig-weak.exe";
     const ImageMitigationPolicy prev_default = GuardGetDefaultMitigationPolicy();
-    const bool had_rule = GuardSetImageMitigationPolicy(kTestName, ImageMitigationPolicy::Strict());
+    // Hardened fixture: every Strict requirement except the signature.
+    // block_unsigned fails closed until an Authenticode verifier exists,
+    // so Strict itself can never pass (checked separately below).
+    ImageMitigationPolicy strict_no_sig = ImageMitigationPolicy::Strict();
+    strict_no_sig.block_unsigned = false;
+    const bool had_rule = GuardSetImageMitigationPolicy(kTestName, strict_no_sig);
+    ImageMitigationPolicy sig_only = ImageMitigationPolicy::Permissive();
+    sig_only.block_unsigned = true;
+    const bool had_sig_rule = GuardSetImageMitigationPolicy(kSigTestName, sig_only);
+    const bool had_weak_rule = GuardSetImageMitigationPolicy(kWeakTestName, ImageMitigationPolicy::Strict());
 
     const ImageDescriptor d_ok{ImageKind::WindowsPE, kTestName, pe_hardened, sizeof(pe_hardened)};
-    const ImageDescriptor d_bad{ImageKind::WindowsPE, kTestName, pe_weak, sizeof(pe_weak)};
+    const ImageDescriptor d_bad{ImageKind::WindowsPE, kWeakTestName, pe_weak, sizeof(pe_weak)};
+    // pe_hardened carries an in-bounds certificate table of junk bytes.
+    const ImageDescriptor d_sig{ImageKind::WindowsPE, kSigTestName, pe_hardened, sizeof(pe_hardened)};
     const MitigationEvalResult r_ok = GuardCheckImageMitigations(d_ok);
     Report bad_rep{};
     VZero(&bad_rep, sizeof(bad_rep));
     const MitigationEvalResult r_bad = GuardCheckImageMitigations(d_bad, &bad_rep);
+    const MitigationEvalResult r_sig = GuardCheckImageMitigations(d_sig);
 
     (void)GuardRemoveImageMitigationPolicy(kTestName);
+    (void)GuardRemoveImageMitigationPolicy(kSigTestName);
+    (void)GuardRemoveImageMitigationPolicy(kWeakTestName);
     GuardSetDefaultMitigationPolicy(prev_default);
 
     const Mode mode_after = GuardMode();
@@ -1420,11 +1494,19 @@ void MitigationSelfTest()
     }
     const u32 expected_bad_mask = kViolationNx | kViolationAslr | kViolationHighEntropyVa | kViolationCfg |
                                   kViolationCetSs | kViolationCetIbt | kViolationStrictWx | kViolationUnsigned;
-    if (r_bad.compliant || r_bad.violation_mask != expected_bad_mask || bad_rep.finding_count == 0u ||
+    if (!had_weak_rule || r_bad.compliant || r_bad.violation_mask != expected_bad_mask || bad_rep.finding_count == 0u ||
         bad_rep.findings[0].code != kFindingMitigationViolation)
     {
         SerialWrite("[guard-mitigation-selftest] FAIL: weak PE mitigation violations mismatch\n");
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 12);
+        return;
+    }
+    if (!had_sig_rule || r_sig.compliant || r_sig.violation_mask != kViolationUnsigned)
+    {
+        // A-S9: a present-but-unverified certificate table must not
+        // satisfy block_unsigned.
+        SerialWrite("[guard-mitigation-selftest] FAIL: unverified certificate table satisfied block_unsigned\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 14);
         return;
     }
 
@@ -1474,7 +1556,7 @@ void MitigationSelfTest()
     }
 
     SerialWrite("[guard-mitigation-selftest] PASS (PE32+ hardened compliant; weak PE caught 8/8 violations; "
-                "ExploitGuard CFG/stack-pivot/DLL verified)\n");
+                "cert table without verified signature is unsigned; ExploitGuard CFG/stack-pivot/DLL verified)\n");
 }
 
 } // namespace
@@ -1855,7 +1937,11 @@ void GuardInit()
         return;
     }
     g_init_done = true;
-    __atomic_store_n(&g_mode_raw, static_cast<u8>(Mode::Advisory), __ATOMIC_RELEASE);
+    // A-S8: boot enforcing unless the operator explicitly chose Advisory
+    // on the cmdline. FindBootCmdline(0) reads the early-boot cache.
+    const GuardBootModeResolution boot_mode = GuardResolveBootMode(duetos::core::FindBootCmdline(0));
+    g_boot_mode_source = boot_mode.source;
+    __atomic_store_n(&g_mode_raw, static_cast<u8>(boot_mode.mode), __ATOMIC_RELEASE);
     g_scan_count = 0;
     g_allow_count = 0;
     g_warn_count = 0;
@@ -1871,7 +1957,23 @@ void GuardInit()
         g_exploit_table.Clear();
     }
     g_cmdline_seeded = 0;
-    arch::SerialWrite("[guard] init (mode=advisory)\n");
+    arch::SerialWrite("[guard] init (mode=");
+    arch::SerialWrite(GuardModeName(boot_mode.mode));
+    if (boot_mode.source == GuardBootModeSource::OperatorCmdline)
+    {
+        arch::SerialWrite(", source=operator cmdline)\n");
+        if (boot_mode.mode != Mode::Enforce)
+            KLOG_WARN("security/guard", "operator booted the image guard in advisory mode (guard=advisory)");
+    }
+    else if (boot_mode.source == GuardBootModeSource::RejectedCmdline)
+    {
+        arch::SerialWrite(", source=default; unrecognised guard= value ignored)\n");
+        KLOG_WARN("security/guard", "unrecognised guard= cmdline value ignored; booting in enforce");
+    }
+    else
+    {
+        arch::SerialWrite(", source=default)\n");
+    }
     LoadAllowlist();
     // Cmdline seeding runs after the stored list so a `guard-allow=`
     // digest that is already stored is a no-op rather than a
@@ -1923,6 +2025,7 @@ void GuardSelfTest()
 
     ExceptionSelfTest();
     MitigationSelfTest();
+    DefaultModeSelfTest();
 }
 
 } // namespace duetos::security

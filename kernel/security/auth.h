@@ -108,15 +108,50 @@ struct AccountView
     u32 total_logins;    // lifetime successful logins
 };
 
-/// Seed the account table with the two built-in accounts:
-///   admin  / admin   (role=Admin)
-///   guest  /         (role=Guest, empty password)
+/// Seed the account table with the two built-in accounts (deep-pass A-S3:
+/// there is no well-known default credential):
+///   admin  (role=Admin) - a random one-time password (16 chars, ~80 bits)
+///                         drawn from the kernel RNG, written once to the
+///                         local console (COM1 + framebuffer console, never
+///                         klog) and shown on the local login screen until
+///                         the first admin login or password change. See
+///                         `AuthFirstBootAdminPassword`.
+///   guest  (role=Guest) - disabled: a random password nobody is told. An
+///                         admin enables it with `passwd guest <pw>`.
+/// Boot self-test builds (`kBootSelfTests`) instead seed admin with the
+/// self-test credential `kAuthBootSelfTestPassword` so the in-kernel boot
+/// self-tests can authenticate. That credential lives only until
+/// `AuthEndBootSelfTestWindow` (called when the login gate opens or the
+/// idle-lock watcher starts, before user input reaches the shell), which
+/// replaces it with a one-time password exactly as above.
 /// Then attempt to load and authenticate any persisted sealed snapshot from
 /// `/system/secrets/auth.duet` (or an installed `AuthPersistenceBackend`).
-/// If a valid non-empty snapshot is present, adopt it cleanly; otherwise
-/// keep and seal the seeded defaults. Call during boot after `RandomInit`
-/// and before any login gate runs.
+/// If a valid non-empty snapshot is present, adopt it cleanly (an adopted
+/// admin record that still holds the self-test credential is rotated
+/// outside the self-test window); otherwise keep and seal the seeded
+/// accounts. Call during boot after `RandomInit` and before any login gate
+/// runs.
 void AuthInit();
+
+/// Boot self-test credential for `admin`, valid only inside the boot
+/// self-test window of a `kBootSelfTests` build. Never valid in a build
+/// without boot self-tests, and never after the window closes.
+inline constexpr const char* kAuthBootSelfTestPassword = "admin";
+
+/// Close the boot self-test credential window. If `admin` still holds
+/// `kAuthBootSelfTestPassword`, replace it with a fresh one-time password
+/// (logged to the local console). Idempotent; once closed, the window
+/// never reopens for the life of the boot, even across a later AuthInit.
+/// Called from LoginStart and IdleLockTaskStart. Task context; runs a KDF.
+void AuthEndBootSelfTestWindow();
+
+/// Copy the first-boot one-time admin password into `out` (NUL-terminated)
+/// for display on the LOCAL login UI only. Returns false (and writes an
+/// empty string when `cap > 0`) once the admin has logged in or changed
+/// the password, or when no one-time password was provisioned (for
+/// example a restored account store). Never expose this through a
+/// syscall, the network, or klog.
+bool AuthFirstBootAdminPassword(char* out, u32 cap);
 
 /// True iff a session is currently active (someone is logged in).
 bool AuthIsAuthenticated();

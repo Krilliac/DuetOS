@@ -282,11 +282,21 @@ void ResetCleanAuth()
     duetos::core::AuthInit();
 }
 
+// A-S3: AuthInit seeds admin with a random one-time password (no
+// well-known default). The local login UI reads it back; so do the tests.
+std::string AdminOtp()
+{
+    char buf[32] = {};
+    EXPECT_TRUE(duetos::core::AuthFirstBootAdminPassword(buf, sizeof(buf)));
+    return std::string(buf);
+}
+
 void TestSnapshotExportImportAndTamper()
 {
     using namespace duetos::core;
 
     ResetCleanAuth();
+    const std::string admin_pw = AdminOtp();
     EXPECT_EQ(AuthAccountCount(), 2u);
     EXPECT_TRUE(AuthAddUser("alice", "alice-pw-42", AuthRole::User));
     EXPECT_TRUE(AuthVerify("alice", "alice-pw-42"));
@@ -313,7 +323,7 @@ void TestSnapshotExportImportAndTamper()
     // Mutate live table + establish an active session.
     EXPECT_TRUE(AuthDeleteUser("alice"));
     EXPECT_TRUE(AuthAddUser("bob", "bob-pw", AuthRole::User));
-    EXPECT_TRUE(AuthLogin("admin", "admin"));
+    EXPECT_TRUE(AuthLogin("admin", admin_pw.c_str()));
     EXPECT_TRUE(AuthIsAuthenticated());
 
     AccountView v{};
@@ -365,8 +375,8 @@ void TestSnapshotExportImportAndTamper()
     EXPECT_EQ(v.total_logins, pre_alice.total_logins);
     EXPECT_TRUE(AuthVerify("alice", "alice-pw-42"));
     EXPECT_FALSE(AuthVerify("alice", "wrong"));
-    EXPECT_TRUE(AuthVerify("admin", "admin"));
-    EXPECT_TRUE(AuthVerify("guest", ""));
+    EXPECT_TRUE(AuthVerify("admin", admin_pw.c_str()));
+    EXPECT_FALSE(AuthVerify("guest", ""));
 }
 
 void WriteValidAccountRow(u8* dst, const char* name, duetos::core::AuthRole role, bool has_pw)
@@ -401,6 +411,7 @@ void TestCraftedDautPayloadRejection()
     using namespace duetos::core;
 
     ResetCleanAuth();
+    const std::string admin_pw = AdminOtp();
     auto make_header = [](std::vector<u8>& buf, const char* magic, u32 ver, u32 count, u32 rec_size)
     {
         buf[0] = static_cast<u8>(magic[0]);
@@ -496,7 +507,7 @@ void TestCraftedDautPayloadRejection()
 
     // Live defaults must remain completely untouched after every rejection.
     EXPECT_EQ(AuthAccountCount(), 2u);
-    EXPECT_TRUE(AuthVerify("admin", "admin"));
+    EXPECT_TRUE(AuthVerify("admin", admin_pw.c_str()));
 }
 
 void TestPersistRoundTripAcrossReboot()
@@ -509,6 +520,7 @@ void TestPersistRoundTripAcrossReboot()
 
     // 1. Clean first boot on empty backend -> seeds defaults and persists to /system/secrets/auth.duet.
     AuthInit();
+    const std::string admin_pw_boot1 = AdminOtp();
     EXPECT_EQ(AuthAccountCount(), 2u);
     EXPECT_TRUE(store.write_calls >= 1u);
     EXPECT_FALSE(store.blob.empty());
@@ -547,8 +559,13 @@ void TestPersistRoundTripAcrossReboot()
     EXPECT_TRUE(v.has_password);
     EXPECT_FALSE(AuthVerify("carol", "carol-init-pw"));
     EXPECT_TRUE(AuthVerify("carol", "carol-new-pw"));
-    EXPECT_TRUE(AuthVerify("admin", "admin"));
-    EXPECT_TRUE(AuthVerify("guest", ""));
+    // The adopted store keeps boot 1's admin record; nothing new is offered.
+    EXPECT_TRUE(AuthVerify("admin", admin_pw_boot1.c_str()));
+    EXPECT_FALSE(AuthVerify("guest", ""));
+    {
+        char none[32] = {};
+        EXPECT_FALSE(AuthFirstBootAdminPassword(none, sizeof(none)));
+    }
 
     // 5. Wrong seal key -> AuthLoadPersisted() fails closed without touching live state.
     store.key = "wrong-seal-key";
@@ -565,8 +582,10 @@ void TestPersistRoundTripAcrossReboot()
     AuthInit();
     EXPECT_EQ(AuthAccountCount(), 2u);
     EXPECT_FALSE(AuthAccountByName("carol", &v));
-    EXPECT_TRUE(AuthVerify("admin", "admin"));
-    EXPECT_TRUE(AuthVerify("guest", ""));
+    const std::string admin_pw_fresh = AdminOtp();
+    EXPECT_TRUE(admin_pw_fresh != admin_pw_boot1);
+    EXPECT_TRUE(AuthVerify("admin", admin_pw_fresh.c_str()));
+    EXPECT_FALSE(AuthVerify("guest", ""));
 
     // 7. Deletion persists across simulated reboot.
     store.blob = saved_blob;
@@ -775,6 +794,82 @@ void TestWriteFailurePropagationAndConcurrentSaveSerialization()
     AuthClearPersistedForTest();
 }
 
+// Deep-pass A-S3 (lane w2g): no well-known default credential. AuthInit used
+// to seed admin/"admin" and a passwordless guest, and both login screens
+// printed them.
+void TestNoWellKnownDefaultCredential()
+{
+    using namespace duetos::core;
+
+    g_crypto_serial.clear();
+    ResetCleanAuth();
+    EXPECT_FALSE(AuthVerify("admin", "admin"));
+    EXPECT_FALSE(AuthLogin("admin", "admin"));
+    EXPECT_FALSE(AuthIsAuthenticated());
+    EXPECT_FALSE(AuthVerify("guest", ""));
+    EXPECT_FALSE(AuthLogin("guest", ""));
+    EXPECT_FALSE(AuthIsAuthenticated());
+    (void)AuthUnlockUser("admin");
+    (void)AuthUnlockUser("guest");
+
+    AccountView v{};
+    EXPECT_TRUE(AuthAccountByName("guest", &v));
+    EXPECT_TRUE(v.has_password); // disabled, not passwordless
+    EXPECT_EQ(v.role, AuthRole::Guest);
+
+    // The one-time password: 16 symbols from the 32-symbol alphabet, written
+    // to the local console (COM1 shim here).
+    const std::string otp = AdminOtp();
+    EXPECT_EQ(otp.size(), size_t{16});
+    for (char c : otp)
+        EXPECT_TRUE((c >= 'a' && c <= 'z' && c != 'l') || (c >= '2' && c <= '9' && c != '8'));
+    EXPECT_NE(g_crypto_serial.find(std::string("first-boot admin one-time password: ") + otp), std::string::npos);
+
+    // Ending the boot self-test window is a no-op without boot self-tests.
+    AuthEndBootSelfTestWindow();
+    EXPECT_FALSE(AuthVerify("admin", "admin"));
+    (void)AuthUnlockUser("admin");
+    EXPECT_TRUE(otp == AdminOtp());
+
+    // First admin login works and retires the on-screen hint.
+    EXPECT_TRUE(AuthLogin("admin", otp.c_str()));
+    EXPECT_TRUE(AuthIsAdmin());
+    {
+        char buf[32] = {'x'};
+        EXPECT_FALSE(AuthFirstBootAdminPassword(buf, sizeof(buf)));
+        EXPECT_EQ(buf[0], '\0');
+    }
+    AuthLogout();
+
+    // Every boot draws a fresh password; a password change retires the hint.
+    ResetCleanAuth();
+    const std::string otp2 = AdminOtp();
+    EXPECT_TRUE(otp2 != otp);
+    EXPECT_FALSE(AuthVerify("admin", otp.c_str()));
+    (void)AuthUnlockUser("admin");
+    EXPECT_TRUE(AuthChangePassword("admin", otp2.c_str(), "w2g-new-admin-pw"));
+    {
+        char buf[32] = {};
+        EXPECT_FALSE(AuthFirstBootAdminPassword(buf, sizeof(buf)));
+    }
+
+    // A restored store whose admin still holds the self-test credential is
+    // rotated on adoption (outside a boot self-test window).
+    MockAuthStore store{};
+    AuthPersistenceBackend backend{&MockAuthRead, &MockAuthWrite, &MockAuthSealKey, &store};
+    AuthSetPersistenceBackend(&backend);
+    AuthInit();
+    const std::string otp3 = AdminOtp();
+    EXPECT_TRUE(AuthChangePassword("admin", otp3.c_str(), kAuthBootSelfTestPassword));
+    AuthInit(); // adopts the store above
+    EXPECT_FALSE(AuthVerify("admin", kAuthBootSelfTestPassword));
+    (void)AuthUnlockUser("admin");
+    const std::string otp4 = AdminOtp();
+    EXPECT_TRUE(AuthVerify("admin", otp4.c_str()));
+    AuthSetPersistenceBackend(nullptr);
+    AuthClearPersistedForTest();
+}
+
 void TestSelfTestsAndLockContract()
 {
     using namespace duetos::core;
@@ -787,6 +882,9 @@ void TestSelfTestsAndLockContract()
     EXPECT_EQ(g_crypto_serial.find("[auth-persist-selftest] FAIL"), std::string::npos);
 
     // Existing auth self-tests must continue passing cleanly after persistence wiring.
+    // The persist self-test ends on a restored store, whose admin password the
+    // self-tests cannot know outside a boot self-test window: reseed first.
+    ResetCleanAuth();
     AuthSelfTest();
     AuthSnapshotSelfTest();
     AuthLazyMigrationSelfTest();
@@ -805,6 +903,7 @@ int main()
     TestAccountLimitsAndBadInputBounds();
     TestLazyMigrationDoesNotRevertConcurrentPasswordRotation();
     TestWriteFailurePropagationAndConcurrentSaveSerialization();
+    TestNoWellKnownDefaultCredential();
     TestSelfTestsAndLockContract();
     return ::duetos_host_test::finish_main("tests/host/test_auth_persist_wave22.cpp");
 }

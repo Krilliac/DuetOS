@@ -126,6 +126,17 @@ void ConsoleWriteln(const char*) {}
 void ConsoleWriteChar(char) {}
 } // namespace duetos::drivers::video
 
+// Auth model (lane w2g): Task Manager's End task needs an admin session,
+// the same rule as the shell's RequireAdmin-gated `kill`.
+namespace duetos::core
+{
+bool g_auth_is_admin = true;
+bool AuthIsAdmin()
+{
+    return g_auth_is_admin;
+}
+} // namespace duetos::core
+
 namespace duetos::apps::taskman
 {
 duetos::u64 g_kill_target_pid = 0;
@@ -399,6 +410,33 @@ void TestTaskmanKillsSelectedProcess()
     EXPECT_EQ(duetos::apps::taskman::g_kill_target_pid, 0ull);
 }
 
+// Lane w2g (E-S5 authority half): a non-admin session confirming the
+// dialog must not end anything; an admin session still can.
+void TestTaskmanKillNeedsAdmin()
+{
+    using duetos::drivers::video::DialogResult;
+    sched::ResetModel();
+    sched::g_tasks.push_back({107, 7, false});
+    sched::g_tasks.push_back({1, 0, false});
+    duetos::drivers::video::g_last_notify = nullptr;
+
+    core::g_auth_is_admin = false;
+    duetos::apps::taskman::g_kill_target_pid = 7;
+    duetos::apps::taskman::OnKillConfirm(DialogResult::Ok, nullptr, nullptr);
+    EXPECT_FALSE(sched::Killed(107));
+    EXPECT_EQ(sched::g_tid_kill_calls + sched::g_pid_kill_calls, 0u);
+    EXPECT_EQ(duetos::apps::taskman::g_kill_target_pid, 0ull);
+    EXPECT_TRUE(duetos::drivers::video::g_last_notify != nullptr &&
+                std::strcmp(duetos::drivers::video::g_last_notify, "taskman: ending a process requires admin") == 0);
+
+    core::g_auth_is_admin = true;
+    duetos::apps::taskman::g_kill_target_pid = 7;
+    duetos::apps::taskman::OnKillConfirm(DialogResult::Ok, nullptr, nullptr);
+    EXPECT_TRUE(sched::Killed(107));
+    EXPECT_FALSE(sched::Killed(1));
+    EXPECT_EQ(sched::g_pid_kill_calls, 1u);
+}
+
 // E-S5b + E-S3: live-update.
 void TestLiveUpdate()
 {
@@ -499,6 +537,7 @@ void TestLiveUpdate()
 int main()
 {
     TestTaskmanKillsSelectedProcess();
+    TestTaskmanKillNeedsAdmin();
     TestLiveUpdate();
     return duetos_host_test::finish_main("w2b_kill_and_live_update");
 }

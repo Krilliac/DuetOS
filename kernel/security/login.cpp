@@ -109,6 +109,19 @@ void ClearField(char* buf, u32* len)
     *len = 0;
 }
 
+// Scrub a stack buffer that held the first-boot one-time password.
+void ScrubText(char* buf, u32 cap)
+{
+    volatile char* p = buf;
+    for (u32 i = 0; i < cap; ++i)
+    {
+        p[i] = '\0';
+    }
+}
+
+// Room for the 16-char one-time password plus NUL (see auth.cpp).
+constexpr u32 kFirstBootPwBuf = 24;
+
 bool LockedSameUser(const char* submitted)
 {
     if (!g_login.locked)
@@ -172,8 +185,16 @@ void TtyPrintBanner()
     ConsoleWriteln("================================");
     ConsoleWriteln("  DUETOS LOGIN");
     ConsoleWriteln("================================");
-    ConsoleWriteln("  DEFAULTS: admin / admin");
-    ConsoleWriteln("            guest / (empty)");
+    // No default credentials (A-S3). On first boot the local screen shows
+    // the admin one-time password until it is used or changed.
+    char otp[kFirstBootPwBuf];
+    if (AuthFirstBootAdminPassword(otp, sizeof(otp)))
+    {
+        ConsoleWrite("  FIRST BOOT: admin / ");
+        ConsoleWriteln(otp);
+        ConsoleWriteln("  (ONE-TIME; CHANGE IT WITH PASSWD)");
+    }
+    ScrubText(otp, sizeof(otp));
     ConsoleWriteln("");
     ConsoleWrite("USERNAME: ");
 }
@@ -566,8 +587,25 @@ void GuiRepaint()
     // rather than a username candidate. Revisit when RBAC v1 persistence
     // lands and we have a real role-per-user lookup.
     // Pass C: hint → Caption role (subdued informational).
-    ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, "default: admin / admin", kHintInk,
-                   ThemeCurrent().taskbar_bg);
+    // No default credentials (A-S3): on first boot, show the admin one-time
+    // password on the local screen until it is used or changed.
+    {
+        char otp[kFirstBootPwBuf];
+        char hint[48];
+        if (AuthFirstBootAdminPassword(otp, sizeof(otp)))
+        {
+            const char* prefix = "first boot: admin / ";
+            u32 o = 0;
+            for (u32 i = 0; prefix[i] != '\0' && o + 1 < sizeof(hint); ++i)
+                hint[o++] = prefix[i];
+            for (u32 i = 0; otp[i] != '\0' && o + 1 < sizeof(hint); ++i)
+                hint[o++] = otp[i];
+            hint[o] = '\0';
+            ChromeTextDraw(ChromeTextRole::Caption, name_x, role_y, hint, kHintInk, ThemeCurrent().taskbar_bg);
+        }
+        ScrubText(otp, sizeof(otp));
+        ScrubText(hint, sizeof(hint));
+    }
 
     // 5. Password field — single-line accent-stroked rect with masked echo.
     //    Pass B Task 15.
@@ -770,6 +808,9 @@ bool GuiFeedKey(u16 code)
 
 void LoginStart(LoginMode mode)
 {
+    // The login gate is the first point where a person can type a
+    // credential: the boot self-test credential must be gone by now.
+    AuthEndBootSelfTestWindow();
     g_login.active = true;
     g_login.mode = mode;
     g_login.focus = Field::Username;
@@ -1070,6 +1111,11 @@ void IdleLockTaskStart()
         return;
     }
     g_idle_task_started = true;
+    // Runs on every boot, including autologin=1 boots that never open the
+    // login gate (kernel_main starts it right after the kbd-reader and
+    // before the serial pump): close the boot self-test credential window
+    // here too.
+    AuthEndBootSelfTestWindow();
     // Stamp once so the first idle window starts now rather than
     // counting from 0. The task itself wakes once a second; the
     // watch is cheap enough to coexist with other 1Hz consumers.

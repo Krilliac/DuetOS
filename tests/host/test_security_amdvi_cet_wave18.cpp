@@ -648,12 +648,20 @@ void TestPeAndElfMitigationExtractionAndBounds()
     EXPECT_TRUE(info64.has_cet_compat);
     EXPECT_TRUE(info64.has_forward_cfi);
     EXPECT_FALSE(info64.has_wx_section);
-    EXPECT_TRUE(info64.has_authenticode_dir);
+    EXPECT_TRUE(info64.has_cert_table);
+    EXPECT_FALSE(info64.authenticode_verified);
 
-    const MitigationEvalResult ok_res = EvaluatePeMitigations(info64, ImageMitigationPolicy::Strict());
+    // Every Strict requirement except signature is met. block_unsigned
+    // fails closed (A-S9): a certificate table is not a signature.
+    ImageMitigationPolicy strict_no_sig = ImageMitigationPolicy::Strict();
+    strict_no_sig.block_unsigned = false;
+    const MitigationEvalResult ok_res = EvaluatePeMitigations(info64, strict_no_sig);
     EXPECT_TRUE(ok_res.compliant);
     EXPECT_EQ(ok_res.violation_mask, kViolationNone);
     EXPECT_EQ(ok_res.violation_count, 0u);
+    const MitigationEvalResult strict_res = EvaluatePeMitigations(info64, ImageMitigationPolicy::Strict());
+    EXPECT_FALSE(strict_res.compliant);
+    EXPECT_EQ(strict_res.violation_mask, kViolationUnsigned);
 
     // 2. PE32 with RVA-only Debug Directory resolution.
     const auto pe32 = BuildSyntheticPe(
@@ -666,7 +674,7 @@ void TestPeAndElfMitigationExtractionAndBounds()
     EXPECT_TRUE(info32.valid);
     EXPECT_FALSE(info32.is_pe32_plus);
     EXPECT_TRUE(info32.has_dynamic_base && info32.has_nx_compat && info32.has_guard_cf && info32.has_cet_compat);
-    EXPECT_FALSE(info32.has_high_entropy_va || info32.has_forward_cfi || info32.has_authenticode_dir);
+    EXPECT_FALSE(info32.has_high_entropy_va || info32.has_forward_cfi || info32.has_cert_table);
 
     // Verify each of the 8 policy flags triggers its exact violation bit on a weak PE.
     const auto pe_weak = BuildSyntheticPe(/*is_pe64=*/true, 0u, 0u, /*wx_section=*/true, /*signed_dir=*/false);
@@ -719,7 +727,7 @@ void TestPeAndElfMitigationExtractionAndBounds()
         WriteLe32(hostile, 0x200u + 24u, 0xFFFFFFFEu); // OOB debug PointerToRawData
         const PeMitigationInfo h_info = ExtractPeMitigationInfo(hostile.data(), hostile.size());
         EXPECT_TRUE(h_info.valid);
-        EXPECT_FALSE(h_info.has_authenticode_dir);
+        EXPECT_FALSE(h_info.has_cert_table);
         EXPECT_FALSE(h_info.has_cet_compat);
     }
 

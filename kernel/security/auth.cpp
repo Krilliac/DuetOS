@@ -7,6 +7,9 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "drivers/video/console.h"
+#endif
 #include "sync/adaptive_mutex.h"
 #else
 #include <mutex>
@@ -19,6 +22,8 @@
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
+#include "util/build_config.h"
+#include "util/random.h"
 #include "util/string.h"
 
 namespace duetos::core
@@ -294,6 +299,146 @@ Account* FindAccountLocked(const char* username)
     return nullptr;
 }
 
+// ---------------------------------------------------------------
+// First-boot admin provisioning (deep-pass A-S3).
+//
+// There is no well-known default credential. `admin` is seeded with a
+// random one-time password written to the local console and shown on
+// the local login screen; `guest` is seeded disabled (random password
+// nobody is told). Boot self-test builds seed `admin` with
+// kAuthBootSelfTestPassword for the in-kernel self-tests and rotate it
+// to a one-time password when AuthEndBootSelfTestWindow runs.
+//
+// g_first_boot_pw / g_first_boot_pw_active / g_first_boot_admin_gen and
+// g_selftest_window_* are guarded by g_auth_lock.
+// ---------------------------------------------------------------
+constexpr u32 kFirstBootPasswordChars = 16;
+// 32 symbols (5 bits each, no 'l'/'1'/'0'/'8' look-alikes): 16 chars = 80 bits.
+constexpr char kFirstBootAlphabet[] = "abcdefghijkmnopqrstuvwxyz2345679";
+static_assert(sizeof(kFirstBootAlphabet) - 1u == 32u, "alphabet must be 32 symbols (5-bit mask)");
+constexpr u32 kDisabledPasswordChars = 48;
+static_assert(kDisabledPasswordChars < kAuthPasswordMax, "disabled password must fit the password cap");
+
+constinit char g_first_boot_pw[kFirstBootPasswordChars + 1] = {};
+constinit bool g_first_boot_pw_active = false;
+constinit u32 g_first_boot_admin_gen = 0u;
+constinit bool g_selftest_window_open = false;
+constinit bool g_selftest_window_closed = false;
+
+// Fill `out[0..n)` with random alphabet symbols and NUL-terminate at out[n].
+void RandomPasswordInto(char* out, u32 n)
+{
+    u8 raw[kDisabledPasswordChars];
+    if (n > kDisabledPasswordChars)
+    {
+        n = kDisabledPasswordChars;
+    }
+    duetos::core::RandomFillBytes(raw, n);
+    for (u32 i = 0; i < n; ++i)
+    {
+        out[i] = kFirstBootAlphabet[raw[i] & 31u];
+    }
+    out[n] = '\0';
+    SecureZero(raw, sizeof(raw));
+}
+
+// Write the one-time password to the local console: COM1 and the
+// framebuffer console. Deliberately NOT klog (klog is persisted and
+// replayed into crash dumps). Must be called OUTSIDE g_auth_lock.
+void AnnounceFirstBootPassword(const char* pw)
+{
+    duetos::arch::SerialWrite("[auth] first-boot admin one-time password: ");
+    duetos::arch::SerialWrite(pw);
+    duetos::arch::SerialWrite("\n[auth] log in as admin with it, then change it: passwd admin <old> <new>\n");
+#if !defined(DUETOS_HOST_TEST)
+    duetos::drivers::video::ConsoleWrite("FIRST-BOOT ADMIN ONE-TIME PASSWORD: ");
+    duetos::drivers::video::ConsoleWriteln(pw);
+#endif
+}
+
+// If `admin` still holds the boot self-test credential, replace it with
+// a fresh one-time password. Runs two KDFs, so OUTSIDE g_auth_lock. The
+// replacement installs only if the admin record did not change while
+// the KDFs ran (password_gen unchanged).
+void RotateAdminIfSelfTestCredential()
+{
+    Account snap{};
+    bool found = false;
+    duetos::security::PasswordHashRecordV2 decoy_copy{};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        decoy_copy = g_decoy_record;
+        const Account* a = FindAccountLocked("admin");
+        if (a != nullptr && a->has_password)
+        {
+            snap = *a;
+            found = true;
+        }
+    }
+    if (!found)
+    {
+        return;
+    }
+    const bool well_known = VerifyPasswordOnAccount(&snap, kAuthBootSelfTestPassword, decoy_copy);
+    const u32 snap_gen = snap.password_gen;
+    SecureZero(&snap, sizeof(Account));
+    if (!well_known)
+    {
+        return;
+    }
+
+    char pw[kFirstBootPasswordChars + 1];
+    RandomPasswordInto(pw, kFirstBootPasswordChars);
+    Account fresh{};
+    SetAccountPassword(&fresh, pw);
+    bool installed = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        Account* a = FindAccountLocked("admin");
+        if (a != nullptr && a->password_gen == snap_gen && fresh.has_password)
+        {
+            a->record = fresh.record;
+            a->has_password = true;
+            a->password_gen = NextPasswordGenLocked();
+            for (u32 i = 0; i <= kFirstBootPasswordChars; ++i)
+            {
+                g_first_boot_pw[i] = pw[i];
+            }
+            g_first_boot_pw_active = true;
+            g_first_boot_admin_gen = a->password_gen;
+            installed = true;
+        }
+    }
+    SecureZero(&fresh, sizeof(Account));
+    if (installed)
+    {
+        (void)AuthSavePersisted();
+        AnnounceFirstBootPassword(pw);
+    }
+    SecureZero(pw, sizeof(pw));
+}
+
+// The admin password the in-kernel self-tests may use right now: the
+// boot self-test credential while its window is open, otherwise the
+// still-unused first-boot one-time password (hosted tests run without a
+// window). Returns false when neither is known.
+bool SelfTestAdminPassword(char* out, u32 cap)
+{
+    if (out == nullptr || cap <= kFirstBootPasswordChars)
+    {
+        return false;
+    }
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_selftest_window_open)
+        {
+            StrCopy(out, kAuthBootSelfTestPassword, cap);
+            return true;
+        }
+    }
+    return AuthFirstBootAdminPassword(out, cap);
+}
+
 Account* AllocAccountLocked()
 {
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
@@ -517,21 +662,43 @@ void AuthInit()
     // the cheaper emulator count under any VMM.
     const u32 decoy_iters = duetos::security::PasswordDefaultIterations();
 
+    // Boot self-test builds seed the self-test credential until the window
+    // closes; everything else gets a random one-time password (A-S3).
+    bool selftest_window = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        selftest_window = kBootSelfTests && !g_selftest_window_closed;
+    }
+    char admin_pw[kFirstBootPasswordChars + 1];
+    if (selftest_window)
+    {
+        StrCopy(admin_pw, kAuthBootSelfTestPassword, sizeof(admin_pw));
+    }
+    else
+    {
+        RandomPasswordInto(admin_pw, kFirstBootPasswordChars);
+    }
+    // Guest is disabled: a random password that is never stored anywhere
+    // else or shown to anyone.
+    char guest_pw[kDisabledPasswordChars + 1];
+    RandomPasswordInto(guest_pw, kDisabledPasswordChars);
+
     // Prepare the built-in admin/guest seeds OUTSIDE g_auth_lock because
     // PasswordHashCreateV2 allocates Argon2id scratch via KMalloc.
     Account default_admin{};
     default_admin.in_use = true;
     default_admin.role = AuthRole::Admin;
-    SetAccountPassword(&default_admin, "admin");
+    SetAccountPassword(&default_admin, admin_pw);
     StrCopy(default_admin.name, "admin", kAuthNameMax);
     default_admin.created_ns = NowNs();
 
     Account default_guest{};
     default_guest.in_use = true;
     default_guest.role = AuthRole::Guest;
-    SetAccountPassword(&default_guest, "");
+    SetAccountPassword(&default_guest, guest_pw);
     StrCopy(default_guest.name, "guest", kAuthNameMax);
     default_guest.created_ns = NowNs();
+    SecureZero(guest_pw, sizeof(guest_pw));
 
     // Seed default admin/guest FIRST so the live table always starts from a
     // clean fail-closed baseline before probing persisted sealed storage.
@@ -549,6 +716,22 @@ void AuthInit()
         g_accounts[1].password_gen = NextPasswordGenLocked();
         g_initialized = true;
         g_persist_suspended = true;
+        SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+        g_first_boot_pw_active = false;
+        g_first_boot_admin_gen = 0u;
+        if (selftest_window)
+        {
+            g_selftest_window_open = true;
+        }
+        else
+        {
+            for (u32 i = 0; i <= kFirstBootPasswordChars; ++i)
+            {
+                g_first_boot_pw[i] = admin_pw[i];
+            }
+            g_first_boot_pw_active = true;
+            g_first_boot_admin_gen = g_accounts[0].password_gen;
+        }
     }
     SecureZero(&default_admin, sizeof(Account));
     SecureZero(&default_guest, sizeof(Account));
@@ -563,12 +746,84 @@ void AuthInit()
     }
     if (restored)
     {
+        // The adopted store has its own admin record: the seeded one-time
+        // password is gone, so stop offering it.
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+            g_first_boot_pw_active = false;
+            g_first_boot_admin_gen = 0u;
+        }
+        SecureZero(admin_pw, sizeof(admin_pw));
         KLOG_INFO("auth", "restored persisted sealed account snapshot");
+        // A store sealed inside a boot self-test window (or by an older
+        // build) may still carry the self-test credential. Outside the
+        // window, never let it survive.
+        if (!selftest_window)
+        {
+            RotateAdminIfSelfTestCredential();
+        }
         return;
     }
 
     (void)AuthSavePersisted();
-    KLOG_INFO("auth", "seeded default accounts (admin, guest) — V2 records, Argon2id default");
+    if (selftest_window)
+    {
+        KLOG_INFO("auth", "seeded accounts: admin holds the boot self-test credential until the window closes");
+    }
+    else
+    {
+        AnnounceFirstBootPassword(admin_pw);
+        KLOG_INFO("auth", "seeded accounts: admin one-time password on the local console, guest disabled");
+    }
+    SecureZero(admin_pw, sizeof(admin_pw));
+}
+
+void AuthEndBootSelfTestWindow()
+{
+    bool rotate = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_selftest_window_closed)
+        {
+            return;
+        }
+        g_selftest_window_closed = true;
+        rotate = g_selftest_window_open;
+        g_selftest_window_open = false;
+    }
+    if (rotate)
+    {
+        RotateAdminIfSelfTestCredential();
+        KLOG_INFO("auth", "boot self-test credential window closed");
+    }
+}
+
+bool AuthFirstBootAdminPassword(char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0u)
+    {
+        return false;
+    }
+    out[0] = '\0';
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    if (!g_first_boot_pw_active || cap <= kFirstBootPasswordChars)
+    {
+        return false;
+    }
+    const Account* a = FindAccountLocked("admin");
+    if (a == nullptr || a->password_gen != g_first_boot_admin_gen)
+    {
+        // Admin changed the password (or the account was replaced).
+        SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+        g_first_boot_pw_active = false;
+        return false;
+    }
+    for (u32 i = 0; i <= kFirstBootPasswordChars; ++i)
+    {
+        out[i] = g_first_boot_pw[i];
+    }
+    return true;
 }
 
 bool AuthIsAuthenticated()
@@ -772,6 +1027,12 @@ bool AuthLogin(const char* username, const char* password)
             g_session.role = a->role;
             StrCopy(g_session.name, a->name, kAuthNameMax);
             ok = true;
+            // The one-time password has been used: stop showing it.
+            if (g_first_boot_pw_active && StrEqual(a->name, "admin"))
+            {
+                SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+                g_first_boot_pw_active = false;
+            }
         }
     }
     if (!ok)
@@ -1775,6 +2036,12 @@ void AuthClearPersistedForTest()
 
 void AuthPersistSelfTest()
 {
+    char admin_pw[kFirstBootPasswordChars + 8];
+    if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)))
+    {
+        EmitAuthPersistFail("admin-credential-unknown");
+        return;
+    }
     auto cleanup_default = []()
     {
         AuthSetPersistenceBackend(nullptr);
@@ -1835,7 +2102,7 @@ void AuthPersistSelfTest()
         EmitAuthPersistFail("rotated-pw-rejected");
         return;
     }
-    if (!AuthVerify("admin", "admin"))
+    if (!AuthVerify("admin", admin_pw))
     {
         cleanup_default();
         EmitAuthPersistFail("admin-reload-verify");
@@ -1892,7 +2159,8 @@ void AuthPersistSelfTest()
 
     // Simulated reboot against tampered blob MUST fail closed to clean defaults.
     AuthInit();
-    if (AuthAccountByName("w22cust", &v) || AuthAccountCount() != 2u || !AuthVerify("admin", "admin"))
+    if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)) || AuthAccountByName("w22cust", &v) ||
+        AuthAccountCount() != 2u || !AuthVerify("admin", admin_pw))
     {
         cleanup_default();
         EmitAuthPersistFail("tamper-reboot-fallback");
@@ -1909,6 +2177,7 @@ void AuthPersistSelfTest()
         return;
     }
 
+    SecureZero(admin_pw, sizeof(admin_pw));
     EmitAuthPersistPass("seal-reload-tamper-failclosed");
 }
 
@@ -1919,6 +2188,8 @@ void AuthSnapshotSelfTest()
     // mutation.
     KASSERT(AuthAddUser("snapseed", "snapseed-pw", AuthRole::User), "auth/snapshot",
             "self-test: failed to seed snapseed");
+    char admin_pw[kFirstBootPasswordChars + 8];
+    KASSERT(SelfTestAdminPassword(admin_pw, sizeof(admin_pw)), "auth/snapshot", "self-test: admin credential unknown");
 
     // Export.
     AuthSnapshotParams params{};
@@ -1950,7 +2221,8 @@ void AuthSnapshotSelfTest()
             "self-test: postsnap survived import (mutation not reverted)");
     KASSERT(AuthVerify("snapseed", "snapseed-pw"), "auth/snapshot",
             "self-test: snapseed Argon2id record didn't round-trip through snapshot");
-    KASSERT(AuthVerify("admin", "admin"), "auth/snapshot", "self-test: admin defaults didn't round-trip");
+    KASSERT(AuthVerify("admin", admin_pw), "auth/snapshot", "self-test: admin record didn't round-trip");
+    SecureZero(admin_pw, sizeof(admin_pw));
 
     // Wrong password rejects.
     KASSERT(!AuthImportSnapshot("wrong-password", envelope, written), "auth/snapshot",
@@ -2069,10 +2341,14 @@ void AuthLazyMigrationSelfTest()
 
 void AuthSelfTest()
 {
-    if (!AuthVerify("admin", "admin"))
+    // Boot self-tests run inside the self-test credential window
+    // (kBootSelfTests builds only); see AuthEndBootSelfTestWindow.
+    char admin_pw[kFirstBootPasswordChars + 8];
+    if (!SelfTestAdminPassword(admin_pw, sizeof(admin_pw)) || !AuthVerify("admin", admin_pw))
     {
-        Panic("auth", "self-test: seeded admin/admin rejected");
+        Panic("auth", "self-test: current admin credential rejected");
     }
+    SecureZero(admin_pw, sizeof(admin_pw));
     if (AuthVerify("admin", "wrong"))
     {
         Panic("auth", "self-test: wrong password for admin accepted");
@@ -2081,23 +2357,22 @@ void AuthSelfTest()
     {
         Panic("auth", "self-test: unknown account accepted");
     }
-    if (!AuthVerify("guest", ""))
+    // Guest is seeded disabled (A-S3): no empty-password login.
+    if (AuthVerify("guest", ""))
     {
-        Panic("auth", "self-test: empty password for guest rejected");
-    }
-    if (AuthVerify("guest", "x"))
-    {
-        Panic("auth", "self-test: non-empty password accepted for empty-password guest");
+        Panic("auth", "self-test: passwordless guest login accepted");
     }
     AccountView v{};
     if (!AuthAccountByName("admin", &v) || !v.has_password)
     {
         Panic("auth", "self-test: admin account view missing has_password");
     }
-    if (!AuthAccountByName("guest", &v) || v.has_password)
+    if (!AuthAccountByName("guest", &v) || !v.has_password)
     {
-        Panic("auth", "self-test: guest account view reports has_password");
+        Panic("auth", "self-test: guest account is not disabled (no password record)");
     }
+    // The guest probe above counted one failure; keep the seed state clean.
+    (void)AuthUnlockUser("guest");
 
     // Lockout state machine: drive a probe account through the
     // threshold, confirm it locks, confirm AuthUnlockUser releases

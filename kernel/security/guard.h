@@ -23,13 +23,15 @@
  * Modes:
  *   Off        guard disabled; Gate() always returns Allow.
  *   Advisory   scan every image, log findings, always allow.
- *              DEFAULT at boot.
+ *              Operator choice only: `guard=advisory` on the kernel
+ *              cmdline, shell `guard advisory`, or the Lab profile.
  *   Enforce    scan every image, prompt on Warn/Deny, default-deny
- *              on timeout or closed prompt channel.
+ *              on timeout or closed prompt channel. DEFAULT at boot.
  *
- * Advisory is the default so a new heuristic that over-flags
- * cannot brick the boot path — operators flip to Enforce via the
- * `guard enforce` shell command once the boot-log is clean.
+ * Enforce is the boot default (deep-pass A-S8): under the old
+ * Advisory default a Deny verdict was logged and the image loaded
+ * anyway. A Warn on bytes compiled into the kernel's read-only image
+ * is allowed without a prompt; see security/guard_boot_policy.h.
  *
  * Context: kernel. Gate() may block for user input (serial prompt
  * today, GUI modal in the next slice). Do NOT call from IRQ /
@@ -109,9 +111,9 @@ Report Inspect(const ImageDescriptor& desc);
 /// on Warn/Deny) prompts the user. Returns true to let the caller
 /// proceed, false to block.
 ///
-/// In Advisory mode, always returns true even on Deny — findings
-/// are logged at Warn level so operators can see what the guard
-/// would have done.
+/// In Advisory mode (an explicit operator choice), always returns
+/// true even on Deny — findings are logged so operators can see
+/// what the guard would have done.
 bool Gate(const ImageDescriptor& desc);
 
 /// Mode control. `SetGuardMode` logs the transition.
@@ -197,7 +199,8 @@ void GuardLoadDiskExceptions();
 
 /// Boot-time init: zero counters, seed the allow/deny tables,
 /// load the stored exception list, apply `guard-allow=` cmdline
-/// seeds, drop into Advisory mode. Safe to call twice; second call
+/// seeds, resolve the boot mode (Enforce unless the cmdline carries
+/// `guard=advisory`). Safe to call twice; second call
 /// is a no-op with a Warn log.
 void GuardInit();
 

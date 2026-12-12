@@ -447,10 +447,11 @@ void IntelGscFwLog(const IntelGscFwParsed& parsed)
         const bool allowed = ::duetos::security::Gate(desc);
         if (!allowed)
         {
-            KLOG_WARN("drivers/gpu/intel-gsc-fw",
-                      "Image-Guard denied GSC manufacturing firmware in Enforce mode — driver halted");
-            KASSERT(false, "drivers/gpu/intel-gsc-fw",
-                    "GSC manufacturing partition rejected by Image-Guard in Enforce mode");
+            // A guard deny is a refused firmware load, not a kernel bug:
+            // nothing here loads the image, so log and carry on. (This
+            // used to KASSERT, which panicked debug boots once the guard
+            // booted in Enforce; deep-pass A-S8.)
+            KLOG_WARN("drivers/gpu/intel-gsc-fw", "Image-Guard denied GSC manufacturing firmware — image not used");
         }
     }
 }
@@ -700,9 +701,9 @@ void IntelGscFwSelfTest()
         KASSERT((p.manufacturing_flags & 0x1u) != 0u, "drivers/gpu/intel-gsc-fw",
                 "selftest mfg-detect bit 0 should be set");
 
-        const ::duetos::security::Mode prior = ::duetos::security::GuardMode();
-        KASSERT(prior == ::duetos::security::Mode::Advisory, "drivers/gpu/intel-gsc-fw",
-                "selftest expects Advisory guard mode (boot default)");
+        // Safe in every guard mode: a deny on the manufacturing-partition
+        // path is logged, never fatal. (The old precondition here asserted
+        // the guard booted in Advisory, the default deep-pass A-S8 removed.)
         IntelGscFwLog(p);
     }
 
