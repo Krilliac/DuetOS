@@ -1832,14 +1832,13 @@ struct Process
     };
     Process* linux_parent;
     u64 linux_parent_pid;
-    // Linux group exit status, write-once: the first group termination
-    // (exit_group, a fatal signal, or the final reap's fallback) publishes it
-    // through ProcessLinuxPublishGroupExit, which owns the latch below.
-    u32 linux_exit_code;
-    bool linux_was_signaled;
-    u8 linux_exit_signal;
-    u8 linux_group_exit_latch; // 0 = open; set once by the CAS winner
-    u8 _linux_exit_pad[1];
+    // Linux group exit status, write-once, as ONE atomic word so a reader
+    // never sees "published" without the status: bit 31 published, bit 30
+    // killed by a signal, bits 8..14 the signal, bits 0..7 the exit code.
+    // The first group termination (exit_group, a fatal signal, or the final
+    // reap's fallback) sets it with a single CAS
+    // (ProcessLinuxPublishGroupExit); read it via ProcessLinuxGroupExitStatus.
+    u32 linux_group_exit;
     // Most recent thread-only exit(2) status: the group status at the final
     // reap when no group termination published one.
     u32 linux_thread_exit_code;
@@ -2647,11 +2646,28 @@ u64 ProcessLinuxRlimitSigpendingEffective(const Process* process);
 i64 ProcessLinuxSignalSend(Process* target, const LinuxSigInfo& info, u64 target_tid, bool override_rlimit,
                            bool* queued_out = nullptr);
 
-/// Publish the Linux group exit status (linux_exit_code / linux_was_signaled /
-/// linux_exit_signal) exactly once. The first caller wins atomically; later
-/// calls (a racing exit_group, fatal signal or thread exit) change nothing.
-/// Returns true for the winner. Any context; lock-free.
+/// Publish the Linux group exit status exactly once: one CAS installs the
+/// published bit together with the status, so no reader can observe one
+/// without the other. Later calls (a racing exit_group, fatal signal or the
+/// reap fallback) change nothing. Returns true for the winner. Any context;
+/// lock-free.
 bool ProcessLinuxPublishGroupExit(Process* process, bool was_signaled, u8 exit_signal, u32 exit_code);
+
+/// Process::linux_group_exit bits (exit code in 0..7, signal in 8..14).
+inline constexpr u32 kLinuxGroupExitPublished = 1u << 31;
+inline constexpr u32 kLinuxGroupExitSignaled = 1u << 30;
+
+/// Decoded Linux group exit status (all zero while unpublished).
+struct LinuxGroupExitStatus
+{
+    bool published;
+    bool was_signaled;
+    u8 exit_signal; // 0 unless was_signaled
+    u32 exit_code;  // 0..255; 0 when was_signaled
+};
+
+/// Atomic snapshot of the status ProcessLinuxPublishGroupExit installed.
+LinuxGroupExitStatus ProcessLinuxGroupExitStatus(const Process* process);
 
 /// Record a thread-only exit(2) status. It never touches the group status;
 /// the final reap publishes it only if no group termination did.

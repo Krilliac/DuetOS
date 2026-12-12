@@ -6000,3 +6000,5 @@ function(w2r_link_fat32_reserved)
     endforeach()
 endfunction()
 cmake_language(DEFER CALL w2r_link_fat32_reserved)
+# w2k (review): group exit status is one atomic word; decoder for the test.
+host_kernel_function(w2k_linux_group_exit_status proc/process.cpp "LinuxGroupExitStatus ProcessLinuxGroupExitStatus" w2k_group_exit_status)

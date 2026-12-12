@@ -347,6 +347,24 @@ int main()
     EXPECT_TRUE(PoolHas("Zeta", 0x66666666u));
     const std::vector<u8> zeta = g_files["REGISTRY.HIV"];
 
+    // 12b. REGISTRY.HIV missing (or corrupt) and REGISTRY.TMP unreadable at
+    //      load: TMP's contents never reached the pool, so a later save must
+    //      not promote TMP and then overwrite it with the pool.
+    const std::vector<u8> zeta_frame = g_files["REGISTRY.HIV"];
+    g_files.erase("REGISTRY.HIV");
+    g_files["REGISTRY.TMP"] = zeta_frame;
+    g_short_read = {"REGISTRY.TMP"};
+    reg::detail::SidecarReset();
+    reg::RegistryHiveLoad();
+    EXPECT_FALSE(PoolHas("Zeta", 0x66666666u));
+    g_short_read.clear();
+    PlantValue(4, "Theta", 0x88888888u);
+    reg::RegistryHiveSave();
+    EXPECT_EQ(g_files.count("REGISTRY.HIV"), 0u);
+    EXPECT_TRUE(g_files["REGISTRY.TMP"] == zeta_frame);
+    g_files.erase("REGISTRY.TMP");
+    g_files["REGISTRY.HIV"] = zeta_frame;
+
     // 13. A short read of a valid REGISTRY.HIV is a read error, not
     //     corruption: no fallback to TMP, nothing deleted, saves blocked.
     g_files["REGISTRY.TMP"] = delta;

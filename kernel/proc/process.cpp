@@ -873,12 +873,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     // ProcessCreate has no parent (init-spawned).
     p->linux_parent = nullptr;
     p->linux_parent_pid = 0;
-    p->linux_exit_code = 0;
-    p->linux_was_signaled = false;
-    p->linux_exit_signal = 0;
-    p->linux_group_exit_latch = 0;
-    for (u32 i = 0; i < sizeof(p->_linux_exit_pad); ++i)
-        p->_linux_exit_pad[i] = 0;
+    __atomic_store_n(&p->linux_group_exit, 0u, __ATOMIC_RELAXED);
     p->linux_thread_exit_code = 0;
     p->linux_child_relation_count = 0;
     for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
@@ -2321,9 +2316,10 @@ Process* QueueLinuxParentExit(Process* child)
             // Every thread is gone: a group status nobody published comes
             // from the last thread-only exit(2) (0 if none).
             LinuxFinalizeGroupExit(child);
-            relation.exit.exit_code = child->linux_exit_code;
-            relation.exit.was_signaled = child->linux_was_signaled;
-            relation.exit.exit_signal = child->linux_exit_signal;
+            const LinuxGroupExitStatus status = ProcessLinuxGroupExitStatus(child);
+            relation.exit.exit_code = status.exit_code;
+            relation.exit.was_signaled = status.was_signaled;
+            relation.exit.exit_signal = status.exit_signal;
             // Linux cutime/cstime: the child's own CPU time plus the totals
             // of the children it reaped, credited to this parent at reap.
             relation.exit.utime_ticks = __atomic_load_n(&child->linux_cpu_utime_ticks, __ATOMIC_RELAXED) +
@@ -2362,15 +2358,16 @@ void RaiseLinuxSigchld(Process* parent, const Process* child)
     info.signo = kSigChld;
     info.pid = static_cast<i32>(child->pid);
     info.uid = 0;
-    if (child->linux_was_signaled)
+    const LinuxGroupExitStatus status = ProcessLinuxGroupExitStatus(child);
+    if (status.was_signaled)
     {
         info.code = kLinuxCldKilledCode;
-        info.status = static_cast<i32>(child->linux_exit_signal & 0x7F);
+        info.status = static_cast<i32>(status.exit_signal);
     }
     else
     {
         info.code = kLinuxCldExitedCode;
-        info.status = static_cast<i32>(child->linux_exit_code & 0xFF);
+        info.status = static_cast<i32>(status.exit_code);
     }
     (void)ProcessLinuxSignalSend(parent, info, 0, /*override_rlimit=*/true);
 }
@@ -3189,18 +3186,27 @@ bool ProcessLinuxPublishGroupExit(Process* process, bool was_signaled, u8 exit_s
 {
     if (process == nullptr)
         return false;
-    u8 expected = 0;
-    if (!__atomic_compare_exchange_n(&process->linux_group_exit_latch, &expected, u8{1}, false, __ATOMIC_ACQ_REL,
-                                     __ATOMIC_ACQUIRE))
-    {
-        return false;
-    }
-    // Only the latch winner writes; the final reap reads after every task
-    // (and so this writer) has passed the scheduler's exit path.
-    process->linux_was_signaled = was_signaled;
-    process->linux_exit_signal = was_signaled ? static_cast<u8>(exit_signal & 0x7F) : u8{0};
-    process->linux_exit_code = was_signaled ? 0u : (exit_code & 0xFFu);
-    return true;
+    // Status and published bit go in with one CAS: a sender preempted after
+    // winning can never leave a latched-but-unwritten status behind.
+    const u32 word =
+        kLinuxGroupExitPublished |
+        (was_signaled ? (kLinuxGroupExitSignaled | (static_cast<u32>(exit_signal & 0x7F) << 8)) : (exit_code & 0xFFu));
+    u32 expected = 0;
+    return __atomic_compare_exchange_n(&process->linux_group_exit, &expected, word, false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE);
+}
+
+LinuxGroupExitStatus ProcessLinuxGroupExitStatus(const Process* process)
+{
+    LinuxGroupExitStatus status{};
+    if (process == nullptr)
+        return status;
+    const u32 word = __atomic_load_n(&process->linux_group_exit, __ATOMIC_ACQUIRE);
+    status.published = (word & kLinuxGroupExitPublished) != 0;
+    status.was_signaled = (word & kLinuxGroupExitSignaled) != 0;
+    status.exit_signal = status.was_signaled ? static_cast<u8>((word >> 8) & 0x7Fu) : u8{0};
+    status.exit_code = status.was_signaled ? 0u : (word & 0xFFu);
+    return status;
 }
 
 void ProcessLinuxRecordThreadExit(Process* process, u32 exit_code)

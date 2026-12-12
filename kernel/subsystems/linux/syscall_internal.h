@@ -571,9 +571,10 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize);
 
 // Deliver a Linux signal to `target`. Looks up the target's
 // sigaction[sig]; for SIG_DFL with a fatal default action, kills
-// every task in target via SchedKillByProcess and stamps
-// linux_was_signaled / linux_exit_signal on the process so the
-// parent's wait4 surfaces the right wstatus. SIG_IGN drops the
+// every task in target via SchedKillByProcess and publishes the
+// signal as the process's write-once group exit status
+// (ProcessLinuxPublishGroupExit) so the parent's wait4 surfaces the
+// right wstatus. SIG_IGN drops the
 // signal. User handlers are pushed onto linux_pending_signals;
 // LinuxSignalCheckAndDeliver (signal_deliver.cpp) later builds the
 // rt_sigframe and runs the handler on the syscall return path, and

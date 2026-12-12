@@ -555,6 +555,16 @@ void RegistryHiveLoad()
     else
     {
         const HiveRead staging = ReadHiveFile(v, kHiveStagingPath, buf, &n);
+        if (staging == HiveRead::Unreadable)
+        {
+            // REGISTRY.TMP may be the only verified copy and its contents were
+            // not applied: a later save would promote it and then overwrite
+            // it with a pool that never saw them. Same rule as an unreadable
+            // REGISTRY.HIV.
+            g_persist_blocked = true;
+            KLOG_WARN("win32/reg-hive", "REGISTRY.TMP unreadable; registry persistence disabled this boot");
+            return;
+        }
         if (staging != HiveRead::Valid)
         {
             // Keep both files: neither is verified, and deleting either could

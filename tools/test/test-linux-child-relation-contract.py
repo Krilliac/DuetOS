@@ -268,7 +268,7 @@ class LinuxChildRelationContractTests(unittest.TestCase):
         assert_ordered(
             self,
             locked,
-            "relation.exit.exit_code = child->linux_exit_code",
+            "relation.exit.exit_code = status.exit_code",
             "relation.state = Process::LinuxChildRelationState::Exited",
             "AdvanceLinuxChildEventLocked(parent)",
         )
