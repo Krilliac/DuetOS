@@ -38,6 +38,9 @@ extern "C"
     // CPL0 entries that found a user root live (NMI / #MC / #DB / a fault
     // inside an entry or exit window). Bumped by kpti_entry.S.
     DUETOS_KPTI_ENTRY_DATA constinit duetos::u64 g_kpti_paranoid_entries = 0;
+    // #NP/#SS/#GP raised by kpti_return_to_user's iretq, re-delivered as a
+    // ring-3 fault on the task's kernel stack (kpti_entry.S bad-iret path).
+    DUETOS_KPTI_ENTRY_DATA constinit duetos::u64 g_kpti_bad_iret_entries = 0;
 
     extern const char _entry_text_start[];
     extern const char _entry_text_end[];
@@ -103,6 +106,9 @@ void WriteCr4(u64 value)
     asm volatile("mov %0, %%cr4" : : "r"(value) : "memory");
 }
 
+// PCID alone is enough: every user-PCID invalidation is a CR3 load of the
+// user root without NOFLUSH (the per-CPU flush-pending slot), so INVPCID is
+// neither required nor used.
 bool CpuHasPcid()
 {
     u32 a = 1, b = 0, c = 0, d = 0;
@@ -128,21 +134,9 @@ void MapEntryRange(u64 base, u64 bytes, u64 leaf_flags)
     g_ranges[g_range_count++] = {base, bytes};
 }
 
-void UnmapEntryRange(u64 base, u64 bytes)
-{
-    for (u64 off = 0; off < bytes; off += kPage)
-    {
-        mm::kpti::TrampUnmapPage(g_tramp_pdpt, base + off, TableVirt);
-    }
-    for (u32 i = 0; i < g_range_count; ++i)
-    {
-        if (g_ranges[i].base == base)
-        {
-            g_ranges[i] = g_ranges[--g_range_count];
-            break;
-        }
-    }
-}
+// No unmap counterpart: entry-set pages are never removed (an AP that
+// fails bring-up has its area quarantined, see KptiFreeApPercpu), so no
+// user-PCID translation of the entry set can go stale.
 
 bool IsEntryVa(u64 va)
 {
@@ -310,9 +304,14 @@ void KptiFreeApPercpu(cpu::PerCpu* pcpu)
         mm::KFree(pcpu);
         return;
     }
-    const u64 area = reinterpret_cast<u64>(pcpu) - kKptiEntryAreaBytes;
-    UnmapEntryRange(area, kKptiEntryAreaBytes);
-    mm::FreeContiguousFrames(mm::VirtToPhys(reinterpret_cast<const void*>(area)), ApPercpuPages());
+    // KPTI on: deliberately leaked (left mapped and allocated). The area is
+    // in every user root; another CPU's user PCID may hold a translation
+    // for it (a speculative ring-3 access fills the TLB before the fault),
+    // and nothing flushes a CPU that stays in ring 3. Freeing the frames
+    // would hand that stale supervisor translation a reused frame for a
+    // Meltdown read. Reached only when an AP fails to come up.
+    KLOG_WARN_V("arch/kpti", "AP bring-up failed: entry area + PerCpu quarantined (leaked)",
+                reinterpret_cast<u64>(pcpu));
 }
 
 void* KptiAllocEntryPages(u64 bytes)
@@ -470,6 +469,8 @@ void KptiSelfTestOnRoot(const u64* kernel_pml4)
     SerialWriteHex(cnt_exit);
     SerialWrite(" paranoid=");
     SerialWriteHex(__atomic_load_n(&g_kpti_paranoid_entries, __ATOMIC_RELAXED));
+    SerialWrite(" bad-iret=");
+    SerialWriteHex(__atomic_load_n(&g_kpti_bad_iret_entries, __ATOMIC_RELAXED));
     SerialWrite(g_kpti_pcid != 0 ? " pcid=yes\n" : " pcid=no\n");
 }
 

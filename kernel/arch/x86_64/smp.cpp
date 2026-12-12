@@ -656,6 +656,7 @@ void TlbShootdownIpiHandler()
 void FlushLocalCr3Callback(void*)
 {
     arch::WriteCr3(arch::ReadCr3());
+    KptiNoteUserTlbFlush(); // the reload only flushed the kernel PCID
 }
 
 // Replace the shared boot identity mapping in BootPml4Virt()[0] with an
@@ -696,6 +697,7 @@ void LockDownBootLowIdentityMap()
         __atomic_store_n(&mm::BootPml4Virt()[0], pdpt_phys | mm::kPagePresent, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         arch::WriteCr3(arch::ReadCr3());
+        KptiNoteUserTlbFlush(); // the reload only flushed the kernel PCID
     }
 
     cpu::PerCpu* self = cpu::CurrentCpu();
@@ -1810,6 +1812,7 @@ void SetApTrampolineLowMapping(bool mapped)
         __atomic_store_n(&pt[kApTrampPtIdx], pte, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         arch::WriteCr3(arch::ReadCr3());
+        KptiNoteUserTlbFlush(); // the reload only flushed the kernel PCID
     }
     if (!mapped)
     {

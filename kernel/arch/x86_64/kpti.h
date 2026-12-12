@@ -109,7 +109,8 @@ bool KptiActive();
 
 /// PerCpu allocation for an AP. KPTI on: page-aligned frames with the entry
 /// area in front (zeroed). KPTI off: KMalloc exactly as before. Returns
-/// nullptr on OOM. Free with KptiFreeApPercpu.
+/// nullptr on OOM. Release with KptiFreeApPercpu (KPTI on: quarantined, not
+/// freed, since other CPUs' user PCIDs may still translate the area).
 cpu::PerCpu* KptiAllocApPercpu();
 void KptiFreeApPercpu(cpu::PerCpu* pcpu);
 

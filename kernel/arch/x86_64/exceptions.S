@@ -299,6 +299,10 @@ isr_common:
     swapgs
     mov     r15d, 1
 12:
+    /* Spectre-v1 swapgs (CVE-2019-1125): every leg of the conditional
+     * swapgs above merges here, so one fence stops a mispredicted leg from
+     * running the GS-relative loads below with the wrong GS base. */
+    lfence
 
     /* 32-bit syscall ABI remap. Trap frame layout after the 15 pushes:
      *   [rsp+0]    r15

@@ -267,10 +267,14 @@ void ConfirmedUserTlbShootdown(AddressSpace* as, u64 start, u64 end)
 }
 
 // IPI-call callback: drop every non-global translation on this CPU. User
-// pages are never global, so a CR3 reload flushes all of them.
+// pages are never global, so a CR3 reload flushes all of them in the
+// current (kernel) PCID. Under KPTI + PCID the user PCID keeps its copies
+// (e.g. writable entries for pages fork just write-protected), so mark it
+// for a flush on this CPU's next return to ring 3.
 void ReloadCr3(void* /*unused*/)
 {
     arch::WriteCr3(arch::ReadCr3());
+    arch::KptiNoteUserTlbFlush();
 }
 
 // Whole-AS variant of ConfirmedUserTlbShootdown. Used after fork has

@@ -49,6 +49,7 @@ nt_syscall_entry:
     jz      1f
     swapgs
 1:
+    lfence                      /* Spectre-v1 swapgs: both legs merge here */
     push    rax
     push    rbx
     push    rcx

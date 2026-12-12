@@ -71,10 +71,25 @@ Only this area is mapped, never the `PerCpu` itself.
 | `SYSCALL` (native, Linux) | park RSP in `gs:-48`, CR3 switch with RSP as scratch, rejoin the old path | `kpti_return_to_user` |
 | `EnterUserMode*` | n/a | `swapgs; jmp kpti_return_to_user` |
 | CPL0 interrupt with a user root live (NMI, #MC, #DB, a fault in an entry/exit window) | paranoid: CR3 bit 12 set → switch, `r14 = 1` | restore the user root (with a user-PCID flush) before `iretq` |
+| #NP/#SS/#GP raised by the exit `iretq` (bad iret) | re-delivered as a ring-3 fault: the user iret frame is moved to the task kernel stack and `isr_common` takes the ring-3 path | `kpti_return_to_user`, or the task is killed |
 
 `kpti_return_to_user` copies the iret frame to the trampoline stack, loads
 the user root, `swapgs`, `iretq`. The 34fbca44 non-canonical-RIP gate runs
 before it on every path, unchanged.
+
+**Which GS is live at a CPL0 entry** is still decided by the GS base's sign
+(`isr_common`), not by CR3 bit 12: the two disagree inside the SYSCALL entry
+(`swapgs` comes before the CR3 switch, because the switch needs `gs:-48`)
+and inside `kpti_return_to_user` (CR3 is loaded before `swapgs`). The sign
+test is sound because a user GS base can never be negative: CR4.FSGSBASE is
+never enabled, `arch_prctl(ARCH_SET_GS)` is refused, and every
+`EnterUserMode*` stub refuses a GS base at or above 2^47.
+
+**Spectre-v1 swapgs** (CVE-2019-1125): the conditional `swapgs` legs of
+`isr_common` and `nt_syscall_entry` merge before an `lfence`, and
+`kpti_return_to_user` starts with one, so a mispredicted leg cannot run
+GS-relative loads with the wrong base (KPTI on or off). The `SYSCALL`
+entries swap unconditionally and need none.
 
 ## PCID and TLB invalidation
 
@@ -84,10 +99,17 @@ on entry and exit switches. `invlpg` and a plain CR3 write reach only the
 current PCID, so `arch::KptiNoteUserTlbFlush()` marks the CPU's entry area
 at every user-VA `invlpg` (`address_space.cpp`, the shootdown IPI handler),
 at the AP bring-up CR3 reload and at every `AddressSpaceActivate`; the next
-`kpti_return_to_user` then loads the user root without NOFLUSH. Kernel-VA
-`invlpg` (`paging.cpp`) needs no mark: the user PCID only ever caches the
-user half and the never-removed entry set. Without PCID every CR3 write
-flushes, so nothing extra is needed.
+`kpti_return_to_user` then loads the user root without NOFLUSH. Every
+whole-TLB CR3 reload marks too: `ConfirmedUserTlbFlushAll`'s `ReloadCr3`
+(fork's COW write-protect, the dirty-bit clear) and `smp.cpp`'s
+`FlushLocalCr3Callback` and low-identity remaps; `tests/host/test_dp21_kpti_tlb.cpp`
+compiles those sites from the kernel sources against a PCID-tagged TLB model.
+Kernel-VA `invlpg` (`paging.cpp`, which walks only the boot PML4) needs no
+mark: the user PCID caches only the user half and the entry set, and
+entry-set pages are never unmapped (an AP that fails bring-up has its area
+quarantined, not freed). Without PCID every CR3 write flushes, so nothing
+extra is needed. PCID alone is enough: user-PCID invalidation is a CR3 load
+without NOFLUSH, so INVPCID is neither required nor used.
 
 ## Self-test
 
@@ -97,7 +119,7 @@ identical user half, empty kernel half, every trampoline leaf a supervisor
 4 KiB page inside the entry set), probes that kernel `.text` and the
 current kernel stack are absent and `.entry.text` present, checks the IDT's
 IST assignment matches the stub (exactly 2/8/18), and reports the per-CPU
-counters: `[kpti-selftest] PASS user-root-leaves=… idt=… syscall=… exc=… exit=… paranoid=… pcid=…`.
+counters: `[kpti-selftest] PASS user-root-leaves=… idt=… syscall=… exc=… exit=… paranoid=… bad-iret=… pcid=…`.
 A failure prints `[kpti-selftest] FAIL code=…` and fires `kBootSelftestFail`.
 `tools/test/profile-boot-smoke.sh` requires both lines on a
 `DUETOS_EXTRA_CMDLINE=kpti=on` row and forbids the FAIL line everywhere.
@@ -107,7 +129,19 @@ A failure prints `[kpti-selftest] FAIL code=…` and fires `kBootSelftestFail`.
 - **GAP:** no per-address-space PCID retention — every AS shares PCIDs
   0/0x800, so an AS switch flushes both. INVPCID single-address flushes are
   not used (the flush-pending mark covers it).
-- **GAP:** CET supervisor shadow stacks block KPTI (see Decision).
+- **GAP:** CET supervisor shadow stacks and KPTI exclude each other in
+  either boot order: `KptiInitBsp` stays off when SS is live, `CetEnable`
+  refuses SS when KPTI is live.
+- **What the entry set still exposes to a Meltdown reader** (the same class
+  as Linux's `cpu_entry_area`): the IDT (handler addresses, so kernel-text
+  KASLR offset), the GDT/TSS (trampoline and IST stack addresses), the IST
+  stacks, the entry-area slots (the current task's kernel-stack top in the
+  RSP0 slot, the parked user RSP, counters), `.entry.text` (stub code and
+  addresses), and the KPTI flags. No runqueue, task, lock, heap or
+  direct-map content is mapped.
+- The kernel root's user-half PML4 entries are not NX-hardened (Linux sets
+  NX on the kernel copy); SMEP already blocks kernel execution of user
+  pages, and the two roots share those entries bit for bit.
 - S3 resume with KPTI + PCID is not exercised by any smoke.
 
 ## Related Pages

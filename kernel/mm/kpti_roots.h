@@ -175,24 +175,6 @@ bool TrampMapPage(u64* pdpt, u64 va, u64 phys, u64 leaf_flags, AllocTable&& allo
     return true;
 }
 
-/// Remove one page from the trampoline tree (tables are kept). No-op if
-/// the page is not mapped.
-template <class ToVirt> void TrampUnmapPage(u64* pdpt, u64 va, ToVirt&& to_virt)
-{
-    u64* table = pdpt;
-    const u64 shifts[2] = {30, 21};
-    for (u64 level = 0; level < 2; ++level)
-    {
-        const u64 e = table[(va >> shifts[level]) & 0x1FF];
-        if ((e & kPtePresent) == 0 || (e & kPteHuge) != 0)
-        {
-            return;
-        }
-        table = to_virt(e & kPteAddrMask);
-    }
-    table[(va >> 12) & 0x1FF] = 0;
-}
-
 /// Probe page walk: does `pml4` translate `va` (4 KiB, 2 MiB or 1 GiB leaf)?
 template <class ToVirt> bool RootMapsVa(const u64* pml4, u64 va, ToVirt&& to_virt)
 {

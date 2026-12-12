@@ -103,7 +103,16 @@ EnterUserModeWithGs:
      * wrmsr if caller passed 0 — the `mov gs, ax` already set it
      * to zero and wrmsr would just repeat that. Clobbers rax, rcx,
      * rdx (all caller-saved; rdi, rsi preserved so we can push
-     * them below). */
+     * them below).
+     *
+     * User GS-base ceiling: the CPL0 swapgs-recovery gate in isr_common
+     * (exceptions.S) classifies a GS base with bit 63 set as the kernel's,
+     * so a user GS base must never reach the kernel half. A value at or
+     * above 2^47 is refused here (GS base stays 0 from the `mov gs, ax`
+     * load). CR4.FSGSBASE is never enabled, so ring 3 cannot write it. */
+    mov     rax, rdx
+    shr     rax, 47
+    jnz     1f
     test    rdx, rdx
     jz      1f
     mov     rax, rdx                /* low 32 */
@@ -208,6 +217,9 @@ EnterUserModeThread:
     mov     fs, ax
     mov     gs, ax
 
+    mov     rax, rdx                /* user GS-base ceiling, see above */
+    shr     rax, 47
+    jnz     2f
     test    rdx, rdx
     jz      2f
     mov     rax, rdx
@@ -424,6 +436,9 @@ EnterUserModeForkFrame:
 1:
     /* Restore user GS_BASE when non-zero. */
     mov     rdx, [rdi + 0x98]
+    mov     rax, rdx                /* user GS-base ceiling, see EnterUserModeWithGs */
+    shr     rax, 47
+    jnz     2f
     test    rdx, rdx
     jz      2f
     mov     rax, rdx

@@ -47,6 +47,19 @@
  * bit 12 is set, switch to the kernel root and return CF=1 so isr_common
  * restores the user root before its iretq. Otherwise CF=0.
  *
+ * Bad iret (Linux fixup_bad_iret): #NP/#SS/#GP raised BY the iretq in
+ * kpti_return_to_user arrives at CPL0 on the ~8 KiB trampoline stack, with
+ * the user GS base already swapped in and the user iretq frame at the
+ * interrupted RSP (= tramp_top - 40). The kernel cannot finish that return,
+ * and the trap path's dump code needs more stack than the trampoline has.
+ * Rebuild the entry as a ring-3 fault instead: the same 10-qword frame the
+ * ring-3 path builds, on the task's kernel stack, but with the USER iretq
+ * frame (rip, cs, rflags, rsp, ss) in place of the CPL0 one. isr_common
+ * then sees a ring-3 frame, swaps GS back to the kernel's, and TrapDispatch
+ * handles a user-mode fault at the user RIP (the task is signalled or
+ * killed, never the kernel). CF=0: the return goes out through
+ * kpti_return_to_user like any ring-3 entry.
+ *
  * Preserves every GPR. Clobbers arithmetic flags (the interrupted RFLAGS
  * is in the hardware frame). IF is 0 (interrupt gates only).
  * ------------------------------------------------------------------------- */
@@ -129,12 +142,66 @@ kpti_idt_entry:
 4:
     and     rax, CR3_ROOT_PCID_CLEAR
     mov     cr3, rax
+
+    /* Frame offsets now +8 (rax pushed): vector [rsp+16], rip [rsp+32]. */
+    lea     rax, [rip + .Lkpti_iretq]
+    cmp     rax, [rsp + 32]
+    jne     5f
+    mov     rax, [rsp + 16]
+    cmp     rax, 11                         /* #NP */
+    je      .Lkie_bad_iret
+    cmp     rax, 12                         /* #SS */
+    je      .Lkie_bad_iret
+    cmp     rax, 13                         /* #GP */
+    je      .Lkie_bad_iret
+5:
     lock inc qword ptr [rip + g_kpti_paranoid_entries]
     pop     rax
     stc
     ret
 3:
     pop     rax
+    ret
+
+.Lkie_bad_iret:
+    push    rbx
+    push    rcx
+    /* [rsp+0] rcx  [rsp+8] rbx  [rsp+16] rax  [rsp+24] ret  [rsp+32] vector
+     * [rsp+40] error  [rsp+48..80] CPL0 frame (rip cs rflags rsp ss).
+     * The CPL0 frame's rsp is the user iretq frame; tramp_top = it + 40. */
+    mov     rbx, [rsp + 72]
+    mov     rax, [rbx + 40 + KPTI_SLOT_RSP0]
+    test    rax, rax
+    jz      .Lkie_no_rsp0
+    inc     qword ptr [rbx + 40 + KPTI_SLOT_CNT_IDT]
+    inc     qword ptr [rbx + 40 + KPTI_SLOT_CNT_EXC]
+    lock inc qword ptr [rip + g_kpti_bad_iret_entries]
+    sub     rax, 80
+    mov     rcx, [rsp + 8]                  /* saved rbx */
+    mov     [rax + 0], rcx
+    mov     rcx, [rsp + 16]                 /* saved rax */
+    mov     [rax + 8], rcx
+    mov     rcx, [rsp + 24]                 /* return into the IDT stub */
+    mov     [rax + 16], rcx
+    mov     rcx, [rsp + 32]                 /* vector */
+    mov     [rax + 24], rcx
+    mov     rcx, [rsp + 40]                 /* error code */
+    mov     [rax + 32], rcx
+    mov     rcx, [rbx + 0]                  /* user rip */
+    mov     [rax + 40], rcx
+    mov     rcx, [rbx + 8]                  /* user cs */
+    mov     [rax + 48], rcx
+    mov     rcx, [rbx + 16]                 /* user rflags */
+    mov     [rax + 56], rcx
+    mov     rcx, [rbx + 24]                 /* user rsp */
+    mov     [rax + 64], rcx
+    mov     rcx, [rbx + 32]                 /* user ss */
+    mov     [rax + 72], rcx
+    pop     rcx
+    mov     rsp, rax
+    pop     rbx
+    pop     rax
+    clc
     ret
 .size kpti_idt_entry, . - kpti_idt_entry
 
@@ -155,6 +222,11 @@ kpti_idt_entry:
 .global kpti_return_to_user
 .type kpti_return_to_user, @function
 kpti_return_to_user:
+    /* Every caller reaches here past a conditional on g_kpti_active, some
+     * just after a swapgs. Fence so a mispredicted KPTI-off path cannot run
+     * the GS-relative loads below with the user GS base (Spectre-v1
+     * swapgs). Negligible next to the CR3 write. */
+    lfence
     push    rax
     push    rbx
     mov     rax, gs:[KPTI_GS_TRAMP_TOP]
@@ -192,6 +264,7 @@ kpti_return_to_user:
     pop     rbx
     pop     rax
     swapgs
+.Lkpti_iretq:                               /* bad-iret fixup target, see kpti_idt_entry */
     iretq
 .size kpti_return_to_user, . - kpti_return_to_user
 

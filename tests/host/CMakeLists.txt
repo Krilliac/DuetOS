@@ -5905,3 +5905,10 @@ host_kernel_function(sched_current_task_migration_w2o sched/sched.cpp "u64 Curre
 host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void PublishOwner" w2o_publish_owner)
 host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void AdaptiveMutexLock" w2o_adaptive_lock)
 host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void AdaptiveMutexUnlock" w2o_adaptive_unlock)
+
+# dp21 (DP-21 KPTI review fix): user-PCID flush marking at the CR3-reload
+# flush sites, compiled from the kernel sources; models a PCID-tagged TLB so
+# a fork COW write-protect followed by a NOFLUSH return must see the flush.
+add_host_test(dp21_kpti_tlb)
+host_kernel_function(dp21_kpti_tlb mm/address_space.cpp "void ReloadCr3" dp21_reload_cr3)
+host_kernel_function(dp21_kpti_tlb arch/x86_64/smp.cpp "void FlushLocalCr3Callback" dp21_flush_local_cr3_callback)

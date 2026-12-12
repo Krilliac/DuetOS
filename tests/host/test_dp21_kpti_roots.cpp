@@ -201,8 +201,6 @@ void TestLeaksAreCaught()
         const auto report = ValidateUserRoot(f.kernel, f.tramp_pml4e, ToVirt, IsEntryVa);
         Expect(report.fault == UserRootFault::kOutsideEntrySet && report.index_or_va == kKernelTextVa,
                "kernel page outside the entry set is reported");
-        TrampUnmapPage(tramp, kKernelTextVa, ToVirt);
-        Expect(Check(f) == UserRootFault::kNone, "unmap removes it again");
     }
     {
         Fixture f = Build();
