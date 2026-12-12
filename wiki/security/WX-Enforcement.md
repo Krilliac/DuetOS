@@ -89,7 +89,7 @@ See [Attack Simulation](Attack-Simulation.md).
 | ASLR | On (per-process) | `AddressSpace` image-load offset |
 | Stack canary | On | Compiler-emitted; `__stack_chk_fail` panic |
 | CFI / retpoline | On | Compiler flags |
-| KPTI | Settled — not implemented | Every target CPU reports `RDCL_NO=1` in silicon; KPTI would be a 5–30% syscall cost mitigating an attack the hardware already prevents. Runtime probe (`arch::CpuMitigationsGet().needs_kpti`) is in tree; on a `RDCL_NO=0` boot the probe emits a loud serial WARN block. See [Roadmap](../reference/Roadmap.md#kpti-enable-settled--deferred). |
+| KPTI | Settled — not implemented | Every target CPU reports `RDCL_NO=1` in silicon; KPTI would be a 5–30% syscall cost mitigating an attack the hardware already prevents. Runtime probe (`arch::CpuMitigationsGet().needs_kpti`, verdict `arch::CpuMeltdownAffected`: AMD/Hygon never affected, other vendors unless `ARCH_CAPABILITIES.RDCL_NO`) is in tree; on an affected boot the probe emits a loud serial WARN block. See [Roadmap](../reference/Roadmap.md#kpti-enable-settled--deferred). |
 
 ## Known Limits / GAPs
 

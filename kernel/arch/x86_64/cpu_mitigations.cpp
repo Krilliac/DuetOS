@@ -50,7 +50,6 @@ u64 DoRdmsr(u32 msr)
 constexpr u32 kIa32ArchCapabilities = 0x10A;
 
 // Bits within IA32_ARCH_CAPABILITIES (Intel SDM Vol. 4).
-constexpr u64 kArchCapRdclNo = 1ULL << 0;
 constexpr u64 kArchCapIbrsAll = 1ULL << 1; // Enhanced IBRS — HW always-on Spec-v2 mitigation
 constexpr u64 kArchCapMdsNo = 1ULL << 5;
 constexpr u64 kArchCapSsbNo = 1ULL << 4;
@@ -81,14 +80,24 @@ void CpuMitigationsProbe()
     // expose leaf 7 at all, treat the situation the same as
     // "MSR not present": every needs_X stays true (conservative).
     Cpuid r0 = DoCpuid(0);
+    // CPUID leaf 0 vendor string is EBX, EDX, ECX (Intel SDM Vol. 2A).
+    char vendor[12];
+    for (u32 i = 0; i < 4; ++i)
+    {
+        vendor[i] = static_cast<char>((r0.ebx >> (8 * i)) & 0xFF);
+        vendor[4 + i] = static_cast<char>((r0.edx >> (8 * i)) & 0xFF);
+        vendor[8 + i] = static_cast<char>((r0.ecx >> (8 * i)) & 0xFF);
+    }
     if (r0.eax < 7)
     {
-        g_mit.needs_kpti = true;
+        g_mit.needs_kpti = CpuMeltdownAffected(vendor, false, 0);
         g_mit.needs_mds_buf = true;
         g_mit.needs_ssbd = true;
         g_mit.needs_taa_flush = true;
         SerialWrite("[cpu] mitigations: ARCH_CAPS msr unavailable (leaf 7 missing); ");
-        SerialWrite("assuming all software mitigations needed.\n");
+        SerialWrite("assuming mds/ssbd/taa mitigations needed; ");
+        Log("kpti", g_mit.needs_kpti);
+        SerialWrite(" (vendor + missing RDCL_NO)\n");
         return;
     }
 
@@ -103,7 +112,7 @@ void CpuMitigationsProbe()
 
     if (((r7.edx >> 29) & 1u) == 0u)
     {
-        g_mit.needs_kpti = true;
+        g_mit.needs_kpti = CpuMeltdownAffected(vendor, false, 0);
         g_mit.needs_mds_buf = true;
         g_mit.needs_ssbd = true;
         g_mit.needs_taa_flush = true;
@@ -112,7 +121,9 @@ void CpuMitigationsProbe()
         // safe answer is "retpolines are doing useful work".
         g_mit.needs_retpolines = true;
         SerialWrite("[cpu] mitigations: ARCH_CAPS msr unsupported (cpuid 7:0 EDX[29]=0); ");
-        SerialWrite("assuming all software mitigations needed.\n");
+        SerialWrite("assuming mds/ssbd/taa mitigations needed; ");
+        Log("kpti", g_mit.needs_kpti);
+        SerialWrite(" (vendor + missing RDCL_NO)\n");
         return;
     }
 
@@ -121,7 +132,7 @@ void CpuMitigationsProbe()
 
     // Each MSR bit encodes "the CPU is intrinsically safe for
     // this attack class"; needs_X is the negation.
-    g_mit.needs_kpti = ((g_mit.arch_capabilities & kArchCapRdclNo) == 0);
+    g_mit.needs_kpti = CpuMeltdownAffected(vendor, true, g_mit.arch_capabilities);
     g_mit.needs_mds_buf = ((g_mit.arch_capabilities & kArchCapMdsNo) == 0);
     g_mit.needs_ssbd = ((g_mit.arch_capabilities & kArchCapSsbNo) == 0);
     g_mit.needs_taa_flush = ((g_mit.arch_capabilities & kArchCapTaaNo) == 0);

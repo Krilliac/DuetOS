@@ -64,7 +64,7 @@ struct CpuMitigations
     /// MSR. The naming convention is "needs_X" — true iff the
     /// kernel still has to do something. A CPU with RDCL_NO=1
     /// reports needs_kpti=false.
-    bool needs_kpti;      ///< True iff Meltdown is in-scope. Read from `RDCL_NO==0`.
+    bool needs_kpti;      ///< True iff Meltdown is in-scope: `CpuMeltdownAffected` (vendor + RDCL_NO).
     bool needs_mds_buf;   ///< True iff MDS-class attacks are in-scope. Read from `MDS_NO==0`.
     bool needs_ssbd;      ///< True iff SSB is in-scope. Read from `SSB_NO==0`.
     bool needs_taa_flush; ///< True iff TSX async abort is in-scope. Read from `TAA_NO==0`.
@@ -107,6 +107,41 @@ struct CpuMitigations
     /// future build profile) can act on it.
     bool needs_retpolines;
 };
+
+/// IA32_ARCH_CAPABILITIES (MSR 0x10A) bit 0: the CPU is not susceptible
+/// to Rogue Data Cache Load (Meltdown, CVE-2017-5754).
+inline constexpr u64 kArchCapRdclNo = 1ULL << 0;
+
+/// Meltdown verdict from the CPUID vendor string (12 chars, need not be
+/// NUL-terminated) and the ARCH_CAPABILITIES read. AMD and Hygon parts
+/// do not speculate past a supervisor-page permission check, so they are
+/// never affected, whether or not they expose the MSR (most AMD parts do
+/// not). Any other vendor is affected unless the MSR is present and
+/// reports RDCL_NO; a missing MSR is the conservative "affected" answer.
+/// Pure and constexpr so the host test can pin the table.
+inline constexpr bool CpuMeltdownAffected(const char* vendor, bool arch_caps_present, u64 arch_caps)
+{
+    const auto vendor_is = [vendor](const char(&expected)[13])
+    {
+        if (vendor == nullptr)
+        {
+            return false;
+        }
+        for (u32 i = 0; i < 12; ++i)
+        {
+            if (vendor[i] != expected[i])
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (vendor_is("AuthenticAMD") || vendor_is("HygonGenuine"))
+    {
+        return false;
+    }
+    return !arch_caps_present || (arch_caps & kArchCapRdclNo) == 0;
+}
 
 /// Probe `IA32_ARCH_CAPABILITIES` once. Idempotent — second call
 /// is a no-op. Safe to call before / after `CpuInfoProbe`. Logs a
