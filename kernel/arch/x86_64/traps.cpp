@@ -34,6 +34,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/fp_fault_decode.h"
 #include "arch/x86_64/hypervisor.h"
+#include "arch/x86_64/irq_vector_pool.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
 #include "arch/x86_64/machine_check.h"
@@ -538,13 +539,20 @@ constexpr u8 kMsixVectorBase = 48;
 constexpr u8 kMsixVectorMax = 239; // leave 240..254 reserved for future (IPIs, debug)
 constexpr u8 kSpuriousVector = 0xFF;
 
-// Monotonic pool cursor for IrqAllocVector. No reclaim in v0 —
-// drivers never release vectors, and we have 192 of them.
-constinit u8 g_msix_next_vector = kMsixVectorBase;
+// Dynamic vector pool behind IrqAllocVector / IrqFreeVector. The reserved-set
+// policy (syscall gate, VT-d fault IRQ, everything outside [48, 239]) lives in
+// irq_vector_pool.h as one predicate; see that header for the contract.
+constinit IrqVectorPool g_irq_vector_pool = {};
 
 // Syscall gate vector is claimed by SyscallDispatch below, not by
 // the generic IRQ path — exclude it from the dispatch predicate.
 constexpr u8 kSyscallVector = 0x80;
+
+static_assert(kIrqPoolFirst == kMsixVectorBase && kIrqPoolLast == kMsixVectorMax,
+              "irq_vector_pool.h range must match the traps.cpp MSI-X band");
+static_assert(kIrqPoolSyscallVector == kSyscallVector, "pool must reserve the syscall gate");
+static_assert(kIrqPoolVtdFaultVector == ::duetos::drivers::iommu::kVtdFaultIrqVector,
+              "pool must reserve the VT-d fault vector");
 
 inline bool IsDispatchedVector(u64 vector)
 {
@@ -2858,16 +2866,37 @@ void IrqInstall(u8 vector, IrqHandler handler)
 
 u8 IrqAllocVector()
 {
-    while (g_msix_next_vector != 0 && g_msix_next_vector <= kMsixVectorMax)
+    // Bounded by the pool span: every iteration either returns or leaves one
+    // more vector claimed, so at most one pass over the pool runs.
+    for (u32 attempt = 0; attempt <= u32(kIrqPoolLast) - u32(kIrqPoolFirst); ++attempt)
     {
-        const u8 v = g_msix_next_vector++;
-        if (v == ::duetos::drivers::iommu::kVtdFaultIrqVector)
+        const u8 v = g_irq_vector_pool.Alloc();
+        if (v == 0)
+            return 0;
+        // Property check on top of the reserved table: a slot that already
+        // carries a handler was installed at a fixed number by some
+        // component. Leave it claimed (it IS owned) and keep looking.
+        if (g_irq_handlers[v] != nullptr)
         {
-            continue; // reserved for VT-d FECTL DMA fault IRQ
+            KLOG_WARN_V("arch/traps", "IrqAllocVector: skipping vector with a fixed handler", v);
+            continue;
         }
         return v;
     }
     return 0;
+}
+
+void IrqFreeVector(u8 vector)
+{
+    if (!g_irq_vector_pool.Free(vector))
+    {
+        // Reserved / out-of-pool vector or a double free: a caller bug, but
+        // freeing nothing is the safe outcome. The handler slot is left as is
+        // so a fixed-vector owner is never silently unhooked.
+        KLOG_WARN_V("arch/traps", "IrqFreeVector: vector not allocated from the pool", vector);
+        return;
+    }
+    g_irq_handlers[vector] = nullptr;
 }
 
 

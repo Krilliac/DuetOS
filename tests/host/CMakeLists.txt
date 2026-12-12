@@ -5653,3 +5653,16 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
 )
 target_link_libraries(test_trash_w2m PRIVATE Threads::Threads)
+
+# w2l (C-B7, C-U5): block-layer DMA bounce for non-direct-map buffers (GPT
+# install stack sectors), gpt.cpp 512-byte-sector guard, and the IRQ vector
+# pool (reserved fixed vectors excluded, freed vectors reusable).
+add_host_test(block_dma_bounce_irq_pool)
+target_compile_definitions(test_block_dma_bounce_irq_pool PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(
+    test_block_dma_bounce_irq_pool
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)

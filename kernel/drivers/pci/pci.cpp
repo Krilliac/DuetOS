@@ -549,7 +549,10 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     auto r = PciMsixRouteSimple(addr, entry_index, lapic_id, vector);
     if (!r.has_value())
     {
-        ::duetos::arch::IrqInstall(vector, nullptr);
+        // Every PciMsixRouteSimple failure returns before the MSI-X entry
+        // is programmed, so the device cannot signal `vector`: hand it back
+        // to the pool (clears the handler too) instead of leaking it.
+        ::duetos::arch::IrqFreeVector(vector);
         return Err{r.error()};
     }
     if (out_route != nullptr)

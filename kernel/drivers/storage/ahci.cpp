@@ -840,7 +840,10 @@ void TryBindControllerMsi(CachedCtrl& cc, u32 ctrl_idx)
     arch::IrqInstall(vector, kAhciIrqHandlers[ctrl_idx]);
     if (!ProgramControllerMsi(cc, vector))
     {
-        arch::IrqInstall(vector, nullptr);
+        // ProgramControllerMsi fails only before it writes the MSI
+        // address/data, so the HBA cannot signal `vector`: return it to the
+        // pool (clears the handler) rather than leak it.
+        arch::IrqFreeVector(vector);
         cc.msi_cap_offset = 0u;
         return;
     }
@@ -1210,7 +1213,14 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
     if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
         return -1;
 
-    const mm::PhysAddr buf_phys = mm::VirtToPhys(buf);
+    // The block layer bounces non-direct-map buffers (block.h contract);
+    // refuse rather than panic if a caller ever bypasses it.
+    mm::PhysAddr buf_phys = 0;
+    if (!BlockBufferIsDmaDirect(buf, total_bytes_64) || !mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &buf_phys))
+    {
+        core::Log(core::LogLevel::Error, "drivers/ahci", "read: buffer outside the kernel direct map");
+        return -1;
+    }
     if (!AhciDmaAddrSupported(buf_phys, total_bytes_64, ControllerSupports64BitDma(p->ctrl_idx)))
     {
         core::Log(core::LogLevel::Error, "drivers/ahci", "read: DMA buffer address invalid or above 32-bit HBA limit");
@@ -1251,7 +1261,12 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     if (total_bytes_64 == 0u || total_bytes_64 > kPrdtMaxBytes)
         return -1;
 
-    const mm::PhysAddr buf_phys = mm::VirtToPhys(const_cast<void*>(buf));
+    mm::PhysAddr buf_phys = 0;
+    if (!BlockBufferIsDmaDirect(buf, total_bytes_64) || !mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &buf_phys))
+    {
+        core::Log(core::LogLevel::Error, "drivers/ahci", "write: buffer outside the kernel direct map");
+        return -1;
+    }
     if (!AhciDmaAddrSupported(buf_phys, total_bytes_64, ControllerSupports64BitDma(p->ctrl_idx)))
     {
         core::Log(core::LogLevel::Error, "drivers/ahci", "write: DMA buffer address invalid or above 32-bit HBA limit");
@@ -1821,6 +1836,9 @@ void AhciTeardown()
                 pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
             }
         }
+        // Pass 1 disabled MSI, so the HBA can no longer signal the vector.
+        if (g_ctrls[c].msi_vector != 0u)
+            arch::IrqFreeVector(g_ctrls[c].msi_vector);
         g_ctrls[c].msi_vector = 0u;
         g_ctrls[c].msi_cap_offset = 0u;
         g_ctrls[c].active = false;

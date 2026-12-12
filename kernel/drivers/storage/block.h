@@ -31,10 +31,17 @@
  *   - `buffer` is kernel-virtual and large enough to hold
  *     `count * sector_size` bytes. No driver checks this; a
  *     short buffer will corrupt kernel memory.
- *   - DMA backends assume `buffer` is a direct-map pointer
- *     (PhysToVirt return-value shape). Stack buffers work on
- *     the RAM backend but not on hardware backends — document
- *     per-driver.
+ *   - Callers may pass ANY kernel-virtual buffer (stack, .bss,
+ *     heap). The layer guarantees that a hardware backend's
+ *     read/write op only ever sees a buffer for which
+ *     `BlockBufferIsDmaDirect` holds (inside the kernel direct
+ *     map, so physically contiguous and VirtToPhys-safe): a
+ *     buffer outside it (kernel stacks live at
+ *     0xFFFFFFFFE0000000, outside the 1 GiB window) is bounced
+ *     through a KMalloc chunk. RAM-backed devices and partition
+ *     views are never bounced (no DMA; the parent device
+ *     decides). Backends still refuse, never panic on, a
+ *     non-direct-map buffer as defence in depth.
  *
  * Sector size: each device reports its native size. Most SSDs
  * are 512-byte-emulated; NVMe may report 4096. Callers use the
@@ -420,6 +427,13 @@ constexpr bool BlockRangesOverlap(u64 a_start, u64 a_len, u64 b_start, u64 b_len
     const u64 b_last = (b_span > ~0ULL - b_start) ? ~0ULL : (b_start + b_span);
     return a_start <= b_last && b_start <= a_last;
 }
+
+/// True iff `[buf, buf + bytes)` lies wholly inside the kernel direct map
+/// `[kKernelVirtualBase, kKernelVirtualBase + kDirectMapBytes)`, i.e. a DMA
+/// backend may hand it to the device as one physically contiguous range via
+/// `mm::VirtToPhys`. Rejects null, empty and wrapping ranges. Pure arithmetic;
+/// safe from any context.
+bool BlockBufferIsDmaDirect(const void* buf, u64 bytes);
 
 /// Overflow-safe total byte-count calculation for `sector_count` sectors of
 /// `sector_size` bytes. Rejects zero counts/sizes and 64-bit multiplication

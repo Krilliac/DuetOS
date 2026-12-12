@@ -710,15 +710,16 @@ i32 VirtioBlkBlockRequest(DeviceState* dev, u64 lba, u32 count, void* buf, bool 
     if (is_write && !VirtioBlkAllowsDiskMutation(dev->read_only))
         return -1;
 
-    // The block layer already bounds-checked against sector_count
-    // before calling here. The data buffer must be in the kernel
-    // direct map so VirtToPhys yields its DMA-reachable address —
-    // BlockDeviceRead/Write's contract states this explicitly.
+    // The block layer already bounds-checked against sector_count and
+    // bounced any buffer outside the kernel direct map (block.h contract),
+    // so the data buffer is one physically contiguous direct-map range.
+    // Refuse rather than panic if a caller ever bypasses the layer.
     const u64 byte_len = u64(count) * dev->sector_size;
-    const mm::PhysAddr data_phys = mm::VirtToPhys(buf);
-    if (data_phys == 0)
+    mm::PhysAddr data_phys = 0;
+    if (!duetos::drivers::storage::BlockBufferIsDmaDirect(buf, byte_len) ||
+        !mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &data_phys) || data_phys == 0)
     {
-        KLOG_WARN("drivers/virtio/blk", "VirtToPhys returned 0; buf not in direct map?");
+        KLOG_WARN("drivers/virtio/blk", "data buffer outside the kernel direct map; request refused");
         return -1;
     }
 
@@ -816,14 +817,16 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
         return false;
     QuiesceDevice(&g_blk, /*wait_for_quiesced=*/false);
     __atomic_store_n(&g_blk.attached, false, __ATOMIC_RELEASE);
+    // QuiesceDevice parked the function, so neither MSI-X entry can fire:
+    // return both vectors to the pool (IrqFreeVector clears the handlers).
     if (g_blk.irq_vector != 0u)
     {
-        duetos::arch::IrqInstall(g_blk.irq_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_blk.irq_vector);
         g_blk.irq_vector = 0u;
     }
     if (g_blk.config_vector != 0u)
     {
-        duetos::arch::IrqInstall(g_blk.config_vector, nullptr);
+        duetos::arch::IrqFreeVector(g_blk.config_vector);
         g_blk.config_vector = 0u;
     }
     duetos::sched::WaitQueueWakeAll(&g_blk.cq_wait);

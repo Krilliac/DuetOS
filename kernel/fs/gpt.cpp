@@ -647,6 +647,15 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
     }
 
     constexpr u32 kSectorSize = 512;
+    // The PMBR / header sectors below are 512-byte buffers and the entries
+    // array is laid out in 512-byte LBAs. On a 4Kn device a one-sector write
+    // would read 4096 bytes out of the 512-byte stack sector, so refuse.
+    // GAP: no 4Kn GPT layout (4096-byte LBAs) -- revisit when an installer targets 4Kn media.
+    if (drivers::storage::BlockDeviceSectorSize(block_handle) != kSectorSize)
+    {
+        core::Log(core::LogLevel::Warn, "fs/gpt", "GptInitDisk: only 512-byte-sector devices are supported");
+        return false;
+    }
     constexpr u32 kEntriesArrayBytes = kCanonicalPartitionCount * kCanonicalEntryBytes; // 16384
     constexpr u32 kEntriesArraySectors = kEntriesArrayBytes / kSectorSize;              // 32
     const u64 backup_entries_lba = disk_sector_count - 1 - kEntriesArraySectors;

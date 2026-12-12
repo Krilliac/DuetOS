@@ -6,6 +6,7 @@
 #include "drivers/storage/owned_write_registry.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "mm/page.h"
 #include "sync/spinlock.h"
 #include "util/saturating.h"
 
@@ -434,6 +435,109 @@ bool BlockDeviceIsPartition(u32 handle)
     return d.ops == &kPartitionBlockOps || d.ops == &kPartitionBlockOpsRO;
 }
 
+bool BlockBufferIsDmaDirect(const void* buf, u64 bytes)
+{
+    if (buf == nullptr || bytes == 0 || bytes > mm::kDirectMapBytes)
+        return false;
+    const u64 start = reinterpret_cast<uptr>(buf);
+    if (start < mm::kKernelVirtualBase)
+        return false;
+    return start - mm::kKernelVirtualBase <= mm::kDirectMapBytes - bytes;
+}
+
+namespace
+{
+
+// DMA bounce for buffers a hardware backend cannot take directly (block.h
+// contract: backends see only `BlockBufferIsDmaDirect` buffers). AHCI and
+// virtio-blk hand `mm::VirtToPhys(buf)` straight to the device, so a kernel
+// stack buffer (0xFFFFFFFFE0000000 band, outside the direct map) used to
+// panic the box on the first GPT install write. KMalloc memory comes from the
+// direct-map heap pool, so a KMalloc chunk is always DMA-direct.
+//
+// Cost: one KMalloc + one CPU copy per chunk, only on the non-direct path;
+// direct-map callers (page cache, heap buffers) take no extra branch beyond
+// the range check. 64 KiB chunks bound the allocation; longer transfers loop.
+constexpr u64 kBounceChunkBytes = 64ULL * 1024ULL;
+
+// RAM devices copy with the CPU and partition views forward to their parent,
+// whose own dispatch makes this decision, so neither is ever bounced.
+bool NeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count)
+{
+    if (d.ops == &kRamBlockOps || d.is_ram_backed || d.ops == &kPartitionBlockOps || d.ops == &kPartitionBlockOpsRO)
+        return false;
+    return !BlockBufferIsDmaDirect(buf, u64(count) * d.sector_size);
+}
+
+// Sectors per bounce chunk: at least one, at most `count`.
+u32 BounceChunkSectors(const BlockDesc& d, u32 count)
+{
+    u64 per = kBounceChunkBytes / d.sector_size;
+    if (per == 0)
+        per = 1;
+    if (per > count)
+        per = count;
+    return static_cast<u32>(per);
+}
+
+i32 BouncedRead(const BlockDesc& d, u64 lba, u32 count, void* buf)
+{
+    const u32 per = BounceChunkSectors(d, count);
+    auto* bounce = static_cast<u8*>(mm::KMalloc(u64(per) * d.sector_size));
+    if (bounce == nullptr)
+    {
+        core::Log(core::LogLevel::Warn, "block", "DMA bounce alloc failed; read refused");
+        return -1;
+    }
+    auto* dst = static_cast<u8*>(buf);
+    i32 rc = 0;
+    for (u32 done = 0; done < count;)
+    {
+        const u32 n = (count - done < per) ? (count - done) : per;
+        rc = d.ops->read(d.cookie, lba + done, n, bounce);
+        if (rc < 0)
+            break;
+        // Copy out only after the device reported success, so a failed
+        // read never leaks stale heap bytes into the caller's buffer.
+        const u64 bytes = u64(n) * d.sector_size;
+        u8* out = dst + u64(done) * d.sector_size;
+        for (u64 i = 0; i < bytes; ++i)
+            out[i] = bounce[i];
+        done += n;
+    }
+    mm::KFree(bounce);
+    return rc < 0 ? rc : 0;
+}
+
+i32 BouncedWrite(const BlockDesc& d, u64 lba, u32 count, const void* buf)
+{
+    const u32 per = BounceChunkSectors(d, count);
+    auto* bounce = static_cast<u8*>(mm::KMalloc(u64(per) * d.sector_size));
+    if (bounce == nullptr)
+    {
+        core::Log(core::LogLevel::Warn, "block", "DMA bounce alloc failed; write refused");
+        return -1;
+    }
+    const auto* src = static_cast<const u8*>(buf);
+    i32 rc = 0;
+    for (u32 done = 0; done < count;)
+    {
+        const u32 n = (count - done < per) ? (count - done) : per;
+        const u64 bytes = u64(n) * d.sector_size;
+        const u8* in = src + u64(done) * d.sector_size;
+        for (u64 i = 0; i < bytes; ++i)
+            bounce[i] = in[i];
+        rc = d.ops->write(d.cookie, lba + done, n, bounce);
+        if (rc < 0)
+            break;
+        done += n;
+    }
+    mm::KFree(bounce);
+    return rc < 0 ? rc : 0;
+}
+
+} // namespace
+
 i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
 {
     if (buf == nullptr || count == 0)
@@ -450,6 +554,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     // that trusts the layer above.
     if (lba >= d.sector_count || count > d.sector_count - lba)
         return -1;
+    if (NeedsDmaBounce(d, buf, count))
+        return BouncedRead(d, lba, count, buf);
     return d.ops->read(d.cookie, lba, count, buf);
 }
 
@@ -805,6 +911,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             return -1;
     }
 
+    if (NeedsDmaBounce(d, buf, count))
+        return BouncedWrite(d, lba, count, buf);
     return d.ops->write(d.cookie, lba, count, buf);
 }
 
