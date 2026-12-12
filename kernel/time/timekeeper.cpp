@@ -279,9 +279,19 @@ void ReportCalibrationFailure(const char* msg, u64 reference, const TscCalibrati
 // forward glitch (a torn or bad counter read >= 1 ms ahead) into a clock
 // frozen at the glitch until the source caught up. Only a read of a
 // DEMOTED source -- a reader that loaded the pointer before the switch and
-// finished reading the dead counter after it -- is clamped to the floor,
-// so it never returns the dead counter's jump. Every runtime source switch
-// is a demotion, which clears the old source's `monotonic` flag (release)
+// finished reading the dead counter after it -- is raised to the floor, so
+// it never returns a value below where the replacement starts. (It is not
+// capped from above: a forward jump of the dead counter still passes
+// through for that one read.)
+//
+// GAP: a reader that read the old source and saw `monotonic` still set
+// just before the switch can return up to one step (or one concurrent
+// forward glitch) past the floor, so time can step back by that much once
+// across a demotion. Closing it needs the switch to wait out in-flight
+// readers -- revisit if a demotion is ever seen to matter.
+//
+// Every runtime source switch is a demotion, which clears the old source's
+// `monotonic` flag (release)
 // after publishing the floor; that flag is the "this source was replaced"
 // test (no extra seqlock read on the hot path).
 constexpr u64 kMonoHighWaterStepNs = 1'000'000; // 1 ms
@@ -569,7 +579,7 @@ u64 MonotonicNs()
     const u64 now = cs->read_ns();
     if (!__atomic_load_n(&cs->monotonic, __ATOMIC_ACQUIRE))
     {
-        // This source was demoted while we read it: never hand out the dead
+        // This source was demoted while we read it: don't hand out the dead
         // counter's value below where its replacement starts.
         const u64 floor = __atomic_load_n(&g_mono_floor_ns, __ATOMIC_RELAXED);
         return now < floor ? floor : now;
