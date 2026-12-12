@@ -78,6 +78,7 @@
 #include "subsystems/win32/vmap_syscall.h"
 #include "subsystems/win32/seh_dispatch.h"
 #include "arch/x86_64/smp.h"
+#include "time/timekeeper.h"
 
 // user_copy.S labels, exposed to the trap dispatcher for the
 // kernel-#PF fault-fixup path. Defined as non-const u8 arrays so
@@ -2941,20 +2942,38 @@ namespace
 // its own (it drops to 0 between interrupts, so a busy vector cannot starve
 // the wait). This CPU's row is skipped: handlers run with IRQs off, so a
 // non-zero count there means the caller is that very handler, and waiting
-// would never end.
-void IrqDrainVector(u8 vector)
+// would never end. Returns false if a handler was still running when the
+// bounded wait expired (a handler runs for microseconds; one still inside
+// after the bound is wedged, and the freeing CPU must not hang with it).
+bool IrqDrainVector(u8 vector)
 {
+    constexpr u64 kDrainTimeoutNs = 250'000'000ULL;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const u32 idx = u32(vector) - kIrqPoolFirst;
     const cpu::PerCpu* pc = cpu::CurrentCpu();
     const u64 self = (pc != nullptr) ? pc->cpu_id : 0u;
+    bool armed = false;
+    time::SpinDeadline deadline{};
     for (u64 row = 0; row < acpi::kMaxCpus; ++row)
     {
         if (row == self)
             continue;
         while (__atomic_load_n(&g_irq_inflight_per_cpu[row][idx], __ATOMIC_ACQUIRE) != 0u)
+        {
+            // Armed on first contention only: the common free reads no clock.
+            if (!armed)
+            {
+                deadline = time::SpinDeadlineAfterNs(kDrainTimeoutNs);
+                armed = true;
+            }
+            else if (time::SpinDeadlineExpired(deadline))
+            {
+                return false;
+            }
             asm volatile("pause" ::: "memory");
+        }
     }
+    return true;
 }
 
 } // namespace
@@ -2979,7 +2998,18 @@ void IrqFreeVector(u8 vector)
     // Quiesce: a handler another CPU loaded before the clear may still be
     // running against its driver's state; wait it out so the caller may tear
     // that state down, and so the vector is never re-granted mid-handler.
-    IrqDrainVector(vector);
+    if (!IrqDrainVector(vector))
+    {
+        // A handler may still be running on another CPU. Returning the vector
+        // to the pool now could hand it to a new owner while the old handler
+        // is mid-flight, so it is quarantined instead: the pool bit stays set
+        // (never re-granted, a deliberate leak) and the handler slot stays
+        // cleared, so no further message reaches the old handler.
+        KLOG_WARN_V("arch/traps", "IrqFreeVector: handler still running after drain timeout; vector quarantined",
+                    vector);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kIrqDrainTimeout, vector);
+        return;
+    }
     if (!g_irq_vector_pool.Free(vector))
         KLOG_WARN_V("arch/traps", "IrqFreeVector: concurrent double free", vector);
 }

@@ -1001,6 +1001,7 @@ bool RaidDestroyArray(u32 array_id)
         arr.member_data_sectors[i] = 0u;
         arr.member_superblock_lba[i] = 0u;
         arr.member_health[i] = RaidMemberHealth::Faulted;
+        arr.member_not_durable[i] = false;
     }
     return true;
 }

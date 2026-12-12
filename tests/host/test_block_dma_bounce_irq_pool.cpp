@@ -24,12 +24,14 @@
 #include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
+#include "debug/probes.h"
 #include "drivers/storage/block.h"
 #include "fs/gpt.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "sync/spinlock.h"
+#include "time/timekeeper.h"
 
 // Pure virtio-blk policy helpers only (VirtioBlkDecideFlush).
 #define DUETOS_VIRTIO_BLK_PURE_ONLY 1
@@ -537,6 +539,34 @@ void TestIrqVectorPool()
 // The real IrqInstall / IrqAllocVector / IrqFreeVector bodies, extracted from
 // kernel/arch/x86_64/traps.cpp by host_kernel_function, over host copies of
 // the state they touch.
+// Drain deadline: expires after g_deadline_poll_limit expiry checks, so a
+// timeout is deterministic (default: effectively never).
+std::atomic<long> g_deadline_polls{0};
+std::atomic<long> g_deadline_poll_limit{1L << 60};
+std::atomic<int> g_drain_timeout_probes{0};
+
+namespace duetos::time
+{
+SpinDeadline SpinDeadlineAfterNs(u64)
+{
+    g_deadline_polls.store(0);
+    return SpinDeadline{};
+}
+bool SpinDeadlineExpired(const SpinDeadline&)
+{
+    return g_deadline_polls.fetch_add(1) + 1 >= g_deadline_poll_limit.load();
+}
+} // namespace duetos::time
+
+namespace duetos::debug
+{
+void ProbeFire(ProbeId id, u64, u64)
+{
+    if (id == ProbeId::kIrqDrainTimeout)
+        g_drain_timeout_probes.fetch_add(1);
+}
+} // namespace duetos::debug
+
 namespace duetos::cpu
 {
 PerCpu* CurrentCpu()
@@ -647,6 +677,23 @@ void TestIrqFreeDrainsInFlightHandler()
     IrqFreeVector(w);
     EXPECT_FALSE(g_irq_vector_pool.IsAllocated(w));
     g_irq_inflight_per_cpu[0][u32(w) - kIrqPoolFirst] = 0;
+
+    // A handler that never leaves: the bounded drain expires, the vector is
+    // quarantined (still allocated, never re-granted), the handler slot stays
+    // cleared, and the timeout probe fires once.
+    const u8 x = IrqAllocVector();
+    IrqInstall(x, &Handler<3>);
+    g_irq_inflight_per_cpu[5][u32(x) - kIrqPoolFirst] = 1;
+    g_deadline_poll_limit.store(1000);
+    g_drain_timeout_probes.store(0);
+    IrqFreeVector(x);
+    EXPECT_TRUE(g_irq_vector_pool.IsAllocated(x));
+    EXPECT_TRUE(g_irq_handlers[x] == nullptr);
+    EXPECT_EQ(g_drain_timeout_probes.load(), 1);
+    for (int i = 0; i < 300; ++i)
+        EXPECT_TRUE(IrqAllocVector() != x); // drains the pool; x never returns
+    g_deadline_poll_limit.store(1L << 60);
+    g_irq_inflight_per_cpu[5][u32(x) - kIrqPoolFirst] = 0;
 }
 
 void TestIrqTrapsFunctions()

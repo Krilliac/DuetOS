@@ -50,6 +50,40 @@ class IrqVectorFreeContract(unittest.TestCase):
         release = body.index("g_irq_vector_pool.Free(vector)")
         self.assertLess(store, release)
 
+    def test_dispatch_counts_in_flight_before_loading_handler(self) -> None:
+        # Dekker pairing with IrqDrainVector: the dispatcher publishes its
+        # in-flight count BEFORE it loads the handler slot (both seq_cst), and
+        # drops it only after the handler returned (or the slot was empty).
+        # Swapping the increment and the load lets IrqFreeVector miss a
+        # handler that is about to run against torn-down driver state.
+        traps = strip_comments(TRAPS.read_text(encoding="utf-8"))
+        body = traps[traps.index('extern "C" void TrapDispatch(') :]
+        inc = body.index("__atomic_fetch_add(inflight, 1u, __ATOMIC_SEQ_CST)")
+        load = body.index("const IrqHandler h = __atomic_load_n(&g_irq_handlers[v], __ATOMIC_SEQ_CST)")
+        self.assertLess(inc, load)
+        empty_dec = body.index("if (h == nullptr && inflight != nullptr)")
+        call = body.index("h();", load)
+        dec_after_call = body.index("__atomic_fetch_sub(inflight, 1u, __ATOMIC_RELEASE)", call)
+        self.assertLess(load, empty_dec)
+        self.assertLess(call, dec_after_call)
+        self.assertLess(dec_after_call, body.index("LapicEoi();", call))
+
+    def test_free_drains_before_release_and_quarantines_on_timeout(self) -> None:
+        traps = strip_comments(TRAPS.read_text(encoding="utf-8"))
+        drain = function_body(traps, "bool IrqDrainVector")
+        fence = drain.index("__atomic_thread_fence(__ATOMIC_SEQ_CST)")
+        self.assertLess(fence, drain.index("g_irq_inflight_per_cpu[row][idx]"))
+        self.assertIn("time::SpinDeadlineExpired(deadline)", drain)
+        free = function_body(traps, "void IrqFreeVector")
+        clear = free.index("__atomic_store_n(&g_irq_handlers[vector], nullptr")
+        drained = free.index("if (!IrqDrainVector(vector))")
+        timeout_return = free.index("return;", drained)
+        release = free.index("g_irq_vector_pool.Free(vector)")
+        self.assertLess(clear, drained)
+        # On timeout the vector is quarantined: return before the pool release.
+        self.assertLess(timeout_return, release)
+        self.assertIn("ProbeId::kIrqDrainTimeout", free[drained:release])
+
     def test_install_enforces_pool_ownership(self) -> None:
         body = strip_comments(function_body(TRAPS.read_text(encoding="utf-8"), "void IrqInstall"))
         self.assertIn("IrqVectorIsPoolAllocatable(vector)", body)

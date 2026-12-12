@@ -393,6 +393,12 @@ enum class ProbeId : u8
     // (reference 1 = HPET, 2 = ACPI PM timer).
     kTscCalibrationFailed,
 
+    // Fired from arch::IrqFreeVector when another CPU was still inside the
+    // vector's handler after the bounded drain wait. The vector is then
+    // quarantined (left allocated, handler cleared) instead of returned to
+    // the pool. ArmedLog: a healthy box never trips it. value = vector.
+    kIrqDrainTimeout,
+
     kCount, // sentinel
 };
 
