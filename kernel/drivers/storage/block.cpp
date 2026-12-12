@@ -435,6 +435,13 @@ bool BlockDeviceIsPartition(u32 handle)
     return d.ops == &kPartitionBlockOps || d.ops == &kPartitionBlockOpsRO;
 }
 
+bool BlockDescNeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count)
+{
+    // Only backends that DMA straight from the caller buffer opt in; everything
+    // else (staging drivers, RAM, partition views, arrays) takes any kernel VA.
+    return d.requires_direct_map_buffer && !BlockBufferIsDmaDirect(buf, u64(count) * d.sector_size);
+}
+
 bool BlockBufferIsDmaDirect(const void* buf, u64 bytes)
 {
     if (buf == nullptr || bytes == 0 || bytes > mm::kDirectMapBytes)
@@ -472,12 +479,6 @@ namespace
 // the range check. 64 KiB chunks bound the allocation; longer transfers loop.
 constexpr u64 kBounceChunkBytes = 64ULL * 1024ULL;
 
-// Only backends that DMA straight from the caller buffer opt in; everything
-// else (staging drivers, RAM, partition views, arrays) takes any kernel VA.
-bool NeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count)
-{
-    return d.requires_direct_map_buffer && !BlockBufferIsDmaDirect(buf, u64(count) * d.sector_size);
-}
 
 // Sectors per bounce chunk: at least one, at most `count`.
 u32 BounceChunkSectors(const BlockDesc& d, u32 count)
@@ -564,7 +565,7 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     // that trusts the layer above.
     if (lba >= d.sector_count || count > d.sector_count - lba)
         return -1;
-    if (NeedsDmaBounce(d, buf, count))
+    if (BlockDescNeedsDmaBounce(d, buf, count))
         return BouncedRead(d, lba, count, buf);
     return d.ops->read(d.cookie, lba, count, buf);
 }
@@ -921,10 +922,31 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             return -1;
     }
 
-    if (NeedsDmaBounce(d, buf, count))
+    if (BlockDescNeedsDmaBounce(d, buf, count))
         return BouncedWrite(d, lba, count, buf);
     return d.ops->write(d.cookie, lba, count, buf);
 }
+
+namespace
+{
+
+// One "no flush" WARN per device: the slot remembers the generation it warned
+// for (generation + 1, so 0 means "never"), and a re-attached device in the
+// same slot gets a fresh generation and warns again.
+constinit u64 g_flush_unsupported_warned_gen[kMaxDevices] = {};
+
+void WarnFlushUnsupportedOnce(u32 handle, const char* name)
+{
+    if (handle >= kMaxDevices)
+        return;
+    const u64 mark = u64(BlockDeviceGeneration(handle)) + 1u;
+    if (__atomic_exchange_n(&g_flush_unsupported_warned_gen[handle], mark, __ATOMIC_RELAXED) == mark)
+        return;
+    core::LogWithString(core::LogLevel::Warn, "block", "no flush support; crash ordering not guaranteed", "dev",
+                        (name != nullptr) ? name : "(unnamed)");
+}
+
+} // namespace
 
 i32 BlockDeviceFlush(u32 handle)
 {
@@ -948,7 +970,11 @@ i32 BlockDeviceFlush(u32 handle)
     // only legitimate nullptr-flush backends today.
     if (d.ops->flush == nullptr)
         return 0;
-    return d.ops->flush(d.cookie);
+    const i32 rc = d.ops->flush(d.cookie);
+    // Partition views forward to their parent, which reports for itself.
+    if (rc == kBlockFlushUnsupported && d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
+        WarnFlushUnsupportedOnce(handle, d.name);
+    return rc;
 }
 
 namespace

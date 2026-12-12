@@ -102,10 +102,13 @@ struct BlockOps
     /// read-only devices — the layer returns -1 without
     /// calling through.
     i32 (*write)(void* cookie, u64 lba, u32 count, const void* buf);
-    /// Optional flush hook. Returns 0 on success, -1 on any
-    /// failure. May be nullptr — the layer treats absent flush
-    /// as "nothing to flush" and returns 0 without calling
-    /// through. Filesystem drivers call this at commit points
+    /// Optional flush hook. Returns 0 once every completed write
+    /// is durable, -1 on any failure, or `kBlockFlushUnsupported`
+    /// when the device has no flush command (completed writes may
+    /// still sit in a volatile cache). May be nullptr: the layer
+    /// treats absent flush as "nothing to flush" and returns 0
+    /// without calling through, so only RAM / read-only backends
+    /// may omit it. Filesystem drivers call this at commit points
     /// (fsync, journal close) so the device persists any
     /// in-flight writes before the call returns.
     i32 (*flush)(void* cookie);
@@ -344,11 +347,23 @@ inline ::duetos::core::Result<void> TryBlockDeviceWrite(u32 handle, u64 lba, u32
     return {};
 }
 
-/// Flush any in-flight writes on `handle`. Returns 0 on success
-/// (including when the backend has no flush op — the layer
-/// treats absent as a no-op success), -1 on failure. Filesystem
-/// drivers call this at commit points so the device persists
-/// before the call returns.
+/// `BlockDeviceFlush` status: the device offers no flush / cache barrier
+/// (e.g. virtio-blk without VIRTIO_BLK_F_FLUSH, which may report a write
+/// complete before committing it). Completed writes are NOT known durable
+/// and crash ordering is not guaranteed, but nothing failed: callers treat it
+/// as "no barrier available" and carry on, never as an I/O error. The layer
+/// logs one WARN per device the first time it is returned.
+inline constexpr i32 kBlockFlushUnsupported = 1;
+
+/// Flush any in-flight writes on `handle`. Returns:
+///   0                       every completed write is durable (also when the
+///                           backend has no flush op: RAM / read-only), and
+///                           under `no-disk-write` (writes are suppressed, so
+///                           there is nothing to make durable);
+///   kBlockFlushUnsupported  the device has no flush command (see above);
+///   negative                I/O error.
+/// Partition views and arrays pass the status through. Filesystem drivers
+/// call this at commit points and test `< 0` for failure.
 i32 BlockDeviceFlush(u32 handle);
 
 /// Hint to the device that sectors [lba, lba+count) no longer
@@ -445,6 +460,11 @@ constexpr bool BlockRangesOverlap(u64 a_start, u64 a_len, u64 b_start, u64 b_len
 /// window's edge is rejected. Rejects null, empty and wrapping ranges. Pure
 /// arithmetic (one translation per page); safe from any context.
 bool BlockBufferIsDmaDirect(const void* buf, u64 bytes);
+
+/// The bounce decision BlockDeviceRead/Write make for `count` sectors of
+/// device `d` at `buf`: true iff `d.requires_direct_map_buffer` and the
+/// buffer fails `BlockBufferIsDmaDirect`.
+bool BlockDescNeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count);
 
 /// Overflow-safe total byte-count calculation for `sector_count` sectors of
 /// `sector_size` bytes. Rejects zero counts/sizes and 64-bit multiplication

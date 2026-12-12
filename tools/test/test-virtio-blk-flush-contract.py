@@ -2,9 +2,12 @@
 """virtio-blk flush contract (w2l).
 
 VIRTIO_BLK_T_FLUSH is only valid once VIRTIO_BLK_F_FLUSH (bit 9) was
-negotiated; without it the device is write-through (virtio 1.x section 5.2.5)
-and BlockDeviceFlush succeeds without a request. Under no-disk-write the flush
-returns 0 like AHCI / NVMe. FAT32 durability relies on this being real.
+negotiated. A device that did not offer F_FLUSH may complete a write before
+committing it (virtio 1.2 section 5.2.6.2), so the flush must report
+kBlockFlushUnsupported (no barrier, not an I/O error) instead of a 0 that
+would claim durability. Under no-disk-write every write was suppressed, so 0
+is honest (matches AHCI / NVMe). Partition / RAID forwarding passes the status
+through; drivers/storage/block.h documents the three-way result.
 """
 
 from __future__ import annotations
@@ -35,10 +38,22 @@ class VirtioBlkFlushContract(unittest.TestCase):
         body = function_body("i32 VirtioBlkBlockFlush")
         self.assertIn("VirtioBlkDecideFlush(", body)
         self.assertIn("dev->flush", body)
+        self.assertRegex(
+            body,
+            r"VirtioBlkFlushAction::Unsupported\)\s*return\s+duetos::drivers::storage::kBlockFlushUnsupported;",
+        )
         decide = function_body("constexpr VirtioBlkFlushAction VirtioBlkDecideFlush")
-        self.assertIn("boot_no_disk_write || !flush_negotiated", decide)
-        self.assertIn("return VirtioBlkFlushAction::NoOpSuccess", decide)
+        # no-disk-write -> 0 is checked before negotiation; no F_FLUSH never
+        # reports durable success.
+        self.assertRegex(decide, r"if \(boot_no_disk_write\)\s*return VirtioBlkFlushAction::NoOpSuccess;")
+        self.assertRegex(decide, r"if \(!flush_negotiated\)\s*return VirtioBlkFlushAction::Unsupported;")
+        self.assertNotIn("|| !flush_negotiated", decide)
 
+    def test_block_layer_status_is_positive_and_distinct(self) -> None:
+        header = (ROOT / "kernel/drivers/storage/block.h").read_text(encoding="utf-8")
+        match = re.search(r"inline constexpr i32 kBlockFlushUnsupported\s*=\s*(\d+)\s*;", header)
+        self.assertIsNotNone(match)
+        self.assertGreater(int(match.group(1)), 0)
 
 if __name__ == "__main__":
     unittest.main()

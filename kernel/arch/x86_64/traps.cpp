@@ -1621,7 +1621,8 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         {
             ++g_irq_counts_per_cpu[cpu_id][v];
         }
-        const IrqHandler h = g_irq_handlers[v];
+        // Acquire pairs with IrqInstall / IrqFreeVector's release stores.
+        const IrqHandler h = __atomic_load_n(&g_irq_handlers[v], __ATOMIC_ACQUIRE);
         // Sanity-check `h` is in kernel .text before the indirect call.
         // A corrupted entry (concurrent IrqInstall scribble, table-
         // adjacent overflow, slab class collision) lands here. The

@@ -17,11 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 KERNEL = ROOT / "kernel"
 TRAPS = KERNEL / "arch/x86_64/traps.cpp"
 
-# hda.cpp TeardownMsi is being handed to lane w2l after another lane's commit;
-# IrqInstall routes its nullptr call to IrqFreeVector meanwhile, so it no
-# longer leaks. Remove this entry when that call becomes IrqFreeVector.
-PENDING = {KERNEL / "drivers/audio/hda.cpp"}
-
 NULL_INSTALL = re.compile(r"\bIrqInstall\s*\((?:[^;()]|\([^;()]*\))*,\s*nullptr\s*\)")
 
 
@@ -40,7 +35,7 @@ class IrqVectorFreeContract(unittest.TestCase):
     def test_no_bare_null_install_outside_traps(self) -> None:
         offenders = []
         for path in sorted(KERNEL.rglob("*")):
-            if path.suffix not in (".cpp", ".h") or path == TRAPS or path in PENDING:
+            if path.suffix not in (".cpp", ".h") or path == TRAPS:
                 continue
             code = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
             for match in NULL_INSTALL.finditer(code):
@@ -60,6 +55,15 @@ class IrqVectorFreeContract(unittest.TestCase):
         self.assertIn("IrqVectorIsPoolAllocatable(vector)", body)
         self.assertIn("IrqFreeVector(vector)", body)
         self.assertIn("g_irq_vector_pool.IsAllocated(vector)", body)
+
+    def test_hda_masks_msi_before_freeing_vector(self) -> None:
+        hda = strip_comments((KERNEL / "drivers/audio/hda.cpp").read_text(encoding="utf-8"))
+        body = function_body(hda, "void TeardownMsi")
+        intctl = body.index("Mmio32Write(a, kHdaRegIntctl, 0)")
+        msi_off = body.index("hdr & ~(1u << 16)")
+        free = body.index("arch::IrqFreeVector(g.msi_vector)")
+        self.assertLess(intctl, free)
+        self.assertLess(msi_off, free)
 
     def test_sci_above_isa_band_uses_the_pool(self) -> None:
         sci = strip_comments((KERNEL / "acpi/acpi_sci.cpp").read_text(encoding="utf-8"))

@@ -171,15 +171,17 @@ inline bool VirtioBlkAllowsDiskMutation(bool dev_read_only)
 }
 
 // Flush policy. VIRTIO_BLK_T_FLUSH may only be sent once VIRTIO_BLK_F_FLUSH
-// (bit 9) was negotiated. Without it the device cache mode is write-through
-// (virtio 1.x section 5.2.5: absent F_CONFIG_WCE the cache is writeback iff F_FLUSH
-// is negotiated), so a completed write is already durable and the flush is a
-// successful no-op. Under `no-disk-write` nothing was written: also a no-op
-// success, matching AHCI / NVMe.
+// (bit 9) was negotiated. A device that did not offer F_FLUSH may report a
+// write complete before committing it (virtio 1.2 section 5.2.6.2), so there
+// is no barrier to issue and no durability to promise: the flush reports
+// Unsupported (kBlockFlushUnsupported), never a silent 0. Under
+// `no-disk-write` every write was suppressed, so nothing awaits commit and 0
+// is honest (matches AHCI / NVMe).
 enum class VirtioBlkFlushAction : u8
 {
     Fail,
     NoOpSuccess,
+    Unsupported,
     Submit,
 };
 
@@ -187,8 +189,10 @@ constexpr VirtioBlkFlushAction VirtioBlkDecideFlush(bool device_up, bool boot_no
 {
     if (!device_up)
         return VirtioBlkFlushAction::Fail;
-    if (boot_no_disk_write || !flush_negotiated)
+    if (boot_no_disk_write)
         return VirtioBlkFlushAction::NoOpSuccess;
+    if (!flush_negotiated)
+        return VirtioBlkFlushAction::Unsupported;
     return VirtioBlkFlushAction::Submit;
 }
 
@@ -233,8 +237,8 @@ inline constexpr u64 kBlkFeatureSegMax = 1ULL << 2;
 inline constexpr u64 kBlkFeatureGeometry = 1ULL << 4;
 inline constexpr u64 kBlkFeatureRo = 1ULL << 5;
 inline constexpr u64 kBlkFeatureBlkSize = 1ULL << 6;
-// VIRTIO_BLK_F_FLUSH (bit 9): device accepts VIRTIO_BLK_T_FLUSH and, absent
-// F_CONFIG_WCE, runs a write-back cache (see VirtioBlkDecideFlush).
+// VIRTIO_BLK_F_FLUSH (bit 9): device accepts VIRTIO_BLK_T_FLUSH. Without it
+// writes have no durability barrier (see VirtioBlkDecideFlush).
 inline constexpr u64 kBlkFeatureFlush = 1ULL << 9;
 // VIRTIO_BLK_F_DISCARD (bit 13) — host accepts deallocate hints.
 // virtio 1.2 §5.2.5. Required for the SSD-style "unlink == TRIM"
@@ -788,6 +792,8 @@ i32 VirtioBlkBlockFlush(void* cookie)
         return -1;
     if (action == VirtioBlkFlushAction::NoOpSuccess)
         return 0;
+    if (action == VirtioBlkFlushAction::Unsupported)
+        return duetos::drivers::storage::kBlockFlushUnsupported;
 
     // VIRTIO_BLK_T_FLUSH: header.sector is ignored, no data
     // descriptor — the chain is header + status only (mid_len ==

@@ -1461,12 +1461,16 @@ void TeardownMsi(const AudioControllerInfo& a)
 {
     if (g.msi_vector == 0u)
         return;
+    // Silence the source before the vector goes back to the pool: controller
+    // interrupts off (INTCTL), then MSI Enable cleared so the function can no
+    // longer post this vector. Only then is the vector freed, so a later
+    // IrqAllocVector owner never receives a stale HDA message.
     Mmio32Write(a, kHdaRegIntctl, 0);
     const pci::DeviceAddress addr{a.bus, a.device, a.function, 0};
     const u32 hdr = pci::PciConfigRead32(addr, g.msi_cap);
     if (hdr != 0xFFFFFFFFu && (hdr & 0xFFu) == pci::kPciCapMsi)
         pci::PciConfigWrite32(addr, g.msi_cap, hdr & ~(1u << 16));
-    arch::IrqInstall(g.msi_vector, nullptr);
+    arch::IrqFreeVector(g.msi_vector);
     g.msi_vector = 0u;
     g.msi_cap = 0u;
 }

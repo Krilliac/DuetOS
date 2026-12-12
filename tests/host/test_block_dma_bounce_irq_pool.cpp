@@ -11,8 +11,9 @@
 //      hands out a reserved fixed vector (syscall gate 0x80, VT-d 0x58) and
 //      freed vectors return to the pool (failed MSI/MSI-X binds used to leak).
 //
-// On the host every pointer is outside the kernel direct-map window, so the
-// block layer bounces every hardware-device buffer; the fake backend checks it
+// mm::TryVirtToPhys is a controllable stub (identity direct map plus scripted
+// remapped / missing pages). Host heap and stack pointers fall outside the
+// direct-map window, so the block layer bounces them; the fake backend checks it
 // only ever receives a live KMalloc chunk, never the caller's buffer.
 
 #include "host_test_helper.h"
@@ -37,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -85,6 +87,28 @@ void KFree(void* ptr)
 }
 } // namespace duetos::mm
 
+// Controllable stand-in for kernel/mm/page.cpp TryVirtToPhys: the direct map
+// is identity (phys = virt - base) except pages listed in g_page_phys
+// (remapped, e.g. a KASLR-slid page) or g_page_missing (no translation).
+std::atomic<int> g_flush_unsupported_warns{0}; // "no flush support" WARNs seen
+std::map<duetos::u64, duetos::u64> g_page_phys;
+std::set<duetos::u64> g_page_missing;
+
+namespace duetos::mm
+{
+bool TryVirtToPhys(uptr virt, PhysAddr* out_phys)
+{
+    if (out_phys == nullptr || virt < kKernelVirtualBase || virt - kKernelVirtualBase >= kDirectMapBytes)
+        return false;
+    const u64 page = virt & ~(kPageSize - 1);
+    if (g_page_missing.count(page) != 0)
+        return false;
+    auto it = g_page_phys.find(page);
+    *out_phys = (it != g_page_phys.end()) ? it->second + (virt - page) : virt - kKernelVirtualBase;
+    return true;
+}
+} // namespace duetos::mm
+
 namespace duetos::util
 {
 void SatLogClamp(const char*, u64, u64, void*) {}
@@ -127,7 +151,11 @@ namespace duetos::core
 }
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
-void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char* msg, const char*, const char*, const char*, u32)
+{
+    if (msg != nullptr && std::strstr(msg, "no flush support") != nullptr)
+        g_flush_unsupported_warns.fetch_add(1);
+}
 void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
 TraceScope::TraceScope(const char*, const char*) : m_subsystem(nullptr), m_name(nullptr), m_enter_us(0), m_slot(-1) {}
 TraceScope::~TraceScope() {}
@@ -150,6 +178,9 @@ struct FakeDisk
     u32 max_count = 0;
     u32 bad_buffers = 0;
     bool fail_reads = false;
+    const void* last_buf = nullptr;
+    i32 flush_rc = 0;
+    u32 flushes = 0;
 };
 
 void NoteOp(FakeDisk* d, const void* buf, u32 count)
@@ -180,11 +211,21 @@ i32 FakeWrite(void* c, u64 lba, u32 count, const void* buf)
     auto* d = static_cast<FakeDisk*>(c);
     NoteOp(d, buf, count);
     ++d->writes;
+    d->last_buf = buf;
+    if (reinterpret_cast<uptr>(buf) >= mm::kKernelVirtualBase)
+        return 0; // fake kernel VA from the page-map scenarios: record only
     std::memcpy(d->media.data() + lba * d->sector_size, buf, u64(count) * d->sector_size);
     return 0;
 }
 
-constinit const BlockOps kFakeOps = {&FakeRead, &FakeWrite, nullptr, nullptr};
+i32 FakeFlush(void* c)
+{
+    auto* d = static_cast<FakeDisk*>(c);
+    ++d->flushes;
+    return d->flush_rc;
+}
+
+constinit const BlockOps kFakeOps = {&FakeRead, &FakeWrite, &FakeFlush, nullptr};
 
 u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors, bool direct_map_dma = true)
 {
@@ -221,16 +262,108 @@ void TestDmaDirectPredicate()
     EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base), mm::kDirectMapBytes + 1));
 
     // KASLR-slid kernel image window [base+2 MiB, base+4 MiB) -> phys + 16 MiB
-    // (real kernel/mm/page.cpp). A buffer is physically contiguous only if it
-    // stays wholly inside or wholly outside that window.
-    mm::SetKernelPhysSlide(0x200000, 0x400000, 0x1000000);
+    // (the slide page.cpp applies), modelled page by page in the stub. A buffer
+    // is physically contiguous only if it stays wholly inside or outside it.
+    for (u64 off = 0x200000; off < 0x400000; off += mm::kPageSize)
+        g_page_phys[base + off] = off + 0x1000000;
     EXPECT_TRUE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x300000), 0x2000));    // inside
     EXPECT_TRUE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x100000), 0x100000));  // ends at window
     EXPECT_TRUE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x400000), 0x3000));    // starts after
     EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x3FF800), 0x1000));   // straddles end
     EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x1FF000), 0x2000));   // straddles start
     EXPECT_FALSE(BlockBufferIsDmaDirect(reinterpret_cast<void*>(base + 0x100000), 0x400000)); // spans window
-    mm::SetKernelPhysSlide(0, 0, 0);
+    g_page_phys.clear();
+}
+
+// The page-by-page contiguity walk in BlockBufferIsDmaDirect, driven through
+// the controllable TryVirtToPhys stub, and the bounce-vs-direct decision a
+// flagged backend gets for each layout.
+void TestDirectMapPageWalk()
+{
+    const u64 base = mm::kKernelVirtualBase;
+    static FakeDisk disk;
+    const u32 h = RegisterFake(disk, "fakewalk0", 512, 64);
+    EXPECT_NE(h, kBlockHandleInvalid);
+    BlockDesc flagged{};
+    flagged.sector_size = 512;
+    flagged.requires_direct_map_buffer = true;
+    BlockDesc staging = flagged;
+    staging.requires_direct_map_buffer = false;
+    auto at = [](u64 off) { return reinterpret_cast<void*>(mm::kKernelVirtualBase + off); };
+
+    // Contiguous across 3 pages: direct, and the backend gets the very pointer.
+    g_page_phys.clear();
+    g_page_missing.clear();
+    EXPECT_TRUE(BlockBufferIsDmaDirect(at(0x10200), 0x2400));
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(flagged, at(0x10200), 18));
+    EXPECT_EQ(BlockDeviceWrite(h, 0, 18, at(0x10200)), 0);
+    EXPECT_TRUE(disk.last_buf == at(0x10200));
+
+    // Second page remapped (a buffer straddling the slid kernel window edge).
+    g_page_phys[base + 0x11000] = 0x900000;
+    EXPECT_FALSE(BlockBufferIsDmaDirect(at(0x10200), 0x2400));
+    EXPECT_TRUE(BlockDescNeedsDmaBounce(flagged, at(0x10200), 18));
+    EXPECT_TRUE(BlockBufferIsDmaDirect(at(0x11000), 0x1000)); // wholly inside the remapped page
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(flagged, at(0x11000), 8));
+    // Remapped run that is itself contiguous: still direct.
+    g_page_phys[base + 0x12000] = 0x901000;
+    EXPECT_TRUE(BlockBufferIsDmaDirect(at(0x11000), 0x2000));
+    g_page_phys.clear();
+
+    // A page with no translation in the middle: bounce; before it: direct.
+    g_page_missing.insert(base + 0x21000);
+    EXPECT_TRUE(BlockDescNeedsDmaBounce(flagged, at(0x20000), 16));
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(flagged, at(0x20000), 8));
+    g_page_missing.insert(base + 0x30000);
+    EXPECT_TRUE(BlockDescNeedsDmaBounce(flagged, at(0x30000), 1)); // first page missing
+    g_page_missing.clear();
+
+    // Outside the window (kernel stack band): bounce.
+    EXPECT_TRUE(BlockDescNeedsDmaBounce(flagged, reinterpret_cast<void*>(0xFFFFFFFFE0000000ULL), 1));
+
+    // A staging backend is never bounced, whatever the layout.
+    g_page_phys[base + 0x11000] = 0x900000;
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(staging, at(0x10200), 18));
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(staging, reinterpret_cast<void*>(0xFFFFFFFFE0000000ULL), 1));
+    g_page_phys.clear();
+}
+
+void TestFlushStatusPassThrough()
+{
+    static FakeDisk disk;
+    const u32 h = RegisterFake(disk, "fakeflush0", 512, 64);
+    const u32 part = PartitionBlockDeviceCreate("fakeflush0p1", h, 8, 63);
+    EXPECT_NE(part, kBlockHandleInvalid);
+    g_flush_unsupported_warns.store(0);
+
+    disk.flush_rc = 0;
+    EXPECT_EQ(BlockDeviceFlush(h), 0);
+    disk.flush_rc = -1;
+    EXPECT_EQ(BlockDeviceFlush(h), -1);
+    EXPECT_EQ(BlockDeviceFlush(part), -1);
+
+    // Unsupported passes through the device and the partition view unchanged,
+    // and warns once per device (the partition reports via its parent).
+    disk.flush_rc = kBlockFlushUnsupported;
+    EXPECT_EQ(BlockDeviceFlush(h), kBlockFlushUnsupported);
+    EXPECT_EQ(BlockDeviceFlush(h), kBlockFlushUnsupported);
+    EXPECT_EQ(BlockDeviceFlush(part), kBlockFlushUnsupported);
+    EXPECT_EQ(g_flush_unsupported_warns.load(), 1);
+    EXPECT_TRUE(kBlockFlushUnsupported > 0); // `< 0` callers carry on
+
+    // A re-attached device in the same slot warns again.
+    BlockDesc desc{};
+    desc.name = "fakeflush0";
+    desc.ops = &kFakeOps;
+    desc.cookie = &disk;
+    desc.sector_size = 512;
+    desc.sector_count = 64;
+    EXPECT_TRUE(BlockDeviceUnregister(h));
+    const u32 h2 = BlockDeviceReattach(h, desc);
+    EXPECT_EQ(h2, h);
+    EXPECT_EQ(BlockDeviceFlush(h2), kBlockFlushUnsupported);
+    EXPECT_EQ(g_flush_unsupported_warns.load(), 2);
+    disk.flush_rc = 0;
 }
 
 void TestUnflaggedBackendSeesCallerBuffer()
@@ -456,14 +589,15 @@ void TestVirtioBlkFlushPolicy()
 {
     using duetos::drivers::virtio::VirtioBlkDecideFlush;
     using duetos::drivers::virtio::VirtioBlkFlushAction;
-    // T_FLUSH only after F_FLUSH was negotiated; otherwise the device is
-    // write-through and the flush succeeds without a request.
+    // T_FLUSH only after F_FLUSH was negotiated; otherwise the device offers
+    // no barrier and the flush reports Unsupported, never a silent 0.
     EXPECT_TRUE(VirtioBlkDecideFlush(true, false, true) == VirtioBlkFlushAction::Submit);
-    EXPECT_TRUE(VirtioBlkDecideFlush(true, false, false) == VirtioBlkFlushAction::NoOpSuccess);
+    EXPECT_TRUE(VirtioBlkDecideFlush(true, false, false) == VirtioBlkFlushAction::Unsupported);
     // no-disk-write: nothing was written, so 0 (matches AHCI / NVMe), never -1.
     EXPECT_TRUE(VirtioBlkDecideFlush(true, true, true) == VirtioBlkFlushAction::NoOpSuccess);
     EXPECT_TRUE(VirtioBlkDecideFlush(false, false, true) == VirtioBlkFlushAction::Fail);
     EXPECT_TRUE(VirtioBlkDecideFlush(false, true, false) == VirtioBlkFlushAction::Fail);
+    EXPECT_TRUE(VirtioBlkDecideFlush(true, true, false) == VirtioBlkFlushAction::NoOpSuccess);
 }
 
 void TestIrqTrapsFunctions()
@@ -579,6 +713,8 @@ void TestIrqAllocFreeStress()
 int main()
 {
     TestDmaDirectPredicate();
+    TestDirectMapPageWalk();
+    TestFlushStatusPassThrough();
     TestUnflaggedBackendSeesCallerBuffer();
     TestBounceStackAndHeapBuffers();
     TestGptInstallUsesDmaSafeBuffers();

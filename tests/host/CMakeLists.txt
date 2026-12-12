@@ -5665,7 +5665,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/gpt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
-        "${CMAKE_SOURCE_DIR}/../../kernel/mm/page.cpp"
 )
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "void IrqInstall" w2l_irq_install)
 host_kernel_function(block_dma_bounce_irq_pool arch/x86_64/traps.cpp "u8 IrqAllocVector" w2l_irq_alloc_vector)
@@ -5674,6 +5673,16 @@ target_link_libraries(test_block_dma_bounce_irq_pool PRIVATE Threads::Threads)
 # block.cpp now translates through mm::TryVirtToPhys; this older target links
 # block.cpp without kernel/mm/page.cpp, so give it the always-fail stub.
 target_sources(test_storage_acpi_usb_hardening PRIVATE host_stub_try_virt_to_phys.cpp)
+if(NOT MSVC)
+# w2l (cycle 3): RAID flush status aggregation (0 / kBlockFlushUnsupported /
+# error) against a scripted per-member BlockDeviceFlush shim.
+add_host_test(storage_raid_flush_status)
+target_compile_definitions(test_storage_raid_flush_status PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_storage_raid_flush_status
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/raid.cpp"
+)
+endif()
 
 # Lane w2g (deep-pass review of A-S3): boot self-test credential window
 # lifecycle. Same sources as auth_persist_wave22, built with boot self-tests

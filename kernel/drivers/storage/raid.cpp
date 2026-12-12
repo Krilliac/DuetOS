@@ -629,6 +629,10 @@ i32 RaidBlockFlush(void* cookie)
         return -1;
     }
 
+    // A member answering kBlockFlushUnsupported flushed nothing but failed
+    // nothing either: it stays Online and the array reports Unsupported
+    // (no barrier for the whole array). Any array-level error wins over it.
+    bool any_unsupported = false;
     if (arr.level == RaidLevel::Raid5)
     {
         u32 flushed = 0u;
@@ -639,9 +643,11 @@ i32 RaidBlockFlush(void* cookie)
             {
                 continue;
             }
-            if (BlockDeviceFlush(arr.member_handles[m]) == 0)
+            const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+            if (rc >= 0)
             {
                 ++flushed;
+                any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
             }
             else
             {
@@ -649,18 +655,22 @@ i32 RaidBlockFlush(void* cookie)
                 ++arr.failover_count;
             }
         }
-        return (flushed >= arr.member_count - 1u) ? 0 : -1;
+        if (flushed < arr.member_count - 1u)
+            return -1;
+        return any_unsupported ? kBlockFlushUnsupported : 0;
     }
     if (arr.level != RaidLevel::Raid1)
     {
         for (u32 m = 0u; m < arr.member_count; ++m)
         {
-            if (BlockDeviceFlush(arr.member_handles[m]) != 0)
+            const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+            if (rc < 0)
             {
                 return -1;
             }
+            any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
         }
-        return 0;
+        return any_unsupported ? kBlockFlushUnsupported : 0;
     }
 
     RaidIoSegment segs[kRaidMaxMembers] = {};
@@ -674,9 +684,11 @@ i32 RaidBlockFlush(void* cookie)
     for (u32 i = 0u; i < seg_count; ++i)
     {
         const u32 m = segs[i].member_idx;
-        if (BlockDeviceFlush(arr.member_handles[m]) == 0)
+        const i32 rc = BlockDeviceFlush(arr.member_handles[m]);
+        if (rc >= 0)
         {
             ++succeeded;
+            any_unsupported = any_unsupported || rc == kBlockFlushUnsupported;
         }
         else
         {
@@ -684,7 +696,9 @@ i32 RaidBlockFlush(void* cookie)
             ++arr.failover_count;
         }
     }
-    return (succeeded > 0u) ? 0 : -1;
+    if (succeeded == 0u)
+        return -1;
+    return any_unsupported ? kBlockFlushUnsupported : 0;
 }
 
 i32 RaidBlockDiscard(void* cookie, u64 lba, u32 count)
@@ -1229,7 +1243,7 @@ bool RaidRebuildMember(u32 array_id, u32 member_idx)
         return false;
     }
 
-    if (BlockDeviceFlush(dst_handle) != 0)
+    if (BlockDeviceFlush(dst_handle) < 0) // Unsupported is no barrier, not a fault
     {
         arr.member_health[member_idx] = RaidMemberHealth::Faulted;
         return false;
@@ -1645,7 +1659,7 @@ void RaidSelfTest()
             tx_buf[s * kSectorSize + b] = static_cast<u8>(0xA0u ^ ((s * 19u + b) & 0xFFu));
         }
     }
-    if (BlockDeviceWrite(r1_handle, 0u, 4u, tx_buf) != 0 || BlockDeviceFlush(r1_handle) != 0)
+    if (BlockDeviceWrite(r1_handle, 0u, 4u, tx_buf) != 0 || BlockDeviceFlush(r1_handle) < 0)
     {
         cleanup(kRaidInvalidArray, r1_id);
         SerialWrite("[raid-selftest] FAIL: RAID-1 initial write/flush failed\n");
