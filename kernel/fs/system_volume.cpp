@@ -119,15 +119,40 @@ bool WriteRecord(const fat32::Volume* v, const SystemVolumeRecord& rec)
                                                   sizeof(buf)) == fat32::Fat32ReplaceStatus::Committed;
 }
 
-bool OwnedWritable(const fat32::Volume* v)
+// A volume selection may consider: DuetOS-owned, writable, and not a RAM
+// disk (self-test scratch disks are never the system volume).
+bool Candidate(const fat32::Volume* v)
 {
-    return v != nullptr && fat32::Fat32VolumeIsDuetOsOwned(v) && !fat32::Fat32VolumeIsReadOnly(v);
+    return v != nullptr && fat32::Fat32VolumeIsDuetOsOwned(v) && !fat32::Fat32VolumeIsReadOnly(v) &&
+           !drivers::storage::BlockDeviceIsRamBacked(v->block_handle);
+}
+
+bool HoldsFile(const fat32::Volume* v, const char* path)
+{
+    fat32::DirEntry e{};
+    return fat32::Fat32LookupPath(v, path, &e) && (e.attributes & fat32::internal::kAttrDirectory) == 0;
 }
 
 bool HoldsBootSlotRecord(const fat32::Volume* v)
 {
-    fat32::DirEntry e{};
-    return fat32::Fat32LookupPath(v, kBootSlotRecordPath, &e) && (e.attributes & fat32::internal::kAttrDirectory) == 0;
+    return HoldsFile(v, kBootSlotRecordPath);
+}
+
+// Files only an install (or a boot that ran from it) leaves behind. An
+// unrecorded volume holding any of them is a legacy install.
+bool HoldsLegacyInstallEvidence(const fat32::Volume* v)
+{
+    return HoldsBootSlotRecord(v) || HoldsFile(v, "/boot/.duetos-installed") || HoldsFile(v, "/GUARD.DAT") ||
+           HoldsFile(v, "/TPMBASE.DAT");
+}
+
+// The physical disk a volume sits on: the parent of a partition view, else
+// the device itself.
+u32 DiskOf(const fat32::Volume* v)
+{
+    u32 parent = 0;
+    u64 first_lba = 0;
+    return drivers::storage::BlockDevicePartitionOf(v->block_handle, &parent, &first_lba) ? parent : v->block_handle;
 }
 
 } // namespace
@@ -241,61 +266,108 @@ bool SystemVolumeRecordInstall(const fat32::Volume* esp, const fat32::Volume* sy
 namespace
 {
 
-// Legacy installs (no record on any owned volume): adopt the first writable
-// owned volume as system and the first one holding the boot-slot record as
-// ESP, record them, and say so loudly. Trust on first use (system_volume.h).
-SystemVolumeSelectResult MigrateLegacy(const fat32::Volume* first_owned)
+using fat32::internal::Fat32SelectionState;
+
+// What the current registry says, computed without writing anything.
+struct Decision
 {
+    SystemVolumeSelectResult result = SystemVolumeSelectResult::NoOwnedVolumes;
+    const fat32::Volume* system = nullptr;
     const fat32::Volume* esp = nullptr;
+};
+
+// The ESP of the install whose system record is `system_rec` on `system`:
+// the system volume itself, or the one matching Esp-role volume with the
+// same install id (nullptr when none or several).
+const fat32::Volume* RecordedEsp(const fat32::Volume* system, const SystemVolumeRecord& system_rec)
+{
+    if ((system_rec.roles & kSystemVolumeRoleEsp) != 0)
+        return system;
+    const fat32::Volume* esp = nullptr;
+    u32 esp_matches = 0;
     const u32 count = fat32::Fat32VolumeCount();
-    for (u32 i = 0; i < count && esp == nullptr; ++i)
+    for (u32 i = 0; i < count; ++i)
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
-        if (OwnedWritable(v) && HoldsBootSlotRecord(v))
-            esp = v;
+        SystemVolumeRecord rec{};
+        if (!Candidate(v) || v == system || ReadRecord(v, &rec) != RecordRead::Ok)
+            continue;
+        if ((rec.roles & kSystemVolumeRoleEsp) == 0 ||
+            !BytesEqual(rec.install_id, system_rec.install_id, sizeof(rec.install_id)) ||
+            !IdentityMatches(rec.identity, SystemVolumeIdentityOf(v)))
+            continue;
+        ++esp_matches;
+        esp = v;
     }
-    KLOG_WARN("fs/sysvol", "no install record on any DuetOS volume: legacy migration adopts the first owned "
-                           "volume as the system volume (trust on first use) and records it");
-    SystemVolumeRecord sys_rec{};
-    sys_rec.identity = SystemVolumeIdentityOf(first_owned);
-    core::RandomFillBytes(sys_rec.install_id, sizeof(sys_rec.install_id));
-    sys_rec.roles = kSystemVolumeRoleSystem | (esp == first_owned ? kSystemVolumeRoleEsp : 0u);
-    bool recorded = sys_rec.identity.kind != SystemVolumeIdKind::None && WriteRecord(first_owned, sys_rec);
-    if (recorded && esp != nullptr && esp != first_owned)
-    {
-        SystemVolumeRecord esp_rec = sys_rec;
-        esp_rec.identity = SystemVolumeIdentityOf(esp);
-        esp_rec.roles = kSystemVolumeRoleEsp;
-        recorded = esp_rec.identity.kind != SystemVolumeIdKind::None && WriteRecord(esp, esp_rec);
-    }
-    if (!recorded)
-        KLOG_WARN("fs/sysvol", "legacy migration could not write the install record; adopted for this boot only");
-    fat32::internal::Fat32SetSelectedVolumes(first_owned, esp);
-    return SystemVolumeSelectResult::Migrated;
+    if (esp_matches > 1)
+        KLOG_WARN_V("fs/sysvol", "several volumes claim to be the recorded ESP; selecting none", esp_matches);
+    return esp_matches == 1 ? esp : nullptr;
 }
 
-} // namespace
-
-SystemVolumeSelectResult SystemVolumeSelect()
+// Legacy decision (no record on any candidate). Volumes holding install
+// evidence must all sit on one disk; the system volume is the first
+// unrecorded candidate on that disk, the ESP the first one there holding
+// the boot-slot record. With no evidence anywhere, the first candidate.
+Decision DecideLegacy(const fat32::Volume* first_candidate, u32 evidence_count, u32 evidence_disk,
+                      bool evidence_on_several_disks)
 {
-    const fat32::Volume* first_owned = nullptr;
+    Decision d{};
+    if (evidence_on_several_disks)
+    {
+        KLOG_WARN("fs/sysvol", "legacy install evidence on more than one disk; selecting none");
+        d.result = SystemVolumeSelectResult::Ambiguous;
+        return d;
+    }
+    const u32 count = fat32::Fat32VolumeCount();
+    for (u32 i = 0; i < count; ++i)
+    {
+        const fat32::Volume* v = fat32::Fat32Volume(i);
+        if (!Candidate(v) || (evidence_count != 0 && DiskOf(v) != evidence_disk))
+            continue;
+        if (d.system == nullptr)
+            d.system = v;
+        if (d.esp == nullptr && HoldsBootSlotRecord(v))
+            d.esp = v;
+    }
+    if (d.system == nullptr)
+        d.system = first_candidate;
+    d.result = SystemVolumeSelectResult::Migrated;
+    return d;
+}
+
+Decision Decide()
+{
+    const fat32::Volume* first_candidate = nullptr;
     const fat32::Volume* system = nullptr;
     SystemVolumeRecord system_rec{};
     u32 system_matches = 0;
     bool any_record = false;
+    u32 evidence_count = 0; // unrecorded candidates holding install evidence
+    u32 evidence_disk = 0;
+    bool evidence_on_several_disks = false;
 
     const u32 count = fat32::Fat32VolumeCount();
     for (u32 i = 0; i < count; ++i)
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
-        if (!OwnedWritable(v))
+        if (!Candidate(v))
             continue;
-        if (first_owned == nullptr)
-            first_owned = v;
+        if (first_candidate == nullptr)
+            first_candidate = v;
         SystemVolumeRecord rec{};
         const RecordRead rr = ReadRecord(v, &rec);
         if (rr == RecordRead::Absent)
+        {
+            if (HoldsLegacyInstallEvidence(v))
+            {
+                const u32 disk = DiskOf(v);
+                if (evidence_count != 0 && disk != evidence_disk)
+                    evidence_on_several_disks = true;
+                evidence_disk = disk;
+                ++evidence_count;
+            }
             continue;
+        }
         any_record = true;
         if (rr == RecordRead::Bad)
         {
@@ -314,66 +386,147 @@ SystemVolumeSelectResult SystemVolumeSelect()
         system_rec = rec;
     }
 
-    if (first_owned == nullptr)
-        return SystemVolumeSelectResult::NoOwnedVolumes; // not latched: probe again later
+    Decision d{};
+    if (first_candidate == nullptr)
+        return d; // NoOwnedVolumes
     if (system_matches > 1)
     {
         KLOG_WARN_V("fs/sysvol", "several volumes claim to be the recorded system volume; selecting none",
                     system_matches);
-        fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr);
-        return SystemVolumeSelectResult::Ambiguous;
+        d.result = SystemVolumeSelectResult::Ambiguous;
+        return d;
     }
-    if (system_matches == 0)
+    if (system_matches == 1 && evidence_count != 0)
     {
-        if (!any_record)
-            return MigrateLegacy(first_owned);
-        KLOG_WARN("fs/sysvol", "recorded system volume not found; system files stay RAM-only this boot");
-        fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr);
-        return SystemVolumeSelectResult::NoMatch;
+        // A recorded volume next to an unrecorded legacy install: a stick
+        // carrying its own record must not win over a real install that
+        // predates records (it would supply GUARD.DAT / TPMBASE.DAT).
+        KLOG_WARN_V("fs/sysvol", "recorded system volume next to an unrecorded legacy install; selecting none",
+                    evidence_count);
+        d.result = SystemVolumeSelectResult::Ambiguous;
+        return d;
     }
+    if (system_matches == 1)
+    {
+        d.result = SystemVolumeSelectResult::Selected;
+        d.system = system;
+        d.esp = RecordedEsp(system, system_rec);
+        return d;
+    }
+    if (any_record)
+    {
+        KLOG_WARN("fs/sysvol", "recorded system volume not found; system files stay RAM-only for now");
+        d.result = SystemVolumeSelectResult::NoMatch;
+        return d;
+    }
+    return DecideLegacy(first_candidate, evidence_count, evidence_disk, evidence_on_several_disks);
+}
 
-    // The ESP of the same install: the system volume itself, or the one
-    // matching volume with the Esp role and the same install id.
-    const fat32::Volume* esp = nullptr;
-    if ((system_rec.roles & kSystemVolumeRoleEsp) != 0)
+bool DeleteRecord(const fat32::Volume* v)
+{
+    SystemFileWriteScope scope(v);
+    return fat32::Fat32DeleteAtPath(v, kSystemVolumeRecordPath);
+}
+
+// Write the legacy adoption's records (system first, then a separate ESP);
+// all or nothing: a failed ESP write removes the system record again, so a
+// half-recorded install can never turn into a permanent NoMatch.
+bool RecordLegacyAdoption(const fat32::Volume* system, const fat32::Volume* esp)
+{
+    SystemVolumeRecord sys_rec{};
+    sys_rec.identity = SystemVolumeIdentityOf(system);
+    if (sys_rec.identity.kind == SystemVolumeIdKind::None)
+        return false;
+    core::RandomFillBytes(sys_rec.install_id, sizeof(sys_rec.install_id));
+    sys_rec.roles = kSystemVolumeRoleSystem | (esp == system ? kSystemVolumeRoleEsp : 0u);
+    if (!WriteRecord(system, sys_rec))
+        return false;
+    if (esp == nullptr || esp == system)
+        return true;
+    SystemVolumeRecord esp_rec = sys_rec;
+    esp_rec.identity = SystemVolumeIdentityOf(esp);
+    esp_rec.roles = kSystemVolumeRoleEsp;
+    if (esp_rec.identity.kind != SystemVolumeIdKind::None && WriteRecord(esp, esp_rec))
+        return true;
+    if (!DeleteRecord(system))
+        KLOG_WARN("fs/sysvol", "could not roll back the half-written legacy install record");
+    return false;
+}
+
+// A selection exists: keep it while the registry still agrees, else revoke
+// it for the rest of this registry generation (never re-point it).
+SystemVolumeSelectResult Recheck(Fat32SelectionState state)
+{
+    const fat32::Volume* current = fat32::Fat32SystemVolume();
+    const Decision d = (current != nullptr) ? Decide() : Decision{};
+    const bool same = current != nullptr && d.system == current &&
+                      (d.result == SystemVolumeSelectResult::Selected ||
+                       (state == Fat32SelectionState::Provisional && d.result == SystemVolumeSelectResult::Migrated));
+    if (!same)
     {
-        esp = system;
+        KLOG_WARN("fs/sysvol", "selected system volume gone or contradicted by a later volume; selecting none for "
+                               "the rest of this boot");
+        fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Revoked);
+        return SystemVolumeSelectResult::Revoked;
     }
-    else
+    // An ESP that appeared later may complete the selection (none -> some).
+    if (fat32::Fat32EspVolume() == nullptr && d.esp != nullptr)
+        fat32::internal::Fat32SetSelectedVolumes(current, d.esp, state);
+    return state == Fat32SelectionState::Provisional ? SystemVolumeSelectResult::Migrated
+                                                     : SystemVolumeSelectResult::Selected;
+}
+
+} // namespace
+
+SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
+{
+    const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
+    if (state == Fat32SelectionState::Revoked)
+        return SystemVolumeSelectResult::Revoked;
+    if (state == Fat32SelectionState::Selected || state == Fat32SelectionState::Provisional)
+        return Recheck(state);
+
+    const Decision d = Decide();
+    switch (d.result)
     {
-        u32 esp_matches = 0;
-        for (u32 i = 0; i < count; ++i)
+    case SystemVolumeSelectResult::Selected:
+        fat32::internal::Fat32SetSelectedVolumes(d.system, d.esp, Fat32SelectionState::Selected);
+        KLOG_INFO("fs/sysvol", "system volume selected from its install record");
+        return d.result;
+    case SystemVolumeSelectResult::Migrated:
+        if (!full_pass)
         {
-            const fat32::Volume* v = fat32::Fat32Volume(i);
-            SystemVolumeRecord rec{};
-            if (!OwnedWritable(v) || v == system || ReadRecord(v, &rec) != RecordRead::Ok)
-                continue;
-            if ((rec.roles & kSystemVolumeRoleEsp) == 0 ||
-                !BytesEqual(rec.install_id, system_rec.install_id, sizeof(rec.install_id)) ||
-                !IdentityMatches(rec.identity, SystemVolumeIdentityOf(v)))
-                continue;
-            ++esp_matches;
-            esp = v;
+            // A single late device: adopt only from a pass over every
+            // registered device, so one volume probing alone cannot be
+            // adopted before its siblings appear.
+            fat32::internal::Fat32SelectionRequestPass();
+            return SystemVolumeSelectResult::Deferred;
         }
-        if (esp_matches != 1)
-        {
-            if (esp_matches > 1)
-                KLOG_WARN_V("fs/sysvol", "several volumes claim to be the recorded ESP; selecting none", esp_matches);
-            esp = nullptr;
-        }
+        KLOG_WARN("fs/sysvol", "no install record on any DuetOS volume: legacy migration adopts the system volume "
+                               "(trust on first use) and records it");
+        if (!RecordLegacyAdoption(d.system, d.esp))
+            KLOG_WARN("fs/sysvol", "legacy migration could not write the install record; adopted for this boot only");
+        fat32::internal::Fat32SetSelectedVolumes(d.system, d.esp, Fat32SelectionState::Provisional);
+        return d.result;
+    case SystemVolumeSelectResult::NoOwnedVolumes:
+    case SystemVolumeSelectResult::Ambiguous:
+    case SystemVolumeSelectResult::NoMatch:
+    case SystemVolumeSelectResult::Deferred:
+    case SystemVolumeSelectResult::Revoked:
+        break;
     }
-    fat32::internal::Fat32SetSelectedVolumes(system, esp);
-    KLOG_INFO("fs/sysvol", "system volume selected from its install record");
-    return SystemVolumeSelectResult::Selected;
+    // Unresolved: nothing selected; a later probe of another device decides again.
+    fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Unresolved);
+    return d.result;
 }
 
 #ifndef DUETOS_HOST_TEST
 namespace
 {
 
-void SelectionHook()
+void SelectionHook(bool full_pass)
 {
-    (void)SystemVolumeSelect();
+    (void)SystemVolumeSelect(full_pass);
 }
 
 ::duetos::core::Result<void> RegisterSystemVolumeSelection()

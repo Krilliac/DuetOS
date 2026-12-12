@@ -62,6 +62,15 @@ template <typename T> inline T AtomicLoadAcquire(const T* p)
 #endif
 }
 
+template <typename T> inline T AtomicExchangeAcqRel(T* p, T val)
+{
+#ifdef DUETOS_HOST_TEST
+    return std::atomic_ref<T>(*p).exchange(val, std::memory_order_acq_rel);
+#else
+    return __atomic_exchange_n(p, val, __ATOMIC_ACQ_REL);
+#endif
+}
+
 template <typename T> inline void AtomicStoreRelaxed(T* p, T val)
 {
 #ifdef DUETOS_HOST_TEST
@@ -330,17 +339,36 @@ void Fat32InvalidateClusterCursorCache(const Volume* v = nullptr);
 void Fat32InvalidatePathCache(const Volume* v = nullptr);
 
 // System-volume selection (fs/system_volume.cpp decides; fat32.cpp holds
-// the latch). Fat32SetSelectedVolumes: record the selected system volume and
-// ESP (registry pointers or nullptr) and latch the decision for this
-// registry generation (Fat32Shutdown clears it). Fat32SelectionLatched:
-// a decision was made. Fat32IsSelectedHandle: `block_handle` backs the
-// selected system volume or ESP (the gate keys on the handle, so a Volume
-// copy with altered marker fields is still gated). Fat32SetSelectionHook:
-// Fat32ProbeAllBlockDevices calls `fn` after a probe pass until a decision
-// is latched.
-using Fat32SelectionHook = void (*)();
-void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp);
-bool Fat32SelectionLatched();
+// the state). States, per registry generation (Fat32Shutdown resets):
+//   Unresolved  nothing selected yet (no owned volume, ambiguous, no match,
+//               legacy adoption deferred); any later adoption re-decides;
+//   Selected    chosen from install records;
+//   Provisional chosen by legacy adoption (trust on first use);
+//   Revoked     a selection was contradicted or its volume vanished:
+//               nothing is selected for the rest of the generation.
+// A selected volume is never re-pointed to another one.
+// Fat32SetSelectedVolumes: publish the system volume / ESP (registry
+// pointers or nullptr) and the state; the block device generation is
+// recorded with each, so a device that is unplugged and replaced behind the
+// same handle no longer resolves. Fat32IsSelectedHandle: `block_handle`
+// backs the selected system volume or ESP (the gate keys on the handle, so
+// a Volume copy with altered marker fields is still gated).
+// Fat32SetSelectionHook: `fn(full_pass)` runs after Fat32ProbeAllBlockDevices
+// (full_pass = true) and after a single Fat32Probe adopts a new owned volume
+// (false), whenever the registry changed since the last run and the state is
+// not Revoked. Fat32SelectionRequestPass: the next full pass must run `fn`
+// even with no registry change (a deferred legacy adoption).
+enum class Fat32SelectionState : u8
+{
+    Unresolved = 0,
+    Selected = 1,
+    Provisional = 2,
+    Revoked = 3,
+};
+using Fat32SelectionHook = void (*)(bool full_pass);
+void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp, Fat32SelectionState state);
+Fat32SelectionState Fat32SelectionStateNow();
+void Fat32SelectionRequestPass();
 bool Fat32IsSelectedHandle(u32 block_handle);
 void Fat32SetSelectionHook(Fat32SelectionHook fn);
 // Fat32ReservedSetSelectedHandles: fat32.cpp publishes the selected volumes'

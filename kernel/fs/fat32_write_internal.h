@@ -145,7 +145,9 @@ bool Fat32RecordStore(const Volume& v, const RecordLoc& loc, bool set_first, u32
 
 // System-reserved gate (fs/system_reserved.h), called by every public
 // mutator with `v`'s volume guard held, before anything is modified.
-// The gate covers every writable volume. Fat32ReservedPathRefused: `path`
+// The gate covers writable volumes that carry the DuetOS ownership marker
+// plus the selected system volume / ESP (by block handle); a foreign volume
+// is not gated. Fat32ReservedPathRefused: `path`
 // (volume-relative, as the caller passed it) is reserved and no
 // SystemFileWriteScope is open on `v` -> true, refuse; on false the mutation
 // proceeds and the slot's identity-verdict cache is retired.

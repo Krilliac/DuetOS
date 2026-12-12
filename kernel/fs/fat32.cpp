@@ -654,8 +654,9 @@ namespace
 {
 
 // Every registry change (probe, foreign mount, forget) ends here, so it is
-// also where the system volume the reserved-path gate protects is
-// republished (fs/system_reserved.h).
+// also where the reserved-path gate retires its cached identity verdicts
+// (fs/system_reserved.h). The selected volumes are published separately by
+// internal::Fat32SetSelectedVolumes.
 void RecomputeVolumeHighWater()
 {
     u32 high = 0;
@@ -785,7 +786,16 @@ bool Fat32VolumeIsReadOnly(const Volume* v)
     return v == nullptr || v->read_only;
 }
 
-bool Fat32Probe(u32 block_handle, u32* out_index)
+namespace
+{
+
+void RunSelectionHook(bool full_pass);
+void NoteRegistryChangedForSelection();
+
+// Fat32Probe body. `run_selection`: a single probe re-runs system-volume
+// selection after adopting a new owned volume; the probe-all pass runs it
+// once at the end instead (fs/system_volume.h).
+bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Probe");
 
@@ -982,23 +992,70 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
         *out_index = adopted_slot;
     drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
                                           "fat32-system");
+    NoteRegistryChangedForSelection();
+    if (run_selection)
+        RunSelectionHook(/*full_pass=*/false);
     return true;
+}
+
+} // namespace
+
+bool Fat32Probe(u32 block_handle, u32* out_index)
+{
+    return ProbeImpl(block_handle, out_index, /*run_selection=*/true);
 }
 
 namespace
 {
 
-// System-volume selection state (fs/system_volume.cpp decides; see fat32.h).
-// Each selected volume is held as (registry slot << 32) | block handle, so a
-// forget / re-probe that reuses the slot for another device can never make
-// the old selection resolve to it. Written once per boot (a latch) by the
-// selection pass; read lock-free by the guard / tpm / boot-slot writers and
-// by the reserved-path gate.
+// System-volume selection state (fs/system_volume.cpp decides; see
+// fat32_internal.h Fat32SelectionState). Each selected volume is held as
+// (block generation << 32) | (registry slot << 16) | block handle in one
+// word: a forget / re-probe that reuses the slot for another device, or a
+// device unplugged and replaced behind the same handle (BlockDeviceUnregister
+// / Reattach bump the generation, and the FAT32 volume is not forgotten on
+// unregister), can never make the old selection resolve. Written by the
+// selection pass (serialised by g_selection_running); read lock-free by the
+// guard / tpm / boot-slot writers and by the reserved-path gate.
 constexpr u64 kNoSelection = ~u64{0};
+static_assert(kMaxVolumes <= 0xFFFFu && drivers::storage::kBlockMaxDevices <= 0xFFFFu);
 constinit u64 g_selected_system = kNoSelection;
 constinit u64 g_selected_esp = kNoSelection;
-constinit bool g_selection_latched = false;
+constinit u8 g_selection_state = static_cast<u8>(internal::Fat32SelectionState::Unresolved);
+constinit bool g_selection_pending = true;      // registry changed since the last selection run
+constinit bool g_selection_full_wanted = false; // a deferred legacy adoption waits for a full pass
+constinit bool g_selection_running = false;
 constinit internal::Fat32SelectionHook g_selection_hook = nullptr;
+
+void NoteRegistryChangedForSelection()
+{
+    AtomicStoreRelease(&g_selection_pending, true);
+}
+
+void RunSelectionHook(bool full_pass)
+{
+    const internal::Fat32SelectionHook hook = AtomicLoadAcquire(&g_selection_hook);
+    if (hook == nullptr)
+        return; // host tests without the hook keep no selection
+    for (;;)
+    {
+        if (AtomicLoadAcquire(&g_selection_state) == static_cast<u8>(internal::Fat32SelectionState::Revoked))
+            return;
+        bool due = AtomicExchangeAcqRel(&g_selection_pending, false);
+        if (full_pass && AtomicExchangeAcqRel(&g_selection_full_wanted, false))
+            due = true;
+        if (!due)
+            return;
+        if (AtomicExchangeAcqRel(&g_selection_running, true))
+        {
+            // Another task is deciding; it re-checks `pending` when done.
+            AtomicStoreRelease(&g_selection_pending, true);
+            return;
+        }
+        hook(full_pass);
+        AtomicStoreRelease(&g_selection_running, false);
+    }
+}
 
 } // namespace
 
@@ -1008,14 +1065,11 @@ void Fat32ProbeAllBlockDevices()
     const u32 block_count = drivers::storage::BlockDeviceCount();
     for (u32 h = 0; h < block_count; ++h)
     {
-        (void)Fat32Probe(h, nullptr);
+        (void)ProbeImpl(h, nullptr, /*run_selection=*/false);
     }
-    // First probe pass that finds DuetOS volumes: choose the system volume
-    // and ESP from the install records (fs/system_volume.cpp registers the
-    // hook; host tests without it keep no selection).
-    const internal::Fat32SelectionHook hook = AtomicLoadAcquire(&g_selection_hook);
-    if (hook != nullptr && !AtomicLoadAcquire(&g_selection_latched))
-        hook();
+    // One selection run over every registered device (fs/system_volume.cpp
+    // registers the hook): the only place a legacy adoption may happen.
+    RunSelectionHook(/*full_pass=*/true);
 }
 
 bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
@@ -1164,19 +1218,31 @@ u64 PackSelection(const Volume* v)
     const usize end = reinterpret_cast<usize>(&g_volumes[kMaxVolumes]);
     if (addr < base || addr >= end || ((addr - base) % sizeof(Volume)) != 0)
         return kNoSelection; // only a registry volume can be selected
+    if (v->block_handle > 0xFFFFu)
+        return kNoSelection;
     const u64 slot = (addr - base) / sizeof(Volume);
-    return (slot << 32) | v->block_handle;
+    const u64 gen = drivers::storage::BlockDeviceGeneration(v->block_handle);
+    return (gen << 32) | (slot << 16) | v->block_handle;
+}
+
+u32 SelectionHandle(u64 packed)
+{
+    return static_cast<u32>(packed & 0xFFFFu);
 }
 
 const Volume* ResolveSelection(u64 packed)
 {
     if (packed == kNoSelection)
         return nullptr;
-    const u64 slot = packed >> 32;
+    const u64 slot = (packed >> 16) & 0xFFFFu;
     if (slot >= kMaxVolumes || !AtomicLoadAcquire(&g_volume_used[slot]))
         return nullptr;
     const Volume* v = &g_volumes[slot];
-    if (v->block_handle != static_cast<u32>(packed) || v->read_only)
+    if (v->block_handle != SelectionHandle(packed) || v->read_only)
+        return nullptr;
+    // The same device generation as at selection: an unplug / replace
+    // behind the same handle no longer resolves.
+    if (drivers::storage::BlockDeviceGeneration(v->block_handle) != static_cast<u32>(packed >> 32))
         return nullptr;
     return v;
 }
@@ -1196,21 +1262,29 @@ const Volume* Fat32EspVolume()
 namespace internal
 {
 
-void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp)
+void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp, Fat32SelectionState state)
 {
-    const u64 sys_packed = PackSelection(system);
-    const u64 esp_packed = PackSelection(esp);
+    const bool keeps = (state == Fat32SelectionState::Selected || state == Fat32SelectionState::Provisional);
+    const u64 sys_packed = keeps ? PackSelection(system) : kNoSelection;
+    const u64 esp_packed = (keeps && sys_packed != kNoSelection) ? PackSelection(esp) : kNoSelection;
+    if (keeps && sys_packed == kNoSelection)
+        state = Fat32SelectionState::Unresolved; // not a registry volume: nothing to keep
     AtomicStoreRelease(&g_selected_system, sys_packed);
     AtomicStoreRelease(&g_selected_esp, esp_packed);
-    Fat32ReservedSetSelectedHandles(sys_packed == kNoSelection ? kNoSelectedHandle : static_cast<u32>(sys_packed),
-                                    esp_packed == kNoSelection ? kNoSelectedHandle : static_cast<u32>(esp_packed));
-    AtomicStoreRelease(&g_selection_latched, true);
+    Fat32ReservedSetSelectedHandles(sys_packed == kNoSelection ? kNoSelectedHandle : SelectionHandle(sys_packed),
+                                    esp_packed == kNoSelection ? kNoSelectedHandle : SelectionHandle(esp_packed));
+    AtomicStoreRelease(&g_selection_state, static_cast<u8>(state));
     Fat32ReservedRegistryChanged();
 }
 
-bool Fat32SelectionLatched()
+Fat32SelectionState Fat32SelectionStateNow()
 {
-    return AtomicLoadAcquire(&g_selection_latched);
+    return static_cast<Fat32SelectionState>(AtomicLoadAcquire(&g_selection_state));
+}
+
+void Fat32SelectionRequestPass()
+{
+    AtomicStoreRelease(&g_selection_full_wanted, true);
 }
 
 void Fat32SetSelectionHook(Fat32SelectionHook fn)
@@ -1271,6 +1345,9 @@ bool Fat32ForgetVolume(u32 block_handle)
             VZero(&g_volumes[i], sizeof(g_volumes[i]));
             RecomputeVolumeHighWater();
         }
+        // A forgotten claimant may resolve an ambiguity on the next run; a
+        // forgotten selected volume revokes the selection there.
+        NoteRegistryChangedForSelection();
         return true;
     }
     return false;
@@ -1298,7 +1375,9 @@ bool Fat32ForgetVolume(u32 block_handle)
         // A new registry generation selects afresh.
         AtomicStoreRelease(&g_selected_system, kNoSelection);
         AtomicStoreRelease(&g_selected_esp, kNoSelection);
-        AtomicStoreRelease(&g_selection_latched, false);
+        AtomicStoreRelease(&g_selection_state, static_cast<u8>(internal::Fat32SelectionState::Unresolved));
+        AtomicStoreRelease(&g_selection_pending, true);
+        AtomicStoreRelease(&g_selection_full_wanted, false);
         Fat32ReservedSetSelectedHandles(kNoSelectedHandle, kNoSelectedHandle);
         Fat32ReservedRegistryChanged();
         Fat32InvalidateFatCache(nullptr);

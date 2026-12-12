@@ -954,38 +954,74 @@ void TestStoreMigrationUnreadableAndChangeRules()
     }
     // Admin recovery: only an admin session can replace the store.
     constexpr const char* kRecoveredPw = "w2g-recovered-admin";
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::NotAdmin);
+    constexpr AuthChannel kL = AuthChannel::Local;
+    constexpr AuthChannel kS = AuthChannel::Serial;
+    constexpr AuthChannel kR = AuthChannel::Remote;
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::NotAdmin);
     const std::string otp2 = AdminOtp();
     EXPECT_TRUE(AuthChangePassword("admin", otp2.c_str(), kRecoveredPw));
-    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw)); // a local (keyboard) session
-    // w2r slice 3: the request must come from the console that owns the
+    // w2r slices 2-3: the request must come from the console that owns the
+    // session (exact channel match), never from or for a Remote (drsh)
     // session, and the admin must re-enter the password. Every refusal
     // leaves the kept store untouched.
     const u32 writes_gate = store.write_calls;
-    EXPECT_TRUE(AuthReplaceUnreadableStore(true, kRecoveredPw) == AuthReplaceResult::WrongChannel);
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, "not-the-password") == AuthReplaceResult::BadPassword);
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, nullptr) == AuthReplaceResult::BadPassword);
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, "") == AuthReplaceResult::BadPassword);
+    const std::vector<u8> kept = store.blob;
+    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw)); // AuthLogin = a Local session
+    EXPECT_TRUE(AuthSessionChannel() == kL);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kS, kRecoveredPw) == AuthReplaceResult::WrongChannel);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kR, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, "not-the-password") == AuthReplaceResult::BadPassword);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, nullptr) == AuthReplaceResult::BadPassword);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, "") == AuthReplaceResult::BadPassword);
+    // A Serial session (shell login typed on COM1, or the COM1 gate's mark).
+    EXPECT_TRUE(AuthLoginOn("admin", kRecoveredPw, kS));
+    EXPECT_TRUE(AuthSessionChannel() == kS && AuthSessionOnSerial());
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::WrongChannel);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kR, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
+    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw));
+    AuthMarkSessionSerialConsole();
+    EXPECT_TRUE(AuthSessionChannel() == kS);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::WrongChannel);
+    // A Remote (drsh) session: refused from every channel, its own included.
+    EXPECT_TRUE(AuthLoginOn("admin", kRecoveredPw, kR));
+    EXPECT_TRUE(AuthSessionChannel() == kR && !AuthSessionOnSerial());
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kS, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kR, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
     EXPECT_TRUE(AuthPersistenceBlocked());
     EXPECT_EQ(store.write_calls, writes_gate);
-    EXPECT_TRUE(store.blob == bad[sizeof(bad) / sizeof(bad[0]) - 1u].blob);
-    // A COM1-owned session: only COM1 may act for it.
-    AuthMarkSessionSerialConsole();
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::WrongChannel);
-    EXPECT_EQ(store.write_calls, writes_gate);
-    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw)); // back to a local session (the failures above did not lock it)
-    // A failed replacement leaves persistence blocked and the store intact.
+    EXPECT_TRUE(store.blob == kept);
+    // Per-task input channels (drsh binds Remote around each line).
+    EXPECT_TRUE(AuthTaskChannelOr(77u, kL) == kL);
+    EXPECT_TRUE(AuthTaskChannelBind(77u, kR));
+    EXPECT_TRUE(AuthTaskChannelOr(77u, kL) == kR);
+    EXPECT_TRUE(AuthTaskChannelOr(78u, kS) == kS);
+    AuthTaskChannelUnbind(77u);
+    AuthTaskChannelUnbind(77u); // idempotent
+    EXPECT_TRUE(AuthTaskChannelOr(77u, kL) == kL);
+    u32 bound = 0;
+    while (bound < 64u && AuthTaskChannelBind(1000u + bound, kR))
+        ++bound;
+    EXPECT_TRUE(bound > 0u && bound < 64u); // a full table refuses (the caller must not run the line)
+    for (u32 i = 0; i < bound; ++i)
+        AuthTaskChannelUnbind(1000u + i);
+    EXPECT_TRUE(AuthTaskChannelBind(2000u, kR));
+    AuthTaskChannelUnbind(2000u);
+    // A failed replacement leaves persistence blocked and the store intact
+    // (Serial session, Serial request: the channel check passes).
+    EXPECT_TRUE(AuthLoginOn("admin", kRecoveredPw, kS));
     store.fail_writes = true;
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::SaveFailed);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kS, kRecoveredPw) == AuthReplaceResult::SaveFailed);
     EXPECT_TRUE(AuthPersistenceBlocked());
     EXPECT_FALSE(AuthSavePersisted());
     store.fail_writes = false;
+    EXPECT_TRUE(AuthLogin("admin", kRecoveredPw));
     const u32 writes_before = store.write_calls;
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::Replaced);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::Replaced);
     EXPECT_FALSE(AuthPersistenceBlocked());
     EXPECT_TRUE(store.write_calls > writes_before);
     // nothing left to replace
-    EXPECT_TRUE(AuthReplaceUnreadableStore(false, kRecoveredPw) == AuthReplaceResult::NotBlocked);
+    EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::NotBlocked);
     AuthInit(); // the replacement is readable
     EXPECT_FALSE(AuthPersistenceBlocked());
     EXPECT_TRUE(AuthVerify("admin", "w2g-recovered-admin"));

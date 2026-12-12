@@ -26,6 +26,16 @@
 //   9. The narrowed gate: a foreign (non-marker) writable volume's /EFI is
 //      writable, the selected ESP's is not, even through a Volume copy with
 //      the marker stripped.
+//  Review fix round (Mythos FAIL on slices 2-3):
+//  10. A marker stick with its own self-consistent record next to an
+//      unrecorded legacy install selects NONE, in both probe orders.
+//  11. Late devices: an unresolved decision is re-made when a device is
+//      adopted later (a late system volume / ESP is selected); a selection
+//      contradicted by a later volume is revoked, never re-pointed; legacy
+//      adoption waits for a probe-all pass.
+//  12. A selected device replaced behind the same block handle (generation
+//      bump) no longer resolves; a RAM disk is never a candidate.
+//  13. Trailing dots / spaces ("/EFI.", "/boot ") are reserved shapes.
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
@@ -57,6 +67,8 @@ constexpr duetos::u32 kParentB = 11u;
 
 std::vector<duetos::u8> g_disk[kDisks];
 std::atomic<bool> g_read_only[kDisks] = {};
+std::atomic<duetos::u32> g_generation[kDisks] = {};
+std::atomic<bool> g_ram_backed[kDisks] = {};
 std::atomic<int> g_warns{0};
 
 } // namespace
@@ -79,6 +91,14 @@ u64 BlockDeviceSectorCount(u32 handle)
 bool BlockDeviceIsWritable(u32 handle)
 {
     return handle < kDisks && !g_disk[handle].empty() && !g_read_only[handle].load();
+}
+u32 BlockDeviceGeneration(u32 handle)
+{
+    return handle < kDisks ? g_generation[handle].load() : 0u;
+}
+bool BlockDeviceIsRamBacked(u32 handle)
+{
+    return handle < kDisks && g_ram_backed[handle].load();
 }
 bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out)
 {
@@ -246,6 +266,8 @@ void Reset()
     {
         g_disk[h].clear();
         g_read_only[h].store(false);
+        g_generation[h].store(1u);
+        g_ram_backed[h].store(false);
     }
     SetupGpt();
 }
@@ -538,11 +560,14 @@ void TestNoPartitionTableMedia()
 }
 
 std::atomic<int> g_hook_calls{0};
-void CountingHook()
+void CountingHook(bool full_pass)
 {
     ++g_hook_calls;
-    (void)duetos::fs::SystemVolumeSelect();
+    (void)duetos::fs::SystemVolumeSelect(full_pass);
 }
+
+using duetos::fs::fat32::internal::Fat32SelectionState;
+using duetos::fs::fat32::internal::Fat32SelectionStateNow;
 
 void TestReadOnlyAndHookLatch()
 {
@@ -554,23 +579,38 @@ void TestReadOnlyAndHookLatch()
     g_read_only[0].store(true);
     EXPECT_TRUE(Fat32VolumeIsReadOnly(Probe(0)));
     EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::NoOwnedVolumes);
-    EXPECT_FALSE(duetos::fs::fat32::internal::Fat32SelectionLatched());
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Unresolved);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
     g_read_only[0].store(false);
 
-    // The probe-pass hook runs selection once, then the latch holds.
+    // The probe-pass hook runs selection once per registry change.
     (void)Fat32Shutdown();
     duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
     g_hook_calls.store(0);
     Fat32ProbeAllBlockDevices();
     EXPECT_EQ(g_hook_calls.load(), 1);
-    EXPECT_TRUE(duetos::fs::fat32::internal::Fat32SelectionLatched());
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Selected);
     EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
     Fat32ProbeAllBlockDevices();
-    EXPECT_EQ(g_hook_calls.load(), 1);
-    // Forgetting the selected volume does not move the selection.
+    EXPECT_EQ(g_hook_calls.load(), 1); // nothing changed: no re-run
+    // Forget + re-mount of the same device (same handle, same generation)
+    // resolves to it again.
     EXPECT_TRUE(Fat32ForgetVolume(0u));
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_EQ(g_hook_calls.load(), 2);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+    // Forgotten and gone at the next run: revoked for good, even when it
+    // comes back.
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    std::vector<u8> saved;
+    saved.swap(g_disk[0]);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    saved.swap(g_disk[0]);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
     duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
 }
 
@@ -620,6 +660,202 @@ void TestForeignVolumeEfiWritable()
 
 } // namespace
 
+namespace
+{
+
+// A self-consistent record naming the volume's own identity (what a crafted
+// stick would carry).
+void ForgeOwnRecord(const Volume* v)
+{
+    SystemVolumeRecord forged{};
+    forged.roles = duetos::fs::kSystemVolumeRoleSystem | duetos::fs::kSystemVolumeRoleEsp;
+    forged.identity = duetos::fs::SystemVolumeIdentityOf(v);
+    u8 buf[duetos::fs::kSystemVolumeRecordBytes];
+    duetos::fs::SystemVolumeRecordEncode(forged, buf);
+    WriteRecordBytes(v, buf, sizeof(buf));
+}
+
+void PutRootFile(const Volume* v, const char* name)
+{
+    SystemFileWriteScope scope(v);
+    EXPECT_EQ(Fat32CreateInRoot(v, name, kPayload, 3), 3);
+}
+
+// BLOCKING 1: an unrecorded legacy install (disk A) next to a marker stick
+// (disk B) carrying its own record selects none, whatever the probe order,
+// and nothing is written to the legacy disk.
+void TestRecordedStickBesideLegacyInstall()
+{
+    Reset();
+    Format(0);
+    Format(2);
+    PutBootSlot(Probe(0));
+    ForgeOwnRecord(Probe(2));
+    for (auto order : {std::initializer_list<u32>{0, 2}, std::initializer_list<u32>{2, 0}})
+    {
+        Reboot(order);
+        EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::Ambiguous);
+        EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+        EXPECT_TRUE(Fat32EspVolume() == nullptr);
+        EXPECT_TRUE(ReadRecordBytes(VolumeOn(0)).empty());
+    }
+    // Other legacy evidence counts the same (a GUARD.DAT, no slot record).
+    Reset();
+    Format(0);
+    Format(2);
+    PutRootFile(Probe(0), "GUARD.DAT");
+    ForgeOwnRecord(Probe(2));
+    Reboot({2, 0});
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::Ambiguous);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    // Legacy evidence on two disks and no record anywhere: none adopted.
+    Reset();
+    Format(0);
+    Format(2);
+    PutBootSlot(Probe(0));
+    PutBootSlot(Probe(2));
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::Ambiguous);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(ReadRecordBytes(VolumeOn(0)).empty() && ReadRecordBytes(VolumeOn(2)).empty());
+}
+
+// IMPORTANT 5: devices that enumerate after the first pass.
+void TestLateDevices()
+{
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
+
+    // (a) The stick with its own record is adopted and selected alone; the
+    // real (legacy) disk arrives later: revoked, never re-pointed.
+    Reset();
+    Format(0);
+    Format(2);
+    PutBootSlot(Probe(0));
+    ForgeOwnRecord(Probe(2));
+    (void)Fat32Shutdown();
+    (void)Probe(2);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 2u);
+    (void)Probe(0);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    // (b) A recorded split install whose system volume enumerates late: the
+    // ESP alone is NoMatch (unresolved), the late system volume selects.
+    Reset();
+    Format(0);
+    Format(1);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), Probe(1)));
+    (void)Fat32Shutdown();
+    (void)Probe(0);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Unresolved);
+    (void)Probe(1);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 1u);
+    EXPECT_EQ(HandleOf(Fat32EspVolume()), 0u);
+    // ...and in the other order the late ESP completes the selection.
+    (void)Fat32Shutdown();
+    (void)Probe(1);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 1u);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
+    (void)Probe(0);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 1u);
+    EXPECT_EQ(HandleOf(Fat32EspVolume()), 0u);
+
+    // (c) Legacy adoption never happens from one device probing alone: it
+    // waits for a probe-all pass, which sees every registered device.
+    Reset();
+    Format(0);
+    PutBootSlot(Probe(0));
+    (void)Fat32Shutdown();
+    (void)Probe(0);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(ReadRecordBytes(VolumeOn(0)).empty());
+    Format(2);
+    PutBootSlot(Probe(2)); // a second legacy-looking disk
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr); // evidence on two disks
+    EXPECT_TRUE(ReadRecordBytes(VolumeOn(0)).empty());
+
+    // (d) Provisional legacy adoption is revoked when a conflicting legacy
+    // disk appears later in the same boot.
+    Reset();
+    Format(0);
+    Format(2);
+    PutBootSlot(Probe(2));
+    std::vector<u8> late;
+    late.swap(g_disk[2]); // disk B not present yet
+    (void)Fat32Shutdown();
+    PutBootSlot(Probe(0));
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Provisional);
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+    late.swap(g_disk[2]);
+    (void)Probe(2);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
+}
+
+// IMPORTANT 2: the selection is bound to the block device generation; a RAM
+// disk is never a candidate.
+void TestGenerationAndRamDisk()
+{
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
+    Reset();
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+    // Unplug + replace behind the same handle (generation bumps twice); the
+    // FAT32 volume itself is not forgotten.
+    g_generation[0].store(3u);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
+    EXPECT_TRUE(VolumeOn(0) != nullptr);
+    Format(1);
+    (void)Probe(1); // any later adoption re-checks: revoked, not re-pointed
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    g_generation[0].store(1u);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
+
+    Reset();
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    g_ram_backed[0].store(true);
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::NoOwnedVolumes);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+}
+
+// NIT: trailing dots / spaces name the same directory on Windows / UEFI.
+void TestTrailingDotSpaceReserved()
+{
+    using duetos::fs::PathIsSystemReservedShape;
+    EXPECT_TRUE(PathIsSystemReservedShape("/EFI."));
+    EXPECT_TRUE(PathIsSystemReservedShape("/EFI./BOOT/BOOTX64.EFI"));
+    EXPECT_TRUE(PathIsSystemReservedShape("/boot "));
+    EXPECT_TRUE(PathIsSystemReservedShape("/boot . /grub.cfg"));
+    EXPECT_TRUE(PathIsSystemReservedShape("/GUARD.DAT. "));
+    EXPECT_FALSE(PathIsSystemReservedShape("/EFIX."));
+    EXPECT_FALSE(PathIsSystemReservedShape("/..."));
+    EXPECT_FALSE(PathIsSystemReservedShape("/docs/EFI."));
+
+    Reset();
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::Selected);
+    const Volume* esp = Fat32EspVolume();
+    EXPECT_FALSE(Fat32MkdirAtPath(esp, "/EFI."));
+    EXPECT_FALSE(Fat32MkdirAtPath(esp, "/boot "));
+    EXPECT_EQ(Fat32CreateAtPath(esp, "/EFI. ", kPayload, 3), -1);
+    EXPECT_TRUE(Fat32MkdirAtPath(esp, "/EFIX"));
+}
+
+} // namespace
+
 int main()
 {
     TestRecordCodec();
@@ -631,6 +867,10 @@ int main()
     TestNoPartitionTableMedia();
     TestReadOnlyAndHookLatch();
     TestForeignVolumeEfiWritable();
+    TestRecordedStickBesideLegacyInstall();
+    TestLateDevices();
+    TestGenerationAndRamDisk();
+    TestTrailingDotSpaceReserved();
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("system_volume_w2r");
 }

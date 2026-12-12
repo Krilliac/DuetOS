@@ -226,13 +226,30 @@ and saves nothing until an admin runs `unlock --auth-store <password>`,
 which overwrites the bad store with the current accounts (persistence
 resumes only once that write succeeded; it publishes a
 `PersistenceModeChanged` event). Because that destroys the kept store,
-`AuthReplaceUnreadableStore` checks, in the same auth-lock block as the
-admin-session check, that the command came from the console that owns the
-session (the `GuardPromptAcceptsChannel` rule: a COM1 line can never act for
-a local admin, nor the reverse). It then requires the session's admin to
-re-enter the password (a wrong one counts toward lockout) and re-checks the
-session before saving. The shell takes the channel from the task that
-submitted the line (`serial-input` for COM1).
+`AuthReplaceUnreadableStore` checks the request in the same auth-lock block
+as the admin-session check:
+
+- A session opened from or for a remote shell (drsh) is refused.
+- So is any request that comes from one.
+- The request's console must match the session's console exactly
+  (`AuthChannel` Local / Serial / Remote). This is the
+  `GuardPromptAcceptsChannel` rule: a COM1 line can never act for a local
+  admin, nor the reverse.
+
+The session's admin must then re-enter the password, and a wrong one counts
+toward lockout. Under the persist mutex, the same locked step that commits
+to the write re-checks that the session is unchanged.
+
+Each session records the console it was opened on, set at the point of
+login:
+
+- The COM1 login gate marks the session Serial.
+- Shell `login` / `su` pass the channel of the line they were typed on to
+  `AuthLoginOn`.
+- drsh binds its session task as Remote around every line
+  (`AuthTaskChannelBind`).
+- Any other line is Serial when the `serial-input` pump submitted it, and
+  Local otherwise.
 
 `AuthChangePassword` enforces its own rules for every caller: the new
 password must differ from the old one, and a wrong old password counts

@@ -16089,3 +16089,59 @@ need-resched flag, the per-CPU task counters and the ring-3 entry preamble.
 - **A refused AP is a degraded mode, not a debug panic.** When
   `AllocateApGdt` fails (OOM, or KPTI cannot map the CPU's entry area), every
   build now logs a WARN and fires `kSmpApRefused`, and the AP stays offline.
+
+### System-volume selection as a revocable state machine; channel enum for store replacement (w2r review fixes, 2026-12-12)
+
+The Mythos review of slices 2-3 failed them, and these are the fixes. They
+amend the two w2r sections above.
+
+- **A recorded volume next to an unrecorded legacy install selects
+  nothing.** "Legacy install" means a volume holding
+  `/boot/duetos-slot.cfg`, `/boot/.duetos-installed`, `GUARD.DAT` or
+  `TPMBASE.DAT` without a record. Ruled out: letting the unique
+  self-consistent record win. A marker stick that carries its own record
+  would then supply GUARD.DAT / TPMBASE.DAT on every boot of a machine
+  whose real install predates records, in any probe order.
+- **Selection is re-run on every adoption until it resolves, and a
+  selection can only be revoked, never moved.** The states are Unresolved,
+  Selected, Provisional (legacy) and Revoked. Ruled out: latching the
+  first pass, which never selects a USB or hot-plugged system volume and
+  can latch a wrong legacy volume. Also ruled out: re-selecting freely,
+  which would let a later device steal the selection. A contradiction
+  (another matching record, legacy evidence) or a vanished selected volume
+  revokes the selection for the rest of the boot.
+- **Legacy adoption runs only from a probe-all pass, and only when the
+  evidence sits on one disk.** Ruled out: adopting from a single `Fat32Probe`
+  (the boot wait loops probe one handle at a time). Also ruled out: a timed
+  "storage settled" point, which no kernel signal provides today. The
+  remaining window is a crafted volume adopted before the real disk
+  enumerates. It lasts until that disk appears, which revokes the
+  selection. Sealing slice 4 closes it.
+- **The selection word carries the block device generation**
+  (`gen << 32 | slot << 16 | handle`). `BlockDeviceUnregister` / `Reattach`
+  bump the generation, and the FAT32 volume is not forgotten on unregister.
+  Without the generation, a device replaced behind the same handle would
+  still resolve as the system volume. The gate's handle list is not
+  generation-qualified, which errs towards gating more, never less.
+- **RAM disks are never candidates.** Self-test scratch disks are formatted
+  with the marker.
+- **The foreign-volume exemption from the gate is defensive.** Foreign FAT32
+  volumes are only mounted read-only today (`Fat32MountForeignReadOnly`),
+  so no production path yields a writable foreign volume. The host test
+  exercises the gate on a writable copy of a real foreign mount.
+- **Reserved names match with trailing dots and spaces** (`/EFI.`, `/boot `).
+  Windows and UEFI resolve those to the same entry. Ruled out: rejecting such
+  names in the FAT32 name validator for every volume, which would change
+  interop behaviour beyond the gated set.
+- **`AuthChannel` {Local, Serial, Remote} replaces the on-serial bool.**
+  The channel is set where the login happens: the COM1 gate, shell
+  `login` / `su` with the line's own channel, and drsh, which binds its
+  session task Remote around each line. Store replacement requires an exact
+  match and refuses Remote either way. Ruled out: inferring the channel from
+  the task name alone. drsh ran as "local", and a COM1 `login` opened a
+  Local session. The serial pump is still recognised by its kernel task name
+  until it binds explicitly.
+- **The replacement's final session check runs inside the save, under the
+  persist mutex.** The account table that gets written does not depend on
+  the session, so a change after that point cannot alter what the admin
+  authorised.

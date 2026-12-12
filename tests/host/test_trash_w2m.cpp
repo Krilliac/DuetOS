@@ -80,6 +80,11 @@ u64 BlockDeviceSectorCount(u32 handle)
 {
     return handle == 0 ? g_sectors : 0u;
 }
+// fat32.cpp keys the system-volume selection on the device generation.
+u32 BlockDeviceGeneration(u32)
+{
+    return 1u;
+}
 bool BlockDeviceIsWritable(u32 handle)
 {
     return handle == 0 && g_sectors > 0;

@@ -61,38 +61,68 @@ order and the window before selection never leave a DuetOS boot chain
 ungated. The selected system volume and ESP are also gated by block handle,
 so a `Volume` copy with altered marker fields is still refused. A foreign
 writable FAT32 volume (a user's own stick being made into a boot stick) is
-not gated.
+not gated. Today that exemption is defensive only. Foreign volumes are
+mounted read-only (`Fat32MountForeignReadOnly`), so the registry holds no
+writable foreign volume. The rule is in place for a future read-write
+interop mount.
 
 ### System-volume selection (install record)
 
-`Fat32SystemVolume()` and `Fat32EspVolume()` come from one selection pass
-(`kernel/fs/system_volume.{h,cpp}`). It runs after the first FAT32 probe
-pass that finds DuetOS volumes and latches for the boot. The installer
-records each volume's identity in a reserved root file, `SYSVOL.DAT` (64
-bytes: magic, roles System / Esp, identity kind, partition GUID, a random
-install id shared by the ESP and system volume of one install, CRC32). The
-system volume is the one writable owned volume whose record names its own
-GPT partition GUID. Probe order and removable vs fixed play no part:
-DuetOS may run from USB.
+`Fat32SystemVolume()` and `Fat32EspVolume()` come from the selection in
+`kernel/fs/system_volume.{h,cpp}`. The installer records each volume's
+identity in a reserved root file, `SYSVOL.DAT` (64 bytes: magic, roles
+System / Esp, identity kind, partition GUID, a random install id shared by
+the ESP and system volume of one install, CRC32). The system volume is the
+one writable owned non-RAM volume whose record names its own GPT partition
+GUID. Probe order and removable vs fixed play no part: DuetOS may run from
+USB.
+
+Selection runs after every probe-all pass and after a single `Fat32Probe`
+adopts a new owned volume, so a device that enumerates late (USB, hotplug)
+is still considered. The state machine (`Fat32SelectionState`) works like
+this:
+
+- **Unresolved:** the decision is made again on the next adoption.
+- **Selected:** chosen from the install records.
+- **Provisional:** chosen by legacy adoption.
+- **Revoked:** nothing is selected for the rest of the boot.
+
+A selection never moves to another volume.
 
 - **A copied record** on another partition does not match its GUID and is
   ignored with a WARN.
 - **Two self-consistent system records** (a stick forging its own): nothing
-  is selected. The system files stay RAM-only that boot. The result is
-  denial, never takeover.
+  is selected. The system files stay RAM-only. The result is denial, never
+  takeover.
+- **A recorded volume next to an unrecorded legacy install** (a volume
+  holding `/boot/duetos-slot.cfg`, `/boot/.duetos-installed`, `GUARD.DAT` or
+  `TPMBASE.DAT` without a record): nothing is selected, in either probe
+  order. Otherwise a stick carrying its own record would beat a real
+  install that predates records.
 - **Records present, none matching:** nothing is selected and no migration
   runs.
-- **No record anywhere** (installs that predate this): legacy migration
-  adopts the first writable owned volume (and the first one holding
-  `/boot/duetos-slot.cfg` as ESP), writes their records once, and WARNs.
-  This is trust on first use; sealing slice 4 binds the identity into the
-  sealed key blob.
+- **No record anywhere** (installs that predate this): legacy adoption runs
+  only from a probe-all pass, never from one device probing alone. Volumes
+  holding install evidence must all sit on one disk, otherwise nothing is
+  selected. The system volume is the first candidate on that disk (the
+  first candidate overall when nothing holds evidence). The ESP is the
+  first volume there that holds `/boot/duetos-slot.cfg`. Both records are
+  written all or nothing, with a WARN. This is trust on first use, and
+  sealing slice 4 binds the identity into the sealed key blob.
+- **A later volume contradicts the selection** (a second matching record,
+  legacy evidence), or the selected volume vanishes: the selection is
+  revoked. "Vanishes" covers a forgotten volume and a block device
+  generation change, i.e. the device was replaced behind the same handle.
+  A missing ESP may still be filled in later.
 - **Non-GPT media** (whole-device FAT32; there is no MBR partition parser):
   the record's install id is the only distinguishing value. Copying
   `SYSVOL.DAT` to another such stick forges it, and selection then turns
   ambiguous and picks nothing.
-- **Hotplug:** volumes probed later are never selected. Forgetting the
-  selected volume leaves no selection.
+- **RAM disks** (self-test scratch disks) are never candidates.
+
+Reserved names also match with trailing dots or spaces (`/EFI.`, `/boot `,
+`GUARD.DAT. `). Windows and UEFI firmware drop those, so the shapes name
+the same directory or file.
 
 Every public mutator runs the gate with the volume guard held, before it
 changes anything (`kernel/fs/fat32_reserved.cpp`). That covers create, write

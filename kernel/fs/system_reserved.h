@@ -81,6 +81,19 @@ inline bool IsSeparator(char c)
     return c == '/' || c == '\\';
 }
 
+/// Length of the segment [seg, seg+len) without trailing dots and spaces.
+/// Windows and UEFI firmware drop them when resolving a name ("EFI." and
+/// "boot " name the same directory as "EFI" / "boot"), so the reserved
+/// names must match those shapes too. An all-dot / all-space segment keeps
+/// its length (it names nothing reserved).
+inline u32 SegTrimmedLen(const char* seg, u32 len)
+{
+    u32 n = len;
+    while (n > 0 && (seg[n - 1] == '.' || seg[n - 1] == ' '))
+        --n;
+    return n == 0 ? len : n;
+}
+
 /// Case-insensitive compare of the segment [seg, seg+len) with `lit`'s first
 /// `lit_len` bytes.
 inline bool SegPrefixIEq(const char* seg, u32 len, const char* lit, u32 lit_len)
@@ -177,6 +190,7 @@ inline bool PathIsSystemReservedShape(const char* path)
         }
         if (depth >= kMaxDepth)
             return true;
+        len = SegTrimmedLen(seg, len);
         if (depth == 0)
         {
             first_seg = seg;

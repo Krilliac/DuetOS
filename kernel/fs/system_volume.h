@@ -10,12 +10,15 @@
  * The installer writes an install record, `SYSVOL.DAT`, to the root of the
  * system volume and of the ESP (one file when they are the same volume). The
  * record names the volume's own identity and a random install id shared by
- * the two volumes of one install. At boot, after the first FAT32 probe pass
- * that finds DuetOS volumes, SystemVolumeSelect() picks:
- *   - system: the one writable DuetOS-owned volume whose record carries the
- *     System role and whose recorded identity matches the volume itself;
- *   - ESP: the matching volume with the Esp role and the same install id.
+ * the two volumes of one install. SystemVolumeSelect() considers writable
+ * DuetOS-owned volumes that are not RAM disks ("candidates") and picks:
+ *   - system: the one candidate whose record carries the System role and
+ *     whose recorded identity matches the volume itself;
+ *   - ESP: the matching candidate with the Esp role and the same install id.
  * Removable / fixed and probe order play no part (DuetOS may run from USB).
+ * It runs after every FAT32 probe-all pass and after a single probe adopts
+ * a new owned volume, so a device that enumerates late (USB, hotplug) is
+ * still considered.
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -36,16 +39,30 @@
  * Fail-closed rules:
  *   - two or more matching System candidates: nothing is selected, loud
  *     WARN (a crafted stick causes denial of persistence, never takeover);
+ *   - one matching System candidate next to an UNRECORDED candidate holding
+ *     legacy install evidence (/boot/duetos-slot.cfg, /boot/.duetos-installed,
+ *     GUARD.DAT, TPMBASE.DAT): nothing is selected. A stick carrying its own
+ *     self-consistent record must not win over a real install that predates
+ *     records, in either probe order;
  *   - records exist but none matches: nothing is selected, loud WARN;
- *   - no record on any owned volume (installs that predate this rule):
- *     legacy migration adopts the first writable owned volume as system
- *     (and the first one holding /boot/duetos-slot.cfg as ESP), writes
- *     records for them once, and WARNs loudly. Trust on first use: a
- *     crafted volume present at that one boot with the real disk absent
- *     would be adopted. Sealing slice 4 binds the identity into the sealed
- *     key blob, which closes this.
- * The decision latches for the registry generation; volumes probed later
- * (hotplug) are never selected.
+ *   - no record on any candidate (installs that predate this rule): legacy
+ *     adoption, only from a probe-all pass (never from one device probing
+ *     alone). Evidence-holding volumes must all sit on one disk (else
+ *     nothing is selected); the system volume is the first candidate on
+ *     that disk (the first candidate overall when no volume holds
+ *     evidence), the ESP the first one there holding /boot/duetos-slot.cfg.
+ *     Their records are written once (all or nothing) with a loud WARN.
+ *     Trust on first use: a crafted volume present at that boot while the
+ *     real disk has not enumerated yet is adopted until the real disk
+ *     appears (then the selection is revoked, below). Sealing slice 4 binds
+ *     the identity into the sealed key blob, which closes this.
+ * State (fat32_internal.h Fat32SelectionState): an unresolved decision is
+ * re-made whenever another owned volume is adopted; a selection is never
+ * re-pointed to a different volume. When a later volume contradicts it (a
+ * second matching record, legacy evidence) or the selected volume vanishes
+ * (forgotten, or its block device replaced: the device generation is part
+ * of the selection), it is revoked: nothing is selected for the rest of the
+ * registry generation. A missing ESP may still be filled in later.
  *
  * Context: kernel, task context (FAT32 I/O). Not for userland.
  */
@@ -112,12 +129,16 @@ enum class SystemVolumeSelectResult : u8
     Migrated,       // legacy: no records anywhere, first owned adopted
     Ambiguous,      // two or more matching system records: none selected
     NoMatch,        // records exist, none matches its volume: none selected
+    Deferred,       // legacy adoption waits for a probe-all pass: none selected
+    Revoked,        // a selection was contradicted or vanished: none, for good
 };
 
-/// Run selection over the current FAT32 registry and latch the result
-/// (fat32::Fat32SystemVolume() / Fat32EspVolume()). Called from
-/// Fat32ProbeAllBlockDevices through the hook this TU registers at boot;
-/// host tests call it directly.
-SystemVolumeSelectResult SystemVolumeSelect();
+/// Run selection over the current FAT32 registry and publish the result
+/// (fat32::Fat32SystemVolume() / Fat32EspVolume()). `full_pass`: called
+/// after a probe of every registered device (legacy adoption allowed);
+/// false after a single device was adopted. Called through the hook this TU
+/// registers at boot; host tests call it directly. Serialised by fat32.cpp
+/// (one run at a time). Task context only (FAT32 I/O).
+SystemVolumeSelectResult SystemVolumeSelect(bool full_pass = true);
 
 } // namespace duetos::fs

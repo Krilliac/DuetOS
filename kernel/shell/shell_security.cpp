@@ -40,16 +40,23 @@ using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
-// Which console submitted the command being run: the serial-input pump
-// (core/serial_input.cpp, kernel task "serial-input") runs ShellSubmit on
-// its own task for a line ended on COM1; every other console (PS/2 / HID
-// keyboard reader, drsh) runs it on its own task. A user process can never
-// run a kernel shell command, so the task identity is the channel.
-bool CommandSubmittedOnSerial()
+// Which console the running line came from. Kernel shell lines only ever
+// run on kernel tasks (a user process cannot dispatch one), one per input:
+//   - a drsh session task binds itself Remote around each line
+//     (net/drsh/drsh_shell.cpp, AuthTaskChannelBind): the explicit binding
+//     wins;
+//   - the serial-input pump (core/serial_input.cpp, kernel task
+//     "serial-input", a name kernel code chose) runs ShellSubmit for a line
+//     ended on COM1: Serial;
+//   - every other feeder (PS/2 / HID keyboard reader, desktop) is Local.
+duetos::core::AuthChannel ShellLineChannel()
 {
+    using duetos::core::AuthChannel;
     const sched::Task* t = sched::CurrentTask();
     const char* name = (t != nullptr) ? sched::TaskName(t) : nullptr;
-    return name != nullptr && StrEq(name, "serial-input");
+    const AuthChannel by_task =
+        (name != nullptr && StrEq(name, "serial-input")) ? AuthChannel::Serial : AuthChannel::Local;
+    return duetos::core::AuthTaskChannelOr(sched::CurrentTaskId(), by_task);
 }
 
 const char* RoleName(AuthRole r)
@@ -241,13 +248,16 @@ void CmdUnlock(u32 argc, char** argv)
             return;
         }
         using duetos::core::AuthReplaceResult;
-        switch (duetos::core::AuthReplaceUnreadableStore(CommandSubmittedOnSerial(), argv[2]))
+        switch (duetos::core::AuthReplaceUnreadableStore(ShellLineChannel(), argv[2]))
         {
         case AuthReplaceResult::Replaced:
             ConsoleWriteln("UNLOCK: UNREADABLE AUTH STORE REPLACED; CHANGES ARE SAVED AGAIN");
             return;
         case AuthReplaceResult::WrongChannel:
             ConsoleWriteln("UNLOCK: REFUSED: RUN IT FROM THE CONSOLE THAT OWNS THE ADMIN SESSION");
+            return;
+        case AuthReplaceResult::RemoteRefused:
+            ConsoleWriteln("UNLOCK: REFUSED: NOT ALLOWED FROM A REMOTE SHELL OR A REMOTE SESSION");
             return;
         case AuthReplaceResult::BadPassword:
             ConsoleWriteln("UNLOCK: REFUSED: WRONG PASSWORD");
@@ -393,7 +403,7 @@ void CmdSu(u32 argc, char** argv)
         ConsoleWriteln("SU: USAGE: SU <USER> <PASSWORD>");
         return;
     }
-    if (!AuthLogin(argv[1], argv[2]))
+    if (!duetos::core::AuthLoginOn(argv[1], argv[2], ShellLineChannel()))
     {
         ConsoleWriteln("SU: AUTHENTICATION FAILED");
         return;
@@ -433,7 +443,8 @@ void CmdLoginCmd(u32 argc, char** argv)
         // Pre-verify through the counted, lockout-aware one-time path;
         // AuthChangePassword alone does not count failures.
         if (!duetos::core::AuthVerifyOneTimePassword(argv[1], argv[2]) ||
-            !duetos::core::AuthChangePassword(argv[1], argv[2], argv[3]) || !AuthLogin(argv[1], argv[3]))
+            !duetos::core::AuthChangePassword(argv[1], argv[2], argv[3]) ||
+            !duetos::core::AuthLoginOn(argv[1], argv[3], ShellLineChannel()))
         {
             ConsoleWriteln("LOGIN: AUTHENTICATION FAILED");
             return;
@@ -443,7 +454,7 @@ void CmdLoginCmd(u32 argc, char** argv)
         ConsoleWriteln(argv[1]);
         return;
     }
-    if (!AuthLogin(argv[1], argv[2]))
+    if (!duetos::core::AuthLoginOn(argv[1], argv[2], ShellLineChannel()))
     {
         ConsoleWriteln("LOGIN: AUTHENTICATION FAILED");
         return;

@@ -78,6 +78,11 @@ u64 BlockDeviceSectorCount(u32 handle)
     return handle < kDisks ? g_disk[handle].size() / kSectorBytes : 0u;
 }
 std::atomic<bool> g_disk_read_only[kDisks] = {};
+// fat32.cpp keys the system-volume selection on the device generation.
+u32 BlockDeviceGeneration(u32)
+{
+    return 1u;
+}
 bool BlockDeviceIsWritable(u32 handle)
 {
     return handle < kDisks && !g_disk[handle].empty() && !g_disk_read_only[handle].load();
@@ -305,7 +310,8 @@ const Volume* FreshSystemVolume()
     EXPECT_TRUE(v != nullptr);
     // Selection (fs/system_volume.cpp, tested in test_system_volume_w2r)
     // would pick this volume; latch it directly here.
-    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(v, v);
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(v, v,
+                                                         duetos::fs::fat32::internal::Fat32SelectionState::Selected);
     EXPECT_TRUE(Fat32SystemVolume() == v);
     EXPECT_TRUE(Fat32EspVolume() == v);
     {
@@ -720,7 +726,8 @@ void TestEveryWritableVolumeGated()
     EXPECT_TRUE(Fat32Probe(0u, &ro_idx));
     EXPECT_TRUE(Fat32VolumeIsReadOnly(Fat32Volume(ro_idx)));
     EXPECT_TRUE(Fat32VolumeIsDuetOsOwned(Fat32Volume(ro_idx)));
-    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(Fat32Volume(ro_idx), nullptr);
+    duetos::fs::fat32::internal::Fat32SetSelectedVolumes(Fat32Volume(ro_idx), nullptr,
+                                                         duetos::fs::fat32::internal::Fat32SelectionState::Selected);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
     duetos::drivers::storage::g_disk_read_only[0].store(false);
     (void)Fat32Shutdown();

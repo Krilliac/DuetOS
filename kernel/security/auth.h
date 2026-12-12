@@ -166,12 +166,36 @@ bool AuthPasswordChangeRequired(const char* username);
 /// <user> <old> <new>`) and in-kernel self-tests only.
 bool AuthVerifyOneTimePassword(const char* username, const char* password);
 
+/// Which console a session was opened from, or a command arrived on.
+/// Local: the machine's own keyboard (PS/2 / HID, the desktop). Serial: COM1
+/// (the serial-input pump; IPMI SOL / a BMC look like this). Remote: a
+/// network shell (drsh). The guard prompt answers only on the session's own
+/// console; destroying the kept auth store needs Local or Serial, never
+/// Remote (AuthReplaceUnreadableStore).
+enum class AuthChannel : u8
+{
+    Local = 0,
+    Serial = 1,
+    Remote = 2,
+};
+
 /// The login gate calls this right after a session opens from input that
-/// arrived on COM1 (the serial-input pump). Every other session (PS/2 gate,
-/// shell `login`/`su`, drsh) is a local-keyboard session. The guard prompt
-/// accepts answers only from the console that owns the admin session.
+/// arrived on COM1 (the serial-input pump): the session's channel becomes
+/// Serial. Shell `login` / `su` pass the line's channel to AuthLoginOn.
 void AuthMarkSessionSerialConsole();
-bool AuthSessionOnSerial();
+bool AuthSessionOnSerial(); // active session on Serial
+/// Channel of the active session (Local when none is active).
+AuthChannel AuthSessionChannel();
+
+/// Per-task input channel. A kernel task that runs shell lines for a
+/// non-local input (a drsh session task: Remote) binds its task id for the
+/// duration of the line, so a command can tell where it was typed. False
+/// when the table is full (then the caller must not run the line).
+/// Unbind is idempotent. Lookup returns `fallback` for an unbound task.
+/// Thread affinity: any task context; IRQ-safe spinlock inside.
+bool AuthTaskChannelBind(u64 task_id, AuthChannel channel);
+void AuthTaskChannelUnbind(u64 task_id);
+AuthChannel AuthTaskChannelOr(u64 task_id, AuthChannel fallback);
 
 /// True when the first-boot one-time password was drawn while the kernel
 /// RNG ran on its software fallback (no RDRAND/RDSEED). The login screen
@@ -223,6 +247,10 @@ bool AuthVerify(const char* username, const char* password);
 /// Returns false (leaves session untouched) on bad credentials or
 /// a locked account.
 bool AuthLogin(const char* username, const char* password);
+
+/// AuthLogin, opening the session on `channel` in the same locked step
+/// (AuthLogin opens a Local session).
+bool AuthLoginOn(const char* username, const char* password, AuthChannel channel);
 
 /// Clear the session slot. Idempotent — no-op when nothing is
 /// active.
@@ -396,6 +424,7 @@ enum class AuthReplaceResult : u8
     NotBlocked,     // the store is readable: nothing to replace
     NotAdmin,       // no active admin session
     WrongChannel,   // the request did not come from the console owning the session
+    RemoteRefused,  // the request or the session is Remote (drsh): never allowed
     BadPassword,    // the admin's password re-entry failed (counts toward lockout)
     SessionChanged, // the session ended / changed while the password was checked
     SaveFailed,     // the write failed; persistence stays blocked, store intact
@@ -404,12 +433,13 @@ enum class AuthReplaceResult : u8
 /// Admin recovery for an unreadable store: overwrite it with the current
 /// (RAM-only) account table and resume persistence. This destroys the kept
 /// store, so it requires, checked together under the auth lock: an active
-/// admin session, persistence blocked, and `from_serial` (the console the
-/// request came in on: COM1 or local) equal to the console that owns the
-/// session (the GuardPromptAcceptsChannel rule: a serial line can never act
-/// for a local admin, nor the reverse). Then the session's admin must
-/// re-enter `password`; the session is re-checked unchanged before the save.
-AuthReplaceResult AuthReplaceUnreadableStore(bool from_serial, const char* password);
+/// admin session, persistence blocked, neither `from` nor the session
+/// Remote, and `from` (the console the request came in on) equal to the
+/// session's channel (the GuardPromptAcceptsChannel rule: a serial line can
+/// never act for a local admin, nor the reverse). Then the session's admin
+/// must re-enter `password`. The session is re-checked unchanged under the
+/// persist mutex, in the same locked step that commits to the write.
+AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password);
 
 /// Clear the built-in persisted sealed store (test helper for simulating a
 /// clean first boot).

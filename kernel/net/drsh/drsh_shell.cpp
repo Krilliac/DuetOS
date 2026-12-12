@@ -3,6 +3,8 @@
 #include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "security/auth.h"
 #include "shell/shell_internal.h"
 
 /*
@@ -174,11 +176,22 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         // Capture is per task, so only this task's output reaches the
         // remote client; a local command running meanwhile stays local.
         // No free capture slot: refuse rather than run uncaptured.
+        // The line is bound to this task as Remote input for as long as it
+        // runs, so channel-sensitive commands (login / su open a Remote
+        // session; unlock --auth-store refuses) see where it was typed. No
+        // free binding: refuse rather than run it as local input.
         chunk_len = 0;
-        const bool captured = duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
-        if (captured)
-            duetos::core::shell::internal::Dispatch(line_buf);
-        duetos::drivers::video::ConsoleEndCapture();
+        const u64 task_id = duetos::sched::CurrentTaskId();
+        const bool bound = duetos::core::AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Remote);
+        bool captured = false;
+        if (bound)
+        {
+            captured = duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
+            if (captured)
+                duetos::core::shell::internal::Dispatch(line_buf);
+            duetos::drivers::video::ConsoleEndCapture();
+            duetos::core::AuthTaskChannelUnbind(task_id);
+        }
         // The line has run: drop it and the frame it came from now.
         duetos::crypto::VolatileZero(line_buf, sizeof(line_buf));
         duetos::crypto::VolatileZero(payload, sizeof(payload));

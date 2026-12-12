@@ -77,10 +77,21 @@ struct Session
     bool active;
     AuthRole role;
     char name[kAuthNameMax];
-    bool on_serial; // opened at the COM1 login gate (guard prompt answers on COM1 only)
+    AuthChannel channel; // console the session was opened from (zeroed = Local)
 };
 
 constinit Session g_session = {};
+
+// Per-task input channels (AuthTaskChannelBind): drsh session tasks bind
+// Remote around each shell line. Protected by g_auth_lock.
+struct TaskChannel
+{
+    bool used;
+    u64 task_id;
+    AuthChannel channel;
+};
+constexpr u32 kMaxTaskChannels = 16;
+constinit TaskChannel g_task_channels[kMaxTaskChannels] = {};
 
 bool g_initialized = false;
 bool g_persist_suspended = false;
@@ -813,9 +824,20 @@ enum class PersistLoad : u8
     Unreadable, // a store exists but failed authentication or parsing
 };
 
+// What AuthReplaceUnreadableStore re-checks inside SavePersistedImpl's
+// first locked step (under the persist mutex): the same admin session on
+// the same console. `refusal` receives NotBlocked / SessionChanged when the
+// check fails (left untouched otherwise).
+struct ReplaceAuthority
+{
+    const char* admin_name;
+    AuthChannel channel;
+    AuthReplaceResult* refusal;
+};
+
 // Defined with the persistence bridge below.
 PersistLoad LoadPersistedImpl();
-bool SavePersistedImpl(bool replace_unreadable);
+bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority = nullptr);
 
 } // namespace
 
@@ -1303,14 +1325,63 @@ void AuthMarkSessionSerialConsole()
     duetos::sync::SpinLockGuard guard(g_auth_lock);
     if (g_session.active)
     {
-        g_session.on_serial = true;
+        g_session.channel = AuthChannel::Serial;
     }
 }
 
 bool AuthSessionOnSerial()
 {
     duetos::sync::SpinLockGuard guard(g_auth_lock);
-    return g_session.active && g_session.on_serial;
+    return g_session.active && g_session.channel == AuthChannel::Serial;
+}
+
+AuthChannel AuthSessionChannel()
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    return g_session.active ? g_session.channel : AuthChannel::Local;
+}
+
+bool AuthTaskChannelBind(u64 task_id, AuthChannel channel)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    TaskChannel* free_slot = nullptr;
+    for (TaskChannel& tc : g_task_channels)
+    {
+        if (tc.used && tc.task_id == task_id)
+        {
+            tc.channel = channel;
+            return true;
+        }
+        if (!tc.used && free_slot == nullptr)
+            free_slot = &tc;
+    }
+    if (free_slot == nullptr)
+        return false;
+    free_slot->used = true;
+    free_slot->task_id = task_id;
+    free_slot->channel = channel;
+    return true;
+}
+
+void AuthTaskChannelUnbind(u64 task_id)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    for (TaskChannel& tc : g_task_channels)
+    {
+        if (tc.used && tc.task_id == task_id)
+            tc = TaskChannel{};
+    }
+}
+
+AuthChannel AuthTaskChannelOr(u64 task_id, AuthChannel fallback)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    for (const TaskChannel& tc : g_task_channels)
+    {
+        if (tc.used && tc.task_id == task_id)
+            return tc.channel;
+    }
+    return fallback;
 }
 
 bool AuthVerifyOneTimePassword(const char* username, const char* password)
@@ -1319,6 +1390,11 @@ bool AuthVerifyOneTimePassword(const char* username, const char* password)
 }
 
 bool AuthLogin(const char* username, const char* password)
+{
+    return AuthLoginOn(username, password, AuthChannel::Local);
+}
+
+bool AuthLoginOn(const char* username, const char* password, AuthChannel channel)
 {
     // Refuse while the boot self-test credential is being rotated, and
     // refuse admin while it holds the one-time password (the caller must
@@ -1351,7 +1427,7 @@ bool AuthLogin(const char* username, const char* password)
         {
             g_session.active = true;
             g_session.role = a->role;
-            g_session.on_serial = false; // the COM1 login gate marks it afterwards
+            g_session.channel = channel; // the COM1 login gate marks Serial afterwards
             StrCopy(g_session.name, a->name, kAuthNameMax);
             ok = true;
         }
@@ -2311,7 +2387,7 @@ namespace
 // `replace_unreadable`: the admin recovery path. Writes over a blocked
 // (unreadable) store and lifts the block only once the write succeeded,
 // all under the persist mutex so no other save interleaves.
-bool SavePersistedImpl(bool replace_unreadable)
+bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority)
 {
     AuthPersistMutexGuard persist_guard;
     {
@@ -2319,6 +2395,23 @@ bool SavePersistedImpl(bool replace_unreadable)
         if (g_persist_blocked && !replace_unreadable)
         {
             return false; // keep the unreadable store as it is
+        }
+        // Replacement: the deciding check, made under the persist mutex so no
+        // other save interleaves between it and the write. What is written
+        // (the account table) does not depend on the session, so a session
+        // change after this point cannot change the effect the admin
+        // authorised.
+        if (authority != nullptr && !g_persist_blocked)
+        {
+            *authority->refusal = AuthReplaceResult::NotBlocked;
+            return false;
+        }
+        if (authority != nullptr &&
+            (!g_session.active || g_session.role != AuthRole::Admin || g_session.channel != authority->channel ||
+             !StrEqual(g_session.name, authority->admin_name)))
+        {
+            *authority->refusal = AuthReplaceResult::SessionChanged;
+            return false;
         }
     }
 
@@ -2435,7 +2528,7 @@ bool AuthPersistenceBlocked()
     return g_persist_blocked;
 }
 
-AuthReplaceResult AuthReplaceUnreadableStore(bool from_serial, const char* password)
+AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password)
 {
     char admin_name[kAuthNameMax] = {};
     {
@@ -2444,9 +2537,12 @@ AuthReplaceResult AuthReplaceUnreadableStore(bool from_serial, const char* passw
             return AuthReplaceResult::NotBlocked;
         if (!g_session.active || g_session.role != AuthRole::Admin)
             return AuthReplaceResult::NotAdmin;
+        // A network shell never destroys the kept store, whoever is logged in.
+        if (from == AuthChannel::Remote || g_session.channel == AuthChannel::Remote)
+            return AuthReplaceResult::RemoteRefused;
         // Same rule as the guard prompt (GuardPromptAcceptsChannel): only the
         // console that owns the admin session may destroy the kept store.
-        if (g_session.on_serial != from_serial)
+        if (g_session.channel != from)
             return AuthReplaceResult::WrongChannel;
         StrCopy(admin_name, g_session.name, kAuthNameMax);
     }
@@ -2457,21 +2553,17 @@ AuthReplaceResult AuthReplaceUnreadableStore(bool from_serial, const char* passw
         KLOG_WARN("auth", "unreadable auth store NOT replaced: admin password re-entry failed");
         return AuthReplaceResult::BadPassword;
     }
+    // The session may have ended, switched user or moved console while the
+    // (slow) password hash ran: SavePersistedImpl re-checks it under the
+    // persist mutex before writing. The block is lifted inside it only after
+    // the write.
+    AuthReplaceResult refusal = AuthReplaceResult::SaveFailed;
+    const ReplaceAuthority authority{admin_name, from, &refusal};
+    if (!SavePersistedImpl(true, &authority))
     {
-        // The session may have ended, switched user or moved console while
-        // the (slow) password hash ran.
-        duetos::sync::SpinLockGuard guard(g_auth_lock);
-        if (!g_persist_blocked)
-            return AuthReplaceResult::NotBlocked;
-        if (!g_session.active || g_session.role != AuthRole::Admin || g_session.on_serial != from_serial ||
-            !StrEqual(g_session.name, admin_name))
-            return AuthReplaceResult::SessionChanged;
-    }
-    // The block is lifted inside SavePersistedImpl only after the write.
-    if (!SavePersistedImpl(true))
-    {
-        KLOG_WARN("auth", "replacing the unreadable auth store failed; persistence stays blocked");
-        return AuthReplaceResult::SaveFailed;
+        if (refusal == AuthReplaceResult::SaveFailed)
+            KLOG_WARN("auth", "replacing the unreadable auth store failed; persistence stays blocked");
+        return refusal;
     }
     KLOG_WARN("auth", "admin replaced the unreadable auth store with the current accounts");
     // aux1 = 1: auth store replaced and persistence resumed (tag = admin).
