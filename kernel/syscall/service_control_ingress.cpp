@@ -1,4 +1,5 @@
 #include "syscall/service_control_ingress.h"
+#include "time/timekeeper.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/traps.h"
@@ -549,7 +550,7 @@ AbiStatus MarkCallerDormant(const RuntimeView& runtime, const ServiceRowView& se
         service.snapshot.instance,
     };
     const ServiceLifecycleStatus marked =
-        ServiceLifecycleBrokerMarkDormant(runtime.authority.lifecycle, instance, reason);
+        ServiceLifecycleBrokerMarkDormant(runtime.authority.lifecycle, instance, reason, duetos::time::MonotonicNs());
     if (marked != ServiceLifecycleStatus::Ok)
         return MapLifecycleStatus(marked);
     return RefreshServiceResult(runtime, service.snapshot.service_identity, result);
