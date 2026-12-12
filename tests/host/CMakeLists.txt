@@ -5896,3 +5896,12 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+# w2o: sched::CurrentTask() migration safety (preempt + steal between the
+# GSBASE read and the current_task load) and AdaptiveMutex publication
+# coherence at every interrupt window of a Lock/Unlock pair.
+add_host_test(sched_current_task_migration_w2o)
+host_kernel_function(sched_current_task_migration_w2o sched/sched.cpp "Task* CurrentTask" w2o_current_task)
+host_kernel_function(sched_current_task_migration_w2o sched/sched.cpp "u64 CurrentTaskId" w2o_current_task_id)
+host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void PublishOwner" w2o_publish_owner)
+host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void AdaptiveMutexLock" w2o_adaptive_lock)
+host_kernel_function(sched_current_task_migration_w2o sync/adaptive_mutex.cpp "void AdaptiveMutexUnlock" w2o_adaptive_unlock)

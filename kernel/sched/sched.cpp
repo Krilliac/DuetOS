@@ -5775,7 +5775,25 @@ Task* CurrentTask()
     {
         return nullptr;
     }
-    return Current();
+
+    // Resolving the per-CPU block (GSBASE via RDMSR) and loading its
+    // `current_task` are two steps. With IF=1 a timer IRQ between them can
+    // preempt this task and a peer CPU can steal it; the resumed load then
+    // reads the OLD CPU's slot, i.e. some other task. Mask IRQs across the
+    // pair: whichever CPU executes both steps is running this task, so the
+    // result is this task's identity forever, even after a later migration.
+    // That stale-identity read let AdaptiveMutexUnlock mistake its own
+    // release for a non-owner one and strand the published owner
+    // ("published owner already set after scheduler acquire").
+    constexpr u64 kRflagsIfBit = 1ULL << 9;
+    const bool irqs_were_enabled = (arch::ReadRflags() & kRflagsIfBit) != 0u;
+    arch::Cli();
+    Task* const self = Current();
+    if (irqs_were_enabled)
+    {
+        arch::Sti();
+    }
+    return self;
 }
 
 bool CurrentTaskOwnsInternalMutex()

@@ -15705,3 +15705,22 @@ the user PCID 0x800 is flushed through a per-CPU flush-pending slot rather
 than INVPCID. Revisit when per-address-space PCIDs (TLB retention across
 switches) or kernel CET shadow stacks (their SSP pages must join the entry
 set) land.
+
+### sched::CurrentTask() masks IRQs across its per-CPU read (2026-12-12)
+
+- **Decision:** `sched::CurrentTask()` (and so `CurrentTaskId()`) saves RFLAGS, clears IF, resolves the
+  per-CPU block and loads `current_task`, then restores IF. The returned identity is the caller's own
+  for the rest of its life, wherever it later migrates.
+- **Why:** `cpu::CurrentCpu()` reads GSBASE with RDMSR and the caller dereferences the block in a later
+  instruction. With IF=1 a timer preemption plus a work-steal between the two returned the old CPU's
+  current task. `AdaptiveMutexUnlock` then treated the real owner as a non-owner, the scheduler mutex
+  was released while the published owner stayed set, and the next acquirer panicked
+  (`published owner already set after scheduler acquire`, `pe-winapi:4`).
+- **Rules out:** A lock-free two-step `CurrentCpu()->current_task` read in any accessor whose result
+  outlives the call; a single `mov %gs:offset` load as the "cheap" fix (GSBASE can still hold a user
+  value in the swapgs window, which `CurrentCpu()` validates and recovers from; a raw GS-relative load
+  would fault or read user memory instead); papering over the symptom in `AdaptiveMutex` by trusting
+  the scheduler's owner over the published id (the identity is used by every caller of
+  `CurrentTask()`, not only the mutex facade).
+- **Revisit when:** The kernel gates on CPUID FSGSBASE and guarantees a kernel GSBASE at every C entry,
+  at which point a single GS-relative load is both migration-safe and cheaper than the IF round-trip.
