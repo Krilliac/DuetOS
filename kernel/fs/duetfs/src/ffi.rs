@@ -19,7 +19,7 @@
 use core::ffi::{c_uchar, c_uint, c_void};
 use core::mem::{align_of, size_of};
 
-use crate::block_dev::{BlockDevice, ExternBlockDevice, ExternBlockDeviceOps};
+use crate::block_dev::{BlockDevice, BlockResult, ExternBlockDevice, ExternBlockDeviceOps};
 use crate::compress;
 use crate::crypto;
 use crate::format::{
@@ -29,6 +29,7 @@ use crate::format::{
 };
 use crate::fs::{read_validated_superblock, Fs, FsError};
 use crate::journal;
+use crate::meta_lock::MetaLockGuard;
 use crate::mkfs;
 use crate::path::split_parent_and_name;
 use crate::snapshot;
@@ -217,10 +218,16 @@ unsafe fn ffi_write_optional<T: Copy>(out: *mut T, value: T) -> bool {
 // reachable backing storage is stable and disjoint from all FFI ranges,
 // and that every callback operates correctly on its cookie for the
 // lifetime of this call. No retention across calls.
-unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<ExternBlockDevice> {
+//
+// The returned device holds the DuetFS metadata lock (meta_lock.rs) until
+// it is dropped at the end of the FFI call, so the whole call (Fs::open,
+// node / block allocation, directory update, journal commit) is atomic
+// with respect to every other FFI call. `Fs` values are declared after
+// the device, so they drop (and finish any write-back) before the lock.
+unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<FfiDev> {
     ffi_range(desc, 1)?;
     let d = unsafe { &*desc };
-    Some(ExternBlockDevice {
+    let dev = ExternBlockDevice {
         cookie: d.cookie,
         block_count: d.block_count,
         ops: ExternBlockDeviceOps {
@@ -228,7 +235,36 @@ unsafe fn make_dev(desc: *const DuetFsDevice) -> Option<ExternBlockDevice> {
             write: d.write,
         },
         read_only: d.read_only != 0,
+    };
+    Some(FfiDev {
+        _meta: MetaLockGuard::acquire(),
+        dev,
     })
+}
+
+/// Device of one FFI call plus its hold of the metadata lock. Owned by
+/// the FFI function's stack frame; never retained across calls.
+struct FfiDev {
+    _meta: MetaLockGuard,
+    dev: ExternBlockDevice,
+}
+
+impl BlockDevice for FfiDev {
+    fn block_count(&self) -> u32 {
+        self.dev.block_count()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.dev.is_read_only()
+    }
+
+    fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        self.dev.read_block(lba, dst)
+    }
+
+    fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        self.dev.write_block(lba, src)
+    }
 }
 
 unsafe fn cstr_to_slice(p: *const c_uchar, max: usize, _scope: &()) -> Option<&[u8]> {
@@ -923,6 +959,36 @@ pub unsafe extern "C" fn duetfs_rename(
     new_path: *const c_uchar,
     new_max: usize,
 ) -> c_uint {
+    unsafe { rename_paths(desc, old_path, old_max, new_path, new_max, false) }
+}
+
+/// Linux `RENAME_NOREPLACE`: as `duetfs_rename`, but an existing
+/// `new_path` (even `old_path` itself) fails with `STATUS_NAME_EXISTS`
+/// and nothing changes. Check and move are one call under the metadata
+/// lock, so no other DuetFS call can create `new_path` in between.
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_rename_noreplace(
+    desc: *const DuetFsDevice,
+    old_path: *const c_uchar,
+    old_max: usize,
+    new_path: *const c_uchar,
+    new_max: usize,
+) -> c_uint {
+    unsafe { rename_paths(desc, old_path, old_max, new_path, new_max, true) }
+}
+
+// SAFETY: same contract as `duetfs_rename`.
+unsafe fn rename_paths(
+    desc: *const DuetFsDevice,
+    old_path: *const c_uchar,
+    old_max: usize,
+    new_path: *const c_uchar,
+    new_max: usize,
+    noreplace: bool,
+) -> c_uint {
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return STATUS_INVALID;
     };
@@ -952,7 +1018,12 @@ pub unsafe extern "C" fn duetfs_rename(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    match fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name) {
+    let res = if noreplace {
+        fs.rename_noreplace(old_parent.node_id, old_name, new_parent.node_id, new_name)
+    } else {
+        fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name)
+    };
+    match res {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }

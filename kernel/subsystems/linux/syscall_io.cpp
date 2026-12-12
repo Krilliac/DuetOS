@@ -188,6 +188,17 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
     return FinishRegularIo(&guard, acquired, static_cast<i64>(to_copy));
 }
 
+// Largest file end a Linux regular-file write may produce: the OFD size
+// mirror (LinuxFdRegularMetadataCommit::size) and the FAT32 / DuetFS size
+// fields are u32. Checking `offset` first keeps `kMaxFileEnd - offset` from
+// wrapping for an offset at or past 4 GiB (which used to pass the check and
+// reach the backends narrowed to u32, i.e. write at offset - 4 GiB).
+bool LinuxRegularWriteFits(u64 offset, u64 len)
+{
+    constexpr u64 kMaxFileEnd = 0xFFFFFFFFull;
+    return offset <= kMaxFileEnd && len <= kMaxFileEnd - offset;
+}
+
 i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* acquired, u64 user_buf, u64 len,
                          bool positioned, u64 position, const void* kernel_src = nullptr)
 {
@@ -363,8 +374,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     u64 to_copy = len;
     if (to_copy > kLinuxIoMax)
         to_copy = kLinuxIoMax;
-    constexpr u64 kFat32MaxFileSize = static_cast<u64>(~u32(0));
-    if (to_copy > kFat32MaxFileSize - offset)
+    if (!LinuxRegularWriteFits(offset, to_copy))
         return FinishRegularIo(&guard, acquired, kEFBIG);
 
     u8 kbuf[kLinuxIoMax];
@@ -415,6 +425,10 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         // A retired node id may belong to another file now: never write it.
         if (fs::duetfs::DuetFsNodeGeneration(snapshot.vfs_volume, snapshot.first_cluster) != snapshot.vfs_generation)
             return FinishRegularIo(&guard, acquired, kEIO);
+        // DuetFS files end at kMaxIoBytes (the furthest offset write_at may
+        // reach); past it the file cannot grow: EFBIG, as Linux reports.
+        if (offset + to_copy > fs::duetfs::kMaxIoBytes)
+            return FinishRegularIo(&guard, acquired, kEFBIG);
         usize duet_written = 0;
         const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
                                                    static_cast<usize>(to_copy), &duet_written);
@@ -1479,8 +1493,10 @@ i64 SendfileReadRegular(core::Process* process, u64 fd, u8* kernel_dst, u64 len,
                                kernel_dst);
 }
 
-// True when `fd` is still the reserved tty (state 1) slot, i.e. its writes
-// go to COM1. A redirected fd 1/2 (dup2 / spawn-time stdio pipe) is not.
+// True when sendfile's writes to `fd` go to COM1: fd 1/2 still the reserved
+// tty (state 1) slot, or any fd open on /dev/tty (state 2, VirtualDev
+// subkind 5, written through LinuxWriteVirtualFile). A redirected fd 1/2
+// (dup2 / spawn-time stdio pipe) is not.
 bool SendfileOutIsReservedTty(core::Process* process, u64 fd)
 {
     if (fd >= 16)
@@ -1489,9 +1505,12 @@ bool SendfileOutIsReservedTty(core::Process* process, u64 fd)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
         return false;
-    const bool tty = (acquired.snapshot.state == 1);
+    const core::Process::LinuxFd& snap = acquired.snapshot;
+    const bool reserved_tty = snap.state == 1 && (masked_fd == 1 || masked_fd == 2);
+    const bool dev_tty =
+        snap.state == 2 && snap.vfs_backing == core::Process::kLinuxFdBackingVirtualDev && snap.vfs_subkind == 5;
     core::LinuxFdAcquiredRelease(&acquired);
-    return tty;
+    return reserved_tty || dev_tty;
 }
 
 // Write one sendfile chunk to `fd` according to what the fd actually is, the
@@ -1590,10 +1609,10 @@ i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
         return kEBADF;
     if (count == 0)
         return 0;
-    // A reserved-tty fd 1/2 sends to COM1 (SendfileWriteChunk). Gate it
-    // before the first read so a denied caller does not consume input bytes
-    // it can never write. A redirected fd 1/2 is not COM1 and is not gated.
-    if ((out_fd == 1 || out_fd == 2) && SendfileOutIsReservedTty(p, out_fd) && !LinuxTtySerialWriteAllowed(p))
+    // A reserved-tty fd 1/2 or a /dev/tty fd sends to COM1. Gate it before
+    // the first read so a denied caller does not consume input bytes it can
+    // never write. A redirected fd 1/2 is not COM1 and is not gated.
+    if (SendfileOutIsReservedTty(p, out_fd) && !LinuxTtySerialWriteAllowed(p))
         return kEACCES;
 
     i64 off = 0;

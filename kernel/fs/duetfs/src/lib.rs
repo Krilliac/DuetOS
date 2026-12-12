@@ -37,6 +37,7 @@ mod fsck;
 mod journal;
 #[cfg(not(test))]
 mod kheap_alloc;
+mod meta_lock;
 mod mkfs;
 mod ops;
 mod ops_dir;
@@ -48,6 +49,8 @@ mod xattr;
 mod cow_tests;
 #[cfg(test)]
 mod dirent_tests;
+#[cfg(test)]
+mod ffi_concurrency_tests;
 #[cfg(test)]
 mod indirect_tests;
 #[cfg(test)]

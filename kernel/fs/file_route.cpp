@@ -989,6 +989,8 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         usize got = 0;
         if (!DuetFsHandleNodeIsLive(h))
             return u64(-1); // node id reused by another file
+        if (h.cursor > 0xFFFFFFFFull)
+            return 0; // past any DuetFS EOF (u32 sizes); never narrow the cursor
         const u32 st = duetfs_read_file(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), dst, take, &got);
         if (st != duetos::fs::duetfs::kStatusOk)
             return u64(-1);
@@ -1140,6 +1142,10 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         const auto dev = DuetFsDeviceFor(h.duetfs_block_handle);
         if (!DuetFsHandleNodeIsLive(h))
             return u64(-1); // node id reused by another file: never write it
+        // DuetFS sizes are u32 (writes end at kMaxIoBytes): a cursor at or
+        // past 4 GiB narrowed to u32 would write at cursor - 4 GiB.
+        if (h.cursor > 0xFFFFFFFFull || len > 0xFFFFFFFFull - h.cursor)
+            return u64(-1);
         usize wrote = 0;
         const u32 st = duetfs_write_at(&dev, h.duetfs_node_id, static_cast<u32>(h.cursor), src, len, &wrote);
         if (st != duetos::fs::duetfs::kStatusOk)
@@ -2286,6 +2292,9 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         {
             return false;
         }
+        // DuetFS sizes are u32: narrowing 4 GiB would truncate to 0.
+        if (new_size > 0xFFFFFFFFull)
+            return false;
         const auto dev = DuetFsDeviceFor(resolved.duetfs_block_handle);
         if (duetfs_truncate(&dev, resolved.duetfs_node_id, static_cast<u32>(new_size)) != duetos::fs::duetfs::kStatusOk)
             return false;

@@ -25,6 +25,14 @@
 //     for that invocation, and never retain those pointers.
 // Native lengths are checked against the operation's documented work cap
 // before Rust constructs a slice.
+//
+// Locking: every call that takes a `Device` holds the global DuetFS
+// metadata lock (a sleeping mutex, kernel/fs/duetfs_block_dev.cpp) for the
+// whole call, so concurrent calls never interleave inode / block allocation
+// or directory updates. Calls may therefore sleep; never make one from IRQ
+// context or inside a spinlock / preempt-off section. Nested calls by the
+// lock's owner (e.g. from inside a block callback) do not re-lock.
+// Lock order: metadata lock -> block-I/O bounce mutex.
 
 #pragma once
 
@@ -276,6 +284,13 @@ extern "C"
     /// Updates only the moved dirent without mutating sibling hard links'
     /// names; follows POSIX replacement rules when `new_path` exists.
     u32 duetfs_rename(const Device* dev, const u8* old_path, usize old_max, const u8* new_path, usize new_max);
+
+    /// Linux RENAME_NOREPLACE: as duetfs_rename, but an existing
+    /// `new_path` (even `old_path` itself) fails with kStatusNameExists and
+    /// nothing changes. The check and the move are one call under the
+    /// DuetFS metadata lock, so the target cannot appear in between.
+    u32 duetfs_rename_noreplace(const Device* dev, const u8* old_path, usize old_max, const u8* new_path,
+                                usize new_max);
 
     /// Read a raw 4096-byte block at `lba` from the device. Bypasses
     /// the FS layer — used by the journal self-test to verify

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Contract: no DuetFS FFI call narrows an unchecked 64-bit offset or size.
+
+WHY
+    duetfs_read_file / duetfs_write_at / duetfs_truncate take u32 offsets and
+    sizes (DuetFS sizes are u32). Callers hold u64 positions and lengths. A
+    bare `static_cast<u32>(offset)` turns pwrite(fd, buf, n, 4 GiB) into a
+    write at offset 0 that reports success, pread at 4 GiB into a read of the
+    file prefix, and truncate(path, 4 GiB) into truncate(path, 0) (deep-pass
+    B1). Every such cast must be dominated, earlier in the same function, by
+    a guard on that same expression: `EXPR > 0xFFFFFFFF...` or one of the
+    Linux range gates that bound it (LinuxRegularWriteFits for writes,
+    LinuxTruncateLengthError for truncate).
+
+USAGE
+    python tools/test/test-w2j-duetfs-offset-width-contract.py
+    python tools/test/test-w2j-duetfs-offset-width-contract.py --root <tree>
+
+    --root checks another checkout (used to prove the contract fails on the
+    pre-fix sources).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+FILES = (
+    "kernel/subsystems/linux/syscall_io.cpp",
+    "kernel/subsystems/linux/syscall_file.cpp",
+    "kernel/subsystems/linux/syscall_fs_mut.cpp",
+    "kernel/fs/file_route.cpp",
+)
+
+CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|truncate)\s*\(")
+CAST_RE = re.compile(r"static_cast<u32>\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
+GATES = ("LinuxRegularWriteFits", "LinuxTruncateLengthError")
+
+
+def call_args(text: str, open_paren: int) -> str:
+    depth = 0
+    for i in range(open_paren, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1 : i]
+    return text[open_paren + 1 :]
+
+
+def function_start(text: str, pos: int) -> int:
+    # Allman style: a function body opens with "{" alone in column 0.
+    start = text.rfind("\n{\n", 0, pos)
+    return 0 if start < 0 else start
+
+
+def guarded(region: str, expr: str) -> bool:
+    e = re.escape(expr)
+    if re.search(e + r"\s*>\s*0x[fF]{8}", region):
+        return True
+    return any(re.search(gate + r"\s*\(\s*" + e + r"\b", region) for gate in GATES)
+
+
+def check(root: Path) -> list[str]:
+    findings: list[str] = []
+    calls = 0
+    for rel in FILES:
+        path = root / rel
+        text = path.read_text(encoding="utf-8")
+        for m in CALL_RE.finditer(text):
+            calls += 1
+            args = call_args(text, m.end() - 1)
+            region = text[function_start(text, m.start()) : m.start()]
+            line = text.count("\n", 0, m.start()) + 1
+            for expr in CAST_RE.findall(args):
+                if not guarded(region, expr):
+                    findings.append(f"{rel}:{line}: duetfs_{m.group(1)} narrows unchecked `{expr}` to u32")
+    if calls == 0:
+        findings.append("no duetfs_read_file / write_at / truncate calls found: the contract checked nothing")
+    return findings
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    args = ap.parse_args()
+    findings = check(args.root)
+    for f in findings:
+        print(f"FAIL: {f}")
+    if findings:
+        return 1
+    print("PASS: every DuetFS FFI u32 narrowing is guarded")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

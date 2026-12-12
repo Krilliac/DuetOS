@@ -1010,56 +1010,124 @@ bool RamVolRmdir(const char* path)
     return true;
 }
 
+namespace
+{
+
+bool RamIsAncestorOf(const RamNode* maybe_ancestor, const RamNode* node)
+{
+    for (const RamNode* cur = node; cur != nullptr; cur = cur->parent)
+    {
+        if (cur == maybe_ancestor)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// RENAME_EXCHANGE body (g_ram_lock held): `a` and `b` trade parent + name.
+// Neither node's contents, frames or children move, so the swap is a pure
+// relink and cannot fail half-way.
+RamVolRenameStatus RamExchangeLocked(RamNode* a, RamNode* b)
+{
+    if (b == g_ram_root || b->sealed)
+    {
+        return RamVolRenameStatus::Refused;
+    }
+    // Swapping a directory with something inside its own subtree would
+    // detach both from the tree (Linux: EINVAL).
+    if (RamIsAncestorOf(a, b) || RamIsAncestorOf(b, a))
+    {
+        return RamVolRenameStatus::Refused;
+    }
+    RamNode* const a_parent = a->parent;
+    RamNode* const b_parent = b->parent;
+    RamUnlinkChild(a_parent, a);
+    RamUnlinkChild(b_parent, b);
+    char a_name[kRamVolNameMax];
+    RamCopyName(a_name, a->name, RamStrLen(a->name));
+    RamCopyName(a->name, b->name, RamStrLen(b->name));
+    RamCopyName(b->name, a_name, RamStrLen(a_name));
+    a->parent = b_parent;
+    a->sibling = b_parent->child;
+    b_parent->child = a;
+    b->parent = a_parent;
+    b->sibling = a_parent->child;
+    a_parent->child = b;
+    return RamVolRenameStatus::Ok;
+}
+
+} // namespace
+
 bool RamVolRename(const char* src_path, const char* dst_path)
+{
+    return RamVolRenameEx(src_path, dst_path, RamVolRenameMode::Replace) == RamVolRenameStatus::Ok;
+}
+
+RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, RamVolRenameMode mode)
 {
     if (src_path == nullptr || dst_path == nullptr)
     {
-        return false;
+        return RamVolRenameStatus::NotFound;
     }
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* src = RamWalk(src_path, false, nullptr, nullptr);
-    if (src == nullptr || src == g_ram_root || src->sealed)
+    if (src == nullptr)
     {
-        return false;
+        return RamVolRenameStatus::NotFound;
+    }
+    if (src == g_ram_root || src->sealed)
+    {
+        return RamVolRenameStatus::Refused;
     }
     RamNode* dst_existing = RamWalk(dst_path, false, nullptr, nullptr);
+    if (mode == RamVolRenameMode::NoReplace && dst_existing != nullptr)
+    {
+        return RamVolRenameStatus::Exists; // even when it names `src` itself
+    }
+    if (mode == RamVolRenameMode::Exchange)
+    {
+        if (dst_existing == nullptr)
+        {
+            return RamVolRenameStatus::NotFound;
+        }
+        if (dst_existing == src)
+        {
+            return RamVolRenameStatus::Ok;
+        }
+        return RamExchangeLocked(src, dst_existing);
+    }
     if (dst_existing == src)
     {
-        return true;
+        return RamVolRenameStatus::Ok;
     }
     const char* dst_leaf = nullptr;
     u64 dst_leaf_len = 0;
     RamNode* dst_parent = RamWalk(dst_path, true, &dst_leaf, &dst_leaf_len);
     if (dst_parent == nullptr)
     {
-        return false;
+        return RamVolRenameStatus::NotFound;
     }
-    if (src->kind == RamKind::Dir)
+    if (src->kind == RamKind::Dir && RamIsAncestorOf(src, dst_parent))
     {
-        for (RamNode* cur = dst_parent; cur != nullptr; cur = cur->parent)
-        {
-            if (cur == src)
-            {
-                return false; // cannot move directory into its own subtree
-            }
-        }
+        return RamVolRenameStatus::Refused; // cannot move directory into its own subtree
     }
     if (dst_existing != nullptr)
     {
         if (dst_existing == g_ram_root || dst_existing->sealed)
         {
-            return false;
+            return RamVolRenameStatus::Refused;
         }
         if (src->kind == RamKind::Dir)
         {
             if (dst_existing->kind != RamKind::Dir || dst_existing->child != nullptr)
             {
-                return false;
+                return RamVolRenameStatus::Refused;
             }
         }
         else if (dst_existing->kind == RamKind::Dir)
         {
-            return false;
+            return RamVolRenameStatus::Refused;
         }
         RamFreeFrames(dst_existing);
         if (dst_existing->parent != nullptr)
@@ -1076,7 +1144,7 @@ bool RamVolRename(const char* src_path, const char* dst_path)
     src->parent = dst_parent;
     src->sibling = dst_parent->child;
     dst_parent->child = src;
-    return true;
+    return RamVolRenameStatus::Ok;
 }
 
 bool RamVolSymlink(const char* path, const char* target)

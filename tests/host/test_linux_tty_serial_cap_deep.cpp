@@ -44,9 +44,10 @@ duetos::core::CapSet g_caps{};
 u64 g_denials = 0;
 duetos::core::Cap g_last_denied = duetos::core::kCapNone;
 duetos::core::Process g_proc{};
-u8 g_fd_state[16] = {};   // LinuxFd::state per fd
-u32 g_sendfile_reads = 0; // SendfileReadRegular calls
-u32 g_regular_writes = 0; // WriteRegularAcquired calls
+u8 g_fd_state[16] = {};    // LinuxFd::state per fd
+bool g_fd_devtty[16] = {}; // state-2 fd open on /dev/tty (VirtualDev subkind 5)
+u32 g_sendfile_reads = 0;  // SendfileReadRegular calls
+u32 g_regular_writes = 0;  // WriteRegularAcquired calls
 } // namespace
 
 namespace duetos::arch
@@ -99,6 +100,11 @@ bool LinuxFdAcquire(Process* p, u32 fd, u8 expected_state, LinuxFdAcquired* acqu
     *acquired = LinuxFdAcquired{};
     acquired->snapshot.state = g_fd_state[fd];
     acquired->snapshot.first_cluster = 7; // pipe index for state 4
+    if (g_fd_devtty[fd])
+    {
+        acquired->snapshot.vfs_backing = Process::kLinuxFdBackingVirtualDev;
+        acquired->snapshot.vfs_subkind = 5;
+    }
     return true;
 }
 void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
@@ -228,6 +234,8 @@ void Reset(core::CapSet caps)
     g_proc.pid = 0x42;
     for (u8& s : g_fd_state)
         s = 0;
+    for (bool& t : g_fd_devtty)
+        t = false;
     g_fd_state[0] = 1;
     g_fd_state[1] = 1; // reserved tty
     g_fd_state[2] = 1;
@@ -300,6 +308,41 @@ void TestSendfileTtyCaplessDeniedBeforeRead()
     EXPECT_EQ(g_denials, 1ull);
 }
 
+// w2j: a /dev/tty out fd (state 2) is COM1 too; a capless caller is refused
+// before sendfile reads (and so consumes) any input.
+void TestSendfileDevTtyCaplessDeniedBeforeRead()
+{
+    Reset(core::CapSetEmpty());
+    g_fd_state[6] = 2;
+    g_fd_devtty[6] = true;
+    EXPECT_EQ(DoSendfile(6, 5, 0, 3), kEACCES);
+    EXPECT_EQ(g_sendfile_reads, 0u);
+    EXPECT_EQ(g_regular_writes, 0u);
+    EXPECT_EQ(g_denials, 1ull);
+
+    // fd 1 redirected onto /dev/tty is gated the same way.
+    Reset(core::CapSetEmpty());
+    g_fd_state[1] = 2;
+    g_fd_devtty[1] = true;
+    EXPECT_EQ(DoSendfile(1, 5, 0, 3), kEACCES);
+    EXPECT_EQ(g_sendfile_reads, 0u);
+
+    // A cap holder passes the precheck; the write takes the regular path
+    // (LinuxWriteVirtualFile behind WriteRegularAcquired).
+    Reset(SerialOnly());
+    g_fd_state[6] = 2;
+    g_fd_devtty[6] = true;
+    EXPECT_EQ(DoSendfile(6, 5, 0, 3), 3);
+    EXPECT_EQ(g_regular_writes, 1u);
+    EXPECT_EQ(g_denials, 0ull);
+
+    // A plain regular-file out fd (state 2, not /dev/tty) is never gated.
+    Reset(core::CapSetEmpty());
+    g_fd_state[6] = 2;
+    EXPECT_EQ(DoSendfile(6, 5, 0, 3), 3);
+    EXPECT_EQ(g_denials, 0ull);
+}
+
 void TestSendfileHonoursRedirectedStdout()
 {
     // Capless, stdout redirected to a pipe: bytes go to the pipe, not COM1,
@@ -364,6 +407,7 @@ int main()
     TestDoWriteTtyCaplessDenied();
     TestDoWriteTtyAllowedAndRedirect();
     TestSendfileTtyCaplessDeniedBeforeRead();
+    TestSendfileDevTtyCaplessDeniedBeforeRead();
     TestSendfileHonoursRedirectedStdout();
     TestDevTtyVirtualFileGated();
     TestNullProcessDenied();

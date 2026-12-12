@@ -358,10 +358,6 @@ bool SameVolume(fs::FsWatchVolume a, fs::FsWatchVolume b)
 // Volume-aware fs_watch sink. An event matches a watch only on the watch's
 // own volume. Events from legacy path-only publishers carry
 // kFsWatchBackendUnknown and still match on path alone.
-// GAP: kernel/subsystems/linux/syscall_fs_mut.cpp (Linux unlink / mkdir /
-// rmdir / rename) still publishes through path-only FsWatchPublish, so its
-// events are not volume-checked yet - revisit by switching those sites to
-// FsWatchPublishOnVolume.
 void InotifyPublish(fs::FsWatchVolume volume, const char* path, u32 watch_mask)
 {
     if (path == nullptr || path[0] == '\0' || watch_mask == 0)

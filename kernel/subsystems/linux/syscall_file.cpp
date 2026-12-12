@@ -1019,6 +1019,10 @@ i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& sna
         // A retired node id may belong to another file now: never read it.
         if (fs::duetfs::DuetFsNodeGeneration(snap.vfs_volume, snap.first_cluster) != snap.vfs_generation)
             return kEIO;
+        // DuetFS sizes are u32: an offset past 4 GiB - 1 is past EOF (read
+        // returns 0). Narrowing it would read from offset - 4 GiB instead.
+        if (offset > 0xFFFFFFFFull)
+            return 0;
         usize copied = 0;
         const u32 st = fs::duetfs::duetfs_read_file(&dev, snap.first_cluster, static_cast<u32>(offset), kernel_dst,
                                                     static_cast<usize>(len), &copied);

@@ -5576,3 +5576,25 @@ target_compile_definitions(test_mm_page_cache_retain_w2h PRIVATE DUETOS_HOST_TES
 # zero page (mm/cow.h CowChildFlagsForFork).
 add_host_test(mm_cow_wipeonfork_w2h)
 target_compile_definitions(test_mm_cow_wipeonfork_w2h PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave-2 lane w2j: renameat2 flags (EXCHANGE / NOREPLACE never degrade to an
+# overwriting rename), truncate / write lengths never narrowed to u32, and
+# Linux FS-mutation fs_watch events scoped to their volume. Real RamVol
+# (tmpfs.cpp, included by the test) + syscall_fs_mut.cpp functions verbatim.
+add_host_test(w2j_rename_fswatch)
+target_compile_definitions(test_w2j_rename_fswatch PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "static inline bool RequireFsWrite" w2j_require_fs_write)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "u64 MutPathLen" w2j_mut_path_len)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "u32 Fat32VolumeIndexOf" w2j_fat32_volume_index_of)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "void PublishRamVolEvent" w2j_publish_ramvol)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "void PublishDuetFsEvent" w2j_publish_duetfs)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "void PublishFat32Event" w2j_publish_fat32)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 LinuxTruncateLengthError" w2j_truncate_length_error)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 UnlinkCanonical" w2j_unlink_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 MkdirCanonical" w2j_mkdir_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RmdirCanonical" w2j_rmdir_canonical)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "bool Fat32NoReplaceAllow" w2j_fat32_noreplace_allow)
+host_kernel_function_optional(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameFlagsError" w2j_rename_flags_error)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 RenameCanonical" w2j_rename_canonical)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_fs_mut.cpp "i64 DoTruncate" w2j_do_truncate)
+host_kernel_function(w2j_rename_fswatch subsystems/linux/syscall_io.cpp "bool LinuxRegularWriteFits" w2j_regular_write_fits)

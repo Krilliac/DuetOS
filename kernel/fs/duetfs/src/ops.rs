@@ -1048,6 +1048,32 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     ///   - Otherwise atomically replaces target dirent and decrements / frees
     ///     the replaced inode cleanly.
     pub fn rename(&mut self, old_parent_id: u32, old_name: &[u8], new_parent_id: u32, new_name: &[u8]) -> FsResult<()> {
+        self.rename_impl(old_parent_id, old_name, new_parent_id, new_name, false)
+    }
+
+    /// Linux `RENAME_NOREPLACE`: like `rename`, but an existing
+    /// `(new_parent_id, new_name)` -- even the source's own name -- fails
+    /// with `NameExists` and nothing is modified. The existence check and
+    /// the move run inside one `Fs` (one FFI call under the metadata lock),
+    /// so no other DuetFS call can create the target in between.
+    pub fn rename_noreplace(
+        &mut self,
+        old_parent_id: u32,
+        old_name: &[u8],
+        new_parent_id: u32,
+        new_name: &[u8],
+    ) -> FsResult<()> {
+        self.rename_impl(old_parent_id, old_name, new_parent_id, new_name, true)
+    }
+
+    fn rename_impl(
+        &mut self,
+        old_parent_id: u32,
+        old_name: &[u8],
+        new_parent_id: u32,
+        new_name: &[u8],
+        noreplace: bool,
+    ) -> FsResult<()> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
@@ -1066,6 +1092,13 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let src = self.find_in_dir(&old_parent, old_name)?;
         if src.node_id == ROOT_NODE_ID {
             return Err(FsError::Invalid);
+        }
+        if noreplace {
+            match self.find_in_dir(&new_parent, new_name) {
+                Ok(_) => return Err(FsError::NameExists),
+                Err(FsError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
         }
         if old_parent_id == new_parent_id && old_name == new_name {
             return Ok(());

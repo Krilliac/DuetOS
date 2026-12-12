@@ -15,9 +15,11 @@
 // stores the handle in the cookie pointer itself (cast through
 // uptr to avoid a heap alloc).
 
+#include "cpu/critical.h"
 #include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "log/klog.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -200,7 +202,52 @@ i32 BlockHandleWrite(void* cookie, u32 lba, const u8* src)
     return drivers::storage::BlockDeviceWrite(handle, sector_lba, sectors_per_block, g_block_io_bounce);
 }
 
+// ---- Metadata lock ----------------------------------------------------
+//
+// Held by the Rust crate (src/meta_lock.rs) across every FFI call that
+// takes a Device, so one call's Fs::open / node + block allocation /
+// directory update / journal commit never interleaves with another's (two
+// creates used to scan the node table concurrently and publish the same
+// inode). Global across volumes: block transfers already share one bounce
+// buffer, so per-volume locks would add no parallelism. Lock order: this
+// mutex, then g_block_io_mutex (taken per transfer inside the call).
+constinit sched::Mutex g_meta_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
+
 } // namespace
+
+// Returns 1 when this call took g_meta_mutex (the caller passes it back to
+// duetos_duetfs_meta_unlock), 0 when no lock was taken: no scheduler task
+// yet (single-threaded early boot), the calling task already owns it (a
+// nested call), or the caller is inside a critical section where sleeping
+// is forbidden (warned once; such a caller is a bug to fix at its site).
+extern "C" u32 duetos_duetfs_meta_lock()
+{
+    sched::Task* me = sched::CurrentTask();
+    if (me == nullptr)
+    {
+        return 0;
+    }
+    if (__atomic_load_n(&g_meta_mutex.owner, __ATOMIC_ACQUIRE) == me)
+    {
+        return 0;
+    }
+    if (cpu::CriticalNesting() != 0)
+    {
+        KLOG_ONCE_WARN("duetfs", "FFI call inside a critical section; metadata lock skipped");
+        return 0;
+    }
+    sched::MutexLock(&g_meta_mutex);
+    return 1;
+}
+
+extern "C" void duetos_duetfs_meta_unlock(u32 taken)
+{
+    if (taken != 0)
+    {
+        sched::MutexUnlock(&g_meta_mutex);
+    }
+}
 
 Device MakeMemoryDevice(u8* buf, usize len, bool read_only)
 {

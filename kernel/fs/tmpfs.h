@@ -254,6 +254,28 @@ bool RamVolRmdir(const char* path);
 /// Returns true on success.
 bool RamVolRename(const char* src_path, const char* dst_path);
 
+/// How RamVolRenameEx treats an existing destination (Linux renameat2).
+enum class RamVolRenameMode : u8
+{
+    Replace,   ///< rename(2): replace it (RamVolRename semantics)
+    NoReplace, ///< RENAME_NOREPLACE: fail with Exists if it exists at all
+    Exchange,  ///< RENAME_EXCHANGE: atomically swap the two names
+};
+
+enum class RamVolRenameStatus : u8
+{
+    Ok,
+    NotFound, ///< source missing; destination parent missing; Exchange: destination missing
+    Exists,   ///< NoReplace and the destination exists
+    Refused,  ///< sealed node, root, kind mismatch, non-empty dir, dir into its own subtree
+};
+
+/// RamVolRename with an explicit mode. The existence check and the
+/// relink are one hold of g_ram_lock, so NoReplace never overwrites a
+/// destination created concurrently and Exchange never exposes a state
+/// where either name is missing.
+RamVolRenameStatus RamVolRenameEx(const char* src_path, const char* dst_path, RamVolRenameMode mode);
+
 /// Create a symbolic link at `path` pointing at `target` (stored verbatim).
 /// Fails if `path` already exists, parent is missing/not a directory, or
 /// `target` is empty / > 1023 bytes.
