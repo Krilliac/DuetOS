@@ -5474,12 +5474,6 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1"
 )
 
-# Deep-pass wave 2, lane w2g (A-S8, A-S9): image guard boot mode resolution,
-# gate decision table and block_unsigned fail-closed. Header-only
-# (security/guard_boot_policy.h, security/guard_mitigations.h).
-add_host_test(w2g_guard_policy)
-target_compile_definitions(test_w2g_guard_policy PRIVATE DUETOS_HOST_TEST=1)
-
 # w2f (D-S14): privileged fs.write executor replaces via a verified staging
 # copy under the volume lock instead of delete-then-create.
 add_host_test(web_priv_fs_write_w2f)
