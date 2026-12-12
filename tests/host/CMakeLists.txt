@@ -6056,3 +6056,5 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/tpm/tpm_nv.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+# w2s: Dispatch's Tokenize (reports a token past kMaxArgs) for the trace test.
+host_kernel_function(shell_trace_w2s shell/shell_dispatch.cpp "u32 Tokenize" w2s_tokenize)

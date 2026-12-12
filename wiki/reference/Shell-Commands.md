@@ -70,9 +70,14 @@ the dispatcher (`RequireAdmin`).
   public file can be made under the `__pipe` prefix. A pipe whose capture
   cannot start, whose file cannot be written, or whose line cannot hold
   the appended path is refused (`$?` = 1), in the external-process
-  pipeline (`linuxexec` / `peexec` stages) as well.
+  pipeline (`linuxexec` / `peexec` stages) as well. So is a stage whose
+  first command already has 8 arguments (the path would be the 9th;
+  `$?` = 2).
+- A command takes at most 8 tokens (`kMaxArgs`, command word included).
+  A longer line is refused with `SHELL: TOO MANY ARGUMENTS (MAX 8)` and
+  `$?` = 2, never run with the extra tokens dropped.
 - Commands that re-dispatch (`time`, `repeat`, `watch`, `assert`, aliases
-  of them) nest at most `kMaxDispatchNesting` (24) Dispatch frames per
+  of them) nest at most `kMaxDispatchNesting` (16) Dispatch frames per
   chain; `alias t=time t` stops with `SHELL: COMMAND NESTING TOO DEEP`.
 - `$VAR` substitutes a whole token from the env table. The env and alias
   tables and `$?` are one shell-wide state shared by every session (`$?`

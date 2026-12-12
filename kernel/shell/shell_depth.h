@@ -33,12 +33,19 @@ namespace duetos::core::shell::internal
 {
 
 inline constexpr u32 kDispatchChainSlots = 16;
-// Most nested Dispatch frames one chain may hold. Each level keeps a few
-// kInputMax line buffers (a pipe stage adds 768 bytes), so the cap keeps a
-// wrapper loop well inside the 128 KiB (kKernelStackPages) task stack
-// while leaving room for an 8-stage pipe (kMaxPipeDepth) under a `source`
-// and a wrapper.
-inline constexpr u32 kMaxDispatchNesting = 24;
+// Most nested Dispatch frames one chain may hold. Measured with
+// -fstack-usage on the x86_64-debug build (KASAN + UBSAN, the largest
+// frames; 2026-12-12): Dispatch 2152 B; per level it adds its wrapper,
+// CmdSource 4776 (at most 8 levels, kMaxSourceDepth), the multi-ABI
+// pipeline 3832 or the builtin pipe stage 1448 (together at most 8,
+// kMaxPipeDepth), CmdRepeat 1112, CmdScript 920, CmdWatch 888, CmdAssert
+// 664, CmdTime 552. Worst mix at 16: 8 x (2152 + 4776) + 8 x (2152 + 3832)
+// = 103,296 B of the 131,072 B task stack (kKernelStackPages = 32),
+// leaving ~27 KiB for the frames below the shell, the innermost command
+// and interrupts. 24 did not fit (worst mix 129,408 B). 16 still holds
+// the largest legitimate chain: a full pipe (9 frames) under `source`
+// and a wrapper (11).
+inline constexpr u32 kMaxDispatchNesting = 16;
 
 struct DispatchDepths
 {

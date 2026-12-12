@@ -662,6 +662,31 @@ void ShellSelfTest()
             arch::SerialWrite("[shell-selftest] FAIL (dispatch-nesting)\n");
             ok = false;
         }
+
+        // A line with more than kMaxArgs tokens is refused, not run with
+        // the extra tokens dropped (`echo` would print only 7 of them).
+        char args_out[96] = {};
+        u32 args_len = 0u;
+        char args_line[] = "echo 1 2 3 4 5 6 7 8";
+        const bool args_capturing =
+            duetos::drivers::video::ConsoleBeginCapture(args_out, static_cast<u32>(sizeof(args_out)), &args_len);
+        if (args_capturing)
+        {
+            Dispatch(args_line);
+        }
+        duetos::drivers::video::ConsoleEndCapture();
+        const char args_want[] = "SHELL: TOO MANY ARGUMENTS";
+        const u32 args_want_len = static_cast<u32>(sizeof(args_want) - 1u);
+        bool args_ok = args_capturing && args_len >= args_want_len && ShellLastExit() == 2;
+        for (u32 k = 0u; args_ok && k < args_want_len; ++k)
+        {
+            args_ok = args_out[k] == args_want[k];
+        }
+        if (!args_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (max-args)\n");
+            ok = false;
+        }
         ok &= ShellSwitchSession(saved_sid);
 
         ok &= ConsoleMuxCloseSession(sid);
@@ -692,7 +717,7 @@ void ShellSelfTest()
     if (ok)
     {
         arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound, builtin-pipe, "
-                          "dispatch-nesting, secret-verbs)\n");
+                          "dispatch-nesting, max-args, secret-verbs)\n");
     }
     else
     {

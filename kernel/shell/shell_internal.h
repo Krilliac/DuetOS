@@ -177,6 +177,10 @@ AliasExpandResult AliasExpandInto(const char* line, char* out, u32 out_cap);
 // through a public API.
 // ---------------------------------------------------------------
 inline constexpr u32 kInputMax = 256;
+// Most argv entries one command takes (command word included). Dispatch
+// refuses a line with more tokens instead of running it with the rest
+// dropped; pipe stages refuse to append a path that would not fit.
+inline constexpr u32 kMaxArgs = 8;
 inline constexpr u32 kHistoryCap = 8;
 
 // NOLINTBEGIN(bugprone-dynamic-static-initializers) — see g_env note above

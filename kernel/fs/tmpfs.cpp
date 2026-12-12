@@ -301,6 +301,10 @@ bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
             return false;
         }
         TmpFsSlot* s = Find(name, me); // never another caller's file
+        if (s != nullptr && s->owner != me)
+        {
+            return false; // a public file under the prefix: not ours to take over
+        }
         if (s == nullptr)
         {
             for (u32 i = 0; i < kTmpFsSlotCount; ++i)

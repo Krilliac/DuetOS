@@ -304,7 +304,9 @@ void TestNestingCountsFrames()
 thread_local std::string t_last_line;
 void Record(char* line)
 {
-    if (std::strncmp(line, "emit ", 5) != 0)
+    if (std::strncmp(line, "emit ", 5) == 0)
+        ++t_left_runs;
+    else
         t_last_line = line;
 }
 
@@ -331,6 +333,40 @@ void TestMultiStagePathGoesToFirstCommand()
     th.join();
 }
 
+// The pipe path is one more argument; a first command that already has
+// kMaxArgs tokens is refused before anything runs, never run without it.
+void TestStageWithMaxArgsRefused()
+{
+    Check(CountShellTokens("  a\tb  c ", 64) == 3u && CountShellTokens("", 0) == 0u, "count-tokens");
+    Check(CountShellTokens("a b c", 3) == 2u, "count-tokens-len-bound");
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "args-chain-ok");
+            char name[kPipeFileNameMax];
+            PipeFileName(chain.Index(), name);
+            char left[] = "emit x";
+            t_left_runs = 0;
+            t_last_line.clear();
+            Check(RunBuiltinPipeStage(left, "grep a b c d e f g", chain.Index(), &Record) ==
+                      PipeStageResult::TooManyArgs,
+                  "eight-token-stage-refused");
+            Check(t_left_runs == 0 && t_last_line.empty(), "eight-token-stage-runs-nothing");
+            char left2[] = "emit x";
+            Check(RunBuiltinPipeStage(left2, "grep a b c d e f g h | wc", chain.Index(), &Record) ==
+                      PipeStageResult::TooManyArgs,
+                  "eight-token-first-of-multi-refused");
+            char left3[] = "emit x";
+            Check(RunBuiltinPipeStage(left3, "grep a b c d e f", chain.Index(), &Record) == PipeStageResult::Ran,
+                  "seven-token-stage-runs");
+            Check(t_last_line == std::string("grep a b c d e f /tmp/") + name, "seven-token-stage-gets-path");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "args-no-file-left");
+        });
+    th.join();
+}
+
 } // namespace
 
 int main()
@@ -342,6 +378,7 @@ int main()
     TestPublishFailedSkipsRightHalf();
     TestNestingCountsFrames();
     TestMultiStagePathGoesToFirstCommand();
+    TestStageWithMaxArgsRefused();
     if (g_failures.load() != 0)
     {
         std::fprintf(stderr, "shell_pipe_w2s: %d of %d checks failed\n", g_failures.load(), g_checks.load());

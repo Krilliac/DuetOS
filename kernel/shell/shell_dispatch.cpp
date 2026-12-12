@@ -718,14 +718,15 @@ void CmdRepeat(u32 argc, char** argv)
     duetos::arch::Halt();
 }
 
-constexpr u32 kMaxArgs = 8;
-
 // Tokenize `buf` in place. Spaces and tabs are separators; runs
 // of whitespace collapse to a single break. Mutates `buf` —
 // separator bytes get NUL'd so each argv entry is a proper
 // NUL-terminated string sitting inside the original buffer.
-// Stops at kMaxArgs; trailing tokens past the cap are ignored.
-u32 Tokenize(char* buf, char** argv)
+// Stops at kMaxArgs; *truncated reports whether a token was left over
+// (callers refuse such a line: running it would drop arguments).
+static_assert(kMaxArgs == 8, "the TOO MANY ARGUMENTS (MAX 8) messages name kMaxArgs");
+
+u32 Tokenize(char* buf, char** argv, bool* truncated)
 {
     u32 count = 0;
     char* p = buf;
@@ -750,6 +751,11 @@ u32 Tokenize(char* buf, char** argv)
             ++p;
         }
     }
+    while (*p == ' ' || *p == '\t')
+    {
+        ++p;
+    }
+    *truncated = *p != '\0';
     return count;
 }
 
@@ -1119,7 +1125,14 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
         for (u32 a = 0; a < kMaxArgs; ++a)
             ws->argv[s][a] = nullptr;
 
-        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s]);
+        bool too_many = false;
+        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s], &too_many);
+        if (too_many)
+        {
+            ShellSetExit(2);
+            ConsoleWriteln("SHELL: TOO MANY ARGUMENTS (MAX 8), PIPELINE NOT RUN");
+            return;
+        }
         if (ws->argc[s] == 0)
         {
             ShellSetExit(2);
@@ -1253,6 +1266,11 @@ void ExecuteMultiAbiPipeline(const char* line, u32 chain_index)
             if (!fits)
             {
                 refuse("SHELL: PIPE LINE TOO LONG");
+                break;
+            }
+            if (reads_prev && CountShellTokens(ws->raw_stages[s], kInputMax) >= kMaxArgs)
+            {
+                refuse("SHELL: PIPE STAGE HAS NO ROOM FOR THE PIPE PATH (MAX 8 ARGS), NOT RUN");
                 break;
             }
 
@@ -1652,6 +1670,11 @@ void Dispatch(char* line)
                 ShellSetExit(1);
                 ConsoleWriteln("SHELL: PIPE FILE COULD NOT BE WRITTEN");
             }
+            else if (pr == PipeStageResult::TooManyArgs)
+            {
+                ShellSetExit(2);
+                ConsoleWriteln("SHELL: PIPE STAGE HAS NO ROOM FOR THE PIPE PATH (MAX 8 ARGS), NOT RUN");
+            }
             return;
         }
     }
@@ -1684,7 +1707,16 @@ void Dispatch(char* line)
     }
 
     char* argv[kMaxArgs] = {};
-    const u32 argc = Tokenize(line, argv);
+    bool too_many_args = false;
+    const u32 argc = Tokenize(line, argv, &too_many_args);
+    if (too_many_args)
+    {
+        // Running it with the extra tokens dropped would run a different
+        // command (a cut-off pipe path, a lost flag).
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: TOO MANY ARGUMENTS (MAX 8), COMMAND NOT RUN");
+        return;
+    }
     if (argc == 0)
     {
         return; // empty submission — no diagnostic, just re-prompt

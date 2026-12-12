@@ -32,6 +32,22 @@ void PipeFileName(u32 chain_index, char (&out)[kPipeFileNameMax])
     out[n] = '\0';
 }
 
+u32 CountShellTokens(const char* text, u32 len)
+{
+    u32 count = 0;
+    bool in_token = false;
+    for (u32 i = 0; i < len && text[i] != '\0'; ++i)
+    {
+        const bool sep = text[i] == ' ' || text[i] == '\t';
+        if (!sep && !in_token)
+        {
+            ++count;
+        }
+        in_token = !sep;
+    }
+    return count;
+}
+
 PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_index, ShellRunFn run)
 {
     // Captured output may hold anything a command prints (keys included):
@@ -57,6 +73,13 @@ PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_ind
     while (head > 0 && (right[head - 1] == ' ' || right[head - 1] == '\t'))
     {
         --head;
+    }
+    // The path becomes one more argument of the first command; Dispatch
+    // takes at most kMaxArgs, so a command that already has them all
+    // would be refused (or, before, run without the path).
+    if (CountShellTokens(right, head) >= kMaxArgs)
+    {
+        return PipeStageResult::TooManyArgs;
     }
     const char path_prefix[] = " /tmp/";
     const char rest_sep[] = " ";

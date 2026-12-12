@@ -42,14 +42,21 @@ enum class PipeStageResult : u8
     LineTooLong,   // right half + pipe path exceed kInputMax: nothing ran
     CaptureBusy,   // no console capture level free: nothing ran
     PublishFailed, // left half ran, its output could not be stored: right half not run
+    TooManyArgs,   // right half's first command already has kMaxArgs tokens: nothing ran
 };
+
+/// Whitespace-separated tokens in text[0..len) (stops early at a NUL),
+/// counted the way Dispatch's Tokenize splits them.
+u32 CountShellTokens(const char* text, u32 len);
 
 /// Command runner (Dispatch in the kernel; the line is tokenised in place).
 using ShellRunFn = void (*)(char* line);
 
 /// Run `left` (caller-owned, written by `run`) under capture, publish its
 /// output as /tmp/<PipeFileName(chain_index)>, run `right` with that path
-/// appended, then unlink the file.
+/// appended to its first command, then unlink the file. Refuses (runs
+/// nothing) when the path would not fit the line (LineTooLong) or would be
+/// argument kMaxArgs + 1, which Dispatch would refuse (TooManyArgs).
 PipeStageResult RunBuiltinPipeStage(char* left, const char* right, u32 chain_index, ShellRunFn run);
 
 } // namespace duetos::core::shell::internal

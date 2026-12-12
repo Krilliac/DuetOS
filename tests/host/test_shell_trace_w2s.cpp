@@ -68,15 +68,19 @@ inline bool StrEq(const char* a, const char* b)
 [[maybe_unused]] const char* const kCommandSet[] = {"ls", "login", "passwd", "su", "bt", "wifi"};
 [[maybe_unused]] const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
 
+constexpr u32 kMaxArgs = 8; // mirrors shell_internal.h
+
 namespace
 {
 #include "w2s_trace_shell_command.inc"
+#include "w2s_tokenize.inc"
 } // namespace
 } // namespace duetos::core::shell::internal
 
 namespace
 {
 
+using duetos::core::shell::internal::Tokenize;
 using duetos::core::shell::internal::TraceShellCommand;
 
 // No slot of the record may equal the hash of any argument word.
@@ -145,8 +149,31 @@ void TestUnknownWordIsNotHashed()
 
 } // namespace
 
+// Tokenize reports a token past kMaxArgs instead of silently dropping it,
+// so Dispatch can refuse the line rather than run it altered.
+void TestTokenizeReportsTruncation()
+{
+    char* argv[duetos::core::shell::internal::kMaxArgs] = {};
+    bool truncated = true;
+    char eight[] = "grep a b c d e f /tmp/__pipe00__  ";
+    EXPECT_EQ(Tokenize(eight, argv, &truncated), 8u);
+    EXPECT_FALSE(truncated);
+    EXPECT_TRUE(std::strcmp(argv[7], "/tmp/__pipe00__") == 0);
+
+    char nine[] = "grep a b c d e f g /tmp/__pipe00__";
+    truncated = false;
+    EXPECT_EQ(Tokenize(nine, argv, &truncated), 8u);
+    EXPECT_TRUE(truncated);
+
+    char empty[] = "   ";
+    truncated = true;
+    EXPECT_EQ(Tokenize(empty, argv, &truncated), 0u);
+    EXPECT_FALSE(truncated);
+}
+
 int main()
 {
+    TestTokenizeReportsTruncation();
     TestSecretArgumentsNeverRecorded();
     TestNonSecretCommandsRecordNoArgumentEither();
     TestUnknownWordIsNotHashed();

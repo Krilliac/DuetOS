@@ -15843,8 +15843,13 @@ appends from any context) taken by try-then-acquire, so a same-CPU
 re-entry (an NMI that logs) fails the operation instead of
 self-deadlocking, a copy-out read `TmpFsReadCopy`, and an unlink that
 zeroes the slot. Shell wrappers that re-dispatch are capped by a per-chain
-Dispatch nesting limit rather than a counter per wrapper, which would
-miss a wrapper added later.
+Dispatch nesting limit (16, sized from measured -fstack-usage frames; 24
+overflowed the worst case) rather than a counter per wrapper, which would
+miss a wrapper added later. A line with more than `kMaxArgs` (8) tokens is
+refused (`Tokenize` reports the leftover), and a pipe stage whose first
+command has no room for the path is refused before anything runs. Ruled
+out: dropping the extra tokens, which silently cut the appended pipe path
+and ran a different command.
 The env and alias tables stay unlocked, marked GAP. They are one shell-wide
 configuration, their strings stay NUL-bounded at every instant (no
 out-of-bounds read), and a lock would need every pointer-returning
