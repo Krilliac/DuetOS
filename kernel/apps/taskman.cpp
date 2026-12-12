@@ -2324,8 +2324,10 @@ void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/,
     if (r != duetos::drivers::video::DialogResult::Ok || target_pid == 0)
         return;
     const duetos::u64 tasks = duetos::sched::SchedKillProcessByPid(target_pid);
+    // The count includes tasks whose cancellation is deferred until a
+    // blocked wait wakes, so the toast says "requested", not "killed".
     duetos::drivers::video::CompositorLock();
-    duetos::drivers::video::NotifyShow(tasks != 0 ? "taskman: process killed" : "taskman: no killable tasks");
+    duetos::drivers::video::NotifyShow(tasks != 0 ? "taskman: kill requested" : "taskman: no killable tasks");
     duetos::drivers::video::CompositorUnlock();
 }
 

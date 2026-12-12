@@ -156,15 +156,20 @@ struct RamfsNode
 
 // Image bytes: ELF64 magic + a one-byte origin tag at [5].
 //   'R' constinit ramfs (/bin/app), 'T' tmpfs (/tmp/app),
-//   'S' dynamic ramfs (/scratch/app).
+//   'S' dynamic ramfs (/scratch/app), 'P' a /proc snapshot node
+//   (constinit node, but its bytes are republished at runtime, so
+//   RamfsIsNodeMutable is false for it exactly as in ramfs.cpp).
 const u8 kRamfsImage[8] = {0x7F, 'E', 'L', 'F', 2, 'R', 0, 0};
 const u8 kScratchImage[8] = {0x7F, 'E', 'L', 'F', 2, 'S', 0, 0};
+const u8 kProcImage[8] = {0x7F, 'E', 'L', 'F', 2, 'P', 0, 0};
 const char kTmpImage[8] = {0x7F, 'E', 'L', 'F', 2, 'T', 0, 0};
 
 const RamfsNode g_trusted_root{"", RamfsNodeType::kDir, nullptr, nullptr, 0};
 const RamfsNode g_sandbox_root{"", RamfsNodeType::kDir, nullptr, nullptr, 0};
 const RamfsNode g_bin_app{"app", RamfsNodeType::kFile, nullptr, kRamfsImage, sizeof(kRamfsImage)};
 const RamfsNode g_scratch_app{"app", RamfsNodeType::kFile, nullptr, kScratchImage, sizeof(kScratchImage)};
+const RamfsNode g_proc_app{"app", RamfsNodeType::kFile, nullptr, kProcImage, sizeof(kProcImage)};
+u32 g_snapshot_copies = 0;
 
 bool g_tmp_planted = false;
 
@@ -183,11 +188,20 @@ const RamfsNode* VfsLookup(const RamfsNode* root, const char* path, u64)
         return &g_bin_app;
     if (std::strcmp(path, "/scratch/app") == 0)
         return &g_scratch_app;
+    if (std::strcmp(path, "/proc/app") == 0)
+        return &g_proc_app;
+    // A resolvable path of 128+ chars: "/bin/" + padding + "/app".
+    if (std::strlen(path) >= 128 && std::strncmp(path, "/bin/", 5) == 0)
+        return &g_bin_app;
     return nullptr;
 }
 bool RamfsIsNodeMutable(const RamfsNode* n)
 {
     return n == &g_scratch_app;
+}
+bool RamfsIsEmbeddedBinFile(const RamfsNode* n)
+{
+    return n == &g_bin_app;
 }
 u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len)
 {
@@ -195,6 +209,8 @@ u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len)
         return 0;
     const u64 avail = n->file_size - offset;
     const u64 c = len < avail ? len : avail;
+    if (n == &g_proc_app)
+        ++g_snapshot_copies; // real code copies under g_snapshot_lock
     std::memcpy(dst, n->file_bytes + offset, c);
     return c;
 }
@@ -259,6 +275,8 @@ struct SpawnRecord
     u8 origin_tag;
     u64 caps;
     const duetos::fs::RamfsNode* root;
+    u64 frames;
+    bool bytes_are_live_node; // spawn read the node's live buffer, not a copy
 };
 std::vector<SpawnRecord> g_spawns;
 u64 g_next_pid = 7;
@@ -266,10 +284,10 @@ u64 g_next_pid = 7;
 // Every spawned process gets one task whose TID is the pid + 100, so a
 // pid never equals its own task's tid. Unrelated tasks are seeded by
 // the test with tid == a live process's pid.
-u64 SpawnElfFile(const char*, const u8* bytes, u64 len, CapSet caps, const duetos::fs::RamfsNode* root, u64, u64)
+u64 SpawnElfFile(const char*, const u8* bytes, u64 len, CapSet caps, const duetos::fs::RamfsNode* root, u64 frames, u64)
 {
     EXPECT_TRUE(len >= 6);
-    g_spawns.push_back(SpawnRecord{bytes[5], caps.bits, root});
+    g_spawns.push_back(SpawnRecord{bytes[5], caps.bits, root, frames, bytes == duetos::fs::kProcImage});
     const u64 pid = g_next_pid++;
     duetos::sched::g_tasks.push_back(duetos::sched::ModelTask{pid + 100, pid, false});
     return pid;
@@ -301,6 +319,7 @@ void WriteU64Dec(u64) {}
 constexpr u32 kLiveSlotCount = 8;
 constexpr u32 kLiveSlotNameMax = duetos::fs::kTmpFsNameMax;
 constexpr u32 kLiveSlotSourceMax = 128;
+[[maybe_unused]] constexpr u64 kLiveUserLaunchFrames = 16384; // apps/files.cpp, core/menu_dispatch.cpp
 struct LiveSlot
 {
     bool in_use;
@@ -363,6 +382,10 @@ void TestTaskmanKillsSelectedProcess()
     EXPECT_FALSE(sched::Killed(1));
     EXPECT_EQ(sched::g_tid_kill_calls, 0u);
     EXPECT_EQ(duetos::apps::taskman::g_kill_target_pid, 0ull);
+    // The count includes deferred (Blocked) cancellations, so the toast
+    // must not claim the process is already dead.
+    EXPECT_TRUE(duetos::drivers::video::g_last_notify != nullptr &&
+                std::strcmp(duetos::drivers::video::g_last_notify, "taskman: kill requested") == 0);
 
     // Cancel drops the request without touching anything.
     sched::ResetModel();
@@ -415,23 +438,31 @@ void TestLiveUpdate()
     sh::SubcmdReloadAll();
     // A dynamic ramfs (/scratch) file is writable too.
     sh::Reload("/scratch/app");
+    // A /proc snapshot node is constinit but republished at runtime:
+    // untrusted, and its bytes must be copied (under the snapshot lock).
+    duetos::fs::g_snapshot_copies = 0;
+    sh::Reload("/proc/app");
+    EXPECT_EQ(duetos::fs::g_snapshot_copies, 1u);
 
     u32 writable = 0;
     for (const auto& s : core::g_spawns)
     {
-        if (s.origin_tag == 'T' || s.origin_tag == 'S')
+        if (s.origin_tag == 'T' || s.origin_tag == 'S' || s.origin_tag == 'P')
         {
             ++writable;
             EXPECT_FALSE(SpawnedTrusted(s));
             EXPECT_EQ(s.caps, core::CapSetUserLaunch().bits);
             EXPECT_TRUE(s.root == duetos::fs::RamfsSandboxRoot());
+            EXPECT_EQ(s.frames, u64{16384}); // SEC-008 user-launch budget
+            EXPECT_FALSE(s.bytes_are_live_node);
         }
         else
         {
             EXPECT_TRUE(SpawnedTrusted(s));
+            EXPECT_EQ(s.frames, duetos::mm::kFrameBudgetTrusted);
         }
     }
-    EXPECT_EQ(writable, 3u);
+    EXPECT_EQ(writable, 4u);
     EXPECT_EQ(sched::g_tid_kill_calls, 0u);
 
     // A slot with no recorded source is skipped by reload-all, not
@@ -442,6 +473,26 @@ void TestLiveUpdate()
     const size_t before = core::g_spawns.size();
     sh::SubcmdReloadAll();
     EXPECT_EQ(core::g_spawns.size(), before);
+
+    // A source path of 128+ chars spawns but is not recorded (it would
+    // otherwise be truncated into a different path for reload-all).
+    std::memset(sh::g_live, 0, sizeof(sh::g_live));
+    char long_path[160];
+    std::memset(long_path, 'a', sizeof(long_path));
+    std::memcpy(long_path, "/bin/", 5);
+    std::memcpy(long_path + 150, "/app", 5); // NUL at [154], length 154
+    const size_t before_long = core::g_spawns.size();
+    sh::Reload(long_path);
+    EXPECT_EQ(core::g_spawns.size(), before_long + 1);
+    sh::LiveSlot* long_slot = sh::FindSlot("app");
+    EXPECT_TRUE(long_slot != nullptr);
+    if (long_slot != nullptr)
+    {
+        EXPECT_EQ(long_slot->source_path[0], '\0');
+        EXPECT_TRUE(long_slot->last_pid != 0);
+    }
+    sh::SubcmdReloadAll();
+    EXPECT_EQ(core::g_spawns.size(), before_long + 1);
 }
 } // namespace
 

@@ -1213,6 +1213,21 @@ bool RamfsIsNodeMutable(const RamfsNode* n)
     return FindDynamicSlotLocked(n) >= 0;
 }
 
+bool RamfsIsEmbeddedBinFile(const RamfsNode* n)
+{
+    if (n == nullptr)
+        return false;
+    // k_trusted_bin_children is a const pointer table to constinit nodes
+    // whose file_bytes point at build-time embedded blobs; nothing writes
+    // either at runtime, so no lock is needed.
+    for (u32 i = 0; k_trusted_bin_children[i] != nullptr; ++i)
+    {
+        if (k_trusted_bin_children[i] == n)
+            return n->type == RamfsNodeType::kFile;
+    }
+    return false;
+}
+
 const RamfsNode* RamfsFindWritableChild(const char* name, u64 name_len)
 {
     if (name == nullptr || name_len == 0 || name_len >= kRamfsDynamicNameMax)

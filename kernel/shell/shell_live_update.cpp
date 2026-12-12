@@ -100,6 +100,11 @@ constexpr u32 kLiveSlotNameMax = duetos::fs::kTmpFsNameMax;
 // path is still reloadable explicitly but is not recorded.
 constexpr u32 kLiveSlotSourceMax = 128;
 
+// Frame budget for an untrusted (writable-origin) respawn. Matches the
+// SEC-008 user-launch paths (apps/files.cpp kUserLaunchFrames,
+// core/menu_dispatch.cpp kAppsLaunchFrames); there is no shared constant.
+constexpr u64 kLiveUserLaunchFrames = 16384;
+
 struct LiveSlot
 {
     bool in_use;
@@ -211,12 +216,18 @@ void RetirePriorPid(LiveSlot* slot)
 // caller picks the buffer it owns; we return the live (ptr, len)
 // the spawn path will see.
 //
-// `*immutable_out` is true only for a constinit ramfs file, whose
-// bytes are baked into the kernel image. tmpfs and dynamic ramfs
-// (/scratch) files are writable by ungated shell commands and are
-// reported as mutable; the caller must not grant them trusted caps.
-// Mutable ramfs bytes are copied out under the ramfs lock into the
-// same scratch buffer so a concurrent unlink cannot tear the image.
+// `*immutable_out` is true only for an embedded /bin image
+// (RamfsIsEmbeddedBinFile), whose bytes are baked into the kernel
+// image and never change. Everything else is untrusted: tmpfs and
+// dynamic ramfs (/scratch) files are writable by ungated shell
+// commands, and /proc + /sys snapshot nodes are republished at
+// runtime (partly from guest-influenced klog). The caller must not
+// grant those trusted caps. Every non-embedded ramfs file is copied
+// out via RamfsCopyFileBytes, which holds the ramfs mutation lock
+// for /scratch nodes and the snapshot lock for snapshot nodes, so
+// validation and spawn both see one stable copy (no torn read and
+// no validate-then-spawn TOCTOU). The legacy tmpfs has no lock; its
+// bytes are copied into the same scratch buffer before validation.
 //
 // Returns false if the path doesn't resolve.
 bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** bytes_out, u64* len_out,
@@ -242,7 +253,7 @@ bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** b
     const auto* node = duetos::fs::VfsLookup(root, path, 128);
     if (node == nullptr || node->type != duetos::fs::RamfsNodeType::kFile)
         return false;
-    if (duetos::fs::RamfsIsNodeMutable(node))
+    if (!duetos::fs::RamfsIsEmbeddedBinFile(node))
     {
         const u64 n = duetos::fs::RamfsCopyFileBytes(node, 0, tmp_scratch, tmp_cap);
         *bytes_out = reinterpret_cast<const u8*>(tmp_scratch);
@@ -360,6 +371,7 @@ void SubcmdReload(u32 argc, char** argv)
         immutable_origin ? duetos::core::CapSetTrusted() : duetos::core::CapSetUserLaunch();
     const duetos::fs::RamfsNode* root =
         immutable_origin ? duetos::fs::RamfsTrustedRoot() : duetos::fs::RamfsSandboxRoot();
+    const u64 frames = immutable_origin ? duetos::mm::kFrameBudgetTrusted : kLiveUserLaunchFrames;
     if (!immutable_origin)
     {
         ConsoleWrite("[live-update] writable source, spawning untrusted (user-launch caps): ");
@@ -376,8 +388,7 @@ void SubcmdReload(u32 argc, char** argv)
             ConsoleWriteln(duetos::core::ElfStatusName(st));
             return;
         }
-        new_pid = duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, duetos::mm::kFrameBudgetTrusted,
-                                             duetos::core::kTickBudgetTrusted);
+        new_pid = duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
     }
     else if (LooksLikePe(bytes, len))
     {
@@ -388,8 +399,7 @@ void SubcmdReload(u32 argc, char** argv)
             ConsoleWriteln(duetos::core::PeStatusName(st));
             return;
         }
-        new_pid = duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, duetos::mm::kFrameBudgetTrusted,
-                                            duetos::core::kTickBudgetTrusted);
+        new_pid = duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
     }
     else
     {
