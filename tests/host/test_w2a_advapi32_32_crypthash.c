@@ -5,7 +5,9 @@
  * the RFC 1321 / FIPS 180 vectors, CryptDuplicateHash, the 32-bit handle
  * shape, stale-handle refusal and the last errors of the unimplemented key
  * calls. Includes the shipping advapi32_32.c (DUETOS_ADVAPI32_32_HOST_TEST);
- * the 32-bit HANDLE values are carried in host pointers. */
+ * the 32-bit HANDLE values are carried in host pointers.
+ * w2a5: generation wrap and the shared thread races (w2a_capi_race.h) run
+ * over the DUET_CAPI_HANDLE32 encoding. */
 #include "w2a_c_check.h"
 
 #define DUETOS_ADVAPI32_32_HOST_TEST 1
@@ -46,6 +48,26 @@ static int kat(HCRYPTPROV prov, DWORD algid, const char* msg, const char* want_h
     unhex(want_hex, want);
     const int ok = len == strlen(want_hex) / 2 && memcmp(got, want, len) == 0;
     return CryptDestroyHash(h) && ok;
+}
+
+#include "w2a_capi_race.h"
+
+/* The 20-bit generation wraps: destroying generation GEN_MASK frees the
+ * slot as generation 0, and the old handle stays refused. */
+static void test_gen_wrap(void)
+{
+    const unsigned int slot = 5;
+    DuetCapiHash* st = &g_duet_capi_hashes[slot];
+    W2A_EXPECT(DUET_CAPI_PHASE(st->state) == DUET_CAPI_FREE && st->pins == 0);
+    st->state = (DUET_CAPI_GEN_MASK << 2) | DUET_CAPI_LIVE;
+    st->alg_id = DUET_CAPI_CALG_MD5;
+    st->hash_len = 16;
+    const unsigned long long h = duet_capi_encode(slot, DUET_CAPI_GEN_MASK);
+    W2A_EXPECT(h == (0xA5000000ull | (0xFFFFFull << 4) | slot));
+    W2A_EXPECT(duet_capi_destroy(h) == 0);
+    W2A_EXPECT(st->state == 0);
+    W2A_EXPECT(duet_capi_hash_data(h, (const unsigned char*)"x", 1, 0) == DUET_CAPI_NTE_BAD_HASH);
+    W2A_EXPECT(duet_capi_destroy(h) == DUET_CAPI_NTE_BAD_HASH);
 }
 
 int main(void)
@@ -95,5 +117,9 @@ int main(void)
     W2A_EXPECT(CryptGetUserKey(prov, 1, &k) == 0 && k == 0 && g_w2a_last_error == ADV32_ERROR_NOT_SUPPORTED);
     g_w2a_last_error = 0;
     W2A_EXPECT(CryptSetHashParam(0, 1, 0, 0) == 0 && g_w2a_last_error == ADV32_ERROR_NOT_SUPPORTED);
+    test_gen_wrap();
+    /* Races with the DUET_CAPI_HANDLE32 (20-bit generation) encoding. */
+    w2a_race_late_hash_data();
+    w2a_race_duplicate();
     return w2a_finish("w2a_advapi32_32_crypthash");
 }

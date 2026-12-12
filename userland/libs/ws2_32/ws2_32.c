@@ -64,9 +64,13 @@ typedef unsigned long long USIZE_T;
 static int g_wsa_last_error = 0;
 
 /* SYS_SOCKET_OP failure codes (negative Linux errno numbers, as the kernel
- * socket layer returns them) -> Winsock codes. One row per errno the
- * kernel's socket paths can produce, plus the rest of the Linux socket
- * errno family so a new kernel code is not silently folded. */
+ * socket layer returns them) -> Winsock codes, for the ops ws2_32 issues.
+ * Each "reachable" row names the kernel source of that value; "defensive"
+ * rows are Linux socket errnos with a same-named Winsock code that no
+ * SYS_SOCKET_OP path returns today, kept so a future kernel code is not
+ * folded into WSAEINVAL. -1 has no row: its one SYS_SOCKET_OP source is a
+ * cancelled kSockOpWaitEvents wait, which WSAWaitForMultipleEvents maps
+ * itself (any other -1 is unspecific and reports WSAEINVAL). */
 typedef struct
 {
     unsigned char linux_errno;
@@ -74,23 +78,28 @@ typedef struct
 } WsaErrnoMap;
 
 static const WsaErrnoMap kWsaErrnoMap[] = {
-    {1, WSAEACCES},           /* -1: SyscallGate refused SYS_SOCKET_OP (caller lacks kCapNet) */
-    {2, WSAEADDRNOTAVAIL},    /* ENOENT: no AF_UNIX socket is bound at the destination path */
-    {4, WSAEINTR},            /* EINTR */
-    {9, WSAENOTSOCK},         /* EBADF: the handle is not a live socket of this process */
-    {11, WSAEWOULDBLOCK},     /* EAGAIN / EWOULDBLOCK */
-    {12, WSAENOBUFS},         /* ENOMEM */
-    {13, WSAEACCES},          /* EACCES (capability gate) */
-    {14, WSAEFAULT},          /* EFAULT */
-    {22, WSAEINVAL},          /* EINVAL */
-    {23, WSAEMFILE},          /* ENFILE: socket pool exhausted */
+    /* Reachable. */
+    {4, WSAEINTR},          /* socket.cpp stream send/recv: loopback pipe wait interrupted (-EINTR) */
+    {9, WSAENOTSOCK},       /* syscall.cpp kSockEbadf, sock_iocp.cpp: handle not a live socket of this process */
+    {11, WSAEWOULDBLOCK},   /* socket.cpp SocketRecvDgramEx(V6) empty queue; sock_iocp.cpp port ring full */
+    {13, WSAEACCES},        /* cap_gate.cpp SyscallGate (no kCapNet) -> error.cpp EACCES; sock_iocp.cpp */
+    {14, WSAEFAULT},        /* syscall.cpp SYS_SOCKET_OP CopyFromUser / CopyToUser failure */
+    {22, WSAEINVAL},        /* syscall.cpp SYS_SOCKET_OP bad sockaddr / listen / accept / shutdown */
+    {23, WSAEMFILE},        /* syscall.cpp kSockOpCreate: SocketAlloc found no free pool slot (-ENFILE) */
+    {32, WSAESHUTDOWN},     /* socket.cpp SocketSendStream / SocketSendDgram after shutdown or peer close */
+    {39, WSAEDESTADDRREQ},  /* socket.cpp SocketSendDgram with no destination (BSD EDESTADDRREQ number) */
+    {88, WSAENOTSOCK},      /* socket.cpp send/recv on the wrong socket type (-ENOTSOCK) */
+    {97, WSAEAFNOSUPPORT},  /* syscall.cpp kSockOpCreate: family other than AF_INET / AF_INET6 */
+    {98, WSAEADDRINUSE},    /* syscall.cpp kSockOpBind; socket.cpp SocketSendDgram implicit bind */
+    {99, WSAEADDRNOTAVAIL}, /* socket.cpp SocketSendDgram: no usable source address */
+    {100, WSAENETDOWN},     /* syscall.cpp kSockOpConnect failure; socket.cpp SocketSendDgram no interface */
+    {101, WSAENETUNREACH},  /* socket.cpp SocketSendDgram / SocketSendtoV6: no route */
+    {107, WSAENOTCONN},     /* socket.cpp SocketSendStream / SocketRecvStream with no connection */
+    {110, WSAETIMEDOUT},    /* socket.cpp SocketRecvStream receive timeout */
+    /* Defensive. */
     {24, WSAEMFILE},          /* EMFILE */
-    {32, WSAESHUTDOWN},       /* EPIPE: send after the connection closed */
-    {34, WSAEFAULT},          /* ERANGE: caller buffer too small (Winsock reports WSAEFAULT) */
-    {38, WSAEOPNOTSUPP},      /* ENOSYS */
-    {39, WSAEDESTADDRREQ},    /* kernel UDP send with no destination (BSD EDESTADDRREQ number) */
-    {88, WSAENOTSOCK},        /* ENOTSOCK: wrong socket type for the operation */
-    {89, WSAEDESTADDRREQ},    /* EDESTADDRREQ */
+    {34, WSAEFAULT},          /* ERANGE: only kSockOpGetLease, which ws2_32 does not issue */
+    {89, WSAEDESTADDRREQ},    /* EDESTADDRREQ (Linux number) */
     {90, WSAEMSGSIZE},        /* EMSGSIZE */
     {91, WSAEPROTOTYPE},      /* EPROTOTYPE */
     {92, WSAENOPROTOOPT},     /* ENOPROTOOPT */
@@ -98,19 +107,12 @@ static const WsaErrnoMap kWsaErrnoMap[] = {
     {94, WSAESOCKTNOSUPPORT}, /* ESOCKTNOSUPPORT */
     {95, WSAEOPNOTSUPP},      /* EOPNOTSUPP */
     {96, WSAEPFNOSUPPORT},    /* EPFNOSUPPORT */
-    {97, WSAEAFNOSUPPORT},    /* EAFNOSUPPORT */
-    {98, WSAEADDRINUSE},      /* EADDRINUSE */
-    {99, WSAEADDRNOTAVAIL},   /* EADDRNOTAVAIL */
-    {100, WSAENETDOWN},       /* ENETDOWN */
-    {101, WSAENETUNREACH},    /* ENETUNREACH */
     {102, WSAENETRESET},      /* ENETRESET */
     {103, WSAECONNABORTED},   /* ECONNABORTED */
     {104, WSAECONNRESET},     /* ECONNRESET */
     {105, WSAENOBUFS},        /* ENOBUFS */
     {106, WSAEISCONN},        /* EISCONN */
-    {107, WSAENOTCONN},       /* ENOTCONN */
     {108, WSAESHUTDOWN},      /* ESHUTDOWN */
-    {110, WSAETIMEDOUT},      /* ETIMEDOUT */
     {111, WSAECONNREFUSED},   /* ECONNREFUSED */
     {112, WSAEHOSTDOWN},      /* EHOSTDOWN */
     {113, WSAEHOSTUNREACH},   /* EHOSTUNREACH */
@@ -143,6 +145,7 @@ static int wsa_translate_errno(long long e)
  * then inputs (%1 = 153, %2 = op, %3 = a1, %4 = a2, %5 = a3, %6 = a4,
  * %7 = a5). The asm body must move %5/%6/%7 (a3/a4/a5) into r10/r8/r9 —
  * NOT %4/%5/%6 (which would put a2/a3/a4 there and lose a5 entirely). */
+#ifndef DUETOS_WS2_32_HOST_TEST /* host tests supply a scripted ws2_op */
 static long long ws2_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
 {
     long long rv;
@@ -155,6 +158,7 @@ static long long ws2_op(long long op, long long a1, long long a2, long long a3, 
                      : "r10", "r8", "r9", "memory");
     return rv;
 }
+#endif
 
 /* FD_* network-event bits — shared by the lEvent masks the app passes to
  * WSAEventSelect / WSAAsyncSelect and by the kernel's kSockOpPollEvents
@@ -1276,6 +1280,8 @@ __declspec(dllexport) BOOL WSACloseEvent(WSAEVENT_t e)
 #define WSA_INFINITE 0xFFFFFFFFu
 #define WSA_WAIT_TIMEOUT 0x102u
 #define WSA_WAIT_FAILED 0xFFFFFFFFu
+#define WS2_WSA_INVALID_HANDLE 6     /* winsock2.h: ERROR_INVALID_HANDLE */
+#define WS2_WSA_INVALID_PARAMETER 87 /* winsock2.h: ERROR_INVALID_PARAMETER */
 #define WSA_WAIT_EVENT_0 0u
 
 typedef struct
@@ -1384,7 +1390,18 @@ __declspec(dllexport) DWORD WSAWaitForMultipleEvents(DWORD cEvents, const WSAEVE
                                     (long long)(fWaitAll ? 1 : 0), (long long)dwTimeout, 0);
         if (rv >= 0)
             return (DWORD)rv;
-        g_wsa_last_error = wsa_translate_errno(rv);
+        /* SockIocpWaitEvents: -1 = the wait was cancelled or failed
+         * (KEventWait / wait-queue cancel), -9 = an entry is not a live event handle, -22 =
+         * bad count; the documented wait failures are WSA_INVALID_HANDLE
+         * and WSA_INVALID_PARAMETER. */
+        if (rv == -1)
+            g_wsa_last_error = WSAEINTR;
+        else if (rv == -9)
+            g_wsa_last_error = WS2_WSA_INVALID_HANDLE;
+        else if (rv == -22)
+            g_wsa_last_error = WS2_WSA_INVALID_PARAMETER;
+        else
+            g_wsa_last_error = wsa_translate_errno(rv);
         return WSA_WAIT_FAILED;
     }
 

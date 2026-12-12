@@ -1809,7 +1809,10 @@ __declspec(dllexport) BOOL CryptAcquireContextW(unsigned long long* h, const adv
 }
 
 /* The verify-context CSP is one shared constant handle with no per-acquire
- * state, so release only validates its arguments. */
+ * state, so release only validates its arguments.
+ * A foreign handle reports ERROR_INVALID_HANDLE, matching CryptCreateHash;
+ * the Win32 docs also list NTE_BAD_UID for an invalid hProv, the alternative
+ * if a caller is found that tests for it. */
 __declspec(dllexport) BOOL CryptReleaseContext_real(unsigned long long h, DWORD flags)
 {
     if (h != DUET_CAPI_PROV_HANDLE)

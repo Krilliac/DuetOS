@@ -141,11 +141,13 @@ static void duet_capi_unpin(DuetCapiHash* st);
 
 /* Wipe and free a destroyed slot once no operation holds it. Called by the
  * destroyer and by every unpin; the CAS to "wiping" lets exactly one of
- * them do it. Callers come straight from a full-barrier __sync op. */
+ * them do it. Callers come straight from a seq_cst RMW (the destroy CAS or
+ * the unpin decrement), and the pins load is seq_cst too, so it pairs with
+ * duet_capi_pin's increment + state load (store-buffer pattern). */
 static void duet_capi_try_reclaim(DuetCapiHash* st)
 {
-    const unsigned int s = st->state;
-    if (DUET_CAPI_PHASE(s) != DUET_CAPI_DESTROYING || st->pins != 0)
+    const unsigned int s = __atomic_load_n(&st->state, __ATOMIC_SEQ_CST);
+    if (DUET_CAPI_PHASE(s) != DUET_CAPI_DESTROYING || __atomic_load_n(&st->pins, __ATOMIC_SEQ_CST) != 0)
         return;
     /* No new pin can succeed (the slot is not live), so once this CAS wins
      * no operation touches the object again. */
@@ -156,8 +158,8 @@ static void duet_capi_try_reclaim(DuetCapiHash* st)
     st->finished = 0;
     st->alg_id = 0;
     st->hash_len = 0;
-    __sync_synchronize();
-    st->state = ((DUET_CAPI_GEN(s) + 1u) & DUET_CAPI_GEN_MASK) << 2; /* free, next generation */
+    /* Release: the wipe is visible before a claimer sees the slot free. */
+    __atomic_store_n(&st->state, ((DUET_CAPI_GEN(s) + 1u) & DUET_CAPI_GEN_MASK) << 2, __ATOMIC_RELEASE);
 }
 
 static DuetCapiHash* duet_capi_pin(unsigned long long h)
@@ -167,9 +169,10 @@ static DuetCapiHash* duet_capi_pin(unsigned long long h)
     if (!duet_capi_decode(h, &slot, &gen))
         return 0;
     DuetCapiHash* st = &g_duet_capi_hashes[slot];
-    /* Full barrier: the state read below cannot move above the pin. */
+    /* seq_cst increment then seq_cst load: either this load sees the
+     * destroyer's CAS, or the reclaimer's pins load sees this pin. */
     __sync_fetch_and_add(&st->pins, 1u);
-    const unsigned int s = st->state;
+    const unsigned int s = __atomic_load_n(&st->state, __ATOMIC_SEQ_CST);
     if (DUET_CAPI_PHASE(s) != DUET_CAPI_LIVE || DUET_CAPI_GEN(s) != gen)
     {
         duet_capi_unpin(st); /* may be the release a pending reclaim waits on */
@@ -190,7 +193,7 @@ static DuetCapiHash* duet_capi_claim(unsigned long long* handle)
     for (unsigned int i = 0; i < DUET_CAPI_SLOTS; ++i)
     {
         DuetCapiHash* st = &g_duet_capi_hashes[i];
-        const unsigned int s = st->state;
+        const unsigned int s = __atomic_load_n(&st->state, __ATOMIC_ACQUIRE);
         if (DUET_CAPI_PHASE(s) != DUET_CAPI_FREE || !__sync_bool_compare_and_swap(&st->state, s, s | DUET_CAPI_LIVE))
             continue;
         *handle = duet_capi_encode(i, DUET_CAPI_GEN(s));

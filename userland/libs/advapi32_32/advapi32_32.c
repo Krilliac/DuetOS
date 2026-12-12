@@ -201,7 +201,10 @@ __declspec(dllexport) BOOL __stdcall CryptGetUserKey(HCRYPTPROV p, DWORD spec, H
     return adv32_fail(ADV32_ERROR_NOT_SUPPORTED);
 }
 /* The verify-context CSP is one shared constant handle with no per-acquire
- * state, so release only validates its arguments. */
+ * state, so release only validates its arguments.
+ * A foreign handle reports ERROR_INVALID_HANDLE, matching CryptCreateHash;
+ * the Win32 docs also list NTE_BAD_UID for an invalid hProv, the alternative
+ * if a caller is found that tests for it. */
 __declspec(dllexport) BOOL __stdcall CryptReleaseContext(HCRYPTPROV p, DWORD flags)
 {
     if ((unsigned long)p != DUET_CAPI_PROV_HANDLE)
