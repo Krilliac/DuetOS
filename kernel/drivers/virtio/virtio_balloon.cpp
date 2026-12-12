@@ -64,6 +64,9 @@ struct BalloonState
     mm::PhysAddr pfn_buf_phys;
     u32* pfn_buf_virt;
     u32 held_count;
+    // Pages the device has acknowledged as inflated: what `actual` reports.
+    // held_count additionally includes an inflate batch still in flight.
+    u32 acked_count;
     bool reset_leak_warned; // one WARN per boot for an unacknowledged reset
     u64 irq_notifications;
     mm::PhysAddr held_frames[virtio_irq_contract::kBalloonMaxInflatedFrames];
@@ -217,9 +220,11 @@ u32 VirtioBalloonReconcile()
                 }
             }
             // `actual` tells the host how many pages the guest has given
-            // up; report only acknowledged ones. An in-flight batch stays
-            // held but is not claimed as inflated.
-            WriteActualPages(result == PfnSubmit::kInFlight ? g_balloon.held_count - allocated : g_balloon.held_count);
+            // up; it reports only acknowledged ones. An in-flight batch
+            // stays held but is never claimed as inflated.
+            if (result == PfnSubmit::kAcked)
+                g_balloon.acked_count += allocated;
+            WriteActualPages(g_balloon.acked_count);
         }
     }
     else if (plan.action == virtio_irq_contract::BalloonAction::Deflate && plan.step_pages > 0)
@@ -240,12 +245,13 @@ u32 VirtioBalloonReconcile()
                 const mm::PhysAddr phys = g_balloon.held_frames[--g_balloon.held_count];
                 mm::FreeFrame(phys);
             }
-            WriteActualPages(g_balloon.held_count);
+            g_balloon.acked_count = (count <= g_balloon.acked_count) ? g_balloon.acked_count - count : 0;
+            WriteActualPages(g_balloon.acked_count);
         }
     }
     else
     {
-        WriteActualPages(g_balloon.held_count);
+        WriteActualPages(g_balloon.acked_count);
     }
     return g_balloon.held_count;
 }
@@ -315,6 +321,7 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     VirtioMarkDriverOk(&layout);
     g_balloon.layout = layout;
     g_balloon.held_count = 0;
+    g_balloon.acked_count = 0;
     g_balloon.attached = true;
     g_balloon.up = true;
 
@@ -363,6 +370,7 @@ void VirtioBalloonQuiesce()
         for (u32 i = 0; i < g_balloon.held_count; ++i)
             g_balloon.held_frames[i] = mm::kNullFrame;
         g_balloon.held_count = 0;
+        g_balloon.acked_count = 0;
         g_balloon.inflateq = {};
         g_balloon.deflateq = {};
         g_balloon.pfn_buf_phys = mm::kNullFrame;
@@ -379,6 +387,7 @@ void VirtioBalloonQuiesce()
         g_balloon.held_frames[i] = mm::kNullFrame;
     }
     g_balloon.held_count = 0;
+    g_balloon.acked_count = 0;
     VirtioQueueTeardown(&g_balloon.inflateq);
     VirtioQueueTeardown(&g_balloon.deflateq);
     if (g_balloon.pfn_buf_phys != mm::kNullFrame)

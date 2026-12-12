@@ -948,15 +948,58 @@ constinit PendingResourceCleanup g_pending_cleanup = {};
 // (diag/bsod.cpp) draws through FramebufferGet() from any CPU with no
 // lock. So the frames are freed only once FramebufferGet() is observed to
 // have moved off them (TryReleaseRetiredBacking), never inside the reset.
+//
+// Concurrency: TryReleaseRetiredBacking runs from VirtioGpuFlushScanout,
+// which the compositor reaches under CompositorLock but the BSOD path
+// reaches lock-free (bsod.cpp -> FramebufferPresent -> gpu.cpp present
+// hook). Ownership of the slot is therefore claimed with an atomic state
+// word, so exactly one caller frees a retired run and the fields are never
+// rewritten while another CPU reads them:
+//   kRetiredEmpty  -> kRetiredBusy   (publisher CAS, fills fields)
+//   kRetiredBusy   -> kRetiredActive (publisher, release store)
+//   kRetiredActive -> kRetiredBusy   (releaser CAS: inspect, maybe free)
+//   kRetiredBusy   -> kRetiredEmpty  (after the free) or -> kRetiredActive
+//                                     (framebuffer still maps it)
+//
+// GAP: check-then-free, no framebuffer-wide grace period — a painter that
+// copied FramebufferGet() before the rebind and paints outside
+// CompositorLock could still write after the free. Every compositor-side
+// painter (cursor, dialog, menu, widget renderers) holds CompositorLock,
+// which DisplaySetMode also holds across reset + rebind, so they cannot.
+// The one lock-free painter is the BSOD, and the panic path NMIs every
+// peer and waits for them to halt before BsodRender (core/panic.cpp:1195 /
+// :1204 in Panic, :1306 / :1311 in PanicWithValue: PanicBroadcastNmi then
+// PanicWaitPeersHalt), so no other CPU paints concurrently; the residual
+// window is that bounded wait timing out on a wedged peer. Closing it fully needs a framebuffer epoch every painter passes —
+// revisit if a second lock-free painter appears.
+constexpr u8 kRetiredEmpty = 0;
+constexpr u8 kRetiredBusy = 1;
+constexpr u8 kRetiredActive = 2;
+
 struct RetiredBacking
 {
-    bool active;
+    u8 state; // kRetired*; accessed only through __atomic builtins
     ::duetos::mm::PhysAddr phys;
     u64 bytes;
     void* va;
 };
 
 constinit RetiredBacking g_retired_backing = {};
+
+// Publish (phys, bytes, va) as the retired run. False if the slot is occupied (a prior
+// retired run has not been released yet).
+bool PublishRetiredBacking(::duetos::mm::PhysAddr phys, u64 bytes, void* va)
+{
+    u8 expected = kRetiredEmpty;
+    if (!__atomic_compare_exchange_n(&g_retired_backing.state, &expected, kRetiredBusy, /*weak=*/false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return false;
+    g_retired_backing.phys = phys;
+    g_retired_backing.bytes = bytes;
+    g_retired_backing.va = va;
+    __atomic_store_n(&g_retired_backing.state, kRetiredActive, __ATOMIC_RELEASE);
+    return true;
+}
 
 constexpr u32 kScanoutResourceId = 1;
 constexpr u32 kScanoutId = 0;
@@ -1015,15 +1058,25 @@ void FreeScanoutBacking(::duetos::mm::PhysAddr backing_phys, u64 backing_bytes)
 // still points anywhere inside the retired run.
 void TryReleaseRetiredBacking()
 {
-    if (!g_retired_backing.active)
+    // Claim the slot: only the caller that wins Active -> Busy may touch
+    // the fields, so two CPUs flushing at once cannot both free the run.
+    u8 expected = kRetiredActive;
+    if (!__atomic_compare_exchange_n(&g_retired_backing.state, &expected, kRetiredBusy, /*weak=*/false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return;
     const auto fb = ::duetos::drivers::video::FramebufferGet();
     const auto* fb_va = static_cast<const u8*>(fb.virt);
     const auto* lo = static_cast<const u8*>(g_retired_backing.va);
     if (fb_va != nullptr && fb_va >= lo && fb_va < lo + g_retired_backing.bytes)
+    {
+        __atomic_store_n(&g_retired_backing.state, kRetiredActive, __ATOMIC_RELEASE);
         return;
+    }
     FreeScanoutBacking(g_retired_backing.phys, g_retired_backing.bytes);
-    g_retired_backing = {};
+    g_retired_backing.phys = 0;
+    g_retired_backing.bytes = 0;
+    g_retired_backing.va = nullptr;
+    __atomic_store_n(&g_retired_backing.state, kRetiredEmpty, __ATOMIC_RELEASE);
     arch::SerialWrite("[virtio-gpu] resource-lifecycle: framebuffer rebound; retired backing released\n");
 }
 
@@ -1353,16 +1406,14 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
         // them until the caller rebinds it. Retire them; the next scanout
         // entry point (normally the compose's flush) frees them once
         // FramebufferGet() has moved to the new backing.
-        if (g_retired_backing.active)
+        if (!PublishRetiredBacking(old_backing.phys, old_backing.bytes, old_backing.va))
         {
             // An earlier retired run is still framebuffer-mapped (its
-            // rebind never happened). Keep this one allocated too rather
-            // than guess which the framebuffer will land on.
+            // rebind never happened) or being released right now. Keep
+            // this one allocated for the boot rather than guess which run
+            // the framebuffer will land on: a deliberate, bounded leak of
+            // one framebuffer-sized run per occurrence.
             arch::SerialWrite("[virtio-gpu] reset-scanout: retired slot busy; old backing kept allocated\n");
-        }
-        else
-        {
-            g_retired_backing = {true, old_backing.phys, old_backing.bytes, old_backing.va};
         }
         return true;
     }

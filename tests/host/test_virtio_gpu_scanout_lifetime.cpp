@@ -60,6 +60,13 @@ std::vector<FakeRun> g_runs;
 u64 g_next_phys = 0x40000000ull;
 // What FramebufferGet() reports: the CPU framebuffer's live target.
 void* g_fb_virt = nullptr;
+// When set, FramebufferGet() re-enters VirtioGpuFlushScanout once: a second
+// CPU (e.g. the lock-free BSOD present path) flushing in the middle of the
+// first caller's retired-backing release.
+bool g_reenter_flush = false;
+u32 g_reenter_depth = 0;
+u32 g_release_calls_old = 0;
+u64 g_watch_phys = 0;
 
 FakeRun* FindRun(u64 phys)
 {
@@ -85,6 +92,8 @@ u64 NewRun(u64 pages)
 
 void ReleaseRun(u64 phys, u64 pages)
 {
+    if (phys == g_watch_phys)
+        ++g_release_calls_old;
     FakeRun* r = FindRun(phys);
     EXPECT_TRUE(r != nullptr);
     if (r == nullptr)
@@ -273,6 +282,30 @@ void TestSuccessReleasesOldBackingAfterRebind()
     EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16)); // no double free
 }
 
+// Two flushes interleave inside the release: exactly one may free the
+// retired run.
+void TestInterleavedReleaseFreesOnce()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    EXPECT_TRUE(VirtioGpuResetScanout(1024, 768));
+    const auto& sc = VirtioGpuScanoutInfo();
+    EXPECT_TRUE(sc.ready);
+
+    g_watch_phys = old.phys;
+    g_release_calls_old = 0;
+    g_fb_virt = sc.backing_va; // rebound
+    g_reenter_flush = true;
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16));
+    g_reenter_flush = false;
+    EXPECT_EQ(g_release_calls_old, 1u);
+    EXPECT_FALSE(RunLiveForVa(old.va));
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16));
+    EXPECT_EQ(g_release_calls_old, 1u);
+    g_watch_phys = 0;
+}
+
 } // namespace
 
 // --- Kernel services virtio_gpu.cpp links against ---------------------------
@@ -351,6 +384,12 @@ namespace duetos::drivers::video
 {
 FramebufferInfo FramebufferGet()
 {
+    if (g_reenter_flush && g_reenter_depth == 0)
+    {
+        ++g_reenter_depth;
+        (void)duetos::drivers::gpu::VirtioGpuFlushScanout(0, 0, 16, 16);
+        --g_reenter_depth;
+    }
     FramebufferInfo fb{};
     fb.virt = g_fb_virt;
     return fb;
@@ -377,6 +416,7 @@ int main()
     TestRecoveryReusesOldBacking();
     TestRecoveryTransportFailureKeepsOldBacking();
     TestTotalFailureKeepsOldBackingAllocated();
+    TestInterleavedReleaseFreesOnce();
     ReleaseAllHostMemory();
     return finish_main("virtio_gpu_scanout_lifetime");
 }

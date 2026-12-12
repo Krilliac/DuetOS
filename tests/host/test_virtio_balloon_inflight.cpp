@@ -248,9 +248,16 @@ void TestInflateTimeoutKeepsFramesHeld()
     // `actual` reports only acknowledged pages: none were.
     EXPECT_EQ(g_device_cfg[1], 0u);
 
-    // A later reconcile must not republish over the in-flight chain.
+    // Later reconciles (two in a row, the second after the host moved its
+    // target) must not republish over the in-flight chain, and every
+    // `actual` write keeps reporting only acknowledged pages.
     EXPECT_EQ(VirtioBalloonReconcile(), 16u);
     EXPECT_EQ(g_publishes, 1u);
+    EXPECT_EQ(g_device_cfg[1], 0u);
+    g_device_cfg[0] = 8;
+    EXPECT_EQ(VirtioBalloonReconcile(), 16u);
+    EXPECT_EQ(g_publishes, 1u);
+    EXPECT_EQ(g_device_cfg[1], 0u);
     EXPECT_EQ(FreesSinceMark(0), 0u);
 
     // Teardown resets the device first, then returns every frame.
@@ -308,10 +315,12 @@ void TestDeflateTimeoutKeepsFramesHeld()
     EXPECT_EQ(VirtioBalloonReconcile(), 16u);
     EXPECT_EQ(g_publishes, 2u);
     EXPECT_EQ(FreesSinceMark(0), 0u);
+    EXPECT_EQ(g_device_cfg[1], 16u); // the deflate was never acknowledged
 
     EXPECT_EQ(VirtioBalloonReconcile(), 16u);
     EXPECT_EQ(g_publishes, 2u);
     EXPECT_EQ(FreesSinceMark(0), 0u);
+    EXPECT_EQ(g_device_cfg[1], 16u);
 
     VirtioBalloonQuiesce();
     EXPECT_EQ(static_cast<u32>(g_live.size()), 0u);
