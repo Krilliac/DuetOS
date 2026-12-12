@@ -5417,3 +5417,26 @@ host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "
 add_host_test(linux_inotify_namespace_deep)
 target_compile_definitions(test_linux_inotify_namespace_deep PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_linux_inotify_namespace_deep PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/inotify.cpp")
+
+# w2e (D-S2): SMB2/SMB3 message signing. smb2.cpp now signs/verifies through
+# smb2_sign.cpp (HMAC-SHA256, AES-128-CMAC, SP800-108 KDF), so the existing
+# wave-19 SMB2 target needs those TUs too.
+set(_w2e_smb2_sign_srcs
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_sign.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_cmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+target_sources(test_smb2_client_wave19 PRIVATE ${_w2e_smb2_sign_srcs})
+add_host_test(smb2_signing)
+target_compile_definitions(test_smb2_signing PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_smb2_signing
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2_auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/smb2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        ${_w2e_smb2_sign_srcs}
+)

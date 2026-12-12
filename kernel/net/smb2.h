@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net/smb2_auth.h"
+#include "net/smb2_sign.h"
 #include "util/types.h"
 
 /*
@@ -15,6 +16,8 @@
  *   - Commands: NEGOTIATE, SESSION_SETUP (SPNEGO + NTLMv2), TREE_CONNECT,
  *     TREE_DISCONNECT, LOGOFF, CREATE, CLOSE, READ, WRITE, QUERY_DIRECTORY
  *     (FileIdBothDirectoryInformation), QUERY_INFO, ECHO
+ *   - Message signing after SESSION_SETUP on every dialect (smb2_sign.h):
+ *     HMAC-SHA256 (2.x), AES-128-CMAC + SP800-108 KDF (3.0, 3.1.1)
  *   - Transport abstraction (`Smb2Transport`) matching `http::HttpTransport`
  *   - Bounded share mount registry (`kSmb2MaxMounts = 4`) for VFS `/smb/<name>`
  *   - Synthetic in-memory loopback SMB2/3 server + `Smb2SelfTest()`
@@ -37,6 +40,7 @@ inline constexpr u32 kSmb2MaxNameBytes = 256u;
 inline constexpr u16 kDialectSmb202 = 0x0202u;
 inline constexpr u16 kDialectSmb210 = 0x0210u;
 inline constexpr u16 kDialectSmb300 = 0x0300u;
+inline constexpr u16 kDialectSmb302 = 0x0302u; // signing supported; not offered by default
 inline constexpr u16 kDialectSmb311 = 0x0311u;
 
 // Negotiate Context Types (MS-SMB2 §2.2.3.1)
@@ -60,6 +64,14 @@ inline constexpr u16 kCmdQueryInfo = 0x0010u;
 // SMB2 Header Flags
 inline constexpr u32 kSmb2FlagServerToRedir = 0x00000001u;
 inline constexpr u32 kSmb2FlagSigned = 0x00000008u;
+
+// SecurityMode bits (NEGOTIATE u16 / SESSION_SETUP u8, MS-SMB2 sec. 2.2.3, sec. 2.2.5)
+inline constexpr u16 kSecModeSigningEnabled = 0x0001u;
+inline constexpr u16 kSecModeSigningRequired = 0x0002u;
+
+// SESSION_SETUP response SessionFlags (MS-SMB2 sec. 2.2.6)
+inline constexpr u16 kSessionFlagIsGuest = 0x0001u;
+inline constexpr u16 kSessionFlagIsNull = 0x0002u;
 
 // Common NTSTATUS values
 inline constexpr u32 kStatusSuccess = 0x00000000u;
@@ -217,6 +229,28 @@ void Smb2PreauthHashUpdate(u8 hash[kSmb2PreauthHashBytes], const u8* msg, usize 
 // SMB2/SMB3 Client Session State
 // ---------------------------------------------------------------------------
 
+/// The most recent signing / integrity failure on this client (sticky: it is
+/// cleared only by Smb2Negotiate / Smb2SessionSetupNtlmv2, so a later
+/// successful CLOSE does not hide why a READ failed).
+enum class Smb2Error : u8
+{
+    kNone = 0,
+    kNoSessionKey = 1,       // guest/anonymous session or empty session key: cannot sign
+    kSigningUnsupported = 2, // negotiated dialect has no signing algorithm here
+    kUnsignedResponse = 3,   // response lacked SMB2_FLAGS_SIGNED on a signed session
+    kBadSignature = 4,       // response signature did not verify
+};
+
+/// Signing policy (client side, every dialect):
+///   - The client always advertises SecurityMode = signing-enabled|required, so
+///     the server also enforces signing on its side of the session.
+///   - After SESSION_SETUP succeeds, every request is signed and every response
+///     must carry SMB2_FLAGS_SIGNED with a valid signature or the call fails,
+///     whether or not the server said it requires signing.
+///   - The final SESSION_SETUP response is verified before it is parsed; for
+///     3.1.1 it must be signed, for older dialects it is verified when flagged.
+///   - Guest / anonymous sessions (no session key) are refused: signing would be
+///     impossible and an unsigned IS_GUEST flag could be forged to disable it.
 struct Smb2Client
 {
     Smb2Transport transport = {};
@@ -232,6 +266,10 @@ struct Smb2Client
     u32 last_status = 0u;
     u8 session_key[kNtlmSessionKeyBytes] = {};
     u8 preauth_hash[kSmb2PreauthHashBytes] = {};
+    u8 signing_key[kSmb2SigningKeyBytes] = {};
+    Smb2SigningAlg signing_alg = Smb2SigningAlg::kNone;
+    bool signing_active = false;
+    Smb2Error last_error = Smb2Error::kNone;
     u8 client_guid[16] = {};
     bool negotiated = false;
     bool authenticated = false;
@@ -254,12 +292,17 @@ struct Smb2Credentials
 };
 
 void Smb2ClientInit(Smb2Client* client, const Smb2Transport& transport);
+/// Wipe session/signing keys and the preauth hash. Also drops the
+/// authenticated / tree-connected / signing state so a wiped client fails
+/// closed instead of continuing unsigned.
 void Smb2ClientWipeKeys(Smb2Client* client);
 
 /// Negotiate dialect. If `dialects == nullptr`, offers {0x0202, 0x0210, 0x0300, 0x0311}.
 bool Smb2Negotiate(Smb2Client* client, const u16* dialects = nullptr, u16 dialect_count = 0u);
 
-/// Perform full NTLMv2 (Type 1 -> Type 2 -> Type 3) SESSION_SETUP wrapped in SPNEGO.
+/// Perform full NTLMv2 (Type 1 -> Type 2 -> Type 3) SESSION_SETUP wrapped in SPNEGO,
+/// then derive the signing key and turn signing on (see the policy above).
+/// On a signing refusal returns false with `client->last_error` set.
 bool Smb2SessionSetupNtlmv2(Smb2Client* client, const Smb2Credentials& creds);
 
 /// Connect to UNC share path (e.g. "\\\\server\\share").
@@ -357,6 +400,11 @@ struct Smb2LoopbackServer
     u8 last_chal_ntlm[512] = {};
     usize last_chal_ntlm_len = 0u;
     u8 preauth_hash[kSmb2PreauthHashBytes] = {};
+    u16 security_mode = kSecModeSigningEnabled; // advertised in NEGOTIATE
+    bool client_requires_signing = false;       // from the client's SESSION_SETUP SecurityMode
+    bool signing_active = false;                // set when the session is authenticated
+    Smb2SigningAlg signing_alg = Smb2SigningAlg::kNone;
+    u8 signing_key[kSmb2SigningKeyBytes] = {};
     Smb2LoopbackFile files[kLoopbackMaxFiles] = {};
     Smb2LoopbackHandle handles[8] = {};
     u64 next_file_id = 100u;
