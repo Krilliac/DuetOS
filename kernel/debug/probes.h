@@ -402,6 +402,12 @@ enum class ProbeId : u8
     // the pool. ArmedLog: a healthy box never trips it. value = vector.
     kIrqDrainTimeout,
 
+    // A kernel-half user GS base was refused (sched::SchedSetUserGsOverride,
+    // the context restore of IA32_KERNEL_GS_BASE, or an EnterUserMode* stub):
+    // loading it would let isr_common's CPL0 swapgs gate mistake the user GS
+    // base for the kernel's. Always a kernel bug. ArmedLog; value = GS base.
+    kUserGsBaseRefused,
+
     kCount, // sentinel
 };
 

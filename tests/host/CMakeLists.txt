@@ -6037,3 +6037,10 @@ target_link_libraries(test_shell_pipe_w2s PRIVATE Threads::Threads)
 add_host_test(shell_tmpfs_w2s)
 target_compile_definitions(test_shell_tmpfs_w2s PRIVATE DUETOS_HOST_TEST=1)
 target_link_libraries(test_shell_tmpfs_w2s PRIVATE Threads::Threads)
+# dp21 cycle 3: the TLB test also scans smp.cpp / address_space.cpp so every
+# CR3 reload and invlpg site carries its user-PCID flush mark.
+target_compile_definitions(test_dp21_kpti_tlb PRIVATE DP21_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+
+# dp21 cycle 3: user GS-base ceiling (sched override setter, context restore
+# of IA32_KERNEL_GS_BASE, EnterUserMode* stubs).
+add_host_test(dp21_user_gs_base)

@@ -348,10 +348,12 @@ ApGdtBundle* AllocateApGdt(cpu::PerCpu* pcpu)
     bundle->ist_stack_mc = ist_mc;
     bundle->ist_stack_nmi = ist_nmi;
 
-    if (kpti)
+    if (kpti && !KptiPrepareCpu(ap_tss, pcpu))
     {
-        // TSS.rsp0 := this AP's trampoline top; maps its entry area.
-        KptiPrepareCpu(ap_tss, pcpu);
+        // TSS.rsp0 := this AP's trampoline top and its entry area mapped,
+        // or the AP is refused. The KPTI pages above stay mapped and owned.
+        mm::KFree(bundle);
+        return nullptr;
     }
     pcpu->tss = ap_tss;
     return bundle;

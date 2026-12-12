@@ -128,8 +128,19 @@ kpti_idt_entry:
 
 .Lkie_no_rsp0:
     /* A ring-3 entry with no task kernel stack published: a scheduler bug.
-     * Stop here (kernel root live) instead of writing below address 0. */
+     * Stop here (kernel root live) instead of writing below address 0. The
+     * #UD panics; it must not run on this CPU's trampoline stack (under 8 KiB,
+     * with an unrelated direct-map frame below it), and the kernel GS is not
+     * live to find a per-CPU stack, so the first CPU here takes a dedicated
+     * kernel-only panic stack. A second CPU arriving concurrently halts with
+     * IF=0 rather than share it. */
+    lock bts dword ptr [rip + kpti_no_rsp0_taken], 0
+    jc      6f
+    lea     rsp, [rip + kpti_no_rsp0_stack_top]
     ud2
+6:
+    hlt
+    jmp     6b
 
 .Lkie_ring0:
     push    rax
@@ -267,5 +278,51 @@ kpti_return_to_user:
 .Lkpti_iretq:                               /* bad-iret fixup target, see kpti_idt_entry */
     iretq
 .size kpti_return_to_user, . - kpti_return_to_user
+
+/* -------------------------------------------------------------------------
+ * KptiBadIretProbeEnter(user_rip = rdi, user_rsp = rsi) - [[noreturn]].
+ * Boot fault injection for the bad-iret conversion (kpti_bad_iret_probe.cpp).
+ * Ordinary .text: runs at CPL0 under the kernel root with the kernel GS
+ * live, and jumps into kpti_return_to_user with an iretq frame whose SS is
+ * the null selector. iretq to CPL3 with SS = 0 raises #GP(0) at CPL0 on
+ * kpti_return_to_user's iretq, which kpti_idt_entry re-delivers as a ring-3
+ * #GP on this task's kernel stack.
+ * ------------------------------------------------------------------------- */
+.section .text
+.global KptiBadIretProbeEnter
+.type KptiBadIretProbeEnter, @function
+KptiBadIretProbeEnter:
+    cli
+    push    0                               /* SS: null selector -> #GP(0) */
+    push    rsi                             /* user RSP */
+    push    0x202                           /* RFLAGS: IF=1, reserved=1 */
+    push    0x2B                            /* CS = kUserCodeSelector */
+    push    rdi                             /* user RIP */
+    xor     eax, eax
+    xor     ebx, ebx
+    xor     ecx, ecx
+    xor     edx, edx
+    xor     ebp, ebp
+    xor     esi, esi
+    xor     edi, edi
+    xor     r8d,  r8d
+    xor     r9d,  r9d
+    xor     r10d, r10d
+    xor     r11d, r11d
+    xor     r12d, r12d
+    xor     r13d, r13d
+    xor     r14d, r14d
+    xor     r15d, r15d
+    jmp     kpti_return_to_user
+.size KptiBadIretProbeEnter, . - KptiBadIretProbeEnter
+
+/* Panic stack for .Lkie_no_rsp0 (kernel root only; never in the entry set). */
+.section .bss
+.align 16
+kpti_no_rsp0_taken:
+    .skip 16
+kpti_no_rsp0_stack:
+    .skip 16384
+kpti_no_rsp0_stack_top:
 
 .section .note.GNU-stack, "", @progbits

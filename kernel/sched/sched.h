@@ -197,8 +197,14 @@ core::Process* TaskProcess(Task* t);
 /// the default "use Process::user_gs_base" behaviour. The
 /// scheduler writes the resolved value into KERNEL_GS_BASE after
 /// every ContextSwitch so the task's return-to-user swapgs loads
-/// the correct (per-thread) TEB. No-op on a null task.
-void SchedSetUserGsOverride(Task* t, u64 gs_base);
+/// the correct (per-thread) TEB. Returns false (and stores nothing)
+/// for a null task or a GS base at or above 2^47
+/// (arch/x86_64/user_gs_base.h).
+bool SchedSetUserGsOverride(Task* t, u64 gs_base);
+
+/// User GS base for an EnterUserMode* stub: `gs_base` when below 2^47,
+/// else 0 with a once-per-boot WARN and a kUserGsBaseRefused probe.
+u64 SchedSanitizeEntryGsBase(u64 gs_base);
 
 /// T6-02 kernel→user SEH delivery recursion guard. Returns true
 /// if the kernel may build an EXCEPTION_RECORD/CONTEXT and resume

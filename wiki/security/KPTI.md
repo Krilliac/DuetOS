@@ -82,8 +82,16 @@ before it on every path, unchanged.
 (`swapgs` comes before the CR3 switch, because the switch needs `gs:-48`)
 and inside `kpti_return_to_user` (CR3 is loaded before `swapgs`). The sign
 test is sound because a user GS base can never be negative: CR4.FSGSBASE is
-never enabled, `arch_prctl(ARCH_SET_GS)` is refused, and every
-`EnterUserMode*` stub refuses a GS base at or above 2^47.
+never enabled, `arch_prctl(ARCH_SET_GS)` is refused, and every kernel writer
+of a user GS base enforces the 2^47 ceiling (`arch/x86_64/user_gs_base.h`):
+`sched::SchedSetUserGsOverride` refuses a kernel-half override (returns
+false, stores nothing); the context restore in `sched.cpp` loads
+IA32_KERNEL_GS_BASE through `ResolveResumeUserGsBase`, which forces a
+kernel-half override or `Process::user_gs_base` to 0; and every
+`EnterUserMode*` stub passes its GS base through `SchedSanitizeEntryGsBase`
+and keeps an inline clamp as a backstop. Each refusal fires the
+`kUserGsBaseRefused` probe and logs one WARN per boot.
+`tests/host/test_dp21_user_gs_base.cpp` covers the ceiling.
 
 **Spectre-v1 swapgs** (CVE-2019-1125): the conditional `swapgs` legs of
 `isr_common` and `nt_syscall_entry` merge before an `lfence`, and
@@ -103,7 +111,10 @@ at the AP bring-up CR3 reload and at every `AddressSpaceActivate`; the next
 whole-TLB CR3 reload marks too: `ConfirmedUserTlbFlushAll`'s `ReloadCr3`
 (fork's COW write-protect, the dirty-bit clear) and `smp.cpp`'s
 `FlushLocalCr3Callback` and low-identity remaps; `tests/host/test_dp21_kpti_tlb.cpp`
-compiles those sites from the kernel sources against a PCID-tagged TLB model.
+compiles those sites from the kernel sources against a PCID-tagged TLB model,
+and scans `smp.cpp` / `address_space.cpp` so every CR3 reload and `invlpg`
+there (including the reloads inside `LockDownBootLowIdentityMap`, the AP
+bring-up and the AP-trampoline map) is followed by the mark.
 Kernel-VA `invlpg` (`paging.cpp`, which walks only the boot PML4) needs no
 mark: the user PCID caches only the user half and the entry set, and
 entry-set pages are never unmapped (an AP that fails bring-up has its area
@@ -121,10 +132,31 @@ current kernel stack are absent and `.entry.text` present, checks the IDT's
 IST assignment matches the stub (exactly 2/8/18), and reports the per-CPU
 counters: `[kpti-selftest] PASS user-root-leaves=… idt=… syscall=… exc=… exit=… paranoid=… bad-iret=… pcid=…`.
 A failure prints `[kpti-selftest] FAIL code=…` and fires `kBootSelftestFail`.
+
+The bad-iret conversion has an opt-in fault injection: with
+`kpti_probe=bad-iret` on the command line, the self-test PASS spawns a
+no-cap native process (`kpti_bad_iret_probe.cpp`) whose return to ring 3
+goes through `kpti_return_to_user` with a null SS. The `iretq` #GPs at CPL0,
+`kpti_idt_entry` re-delivers it as a ring-3 #GP, `TrapDispatch`'s ring-3
+leg logs `[task-kill]` and exits the task (it never re-returns the frame),
+and the teardown hook prints `[kpti-selftest] bad-iret probe PASS
+conversions=1`, or `[kpti-selftest] FAIL bad-iret-probe code=...` (a re-delivery
+loop would never reach teardown). It is opt-in because the deliberate kill
+line is a failure under the default boot verdicts.
 `tools/test/profile-boot-smoke.sh` requires both lines on a
 `DUETOS_EXTRA_CMDLINE=kpti=on` row and forbids the FAIL line everywhere.
 
 ## Known limits
+
+- Entry-set mapping failures are graceful after boot: the trampoline range
+  table (8 + 5 x 32 slots) or a table allocation running out refuses the AP
+  (`KptiPrepareCpu`/`KptiAllocEntryPages` return failure) instead of
+  panicking; the BSP's entry set must map completely. A failed AP attempt's
+  pages stay mapped and recorded (quarantined), so repeated AP retries can
+  exhaust the table, which then refuses further APs.
+- A ring-3 entry that finds no published RSP0 (a scheduler bug) panics via
+  `ud2` on a dedicated kernel-only stack, not on the trampoline stack; a
+  second CPU reaching it concurrently halts.
 
 - **GAP:** no per-address-space PCID retention — every AS shares PCIDs
   0/0x800, so an AS switch flushes both. INVPCID single-address flushes are

@@ -69,6 +69,7 @@
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
 #include "debug/probes.h"
+#include "arch/x86_64/user_gs_base.h"
 #include "drivers/video/widget.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -4023,13 +4024,47 @@ bool SchedSehDeliveryAllowed(Task* t, u64 fault_rip)
     return t->seh_repeat < kSehMaxRepeat;
 }
 
-void SchedSetUserGsOverride(Task* t, u64 gs_base)
+namespace
+{
+
+// One WARN per boot for a refused user GS base; the probe fires every time.
+constinit bool g_user_gs_refused_warned = false;
+
+void ReportRefusedUserGsBase(const char* where, u64 gs_base)
+{
+    if (!__atomic_exchange_n(&g_user_gs_refused_warned, true, __ATOMIC_RELAXED))
+    {
+        KLOG_WARN_S("sched", "kernel-half user GS base refused (would defeat the CPL0 swapgs gate)", "at", where);
+        KLOG_WARN_V("sched", "  refused GS base", gs_base);
+    }
+    KBP_PROBE_V(::duetos::debug::ProbeId::kUserGsBaseRefused, gs_base);
+}
+
+} // namespace
+
+bool SchedSetUserGsOverride(Task* t, u64 gs_base)
 {
     if (t == nullptr)
     {
-        return;
+        return false;
+    }
+    if (!arch::UserGsBaseAllowed(gs_base))
+    {
+        ReportRefusedUserGsBase("SchedSetUserGsOverride", gs_base);
+        return false;
     }
     t->user_gs_base_override = gs_base;
+    return true;
+}
+
+u64 SchedSanitizeEntryGsBase(u64 gs_base)
+{
+    if (arch::UserGsBaseAllowed(gs_base))
+    {
+        return gs_base;
+    }
+    ReportRefusedUserGsBase("EnterUserMode", gs_base);
+    return 0;
 }
 
 u64 SchedCurrentUserTebVa(bool* out_is_pe32)
@@ -5060,13 +5095,20 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     // else 0 for native/Linux/kernel tasks (they enter with gs=0
     // and never read a TEB, so 0 is the same value EnterUserMode
     // already gives them). GSBASE itself (the kernel per-CPU
-    // pointer) is untouched.
+    // pointer) is untouched. A kernel-half value is never loaded
+    // (arch/x86_64/user_gs_base.h): it would make the CPL0 swapgs
+    // gate in isr_common mistake a user GS base for the kernel's.
     {
         constexpr u32 kMsrKernelGsBase = 0xC0000102;
         Task* cur = Current();
-        u64 gs = cur->user_gs_base_override;
-        if (gs == 0 && cur->process != nullptr)
-            gs = cur->process->user_gs_base;
+        bool refused = false;
+        const u64 gs = arch::ResolveResumeUserGsBase(
+            cur->user_gs_base_override, (cur->process != nullptr) ? cur->process->user_gs_base : 0, refused);
+        if (refused) [[unlikely]]
+        {
+            ReportRefusedUserGsBase("context restore", (cur->user_gs_base_override != 0) ? cur->user_gs_base_override
+                                                                                         : cur->process->user_gs_base);
+        }
         const u32 lo = static_cast<u32>(gs);
         const u32 hi = static_cast<u32>(gs >> 32);
         asm volatile("wrmsr" : : "c"(kMsrKernelGsBase), "a"(lo), "d"(hi));
@@ -6871,9 +6913,15 @@ void SchedActiveBalanceSelfTest()
     // The assertions touch only THIS CPU's bit, because on SMP the live APs
     // concurrently clear their own bits at their ticks (so an assertion on
     // the whole mask, e.g. == OnlineCpuMask(), would be racy). This CPU's
-    // bit is cleared only by this CPU, and we run in task context between
-    // ticks, so it is race-free. The broadcast-to-all is by construction
+    // bit is cleared only by this CPU's tick, so the arm/consume sequence
+    // runs with interrupts off: a tick landing between the request and the
+    // consume (or a preemption migrating this task to another CPU) would
+    // otherwise consume the bit first and trip the assertion, which happened
+    // on a slow 4-CPU TCG boot. The broadcast-to-all is by construction
     // (ArmForcedActiveBalance ORs OnlineCpuMask).
+    constexpr u64 kRflagsIf = 1ULL << 9;
+    const bool irqs_were_on = (arch::ReadRflags() & kRflagsIf) != 0;
+    arch::Cli();
 
     cpu::PerCpu* self = cpu::CurrentCpu();
     KASSERT(self != nullptr, "sched", "SchedActiveBalanceSelfTest: no current CPU");
@@ -6900,6 +6948,10 @@ void SchedActiveBalanceSelfTest()
     // Restore any poke we displaced at the top so a real request issued
     // just before the self-test still fires on the next tick.
     __atomic_store_n(&g_sched_force_balance_mask, saved, __ATOMIC_RELAXED);
+    if (irqs_were_on)
+    {
+        arch::Sti();
+    }
 
     arch::SerialWrite("[sched-activebalance-selftest] PASS\n");
 }
@@ -13047,6 +13099,13 @@ void SchedReaperRaceSelfTest()
 extern "C" void SchedUserBootstrapComplete()
 {
     duetos::sched::SchedUserBootstrapComplete();
+}
+
+// usermode.S: every EnterUserMode* stub passes its user GS base through
+// here (kernel GS still live) before the segment transition.
+extern "C" duetos::u64 SchedSanitizeEntryGsBase(duetos::u64 gs_base)
+{
+    return duetos::sched::SchedSanitizeEntryGsBase(gs_base);
 }
 
 extern "C" [[noreturn]] void SchedExitC()

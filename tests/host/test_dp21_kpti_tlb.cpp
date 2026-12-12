@@ -13,8 +13,11 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace duetos
 {
@@ -198,6 +201,73 @@ void TestNoPcidNoMark()
     g_kpti_pcid = 1;
 }
 
+// Every flush site that cannot be compiled standalone (the CR3 reloads
+// inside LockDownBootLowIdentityMap, the AP CR3 reload, the AP-trampoline
+// map/unmap, the shootdown handler's invlpg loop, AddressSpaceActivate) is
+// checked in the kernel source text: each TLB-invalidating instruction must
+// be followed, within a few lines, by KptiNoteUserTlbFlush. The expected
+// site counts make a vacuous scan (renamed file, changed spelling) fail.
+struct ScanResult
+{
+    int sites = 0;
+    int unmarked = 0;
+};
+
+ScanResult ScanFlushSites(const char* path)
+{
+    ScanResult r;
+    std::ifstream in(path);
+    if (!in)
+    {
+        std::printf("cannot open %s\n", path);
+        r.unmarked = 1;
+        return r;
+    }
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(in, line);)
+    {
+        lines.push_back(line);
+    }
+    constexpr std::size_t kWindow = 5;
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        const std::string& l = lines[i];
+        const bool cr3_write =
+            l.find("WriteCr3(") != std::string::npos || l.find("\"mov %0, %%cr3\"") != std::string::npos;
+        const bool invlpg = l.find("\"invlpg (%0)\"") != std::string::npos;
+        if ((!cr3_write && !invlpg) || l.find("inline void WriteCr3") != std::string::npos)
+        {
+            continue;
+        }
+        ++r.sites;
+        bool marked = false;
+        for (std::size_t j = i + 1; j < lines.size() && j <= i + kWindow; ++j)
+        {
+            marked = marked || lines[j].find("KptiNoteUserTlbFlush()") != std::string::npos;
+        }
+        if (!marked)
+        {
+            std::printf("unmarked user-TLB flush site %s:%zu: %s\n", path, i + 1, l.c_str());
+            ++r.unmarked;
+        }
+    }
+    return r;
+}
+
+void TestEverySourceFlushSiteIsMarked()
+{
+    const ScanResult smp = ScanFlushSites(DP21_KERNEL_DIR "/arch/x86_64/smp.cpp");
+    Expect(smp.unmarked == 0, "smp.cpp: every CR3 reload / invlpg marks the user-PCID flush");
+    // Shootdown invlpg loop, FlushLocalCr3Callback, LockDownBootLowIdentityMap,
+    // the AP CR3 reload, the AP-trampoline map/unmap.
+    Expect(smp.sites == 5, "smp.cpp: expected 5 TLB flush sites (update the count with the code)");
+
+    const ScanResult as = ScanFlushSites(DP21_KERNEL_DIR "/mm/address_space.cpp");
+    Expect(as.unmarked == 0, "address_space.cpp: every CR3 reload / invlpg marks the user-PCID flush");
+    // Invlpg helper, ReloadCr3, AddressSpaceActivate.
+    Expect(as.sites == 3, "address_space.cpp: expected 3 TLB flush sites (update the count with the code)");
+}
+
 } // namespace
 
 int main()
@@ -207,6 +277,7 @@ int main()
     TestSmpFlushLocalCr3Callback();
     TestNoFlushKeepsUserPcid();
     TestNoPcidNoMark();
+    TestEverySourceFlushSiteIsMarked();
     if (g_failures != 0)
     {
         std::printf("dp21_kpti_tlb: %d failure(s)\n", g_failures);

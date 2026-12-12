@@ -117,21 +117,36 @@ bool CpuHasPcid()
 }
 
 // Map [base, base+bytes) (page-aligned, direct-mapped) into the trampoline
-// tree and record it. Panics on failure: a half-built entry set would fault
-// on the next ring-3 interrupt with no way to report it.
-void MapEntryRange(u64 base, u64 bytes, u64 leaf_flags)
+// tree and record it. Returns false, without mapping anything, when the
+// range table is full (each AP bring-up attempt records 5 ranges and a
+// failed attempt's pages stay mapped, see KptiFreeApPercpu), and false
+// after recording the mapped prefix when a trampoline table allocation
+// fails. Callers at boot (BSP) assert; AP bring-up refuses the AP.
+bool MapEntryRange(u64 base, u64 bytes, u64 leaf_flags)
 {
     KASSERT_WITH_VALUE((base & (kPage - 1)) == 0 && (bytes & (kPage - 1)) == 0 && bytes != 0, "arch/kpti",
                        "entry range not page-aligned", base);
+    if (g_range_count >= kMaxRanges)
+    {
+        KLOG_WARN_V("arch/kpti", "entry range table full; refusing entry pages at", base);
+        return false;
+    }
     for (u64 off = 0; off < bytes; off += kPage)
     {
         const void* va = reinterpret_cast<const void*>(base + off);
-        const bool ok = mm::kpti::TrampMapPage(g_tramp_pdpt, base + off, mm::VirtToPhys(va), leaf_flags,
-                                               AllocZeroedTable, TableVirt);
-        KASSERT_WITH_VALUE(ok, "arch/kpti", "trampoline map failed", base + off);
+        if (!mm::kpti::TrampMapPage(g_tramp_pdpt, base + off, mm::VirtToPhys(va), leaf_flags, AllocZeroedTable,
+                                    TableVirt))
+        {
+            KLOG_WARN_V("arch/kpti", "trampoline map failed at", base + off);
+            if (off != 0)
+            {
+                g_ranges[g_range_count++] = {base, off}; // the mapped prefix stays in the entry set
+            }
+            return false;
+        }
     }
-    KASSERT(g_range_count < kMaxRanges, "arch/kpti", "entry range table full");
     g_ranges[g_range_count++] = {base, bytes};
+    return true;
 }
 
 // No unmap counterpart: entry-set pages are never removed (an AP that
@@ -196,8 +211,12 @@ bool KptiActive()
     return __atomic_load_n(&g_kpti_active, __ATOMIC_ACQUIRE) != 0;
 }
 
-void KptiPrepareCpu(Tss* tss, cpu::PerCpu* pcpu)
+bool KptiPrepareCpu(Tss* tss, cpu::PerCpu* pcpu)
 {
+    if (!MapEntryRange(reinterpret_cast<u64>(pcpu) - kKptiEntryAreaBytes, kKptiEntryAreaBytes, kLeafData))
+    {
+        return false;
+    }
     u64* slots = Slots(pcpu);
     const u64 tramp_top = reinterpret_cast<u64>(slots);
     for (u64 i = 0; i < kKptiSlotBytes / sizeof(u64); ++i)
@@ -207,8 +226,8 @@ void KptiPrepareCpu(Tss* tss, cpu::PerCpu* pcpu)
     slots[0] = tss->rsp0; // real RSP0 (0 for a fresh AP; live value on the BSP)
     slots[1] = 1;         // first return to ring 3 drops any stale user-PCID entries
     slots[3] = tramp_top; // exit path reads gs:[-40]
-    MapEntryRange(reinterpret_cast<u64>(pcpu) - kKptiEntryAreaBytes, kKptiEntryAreaBytes, kLeafData);
     tss->rsp0 = tramp_top;
+    return true;
 }
 
 void KptiInitBsp()
@@ -254,9 +273,12 @@ void KptiInitBsp()
     const u64 text_end = reinterpret_cast<u64>(_entry_text_end);
     const u64 data_start = reinterpret_cast<u64>(_kpti_entry_data_start);
     const u64 data_end = reinterpret_cast<u64>(_kpti_entry_data_end);
-    MapEntryRange(text_start, text_end - text_start, kLeafCode);
-    MapEntryRange(data_start, data_end - data_start, kLeafData);
-    KptiPrepareCpu(BspTssPtr(), cpu::CurrentCpu());
+    // A half-built entry set would fault on the first ring-3 interrupt with
+    // no way to report it: the BSP's entry set must map completely.
+    const bool text_mapped = MapEntryRange(text_start, text_end - text_start, kLeafCode);
+    const bool data_mapped = text_mapped && MapEntryRange(data_start, data_end - data_start, kLeafData);
+    const bool bsp_mapped = data_mapped && KptiPrepareCpu(BspTssPtr(), cpu::CurrentCpu());
+    KASSERT(bsp_mapped, "arch/kpti", "BSP entry set map failed");
 
     if (pcid)
     {
@@ -328,7 +350,12 @@ void* KptiAllocEntryPages(u64 bytes)
     }
     void* va = mm::PhysToVirt(r.value());
     memset(va, 0, rounded);
-    MapEntryRange(reinterpret_cast<u64>(va), rounded, kLeafData);
+    if (!MapEntryRange(reinterpret_cast<u64>(va), rounded, kLeafData))
+    {
+        // Possibly partly mapped (and then recorded): quarantined like a
+        // failed AP's area, never freed.
+        return nullptr;
+    }
     return va;
 }
 
@@ -360,7 +387,7 @@ u64 KptiTrampPml4e()
 
 void KptiSelfTestOnRoot(const u64* kernel_pml4)
 {
-    if (!KptiActive() || (g_selftest_done && g_roundtrips_logged))
+    if (!KptiActive() || KptiBadIretProbeOnTeardown(kernel_pml4) || (g_selftest_done && g_roundtrips_logged))
     {
         return;
     }
@@ -472,6 +499,7 @@ void KptiSelfTestOnRoot(const u64* kernel_pml4)
     SerialWrite(" bad-iret=");
     SerialWriteHex(__atomic_load_n(&g_kpti_bad_iret_entries, __ATOMIC_RELAXED));
     SerialWrite(g_kpti_pcid != 0 ? " pcid=yes\n" : " pcid=no\n");
+    KptiBadIretProbeMaybeStart();
 }
 
 } // namespace duetos::arch

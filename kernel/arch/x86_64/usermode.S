@@ -65,6 +65,18 @@ EnterUserModeWithGs:
     pop     rdx
     pop     rsi
     pop     rdi
+    /* User GS-base ceiling (arch/x86_64/user_gs_base.h): a kernel-half
+     * value comes back as 0, with a WARN + kUserGsBaseRefused probe. Kernel
+     * GS is still live here. Two pushes + 8 keep rsp%16==0 at the call. */
+    push    rdi
+    push    rsi
+    sub     rsp, 8
+    mov     rdi, rdx
+    call    SchedSanitizeEntryGsBase
+    mov     rdx, rax
+    add     rsp, 8
+    pop     rsi
+    pop     rdi
     /* Disable interrupts from the moment we start setting up segments.
      * A timer tick between "mov ds, ax" and "iretq" would deliver onto
      * the current kernel stack with the data segments half-swapped;
@@ -107,9 +119,11 @@ EnterUserModeWithGs:
      *
      * User GS-base ceiling: the CPL0 swapgs-recovery gate in isr_common
      * (exceptions.S) classifies a GS base with bit 63 set as the kernel's,
-     * so a user GS base must never reach the kernel half. A value at or
-     * above 2^47 is refused here (GS base stays 0 from the `mov gs, ax`
-     * load). CR4.FSGSBASE is never enabled, so ring 3 cannot write it. */
+     * so a user GS base must never reach the kernel half. The value was
+     * already sanitized (and any refusal logged) by SchedSanitizeEntryGsBase
+     * above; this inline clamp is the backstop that holds even if that
+     * call is ever bypassed (GS base stays 0 from the `mov gs, ax` load).
+     * CR4.FSGSBASE is never enabled, so ring 3 cannot write it. */
     mov     rax, rdx
     shr     rax, 47
     jnz     1f
@@ -204,6 +218,17 @@ EnterUserModeThread:
     add     rsp, 8
     pop     rcx
     pop     rdx
+    pop     rsi
+    pop     rdi
+    /* User GS-base ceiling, as in EnterUserModeWithGs. Three pushes keep
+     * rsp%16==0 at the call. */
+    push    rdi
+    push    rsi
+    push    rcx
+    mov     rdi, rdx
+    call    SchedSanitizeEntryGsBase
+    mov     rdx, rax
+    pop     rcx
     pop     rsi
     pop     rdi
     mov     r15, rcx                /* stash user_rcx; r15 is scrubbed below anyway */
@@ -415,6 +440,13 @@ EnterUserModeForkFrame:
     push    rdi
     call    SchedUserBootstrapComplete
     pop     rdi
+    /* User GS-base ceiling, as in EnterUserModeWithGs: sanitize the frame's
+     * gs_base in place. One push keeps rsp%16==0 at the call. */
+    push    rdi
+    mov     rdi, [rdi + 0x98]
+    call    SchedSanitizeEntryGsBase
+    pop     rdi
+    mov     [rdi + 0x98], rax
 
     cli
     swapgs

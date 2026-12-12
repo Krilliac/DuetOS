@@ -301,7 +301,11 @@ isr_common:
 12:
     /* Spectre-v1 swapgs (CVE-2019-1125): every leg of the conditional
      * swapgs above merges here, so one fence stops a mispredicted leg from
-     * running the GS-relative loads below with the wrong GS base. */
+     * running the GS-relative loads below with the wrong GS base. Kept as a
+     * single merge-point fence rather than one per leg (Linux's
+     * FENCE_SWAPGS_USER_ENTRY / _KERNEL_ENTRY): every leg, including the
+     * no-swapgs ones, can mispredict into a GS-relative load, so each would
+     * need its own fence anyway, and no GS-relative access precedes 12:. */
     lfence
 
     /* 32-bit syscall ABI remap. Trap frame layout after the 15 pushes:

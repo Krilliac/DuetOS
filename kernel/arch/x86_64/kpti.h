@@ -121,7 +121,8 @@ void* KptiAllocEntryPages(u64 bytes);
 
 /// Make `tss` deliver ring-3 interrupts onto `pcpu`'s trampoline stack and
 /// map `pcpu`'s entry area. Initial real RSP0 = 0 (set by the scheduler).
-void KptiPrepareCpu(Tss* tss, cpu::PerCpu* pcpu);
+/// False (tss untouched) when the entry area cannot be mapped.
+bool KptiPrepareCpu(Tss* tss, cpu::PerCpu* pcpu);
 
 /// Per-AP CR4.PCIDE enable (CPUHP StartingCr4). No-op without PCID/KPTI.
 void KptiApCr4();
@@ -138,6 +139,15 @@ u64 KptiTrampPml4e();
 /// (invariants + probe that kernel .text is absent and .entry.text present)
 /// and check the per-CPU round-trip counters. Runs once (first call).
 void KptiSelfTestOnRoot(const u64* kernel_pml4);
+
+/// Opt-in bad-iret fault injection (cmdline `kpti_probe=bad-iret`, see
+/// kpti_bad_iret_probe.cpp): spawns a no-cap native process whose return to
+/// ring 3 iretqs with a null SS. Started once, from the self-test PASS.
+void KptiBadIretProbeMaybeStart();
+
+/// Teardown hook: true when `kernel_pml4` is the probe's root, after
+/// printing the probe's PASS (exactly one bad-iret conversion) or FAIL.
+bool KptiBadIretProbeOnTeardown(const u64* kernel_pml4);
 
 } // namespace duetos::arch
 
