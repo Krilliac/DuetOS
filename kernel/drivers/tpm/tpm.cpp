@@ -7,6 +7,7 @@
 
 #if !defined(DUETOS_HOST_TEST)
 #include "acpi/acpi.h"
+#include "core/boot_cmdline.h"
 #include "debug/probes.h"
 #include "drivers/tpm/tpm_tis.h"
 #include "log/klog.h"
@@ -1643,8 +1644,18 @@ void NvSelfTestReport(u32 step, TpmNvError error)
 /// Index): Ensure, Increment, Read, and check the TPM moved it by exactly
 /// one (Part 3 §31.8). The PASS line prints both values so two boots
 /// against the same TPM state show the counter persisted and grew.
+///
+/// Opt-in via `tpm_nv_selftest=1`: the first run permanently defines an
+/// owner NV Index and every run writes NV, which is owner-NV space and
+/// wear on a TPM the machine shares with other OSes. Without the token
+/// this sends no NV command at all.
 void NvCounterSelfTestLive()
 {
+    if (!::duetos::core::CmdlineMatches(::duetos::core::FindBootCmdline(0), "tpm_nv_selftest", "1"))
+    {
+        arch::SerialWrite("[tpm-nv-selftest] self-test SKIP (opt-in: tpm_nv_selftest=1)\n");
+        return;
+    }
     const u32 index = nv::kNvIndexSelfTestCounter;
     const Result<u64, TpmNvError> before = TpmNvCounterEnsure(index);
     if (!before.has_value())

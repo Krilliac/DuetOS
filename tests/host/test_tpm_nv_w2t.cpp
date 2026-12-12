@@ -266,9 +266,10 @@ void TestParseReadPublic()
     EXPECT_TRUE(nv::CounterPublicMatches(parsed, out_name, out_name_len, kIdx));
     EXPECT_FALSE(nv::CounterPublicMatches(parsed, out_name, out_name_len, kIdx + 1)); // other index
 
-    // A transport buffer longer than responseSize is fine (bytes past the
-    // declared size are not part of the response).
-    EXPECT_TRUE(nv::ParseNvReadPublic(rsp, len + 8, &parsed, out_name, sizeof(out_name), &out_name_len));
+    // A transport length beyond responseSize is refused: the transport and
+    // the TPM disagree about where the response ends.
+    EXPECT_FALSE(nv::ParseNvReadPublic(rsp, len + 1, &parsed, out_name, sizeof(out_name), &out_name_len));
+    EXPECT_FALSE(nv::ParseNvReadPublic(rsp, len + 8, &parsed, out_name, sizeof(out_name), &out_name_len));
 
     // Truncated: every strict prefix must fail.
     for (u32 cut = 0; cut < len; ++cut)
@@ -342,7 +343,15 @@ void TestParseNoParametersAndReadCounter()
     EXPECT_FALSE(nv::ParseNvReadCounter(rsp, len, nullptr));
 
     len = MakeSessionsRsp(rsp, sizeof(rsp), counter_params, sizeof(counter_params), true, 2);
-    EXPECT_FALSE(nv::ParseNvReadCounter(rsp, len, &value)); // oversized
+    EXPECT_FALSE(nv::ParseNvReadCounter(rsp, len, &value)); // oversized inside responseSize
+
+    // Transport length past responseSize, for both sessions parsers.
+    len = MakeSessionsRsp(rsp, sizeof(rsp), counter_params, sizeof(counter_params));
+    EXPECT_TRUE(nv::ParseNvReadCounter(rsp, len, &value));
+    EXPECT_FALSE(nv::ParseNvReadCounter(rsp, len + 1, &value));
+    len = MakeSessionsRsp(rsp, sizeof(rsp), nullptr, 0);
+    EXPECT_TRUE(nv::ParseNvNoParameters(rsp, len));
+    EXPECT_FALSE(nv::ParseNvNoParameters(rsp, len + 1));
 
     const u8 short_counter[] = {0x00, 0x04, 0x01, 0x02, 0x03, 0x04};
     len = MakeSessionsRsp(rsp, sizeof(rsp), short_counter, sizeof(short_counter));
@@ -465,7 +474,7 @@ struct FakeTpm
     u8 pub[nv::kMaxNvPublicBytes] = {};
     u16 pub_len = 0;
     u64 value = 0;
-    u64 max_ever = 0; // highest value any counter with this Name ever held (Part 1 §37.2.6.3)
+    u64 max_ever = 0; // TPM-wide maxCount of deleted counters (reference implementation)
     bool corrupt_name = false;
     bool truncate_read_public = false;
     bool increment_is_noop = false;  // acks NV_Increment without doing it
@@ -635,7 +644,7 @@ void TestEnsureFreshThenAdopt()
 void TestRedefinedCounterNeverRollsBack()
 {
     // An attacker undefines the Index at 41 and redefines it identically:
-    // the first increment starts above 41 (Part 1 §37.2.6.3), so the epoch
+    // the first increment starts at maxCount + 1 (Part 1 §37.2.6.3), so the epoch
     // check sees a forward jump, never a replayable lower value.
     FakeTpm t;
     t.max_ever = 41;

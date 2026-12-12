@@ -22,8 +22,12 @@
  *   Part 1 §37.2.6.3: a counter has no value until its first increment
  *          (TPMA_NV_WRITTEN clear, reads fail with TPM_RC_NV_UNINITIALIZED);
  *          the first increment starts it above any value a counter with
- *          the same Name ever had, so undefine + redefine cannot roll it
- *          back.
+ *          the same Name ever had. The reference implementation does this
+ *          with one TPM-wide maxCount that every deleted written counter
+ *          folds into (NOTE 2 there), and a new counter starts at
+ *          maxCount + 1. So undefine + redefine cannot roll the counter
+ *          back; it shows up as a forward jump in value. An identical
+ *          redefinition has the same Name, so the Name check cannot see it.
  *   Part 1 "Names" clause, Table 3: an NV Index Name is
  *          nameAlg || H_nameAlg(TPMS_NV_PUBLIC).
  *

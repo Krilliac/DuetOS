@@ -216,8 +216,12 @@ existing Index is used only if its `TPMS_NV_PUBLIC` is byte-equal to the
 template (`TPMA_NV_WRITTEN` may differ) and its Name equals
 `000B || SHA-256(template)`. Anything else is `TpmNvError::IndexMismatch`
 and no further command is sent. Undefining and redefining the Index
-identically cannot roll it back: the first increment of a counter starts
+identically cannot roll it back. The first increment of a counter starts
 above any value a counter with the same Name ever had (Part 1 §37.2.6.3).
+The reference implementation keeps one TPM-wide maxCount that every
+deleted written counter folds into, and starts a new counter at
+maxCount + 1. A redefinition therefore shows up as a forward jump in
+value. It has the same Name, so the Name check does not catch it.
 
 **Errors** (`TpmNvError`): `NoDevice`, `InvalidIndex`, `NotDefined`,
 `IndexMismatch`, `NvSpaceExhausted`, `AuthFailed` (owner password set or
@@ -254,9 +258,19 @@ Expected on a good boot:
 ```
 
 The NV self-test runs only in builds with boot self-tests (debug by
-default) and only with a TPM present. It defines the self-test Index on
-first boot and increments it once per boot. To see persistence, keep the
-swtpm state between boots: `DUETOS_TPM_STATE_DIR=<dir>`; the second
+default), only with a TPM present, and only when the cmdline carries
+`tpm_nv_selftest=1`. Without that token it prints `[tpm-nv-selftest]
+self-test SKIP (opt-in: tpm_nv_selftest=1)` and sends no NV command. It
+is opt-in because the first run permanently defines an owner NV Index,
+and every run writes NV, on a TPM the machine may share with other OSes.
+With the token it defines the self-test Index on first boot and
+increments it once per boot:
+
+```bash
+DUETOS_TPM=1 DUETOS_TPM_STATE_DIR=<dir> DUETOS_EXTRA_CMDLINE=tpm_nv_selftest=1 tools/qemu/run.sh
+```
+
+Keeping the same state dir across boots shows persistence: the second
 boot's `before` equals the first boot's `after`. A TPM refusal that is
 about the machine rather than DuetOS (owner password set, NV full or
 busy, DA lockout, Index taken) prints `[tpm-nv-selftest] self-test SKIP

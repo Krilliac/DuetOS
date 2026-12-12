@@ -15947,9 +15947,13 @@ choices; the store wiring is a later slice.
   alone, or undefining a mismatched Index. A foreign Index is someone
   else's data. A mismatch returns `IndexMismatch`, and the store
   consumer treats it as "rollback protection unavailable". Undefining
-  and redefining an identical Index cannot roll it back (TPM 2.0 Part 1
-  §37.2.6.3), so no delete policy is needed. `NV_UndefineSpace` is not
-  on the allow-list.
+  and redefining an identical Index cannot roll it back: deleted
+  counters fold into a TPM-wide maxCount and a new counter starts at
+  maxCount + 1 (TPM 2.0 Part 1 §37.2.6.3; reference implementation). It
+  shows as a forward jump, not a Name difference, so no delete policy is
+  needed. `NV_UndefineSpace` is not on the allow-list.
 - **The boot self-test uses its own Index.** Ruled out: exercising the
   rollback Index. The self-test's per-boot increment would move it out
-  of step with the store epoch.
+  of step with the store epoch. It runs only with `tpm_nv_selftest=1`:
+  a default boot sends no NV commands (no owner-NV use or wear on a
+  shared TPM).

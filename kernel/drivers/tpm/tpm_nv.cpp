@@ -83,11 +83,14 @@ bool ConsumePasswordSessionResponse(wire::Reader& r)
     return !r.Overflowed() && r.Remaining() == 0;
 }
 
-/// Success-only header check; positions `r` after the header.
+/// Success-only header check; positions `r` after the header. The
+/// transport length must equal responseSize exactly: bytes past the
+/// declared size mean the transport and the TPM disagree about where the
+/// response ends, so neither length can be trusted.
 bool BeginSuccessResponse(const u8* data, u32 length, u16 expected_tag, wire::Reader* out_reader)
 {
     const wire::ResponseHeader header = wire::ParseResponseHeader(data, length);
-    if (!header.valid || header.tag != expected_tag || header.code != wire::kRcSuccess)
+    if (!header.valid || header.size != length || header.tag != expected_tag || header.code != wire::kRcSuccess)
         return false;
     *out_reader = wire::Reader(data, header.size);
     return out_reader->Skip(wire::kResponseHeaderSize);
