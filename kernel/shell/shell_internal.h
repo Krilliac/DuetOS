@@ -144,6 +144,22 @@ AliasSlot* AliasFind(const char* name);
 bool AliasSet(const char* name, const char* expansion);
 bool AliasUnset(const char* name);
 
+// Alias expansion of a whole command line into a caller-owned
+// buffer. `line` is never written. If the first whitespace-
+// delimited token names an alias, `out` receives the alias text
+// followed by the rest of `line` (one level, no recursion).
+// TooLong means the expanded line does not fit in `out_cap` bytes
+// (NUL included): nothing usable was written (`out[0] == '\0'`)
+// and the caller must reject the command rather than run a
+// truncated one. NoAlias leaves `out` untouched.
+enum class AliasExpandResult : u8
+{
+    NoAlias,
+    Expanded,
+    TooLong,
+};
+AliasExpandResult AliasExpandInto(const char* line, char* out, u32 out_cap);
+
 // ---------------------------------------------------------------
 // Command history. Ring buffer of the last `kHistoryCap` submitted
 // lines. g_history_count saturates at the cap; the newest entry
@@ -173,6 +189,22 @@ extern constinit u32 g_history_cursor;
 void HistoryPush(const char* line);
 const char* HistoryAt(u32 n);
 const char* HistoryExpand(const char* line);
+
+// `!!` / `!N` recall into a caller-owned buffer. `line` is never
+// written. A recalled entry never starts with '!' (HistoryPush
+// refuses such lines and HistoryExpand refuses to return one), so
+// an expanded line can never expand again. NotReference: `line`
+// does not start with '!' and `out` is untouched. NoSuchEntry:
+// no valid recall. TooLong: the entry does not fit in `out_cap`
+// bytes (NUL included); `out[0] == '\0'`.
+enum class HistoryRecallResult : u8
+{
+    NotReference,
+    Expanded,
+    NoSuchEntry,
+    TooLong,
+};
+HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap);
 
 // ---------------------------------------------------------------
 // Live input edit buffer (g_input + g_len) and the latched
@@ -210,6 +242,11 @@ void ShellSetExit(i32 code);
 // line into pipe stages, expands `!` history references and the
 // $VAR token-substitution, then walks the if/else chain that
 // matches the canonical command list against argv[0].
+//
+// `line` may be any size (a 64-byte script line, kInputMax
+// g_input): Dispatch tokenises it in place but never writes past
+// its NUL. History recall and alias expansion build into buffers
+// owned by Dispatch and run from those.
 //
 // Definition lives in shell_dispatch.cpp; declared here so the
 // public ShellSubmit wrapper in shell.cpp can call it.

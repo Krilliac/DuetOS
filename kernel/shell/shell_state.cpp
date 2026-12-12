@@ -111,6 +111,58 @@ bool AliasSet(const char* name, const char* expansion)
     return true;
 }
 
+AliasExpandResult AliasExpandInto(const char* line, char* out, u32 out_cap)
+{
+    if (line == nullptr || out == nullptr || out_cap == 0)
+    {
+        return AliasExpandResult::NoAlias;
+    }
+    // Copy the first token into a bounded name buffer: `line` is
+    // const (it may be a caller's small or read-only buffer). A
+    // token that cannot fit a name slot cannot name an alias.
+    u32 wend = 0;
+    while (line[wend] != '\0' && line[wend] != ' ' && line[wend] != '\t')
+    {
+        ++wend;
+    }
+    if (wend == 0 || wend >= kEnvNameMax)
+    {
+        return AliasExpandResult::NoAlias;
+    }
+    char name[kEnvNameMax];
+    for (u32 i = 0; i < wend; ++i)
+    {
+        name[i] = line[i];
+    }
+    name[wend] = '\0';
+    const AliasSlot* a = AliasFind(name);
+    if (a == nullptr)
+    {
+        return AliasExpandResult::NoAlias;
+    }
+    u32 o = 0;
+    for (u32 i = 0; a->expansion[i] != '\0'; ++i)
+    {
+        if (o + 1 >= out_cap)
+        {
+            out[0] = '\0';
+            return AliasExpandResult::TooLong;
+        }
+        out[o++] = a->expansion[i];
+    }
+    for (u32 i = wend; line[i] != '\0'; ++i)
+    {
+        if (o + 1 >= out_cap)
+        {
+            out[0] = '\0';
+            return AliasExpandResult::TooLong;
+        }
+        out[o++] = line[i];
+    }
+    out[o] = '\0';
+    return AliasExpandResult::Expanded;
+}
+
 bool AliasUnset(const char* name)
 {
     AliasSlot* s = AliasFind(name);
@@ -132,8 +184,11 @@ constinit u32 g_history_cursor = 0;
 void HistoryPush(const char* line)
 {
     // Skip empty submissions and duplicates of the newest entry —
-    // matches every shell users are used to.
-    if (line[0] == '\0')
+    // matches every shell users are used to. A `!` history
+    // reference is never recorded: ShellSubmit records the line it
+    // expands to, and a stored "!!" would make `!!` recall itself
+    // (unbounded Dispatch recursion).
+    if (line[0] == '\0' || line[0] == '!')
     {
         return;
     }
@@ -227,6 +282,24 @@ void ReplaceLine(const char* text)
 // print "NO SUCH HISTORY ENTRY" and continue with the original
 // line). `!!` = most recent; `!N` = the Nth entry displayed by
 // `history` (oldest is 1).
+namespace
+{
+
+// A recall that is itself a `!` reference would expand again
+// (and `!!` naming itself recurses forever). HistoryPush never
+// stores one; refuse it here too so the no-re-expansion property
+// holds even for an entry planted by another path.
+const char* RecallOrNull(const char* entry)
+{
+    if (entry == nullptr || entry[0] == '!')
+    {
+        return nullptr;
+    }
+    return entry;
+}
+
+} // namespace
+
 const char* HistoryExpand(const char* line)
 {
     if (line[0] != '!')
@@ -235,7 +308,7 @@ const char* HistoryExpand(const char* line)
     }
     if (line[1] == '!' && line[2] == '\0')
     {
-        return HistoryAt(1);
+        return RecallOrNull(HistoryAt(1));
     }
     // !N — parse decimal.
     u32 n = 0;
@@ -259,7 +332,37 @@ const char* HistoryExpand(const char* line)
     // Display index is oldest-first; convert to newest-first
     // for HistoryAt.
     const u32 inv = g_history_count - n + 1;
-    return HistoryAt(inv);
+    return RecallOrNull(HistoryAt(inv));
+}
+
+HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap)
+{
+    if (line == nullptr || line[0] != '!')
+    {
+        return HistoryRecallResult::NotReference;
+    }
+    if (out == nullptr || out_cap == 0)
+    {
+        return HistoryRecallResult::TooLong;
+    }
+    const char* recalled = HistoryExpand(line);
+    if (recalled == nullptr)
+    {
+        out[0] = '\0';
+        return HistoryRecallResult::NoSuchEntry;
+    }
+    u32 i = 0;
+    for (; recalled[i] != '\0'; ++i)
+    {
+        if (i + 1 >= out_cap)
+        {
+            out[0] = '\0';
+            return HistoryRecallResult::TooLong;
+        }
+        out[i] = recalled[i];
+    }
+    out[i] = '\0';
+    return HistoryRecallResult::Expanded;
 }
 
 } // namespace duetos::core::shell::internal

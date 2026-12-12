@@ -1396,30 +1396,43 @@ void Prompt()
 
 void Dispatch(char* line)
 {
-    // !N / !! history expansion — resolve before tokenizing so
+    // Dispatch never writes past the caller's NUL: callers hand in
+    // buffers of every size (a script line is kScriptLineMax = 64
+    // bytes, g_input is kInputMax). History recall and alias
+    // expansion therefore build their result in a buffer owned by
+    // this frame and dispatch / tokenize from that instead.
+    //
+    // !N / !! history expansion -- resolve before tokenizing so
     // the recalled text goes through the full command path as
     // if the user had typed it. Echo the recalled text first so
-    // the user can see what they ran.
+    // the user can see what they ran. HistoryRecallInto never
+    // yields a line starting with '!', so the recalled line itself
+    // cannot expand again; s_history_depth is the explicit cap on
+    // top of that property (a recalled `source` may legitimately
+    // run a script that holds its own `!` reference, hence > 1).
     if (line[0] == '!')
     {
-        const char* recalled = HistoryExpand(line);
-        if (recalled == nullptr)
+        static constinit u32 s_history_depth = 0;
+        constexpr u32 kMaxHistoryDepth = 4;
+        if (s_history_depth >= kMaxHistoryDepth)
         {
-            ConsoleWriteln("SHELL: NO SUCH HISTORY ENTRY");
+            ShellSetExit(1);
+            ConsoleWriteln("SHELL: HISTORY RECALL TOO DEEP");
+            return;
+        }
+        char recalled[kInputMax];
+        const HistoryRecallResult rr = HistoryRecallInto(line, recalled, sizeof(recalled));
+        if (rr != HistoryRecallResult::Expanded)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln(rr == HistoryRecallResult::TooLong ? "SHELL: HISTORY ENTRY TOO LONG"
+                                                              : "SHELL: NO SUCH HISTORY ENTRY");
             return;
         }
         ConsoleWriteln(recalled);
-        // Copy into g_input (it's the buffer `line` points into)
-        // and recurse once into Dispatch with the new content.
-        // Bounded recursion depth = 1 because the recalled entry
-        // never starts with '!'.
-        u32 i = 0;
-        for (; recalled[i] != '\0' && i + 1 < kInputMax; ++i)
-        {
-            line[i] = recalled[i];
-        }
-        line[i] = '\0';
-        Dispatch(line);
+        ++s_history_depth;
+        Dispatch(recalled);
+        --s_history_depth;
         return;
     }
 
@@ -1544,28 +1557,22 @@ void Dispatch(char* line)
     // of the line. One level of expansion; an alias that
     // references another alias is NOT recursively expanded,
     // matching bash's default (`shopt -u expand_aliases`
-    // territory — recursive is a footgun).
+    // territory -- recursive is a footgun). The expansion lands
+    // in `aliased` (this frame), never in the caller's buffer; a
+    // line that would not fit is rejected, not truncated, so a
+    // cut-off argument can never run as a different command.
+    char aliased[kInputMax];
     {
-        u32 wend = 0;
-        while (line[wend] != '\0' && line[wend] != ' ' && line[wend] != '\t')
-            ++wend;
-        const char saved = line[wend];
-        line[wend] = '\0';
-        AliasSlot* a = AliasFind(line);
-        line[wend] = saved;
-        if (a != nullptr)
+        const AliasExpandResult ar = AliasExpandInto(line, aliased, sizeof(aliased));
+        if (ar == AliasExpandResult::TooLong)
         {
-            char scratch[kInputMax + kAliasExpansionMax];
-            u32 o = 0;
-            for (u32 i = 0; a->expansion[i] != '\0' && o + 1 < sizeof(scratch); ++i)
-                scratch[o++] = a->expansion[i];
-            for (u32 i = wend; line[i] != '\0' && o + 1 < sizeof(scratch); ++i)
-                scratch[o++] = line[i];
-            scratch[o] = '\0';
-            u32 j = 0;
-            for (; scratch[j] != '\0' && j + 1 < kInputMax; ++j)
-                line[j] = scratch[j];
-            line[j] = '\0';
+            ShellSetExit(1);
+            ConsoleWriteln("SHELL: ALIAS EXPANSION TOO LONG");
+            return;
+        }
+        if (ar == AliasExpandResult::Expanded)
+        {
+            line = aliased;
         }
     }
 

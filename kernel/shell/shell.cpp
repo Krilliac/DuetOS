@@ -310,6 +310,34 @@ void ShellSubmit()
 {
     g_input[g_len] = '\0';
     ConsoleWriteChar('\n');
+    // Expand a `!!` / `!N` reference BEFORE recording, so history
+    // holds the command that actually ran. Recording the raw "!!"
+    // first made HistoryAt(1) the reference itself and Dispatch
+    // recursed until the kernel stack overflowed.
+    if (g_input[0] == '!')
+    {
+        char recalled[kInputMax];
+        const HistoryRecallResult rr = HistoryRecallInto(g_input, recalled, sizeof(recalled));
+        if (rr != HistoryRecallResult::Expanded)
+        {
+            ShellSetExit(1);
+            ConsoleWriteln(rr == HistoryRecallResult::TooLong ? "SHELL: HISTORY ENTRY TOO LONG"
+                                                              : "SHELL: NO SUCH HISTORY ENTRY");
+            g_history_cursor = 0;
+            g_len = 0;
+            g_input[0] = '\0';
+            Prompt();
+            return;
+        }
+        ConsoleWriteln(recalled);
+        u32 n = 0;
+        for (; recalled[n] != '\0'; ++n)
+        {
+            g_input[n] = recalled[n];
+        }
+        g_input[n] = '\0';
+        g_len = n;
+    }
     if (!ShellLineHasSecret(g_input))
     {
         HistoryPush(g_input);
@@ -523,6 +551,80 @@ void ShellSelfTest()
         {
             ok = false;
         }
+
+        // `!!` recalls the previous command, not itself (E-B5). The
+        // pre-fix ShellSubmit recorded "!!" before dispatching it,
+        // so the recall named itself and Dispatch recursed until the
+        // kernel stack overflowed. Runs in `sid` (own history ring).
+        ok &= ShellSwitchSession(sid);
+        ReplaceLine(nullptr);
+        const char* const bang_src = "echo bang-src";
+        for (u32 i = 0u; bang_src[i] != '\0'; ++i)
+        {
+            ShellFeedChar(bang_src[i]);
+        }
+        ShellSubmit();
+        ShellFeedChar('!');
+        ShellFeedChar('!');
+        ShellSubmit();
+        const char* const newest = HistoryAt(1);
+        const bool bang_ok = newest != nullptr && StrEq(newest, bang_src) && ShellLastExit() == 0;
+        if (!bang_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (bang-recall)\n");
+            ok = false;
+        }
+
+        // Alias expansion never writes past the caller's buffer
+        // (E-B1). A script line reaches Dispatch in a kScriptLineMax
+        // (64-byte) buffer; the pre-fix in-place expansion wrote up
+        // to kInputMax bytes into it. The guard bytes directly after
+        // the 64-byte line must survive a ~100-byte expansion.
+        struct GuardedLine
+        {
+            char line[kScriptLineMax];
+            char guard[kInputMax];
+        };
+        GuardedLine probe{};
+        for (u32 i = 0u; i < kInputMax; ++i)
+        {
+            probe.guard[i] = static_cast<char>(0xA5);
+        }
+        const char* const alias_line = "w2malias tail-arg";
+        for (u32 i = 0u; alias_line[i] != '\0'; ++i)
+        {
+            probe.line[i] = alias_line[i];
+        }
+        char long_expansion[kAliasExpansionMax] = {};
+        const char* const head = "echo alias-bound-";
+        u32 le = 0u;
+        for (; head[le] != '\0'; ++le)
+        {
+            long_expansion[le] = head[le];
+        }
+        for (; le + 1u < kAliasExpansionMax; ++le)
+        {
+            long_expansion[le] = 'x';
+        }
+        long_expansion[le] = '\0';
+        bool alias_ok = AliasSet("w2malias", long_expansion);
+        Dispatch(probe.line);
+        (void)AliasUnset("w2malias");
+        for (u32 i = 0u; i < kInputMax; ++i)
+        {
+            if (probe.guard[i] != static_cast<char>(0xA5))
+            {
+                alias_ok = false;
+                break;
+            }
+        }
+        if (!alias_ok)
+        {
+            arch::SerialWrite("[shell-selftest] FAIL (alias-bound)\n");
+            ok = false;
+        }
+        ok &= ShellSwitchSession(saved_sid);
+
         ok &= ConsoleMuxCloseSession(sid);
     }
 
@@ -530,7 +632,7 @@ void ShellSelfTest()
     g_shell_self_test_passed = ok;
     if (ok)
     {
-        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation)\n");
+        arch::SerialWrite("[shell-selftest] PASS (session-mux-isolation, bang-recall, alias-bound)\n");
     }
     else
     {

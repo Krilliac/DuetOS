@@ -5616,3 +5616,35 @@ if(NOT MSVC)
         add_test(NAME w2n_${_w2n} COMMAND test_w2n_${_w2n})
     endforeach()
 endif()
+
+# --- wave-2 lane w2m (append-only block) ---------------------------------
+# Kernel shell: alias expansion honours the caller's buffer capacity (E-B1),
+# `!!` / `!N` never recall a history reference (E-B5).
+add_host_test(shell_expand_w2m)
+target_sources(test_shell_expand_w2m PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_expand_w2m PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_expand_w2m PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Files trash over the real FAT32 driver: streamed copy keeps the bytes and
+# the source until verified (E-B6), cleanup never deletes a file it did not
+# create (E-B7), full-path moves act on the subdirectory file (E-B9).
+add_host_test(trash_w2m)
+target_compile_definitions(test_trash_w2m PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_trash_w2m
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/trash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_trash_w2m PRIVATE Threads::Threads)

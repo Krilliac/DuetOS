@@ -3209,17 +3209,7 @@ bool OpenFat32Selected()
     return OpenFat32Raw(raw);
 }
 
-// Helper: copy a directory entry's name into a 16-byte buffer
-// safely. Avoids the previous `kMaxDirEntries > 0 ? 16 : 16`
-// expression that only existed to suppress an unused-constant
-// warning — the buffer cap is just kNameCap.
-void CopyEntryName(char (&out)[16], const char* name)
-{
-    u32 i = 0;
-    for (; i + 1 < sizeof(out) && name[i] != '\0'; ++i)
-        out[i] = name[i];
-    out[i] = '\0';
-}
+bool BuildFat32EntryPath(const char* name, char* out, u32 out_cap);
 
 // Soft-delete the selected disk-view item by moving it to the
 // trash bin (`/TRASH/<name>`). On collision (a trash entry with
@@ -3242,9 +3232,17 @@ bool TrashSelectedFat32()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
-    char saved_name[16];
-    CopyEntryName(saved_name, e.name);
-    const auto rc = duetos::apps::trash::TrashMove(v, saved_name);
+    // Full volume-relative path of the entry in the directory being
+    // browsed ("/SUB/A.TXT"), never a bare root-relative leaf: the
+    // leaf alone trashed /A.TXT (or nothing) while browsing SUB.
+    // The full name is used, not a 16-byte truncated copy.
+    char src_path[256];
+    if (!BuildFat32EntryPath(e.name, src_path, sizeof(src_path)))
+    {
+        duetos::drivers::video::NotifyShowKind("trash: path too long", duetos::drivers::video::NotifyKind::Error);
+        return true;
+    }
+    const auto rc = duetos::apps::trash::TrashMove(v, src_path);
     if (rc == duetos::apps::trash::MoveResult::Ok)
     {
         duetos::drivers::video::NotifyShow("moved to trash");
@@ -3273,9 +3271,9 @@ bool RestoreTrashRaw(u32 raw_idx)
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
-    char saved_name[16];
-    CopyEntryName(saved_name, g_state.trash_entries[raw_idx].name);
-    const bool ok = duetos::apps::trash::TrashRestore(v, saved_name);
+    // Full trash entry name (a 16-byte truncated copy named a
+    // different, or no, file for long names).
+    const bool ok = duetos::apps::trash::TrashRestore(v, g_state.trash_entries[raw_idx].name);
     if (ok)
     {
         duetos::drivers::video::NotifyShow("restored");
@@ -3310,9 +3308,7 @@ bool PermDeleteSelectedTrash()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
-    char saved_name[16];
-    CopyEntryName(saved_name, g_state.trash_entries[raw_idx].name);
-    const bool ok = duetos::apps::trash::TrashPermDelete(v, saved_name);
+    const bool ok = duetos::apps::trash::TrashPermDelete(v, g_state.trash_entries[raw_idx].name);
     if (ok)
     {
         duetos::drivers::video::NotifyShow("permanently deleted");
@@ -5485,10 +5481,29 @@ bool FilesBeginDragSelection()
     const auto& e = g_state.fat_entries[raw_idx];
     duetos::drivers::video::DndPayload p{};
     p.kind = duetos::drivers::video::DndKind::FileEntry;
-    u32 i = 0;
-    while (i < duetos::drivers::video::kDndPayloadMax && e.name[i] != '\0')
+    // Root entries travel as the bare name (what the root-scoped
+    // ImageView / Notes drop targets expect); entries in a browsed
+    // subdirectory travel as their full volume path so the trash
+    // drop target moves THAT file, not a same-named root file. A
+    // name / path that does not fit the payload is refused rather
+    // than truncated into a different name.
+    char path[256];
+    const char* text = e.name;
+    if (g_state.fat_depth > 0)
     {
-        p.text[i] = e.name[i];
+        if (!BuildFat32EntryPath(e.name, path, sizeof(path)))
+            return false;
+        text = path;
+    }
+    u32 i = 0;
+    while (text[i] != '\0')
+    {
+        if (i >= duetos::drivers::video::kDndPayloadMax)
+        {
+            duetos::drivers::video::NotifyShowKind("drag: path too long", duetos::drivers::video::NotifyKind::Warning);
+            return false;
+        }
+        p.text[i] = text[i];
         ++i;
     }
     p.text[i] = '\0';
