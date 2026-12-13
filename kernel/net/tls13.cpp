@@ -115,6 +115,27 @@ struct Writer
     }
 };
 
+// The one signature_algorithms list every ClientHello builder offers: each
+// scheme some verifier here accepts — TLS 1.3 CertificateVerify
+// (Tls13VerifySignatureEx: RSA-PSS, ECDSA P-256/P-384/P-521), TLS 1.2
+// ServerKeyExchange (RSA PKCS#1 v1.5 SHA-256/384), and the RSA PKCS#1
+// signatures CA chains carry (RFC 8446 §4.2.3 lets rsa_pkcs1_* appear here for
+// certificates). Separate per-builder lists drifted once: the production hello
+// lost P-521 while the 0-RTT hello lost rsa_pkcs1.
+constexpr u16 kClientSigAlgs[] = {kSigRsaPssRsaeSha256,     kSigEcdsaSecp256r1Sha256, kSigEcdsaSecp384r1Sha384,
+                                  kSigEcdsaSecp521r1Sha512, kSigSchemeRsaPkcs1Sha256, kSigSchemeRsaPkcs1Sha384};
+
+// signature_algorithms extension (0x000D) carrying kClientSigAlgs.
+void WriteClientSigAlgs(Writer* w)
+{
+    constexpr u16 kListBytes = static_cast<u16>(2 * (sizeof(kClientSigAlgs) / sizeof(kClientSigAlgs[0])));
+    w->U16(0x000D);
+    w->U16(static_cast<u16>(2 + kListBytes));
+    w->U16(kListBytes);
+    for (const u16 scheme : kClientSigAlgs)
+        w->U16(scheme);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1006,6 +1027,9 @@ u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const 
         w.U16(static_cast<u16>(host_len));
         w.Bytes(reinterpret_cast<const u8*>(hostname), host_len);
     }
+    // GAP: supported_groups lists only x25519 while ECDHE-ECDSA (0xC02B) is offered; a strict TLS 1.2 server
+    // whose ECDSA certificate is on P-256/P-384 (RFC 8422 §5.1) will not pick that suite, and advertising
+    // secp256r1 would invite ECDHE groups this client cannot compute — revisit with constant-time P-256 ECDH.
     w.U16(0x000A); // supported_groups = { x25519 }
     w.U16(4);
     w.U16(2);
@@ -1014,14 +1038,7 @@ u32 Tls13BuildClientHelloOpts(const u8 client_random[kClientRandomBytes], const 
     w.U16(2);
     w.U8(1);
     w.U8(0);
-    w.U16(0x000D); // signature_algorithms
-    w.U16(12);
-    w.U16(10);
-    w.U16(kSigRsaPssRsaeSha256);
-    w.U16(kSigEcdsaSecp256r1Sha256);
-    w.U16(kSigSchemeEcdsaSecp384r1Sha384);
-    w.U16(kSigSchemeRsaPkcs1Sha256);
-    w.U16(kSigSchemeRsaPkcs1Sha384);
+    WriteClientSigAlgs(&w);
     w.U16(0x002B); // supported_versions = { 1.3, 1.2 }
     w.U16(5);
     w.U8(4);
@@ -1205,13 +1222,7 @@ u32 Tls13BuildClientHello0Rtt(const u8 client_random[kClientRandomBytes], const 
     w.U16(4);
     w.U16(2);
     w.U16(kGroupX25519);
-    w.U16(0x000D); // signature_algorithms (incl. P-521)
-    w.U16(10);
-    w.U16(8);
-    w.U16(kSigRsaPssRsaeSha256);
-    w.U16(kSigEcdsaSecp256r1Sha256);
-    w.U16(kSigEcdsaSecp384r1Sha384);
-    w.U16(kSigEcdsaSecp521r1Sha512);
+    WriteClientSigAlgs(&w);
     w.U16(0x002B); // supported_versions = { 1.3 }
     w.U16(3);
     w.U8(2);

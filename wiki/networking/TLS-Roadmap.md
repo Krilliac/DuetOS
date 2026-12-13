@@ -279,6 +279,36 @@ Sourced from live `// GAP:` markers — re-derive with
   and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
   are implemented and verified in `tls_rust` (96/96 tests), `fuzz_tls`, and
   `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
+- **Record streaming is independent of TCP segmentation.** TLS 1.2
+  `ConnectionFeed` reports a record split across reads as *incomplete*
+  rather than malformed (only a length over 2^14 + 2048 is fatal,
+  `record_overflow`). `TlsSocketHandshake` reads the TLS 1.2 flights
+  one whole record at a time, so it never reads past the server Finished,
+  and it compacts absorbed first-flight records; the flight is bounded
+  only by `Connection::kHsReasmMax` (16 KiB of handshake bytes). `Recv12`
+  takes records up to 2^14 + 2048 bytes into a heap buffer and parks the
+  plaintext in `conn.hs_reasm` exactly like `Recv13`, so a 16 KiB record
+  drains through any caller buffer size. It skips empty application-data
+  records, and an authenticated `close_notify` returns 0 (EOF) in both
+  versions. TLS 1.3 post-handshake messages (NewSessionTicket, KeyUpdate)
+  are reassembled across handshake records in `TlsSocketState::post_hs`
+  (1 KiB). A fragmented ticket larger than that cannot fit a cache slot,
+  so it is skipped, and any other record type arriving mid-message is
+  fatal (RFC 8446 §5.1). Pinned by `TestTls12SplitFlight`,
+  `TestTls12RecvStream` and `TestTls13FragmentedTicket` in
+  `tests/host/test_tls13.cpp`.
+- **One `signature_algorithms` list.** All three ClientHello builders that
+  offer TLS 1.3 (`Tls13BuildClientHello*`, including the 0-RTT hello) share
+  `kClientSigAlgs` in `tls13.cpp`: RSA-PSS-SHA256, ECDSA
+  P-256/P-384/P-521, and RSA PKCS#1 SHA-256/384.
+- **TLS 1.2 warning alerts other than `close_notify` are fatal**
+  (`tls.cpp` `ConnectionDecryptApp` GAP), and so is a HelloRequest on an
+  established connection.
+- **`supported_groups` = { x25519 } only** (`tls13.cpp` GAP). A strict
+  TLS 1.2 server whose ECDSA certificate sits on P-256/P-384 will not
+  select ECDHE-ECDSA (RFC 8422 §5.1). Advertising secp256r1 would let
+  servers pick an ECDHE group this client cannot compute, because there is
+  no constant-time P-256 ECDH. That is the change to make first.
 
 ## Troubleshooting
 
@@ -286,8 +316,9 @@ Sourced from live `// GAP:` markers — re-derive with
   the client doesn't implement (anything outside the RSA + ECDHE-ECDSA
   AES-128-GCM baseline). Check the server's offered suites.
 - **Chain verification fails on a site other browsers accept** — most
-  often an unsupported signature algorithm above (RSA-PSS, P-521,
-  Ed25519) or a chain deeper than 2. These fail closed by design.
+  often a certificate outside the supported set in Known Limits (a P-521
+  SPKI in the chain, SHA-1, Ed448), a chain deeper than `kMaxChainDepth`,
+  or an unimplemented critical extension. These fail closed by design.
 - **HTTPS "connects" but trusts anything** — the caller never installed a
   verifier (`tls_socket.cpp:174`). Call `TlsSocketSetVerifier`.
 

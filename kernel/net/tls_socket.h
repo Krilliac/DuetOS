@@ -173,6 +173,18 @@ struct TlsSocketState
     /// `ConnectionIsEstablished(&s.conn)` checks keep working, but the
     /// TLS 1.2 key fields of `conn` are wiped and unused.
     Tls13Session t13;
+    /// TLS 1.3 post-handshake message reassembly (RFC 8446 §5.1: a handshake
+    /// message may span several handshake records). `post_hs` holds the
+    /// buffered prefix (4-byte header + partial body) of one message that did
+    /// not end inside its record; `post_hs_len` is its length. A fragmented
+    /// NewSessionTicket larger than the buffer is never cacheable
+    /// (kTls13MaxTicketBytes), so it is discarded: `post_hs_skip` counts the
+    /// bytes of it still to drop. Both are zero whenever no message is open.
+    /// Owned by the thread driving TlsSocketRecv; reset on handshake and close.
+    static constexpr u32 kPostHsReasmMax = 1024;
+    u8 post_hs[kPostHsReasmMax];
+    u32 post_hs_len;
+    u32 post_hs_skip;
 };
 
 /// Run the full handshake over `transport` to completion. The ClientHello

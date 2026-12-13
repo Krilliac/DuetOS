@@ -381,7 +381,8 @@ bool Tls13StripInnerPlaintext(const u8* pt, u32 len, u8* out_content_type, u32* 
 /// negotiate PFS ECDHE (or RSA fallback), with supported_versions {1.3, 1.2},
 /// supported_groups {x25519}, ec_point_formats {uncompressed}, key_share
 /// {x25519}, signature_algorithms {rsa_pss_rsae_sha256, ecdsa_secp256r1_sha256,
-/// ecdsa_secp384r1_sha384, rsa_pkcs1_sha256, rsa_pkcs1_sha384}, and SNI when
+/// ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512, rsa_pkcs1_sha256,
+/// rsa_pkcs1_sha384} (the same list every builder here offers), and SNI when
 /// `hostname` is non-empty. `session_id_len` is 0 or 32 (32 = middlebox-compat
 /// mode). Returns the message length, or 0 on a bad argument / insufficient `cap`.
 u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,

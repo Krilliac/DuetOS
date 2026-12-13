@@ -67,6 +67,12 @@ inline constexpr u8 kContentAlert = 21;
 inline constexpr u8 kContentHandshake = 22;
 inline constexpr u8 kContentApplicationData = 23;
 
+// RFC 5246 §6.2.3: a TLSCiphertext fragment MUST NOT exceed 2^14 + 2048
+// bytes; a larger length field is a fatal record_overflow. kTls12RecordMax is
+// the largest legal TLS 1.2 wire record (header + fragment).
+inline constexpr u32 kTls12MaxCiphertext = 16384 + 2048;
+inline constexpr u32 kTls12RecordMax = 5 + kTls12MaxCiphertext;
+
 inline constexpr u8 kHandshakeClientHello = 1;
 inline constexpr u8 kHandshakeServerHello = 2;
 inline constexpr u8 kHandshakeCertificate = 11;
@@ -508,10 +514,18 @@ void ConnectionWipeSecrets(Connection* c);
 /// bytes written to `out`. On state == Failed, writes nothing
 /// and sets `c->err`.
 ///
-/// `server_bytes` MUST cover at least one complete record /
-/// flight worth of data (the caller buffers socket reads until a
-/// boundary). v0 simplification — real-world TLS libraries
-/// stream-decode incrementally; layering that on is a follow-on.
+/// Re-feed contract: within one server flight the caller passes the
+/// whole accumulated buffer each call, growing it as bytes arrive;
+/// it may end anywhere, including mid-header or mid-payload. An
+/// incomplete trailing record is not an error — it is left
+/// unconsumed until a later call supplies the rest. Within the
+/// first flight `c->server_flight_consumed` is the count of leading
+/// bytes already absorbed, so a caller may drop them (and zero the
+/// field) to keep its buffer one record long. A record whose length
+/// field exceeds kTls12MaxCiphertext fails the connection
+/// (record_overflow). Bytes after the server Finished record are not
+/// consumed; a caller that reads whole records (TlsSocketHandshake)
+/// never over-reads past it.
 u32 ConnectionFeed(Connection* c, const u8* server_bytes, u32 len, u8* out, u32 cap, RandomByteFn random_nonzero_byte);
 
 /// Encrypt an application-data payload into a wire-format TLS
@@ -521,11 +535,20 @@ u32 ConnectionFeed(Connection* c, const u8* server_bytes, u32 len, u8* out, u32 
 /// Returns the on-wire length, or 0 on capacity / state error.
 u32 ConnectionEncryptApp(Connection* c, const u8* pt, u32 pt_len, u8* dst, u32 cap);
 
-/// Decrypt one inbound application-data record. Validates the
-/// content type, decrypts under server_write_key + server_iv_salt
-/// + server_seq, then advances server_seq. Returns true on
-/// success; writes the plaintext to `pt_out` + `*pt_len_out`.
-bool ConnectionDecryptApp(Connection* c, const u8* record_bytes, u32 record_len, u8* pt_out, u32 cap, u32* pt_len_out);
+/// Decrypt one inbound protected record under server_write_key +
+/// server_iv_salt + server_seq, then advance server_seq. Returns true
+/// with the plaintext in `pt_out` / `*pt_len_out` for application
+/// data (a zero-length record is legal and yields 0 bytes).
+///
+/// When `peer_closed_out` is non-null, an authenticated close_notify
+/// alert (RFC 5246 §7.2.1) is an orderly end of stream: returns true
+/// with `*pt_len_out = 0`, `*peer_closed_out = true`, and the
+/// connection retired (state Failed, err "peer sent close_notify",
+/// secrets wiped). Every other content type — any other alert, a
+/// HelloRequest, or close_notify when `peer_closed_out` is null — and
+/// any AEAD failure is fatal: returns false with the state Failed.
+bool ConnectionDecryptApp(Connection* c, const u8* record_bytes, u32 record_len, u8* pt_out, u32 cap, u32* pt_len_out,
+                          bool* peer_closed_out = nullptr);
 
 /// True iff the handshake has completed.
 inline bool ConnectionIsEstablished(const Connection* c)
