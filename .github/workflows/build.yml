@@ -264,6 +264,31 @@ jobs:
           python3 tools/test/test-thread-group-contract.py
           python3 tools/test/test-watchdog-nonblocking-contract.py
           python3 tools/test/test-boot-exec-mount-wait-contract.py
+          python3 tools/test/test-auth-channel-binding-contract.py
+          python3 tools/test/test-bootslot-early-charge-contract.py
+          python3 tools/test/test-bootslot-grubenv-contract.py
+          python3 tools/test/test-hid-report-limits-contract.py
+          python3 tools/test/test-iommu-vtd-init-contract.py
+          python3 tools/test/test-irq-vector-free-contract.py
+          python3 tools/test/test-linux-mq-keyring-isolation-contract.py
+          python3 tools/test/test-linux-sched-sync-security-contract.py
+          python3 tools/test/test-net-tcp-irqsave-contract.py
+          python3 tools/test/test-ntdll-user32-abi-contract.py
+          python3 tools/test/test-positional-file-io-contract.py
+          python3 tools/test/test-priv-origin-policy-contract.py
+          python3 tools/test/test-purple-debug-hardening-contract.py
+          python3 tools/test/test-seal-boot-contract.py
+          python3 tools/test/test-service-dormant-readiness-contract.py
+          python3 tools/test/test-shell-dispatch-commandset-contract.py
+          python3 tools/test/test-socket-ownership-dns-receipt-contract.py
+          python3 tools/test/test-subsys-irqsave-contract.py
+          python3 tools/test/test-subsystem-isolation-pipe-contract.py
+          python3 tools/test/test-sysvol-unavailable-contract.py
+          python3 tools/test/test-usb-profiles-contract.py
+          python3 tools/test/test-virtio-blk-flush-contract.py
+          python3 tools/test/test-w2j-duetfs-offset-width-contract.py
+          python3 tools/test/test-win32-file-access-contract.py
+          python3 tools/test/test-win32-window-ownership-contract.py
           python3 tools/test/test-check-syscall-arg-contracts.py
           python3 tools/test/test-check-spinlock-log-order.py
       - name: Configure

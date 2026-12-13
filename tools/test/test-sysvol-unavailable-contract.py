@@ -121,7 +121,10 @@ class SysvolUnavailableContract(unittest.TestCase):
             self.assertNotIn("}", devices[scope:at], probe)
         for task in ("void PeexecDeferredTask(void*)", "void ElfexecDeferredTask(void*)"):
             fn = body(BRINGUP, task)
-            self.assertIn("duetos::fs::SystemVolumeStorageProbeAll();", fn)
+            # The probe-all pass lives in the shared WaitForBootExecMounts helper.
+            self.assertIn("WaitForBootExecMounts(", fn)
+            helper = body(BRINGUP, "const duetos::fs::fat32::Volume* WaitForBootExecMounts(const char* tag)")
+            self.assertIn("duetos::fs::SystemVolumeStorageProbeAll();", helper)
             # Their per-device Fat32Probe retry loops hold the mutex too.
             probe = fn.index("(void)fat::Fat32Probe(h, nullptr);")
             scope = fn.rfind("duetos::fs::SystemVolumeStoragePassScope storage_pass;", 0, probe)
