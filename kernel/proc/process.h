@@ -1175,7 +1175,8 @@ struct Process
     struct Win32RegistryHandle
     {
         bool in_use;
-        u8 _pad[7];
+        u8 _pad[3];
+        u32 generation;      // key-slot generation at open; a mismatch means the key was deleted
         const void* reg_key; // borrowed RegKey* — opaque to process.h
     };
     static constexpr u64 kWin32RegistryCap = 8;

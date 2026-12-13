@@ -2,7 +2,8 @@
  * DuetOS — kernel-side Win32 registry: implementation.
  *
  * See registry.h for the public contract + the v0 scope statement
- * (read-only, well-known keys only). The static tree mirrors the
+ * (static well-known keys, app-created keys, a mutable value sidecar,
+ * REGISTRY.HIV persistence). The static tree mirrors the
  * one in userland/libs/advapi32/advapi32.c on purpose — until the
  * advapi32 build can include kernel headers, sharing one C source
  * isn't possible without disturbing the freestanding userland
@@ -189,6 +190,13 @@ constexpr i64 kNtStatusInvalidParameter = static_cast<i64>(static_cast<u32>(0xC0
 constexpr i64 kNtStatusBufferTooSmall = static_cast<i64>(static_cast<u32>(0xC0000023));
 constexpr i64 kNtStatusInsufficientResources = static_cast<i64>(static_cast<u32>(0xC000009A));
 constexpr i64 kNtStatusCancelled = static_cast<i64>(static_cast<u32>(0xC0000120));
+constexpr i64 kNtStatusAccessDenied = static_cast<i64>(static_cast<u32>(0xC0000022));
+// NtDeleteKey on a key that still has subkeys (advapi32: ERROR_ACCESS_DENIED).
+constexpr i64 kNtStatusCannotDelete = static_cast<i64>(static_cast<u32>(0xC0000121));
+// A handle whose key was deleted after it was opened (ERROR_KEY_DELETED).
+constexpr i64 kNtStatusKeyDeleted = static_cast<i64>(static_cast<u32>(0xC000017C));
+// NtFlushKey could not write the hive (ERROR_REGISTRY_IO_FAILED).
+constexpr i64 kNtStatusRegistryIoFailed = static_cast<i64>(static_cast<u32>(0xC000014D));
 
 // Sidecar mutable-value pool. The static tree is constexpr;
 // NtSetValueKey / NtDeleteValueKey land their writes into the
@@ -242,10 +250,15 @@ struct SidecarValue
     u8 data[kSidecarDataMax];
 };
 
+// One app-created key. `generation` is bumped every time the slot is
+// freed, and every registry handle records the generation it was opened
+// at: a handle that outlives its key's deletion then fails with
+// STATUS_KEY_DELETED instead of aliasing whatever key reuses the slot.
 struct DynRegKey
 {
     bool in_use;
     u8 _pad[3];
+    u32 generation;
     char path_buf[kDynPathMax];
     RegKey key;
 };
@@ -577,12 +590,63 @@ const RegKey* LookupDynKeyLocked(u64 root, const char* path)
     return nullptr;
 }
 
-const RegKey* LookupKey(u64 root, const char* path)
+bool IsStaticKey(const RegKey* key)
+{
+    return key >= &kRegKeys[0] && key < &kRegKeys[kRegKeyCount];
+}
+
+// Index of the dynamic slot whose `key` member is `key`, or kDynKeyCap.
+// Caller holds g_sidecar_lock.
+u32 DynSlotIndexLocked(const RegKey* key)
+{
+    for (u32 i = 0; i < kDynKeyCap; ++i)
+    {
+        if (&g_dyn_keys[i].key == key)
+            return i;
+    }
+    return kDynKeyCap;
+}
+
+// Generation a new handle on `key` records: 0 for a static key (static
+// keys are never deleted), the dynamic slot's current generation
+// otherwise. Caller holds g_sidecar_lock.
+u32 KeyGenerationLocked(const RegKey* key)
+{
+    if (key == nullptr || IsStaticKey(key))
+        return 0;
+    const u32 slot = DynSlotIndexLocked(key);
+    return slot < kDynKeyCap ? g_dyn_keys[slot].generation : 0;
+}
+
+// True iff a handle opened on `key` at generation `gen` still names that
+// key: always for a static key; for a dynamic key only while the slot is
+// in use at the same generation. Caller holds g_sidecar_lock.
+bool KeyHandleLiveLocked(const RegKey* key, u32 gen)
+{
+    if (key == nullptr)
+        return false;
+    if (IsStaticKey(key))
+        return true;
+    const u32 slot = DynSlotIndexLocked(key);
+    return slot < kDynKeyCap && g_dyn_keys[slot].in_use && g_dyn_keys[slot].generation == gen;
+}
+
+// Look up (root, path) among static then dynamic keys. `gen_out`, when
+// non-null, receives the generation a handle on the result must record,
+// sampled under the same lock hold as the lookup.
+const RegKey* LookupKey(u64 root, const char* path, u32* gen_out = nullptr)
 {
     if (const RegKey* sk = LookupStaticKey(root, path); sk != nullptr)
+    {
+        if (gen_out != nullptr)
+            *gen_out = 0;
         return sk;
+    }
     sync::SpinLockGuard guard(g_sidecar_lock);
-    return LookupDynKeyLocked(root, path);
+    const RegKey* dk = LookupDynKeyLocked(root, path);
+    if (gen_out != nullptr)
+        *gen_out = KeyGenerationLocked(dk);
+    return dk;
 }
 
 u64 NormalizePredefinedRoot(u64 parent)
@@ -598,72 +662,82 @@ bool IsPredefinedRoot(u64 root)
            root == kHkeyCurrentConfig;
 }
 
+// Claim a free dynamic slot for (root, path[0..len)). Caller has checked
+// that a slot is free and len < kDynPathMax; holds g_sidecar_lock.
+const RegKey* ClaimDynSlotLocked(u64 root, const char* path, u32 len)
+{
+    for (u32 s = 0; s < kDynKeyCap; ++s)
+    {
+        if (g_dyn_keys[s].in_use)
+            continue;
+        for (u32 j = 0; j < len; ++j)
+            g_dyn_keys[s].path_buf[j] = path[j];
+        g_dyn_keys[s].path_buf[len] = '\0';
+        g_dyn_keys[s].in_use = true;
+        g_dyn_keys[s].key.root = root;
+        g_dyn_keys[s].key.path = g_dyn_keys[s].path_buf;
+        g_dyn_keys[s].key.values = nullptr;
+        g_dyn_keys[s].key.value_count = 0;
+        return &g_dyn_keys[s].key;
+    }
+    return nullptr;
+}
+
+// True iff the first `len` chars of `path` name an existing key.
+// Caller holds g_sidecar_lock.
+bool PrefixKeyExistsLocked(u64 root, const char* path, u32 len)
+{
+    char prefix[kDynPathMax];
+    for (u32 j = 0; j < len; ++j)
+        prefix[j] = path[j];
+    prefix[len] = '\0';
+    return LookupStaticKey(root, prefix) != nullptr || LookupDynKeyLocked(root, prefix) != nullptr;
+}
+
+// Find or create (root, path), creating missing intermediate parents so
+// EnumerateKey walks cleanly. All-or-nothing: the path length and the
+// number of free slots are checked before any slot is claimed, so a full
+// pool or an oversized path never leaves orphan parent keys behind.
 const RegKey* CreateDynKeyLocked(u64 root, const char* path, bool* created_new)
 {
+    if (created_new)
+        *created_new = false;
     if (const RegKey* sk = LookupStaticKey(root, path); sk != nullptr)
-    {
-        if (created_new)
-            *created_new = false;
         return sk;
-    }
     if (const RegKey* dk = LookupDynKeyLocked(root, path); dk != nullptr)
-    {
-        if (created_new)
-            *created_new = false;
         return dk;
-    }
-    // Auto-create missing intermediate parent components so EnumerateKey walks cleanly.
-    for (u32 i = 0; path[i] != '\0'; ++i)
+    u32 len = 0;
+    while (path[len] != '\0')
     {
-        if (path[i] == '\\' && i > 0 && i < kDynPathMax)
-        {
-            char prefix[kDynPathMax];
-            for (u32 j = 0; j < i; ++j)
-                prefix[j] = path[j];
-            prefix[i] = '\0';
-            if (LookupStaticKey(root, prefix) == nullptr && LookupDynKeyLocked(root, prefix) == nullptr)
-            {
-                for (u32 s = 0; s < kDynKeyCap; ++s)
-                {
-                    if (!g_dyn_keys[s].in_use)
-                    {
-                        g_dyn_keys[s].in_use = true;
-                        for (u32 j = 0; j <= i; ++j)
-                            g_dyn_keys[s].path_buf[j] = prefix[j];
-                        g_dyn_keys[s].key.root = root;
-                        g_dyn_keys[s].key.path = g_dyn_keys[s].path_buf;
-                        g_dyn_keys[s].key.values = nullptr;
-                        g_dyn_keys[s].key.value_count = 0;
-                        break;
-                    }
-                }
-            }
-        }
+        if (len + 1 >= kDynPathMax)
+            return nullptr; // path exceeds kDynPathMax
+        ++len;
     }
+    if (len == 0)
+        return nullptr;
+    u32 needed = 1;
+    for (u32 i = 1; i < len; ++i)
+    {
+        if (path[i] == '\\' && !PrefixKeyExistsLocked(root, path, i))
+            ++needed;
+    }
+    u32 free_slots = 0;
     for (u32 s = 0; s < kDynKeyCap; ++s)
     {
         if (!g_dyn_keys[s].in_use)
-        {
-            u32 n = 0;
-            while (path[n] != '\0' && n + 1 < kDynPathMax)
-            {
-                g_dyn_keys[s].path_buf[n] = path[n];
-                ++n;
-            }
-            if (path[n] != '\0')
-                return nullptr; // path exceeds kDynPathMax
-            g_dyn_keys[s].path_buf[n] = '\0';
-            g_dyn_keys[s].in_use = true;
-            g_dyn_keys[s].key.root = root;
-            g_dyn_keys[s].key.path = g_dyn_keys[s].path_buf;
-            g_dyn_keys[s].key.values = nullptr;
-            g_dyn_keys[s].key.value_count = 0;
-            if (created_new)
-                *created_new = true;
-            return &g_dyn_keys[s].key;
-        }
+            ++free_slots;
     }
-    return nullptr;
+    if (free_slots < needed)
+        return nullptr;
+    for (u32 i = 1; i < len; ++i)
+    {
+        if (path[i] == '\\' && !PrefixKeyExistsLocked(root, path, i))
+            (void)ClaimDynSlotLocked(root, path, i);
+    }
+    const RegKey* key = ClaimDynSlotLocked(root, path, len);
+    if (created_new)
+        *created_new = key != nullptr;
+    return key;
 }
 
 // Copy a NUL-terminated ASCII string out of user space into a
@@ -694,7 +768,9 @@ bool CopyUserAsciiPath(u64 user_va, char* out, u64 cap)
     return false; // ran out of buffer before NUL
 }
 
-i64 OpAllocateSlot(core::Process* proc, const RegKey* key)
+// `gen` is the key's generation sampled under the lookup's
+// g_sidecar_lock hold (KeyGenerationLocked).
+i64 OpAllocateSlot(core::Process* proc, const RegKey* key, u32 gen)
 {
     bool full = false;
     {
@@ -704,6 +780,7 @@ i64 OpAllocateSlot(core::Process* proc, const RegKey* key)
             if (!proc->win32_reg_handles[i].in_use)
             {
                 proc->win32_reg_handles[i].in_use = true;
+                proc->win32_reg_handles[i].generation = gen;
                 proc->win32_reg_handles[i].reg_key = key;
                 return static_cast<i64>(core::Process::kWin32RegistryBase + i);
             }
@@ -729,24 +806,54 @@ void ReleaseAllocatedSlot(core::Process* proc, i64 handle, const RegKey* key)
     if (proc->win32_reg_handles[idx].in_use && proc->win32_reg_handles[idx].reg_key == key)
     {
         proc->win32_reg_handles[idx].in_use = false;
+        proc->win32_reg_handles[idx].generation = 0;
         proc->win32_reg_handles[idx].reg_key = nullptr;
     }
 }
 
-const RegKey* SlotForHandle(core::Process* proc, u64 handle)
+// Resolve a registry handle to its key. Returns nullptr with
+// `*fail_status` = STATUS_INVALID_HANDLE for a handle that is not open,
+// or STATUS_KEY_DELETED when the key was deleted after the open (the
+// slot may since hold another key). `gen_out` receives the handle's
+// generation so a mutator can re-check liveness with
+// KeyHandleLiveLocked under the g_sidecar_lock hold that applies its
+// change. RegHandleLock and g_sidecar_lock are taken one after the
+// other, never nested.
+const RegKey* SlotForHandle(core::Process* proc, u64 handle, i64* fail_status = nullptr, u32* gen_out = nullptr)
 {
+    if (fail_status != nullptr)
+        *fail_status = kNtStatusInvalidHandle;
     if (handle < core::Process::kWin32RegistryBase ||
         handle >= core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
     {
         return nullptr;
     }
     const u64 idx = handle - core::Process::kWin32RegistryBase;
-    sync::SpinLockGuard guard(RegHandleLock(proc));
-    if (!proc->win32_reg_handles[idx].in_use)
+    const RegKey* key = nullptr;
+    u32 gen = 0;
     {
+        sync::SpinLockGuard guard(RegHandleLock(proc));
+        if (!proc->win32_reg_handles[idx].in_use)
+        {
+            return nullptr;
+        }
+        key = static_cast<const RegKey*>(proc->win32_reg_handles[idx].reg_key);
+        gen = proc->win32_reg_handles[idx].generation;
+    }
+    bool live = false;
+    {
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        live = KeyHandleLiveLocked(key, gen);
+    }
+    if (!live)
+    {
+        if (fail_status != nullptr)
+            *fail_status = kNtStatusKeyDeleted;
         return nullptr;
     }
-    return static_cast<const RegKey*>(proc->win32_reg_handles[idx].reg_key);
+    if (gen_out != nullptr)
+        *gen_out = gen;
+    return key;
 }
 
 // ---- Sidecar helpers ----
@@ -885,12 +992,17 @@ i64 DoOpen(arch::TrapFrame* frame)
         // path by concatenating the parent's static path with the
         // caller's subkey, and lookup against the parent's root
         // sentinel.
-        const RegKey* parent_key = SlotForHandle(proc, parent);
+        i64 slot_status = kNtStatusInvalidHandle;
+        const RegKey* parent_key = SlotForHandle(proc, parent, &slot_status);
         if (parent_key == nullptr)
-            return kNtStatusInvalidHandle;
-        if (!ConcatRegPath(parent_key->path, path_buf, concat_buf, sizeof(concat_buf)))
+            return slot_status;
+        // Copy the parent's path under the key lock: a concurrent delete
+        // rewrites a dynamic slot's path buffer.
+        char parent_snapshot[kDynPathMax];
+        if (!SnapshotKeyRootPath(parent_key, &root_sentinel, parent_snapshot, sizeof(parent_snapshot)))
+            return kNtStatusKeyDeleted;
+        if (!ConcatRegPath(parent_snapshot, path_buf, concat_buf, sizeof(concat_buf)))
             return kNtStatusObjectNameNotFound;
-        root_sentinel = parent_key->root;
         parent_path = concat_buf;
     }
     else
@@ -899,13 +1011,14 @@ i64 DoOpen(arch::TrapFrame* frame)
     }
 
     const char* lookup_path = (parent_path[0] != '\0') ? parent_path : path_buf;
-    const RegKey* key = LookupKey(root_sentinel, lookup_path);
+    u32 key_gen = 0;
+    const RegKey* key = LookupKey(root_sentinel, lookup_path, &key_gen);
     if (key == nullptr)
     {
         return kNtStatusObjectNameNotFound;
     }
 
-    const i64 handle = OpAllocateSlot(proc, key);
+    const i64 handle = OpAllocateSlot(proc, key, key_gen);
     if (handle < 0)
     {
         return kNtStatusInvalidParameter; // table full — closest STATUS_*
@@ -955,10 +1068,11 @@ i64 DoQueryValue(arch::TrapFrame* frame)
     const u64 buf_cap = frame->r8;
     const u64 out_va = frame->r9;
 
-    const RegKey* key = SlotForHandle(proc, handle);
+    i64 slot_status = kNtStatusInvalidHandle;
+    const RegKey* key = SlotForHandle(proc, handle, &slot_status);
     if (key == nullptr)
     {
-        return kNtStatusInvalidHandle;
+        return slot_status;
     }
 
     char name_buf[64];
@@ -1079,9 +1193,11 @@ i64 DoSetValue(arch::TrapFrame* frame)
     const u64 size = frame->r8;
     const u32 type = static_cast<u32>(frame->r9);
 
-    const RegKey* key = SlotForHandle(proc, handle);
+    i64 slot_status = kNtStatusInvalidHandle;
+    u32 key_gen = 0;
+    const RegKey* key = SlotForHandle(proc, handle, &slot_status, &key_gen);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     if (size > kSidecarDataMax)
         return kNtStatusInsufficientResources;
 
@@ -1106,6 +1222,13 @@ i64 DoSetValue(arch::TrapFrame* frame)
     bool have_event_key = false;
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
+        // Re-check under the lock that applies the write: a delete since
+        // SlotForHandle must not leave a value attached to a freed slot.
+        if (!KeyHandleLiveLocked(key, key_gen))
+        {
+            ZeroRegBytes(staged, sizeof(staged));
+            return kNtStatusKeyDeleted;
+        }
         SidecarValue* sv = SidecarFind(key, name_buf);
         if (sv == nullptr)
         {
@@ -1132,7 +1255,7 @@ i64 DoSetValue(arch::TrapFrame* frame)
     }
     ZeroRegBytes(staged, sizeof(staged));
     TouchKeyLastWrite(key);
-    RegistryHiveSave();
+    (void)RegistryHiveSave();
     if (have_event_key)
         NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
     return kNtStatusSuccess;
@@ -1153,9 +1276,11 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     }
     const u64 handle = frame->rsi;
     const u64 name_va = frame->rdx;
-    const RegKey* key = SlotForHandle(proc, handle);
+    i64 slot_status = kNtStatusInvalidHandle;
+    u32 key_gen = 0;
+    const RegKey* key = SlotForHandle(proc, handle, &slot_status, &key_gen);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     char name_buf[kSidecarNameMax];
     if (!CopyUserAsciiPath(name_va, name_buf, sizeof(name_buf)))
         return kNtStatusInvalidParameter;
@@ -1176,6 +1301,8 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     bool have_event_key = false;
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
+        if (!KeyHandleLiveLocked(key, key_gen))
+            return kNtStatusKeyDeleted;
         SidecarValue* sv = SidecarFind(key, name_buf);
         if (sv != nullptr)
         {
@@ -1221,7 +1348,7 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     if (mutated)
     {
         TouchKeyLastWrite(key);
-        RegistryHiveSave();
+        (void)RegistryHiveSave();
         if (have_event_key)
             NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
         return kNtStatusSuccess;
@@ -1229,23 +1356,47 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     return kNtStatusObjectNameNotFound;
 }
 
+// NtFlushKey / RegFlushKey: rsi = open registry handle or predefined
+// HKEY. Every mutation already saves the hive, so a flush re-runs the
+// (throttled) save and reports whether the disk copy now matches the live
+// registry; a save that failed earlier is retried here.
 i64 DoFlushKey(arch::TrapFrame* frame)
 {
-    // No on-disk hive; flush is a no-op success. The sideca
-    // already lives in kernel-resident RAM; "flush" has nothing
-    // to do until a real persistence tier lands.
-    (void)frame;
-    return kNtStatusSuccess;
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+        return kNtStatusInvalidParameter;
+    const u64 key_arg = NormalizePredefinedRoot(frame->rsi);
+    if (!IsPredefinedRoot(key_arg))
+    {
+        i64 slot_status = kNtStatusInvalidHandle;
+        if (SlotForHandle(proc, key_arg, &slot_status) == nullptr)
+            return slot_status;
+    }
+    switch (RegistryHiveSave())
+    {
+    case HiveSaveResult::Saved:
+    case HiveSaveResult::Unchanged:
+        return kNtStatusSuccess;
+    case HiveSaveResult::NoVolume:
+        // GAP: no FAT32 root volume, so the registry is boot-volatile and
+        // there is nothing to flush to — revisit when DuetFS hosts the hive.
+        return kNtStatusSuccess;
+    case HiveSaveResult::Blocked:
+    case HiveSaveResult::Failed:
+        break;
+    }
+    return kNtStatusRegistryIoFailed;
 }
 
-// True iff `key` has a sidecar tombstone for `name`. Caller holds `g_sidecar_lock`.
-bool StaticValueIsTombstonedLocked(const RegKey* key, const char* name)
+// True iff a sidecar entry for (`key`, `name`) shadows the static value
+// of that name: a tombstone hides it, and a live override replaces it
+// (the override is reported from the sidecar walk, so the static row must
+// not be reported as well). Caller holds `g_sidecar_lock`.
+bool StaticValueShadowedLocked(const RegKey* key, const char* name)
 {
     for (u32 i = 0; i < kSidecarValueCap; ++i)
     {
         if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
-            continue;
-        if (!g_sidecar[i].tombstone)
             continue;
         if (PathEqualCi(g_sidecar[i].name, name))
             return true;
@@ -1255,8 +1406,9 @@ bool StaticValueIsTombstonedLocked(const RegKey* key, const char* name)
 
 // Walk the values of an opened key and return the one at
 // `index`. Static values come first (skipping any whose name
-// has been tombstoned), then live sidecar entries with matching
-// RegKey (skipping tombstones themselves). Out shape (32-byte
+// has a sidecar tombstone or override), then live sidecar entries
+// with matching RegKey (skipping tombstones themselves), so an
+// overridden static value is listed once, with its override's data. Out shape (32-byte
 // header + name body):
 //   [0..4)   index (u32)
 //   [4..8)   type  (u32, REG_*)
@@ -1273,9 +1425,10 @@ i64 DoEnumerateValue(arch::TrapFrame* frame)
     const u32 index = static_cast<u32>(frame->rdx);
     const u64 buf_va = frame->r10;
     const u64 buf_cap = frame->r8;
-    const RegKey* key = SlotForHandle(proc, handle);
+    i64 slot_status = kNtStatusInvalidHandle;
+    const RegKey* key = SlotForHandle(proc, handle, &slot_status);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     if (buf_va == 0 || buf_cap < 32)
         return kNtStatusInvalidParameter;
 
@@ -1292,7 +1445,7 @@ i64 DoEnumerateValue(arch::TrapFrame* frame)
         for (u32 i = 0; i < key->value_count; ++i)
         {
             const RegValue& v = key->values[i];
-            if (StaticValueIsTombstonedLocked(key, v.name))
+            if (StaticValueShadowedLocked(key, v.name))
                 continue;
             if (visible == index)
             {
@@ -1401,9 +1554,10 @@ i64 DoQueryKeyInfoEx(arch::TrapFrame* frame)
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
         return kNtStatusInvalidParameter;
-    const RegKey* key = SlotForHandle(proc, frame->rsi);
+    i64 slot_status = kNtStatusInvalidHandle;
+    const RegKey* key = SlotForHandle(proc, frame->rsi, &slot_status);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     const u64 buf_va = frame->rdx;
     if (buf_va == 0 || frame->r10 < kQueryKeyExBytes)
         return kNtStatusInvalidParameter;
@@ -1467,9 +1621,11 @@ i64 DoSetKeyClass(arch::TrapFrame* frame)
         core::RecordSandboxDenial(core::kCapFsWrite);
         return static_cast<i64>(static_cast<u32>(0xC0000022));
     }
-    const RegKey* key = SlotForHandle(proc, frame->rsi);
+    i64 slot_status = kNtStatusInvalidHandle;
+    u32 key_gen = 0;
+    const RegKey* key = SlotForHandle(proc, frame->rsi, &slot_status, &key_gen);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     char cls[kRegClassMax] = {};
     if (frame->rdx == 0 ||
         !duetos::mm::CopyUserCString(cls, sizeof(cls), reinterpret_cast<const void*>(frame->rdx)).ok())
@@ -1478,6 +1634,8 @@ i64 DoSetKeyClass(arch::TrapFrame* frame)
     while (len < kRegClassMax && cls[len] != '\0')
         ++len;
     sync::SpinLockGuard guard(g_sidecar_lock);
+    if (!KeyHandleLiveLocked(key, key_gen))
+        return kNtStatusKeyDeleted;
     const u32 idx = KeyMetaIndexLocked(key);
     if (idx < kRegKeyCount || idx >= kKeyMetaCount)
         return static_cast<i64>(static_cast<u32>(0xC0000022)); // static key: no class storage
@@ -1599,7 +1757,7 @@ void MaxValueLensLocked(const RegKey* key, u32* max_name_chars, u32* max_data_by
     u32 best_data = 0;
     for (u32 i = 0; i < key->value_count; ++i)
     {
-        if (StaticValueIsTombstonedLocked(key, key->values[i].name))
+        if (StaticValueShadowedLocked(key, key->values[i].name))
             continue;
         const u32 nl = StrLenAscii(key->values[i].name);
         if (nl > best_name)
@@ -1650,14 +1808,15 @@ i64 DoQueryKey(arch::TrapFrame* frame)
     const u64 handle = frame->rsi;
     const u64 buf_va = frame->rdx;
     const u64 buf_cap = frame->r10;
-    const RegKey* key = SlotForHandle(proc, handle);
+    i64 slot_status = kNtStatusInvalidHandle;
+    const RegKey* key = SlotForHandle(proc, handle, &slot_status);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     if (buf_va == 0 || buf_cap < 16)
         return kNtStatusInvalidParameter;
     // Snapshot visible counts + max lengths under one lock hold.
     u32 sidecar_count = 0;
-    u32 tombstone_count = 0;
+    u32 visible_static = 0;
     u32 max_value_name_chars = 0;
     u32 max_value_data_bytes = 0;
     u32 subkey_count = 0;
@@ -1666,19 +1825,21 @@ i64 DoQueryKey(arch::TrapFrame* frame)
         sync::SpinLockGuard guard(g_sidecar_lock);
         subkey_count = CountSubkeysLocked(key);
         max_subkey_chars = MaxSubkeyNameCharsLocked(key);
+        // Same visibility rule as DoEnumerateValue: a static value counts
+        // unless a sidecar entry shadows it; every non-tombstone sidecar
+        // entry counts once.
+        for (u32 i = 0; i < key->value_count; ++i)
+        {
+            if (!StaticValueShadowedLocked(key, key->values[i].name))
+                ++visible_static;
+        }
         for (u32 i = 0; i < kSidecarValueCap; ++i)
         {
-            if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
-                continue;
-            if (g_sidecar[i].tombstone)
-                ++tombstone_count;
-            else
+            if (g_sidecar[i].in_use && g_sidecar[i].key == key && !g_sidecar[i].tombstone)
                 ++sidecar_count;
         }
         MaxValueLensLocked(key, &max_value_name_chars, &max_value_data_bytes);
     }
-
-    const u32 visible_static = (key->value_count >= tombstone_count) ? (key->value_count - tombstone_count) : 0;
 
     u64 packed[5];
     packed[0] = static_cast<u64>(subkey_count);
@@ -1718,9 +1879,10 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
     const u32 index = static_cast<u32>(frame->rdx);
     const u64 buf_va = frame->r10;
     const u64 buf_cap = frame->r8;
-    const RegKey* key = SlotForHandle(proc, handle);
+    i64 slot_status = kNtStatusInvalidHandle;
+    const RegKey* key = SlotForHandle(proc, handle, &slot_status);
     if (key == nullptr)
-        return kNtStatusInvalidHandle;
+        return slot_status;
     if (buf_va == 0 || buf_cap < 32)
         return kNtStatusInvalidParameter;
 
@@ -1843,6 +2005,8 @@ i64 DoCreateKey(arch::TrapFrame* frame)
     u64 root_sentinel = 0;
     char full_buf[256];
     const char* full_path = path_buf;
+    const RegKey* parent_key = nullptr;
+    u32 parent_gen = 0;
     if (IsPredefinedRoot(parent))
     {
         root_sentinel = parent;
@@ -1853,12 +2017,15 @@ i64 DoCreateKey(arch::TrapFrame* frame)
     else if (parent >= core::Process::kWin32RegistryBase &&
              parent < core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
     {
-        const RegKey* parent_key = SlotForHandle(proc, parent);
+        i64 slot_status = kNtStatusInvalidHandle;
+        parent_key = SlotForHandle(proc, parent, &slot_status, &parent_gen);
         if (parent_key == nullptr)
-            return kNtStatusInvalidHandle;
-        if (!ConcatRegPath(parent_key->path, path_buf, full_buf, sizeof(full_buf)))
+            return slot_status;
+        char parent_snapshot[kDynPathMax];
+        if (!SnapshotKeyRootPath(parent_key, &root_sentinel, parent_snapshot, sizeof(parent_snapshot)))
+            return kNtStatusKeyDeleted;
+        if (!ConcatRegPath(parent_snapshot, path_buf, full_buf, sizeof(full_buf)))
             return kNtStatusInvalidParameter;
-        root_sentinel = parent_key->root;
         full_path = full_buf;
     }
     else
@@ -1870,14 +2037,19 @@ i64 DoCreateKey(arch::TrapFrame* frame)
 
     bool created_new = false;
     const RegKey* key = nullptr;
+    u32 key_gen = 0;
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
+        // A parent deleted since SlotForHandle must not get a child.
+        if (parent_key != nullptr && !KeyHandleLiveLocked(parent_key, parent_gen))
+            return kNtStatusKeyDeleted;
         key = CreateDynKeyLocked(root_sentinel, full_path, &created_new);
+        key_gen = KeyGenerationLocked(key);
     }
     if (key == nullptr)
         return kNtStatusInsufficientResources;
 
-    const i64 handle = OpAllocateSlot(proc, key);
+    const i64 handle = OpAllocateSlot(proc, key, key_gen);
     if (handle < 0)
         return kNtStatusInsufficientResources;
     if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(out_va), &handle, sizeof(handle)))
@@ -1892,9 +2064,12 @@ i64 DoCreateKey(arch::TrapFrame* frame)
     }
     if (created_new)
     {
-        // A new subkey is a write to both the key and its parent.
+        // A new subkey is a write to both the key and its parent. The
+        // hive records keys as well as values, so an empty new key is
+        // persisted too.
         TouchKeyLastWrite(key);
         TouchParentLastWrite(root_sentinel, full_path);
+        (void)RegistryHiveSave();
         NotifyWatchesForKeyTreeMutation(root_sentinel, full_path);
     }
     return kNtStatusSuccess;
@@ -1917,13 +2092,15 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
     const u64 sub_va = frame->rdx;
 
     const RegKey* target_key = nullptr;
+    u32 target_gen = 0;
     u64 target_root = 0;
     char full_buf[256] = {};
     if (sub_va == 0)
     {
-        target_key = SlotForHandle(proc, parent);
+        i64 slot_status = kNtStatusInvalidHandle;
+        target_key = SlotForHandle(proc, parent, &slot_status, &target_gen);
         if (target_key == nullptr)
-            return kNtStatusInvalidHandle;
+            return slot_status;
     }
     else
     {
@@ -1939,11 +2116,14 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
         else if (parent >= core::Process::kWin32RegistryBase &&
                  parent < core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
         {
-            const RegKey* parent_key = SlotForHandle(proc, parent);
+            i64 slot_status = kNtStatusInvalidHandle;
+            const RegKey* parent_key = SlotForHandle(proc, parent, &slot_status);
             if (parent_key == nullptr)
-                return kNtStatusInvalidHandle;
-            target_root = parent_key->root;
-            if (!ConcatRegPath(parent_key->path, sub_buf, full_buf, sizeof(full_buf)))
+                return slot_status;
+            char parent_snapshot[kDynPathMax];
+            if (!SnapshotKeyRootPath(parent_key, &target_root, parent_snapshot, sizeof(parent_snapshot)))
+                return kNtStatusKeyDeleted;
+            if (!ConcatRegPath(parent_snapshot, sub_buf, full_buf, sizeof(full_buf)))
                 return kNtStatusObjectNameNotFound;
         }
         else
@@ -1954,6 +2134,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
 
     bool deleted = false;
     bool hit_static = false;
+    bool has_children = false;
     u64 del_root = 0u;
     char del_path[kDynPathMax] = {};
     {
@@ -1965,12 +2146,19 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
             else
                 target_key = LookupDynKeyLocked(target_root, full_buf);
         }
-        else
+        else if (IsStaticKey(target_key))
         {
-            if (target_key >= &kRegKeys[0] && target_key < &kRegKeys[kRegKeyCount])
-                hit_static = true;
+            hit_static = true;
         }
-        if (!hit_static && target_key != nullptr)
+        else if (!KeyHandleLiveLocked(target_key, target_gen))
+        {
+            return kNtStatusKeyDeleted;
+        }
+        // NtDeleteKey refuses a key that still has subkeys: deleting it
+        // would orphan them (unreachable by enumeration, still in the pool).
+        if (!hit_static && target_key != nullptr && CountSubkeysLocked(target_key) != 0)
+            has_children = true;
+        if (!hit_static && !has_children && target_key != nullptr)
         {
             for (u32 i = 0; i < kDynKeyCap; ++i)
             {
@@ -1990,6 +2178,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
                         }
                     }
                     g_dyn_keys[i].in_use = false;
+                    ++g_dyn_keys[i].generation; // open handles on it now fail
                     ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
                     g_dyn_keys[i].key.root = 0;
                     g_dyn_keys[i].key.path = "";
@@ -2001,11 +2190,13 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
         }
     }
     if (hit_static)
-        return static_cast<i64>(static_cast<u32>(0xC0000022)); // STATUS_ACCESS_DENIED
+        return kNtStatusAccessDenied;
+    if (has_children)
+        return kNtStatusCannotDelete;
     if (!deleted)
         return kNtStatusObjectNameNotFound;
     TouchParentLastWrite(del_root, del_path);
-    RegistryHiveSave();
+    (void)RegistryHiveSave();
     NotifyWatchesForKeyTreeMutation(del_root, del_path);
     return kNtStatusSuccess;
 }
@@ -2048,9 +2239,10 @@ i64 DoNotifyChangeKey(arch::TrapFrame* frame)
     }
     else
     {
-        const RegKey* key = SlotForHandle(proc, raw_key);
+        i64 slot_status = kNtStatusInvalidHandle;
+        const RegKey* key = SlotForHandle(proc, raw_key, &slot_status);
         if (key == nullptr)
-            return kNtStatusInvalidHandle;
+            return slot_status;
         if (!SnapshotKeyRootPath(key, &watch_root, watch_path, sizeof(watch_path)))
             return kNtStatusInvalidHandle;
         watch_key_handle = raw_key;
@@ -2568,6 +2760,8 @@ namespace
 // (the public POD's cap is set to match registry.cpp's private
 // constants — see kSidecarPoolSize / sizes in registry.h).
 static_assert(kSidecarPoolSize == kSidecarValueCap, "registry.h kSidecarPoolSize must track kSidecarValueCap");
+static_assert(kDynKeyPoolSize == kDynKeyCap, "registry.h kDynKeyPoolSize must track kDynKeyCap");
+static_assert(sizeof(HiveKeySnapshot{}.path) == kDynPathMax, "HiveKeySnapshot.path must hold a dynamic key path");
 
 void CopyAscii(char* dst, u32 cap, const char* src)
 {
@@ -2621,15 +2815,28 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
     {
         return false;
     }
-    const RegKey* key = LookupKey(in->root, in->path);
-    if (key == nullptr)
+    if (!IsPredefinedRoot(in->root))
     {
-        // Hive references a key the current build doesn't ship.
-        // Forward-compat: silently skip rather than failing the
-        // whole load.
         return false;
     }
     sync::SpinLockGuard guard(g_sidecar_lock);
+    const RegKey* key = LookupStaticKey(in->root, in->path);
+    if (key == nullptr)
+    {
+        // A tombstone only hides a built-in value; on any other key it
+        // means nothing. A value whose key is missing re-creates the key:
+        // `k|` records restore app-created keys first, but hives written
+        // before those records existed carry only the values.
+        if (in->tombstone)
+        {
+            return false;
+        }
+        key = CreateDynKeyLocked(in->root, in->path, nullptr);
+        if (key == nullptr)
+        {
+            return false;
+        }
+    }
     SidecarValue* sv = SidecarFind(key, in->name);
     if (sv == nullptr)
     {
@@ -2671,6 +2878,61 @@ void SidecarReset()
         g_sidecar[i].type = 0;
         g_sidecar[i].size = 0;
         ZeroRegBytes(g_sidecar[i].data, kSidecarDataMax);
+    }
+}
+
+bool DynKeySnapshotAt(u32 idx, HiveKeySnapshot* out)
+{
+    if (out == nullptr || idx >= kDynKeyCap)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    out->active = g_dyn_keys[idx].in_use;
+    out->root = g_dyn_keys[idx].in_use ? g_dyn_keys[idx].key.root : 0ULL;
+    CopyAscii(out->path, sizeof(out->path), g_dyn_keys[idx].in_use ? g_dyn_keys[idx].path_buf : "");
+    return true;
+}
+
+bool DynKeyRestore(const HiveKeySnapshot* in)
+{
+    if (in == nullptr || !in->active || !IsPredefinedRoot(in->root) || in->path[0] == '\0')
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    return CreateDynKeyLocked(in->root, in->path, nullptr) != nullptr;
+}
+
+void DynKeysReset()
+{
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    for (u32 i = 0; i < kDynKeyCap; ++i)
+    {
+        if (!g_dyn_keys[i].in_use)
+        {
+            continue;
+        }
+        const RegKey* key = &g_dyn_keys[i].key;
+        for (u32 s = 0; s < kSidecarValueCap; ++s)
+        {
+            if (g_sidecar[s].in_use && g_sidecar[s].key == key)
+            {
+                g_sidecar[s].in_use = false;
+                g_sidecar[s].tombstone = false;
+                g_sidecar[s].key = nullptr;
+                ZeroRegBytes(g_sidecar[s].name, kSidecarNameMax);
+                g_sidecar[s].type = 0;
+                g_sidecar[s].size = 0;
+                ZeroRegBytes(g_sidecar[s].data, kSidecarDataMax);
+            }
+        }
+        g_dyn_keys[i].in_use = false;
+        ++g_dyn_keys[i].generation;
+        ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
+        g_dyn_keys[i].key.root = 0;
+        g_dyn_keys[i].key.path = "";
+        g_key_meta[kRegKeyCount + i] = RegKeyMeta{};
     }
 }
 

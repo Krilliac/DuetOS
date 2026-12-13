@@ -116,6 +116,7 @@ void SerialWrite(const char*) {}
 namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 [[noreturn]] void Panic(const char*, const char*)
 {
@@ -152,6 +153,18 @@ void SidecarReset()
     for (auto& s : g_pool)
         s = HiveSnapshot{};
 }
+// No dynamic keys in this fixture: the key-record path is covered by
+// test_w3b_registry_key_lifecycle against the real registry.cpp.
+bool DynKeySnapshotAt(u32 idx, HiveKeySnapshot* out)
+{
+    *out = HiveKeySnapshot{};
+    return idx < kDynKeyPoolSize;
+}
+bool DynKeyRestore(const HiveKeySnapshot*)
+{
+    return false;
+}
+void DynKeysReset() {}
 } // namespace duetos::subsystems::win32::registry::detail
 
 namespace duetos::fs::fat32
@@ -228,7 +241,9 @@ int main()
 {
     // 1. Baseline save lands REGISTRY.HIV.
     PlantValue(0, "Alpha", 0x11111111u);
-    reg::RegistryHiveSave();
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Saved);
+    // An unchanged pool skips the write and says so.
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Unchanged);
     const std::string v1 = FileText("REGISTRY.HIV");
     EXPECT_FALSE(v1.empty());
     EXPECT_TRUE(v1.find("Alpha") != std::string::npos);
@@ -236,7 +251,7 @@ int main()
     // 2. Every create fails: the previous hive must survive untouched.
     PlantValue(1, "Beta", 0x22222222u);
     g_fail_create = {"REGISTRY.HIV", "REGISTRY.TMP"};
-    reg::RegistryHiveSave();
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Failed);
     EXPECT_TRUE(FileText("REGISTRY.HIV") == v1);
     EXPECT_EQ(g_files.count("REGISTRY.TMP"), 0u);
 
@@ -244,7 +259,7 @@ int main()
     //     order lost the hive here). A recoverable copy of the new payload
     //     must remain.
     g_fail_create = {"REGISTRY.HIV"};
-    reg::RegistryHiveSave();
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Failed);
     const bool hive_or_staging = g_files.count("REGISTRY.HIV") != 0 || g_files.count("REGISTRY.TMP") != 0;
     EXPECT_TRUE(hive_or_staging);
     g_fail_create.clear();
@@ -376,7 +391,7 @@ int main()
     EXPECT_TRUE(g_files["REGISTRY.TMP"] == delta);
     g_short_read.clear();
     PlantValue(3, "Eta", 0x77777777u);
-    reg::RegistryHiveSave();
+    EXPECT_TRUE(reg::RegistryHiveSave() == reg::HiveSaveResult::Blocked);
     EXPECT_TRUE(g_files["REGISTRY.HIV"] == zeta);
     EXPECT_TRUE(g_files["REGISTRY.TMP"] == delta);
 

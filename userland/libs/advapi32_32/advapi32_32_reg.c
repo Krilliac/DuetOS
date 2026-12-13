@@ -77,6 +77,9 @@ typedef unsigned short wchar_t16;
 #define NT_INSUFFICIENT_RESOURCES 0xC000009Au
 #define NT_ACCESS_DENIED 0xC0000022u
 #define NT_NO_MORE_ENTRIES 0x8000001Au
+#define NT_CANNOT_DELETE 0xC0000121u
+#define NT_KEY_DELETED 0xC000017Cu
+#define NT_REGISTRY_IO_FAILED 0xC000014Du
 
 /* Win32 error codes. */
 #define ERROR_SUCCESS 0UL
@@ -88,6 +91,8 @@ typedef unsigned short wchar_t16;
 #define ERROR_MORE_DATA 234UL
 #define ERROR_NO_MORE_ITEMS 259UL
 #define ERROR_UNSUPPORTED_TYPE 1630UL
+#define ERROR_REGISTRY_IO_FAILED 1016UL
+#define ERROR_KEY_DELETED 1018UL
 
 #define REG_NONE 0u
 #define REG_SZ 1u
@@ -411,7 +416,12 @@ static LSTATUS reg_status_to_win32(int raw)
     case NT_INSUFFICIENT_RESOURCES:
         return ERROR_OUTOFMEMORY;
     case NT_ACCESS_DENIED:
+    case NT_CANNOT_DELETE: /* key still has subkeys */
         return ERROR_ACCESS_DENIED;
+    case NT_KEY_DELETED:
+        return ERROR_KEY_DELETED;
+    case NT_REGISTRY_IO_FAILED:
+        return ERROR_REGISTRY_IO_FAILED;
     case NT_NO_MORE_ENTRIES:
         return ERROR_NO_MORE_ITEMS;
     default:
@@ -554,11 +564,12 @@ __declspec(dllexport) LONG __stdcall RegCloseKey(HKEY key)
 
 __declspec(dllexport) LONG __stdcall RegFlushKey(HKEY key)
 {
-    (void)key;
-    /* The kernel persists each successful mutation to REGISTRY.HIV
-     * from inside the SetValue / DeleteValue op, so an explicit flush
-     * has nothing left to write. */
-    return (LONG)reg_status_to_win32(duet_syscall1(SYS_REGISTRY, REG_OP_FLUSH));
+    /* The kernel saves REGISTRY.HIV on every mutation; the flush op
+     * validates the key (open handle or predefined root), retries a save
+     * that failed, and reports ERROR_REGISTRY_IO_FAILED if the disk copy
+     * still does not match. */
+    const unsigned raw = (unsigned)(unsigned long)key;
+    return (LONG)reg_status_to_win32(duet_syscall2(SYS_REGISTRY, REG_OP_FLUSH, raw));
 }
 
 /* ------------------------------------------------------------------

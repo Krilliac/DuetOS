@@ -6430,3 +6430,13 @@ add_host_test(pipe_wake_nonblock)
 target_compile_definitions(test_pipe_wake_nonblock PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_pipe_wake_nonblock PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
 target_link_libraries(test_pipe_wake_nonblock PRIVATE Threads::Threads)
+# w3b-g: Win32 registry key lifecycle (B16 key records survive reload, B17 stale handle after delete, B42 delete refuses a key with subkeys, B51 override enumerated once, B52 FlushKey status). Real registry.cpp + registry_hive.cpp over an in-memory FAT32 root.
+add_host_test(w3b_registry_key_lifecycle)
+target_compile_definitions(test_w3b_registry_key_lifecycle PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_w3b_registry_key_lifecycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)

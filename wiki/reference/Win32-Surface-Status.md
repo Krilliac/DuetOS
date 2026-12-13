@@ -1069,11 +1069,17 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   null-terminated even when the stored bytes are not, and
   `*pcbData` reports the terminated length.  `RRF_ZEROONFAILURE`
   is honoured on a type mismatch.
-- `RegDeleteTreeW` — deletes a volatile key and the values it owns
-  inline. GAP: volatile descendants are stored as independent
-  full-path slots with no child index, so a grandchild survives
-  its parent's deletion; static (const-tree) keys are not
-  deletable at all and report the Win32-idempotent success.
+- `RegDeleteTreeW` — depth-first: enumerates and deletes every
+  subkey before its parent (the kernel refuses to delete a key that
+  still has subkeys), then the named key, whose values go with it;
+  with no subkey it empties `hKey` (subkeys and values) and keeps it.
+  A built-in (static) descendant cannot be deleted and stops the walk
+  with `ERROR_ACCESS_DENIED`. `RegDeleteKeyA/W` report every failure:
+  built-in key or key with subkeys → `ERROR_ACCESS_DENIED`, absent →
+  `ERROR_FILE_NOT_FOUND`; a handle whose key was deleted gets
+  `ERROR_KEY_DELETED`, and `RegFlushKey` (WoW64) / `NtFlushKey`
+  return `ERROR_REGISTRY_IO_FAILED` / `STATUS_REGISTRY_IO_FAILED`
+  when the hive write fails.
 - Token / SID basics: `OpenProcessToken`,
   `GetTokenInformation` (**TokenUser only** — returns a real
   `TOKEN_USER` whose `Sid` points at a well-formed

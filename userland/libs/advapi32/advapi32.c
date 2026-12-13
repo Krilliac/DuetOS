@@ -180,6 +180,8 @@ static DuetEtwState* adv_get_etw_state(void)
  * ------------------------------------------------------------------ */
 
 #define ERROR_ACCESS_DENIED 5UL
+#define ERROR_REGISTRY_IO_FAILED 1016UL
+#define ERROR_KEY_DELETED 1018UL
 
 static void reg_w_to_a(const wchar_t16* src, char* dst, DWORD cap)
 {
@@ -230,6 +232,12 @@ static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_er
         return ERROR_NOT_ENOUGH_MEMORY;
     if (st == 0xC0000120u) /* STATUS_CANCELLED */
         return ERROR_OPERATION_ABORTED;
+    if (st == 0xC0000121u) /* STATUS_CANNOT_DELETE: key still has subkeys */
+        return ERROR_ACCESS_DENIED;
+    if (st == 0xC000017Cu) /* STATUS_KEY_DELETED: handle outlived its key */
+        return ERROR_KEY_DELETED;
+    if (st == 0xC000014Du) /* STATUS_REGISTRY_IO_FAILED: hive write failed */
+        return ERROR_REGISTRY_IO_FAILED;
     return ERROR_FILE_NOT_FOUND;
 }
 
@@ -471,12 +479,10 @@ __declspec(dllexport) LSTATUS RegDeleteKeyA(HANDLE hKey, const char* subkey)
     if (hKey == (HANDLE)0 || !subkey)
         return ERROR_INVALID_PARAMETER;
     const unsigned long long norm_parent = adv_norm_hkey(hKey);
-    long long st = adv_sys_reg3(11 /* kOpDeleteKey */, (long long)norm_parent, (long long)subkey, 0);
-    if (st == 0)
-        return ERROR_SUCCESS;
-    /* Keep static/absent delete non-fatal for smoke compatibility when static key cannot be deleted. */
-    if ((unsigned int)st == 0xC0000022u || (unsigned int)st == 0xC0000034u)
-        return ERROR_SUCCESS;
+    /* Every failure reaches the caller: a built-in key (ACCESS_DENIED), a
+     * key with subkeys (CANNOT_DELETE -> ERROR_ACCESS_DENIED) and an absent
+     * key (ERROR_FILE_NOT_FOUND) are not deleted. */
+    const long long st = adv_sys_reg3(11 /* kOpDeleteKey */, (long long)norm_parent, (long long)subkey, 0);
     return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
@@ -1018,28 +1024,70 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     return ERROR_SUCCESS;
 }
 
+/* Delete every subkey of `key`, depth first. The kernel refuses to
+ * delete a key that still has subkeys, so children go before parents.
+ * Index 0 is re-read after each delete; a child that cannot be deleted
+ * (a built-in key) stops the walk with its error instead of looping.
+ * Recursion is bounded by the kernel's 128-byte key path. */
+static LSTATUS adv_delete_subkeys(HANDLE key)
+{
+    for (;;)
+    {
+        char name[128];
+        DWORD cb = (DWORD)sizeof(name);
+        LSTATUS st = RegEnumKeyExA(key, 0, name, &cb, (DWORD*)0, (char*)0, (DWORD*)0, (void*)0);
+        if (st == ERROR_NO_MORE_ITEMS)
+            return ERROR_SUCCESS;
+        if (st != ERROR_SUCCESS)
+            return st;
+        HANDLE child = (HANDLE)0;
+        st = RegOpenKeyExA(key, name, 0, 0, &child);
+        if (st != ERROR_SUCCESS)
+            return st;
+        st = adv_delete_subkeys(child);
+        RegCloseKey(child);
+        if (st != ERROR_SUCCESS)
+            return st;
+        st = RegDeleteKeyA(key, name);
+        if (st != ERROR_SUCCESS)
+            return st;
+    }
+}
+
+/* RegDeleteTreeW: with a subkey, delete it and everything below it;
+ * without one, delete every subkey and value of hKey but keep hKey. */
 __declspec(dllexport) LSTATUS RegDeleteTreeW(HANDLE hKey, const wchar_t16* lpSubKey)
 {
     if (lpSubKey != (const wchar_t16*)0 && lpSubKey[0] != 0)
     {
         HANDLE opened = (HANDLE)0;
-        const LSTATUS st = RegOpenKeyExW(hKey, lpSubKey, 0, 0, &opened);
+        LSTATUS st = RegOpenKeyExW(hKey, lpSubKey, 0, 0, &opened);
         if (st != ERROR_SUCCESS)
             return st;
+        st = adv_delete_subkeys(opened);
         RegCloseKey(opened);
+        if (st != ERROR_SUCCESS)
+            return st;
+        /* Deleting the key drops its values with it. */
         return RegDeleteKeyW(hKey, lpSubKey);
     }
 
-    for (int guard = 0; guard < 64; ++guard)
+    const LSTATUS sub = adv_delete_subkeys(hKey);
+    if (sub != ERROR_SUCCESS)
+        return sub;
+    for (;;)
     {
         char vname[64];
         DWORD nlen = (DWORD)sizeof(vname);
-        if (RegEnumValueA(hKey, 0, vname, &nlen, (DWORD*)0, (DWORD*)0, (unsigned char*)0, (DWORD*)0) != ERROR_SUCCESS)
-            break;
-        if (RegDeleteValueA(hKey, vname) != ERROR_SUCCESS)
-            break;
+        const LSTATUS en = RegEnumValueA(hKey, 0, vname, &nlen, (DWORD*)0, (DWORD*)0, (unsigned char*)0, (DWORD*)0);
+        if (en == ERROR_NO_MORE_ITEMS)
+            return ERROR_SUCCESS;
+        if (en != ERROR_SUCCESS)
+            return en;
+        const LSTATUS del = RegDeleteValueA(hKey, vname);
+        if (del != ERROR_SUCCESS)
+            return del;
     }
-    return ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LSTATUS RegNotifyChangeKeyValue(HANDLE hKey, BOOL bWatchSubtree, DWORD dwNotifyFilter,

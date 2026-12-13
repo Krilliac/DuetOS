@@ -16504,3 +16504,10 @@ NtQuerySystemTime and absolute NtDelayExecution deadlines use time::RealtimeFile
 
 ### Non-blocking pipe I/O is decided under the pool lock (2026-12-13, triage B26)
 O_NONBLOCK pipe callers (Linux read/write/sendfile, splice/tee/vmsplice with SPLICE_F_NONBLOCK, non-blocking loopback stream sockets) call the `PipeTry*` entry points in `kernel/ipc/pipe_pool.h`. These return `kPipeErrWouldBlock` (-EAGAIN) under `g_pipe_lock`, at exactly the point where the blocking twin would park. Ruled out: checking `PipeReadReady`/`PipeWriteReady` and then calling the blocking op. That is a TOCTOU: a competitor can drain or fill the ring in the gap and park an O_NONBLOCK caller. The readiness probes are advisory snapshots for poll/select/epoll only. Also ruled out: a bare wake-one per transfer. Every transfer now wakes the next reader while bytes remain and the next writer while space remains (B6).
+
+### Win32 registry handles are generation-checked, not refcounted; the hive records app-created keys (2026-12-13, lane w3b-g)
+Each dynamic key slot carries a generation that is bumped when it is freed, and every registry handle records the generation it was opened at. A handle that outlives its key's deletion gets STATUS_KEY_DELETED, as on Windows, and mutators re-check under the lock that applies the change. The hive records app-created keys as `k|` lines ahead of the values, so empty keys persist.
+
+Rejected:
+- Deferred reclaim / per-key refcounts, which would pin slots in the 64-key pool for as long as any process kept a stale handle.
+- Deriving keys from value paths in the hive, which loses empty keys.

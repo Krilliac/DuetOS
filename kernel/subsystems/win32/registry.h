@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * DuetOS — kernel-side Win32 registry (read-only, v0).
+ * DuetOS — kernel-side Win32 registry (static tree + persisted mutable keys/values).
  *
  * Backs the SYS_REGISTRY syscall surface that ntdll.dll's
  * NtOpenKey / NtQueryValueKey / NtClose entry points reach
@@ -119,12 +119,27 @@ void RegistrySelfTest();
 /// reload doesn't trample the boot consistency probes.
 void RegistryHiveLoad();
 
-/// Serialize the current sidecar state to REGISTRY.HIV. Called
-/// from the success leg of DoSetValue / DoDeleteValue so each
-/// successful mutation lands on disk before the syscall returns.
-/// Throttled internally — a payload identical to the last
-/// successful write is skipped.
-void RegistryHiveSave();
+/// Outcome of RegistryHiveSave. `Saved` and `Unchanged` mean the
+/// on-disk hive matches the live registry; `NoVolume` means there is
+/// no FAT32 root to persist to (the registry is boot-volatile);
+/// `Blocked` means load could not read the existing hive, so saves are
+/// refused for this boot; `Failed` means the write did not commit (the
+/// previous hive, or its verified staging copy, is still on disk).
+enum class HiveSaveResult : u8
+{
+    Saved,
+    Unchanged,
+    NoVolume,
+    Blocked,
+    Failed,
+};
+
+/// Serialize the dynamic keys and the sidecar values to REGISTRY.HIV.
+/// Called from the success leg of every key / value mutation so each
+/// one lands on disk before the syscall returns, and from FlushKey,
+/// which reports the result. Throttled internally — a payload identical
+/// to the last successful write is skipped (`Unchanged`).
+HiveSaveResult RegistryHiveSave();
 
 /// Boot self-test: round-trips a synthetic value through
 /// snapshot/restore (no FAT32 write) so the encode + decode
@@ -179,17 +194,49 @@ inline constexpr u32 kSidecarPoolSize = 32;
 bool SidecarSnapshotAt(u32 idx, HiveSnapshot* out);
 
 /// Apply one snapshot back into the sidecar. The (root, path)
-/// pair is looked up in the static tree; mismatches return false
-/// (a hive that references a key the current build doesn't ship
-/// is silently skipped — forward-compat for adding/removing
-/// well-known keys). Caller is expected to SidecarReset() first
-/// when doing a full Load.
+/// pair is looked up among static and dynamic keys. A value whose
+/// key is missing re-creates it as a dynamic key (hives written
+/// before `k|` records existed carry values of app-created keys
+/// only); a tombstone applies only to a static key. Returns false
+/// when the value could not be applied (bad root, tombstone on a
+/// non-static key, full key or value pool). Caller is expected to
+/// SidecarReset() first when doing a full Load.
 bool SidecarRestoreOne(const HiveSnapshot* in);
 
 /// Wipe the entire sidecar pool. Used by RegistryHiveLoad before
 /// re-applying snapshots so a stale entry not in the file gets
 /// dropped.
 void SidecarReset();
+
+/// One app-created (dynamic) key, as persisted in the hive's `k|`
+/// records. Keys are saved independently of their values so an empty
+/// key created by RegCreateKeyEx survives a reboot.
+struct HiveKeySnapshot
+{
+    bool active; // false => empty slot
+    u8 _pad[7];
+    u64 root;       // kHkey* sentinel
+    char path[128]; // full subkey path; NUL-terminated
+};
+
+/// Dynamic key pool capacity (== kDynKeyCap inside registry.cpp).
+inline constexpr u32 kDynKeyPoolSize = 64;
+
+/// Read dynamic key slot `idx`. Returns false only for an
+/// out-of-range index; `out->active` reports occupancy.
+bool DynKeySnapshotAt(u32 idx, HiveKeySnapshot* out);
+
+/// Re-create one dynamic key (and any missing parents) from a hive
+/// record. Returns true when the key exists afterwards (a static key
+/// of the same path counts); false on a non-predefined root, an empty
+/// or oversized path, or a full key pool.
+bool DynKeyRestore(const HiveKeySnapshot* in);
+
+/// Drop every dynamic key and every sidecar value attached to one.
+/// Bumps each slot's generation so a registry handle still naming a
+/// dropped key fails instead of aliasing a later key in the same
+/// slot. Used by RegistryHiveLoad before re-applying a hive.
+void DynKeysReset();
 
 } // namespace detail
 

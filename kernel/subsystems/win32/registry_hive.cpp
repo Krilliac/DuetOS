@@ -24,8 +24,15 @@
  * file is never applied.
  *
  * Payload (line-oriented ASCII; comment lines start `#`):
+ *   k|<root_hex>|<path>
  *   v|<root_hex>|<path>|<name>|<type_dec>|<data_hex>
  *   t|<root_hex>|<path>|<name>
+ *
+ * `k` records list every app-created (dynamic) key, empty ones included,
+ * and are written before any value so load re-creates the keys first. A
+ * `v` record whose key is missing re-creates it as well (hives written
+ * before `k` records existed); a `t` (tombstone) applies only to a
+ * built-in key.
  *
  * Field separator is `|`. Constraints:
  *   - <root_hex>  : 8 hex chars (kHkey* sentinel)
@@ -72,11 +79,14 @@ constexpr const char kHivePath[] = "REGISTRY.HIV";
 // same shape as SESSION.CFG / SESSION.TMP in core/session_restore.cpp).
 constexpr const char kHiveStagingPath[] = "REGISTRY.TMP";
 
-// Worst case per entry:
+// Worst case per value entry:
 //   "v|XXXXXXXX|<path:128>|<name:64>|<type:10>|<data: 2*256>\n"
-// Round up to 1024 bytes per entry; 32 entries -> 32 KiB cap.
-// Header line + a few comment bytes -> 33 KiB scratch.
-constexpr u64 kPayloadCap = 33 * 1024;
+// Round up to 1024 bytes per entry; 32 entries -> 32 KiB.
+// Worst case per key record: "k|XXXXXXXX|<path:127>\n" = 139 bytes; round
+// up to 160; 64 keys -> 10 KiB. Header comment lines -> 1 KiB.
+constexpr u64 kValueLinesCap = u64{detail::kSidecarPoolSize} * 1024;
+constexpr u64 kKeyLinesCap = u64{detail::kDynKeyPoolSize} * 160;
+constexpr u64 kPayloadCap = kValueLinesCap + kKeyLinesCap + 1024;
 
 // File frame (see the top comment): magic, version, length, CRC-32.
 constexpr u64 kHiveHeaderBytes = 16;
@@ -300,8 +310,28 @@ u64 FormatPayload(char* dst, u64 cap)
 {
     u64 pos = 0;
     AppendStr(dst, &pos, cap, "# DuetOS registry sidecar v1\n");
+    AppendStr(dst, &pos, cap, "# k|root|path\n");
     AppendStr(dst, &pos, cap, "# v|root|path|name|type|hex-data\n");
     AppendStr(dst, &pos, cap, "# t|root|path|name\n");
+    // Keys first, so load re-creates every key before its values.
+    for (u32 i = 0; i < detail::kDynKeyPoolSize; ++i)
+    {
+        detail::HiveKeySnapshot k{};
+        if (!detail::DynKeySnapshotAt(i, &k) || !k.active)
+        {
+            continue;
+        }
+        if (ContainsForbidden(k.path))
+        {
+            arch::SerialWrite("[reg-hive] skipping key with reserved chars in path\n");
+            continue;
+        }
+        AppendStr(dst, &pos, cap, "k|");
+        AppendHex32(dst, &pos, cap, static_cast<u32>(k.root));
+        AppendChar(dst, &pos, cap, '|');
+        AppendStr(dst, &pos, cap, k.path);
+        AppendChar(dst, &pos, cap, '\n');
+    }
     for (u32 i = 0; i < detail::kSidecarPoolSize; ++i)
     {
         detail::HiveSnapshot s{};
@@ -333,22 +363,64 @@ u64 FormatPayload(char* dst, u64 cap)
     return pos;
 }
 
-// Walk one already-trimmed line. Returns true on a recognised
-// `v|...` or `t|...` line (regardless of whether the apply
-// succeeded — unknown keys are silently skipped per the
-// forward-compat policy). Comments and blank lines are also
-// "recognised" as no-ops.
+// Apply one `k|root|path` record (fields start at line[2]).
+bool ApplyKeyLine(const char* line, u64 len)
+{
+    u64 sep = 2;
+    while (sep < len && line[sep] != '|')
+    {
+        ++sep;
+    }
+    if (sep >= len)
+    {
+        return false;
+    }
+    u32 root32 = 0;
+    if (!ParseHex32(line + 2, static_cast<u32>(sep - 2), &root32))
+    {
+        return false;
+    }
+    detail::HiveKeySnapshot k{};
+    k.active = true;
+    k.root = static_cast<u64>(root32);
+    const u64 path_len = len - (sep + 1);
+    if (path_len == 0 || path_len >= sizeof(k.path))
+    {
+        return false;
+    }
+    for (u64 i = 0; i < path_len; ++i)
+    {
+        const char c = line[sep + 1 + i];
+        if (c == '|')
+        {
+            return false;
+        }
+        k.path[i] = c;
+    }
+    k.path[path_len] = '\0';
+    return detail::DynKeyRestore(&k);
+}
+
+// Walk one already-trimmed line. Comments and blank lines are no-ops
+// (true). A `k|`, `v|` or `t|` record returns whether it was applied:
+// false for a malformed record and for one the registry refused (bad
+// root, full key or value pool, tombstone on a non-built-in key), so
+// the loader can report what a later save would drop.
 bool ApplyLine(const char* line, u64 len)
 {
     if (len == 0 || line[0] == '#')
     {
         return true;
     }
-    if (line[0] != 'v' && line[0] != 't')
+    if (len < 2 || line[1] != '|')
     {
         return false;
     }
-    if (len < 2 || line[1] != '|')
+    if (line[0] == 'k')
+    {
+        return ApplyKeyLine(line, len);
+    }
+    if (line[0] != 'v' && line[0] != 't')
     {
         return false;
     }
@@ -428,12 +500,13 @@ bool ApplyLine(const char* line, u64 len)
         s.size = size32;
     }
 
-    detail::SidecarRestoreOne(&s);
-    return true;
+    return detail::SidecarRestoreOne(&s);
 }
 
-void ApplyPayload(const char* buf, u64 len)
+// Apply every line; returns how many records were rejected.
+u32 ApplyPayload(const char* buf, u64 len)
 {
+    u32 rejected = 0;
     u64 i = 0;
     while (i < len)
     {
@@ -442,13 +515,17 @@ void ApplyPayload(const char* buf, u64 len)
         {
             ++i;
         }
-        ApplyLine(buf + line_start, i - line_start);
+        if (!ApplyLine(buf + line_start, i - line_start))
+        {
+            ++rejected;
+        }
         // Skip the line terminator(s).
         while (i < len && (buf[i] == '\n' || buf[i] == '\r'))
         {
             ++i;
         }
     }
+    return rejected;
 }
 
 void PutU32(char* dst, u32 v)
@@ -579,7 +656,14 @@ void RegistryHiveLoad()
     const char* payload = buf + kHiveHeaderBytes;
     const u64 payload_len = n - kHiveHeaderBytes;
     detail::SidecarReset();
-    ApplyPayload(payload, payload_len);
+    detail::DynKeysReset();
+    const u32 rejected = ApplyPayload(payload, payload_len);
+    if (rejected != 0)
+    {
+        // The rest of the hive is applied; the next save rewrites the file
+        // from the live registry, so these records will not survive it.
+        KLOG_WARN_V("win32/reg-hive", "hive records rejected at load (dropped at next save)", rejected);
+    }
     // Seed g_last_payload so the first SetValueKey-driven save
     // doesn't write a no-op file. Recompute from the live pool —
     // round-tripping through FormatPayload normalises whitespace.
@@ -602,31 +686,31 @@ void RegistryHiveLoad()
     arch::SerialWrite("[reg-hive] REGISTRY.HIV applied\n");
 }
 
-void RegistryHiveSave()
+HiveSaveResult RegistryHiveSave()
 {
     if (sched::CurrentTask() != nullptr && sched::CurrentTask() == g_hive_mutex.owner)
     {
-        return;
+        return HiveSaveResult::Failed; // re-entered from inside a save/load
     }
     HiveMutexGuard guard;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        return;
+        return HiveSaveResult::NoVolume;
     }
     if (g_persist_blocked)
     {
-        return; // load could not read REGISTRY.HIV; never overwrite it blind
+        return HiveSaveResult::Blocked; // load could not read REGISTRY.HIV; never overwrite it blind
     }
     static char buf[kHiveFileCap];
     const u64 payload_len = FormatPayload(buf + kHiveHeaderBytes, kPayloadCap);
     if (payload_len == 0)
     {
-        return;
+        return HiveSaveResult::Failed;
     }
     if (BytewiseEqual(buf + kHiveHeaderBytes, payload_len, g_last_payload, g_last_len))
     {
-        return;
+        return HiveSaveResult::Unchanged;
     }
     const u64 len = SealHive(buf, payload_len);
     // Never delete the live hive before its replacement is durable: the new
@@ -654,7 +738,7 @@ void RegistryHiveSave()
         if (hive == HiveRead::Unreadable || staging == HiveRead::Unreadable)
         {
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save deferred; hive file unreadable");
-            return;
+            return HiveSaveResult::Failed;
         }
         if (staging == HiveRead::Valid)
         {
@@ -664,7 +748,7 @@ void RegistryHiveSave()
                 promoted != fat::Fat32ReplaceStatus::CommittedStagingRetained)
             {
                 KLOG_WARN("win32/reg-hive", "REGISTRY.HIV save deferred; REGISTRY.TMP promotion failed");
-                return;
+                return HiveSaveResult::Failed;
             }
         }
         else if (hive != HiveRead::Valid)
@@ -686,7 +770,7 @@ void RegistryHiveSave()
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV commit failed; REGISTRY.TMP recovery retained");
         else
             KLOG_WARN("win32/reg-hive", "REGISTRY.HIV replacement rejected");
-        return;
+        return HiveSaveResult::Failed;
     }
     if (replace == fat::Fat32ReplaceStatus::CommittedStagingRetained)
         KLOG_WARN("win32/reg-hive", "REGISTRY.HIV committed; REGISTRY.TMP cleanup deferred");
@@ -695,6 +779,7 @@ void RegistryHiveSave()
         g_last_payload[i] = buf[kHiveHeaderBytes + i];
     }
     g_last_len = payload_len;
+    return HiveSaveResult::Saved;
 }
 
 void RegistryHiveSelfTest()
