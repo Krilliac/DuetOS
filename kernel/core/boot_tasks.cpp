@@ -1240,8 +1240,14 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
         CompositorLock();
         if (!duetos::core::LoginIsActive())
         {
-            duetos::core::AuthLogout();
-            duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+            // Desktop logout rule (LoginDesktopLogout): only a session
+            // opened at the local console, only the one checked; a COM1 /
+            // drsh session stays and the refusal is shown. GUI gate, never
+            // the stored (possibly stale Tty) mode.
+            const char* refusal =
+                duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
+            if (refusal != nullptr)
+                NotifyShowKind(refusal, NotifyKind::Warning);
         }
         CompositorUnlock();
         SerialWrite("[ui] aero-start lock\n");
@@ -2797,6 +2803,19 @@ void KbdReaderTask(void*)
         // gate; the next successful login restores the desktop.
         // Bound separately from Ctrl+Alt+L (taskbar drag-lock)
         // so muscle-memory for the existing chord stays intact.
+        // This is the secure attention sequence: unlike the
+        // desktop logouts (LoginDesktopLogout: local-console
+        // sessions only, generation-checked) it ends ANY
+        // session, COM1 and drsh included, so a person at the
+        // keyboard can reclaim an UNLOCKED desktop. Limits:
+        // the chord comes from the kernel keyboard queue, fed
+        // by PS/2, USB and Bluetooth HID, the hypervisor's
+        // virtio-input and the drsh desktop channel's key
+        // injection (input provenance is not tracked), not
+        // only a keyboard at the machine; COM1 text and
+        // virtio-console cannot form it (no modifiers). While
+        // the gate is up keys go to the gate first (above), so
+        // this handler is not reached on a locked screen.
         if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))
         {
             // Capture session state BEFORE the compositor

@@ -77,6 +77,46 @@ THE CHECK; NOTHING ENDED` and the gate stays down. Deleting the logged-in
 user ends its session inside the deletion's own lock hold for the same
 reason.
 
+Desktop logouts follow the same rule with the desktop as a Local line
+(`LoginDesktopLogout`, `kernel/security/login.cpp`): Settings "Log out",
+the menu LOG OUT (action 43), the Aero Start lock entry and the locked
+gate's switch-user chord (Ctrl+Alt+S) take one `AuthCurrentSession`
+snapshot and end the session only if it was opened at the local console,
+through `AuthLogoutIfGeneration` on that snapshot's generation, then raise
+the gate in the mode the caller names. The desktop callers name the GUI
+gate: the stored gate mode is zero-initialised to TTY and stays TTY after
+an `autologin=1` boot, and a TTY gate on the desktop does not hold back
+mouse input. Switch-user re-opens in the mode of the locked gate it was
+pressed on. A COM1 or drsh session is refused: the desktop shows `log out
+refused: session was opened on COM1 or the network` (the locked gate shows
+its own status line), the refusal logs at DEBUG and nothing changes. A
+login landing after the snapshot survives the same way (`log out refused:
+session changed; nothing ended`). With no session open the gate goes up
+(GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
+idle auto-lock) raises the gate in the mode of the display (GUI on the
+desktop, TTY on the full-screen console) for the same reason, and so
+does shell `logout` (`LoginReopenGate`).
+
+Known limit: the kernel input queues do not record where an event came
+from. The desktop's keyboard and mouse queues are fed by PS/2, USB and
+Bluetooth HID, the hypervisor's virtio-input and the drsh desktop
+channel's key and mouse injection, so "desktop input is local" holds only
+while no drsh desktop client is connected.
+
+Two paths keep a plain `AuthLogout` on purpose. The secure attention
+sequence **Ctrl+Alt+K** ends any session, COM1 and drsh included, so a
+person at the keyboard can reclaim an unlocked desktop. It is read from
+the same keyboard queue (so the drsh desktop channel and virtio-input can
+send it too; COM1 text and virtio-console cannot form the chord), and it
+is not reached while the gate is up: keys go to the gate first. With a
+COM1 or drsh session open and the gate locked to that user, a person at
+the keyboard cannot reclaim the console (Ctrl+Alt+S is refused for a
+non-local session) without that user's password or a reboot. The broker
+boot self-test ends the synthetic admin session it opened itself inside
+the boot self-test window, before any login surface exists. Host test:
+`tests/host/test_auth_gui_logout_gl.cpp`; contract:
+`tools/test/test-auth-channel-binding-contract.py`.
+
 Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped
 on `su` — elevations belong to the previous session.

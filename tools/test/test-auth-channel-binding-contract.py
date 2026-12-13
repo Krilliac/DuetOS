@@ -53,12 +53,24 @@ WHY
         logout survives; deleting the logged-in user ends its session in the
         deletion's own lock hold, and the desktop's quick-launch lock never
         logs out on its "no session" branch,
+      - desktop (GUI) logouts end only a session opened at the local console
+        and only the one they checked: Settings "Log out", the menu LOG OUT,
+        the Aero Start lock and the locked gate's switch-user chord all go
+        through LoginDesktopLogout (one snapshot, Local only, then
+        AuthLogoutIfGeneration, then the gate in the mode the caller names:
+        GUI for the desktop callers, the on-screen gate's mode for
+        switch-user, never the stored mode for a desktop caller); LoginLock
+        and LoginReopenGate (shell `logout`) take their mode from the display; the COM1 gate login's Local-then-
+        Serial marking runs inside one compositor lock hold; the only plain
+        AuthLogout calls left outside auth.cpp are the secure attention
+        chord Ctrl+Alt+K (physical presence) and the broker boot self-test,
       - there is no separate session-channel getter to pair with AuthIsAdmin,
       - the session generation moves on every write to the session slot.
 
 Behaviour of the binding table and of every session/request channel pairing:
 tests/host/test_auth_persist_wave22.cpp; the snapshot, the generation and the
-gate decisions: tests/host/test_auth_snapshot_as.cpp.
+gate decisions: tests/host/test_auth_snapshot_as.cpp; the desktop logout
+rule: tests/host/test_auth_gui_logout_gl.cpp.
 """
 
 from __future__ import annotations
@@ -427,12 +439,11 @@ class AuthChannelBindingContract(unittest.TestCase):
         log = fn.index('KLOG_INFO("auth", "session end");', end)
         self.assertEqual([check, copy, end, log], sorted([check, copy, end, log]))
         self.assertIn("bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap);", AUTH_H)
-        # LoginReopen keeps its unconditional logout; the gate half does not
-        # touch the session.
-        reopen = body(LOGIN, "void LoginReopen()")
-        self.assertIn("AuthLogout();", reopen)
-        self.assertIn("LoginReopenGate();", reopen)
+        # The gate half does not touch the session, and no unconditional
+        # logout-plus-gate helper (the old LoginReopen) remains to call.
         self.assertNotIn("AuthLogout", body(LOGIN, "void LoginReopenGate()"))
+        self.assertNotIn("AuthLogout", body(LOGIN, "void ReopenGateIn(LoginMode mode)"))
+        self.assertNotIn("void LoginReopen()", LOGIN)
         # Deleting the logged-in user ends the session under the deletion's
         # own hold, never by a later AuthLogout.
         delete = body(AUTH, "bool AuthDeleteUser(const char* username)")
@@ -446,6 +457,107 @@ class AuthChannelBindingContract(unittest.TestCase):
         case = BOOT_TASKS[start:BOOT_TASKS.index("break;", start)]
         self.assertIn("duetos::core::AuthIsAuthenticated()", case)
         self.assertNotIn("AuthLogout(", case)
+
+    def test_desktop_logout_ends_only_the_local_session_it_checked(self) -> None:
+        fn = body(LOGIN, "DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)")
+        self.assertEqual(fn.count("AuthCurrentSession()"), 1)
+        self.assertNotIn("AuthIsAuthenticated", fn)
+        self.assertNotIn("AuthLogout()", fn)
+        snapshot = fn.index("const AuthSessionSnapshot session = AuthCurrentSession();")
+        inactive = fn.index("if (!session.active)")
+        no_session = fn.index("return DesktopLogoutResult::NoSession;", inactive)
+        local = fn.index("if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))")
+        not_local = fn.index("return DesktopLogoutResult::NotLocal;", local)
+        end = fn.index("if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))")
+        changed = fn.index("return DesktopLogoutResult::SessionChanged;", end)
+        gate = fn.index("ReopenGateIn(gate_mode);", changed)
+        ended = fn.index("return DesktopLogoutResult::Ended;", gate)
+        order = [snapshot, inactive, no_session, local, not_local, end, changed, gate, ended]
+        self.assertEqual(order, sorted(order))
+        # The gate goes up only with nothing to end or after the checked
+        # session ended, and always in the caller's mode (never the stored,
+        # possibly stale, g_login.mode); a refusal changes nothing and logs
+        # at DEBUG only.
+        self.assertEqual(fn.count("ReopenGateIn(gate_mode);"), 2)
+        self.assertLess(fn.index("ReopenGateIn(gate_mode);"), no_session)
+        self.assertNotIn("ReopenGateIn", fn[local:end])
+        self.assertNotIn("ReopenGateIn", fn[end:changed])
+        self.assertNotIn("LoginReopenGate", fn)
+        self.assertNotIn("g_login.mode", fn)
+        self.assertNotIn("LoginStart(", fn)
+        reopen_in = body(LOGIN, "void ReopenGateIn(LoginMode mode)")
+        self.assertIn("LoginStart(mode);", reopen_in)
+        self.assertNotIn("g_login.mode", reopen_in)
+        reopen = body(LOGIN, "void LoginReopenGate()")
+        self.assertIn("ReopenGateIn(GateModeForDisplay());", reopen)
+        self.assertNotIn("g_login.mode", reopen)
+        # LoginLock: the display's mode, never the stored one.
+        lock = body(LOGIN, "void LoginLock()")
+        self.assertIn("const LoginMode mode = GateModeForDisplay();", lock)
+        self.assertNotIn("g_login.mode", lock)
+        display = body(LOGIN, "LoginMode GateModeForDisplay()")
+        self.assertIn("GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui", display)
+        # The COM1 gate login opens the session as Local and re-marks it
+        # Serial afterwards; a desktop logout (always under the compositor
+        # lock) must not land between the two, so the serial pump feeds the
+        # gate inside one compositor lock hold.
+        feed = SERIAL.index("LoginFeedKeyFromSerial(code);")
+        self.assertEqual(SERIAL.count("LoginFeedKeyFromSerial("), 1)
+        self.assertTrue(SERIAL[:feed].rstrip().endswith("drivers::video::CompositorLock();"))
+        self.assertTrue(SERIAL[feed:].split("\n", 2)[1].strip() == "drivers::video::CompositorUnlock();")
+        serial_feed = body(LOGIN, "bool LoginFeedKeyFromSerial(u16 code)")
+        self.assertLess(serial_feed.index("FeedKeyImpl(code)"), serial_feed.index("AuthMarkSessionSerialConsole();"))
+        self.assertNotIn("KLOG_WARN", fn)
+        self.assertNotIn("KLOG_INFO", fn)
+        self.assertEqual(fn.count("KLOG_DEBUG_V("), 2)
+
+        # Every desktop logout goes through it and nothing else ends the session.
+        settings = (KERNEL_DIR / "apps/settings.cpp").read_text(encoding="utf-8")
+        menu = (KERNEL_DIR / "core/menu_dispatch.cpp").read_text(encoding="utf-8")
+        start = menu.index("case 43: // LOG OUT")
+        menu_43 = menu[start : menu.index("case 50:", start)]
+        start = BOOT_TASKS.index("case AeroStartActionKind::LockScreen:")
+        aero_lock = BOOT_TASKS[start : BOOT_TASKS.index("break;", start)]
+        callers = {
+            "settings DoLogOut": body(settings, "void DoLogOut()"),
+            "menu 43": menu_43,
+            "aero-start lock": aero_lock,
+            "LoginSwitchUser": body(LOGIN, "void LoginSwitchUser()"),
+        }
+        for name, src in callers.items():
+            self.assertEqual(src.count("LoginDesktopLogout("), 1, name)
+            for banned in ("AuthLogout(", "LoginReopen(", "LoginStart("):
+                self.assertNotIn(banned, src, name)
+        for name in ("settings DoLogOut", "menu 43", "aero-start lock"):
+            # Desktop logouts raise the GUI gate: the stored mode is Tty
+            # after an autologin boot and a TTY gate lets the mouse through.
+            self.assertIn("LoginDesktopLogout(duetos::core::LoginMode::Gui)", callers[name], name)
+            self.assertIn("DesktopLogoutRefusalText(", callers[name], name)
+            self.assertIn("NotifyKind::Warning", callers[name], name)
+        # Switch-user re-opens in the mode of the gate it was pressed on.
+        self.assertIn("LoginDesktopLogout(g_login.mode)", callers["LoginSwitchUser"])
+
+        # Plain AuthLogout outside auth.cpp: only the secure attention chord
+        # (physical presence: ends any session) and the broker self-test (its
+        # own synthetic session, before any login surface). Nothing calls a
+        # LoginReopen any more.
+        sites = []
+        for path in sorted(KERNEL_DIR.rglob("*.cpp")):
+            rel = path.relative_to(KERNEL_DIR).as_posix()
+            if rel == "security/auth.cpp":
+                continue
+            src = path.read_text(encoding="utf-8", errors="replace")
+            sites += [rel] * len(re.findall(r"\bAuthLogout\(\)", src))
+            self.assertIsNone(re.search(r"\bLoginReopen\(\)", src), rel)
+        self.assertEqual(sorted(sites), ["core/boot_tasks.cpp", "security/broker.cpp"])
+        sas = BOOT_TASKS.index("if (ctrl && alt && (ev.code == 'k' || ev.code == 'K'))")
+        sas_body = BOOT_TASKS[sas : BOOT_TASKS.index("continue;", sas)]
+        self.assertIn("duetos::core::AuthLogout();", sas_body)
+        self.assertIn("secure attention sequence", BOOT_TASKS[sas - 800 : sas])
+        broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
+        tail = broker[broker.index("BrokerSetPromptHook(nullptr);") :]
+        self.assertLess(tail.index("not the desktop logout rule"), tail.index("if (!had_session)"))
+        self.assertLess(tail.index("if (!had_session)"), tail.index("duetos::core::AuthLogout();"))
 
     def test_broker_prompt_names_the_requesting_console(self) -> None:
         broker_h = (KERNEL_DIR / "security/broker.h").read_text(encoding="utf-8")

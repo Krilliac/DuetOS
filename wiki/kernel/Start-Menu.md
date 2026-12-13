@@ -81,6 +81,8 @@ The dispatch handler is `DispatchMenuAction` in
 - `kernel/apps/{netstatus,devicemgr,firewall}.{h,cpp}` — the
   bespoke viewers backing actions 60/61/62.
 - `kernel/security/login.{h,cpp}` — `LoginLock` (action 42)
-  and `LoginReopen` (action 43).
+  and `LoginDesktopLogout` (action 43; ends only a session
+  opened at the local console — see
+  [Auth-and-Login](../security/Auth-and-Login.md)).
 - `kernel/power/reboot.{h,cpp}` — `KernelReboot` (action 40)
   and `KernelHalt` (action 41).

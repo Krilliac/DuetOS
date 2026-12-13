@@ -6539,3 +6539,53 @@ if(NOT MSVC)
     target_compile_definitions(test_probes_arm_h14 PRIVATE DUETOS_HOST_TEST=1)
     target_sources(test_probes_arm_h14 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/debug/probes.cpp")
 endif()
+# gl: desktop (GUI) logouts end only a session opened at the local console, only the one they checked, and raise the
+# GUI gate. Real auth.cpp + the real login.cpp gate bodies (LoginDesktopLogout, ReopenGateIn, LoginReopenGate,
+# GateModeForDisplay, LoginLock, LoginSwitchUser) and Settings DoLogOut (settings.cpp): a COM1 / drsh session survives
+# a desktop logout; a login landing after the check survives; a desktop logout raises the GUI gate even when the stored
+# mode is Tty; the lock follows the display. GL_HAVE_DESKTOP_LOGOUT / GL_DESKTOP_LOGOUT_TAKES_MODE follow login.cpp,
+# so an earlier tree still builds and fails (RED) instead of failing to configure.
+add_host_test(auth_gui_logout_gl)
+target_compile_definitions(test_auth_gui_logout_gl PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_W2G_AUTH_WINDOW_TEST=1)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/login.cpp" _gl_login_src)
+string(FIND "${_gl_login_src}" "\nDesktopLogoutResult LoginDesktopLogout(" _gl_login_pos)
+if(NOT _gl_login_pos EQUAL -1)
+    target_compile_definitions(test_auth_gui_logout_gl PRIVATE GL_HAVE_DESKTOP_LOGOUT=1)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void ClearField" gl_login_clear_field)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void CopyName" gl_login_copy_name)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginReopenGate" gl_login_reopen_gate)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginSwitchUser" gl_login_switch_user)
+    host_kernel_function(auth_gui_logout_gl security/login.cpp "void LoginLock" gl_login_lock)
+else()
+    foreach(_gl_inc gl_login_clear_field gl_login_copy_name gl_login_reopen_gate gl_login_switch_user gl_login_lock)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${_gl_inc}.inc" CONTENT "\n")
+    endforeach()
+endif()
+string(FIND "${_gl_login_src}" "\nDesktopLogoutResult LoginDesktopLogout(LoginMode " _gl_login_mode_pos)
+if(NOT _gl_login_mode_pos EQUAL -1)
+    target_compile_definitions(test_auth_gui_logout_gl PRIVATE GL_DESKTOP_LOGOUT_TAKES_MODE=1)
+endif()
+host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "DesktopLogoutResult LoginDesktopLogout" gl_login_desktop_logout)
+host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "void ReopenGateIn" gl_login_reopen_gate_in)
+host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "LoginMode GateModeForDisplay" gl_login_gate_mode_for_display)
+host_kernel_function(auth_gui_logout_gl apps/settings.cpp "void DoLogOut" gl_settings_do_log_out)
+target_sources(
+    test_auth_gui_logout_gl
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_gui_logout_gl PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_gui_logout_gl PRIVATE Threads::Threads)

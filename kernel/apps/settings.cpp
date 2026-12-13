@@ -141,8 +141,15 @@ void DoLogOut()
     // Persist theme + window positions before the gate goes up
     // so the next login lands in the same layout the user left.
     duetos::core::SessionRestoreSave();
-    duetos::core::AuthLogout();
-    duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+    // A desktop logout ends only a session opened at the local console, and
+    // only the one it checked (LoginDesktopLogout); a COM1 / drsh session
+    // stays and the refusal is shown. The gate goes up in GUI mode: the
+    // stored mode can be a stale Tty, and only the GUI gate holds back
+    // desktop mouse input.
+    const char* refusal =
+        duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
+    if (refusal != nullptr)
+        duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
 }
 
 void DoTzDown()

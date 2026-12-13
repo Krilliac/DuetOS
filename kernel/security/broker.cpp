@@ -605,6 +605,10 @@ void BrokerSelfTest()
 
     BrokerSetPromptHook(nullptr);
 
+    // Plain AuthLogout, not the desktop logout rule (LoginDesktopLogout):
+    // this ends the synthetic admin session the self-test opened itself,
+    // inside the boot self-test window before any login surface exists, so
+    // no other console can have opened a session to protect.
     if (!had_session)
         duetos::core::AuthLogout();
 

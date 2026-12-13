@@ -97,10 +97,10 @@ struct State
 
     // Lock-screen same-user-only policy. When `locked` is true the
     // gate is up because LoginLock fired (vs. LoginStart on a fresh
-    // boot or LoginReopen after a logout). `locked_user` holds the
+    // boot or LoginReopenGate after a logout). `locked_user` holds the
     // username that was active at lock time so the unlock path can
     // refuse credentials for any other account. Cleared on
-    // successful unlock and on LoginReopen.
+    // successful unlock and on LoginReopenGate.
     bool locked;
     char locked_user[kUsernameFieldMax];
 
@@ -1138,15 +1138,12 @@ void LoginFocusPassword()
     GuiRepaint();
 }
 
-void LoginReopen()
+namespace
 {
-    AuthLogout();
-    LoginReopenGate();
-}
 
-void LoginReopenGate()
+// Clear the form and the lock policy, then raise the gate in `mode`.
+void ReopenGateIn(LoginMode mode)
 {
-    const LoginMode mode = g_login.mode;
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
     g_login.status = nullptr;
@@ -1159,27 +1156,104 @@ void LoginReopenGate()
     LoginStart(mode);
 }
 
+// The gate mode that matches what is on screen: the GUI gate on the
+// desktop (only it holds back desktop mouse input), the TTY banner on the
+// full-screen console.
+LoginMode GateModeForDisplay()
+{
+    return duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Desktop ? LoginMode::Gui
+                                                                                                    : LoginMode::Tty;
+}
+
+} // namespace
+
+void LoginReopenGate()
+{
+    // The display's mode, not the stored one (the zero value Tty after an
+    // autologin=1 boot): shell `logout` typed in a desktop terminal must
+    // raise the GUI gate, the one that holds back desktop mouse input.
+    ReopenGateIn(GateModeForDisplay());
+}
+
 bool LoginIsLocked()
 {
     return g_login.locked;
+}
+
+DesktopLogoutResult LoginDesktopLogout(LoginMode gate_mode)
+{
+    // One snapshot: the session the desktop is acting on. Desktop input is
+    // treated as a Local line, so it may end only a session opened at the
+    // local console: a COM1 or drsh session is not this console's to end
+    // (AuthSnapshotOwnedByLine, the shell `logout` rule). Refusals are an
+    // expected outcome the caller shows to the user, so they log at DEBUG
+    // only.
+    // GAP: input events carry no source, and the drsh desktop channel injects
+    // keys and mouse packets into the same queues, so a connected drsh desktop
+    // client counts as Local here — revisit when input events carry their source.
+    const AuthSessionSnapshot session = AuthCurrentSession();
+    if (!session.active)
+    {
+        // Nothing to end. No AuthLogout: it could only end a session another
+        // console opened after the check above.
+        ReopenGateIn(gate_mode);
+        return DesktopLogoutResult::NoSession;
+    }
+    if (!AuthSnapshotOwnedByLine(session, AuthChannel::Local))
+    {
+        KLOG_DEBUG_V("login", "desktop logout refused: session not opened at the local console", session.generation);
+        return DesktopLogoutResult::NotLocal;
+    }
+    // End it only if it is still the session checked above: a login on
+    // another console since the snapshot moved the generation and survives.
+    if (!AuthLogoutIfGeneration(session.generation, nullptr, 0))
+    {
+        KLOG_DEBUG_V("login", "desktop logout refused: session changed since the check", session.generation);
+        return DesktopLogoutResult::SessionChanged;
+    }
+    ReopenGateIn(gate_mode);
+    return DesktopLogoutResult::Ended;
 }
 
 void LoginSwitchUser()
 {
     if (!g_login.locked)
     {
-        // Caller assumed the gate is locked; if it isn't,
-        // LoginReopen still does the right thing (logs out +
-        // re-opens), but log the surprise so a misuse surfaces.
+        // Caller assumed the gate is locked; if it isn't, the desktop
+        // logout below still does the right thing (ends the local session
+        // + re-opens), but log the surprise so a misuse surfaces.
         KLOG_WARN("login", "LoginSwitchUser called outside of locked state");
     }
-    KLOG_INFO_S("login", "switch-user requested from locked gate", "previous", g_login.locked_user);
-    LoginReopen();
+    // DEBUG, not INFO: a held chord against a COM1 session repeats this per
+    // key press, and the outcome (session end INFO, or the status line) is
+    // the real record.
+    KLOG_DEBUG_S("login", "switch-user requested from locked gate", "previous", g_login.locked_user);
+    // The switch-user chord is local keyboard input on the gate, not the
+    // secure attention sequence: it follows the desktop logout rule. On a
+    // refusal the gate stays locked to the same user and says why. The gate
+    // re-opens in the mode of the gate the chord was pressed on: it is up,
+    // so the stored mode is the one on screen, and switching surfaces under
+    // the user's hands (a GUI panel on the TTY console or the reverse) would
+    // be wrong either way.
+    switch (LoginDesktopLogout(g_login.mode))
+    {
+    case DesktopLogoutResult::NotLocal:
+        g_login.status = "SWITCH USER REFUSED: SESSION WAS NOT OPENED AT THIS CONSOLE";
+        LoginRepaint();
+        break;
+    case DesktopLogoutResult::SessionChanged:
+        g_login.status = "SWITCH USER REFUSED: SESSION CHANGED";
+        LoginRepaint();
+        break;
+    case DesktopLogoutResult::Ended:
+    case DesktopLogoutResult::NoSession:
+        break;
+    }
 }
 
 void LoginLock()
 {
-    // Same as LoginReopen minus the AuthLogout — the session
+    // Like LoginReopenGate but WITHOUT ending anything — the session
     // stays valid under the hood, the gate just intercepts kbd
     // until credentials are re-entered. Capture the active user
     // so the unlock submit path can refuse credentials for any
@@ -1187,8 +1261,10 @@ void LoginLock()
     // no session is active when LoginLock fires (programmer
     // error — locking an empty desktop), fall back to a regular
     // login gate without the same-user constraint so the box
-    // doesn't become unreachable.
-    const LoginMode mode = g_login.mode;
+    // doesn't become unreachable. The mode follows the display, not the
+    // stored mode: after an autologin=1 boot that is the zero value Tty, and
+    // a TTY gate on the desktop leaves the windows taking mouse clicks.
+    const LoginMode mode = GateModeForDisplay();
     const char* active = AuthCurrentUserName();
     if (active != nullptr && active[0] != '\0')
     {

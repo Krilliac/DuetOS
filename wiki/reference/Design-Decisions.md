@@ -16601,3 +16601,14 @@ Rejected:
 
 Rejected:
 - Accepting the state and logging 'not implemented' on every fire, which told the operator a suspend was armed when it never was.
+
+### Desktop logouts end only the observed Local session and raise the GUI gate (2026-12-13, lane gl)
+A desktop (GUI) logout ends only a session opened at the local console, and only the session it checked. `LoginDesktopLogout(LoginMode gate_mode)` (`kernel/security/login.cpp`) takes one `AuthCurrentSession` snapshot, refuses unless `AuthSnapshotOwnedByLine(session, AuthChannel::Local)` holds, ends it through `AuthLogoutIfGeneration`, and then raises the gate in the caller's mode. A COM1 or drsh session stays open, and so does a login that lands on another console after the check; the caller shows the refusal text. Settings Log Out, Start menu action 43 and the Aero Start entry pass `LoginMode::Gui`: the stored `g_login.mode` is zero-initialised to Tty and stays Tty after an `autologin=1` boot, and only the GUI gate holds back desktop mouse input. `LoginSwitchUser` (Ctrl+Alt+S) passes the stored mode, because its only caller runs while the gate is up and locked, where `LoginStart` has just stored the mode of the gate on screen. `LoginLock` and shell `logout` (`LoginReopenGate`) take their mode from the display (`GetDisplayMode`), never from the stored mode. Ctrl+Alt+K stays an unconditional `AuthLogout` on an unlocked desktop: it is the secure attention sequence that lets a person at the keyboard reclaim the desktop from any session. `LoginReopen` (unconditional logout plus gate) was removed; older entries above that name it describe the code before this lane.
+
+Known limit: input events carry no source, and the drsh desktop channel injects keys and mouse packets into the local queues, so a connected drsh desktop client counts as Local for this rule (a `// GAP:` in `LoginDesktopLogout`).
+
+Rejected:
+- A desktop logout that ends whatever session is open: a click on the local desktop ended a COM1 or drsh operator's session.
+- Re-opening the gate in the stored mode: after an autologin boot it raised the TTY gate on the desktop, and the windows behind it kept taking mouse clicks.
+- Forcing GUI mode for switch-user: on a `boot=tty` machine it would paint the GUI panel over the TTY console.
+- Applying the desktop rule to Ctrl+Alt+K as well: it would remove the only keyboard path that reclaims an unlocked desktop from a remote session.
