@@ -1130,41 +1130,25 @@ not done.
 
 ### Linux dynamic runtime — musl loader, `/usr` layout, CPython (then glibc)
 
-- **Status:** kernel half present, userland half absent.
-- **Today:** the kernel honours `PT_INTERP`. `SpawnElfLinux` reads the
-  interpreter path (`ElfReadInterp`), loads it with `LoadLinuxInterpElf` and
-  maps it with `ElfLoadEx` (`kernel/proc/spawn.cpp`,
-  `kernel/loader/elf_loader.cpp`); `execve` does the same
-  (`kernel/subsystems/linux/syscall.cpp`). The lookup tries the exact path,
-  then fixed fallbacks: `/lib64/ld-musl-x86_64.so.1`,
-  `/usr/lib/ld-musl-x86_64.so.1`, and four glibc `ld-linux-x86-64.so.2`
-  locations (`kMuslLdFallbacks` / `kGlibcLdFallbacks`). Syscalls a libc needs
-  exist: `mmap` (file-backed via `linux_file_mmap.cpp`), `clone`/`clone3`,
-  `fork`, `futex`, `arch_prctl`, `set_tid_address`
-  (`linux_syscall_table_generated.h`). **No `ld.so`, libc or `/usr` tree ships
-  in the OS image**; dynamic binaries run only when a host glibc closure is
-  staged by `tools/test/run-elf.sh` ([Linux ABI](../subsystems/Linux-ABI.md),
+- **Status:** musl half landed (staged, not shipped); CPython and glibc absent.
+- **Today:** `PT_INTERP` loading, the musl/glibc fallback tables and the
+  libc syscall surface are in the tree (`kernel/proc/spawn.cpp`,
+  `kernel/loader/elf_loader.cpp`). `tools/build/build-linux-dyn-test.sh`
+  stages musl 1.2.4 (`/lib/ld-musl-x86_64.so.1`, `/etc/ld-musl-x86_64.path`,
+  the MIT notice) plus a dynamic `dyn_main` that `dlopen`s
+  `/usr/lib/libdynplugin.so`, and `tools/test/linux-dyn-smoke.sh` boots it
+  to `[linux-dyn] RESULT PASS`. Package and licence notes:
+  `third_party/musl/README.md`. The image does not carry musl by default;
+  the tree is staged on the FAT32 root ([Linux ABI](../subsystems/Linux-ABI.md),
   "Dynamic linking").
-- **Scope:** (1) build musl and stage `ld-musl-x86_64.so.1` + `libc.so` into
-  the image at the fallback path the kernel already searches; (2) define the
-  image's `/usr` layout (`/usr/lib`, `/usr/bin`, `/usr/share`) and have the
-  image builder and mount table place it. Open routing already works:
-  `DoOpenat` in `syscall_file.cpp` dispatches through
-  `fs::VfsMapPathForProcess` across RamVol, FAT32, DuetFS, ext4, NTFS and
-  exFAT (line 1512), and FAT32 volume 0 is only the last fallback (line
-  1814). The stat path (`LinuxStatCanonicalPath`, lines 1317-1320, fallback
-  1423) behaves the same way. The remaining work is
-  the image-builder and mount-table setup for the `/usr` volume, which is not
-  in the tree today (`tools/build/`); (3) a dynamically linked musl
-  "hello" and a `dlopen` test; (4) CPython built against musl, running a
-  script that uses `os`, `threading`, `socket` and `ctypes`-free stdlib;
-  (5) only then ship glibc (a host-staged glibc closure already loads via
-  `run-elf.sh`; shipping it adds `ld.so.cache`, locale and NSS data, and the
-  `/proc`/`/sys` surface it probes).
-- **Acceptance:** `tools/test/profile-boot-smoke.sh` gains a profile that
-  boots the image, runs a dynamic musl binary that prints a `dlopen`ed
-  symbol, then `python3 -c "import sys, json, threading; print(...)"`
-  and greps a PASS line. Host test pinning the fallback path table.
+- **Scope (remaining):** (1) image-builder and mount-table support for a
+  shipped `/usr` tree (DuetFS root layout; `tools/build/`); (2) CPython
+  built against musl, running a script that uses `os`, `threading`, `socket`
+  and the `ctypes`-free stdlib; (3) only then ship glibc (`ld.so.cache`,
+  locale and NSS data, and the `/proc`/`/sys` surface it probes).
+- **Acceptance:** a boot smoke that runs `python3 -c "import sys, json,
+  threading; print(...)"` and greps a PASS line; a host test pinning the
+  loader fallback tables (`kMuslLdFallbacks` / `kGlibcLdFallbacks`).
 - **Depends on:** image-builder and mount-table support for the `/usr` tree
   (`tools/build/`); file routing itself is already process-root aware.
 - **Blocks:** native compilers (below), PyTorch, any Linux userland.

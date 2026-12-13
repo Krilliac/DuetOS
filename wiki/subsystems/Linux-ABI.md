@@ -240,11 +240,33 @@ kernel honours `PT_INTERP` and maps the interpreter (see
 - **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
   interpreter from the guest filesystem and maps it with `AT_BASE` set
   (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).
-  No `ld.so` or libc ships in the OS image; a dynamic binary runs only when
-  a host-supplied loader and shared libraries are staged at their exact guest
-  paths (`tools/test/run-elf.sh` copies a host glibc, its `ld-linux` and the
-  `ldd` closure onto the FAT32 image). Static binaries are the validated
-  default; a missing interpreter fails the spawn.
+  The stock image does not carry a libc yet: `tools/build/build-linux-dyn-test.sh`
+  builds a guest tree (musl 1.2.4 `libc.so` as `/lib/ld-musl-x86_64.so.1`,
+  `/etc/ld-musl-x86_64.path`, a dynamically linked `/usr/bin/dyn_main` that uses
+  `printf`, `malloc`, `pthread_create`/`join` and `dlopen`s
+  `/usr/lib/libdynplugin.so`) and `tools/test/linux-dyn-smoke.sh` stages it with
+  `DUETOS_STAGE_DIRS="=<tree>"`, boots with `elfexec=usr/bin/dyn_main` and greps
+  `[linux-dyn] RESULT PASS`. Before spawning, `ElfexecDeferredTask` and
+  `PeexecDeferredTask` in `kernel/core/boot_bringup.cpp` share one bounded wait
+  (`WaitForBootExecMounts`). It waits until `BootBringupDevices` has finished
+  its one-shot `/disk/N` mount loop (a release/acquire flag), FAT volume 0
+  exists and `/tmp` is the RamVol mount. It then checks once that `/disk/0`
+  names FAT volume 0. A volume that registered after the loop never gets a
+  `/disk/0` mount, so the check logs a WARN and the spawn goes ahead rather
+  than stalling. The wait is bounded at about 180 s, which covers a debug TCG
+  boot, and running out also logs a WARN naming the missing condition, then
+  goes ahead. With the disk already probed, the spawn follows the mount loop
+  within one 100 ms poll. Licence and version notes for the staged musl:
+  `third_party/musl/README.md`. glibc closures still load through
+  `tools/test/run-elf.sh`. A missing interpreter fails the spawn. GAP: the
+  tree is staged on the FAT32 root and found through the `/disk/0` fallback in
+  `ReadLinuxElfFile`; a DuetFS root layout and a `/usr` mount are not built yet.
+- **musl runtime findings (fixed)** — `clone` used to refuse any child stack
+  that was not 16-byte aligned (`LinuxValidateCloneStack`), but musl's `__clone`
+  passes `(top & -16) - 8`, so every `pthread_create` failed with `-EINVAL`.
+  Linux has no alignment demand; only null and non-user addresses are refused
+  (`tests/host/test_linux_security_hardening.cpp`). GAP: `membarrier` supports
+  only `QUERY`; musl falls back.
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.
 

@@ -585,6 +585,8 @@ bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8**
         return true;
 
     // Multiarch fallback locations for Debian/Ubuntu/Alpine sysroots hosted on disk.
+    // GAP: kMuslLdFallbacks / kGlibcLdFallbacks are not pinned by a host test (function-local to this
+    // TU) - lift them into a header when spawn.cpp gains a host-test seam.
     if (StrEndsWith(interp_path, "/ld-linux-x86-64.so.2"))
     {
         static constexpr const char* kGlibcLdFallbacks[] = {

@@ -1342,11 +1342,13 @@ i64 DoMunlockall()
 // threads. cmd=0 is MEMBARRIER_CMD_QUERY which reports the
 // bitmask of supported commands. v0 supports none, so QUERY
 // returns 0 (which IS the documented "no commands" response).
-// Other commands: -EINVAL. Real callers handle this by
-// falling back to atomic-fence intrinsics they generate
-// themselves.
+// Other commands: -EINVAL. musl's membarrier emulation then
+// falls back to signal-based barriers of its own.
 i64 DoMembarrier(u64 cmd, u64 flags)
 {
+    // GAP: no MEMBARRIER_CMD_* beyond QUERY (an empty mask) - add an IPI-backed
+    // barrier when a caller needs one. musl's dlopen TLS install uses it only while
+    // other threads are alive; the dynamic-musl smoke does not cover that path.
     (void)flags;
     if (cmd == 0)
         return 0;

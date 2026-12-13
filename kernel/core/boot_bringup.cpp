@@ -516,6 +516,13 @@ constinit bool g_uefi_read_vars = false;
 // `DuetosBootInfo::mb_info_phys` on direct UEFI handoff.
 constinit duetos::uptr g_resolved_mb_info_phys = 0;
 
+// Set once, with a release store, right after BootBringupDevices' one-shot
+// /disk/N mount loop. The boot-time exec tasks (peexec / elfexec) load it with
+// acquire before they trust the mount table: every VfsMount the boot thread
+// issued before the store (/tmp in BootBringupKernelServices, /disk/N in the
+// loop) is then visible to their unlocked VfsMountResolve reads. Never cleared.
+constinit bool g_boot_disk_mounts_published = false;
+
 bool CmdlineEnablesExpensiveSelfTests(const char* cmdline)
 {
     // Explicit opt-in ONLY. Deliberately not triggered by `smoke=` —
@@ -3039,6 +3046,12 @@ void BootBringupDevices(bool force_net_smoke)
     // "/disk/<idx>" routing prefix — the longest-prefix resolver
     // produces the same routing decision the legacy parser made,
     // but now gated on actual mount-table entries.
+    //
+    // This loop runs once. A FAT volume that registers later (the
+    // sysvol-settle task's late storage passes, or the exec tasks' own
+    // probes) gets no /disk/N mount, so the publish flag below marks
+    // "the loop is done", not "volume 0 is mounted". The exec tasks
+    // check /disk/0 themselves after acquiring it.
     {
         char mp[16] = "/disk/0";
         for (duetos::u32 i = 0; i < duetos::fs::fat32::Fat32VolumeCount() && i < 10; ++i)
@@ -3047,6 +3060,7 @@ void BootBringupDevices(bool force_net_smoke)
             mp[7] = '\0';
             (void)duetos::fs::VfsMount(mp, duetos::fs::FsType::Fat32, i);
         }
+        __atomic_store_n(&g_boot_disk_mounts_published, true, __ATOMIC_RELEASE);
     }
 
     // Now that FAT32 volumes are probed and mounted, load any guard
@@ -3438,27 +3452,80 @@ bool PrepareEnableJitWx(duetos::core::Process* child, void*)
     return true;
 }
 
-void PeexecDeferredTask(void*)
+// Bounded readiness wait shared by PeexecDeferredTask and ElfexecDeferredTask
+// (deferred-task context only: it sleeps). `tag` is the klog subsystem.
+// Returns Fat32Volume(0), which is null only when the bound ran out with no
+// FAT volume at all.
+//
+// Ready means all three of: BootBringupDevices has finished its one-shot
+// /disk/N mount loop (g_boot_disk_mounts_published, acquire load), FAT volume
+// 0 exists (late block devices are re-probed while it does not), and /tmp is
+// the RamVol mount. The spawned image resolves its paths through those
+// mounts. With the disk already probed this adds at most one poll period
+// after the mount loop.
+//
+// The mount loop never runs again, so a volume 0 that registers after it
+// (the sysvol-settle task's late passes, or the re-probe below) is never
+// mounted at /disk/0. Waiting for that mount would only stall, so /disk/0 is
+// checked once after the ready point: a mismatch WARNs and we go ahead. A
+// timeout of the bound itself also WARNs. Neither path is silent.
+//
+// Data race: VfsMountResolve reads the mount table without a lock, so it is
+// called only after the acquire load has seen the flag. That load makes every
+// VfsMount the boot thread issued before the release store (/tmp, /disk/N)
+// happen-before our reads, and nothing on the boot path rewrites those
+// entries afterwards. Slots that later boot-thread mounts fill (DuetFS,
+// /disk/exfatN) can still be written while we scan them. The table is static
+// storage, so there is no use-after-free, but that overlap stays a formal
+// race until the mount table itself takes a lock.
+const duetos::fs::fat32::Volume* WaitForBootExecMounts(const char* tag)
 {
     namespace fat = duetos::fs::fat32;
     const fat::Volume* v = nullptr;
-    for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
+    const char* missing = "disk mount loop not finished";
+    for (duetos::u32 tries = 0; tries < 1800; ++tries) // ~180 s @ 100 ms
     {
         v = fat::Fat32Volume(0);
-        if (v != nullptr)
+        if (v == nullptr)
         {
-            break;
+            // Serialised with the boot probe and the settle task (GptProbe
+            // static scratch; fs/system_volume.h).
+            duetos::fs::SystemVolumeStorageProbeAll();
+            v = fat::Fat32Volume(0);
         }
-        // Serialised with the boot probe and the settle task (GptProbe
-        // static scratch; fs/system_volume.h).
-        duetos::fs::SystemVolumeStorageProbeAll();
-        v = fat::Fat32Volume(0);
-        if (v != nullptr)
+        if (__atomic_load_n(&g_boot_disk_mounts_published, __ATOMIC_ACQUIRE))
         {
-            break;
+            const char* sub = nullptr;
+            const auto* m_tmp = duetos::fs::VfsMountResolve("/tmp", &sub);
+            if (m_tmp == nullptr || m_tmp->fs_type != duetos::fs::FsType::RamVol)
+            {
+                missing = "/tmp is not the RamVol mount";
+            }
+            else if (v == nullptr)
+            {
+                missing = "no FAT volume 0";
+            }
+            else
+            {
+                const auto* m_disk = duetos::fs::VfsMountResolve("/disk/0", &sub);
+                if (m_disk == nullptr || m_disk->fs_type != duetos::fs::FsType::Fat32 ||
+                    fat::Fat32Volume(m_disk->block_handle) != v)
+                {
+                    KLOG_WARN(tag, "/disk/0 is not FAT volume 0 (volume came after the mount loop); going ahead");
+                }
+                return v;
+            }
         }
         duetos::sched::SchedSleepTicks(10); // ~100 ms; yields so storage can come online
     }
+    KLOG_WARN_S(tag, "boot mount wait timed out after ~180 s; going ahead", "missing", missing);
+    return v;
+}
+
+void PeexecDeferredTask(void*)
+{
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* const v = WaitForBootExecMounts("peexec");
     if (v == nullptr)
     {
         SerialWrite("[peexec] FAIL: timed out waiting for a FAT volume\n");
@@ -3615,23 +3682,9 @@ duetos::u32 SplitElfexecArgs(char* mutable_args, const char* exec_path, const ch
 void ElfexecDeferredTask(void*)
 {
     namespace fat = duetos::fs::fat32;
-    const fat::Volume* v = nullptr;
-    for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
-    {
-        v = fat::Fat32Volume(0);
-        if (v == nullptr)
-        {
-            duetos::fs::SystemVolumeStorageProbeAll(); // serialised, as in PeexecDeferredTask
-            v = fat::Fat32Volume(0);
-        }
-        const char* sub = nullptr;
-        const auto* m_disk = duetos::fs::VfsMountResolve("/disk/0", &sub);
-        const auto* m_tmp = duetos::fs::VfsMountResolve("/tmp", &sub);
-        if (v != nullptr && m_disk != nullptr && m_disk->fs_type == duetos::fs::FsType::Fat32 && m_tmp != nullptr &&
-            m_tmp->fs_type == duetos::fs::FsType::RamVol)
-            break;
-        duetos::sched::SchedSleepTicks(10);
-    }
+    // Same bounded readiness wait as PeexecDeferredTask. The read loop below
+    // re-probes and reports its own failure, so a null volume 0 still goes on.
+    (void)WaitForBootExecMounts("elfexec");
 
     constexpr duetos::u64 kElfExecMaxBytes = 64u << 20; // 64 MiB
     duetos::u8* elfexec_buf = nullptr;

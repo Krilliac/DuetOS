@@ -517,7 +517,7 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         return DoFork(flags, child_stack, ptid_user, ctid_user, tls);
     }
     if (!LinuxValidateCloneStack(child_stack))
-        return kEINVAL; // must be non-zero, 16-byte aligned, and canonical user VA
+        return kEINVAL; // must be non-zero and a canonical user VA (no alignment demand: musl passes 8 mod 16)
     // Honour zero RLIMIT_NPROC upfront; CreateUserTask also enforces the hard
     // per-process live-task ceiling atomically under g_sched_lock.
     if (__atomic_load_n(&proc->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE) == 0)

@@ -263,6 +263,7 @@ jobs:
           python3 tools/test/test-syscall-doc-preserve-contract.py
           python3 tools/test/test-thread-group-contract.py
           python3 tools/test/test-watchdog-nonblocking-contract.py
+          python3 tools/test/test-boot-exec-mount-wait-contract.py
           python3 tools/test/test-check-syscall-arg-contracts.py
           python3 tools/test/test-check-spinlock-log-order.py
       - name: Configure

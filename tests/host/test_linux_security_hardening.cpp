@@ -61,9 +61,10 @@ void TestC1CanonicalAndSigactionValidation()
 
 void TestC1CloneAndClone3StackValidation()
 {
-    // clone() child_stack must be non-zero, 16-byte aligned, canonical user VA.
+    // clone() child_stack must be non-zero and a canonical user VA. Alignment is
+    // not checked: musl's __clone passes (top & -16) - 8 (8 mod 16).
     EXPECT_FALSE(LinuxValidateCloneStack(0));
-    EXPECT_FALSE(LinuxValidateCloneStack(0x00007FFFFFFFE008ULL));
+    EXPECT_TRUE(LinuxValidateCloneStack(0x00007FFFFFFFE008ULL));
     EXPECT_TRUE(LinuxValidateCloneStack(0x00007FFFFFFFE000ULL));
     EXPECT_FALSE(LinuxValidateCloneStack(0x0000800000000000ULL));
     EXPECT_FALSE(LinuxValidateCloneStack(0x4141414141414140ULL));

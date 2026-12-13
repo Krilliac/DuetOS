@@ -16421,3 +16421,36 @@ COM1 presence is judged on every read (an LSR of 0xFF, the floating bus, is neve
 ### FAT32 system-reserved gate decides only from bounded-failing walks (2026-12-13)
 
 The FAT32 system-reserved gate (fat32_reserved.cpp) decides only from WalkDirOnDisk walks (whole chain, 2 MiB FAT32 bound, fails past it or on any read or link error), never from WalkDirChain. WalkDirChain stops after 64 clusters and reports the walk complete, so a gate built on it misses /boot or /EFI records, or their subdirectories, past cluster 64 and allows writes into a reserved tree. Rejected: raising WalkDirChain's cap in place. Lookups, listings and the mount-time root snapshot rely on its fixed-cost behaviour, and none of them decides whether a write may proceed. The general rule: any check that lets a write through must use a walk that fails, rather than stops quietly, at its bound.
+
+### Linux dynamic runtime: musl staged from the host package, on the FAT32 root
+
+- **musl's loader and libc ship as the host package binary, not a vendored
+  source build.** `tools/build/build-linux-dyn-test.sh` stages the `musl`
+  package's `libc.so` as `/lib/ld-musl-x86_64.so.1` (plus
+  `/etc/ld-musl-x86_64.path` and the MIT notice under
+  `/usr/share/doc/musl/`); version and licence are recorded in
+  `third_party/musl/README.md`. Ruled out: committing musl sources or a
+  prebuilt binary (a second copy to keep patched and licensed) and
+  downloading from arbitrary URLs.
+- **The tree is staged onto the FAT32 root through `DUETOS_STAGE_DIRS`, on
+  demand.** The image does not carry musl by default; a DuetFS root layout
+  for `/lib` and `/usr` is still a GAP (Linux-ABI.md). Ruled out for this
+  slice: reshaping the DuetFS root before any consumer needs it.
+- **`clone` accepts any non-null canonical user `child_stack`, not only a
+  16-byte aligned one.** musl's `pthread_create` hands `__clone` a stack
+  whose entry-point argument slot leaves it 8 mod 16 at the call, so the
+  old alignment check refused every thread. This is safe: the value is only
+  copied into the child's saved `rsp` and never dereferenced by the
+  kernel, and signal delivery re-validates and re-aligns from whatever
+  `rsp` the guest holds. Ruled out: rounding the pointer in the kernel,
+  which would silently move the guest's TLS-adjacent stack top.
+- **Boot-time `elfexec=` / `peexec=` wait for the end of the boot mount
+  loop, not for a mount.** The boot-time exec tasks wait on a release/acquire
+  flag published after BootBringupDevices' one-shot /disk/N mount loop, then
+  check /disk/0 once and WARN and go ahead on a mismatch. Ruled out: polling
+  for the /disk/0 mount itself, which never appears for a volume that
+  registers after the loop and so stalls the whole bound.
+- **The dynamic-ELF smoke is a standalone script
+  (`tools/test/linux-dyn-smoke.sh`), not a `profile-boot-smoke.sh`
+  profile.** It needs a host musl package and a full-disk `elfexec=` boot,
+  which the CI runners do not carry. It joins CI when a runner stages musl.

@@ -60,9 +60,13 @@ inline constexpr bool LinuxValidateSigactionRestorer(u64 flags, u64 restorer_va)
     return (flags & kLinuxSaRestorerFlag) == 0 || restorer_va == 0 || LinuxIsCanonicalUserVa(restorer_va);
 }
 
+// Linux places no alignment demand on the clone() child stack: musl's __clone
+// hands the kernel (top & -16) - 8 (the entry-point argument is stored just
+// below top, then popped in the child; fn travels in a register), so an 8-mod-16 stack is the
+// normal pthread_create shape. Only null and non-user VAs are refused.
 inline constexpr bool LinuxValidateCloneStack(u64 child_stack)
 {
-    return child_stack != 0 && (child_stack & 0xFULL) == 0 && LinuxIsCanonicalUserVa(child_stack);
+    return child_stack != 0 && LinuxIsCanonicalUserVa(child_stack);
 }
 
 inline constexpr bool LinuxComputeClone3StackTop(u64 stack_base, u64 stack_size, u64* out_top)
