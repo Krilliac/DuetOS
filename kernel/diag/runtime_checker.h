@@ -433,6 +433,37 @@ u64 RuntimeCheckerScan();
 /// ignoring the return value.
 void RuntimeCheckerTick();
 
+/// The disk installer's boot-sector write window. Holds the checker's
+/// boot-sector lock (the one CheckBootSectors and the baseline capture take)
+/// for its whole lifetime, so no scan reads or re-baselines LBA 0/1 of any
+/// disk while the installer's install-grant write is in flight. The
+/// destructor runs the narrow re-baseline for `handle` only, on every exit
+/// path including a failed or partial GPT write: for each of LBA 0/1 it
+/// takes the block layer's install-grant mark (BlockInstallAuthorizedHashTake)
+/// and, when one exists, reads the sector back. On-disk hash == marked hash:
+/// the baseline moves to it. Different: BootSectorModified is reported (the
+/// sector changed after the authorized write). Read-back failed: the
+/// baseline moves to the marked hash, so the next scan compares the disk
+/// against exactly what the authorized write put there. No mark: nothing
+/// changes. No other check runs from the window.
+///
+/// Construct it AFTER the drivers::storage::BlockInstallGrant it pairs with,
+/// in the same scope, so it is destroyed first (the marks die with the
+/// grant). Task context only (may sleep on the lock); construct and destroy
+/// on the same task. Not copyable or movable.
+class BootSectorInstallWindow
+{
+  public:
+    explicit BootSectorInstallWindow(u32 handle);
+    ~BootSectorInstallWindow();
+    BootSectorInstallWindow(const BootSectorInstallWindow&) = delete;
+    BootSectorInstallWindow& operator=(const BootSectorInstallWindow&) = delete;
+
+  private:
+    u32 m_handle;
+    bool m_locked;
+};
+
 /// Note that a process has just crossed an FS write-rate cap.
 /// Called from `RecordFsWrite` (kernel/proc/process.cpp) when
 /// the per-process window byte count exceeds the cap for the

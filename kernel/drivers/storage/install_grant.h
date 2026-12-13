@@ -15,19 +15,22 @@
  * Rules the state enforces:
  *   - At most one grant is active system-wide (single use per install; a
  *     second acquire fails until the first is released).
- *   - A grant is bound to ONE block handle and that slot's generation, and
- *     acquisition names the generation the caller validated (a slot reused
- *     between validation and acquire is refused). A hot-unplug / slot reuse
- *     or `InvalidateHandle` ends it.
- *   - `Covers` is true only for that handle + generation. Every other
- *     device keeps its boot-sector protection.
+ *   - A grant is bound to ONE block handle, that slot's generation AND the
+ *     task that acquired it. Acquisition names the generation the caller
+ *     validated (a slot reused between validation and acquire is refused).
+ *     A hot-unplug / slot reuse or `InvalidateHandle` ends it.
+ *   - `Covers` is true only for that handle + generation + owner task. A
+ *     write to the same disk from any other task (a concurrent `mkfs`, a
+ *     RAID member write, another console's shell line) keeps the full
+ *     boot-sector protection, and every other device does too.
  *   - A write that passed the guard AND succeeded under the grant records
  *     the FNV-1a hash of the exact sector written, per (handle, LBA 0/1).
- *     The health checker re-baselines a changed boot sector only when the
- *     on-disk hash equals that recorded hash (`TakeAuthorized`); a sector
- *     that differs (anything written out of band) is still reported. All
- *     marks are cleared when the grant is released, so a mark can never
- *     outlive the install to launder a later tamper.
+ *     The health checker takes that hash (`TakeMark`) inside its locked
+ *     install window (diag/runtime_checker.h BootSectorInstallWindow) and
+ *     re-baselines only to it; a sector that differs from it on disk (any
+ *     write out of band) is reported. All marks are cleared when the grant
+ *     is released, so a mark can never outlive the install to launder a
+ *     later tamper.
  *
  * Locking: none here. block.cpp serialises every call under g_slots_lock.
  * Host tests: tests/host/test_install_grant_w2u.cpp.
@@ -37,6 +40,8 @@ namespace duetos::drivers::storage
 {
 
 inline constexpr u32 kInstallGrantNoHandle = 0xFFFFFFFFu;
+// sched::CurrentTaskId()'s "no task yet" sentinel; never a grant owner.
+inline constexpr u64 kInstallGrantNoTask = ~0ULL;
 // The two LBAs the health checker baselines per whole disk (MBR, GPT header).
 inline constexpr u32 kInstallGrantGuardedLbas = 2;
 // Matches kBlockMaxDevices (block.h); static_assert'd in block.cpp.
@@ -62,6 +67,7 @@ struct InstallGrantState
     bool active = false;
     u32 handle = kInstallGrantNoHandle;
     u32 generation = 0;
+    u64 owner_task = kInstallGrantNoTask;
     // Hash of the sector a grant-authorized write put at (handle, LBA n),
     // valid only while `have[handle]` bit n is set.
     u64 hash[kInstallGrantMaxDevices][kInstallGrantGuardedLbas] = {};
@@ -74,14 +80,17 @@ struct InstallGrantState
     }
 
     /// `expected_generation` is the slot generation the caller validated the
-    /// device at; `gen` is the slot's current one. They must match.
-    constexpr bool Acquire(u32 h, u32 expected_generation, u32 gen)
+    /// device at; `gen` is the slot's current one. They must match. `task` is
+    /// the acquiring task: only its writes are ever waived or marked.
+    constexpr bool Acquire(u32 h, u32 expected_generation, u32 gen, u64 task)
     {
-        if (active || h >= kInstallGrantMaxDevices || gen == 0u || expected_generation != gen)
+        if (active || h >= kInstallGrantMaxDevices || gen == 0u || expected_generation != gen ||
+            task == kInstallGrantNoTask)
             return false;
         active = true;
         handle = h;
         generation = gen;
+        owner_task = task;
         ClearMarks();
         return true;
     }
@@ -92,10 +101,14 @@ struct InstallGrantState
         active = false;
         handle = kInstallGrantNoHandle;
         generation = 0;
+        owner_task = kInstallGrantNoTask;
         ClearMarks();
     }
 
-    [[nodiscard]] constexpr bool Covers(u32 h, u32 gen) const { return active && h == handle && gen == generation; }
+    [[nodiscard]] constexpr bool Covers(u32 h, u32 gen, u64 task) const
+    {
+        return active && h == handle && gen == generation && task == owner_task;
+    }
 
     /// Ends the grant if it is bound to `h` (device detached) and drops the
     /// handle's marks. Returns true when a grant was ended.
@@ -112,27 +125,29 @@ struct InstallGrantState
     }
 
     /// Record that a grant-authorized write SUCCEEDED and left `sector_hash`
-    /// at guarded LBA `lba` (0 or 1) of `h`. Ignored without a covering grant.
-    constexpr void NoteAuthorizedHash(u32 h, u32 gen, u32 lba, u64 sector_hash)
+    /// at guarded LBA `lba` (0 or 1) of `h`, written by `task`. Ignored without
+    /// a grant covering (h, gen, task).
+    constexpr void NoteAuthorizedHash(u32 h, u32 gen, u64 task, u32 lba, u64 sector_hash)
     {
-        if (!Covers(h, gen) || lba >= kInstallGrantGuardedLbas)
+        if (!Covers(h, gen, task) || lba >= kInstallGrantGuardedLbas)
             return;
         hash[h][lba] = sector_hash;
         have[h] = static_cast<u8>(have[h] | (1u << lba));
     }
 
-    /// True when a mark exists for (h, lba) AND `now_hash` (what is on disk)
-    /// equals it. The mark is consumed either way: a mismatch means the
-    /// sector changed again after the authorized write and must be reported.
-    constexpr bool TakeAuthorized(u32 h, u32 lba, u64 now_hash)
+    /// Consume the mark for (h, lba): true and `*out_hash` = the hash the
+    /// authorized write left there, or false when no authorized write landed
+    /// at that LBA since the grant was taken.
+    constexpr bool TakeMark(u32 h, u32 lba, u64* out_hash)
     {
-        if (h >= kInstallGrantMaxDevices || lba >= kInstallGrantGuardedLbas)
+        if (h >= kInstallGrantMaxDevices || lba >= kInstallGrantGuardedLbas || out_hash == nullptr)
             return false;
         const u8 bit = static_cast<u8>(1u << lba);
         if ((have[h] & bit) == 0)
             return false;
         have[h] = static_cast<u8>(have[h] & ~bit);
-        return hash[h][lba] == now_hash;
+        *out_hash = hash[h][lba];
+        return true;
     }
 };
 

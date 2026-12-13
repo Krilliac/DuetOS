@@ -8,6 +8,7 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 #include "util/saturating.h"
 
@@ -716,6 +717,10 @@ u64 BlockWriteGuardDenyCount()
 
 BlockInstallGrant::BlockInstallGrant(u32 handle, u32 expected_generation)
 {
+    // The grant is spendable only by the task constructing it (the installer
+    // running the operator's `install` line): BlockDeviceWrite compares the
+    // writer's task id, so a concurrent writer on the same disk is not waived.
+    const u64 owner = sched::CurrentTaskId();
     bool is_view = false;
     {
         sync::SpinLockGuard guard(g_slots_lock);
@@ -725,10 +730,12 @@ BlockInstallGrant::BlockInstallGrant(u32 handle, u32 expected_generation)
             // grant is for the whole disk the installer repartitions.
             is_view = g_slots.entries[handle].desc.ops == &kPartitionBlockOps ||
                       g_slots.entries[handle].desc.ops == &kPartitionBlockOpsRO;
-            if (!is_view && g_install_grant.Acquire(handle, expected_generation, g_slots.entries[handle].generation))
+            if (!is_view &&
+                g_install_grant.Acquire(handle, expected_generation, g_slots.entries[handle].generation, owner))
             {
                 m_handle = handle;
                 m_generation = g_slots.entries[handle].generation;
+                m_owner_task = owner;
                 m_held = true;
             }
         }
@@ -745,16 +752,16 @@ BlockInstallGrant::~BlockInstallGrant()
         return;
     {
         sync::SpinLockGuard guard(g_slots_lock);
-        if (g_install_grant.Covers(m_handle, m_generation))
+        if (g_install_grant.Covers(m_handle, m_generation, m_owner_task))
             g_install_grant.Release();
     }
     arch::SerialWrite("[blockguard] install grant released\n");
 }
 
-bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba, u64 now_hash)
+bool BlockInstallAuthorizedHashTake(u32 handle, u32 lba, u64* out_hash)
 {
     sync::SpinLockGuard guard(g_slots_lock);
-    return g_install_grant.TakeAuthorized(handle, lba, now_hash);
+    return g_install_grant.TakeMark(handle, lba, out_hash);
 }
 
 // ---- Owned-region write chokepoint (allow-list) ----
@@ -955,6 +962,9 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     bool wg_denied = false;
     bool grant_authorized = false;
     u32 grant_generation = 0;
+    // The writer's identity, sampled outside g_slots_lock: an install grant
+    // waives the boot-sector rules only for the task that holds it.
+    const u64 writer_task = sched::CurrentTaskId();
     const char* matched_tag = "(untagged)";
     OwnedWriteVerdict owned_verdict = OwnedWriteVerdict::Allowed;
     {
@@ -967,12 +977,14 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             {
                 matched_rule = true;
                 matched_tag = (r->tag != nullptr) ? r->tag : "(untagged)";
-                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation) &&
-                    OnlyBootSectorRulesMatch(handle, lba, count))
+                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation, writer_task) &&
+                    d.sector_size == 512u && OnlyBootSectorRulesMatch(handle, lba, count))
                 {
                     // The admin-authorized installer's own boot-sector / GPT
-                    // write to its one bound target. The hash of what lands
-                    // is recorded below, only once the write has succeeded.
+                    // write to its one bound target, issued by the grant's
+                    // owner task. The hash of what lands is recorded below,
+                    // only once the write has succeeded. A non-512 sector
+                    // could not be marked, so it is not waived either.
                     grant_authorized = true;
                     grant_generation = g_slots.entries[handle].generation;
                 }
@@ -1020,11 +1032,14 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 
     const i32 rc = BlockDescNeedsDmaBounce(d, buf, count) ? BouncedWrite(d, lba, count, buf)
                                                           : d.ops->write(d.cookie, lba, count, buf);
-    if (rc >= 0 && grant_authorized && d.sector_size == 512u)
+    if (rc >= 0 && grant_authorized)
     {
         // Remember the exact sector now on disk at each guarded LBA this
         // write covered, so the health checker can tell it from a later
-        // out-of-band change. A failed write leaves no mark.
+        // out-of-band change. A failed write leaves no mark. The hash is of
+        // the caller's buffer, not a read-back: a buffer mutated during the
+        // write yields a mismatch at the checker's read-back (reported, the
+        // fail-safe direction); GptInitDisk writes from a private buffer.
         const u8* bytes = static_cast<const u8*>(buf);
         for (u32 g = 0; g < kInstallGrantGuardedLbas; ++g)
         {
@@ -1032,7 +1047,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
                 continue;
             const u64 sector_hash = InstallGrantHashSector(bytes + (g - lba) * 512u);
             sync::SpinLockGuard guard(g_slots_lock);
-            g_install_grant.NoteAuthorizedHash(handle, grant_generation, g, sector_hash);
+            g_install_grant.NoteAuthorizedHash(handle, grant_generation, writer_task, g, sector_hash);
         }
     }
     return rc;

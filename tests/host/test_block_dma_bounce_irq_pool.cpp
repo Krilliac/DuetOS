@@ -125,6 +125,15 @@ void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
+namespace duetos::sched
+{
+// block.cpp binds an install grant to the writing task; one fake task here.
+u64 CurrentTaskId()
+{
+    return 1;
+}
+} // namespace duetos::sched
+
 namespace duetos::sync
 {
 IrqFlags SpinLockAcquire(SpinLock& lock)

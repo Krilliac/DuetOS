@@ -661,6 +661,11 @@ namespace
 // be a Remote (drsh) session, and the line must have arrived on the console
 // that owns the session (a serial line cannot act for a local admin, nor the
 // reverse; the same rule as the guard prompt, security/auth.h AuthChannel).
+// The grant this check guards is itself bound to the calling task (block.cpp),
+// so only this line's own writes can spend it.
+// GAP: role and session channel come from two auth calls (two g_auth_lock
+// acquisitions), not one snapshot, so a logout/login between them can mix two
+// sessions — revisit when security/auth.h exposes a single-snapshot accessor.
 bool CallerMaySpendInstallGrant()
 {
     if (!core::AuthIsAdmin())
@@ -767,10 +772,13 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
 
     // Scoped, kernel-owned install grant, held across the GPT write ONLY (the
     // PMBR + GPT header are the writes the Production guard refuses). It is
-    // bound to this disk and the generation validated above; the admin
-    // authority is re-checked right before it is taken. The health scan inside
-    // the scope re-baselines the sectors the grant wrote (it matches their
-    // recorded hashes) before the scope ends and drops every mark.
+    // bound to this disk, the generation validated above and THIS task (a
+    // write to the disk from any other task stays refused); the admin
+    // authority is re-checked right before it is taken. The boot-sector
+    // window (declared after the grant, so destroyed first) keeps the health
+    // checker off LBA 0/1 during the write and then re-baselines exactly the
+    // sectors the grant wrote, on success, partial write and failure alike,
+    // before the grant ends and drops every mark.
     bool gpt_written = false;
     {
         if (!CallerMaySpendInstallGrant())
@@ -784,9 +792,8 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
             core::Log(core::LogLevel::Error, "fs/installer", "Install: install grant refused for this device");
             return Status::NotWritable;
         }
+        core::BootSectorInstallWindow boot_sector_window(block_handle);
         gpt_written = gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3);
-        if (gpt_written)
-            (void)core::RuntimeCheckerScan();
     }
     if (!gpt_written)
     {

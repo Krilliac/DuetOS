@@ -158,6 +158,11 @@ void GamepadDisconnect(u32) {}
 namespace duetos::sched
 {
 void SchedSleepTicks(u64) {}
+// block.cpp binds an install grant to the writing task; one fake task here.
+u64 CurrentTaskId()
+{
+    return 1;
+}
 } // namespace duetos::sched
 
 namespace duetos::sync

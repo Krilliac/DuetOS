@@ -10,11 +10,15 @@
 //  - The grant ends with its scope (RAII): the same write is refused again.
 //  - One grant system-wide; a partition view cannot hold one; a detached or
 //    reused slot cannot inherit one (generation bound).
-//  - The health checker's hook (BlockInstallAuthorizedWriteTake) accepts
-//    only the exact sector a SUCCESSFUL grant write left on disk: a failed
-//    write leaves no mark, a mark dies with the grant, a reinstall that
-//    rewrites an identical PMBR cannot launder a later tamper, and a sector
-//    that differs from the authorized one is reported.
+//  - The health checker's hook (BlockInstallAuthorizedHashTake, consumed by
+//    the install window's re-baseline) yields only the exact sector a
+//    SUCCESSFUL grant write left: a failed write leaves no mark, a mark dies
+//    with the grant, a reinstall that rewrites an identical PMBR cannot
+//    launder a later tamper, and a sector that differs from the authorized
+//    one is reported.
+//  - The grant is bound to the task that took it: another task's write to
+//    the bound disk's LBA 0/1 during the grant is refused and leaves no mark
+//    (Mythos B1). A device whose sectors are not 512 bytes is never waived.
 //  - The grant refuses a slot whose generation moved since validation, and
 //    never waives a non-boot-sector rule.
 //  - A discard of a guarded LBA is never exempted by the grant.
@@ -79,6 +83,19 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
 }
 } // namespace duetos::sync
 
+// The block layer asks the scheduler who is writing; the test plays tasks.
+namespace
+{
+duetos::u64 g_fake_task = 100;
+}
+namespace duetos::sched
+{
+u64 CurrentTaskId()
+{
+    return g_fake_task;
+}
+} // namespace duetos::sched
+
 namespace duetos::core
 {
 [[noreturn]] void Panic(const char* sub, const char* msg)
@@ -141,14 +158,14 @@ constinit const BlockOps kFakeOps = {&FakeRead, &FakeWrite, nullptr, &FakeDiscar
 
 constexpr u64 kSectors = 4096;
 
-u32 RegisterFake(FakeDisk& d, const char* name)
+u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size = 512)
 {
-    d.media.assign(kSectors * 512, 0);
+    d.media.assign(kSectors * sector_size, 0);
     BlockDesc desc{};
     desc.name = name;
     desc.ops = &kFakeOps;
     desc.cookie = &d;
-    desc.sector_size = 512;
+    desc.sector_size = sector_size;
     desc.sector_count = kSectors;
     return BlockDeviceRegister(desc);
 }
@@ -171,20 +188,32 @@ u64 DiskHash(FakeDisk& d, u32 lba)
     return InstallGrantHashSector(d.media.data() + u64(lba) * 512);
 }
 
-// The disk-health checker's decision for one baselined LBA: unchanged is
-// fine; changed is fine only when the install grant authorized exactly that
-// sector (then the baseline moves); anything else is a bootkit report.
-bool CheckerReports(FakeDisk& d, u32 h, u32 lba, u64& baseline)
+// True when a grant mark exists for (h, lba) AND it equals `now_hash`; the
+// mark is consumed either way.
+bool TakeMatches(u32 h, u32 lba, u64 now_hash)
 {
-    const u64 now = DiskHash(d, lba);
-    if (now == baseline)
+    u64 marked = 0;
+    return BlockInstallAuthorizedHashTake(h, lba, &marked) && marked == now_hash;
+}
+
+// The checker side, as diag/runtime_checker.cpp runs it. Inside the install
+// window (RebaselineInstallGrantSectorsLocked): a mark whose hash equals the
+// disk moves the baseline; a mark that differs is a report. Outside it
+// (CheckBootSectors): any change from the baseline is a report.
+bool WindowRebaselineReports(FakeDisk& d, u32 h, u32 lba, u64& baseline)
+{
+    u64 marked = 0;
+    if (!BlockInstallAuthorizedHashTake(h, lba, &marked))
         return false;
-    if (BlockInstallAuthorizedWriteTake(h, lba, now))
-    {
-        baseline = now;
-        return false;
-    }
-    return true;
+    if (DiskHash(d, lba) != marked)
+        return true;
+    baseline = marked;
+    return false;
+}
+
+bool ScanReports(FakeDisk& d, u32 lba, u64 baseline)
+{
+    return DiskHash(d, lba) != baseline;
 }
 
 void ArmGuard(u32 h)
@@ -208,7 +237,7 @@ void TestGrantScopesTheGuard()
     EXPECT_TRUE(WriteLba(a, 1) < 0);
     EXPECT_TRUE(WriteLba(b, 0) < 0);
     EXPECT_EQ(da.writes, 0u);
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0, DiskHash(da, 0)));
+    EXPECT_FALSE(TakeMatches(a, 0, DiskHash(da, 0)));
 
     const u64 denies_before = BlockWriteGuardDenyCount();
     u64 hash0 = 0;
@@ -232,10 +261,10 @@ void TestGrantScopesTheGuard()
         EXPECT_FALSE(second.Held());
         EXPECT_TRUE(WriteLba(b, 0) < 0);
         // Inside the scope the checker accepts exactly the authorized sectors.
-        EXPECT_TRUE(BlockInstallAuthorizedWriteTake(a, 0, hash0));
-        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0, hash0)); // consumed
-        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(b, 0, hash0));
-        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 2, hash0));
+        EXPECT_TRUE(TakeMatches(a, 0, hash0));
+        EXPECT_FALSE(TakeMatches(a, 0, hash0)); // consumed
+        EXPECT_FALSE(TakeMatches(b, 0, hash0));
+        EXPECT_FALSE(TakeMatches(a, 2, hash0));
     }
     // 3 refusals on b (2 + 1 under `second`) and the refused discard.
     EXPECT_EQ(BlockWriteGuardDenyCount() - denies_before, 4u);
@@ -269,23 +298,23 @@ void TestMarkCannotLaunderTamper()
         BlockInstallGrant g(h, BlockDeviceGeneration(h));
         EXPECT_TRUE(g.Held());
         EXPECT_TRUE(WriteLbaPattern(h, 0, 0x55) == 0);
-        EXPECT_FALSE(CheckerReports(d, h, 0, baseline)); // authorized, re-baselined
+        EXPECT_FALSE(WindowRebaselineReports(d, h, 0, baseline)); // authorized, re-baselined
     }
     EXPECT_EQ(baseline, DiskHash(d, 0));
 
-    // Reinstall: the very same PMBR is written again (hash unchanged, so the
-    // checker never consumes the mark inside the scope). The mark must die
-    // with the grant.
+    // Reinstall: the very same PMBR is written again, and the grant ends
+    // without the window consuming the mark. The mark must die with the grant.
     {
         BlockInstallGrant g(h, BlockDeviceGeneration(h));
         EXPECT_TRUE(g.Held());
         EXPECT_TRUE(WriteLbaPattern(h, 0, 0x55) == 0);
-        EXPECT_FALSE(CheckerReports(d, h, 0, baseline)); // unchanged
+        EXPECT_FALSE(ScanReports(d, 0, baseline)); // unchanged
     }
     // Out-of-band tamper of LBA 0 after the install: REPORTED, not laundered.
     std::memset(d.media.data(), 0xEE, 512);
-    EXPECT_TRUE(CheckerReports(d, h, 0, baseline));
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, DiskHash(d, 0)));
+    EXPECT_TRUE(ScanReports(d, 0, baseline));
+    EXPECT_FALSE(WindowRebaselineReports(d, h, 0, baseline)); // no mark left
+    EXPECT_TRUE(ScanReports(d, 0, baseline));
 }
 
 void TestFailedWriteLeavesNoMark()
@@ -303,8 +332,8 @@ void TestFailedWriteLeavesNoMark()
         // Whatever hash the sector had (the failed write's buffer included),
         // no mark exists.
         std::memset(g_sector, 0xA5, sizeof(g_sector));
-        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, InstallGrantHashSector(g_sector)));
-        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, DiskHash(d, 0)));
+        EXPECT_FALSE(TakeMatches(h, 0, InstallGrantHashSector(g_sector)));
+        EXPECT_FALSE(TakeMatches(h, 0, DiskHash(d, 0)));
     }
 }
 
@@ -322,14 +351,16 @@ void TestMarkDiesWithGrantAndHashMustMatch()
         // Someone rewrites LBA 1 out of band before the checker looks: the
         // changed sector does not match what the grant authorized.
         std::memset(d.media.data() + 512, 0x99, 512);
-        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 1, DiskHash(d, 1)));
+        u64 baseline = 0;
+        EXPECT_TRUE(WindowRebaselineReports(d, h, 1, baseline)); // reported
+        EXPECT_EQ(baseline, 0u);                                 // not moved
     }
     {
         BlockInstallGrant g(h, BlockDeviceGeneration(h));
         EXPECT_TRUE(WriteLbaPattern(h, 0, 0x22) == 0);
     } // released without a scan: the mark must be gone
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, DiskHash(d, 0)));
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 1, authorized));
+    EXPECT_FALSE(TakeMatches(h, 0, DiskHash(d, 0)));
+    EXPECT_FALSE(TakeMatches(h, 1, authorized));
 }
 
 void TestGenerationAndRuleScope()
@@ -387,35 +418,97 @@ void TestGrantRefusals()
     }
 }
 
+// Mythos B1: the grant is bound to the task that acquired it. Another
+// task's write to the bound disk's LBA 0/1 during the grant (e.g. `mkfs
+// <target> ERASE` typed on another console, a RAID member write) is refused
+// under Deny and leaves no mark; the owner's own write still passes.
+void TestGrantIsTaskBound()
+{
+    FakeDisk d;
+    const u32 h = RegisterFake(d, "nvme7n1");
+    ArmGuard(h);
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    g_fake_task = 100;
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_TRUE(g.Held());
+        g_fake_task = 200;
+        EXPECT_TRUE(WriteLbaPattern(h, 0, 0x77) < 0);
+        EXPECT_TRUE(WriteLbaPattern(h, 1, 0x77) < 0);
+        EXPECT_EQ(d.writes, 0u);
+        std::memset(g_sector, 0x77, sizeof(g_sector));
+        EXPECT_FALSE(TakeMatches(h, 0, InstallGrantHashSector(g_sector)));
+        // Advisory lets the other task's write through (that is what
+        // Advisory means), but it is still not marked as authorized.
+        BlockWriteGuardSetMode(WriteGuardMode::Advisory);
+        EXPECT_TRUE(WriteLbaPattern(h, 0, 0x78) == 0);
+        u64 marked = 0;
+        EXPECT_FALSE(BlockInstallAuthorizedHashTake(h, 0, &marked));
+        BlockWriteGuardSetMode(WriteGuardMode::Deny);
+        // The owner task's write passes and is marked.
+        g_fake_task = 100;
+        EXPECT_TRUE(WriteLbaPattern(h, 0, 0x79) == 0);
+        EXPECT_TRUE(TakeMatches(h, 0, DiskHash(d, 0)));
+    }
+    // No current task: no grant.
+    g_fake_task = kInstallGrantNoTask;
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_FALSE(g.Held());
+    }
+    g_fake_task = 100;
+}
+
+// NIT: a grant never waives a write it could not mark (non-512 sectors).
+void TestNon512SectorNotWaived()
+{
+    FakeDisk d;
+    const u32 h = RegisterFake(d, "nvme8n1", 4096);
+    ArmGuard(h);
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    BlockInstallGrant g(h, BlockDeviceGeneration(h));
+    EXPECT_TRUE(g.Held());
+    std::vector<u8> sector(4096, 0x44);
+    EXPECT_TRUE(BlockDeviceWrite(h, 0, 1, sector.data()) < 0);
+    EXPECT_EQ(d.writes, 0u);
+    u64 marked = 0;
+    EXPECT_FALSE(BlockInstallAuthorizedHashTake(h, 0, &marked));
+}
+
 void TestStateMachine()
 {
     InstallGrantState s;
-    EXPECT_FALSE(s.Covers(1, 1));
-    EXPECT_FALSE(s.Acquire(1, 0, 0));  // generation 0 = never registered
-    EXPECT_FALSE(s.Acquire(64, 1, 1)); // out of table
-    EXPECT_FALSE(s.Acquire(1, 6, 7));  // validated generation moved
-    EXPECT_TRUE(s.Acquire(1, 7, 7));
-    EXPECT_FALSE(s.Acquire(2, 1, 1));
-    EXPECT_TRUE(s.Covers(1, 7));
-    EXPECT_FALSE(s.Covers(1, 8));
-    EXPECT_FALSE(s.Covers(2, 7));
-    s.NoteAuthorizedHash(1, 8, 0, 42); // wrong generation: ignored
-    EXPECT_FALSE(s.TakeAuthorized(1, 0, 42));
-    s.NoteAuthorizedHash(1, 7, 0, 42);
-    s.NoteAuthorizedHash(1, 7, 2, 42);        // not a guarded LBA: ignored
-    EXPECT_FALSE(s.TakeAuthorized(1, 0, 43)); // mismatch, and consumed
-    EXPECT_FALSE(s.TakeAuthorized(1, 0, 42));
-    s.NoteAuthorizedHash(1, 7, 1, 7);
-    EXPECT_TRUE(s.TakeAuthorized(1, 1, 7));
-    s.NoteAuthorizedHash(1, 7, 1, 7);
+    EXPECT_FALSE(s.Covers(1, 1, 9));
+    EXPECT_FALSE(s.Acquire(1, 0, 0, 9));                   // generation 0 = never registered
+    EXPECT_FALSE(s.Acquire(64, 1, 1, 9));                  // out of table
+    EXPECT_FALSE(s.Acquire(1, 6, 7, 9));                   // validated generation moved
+    EXPECT_FALSE(s.Acquire(1, 7, 7, kInstallGrantNoTask)); // no owner task
+    EXPECT_TRUE(s.Acquire(1, 7, 7, 9));
+    EXPECT_FALSE(s.Acquire(2, 1, 1, 9));
+    EXPECT_TRUE(s.Covers(1, 7, 9));
+    EXPECT_FALSE(s.Covers(1, 7, 10)); // another task
+    EXPECT_FALSE(s.Covers(1, 8, 9));
+    EXPECT_FALSE(s.Covers(2, 7, 9));
+    u64 out = 0;
+    s.NoteAuthorizedHash(1, 8, 9, 0, 42);  // wrong generation: ignored
+    s.NoteAuthorizedHash(1, 7, 10, 0, 42); // wrong task: ignored
+    EXPECT_FALSE(s.TakeMark(1, 0, &out));
+    s.NoteAuthorizedHash(1, 7, 9, 0, 42);
+    s.NoteAuthorizedHash(1, 7, 9, 2, 42); // not a guarded LBA: ignored
+    EXPECT_FALSE(s.TakeMark(1, 0, nullptr));
+    EXPECT_TRUE(s.TakeMark(1, 0, &out));
+    EXPECT_EQ(out, 42u);
+    EXPECT_FALSE(s.TakeMark(1, 0, &out)); // consumed
+    EXPECT_FALSE(s.TakeMark(1, 2, &out));
+    s.NoteAuthorizedHash(1, 7, 9, 1, 7);
     s.Release(); // marks die with the grant
-    EXPECT_FALSE(s.Covers(1, 7));
-    EXPECT_FALSE(s.TakeAuthorized(1, 1, 7));
-    s.NoteAuthorizedHash(1, 7, 1, 7); // no covering grant: ignored
-    EXPECT_FALSE(s.TakeAuthorized(1, 1, 7));
-    EXPECT_TRUE(s.Acquire(3, 2, 2));
+    EXPECT_FALSE(s.Covers(1, 7, 9));
+    EXPECT_FALSE(s.TakeMark(1, 1, &out));
+    s.NoteAuthorizedHash(1, 7, 9, 1, 7); // no covering grant: ignored
+    EXPECT_FALSE(s.TakeMark(1, 1, &out));
+    EXPECT_TRUE(s.Acquire(3, 2, 2, 9));
     EXPECT_TRUE(s.InvalidateHandle(3));
-    EXPECT_FALSE(s.Covers(3, 2));
+    EXPECT_FALSE(s.Covers(3, 2, 9));
     // FNV-1a sanity: one flipped byte changes the hash.
     u8 z[512] = {};
     const u64 h0 = InstallGrantHashSector(z);
@@ -434,5 +527,7 @@ int main()
     TestMarkDiesWithGrantAndHashMustMatch();
     TestGenerationAndRuleScope();
     TestGrantRefusals();
+    TestGrantIsTaskBound();
+    TestNon512SectorNotWaived();
     return ::duetos_host_test::finish_main("install_grant_w2u");
 }

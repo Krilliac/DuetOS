@@ -413,6 +413,36 @@ u64 ComputeHighestUsableAddr(uptr info_phys)
 }
 
 // ---------------------------------------------------------------------------
+// The slid UEFI embedded-blob range, as FrameAllocatorInit reserves it: the
+// loader-supplied kernel_blob_phys_* when present, otherwise (a slid boot
+// whose loader left them empty) the linked blob shifted by kaslr_slide. One
+// definition so FindBitmapHome avoids exactly the range Init reserves.
+// False (outputs untouched) when there is no slid blob range.
+// ---------------------------------------------------------------------------
+bool SlidBlobRange(const FrameAllocatorBootLayout* layout, u64* out_base, u64* out_end)
+{
+    if (layout == nullptr)
+    {
+        return false;
+    }
+    if (layout->kernel_blob_phys_end > layout->kernel_blob_phys_base)
+    {
+        *out_base = layout->kernel_blob_phys_base;
+        *out_end = layout->kernel_blob_phys_end;
+        return true;
+    }
+    const u64 linked_start = reinterpret_cast<u64>(_kernel_blob_start_phys);
+    const u64 linked_end = reinterpret_cast<u64>(_kernel_blob_end_phys);
+    if (layout->kaslr_slide != 0 && linked_end > linked_start)
+    {
+        *out_base = linked_start + layout->kaslr_slide;
+        *out_end = linked_end + layout->kaslr_slide;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // Find a "type == available" region large enough for the bitmap, above both
 // the kernel image AND the Multiboot2 info struct, within the identity-
 // mapped 1 GiB. Returns 0 on failure.
@@ -456,10 +486,13 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameA
         {
             floor = layout->kernel_phys_end;
         }
-        if (layout->kernel_blob_phys_end > floor)
-        {
-            floor = layout->kernel_blob_phys_end;
-        }
+    }
+    u64 slid_blob_base = 0;
+    u64 slid_blob_end = 0;
+    const bool have_slid_blob = SlidBlobRange(layout, &slid_blob_base, &slid_blob_end);
+    if (have_slid_blob && slid_blob_end > floor)
+    {
+        floor = slid_blob_end;
     }
     const u64 identity_limit = 1ULL * 1024 * 1024 * 1024; // 1 GiB
 
@@ -481,10 +514,10 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameA
         {
             avoids[avoid_count++] = {layout->kernel_phys_base, layout->kernel_phys_end};
         }
-        if (layout->kernel_blob_phys_end > layout->kernel_blob_phys_base)
-        {
-            avoids[avoid_count++] = {layout->kernel_blob_phys_base, layout->kernel_blob_phys_end};
-        }
+    }
+    if (have_slid_blob)
+    {
+        avoids[avoid_count++] = {slid_blob_base, slid_blob_end};
     }
 
     u64 chosen = 0;
@@ -736,18 +769,13 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
             g_slid_kernel_end_phys = layout->kernel_phys_end;
             ReserveRange(layout->kernel_phys_base, layout->kernel_phys_end);
         }
-        if (layout->kernel_blob_phys_end > layout->kernel_blob_phys_base)
+        u64 slid_blob_base = 0;
+        u64 slid_blob_end = 0;
+        if (SlidBlobRange(layout, &slid_blob_base, &slid_blob_end))
         {
-            g_slid_blob_start_phys = layout->kernel_blob_phys_base;
-            g_slid_blob_end_phys = layout->kernel_blob_phys_end;
-            ReserveRange(layout->kernel_blob_phys_base, layout->kernel_blob_phys_end);
-        }
-        else if (layout->kaslr_slide != 0 &&
-                 reinterpret_cast<u64>(_kernel_blob_end_phys) > reinterpret_cast<u64>(_kernel_blob_start_phys))
-        {
-            g_slid_blob_start_phys = reinterpret_cast<u64>(_kernel_blob_start_phys) + layout->kaslr_slide;
-            g_slid_blob_end_phys = reinterpret_cast<u64>(_kernel_blob_end_phys) + layout->kaslr_slide;
-            ReserveRange(g_slid_blob_start_phys, g_slid_blob_end_phys);
+            g_slid_blob_start_phys = slid_blob_base;
+            g_slid_blob_end_phys = slid_blob_end;
+            ReserveRange(slid_blob_base, slid_blob_end);
         }
         if (layout->uefi_reserved_end > layout->uefi_reserved_base)
         {

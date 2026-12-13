@@ -6130,6 +6130,13 @@ host_kernel_function(as_activate_pinned_w2p mm/address_space.cpp "void AddressSp
 add_host_test(install_grant_w2u)
 target_compile_definitions(test_install_grant_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
 target_sources(test_install_grant_w2u PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp")
+# w2u (review of a053f0d1): the production FindBitmapHome keeps the frame
+# bitmap off the slid blob range FrameAllocatorInit derives (linked blob +
+# kaslr_slide) when the UEFI loader leaves kernel_blob_phys_* empty.
+add_host_test(frame_bitmap_home_w2u)
+target_compile_definitions(test_frame_bitmap_home_w2u PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(frame_bitmap_home_w2u mm/frame_allocator.cpp "bool SlidBlobRange" w2u_slid_blob_range)
+host_kernel_function(frame_bitmap_home_w2u mm/frame_allocator.cpp "u64 FindBitmapHome" w2u_find_bitmap_home)
 add_host_test(fat32_fat_size_w2u)
 target_compile_definitions(test_fat32_fat_size_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
 

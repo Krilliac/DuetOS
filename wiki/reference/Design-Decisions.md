@@ -16281,20 +16281,39 @@ amend the two w2r sections above.
 ### Installer boot-sector writes use a scoped install grant (w2u)
 
 - **A kernel-owned, RAII `BlockInstallGrant` replaces `policy set lab` for the
-  installer.** `installer::Install` checks `AuthIsAdmin()`, then holds a grant
-  bound to the target handle and its slot generation. The block write guard
-  lets only that disk's guarded LBAs (PMBR, GPT header) through while it is
-  held; discards, every other device and any write outside the grant's life
-  stay under the policy. The health checker consumes a per-(handle, LBA) mark
-  the block layer sets for a write made under the grant and re-baselines,
-  instead of reporting `BootSectorModified` (which escalated to Production
-  Deny and refused the rest of the install). Ruled out: lowering the policy
-  profile, a bypass flag, and a grant any syscall or Win32/Linux path can
-  construct (the class lives in the storage layer and only `fs/installer.cpp`
-  takes it).
+  installer.** `installer::Install` re-checks the CALLING session (admin, not
+  Remote, the line's console equals the session's) and takes a grant bound to
+  the target handle, the slot generation it validated and the acquiring task,
+  across `GptInitDisk` only; another task's write to the same sectors during
+  the window is not waived and leaves no mark. While held, only that disk's LBA 0/1 guard rules are
+  waived (never a rule elsewhere, a discard, or another device). Ruled out:
+  lowering the policy profile, a bypass flag, a grant any syscall or
+  Win32/Linux path can construct, and a grant that spans format and staging.
+- **The health checker accepts the installer's write by content, not by
+  token.** A successful grant write records the FNV-1a hash of the sector it
+  left at LBA 0/1 (set only after the write succeeds); the checker
+  re-baselines only when the on-disk hash equals it, in a narrow re-check of
+  the target's LBA 0/1 under the checker's boot-sector lock (also on a failed
+  or partial `GptInitDisk`, for the sectors that were written), and release
+  clears the records. Ruled out: running the full, unserialized scan inside
+  the grant scope (it raced the heartbeat scan on shared scratch). Ruled out: a bare
+  "authorized" bit (it survived a reinstall that wrote an identical PMBR and
+  absorbed the next tamper).
 - **FAT32 FAT size follows fatgen103 including `TmpVal2 / 2`.** The formatter
   sized the FAT at half the needed length (508 sectors for a 64 MiB ESP that
   needs 1008); `fat32::ComputeFat32SizeSectors` is the single formula.
+- **The ESP is 512 MiB.** Two debug-build slot kernels (~80 MiB each) plus GRUB
+  fit with room to grow (common distro default); the system floor is 34 MiB
+  because a smaller FAT32 volume at 1 sector per cluster has fewer than 65525
+  clusters.
+- **The frame bitmap never homes on the installer kernel blob.** With a
+  KASAN/UBSAN `.bss` above 32 MiB the embedded kernel blob starts at
+  `_kernel_end_phys`, where `FindBitmapHome` placed the bitmap on the Multiboot
+  path; the staged kernel image was corrupt. One `SlidBlobRange` definition
+  (linked blob + KASLR slide when the loader leaves the blob fields empty)
+  serves both `FindBitmapHome` and the allocator's reservation. Ruled out: moving
+  `_kernel_end_phys` past the blob (it would swallow the DMA zone reservation
+  of release builds).
 
 ### Sealed auth store: TPM-anchored key file, strict tri-state root lookup, operator re-provision (sealing slice 4, 2026-12-12)
 

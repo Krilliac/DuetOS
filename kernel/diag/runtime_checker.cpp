@@ -173,6 +173,50 @@ constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
 // covers 8 × 512-byte sectors; we only ever read 1 at a time.
 alignas(16) constinit u8 g_health_scratch[4096] = {};
 
+// Boot-sector lock: serialises everything that reads LBA 0/1 into
+// g_health_scratch or touches g_baseline_disk_* (CaptureMissingDiskBaselines,
+// CheckBootSectors) with the disk installer's install-grant write window
+// (BootSectorInstallWindow). RuntimeCheckerScan itself is unserialised (the
+// heartbeat and forced scans can overlap); this lock covers the disk part.
+// Sleeping mutex: the holder does block I/O. Task context only.
+constinit sched::Mutex g_boot_sector_lock{};
+
+// Holds g_boot_sector_lock for one scope. `wait` false = try once (the
+// heartbeat skips the disk pass for one beat while an install window is
+// open rather than stall the heartbeat behind block I/O). Before the
+// scheduler has a current task nothing can race, so the caller proceeds
+// unlocked. `ok` says whether the caller may touch the disk baselines.
+struct BootSectorLockScope
+{
+    bool held = false;
+    bool ok = false;
+    explicit BootSectorLockScope(bool wait)
+    {
+        if (sched::CurrentTask() == nullptr)
+        {
+            ok = true;
+            return;
+        }
+        if (wait)
+        {
+            sched::MutexLock(&g_boot_sector_lock);
+            held = true;
+        }
+        else
+        {
+            held = sched::MutexTryLock(&g_boot_sector_lock);
+        }
+        ok = held;
+    }
+    ~BootSectorLockScope()
+    {
+        if (held)
+            sched::MutexUnlock(&g_boot_sector_lock);
+    }
+    BootSectorLockScope(const BootSectorLockScope&) = delete;
+    BootSectorLockScope& operator=(const BootSectorLockScope&) = delete;
+};
+
 // Previous-scan values for monotonic counters. Each entry
 // should only ever grow; a scan that sees a smaller value
 // than last time flags `CounterWentBackwards` with the
@@ -805,7 +849,51 @@ void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
 
 void CaptureDiskBaselines()
 {
+    BootSectorLockScope lock(/*wait=*/true);
     CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/true);
+}
+
+// The install window's narrow re-baseline (BootSectorInstallWindow). Caller
+// holds g_boot_sector_lock. Touches only `handle`'s LBA 0/1.
+void RebaselineInstallGrantSectorsLocked(u32 handle)
+{
+    for (u32 lba = 0; lba < 2; ++lba)
+    {
+        u64 written = 0;
+        if (!drivers::storage::BlockInstallAuthorizedHashTake(handle, lba, &written))
+            continue; // no authorized write landed at this LBA
+        // Rules (hence grant-waived writes) exist only for baselined handles,
+        // which are all below the table cap; a mark beyond it has no slot.
+        if (handle >= kMaxBlockDevicesForHealth)
+            continue;
+        const i32 rc = drivers::storage::BlockDeviceRead(handle, lba, 1, g_health_scratch);
+        if (rc == 0)
+        {
+            const u64 now = HashSector(g_health_scratch);
+            if (now != written)
+            {
+                arch::SerialWrite("[health] boot sector differs from the install-grant write: dev=");
+                arch::SerialWriteHex(handle);
+                arch::SerialWrite(" lba=");
+                arch::SerialWriteHex(lba);
+                arch::SerialWrite(" authorized=");
+                arch::SerialWriteHex(written);
+                arch::SerialWrite(" now=");
+                arch::SerialWriteHex(now);
+                arch::SerialWrite("\n");
+                Report(HealthIssue::BootSectorModified);
+                continue;
+            }
+        }
+        g_baseline_disk_hash[handle][lba] = written;
+        g_baseline_disk_valid[handle][lba] = true;
+        g_baseline_disk_attempted[handle][lba] = true;
+        arch::SerialWrite("[health] boot sector rewritten by the install grant: dev=");
+        arch::SerialWriteHex(handle);
+        arch::SerialWrite(" lba=");
+        arch::SerialWriteHex(lba);
+        arch::SerialWrite(rc == 0 ? " (baseline refreshed)\n" : " (read-back failed; baseline = authorized write)\n");
+    }
 }
 
 bool CheckBootSectors()
@@ -849,20 +937,10 @@ bool CheckBootSectors()
             const u64 now = HashSector(g_health_scratch);
             if (now != g_baseline_disk_hash[i][lba])
             {
-                // The admin-authorized installer (BlockInstallGrant) writes the
-                // PMBR / GPT header of its one target on purpose: a write the
-                // block layer recorded under the grant is re-baselined, not a
-                // bootkit. Any other change still reports and escalates.
-                if (drivers::storage::BlockInstallAuthorizedWriteTake(i, lba, now))
-                {
-                    g_baseline_disk_hash[i][lba] = now;
-                    arch::SerialWrite("[health] boot sector rewritten by the install grant: dev=");
-                    arch::SerialWriteHex(i);
-                    arch::SerialWrite(" lba=");
-                    arch::SerialWriteHex(lba);
-                    arch::SerialWrite(" (baseline refreshed)\n");
-                    continue;
-                }
+                // The disk installer's own PMBR / GPT header write is
+                // re-baselined inside its BootSectorInstallWindow, which holds
+                // g_boot_sector_lock, so this check never observes it
+                // half-done. Any change seen here reports and escalates.
                 arch::SerialWrite("[health] boot sector modified: dev=");
                 arch::SerialWriteHex(i);
                 arch::SerialWrite(" lba=");
@@ -1795,7 +1873,25 @@ void RuntimeCheckerTeardown()
 
 void RuntimeCheckerCaptureMissingDiskBaselines()
 {
+    BootSectorLockScope lock(/*wait=*/true);
     CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+}
+
+BootSectorInstallWindow::BootSectorInstallWindow(u32 handle) : m_handle(handle), m_locked(false)
+{
+    // Before the scheduler has a current task nothing can race the window, so
+    // it runs unlocked (the installer itself always runs on a task).
+    if (sched::CurrentTask() == nullptr)
+        return;
+    sched::MutexLock(&g_boot_sector_lock);
+    m_locked = true;
+}
+
+BootSectorInstallWindow::~BootSectorInstallWindow()
+{
+    RebaselineInstallGrantSectorsLocked(m_handle);
+    if (m_locked)
+        sched::MutexUnlock(&g_boot_sector_lock);
 }
 
 // LAPIC Error Status Register sits at MMIO offset 0x280. The ESR
@@ -1894,8 +1990,14 @@ u64 RuntimeCheckerScan()
     {
         (void)CheckSyscallMsrs();
         (void)CheckFeatureControlLock();
-        CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
-        (void)CheckBootSectors();
+        // The heartbeat skips the disk pass for one beat while an install
+        // window holds the lock; a forced scan waits for it to close.
+        BootSectorLockScope lock(/*wait=*/!g_scan_from_heartbeat);
+        if (lock.ok)
+        {
+            CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+            (void)CheckBootSectors();
+        }
     }
     const u64 delta = g_report.issues_found_total - before;
     g_report.last_scan_issues = delta;
