@@ -350,7 +350,8 @@ MINIDUMP_FILE="${BUILD_DIR}/duetos.dmp"
 echo "[run.sh] minidump sink=${MINIDUMP_FILE}" >&2
 
 # COM2 transport selector. Set DUETOS_GDB_TRANSPORT to:
-#   tcp  (default) — TCP server on DUETOS_GDB_PORT (1234).
+#   tcp  (default) — TCP server on DUETOS_GDB_BIND:DUETOS_GDB_PORT
+#          (127.0.0.1:1234; see DUETOS_GDB_BIND below).
 #   pty  — host pty whose name QEMU prints to stderr; GDB
 #          attaches via `target remote /dev/pts/N`. This is the
 #          software null-modem path — same UART code path the
@@ -364,11 +365,32 @@ echo "[run.sh] minidump sink=${MINIDUMP_FILE}" >&2
 # ephemeral port instead. Without this, the ctest boot-smoke
 # fails to even spawn qemu when the port is held — yielding a
 # blizzard of MISSING signatures despite the kernel being fine.
+#
+# DUETOS_GDB_BIND is the host address the tcp transport listens on.
+# Default 127.0.0.1: the in-kernel stub answers `m`/`M` packets
+# (read/write arbitrary kernel memory) for whoever connects, with no
+# authentication, so an all-interfaces listener hands the debug VM's
+# kernel to anyone on the developer's network. Any other IPv4 literal
+# is an explicit opt-in and draws a warning. Only dotted-quad IPv4 is
+# accepted: the value is spliced into QEMU's comma-separated chardev
+# spec, so a free-form string could inject chardev options.
 duetos_gdb_port_is_pinned=0
 if [[ -n "${DUETOS_GDB_PORT:-}" ]]; then
     duetos_gdb_port_is_pinned=1
 fi
 DUETOS_GDB_PORT="${DUETOS_GDB_PORT:-1234}"
+DUETOS_GDB_BIND="${DUETOS_GDB_BIND:-127.0.0.1}"
+if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]]; then
+    if [[ ! "${DUETOS_GDB_BIND}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] ||
+        ((10#${BASH_REMATCH[1]} > 255 || 10#${BASH_REMATCH[2]} > 255 ||
+          10#${BASH_REMATCH[3]} > 255 || 10#${BASH_REMATCH[4]} > 255)); then
+        echo "[run.sh] error: DUETOS_GDB_BIND=${DUETOS_GDB_BIND} is not an IPv4 address literal" >&2
+        exit 2
+    fi
+    if [[ "${DUETOS_GDB_BIND}" != 127.* ]]; then
+        echo "[run.sh] WARNING: GDB stub reachable on ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} (unauthenticated kernel memory read/write)" >&2
+    fi
+fi
 if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]] && command -v python3 > /dev/null 2>&1; then
     # Try to bind the requested port. If python3 can't grab it, the
     # port is in use (or otherwise unbindable). Pinned port: exit
@@ -379,12 +401,12 @@ if [[ "${DUETOS_GDB_TRANSPORT:-tcp}" == "tcp" ]] && command -v python3 > /dev/nu
     # `|| true` keeps a python non-zero exit (port unbindable) from
     # tripping `set -e`. The probe distinguishes the free / busy
     # cases by stdout content (`free`) not by exit code.
-    duetos_gdb_probe_rc=$(python3 - "${DUETOS_GDB_PORT}" 2>/dev/null <<'PY' || true
+    duetos_gdb_probe_rc=$(python3 - "${DUETOS_GDB_PORT}" "${DUETOS_GDB_BIND}" 2>/dev/null <<'PY' || true
 import socket, sys
 port = int(sys.argv[1])
 s = socket.socket()
 try:
-    s.bind(("", port))
+    s.bind((sys.argv[2], port))
     print("free")
 finally:
     s.close()
@@ -392,16 +414,20 @@ PY
 )
     if [[ "${duetos_gdb_probe_rc}" != "free" ]]; then
         if [[ ${duetos_gdb_port_is_pinned} -eq 1 ]]; then
-            echo "[run.sh] error: DUETOS_GDB_PORT=${DUETOS_GDB_PORT} is not bindable" >&2
+            echo "[run.sh] error: ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} is not bindable (port in use, or the address is not on this host)" >&2
             exit 2
         fi
-        DUETOS_GDB_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')"
+        DUETOS_GDB_PORT="$(python3 -c 'import socket, sys; s=socket.socket(); s.bind((sys.argv[1], 0)); print(s.getsockname()[1]); s.close()' "${DUETOS_GDB_BIND}" 2>/dev/null || true)"
+        if [[ -z "${DUETOS_GDB_PORT}" ]]; then
+            echo "[run.sh] error: cannot bind any port on DUETOS_GDB_BIND=${DUETOS_GDB_BIND} (address not on this host?)" >&2
+            exit 2
+        fi
         echo "[run.sh] default GDB port busy — falling back to ${DUETOS_GDB_PORT}" >&2
     fi
 fi
 
 case "${DUETOS_GDB_TRANSPORT:-tcp}" in
-    tcp)   DUETOS_GDB_TRANSPORT_QEMU="tcp::${DUETOS_GDB_PORT},server=on,wait=off" ;;
+    tcp)   DUETOS_GDB_TRANSPORT_QEMU="tcp:${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT},server=on,wait=off" ;;
     pty)   DUETOS_GDB_TRANSPORT_QEMU="pty" ;;
     stdio) DUETOS_GDB_TRANSPORT_QEMU="stdio" ;;
     *)
@@ -580,7 +606,7 @@ QEMU_ARGS=(
     -display  "${DISPLAY_MODE}"
     "${COM1_ARGS[@]}"
     # COM2 → GDB transport. Default is a TCP server on
-    # ${DUETOS_GDB_PORT} (1234) — the canonical attach path under
+    # ${DUETOS_GDB_BIND}:${DUETOS_GDB_PORT} (127.0.0.1:1234) — the canonical attach path under
     # QEMU. Set DUETOS_GDB_TRANSPORT=pty to instead create a
     # host-side pty (path printed in QEMU's stderr line `char
     # device redirected to /dev/pts/N`); GDB then attaches via

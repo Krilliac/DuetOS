@@ -137,7 +137,33 @@ five boot programs are oneshot (`Never`); **`netd`** — a resident TCP echo
 server on :7777 (`userland/native-apps/netd`, using the native-libc BSD
 socket wrappers in `duet/socket.h`) — is the first `Always` entry, so the
 respawn path is exercised by a real resident process as well as by
-`ServiceManagerSelfTest`'s crash-loop-rate-limiter unit test. So that a
+`ServiceManagerSelfTest`'s crash-loop-rate-limiter unit test. `netd`
+serves up to 4 clients at once from one thread: with no client it parks
+in a blocking `accept()`; with clients it polls `SYS_SOCKET_OP`
+POLL_EVENTS (14) and only calls `accept`/`recv`/`send` when the FD_*
+bits say the call will not block, sleeping 10 ms after a pass with no
+progress. A client with no progress for 30 s is closed and a fifth
+connection is accepted and closed at once, so one silent client (or one
+that never reads its echo) cannot starve the others. Known limits, each
+a `// GAP:` in `netd.c` / `netd_serve_policy.h`: four peers that each
+trickle a byte more often than every 30 s hold every slot, and later
+clients are turned away (refused, not hung); on wire TCP the kernel's
+poll hides FD_WRITE once the peer's FIN arrives, so a half-closed peer
+gets its echo only while netd has sent at most 8 KiB on that connection
+(below that the send provably cannot block; past it the echo is dropped
+and the connection closed); and a wire-TCP connection reset between the
+FD_ACCEPT probe and `accept()` parks netd until the next connection,
+because the native ABI has no non-blocking accept. `netd_probe` holds a
+silent connection open, requires the banner + echo round-trip on a
+second one, requires the echo of data sent just before a half-close,
+and then requires netd to close the silent connection by timeout (its
+own PASS line, printed about 30 s later). It cannot check the
+fifth-connection rejection: each loopback connection takes two kernel
+pipes charged to the connecting process, and the per-process pipe quota
+(`kPipePoolPerOwnerCap` = 8) stops one process at four concurrent
+loopback connections. The hosted test `test_netd_serve_policy_w3s_e6`
+pins the slot cap, the idle timeout and the wire-TCP half-close rule.
+So that a
 crashed daemon can actually re-bind its port on respawn, kernel sockets
 are now owner-stamped and reclaimed on process exit
 (`SocketReleaseByOwner`, called from `ProcessRelease`). **Why

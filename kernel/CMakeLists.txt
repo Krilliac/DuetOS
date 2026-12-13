@@ -254,10 +254,11 @@ function(duetos_native_app app_name)
     set(_header "${CMAKE_CURRENT_BINARY_DIR}/generated_${app_name}_native.h")
     set(_script "${CMAKE_SOURCE_DIR}/tools/build/build-native-app.sh")
     set(_app_src "${CMAKE_SOURCE_DIR}/userland/native-apps/${app_name}/${app_name}.c")
+    file(GLOB _app_hdrs CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/userland/native-apps/${app_name}/*.h")
     add_custom_command(
         OUTPUT  "${_header}"
         COMMAND "${_script}" "${CMAKE_SOURCE_DIR}" "${_header}" "${app_name}"
-        DEPENDS "${_app_src}" "${_script}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${_app_src}" ${_app_hdrs} "${_script}" "${DUETOS_EMBED_BLOB_SCRIPT}"
                 ${DUETOS_NATIVE_APP_LIBC_DEPS}
         COMMENT "Building + embedding portable native app /bin/${app_name}"
         VERBATIM)
