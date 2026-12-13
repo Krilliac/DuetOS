@@ -1707,9 +1707,12 @@ done, it is merely written.
     baseline pinned with `tpm.baseline=`. A mismatch warns and never
     refuses to boot — refusing would be the lock-out behaviour the
     design set out to avoid. Detection only: nothing signs a PCR set
-    and nothing sends one anywhere. Remaining limitation, recorded as a
-    `// GAP:` — the baseline shares storage with the thing it measures,
-    which needs the writable persistent store to fix properly.
+    and nothing sends one anywhere. The isolated sealed baseline
+    (TPMBASE.DAT, `tpm.baseline=seal`/`require`) is anchored to TPM NV
+    counter 0x018D0E02, which narrows rollback and catches deletion;
+    remaining `// GAP:` (tpm_measure.h) — `seal` after deleting the store
+    re-provisions without owner authorisation (rollback narrowed, not
+    closed), and nothing has run against a physical TPM/swtpm.
 30. **Secure Boot chain verification.**
 31. ~~**Bluetooth (HCI + L2CAP/RFCOMM/GATT/A2DP + UART H4/H5).**~~ **LANDED (Waves 19 & 23):** HCI parser + `btusb` ACL/LE scan+connect transport + L2CAP B/K-frame mux + TS 07.10 RFCOMM + ATT/GATT Battery (`0x180F`) / HOGP (`0x1812` LE HID binding) + AVDTP v1.3 / SBC A2DP (`kernel/net/bluetooth/`, `[bt-upper-selftest] PASS`, `test_bt_l2cap_gatt_a2dp_wave19`), plus Wave 23 HCI UART H4 / Three-Wire H5 framing + vendor baud negotiation (`btuart.{h,cpp}`, `BtUartSelfTest`, `test_usb_storage_bt_wave23`); physical HW radio pairing remains HW-gated.
 32. **Precision touchpad HID & PTP transport** — freestanding HID Usage Page `0x0D` PTP 5-contact decoder, palm rejection, 1F/2F/3F/4F gestures (`kernel/drivers/input/touchpad.{h,cpp}`, `[touchpad-selftest] PASS`, Wave 20), Wave 21 dynamic PTP descriptor parser, bit-aligned report decoder, compositor gesture translator, multi-device manager, and `fuzz_touchpad` (`touchpad_hid.{h,cpp}`), plus Wave 23 `touchpad_ptp.{h,cpp}` (`TouchpadPtpSelfTest` wired in `boot_bringup.cpp`) and `smbus_i2c.{h,cpp}` controller probing landed; physical I2C/USB PTP hardware binding remains HW-gated.

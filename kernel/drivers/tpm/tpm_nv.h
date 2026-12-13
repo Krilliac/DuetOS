@@ -99,7 +99,7 @@ inline constexpr u32 kAttrWritten = 1u << 29;
 inline constexpr u32 kCounterAttributes = kAttrAuthWrite | (kNtCounter << kAttrTypeShift) | kAttrAuthRead | kAttrNoDa;
 inline constexpr u16 kCounterDataSize = 8;
 
-// DuetOS NV indices, both in the Owner range (wire::NvIndexInOwnerRange).
+// DuetOS NV indices, all in the Owner range (wire::NvIndexInOwnerRange).
 // The registry assigns nothing inside that range (Table 4: "<N/A>"), so
 // any value there may collide with other owner software; a collision is
 // detected by the attribute + Name check and refused, never adopted.
@@ -110,6 +110,15 @@ inline constexpr u32 kNvIndexRollbackCounter = 0x018D0E00u;
 /// Boot self-test counter. Kept separate so the self-test's per-boot
 /// increment can never desynchronise the rollback epoch.
 inline constexpr u32 kNvIndexSelfTestCounter = 0x018D0E01u;
+/// Sealed measured-boot baseline epoch (drivers/tpm/tpm_baseline_store.h):
+/// incremented once per TPMBASE.DAT provisioning (operator
+/// `tpm.baseline=seal`; the first one also defines it and spends one
+/// extra increment initialising it, see TpmNvCounterEnsure), read on every
+/// boot check. Only the ordering matters, never the absolute value. A store whose manifest
+/// epoch is below it is an older copy put back (rollback); a defined counter
+/// with no store means TPMBASE.DAT was deleted. Separate from the auth-store
+/// epoch so neither store's saves can move the other's floor.
+inline constexpr u32 kNvIndexBaselineCounter = 0x018D0E02u;
 
 // TPMS_NV_PUBLIC: nvIndex(4) nameAlg(2) attributes(4) authPolicy(2+<=64) dataSize(2).
 inline constexpr u32 kMaxNvPublicBytes = 4 + 2 + 4 + 2 + 64 + 2;

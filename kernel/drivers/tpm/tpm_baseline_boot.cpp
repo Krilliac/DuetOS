@@ -7,6 +7,9 @@
  *   - TPMBASE.DAT on the DuetOS-owned FAT32 volume (load; create-only save),
  *   - the live PCR bank (`TpmPcrRead` x24),
  *   - `TpmUnseal` / `TpmSeal` / `TpmGetRandom` for the manifest key,
+ *   - the NV monotonic counter `nv::kNvIndexBaselineCounter` as the
+ *     rollback epoch (read every boot; defined + incremented only when
+ *     provisioning),
  *   - the firmware TCG2 event log mapped from the ACPI TPM2 table's
  *     LASA/LAML (bounded to kMaxEventLogBytes, unmapped afterwards).
  * The verdict is folded into `TpmBootIntegrity()` via
@@ -32,6 +35,7 @@
 #include "fs/system_volume.h"
 #include "log/klog.h"
 #include "mm/paging.h"
+#include "sched/sched.h"
 #include "util/result.h"
 
 namespace duetos::drivers::tpm
@@ -157,6 +161,48 @@ bool GetRandom(void*, u8* out, u32 len)
     return TpmGetRandom(out, len).has_value();
 }
 
+// NvBusy (TPM_RC_RETRY / YIELDED / TESTING / NV_RATE / NV_UNAVAILABLE) means
+// the TPM did not execute the command, so re-issuing it is safe. Retry a few
+// times, kNvBusyRetryTicks apart (100 Hz tick; the boot thread may sleep this
+// late), so a transient busy does not flip the verdict to Error. Worst case
+// adds (kNvBusyAttempts - 1) * kNvBusyRetryTicks ticks per call.
+constexpr u32 kNvBusyAttempts = 5;
+constexpr u64 kNvBusyRetryTicks = 2;
+
+template <typename Fn> auto RetryNvBusy(Fn fn) -> decltype(fn())
+{
+    auto r = fn();
+    for (u32 attempt = 1; attempt < kNvBusyAttempts && !r.has_value() && r.error() == TpmNvError::NvBusy; ++attempt)
+    {
+        ::duetos::sched::SchedSleepTicks(kNvBusyRetryTicks);
+        r = fn();
+    }
+    return r;
+}
+
+TpmNvError ReadEpoch(void*, u64* out_epoch)
+{
+    *out_epoch = 0u;
+    const auto r = RetryNvBusy([] { return TpmNvCounterRead(nv::kNvIndexBaselineCounter); });
+    if (!r.has_value())
+        return r.error();
+    *out_epoch = r.value();
+    return TpmNvError::None;
+}
+
+TpmNvError AdvanceEpoch(void*, u64* out_epoch)
+{
+    *out_epoch = 0u;
+    const auto ensured = RetryNvBusy([] { return TpmNvCounterEnsure(nv::kNvIndexBaselineCounter); });
+    if (!ensured.has_value())
+        return ensured.error();
+    const auto r = RetryNvBusy([] { return TpmNvCounterIncrement(nv::kNvIndexBaselineCounter); });
+    if (!r.has_value())
+        return r.error();
+    *out_epoch = r.value();
+    return TpmNvError::None;
+}
+
 struct MappedEventLog
 {
     const u8* bytes;
@@ -199,8 +245,9 @@ MappedEventLog MapFirmwareEventLog()
         return {};
     const char* cmdline = ::duetos::core::FindBootCmdline(0);
     const bool provision = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "seal");
-    // Provisioned machines boot with tpm.baseline=require: a missing store is
-    // then reported as Changed instead of the indistinguishable NoStore.
+    // tpm.baseline=require: a missing store is Changed even when the NV epoch
+    // counter cannot say the machine was provisioned (counter absent); with
+    // the counter defined a missing store is StoreMissing either way.
     const bool require = ::duetos::core::CmdlineMatches(cmdline, "tpm.baseline", "require");
 
     const MappedEventLog log = MapFirmwareEventLog();
@@ -212,6 +259,8 @@ MappedEventLog MapFirmwareEventLog()
     ops.unseal_key = UnsealKey;
     ops.seal_key = SealKey;
     ops.get_random = GetRandom;
+    ops.read_epoch = ReadEpoch;
+    ops.advance_epoch = AdvanceEpoch;
     ops.event_log = log.bytes;
     ops.event_log_len = log.len;
 
@@ -243,7 +292,23 @@ MappedEventLog MapFirmwareEventLog()
                                                                         : " unavailable");
     arch::SerialWrite(" events=");
     arch::SerialWriteHex(report.log_events);
+    arch::SerialWrite(" nv-epoch=");
+    if (report.epoch_error == TpmNvError::None)
+        arch::SerialWriteHex(report.nv_epoch);
+    else
+        arch::SerialWrite(TpmNvErrorName(report.epoch_error));
     arch::SerialWrite("\n");
+    if (outcome == TpmSealedBaselineOutcome::Mismatch &&
+        report.verify_status == TpmBaselineVerifyStatus::RollbackRejected)
+        KLOG_WARN("drivers/tpm", "sealed baseline ROLLED BACK: TPMBASE.DAT is older than the TPM NV epoch counter "
+                                 "(an older store and OS image were restored)");
+    else if (outcome == TpmSealedBaselineOutcome::Mismatch && report.anchor_missing)
+        KLOG_WARN("drivers/tpm", "sealed baseline has no TPM NV anchor: TPMBASE.DAT predates the epoch counter or the "
+                                 "counter was removed; to re-provision, delete TPMBASE.DAT and boot once with "
+                                 "tpm.baseline=seal");
+    else if (outcome == TpmSealedBaselineOutcome::Error && report.epoch_error != TpmNvError::None &&
+             !TpmBaselineEpochAbsent(report.epoch_error))
+        KLOG_WARN_S("drivers/tpm", "sealed baseline epoch counter unusable", "nv", TpmNvErrorName(report.epoch_error));
     if (provision && outcome != TpmSealedBaselineOutcome::Provisioned)
         KLOG_WARN("drivers/tpm", "tpm.baseline=seal ignored: a sealed baseline already exists or sealing failed");
 

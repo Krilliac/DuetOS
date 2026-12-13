@@ -292,7 +292,8 @@ void TpmPcrExtendSoftware(u8 pcr[32], const u8 digest[32]);
 /// NV monotonic counters (see tpm_nv.h for the attribute template and
 /// why an existing Index is adopted only on an exact attribute + Name
 /// match). `nv_index` must be in the Owner NV range; DuetOS's indices are
-/// `nv::kNvIndexRollbackCounter` and `nv::kNvIndexSelfTestCounter`.
+/// `nv::kNvIndexRollbackCounter`, `nv::kNvIndexSelfTestCounter` and
+/// `nv::kNvIndexBaselineCounter`.
 /// Each call takes `g_tpm_lock` for its whole ReadPublic → verify → act
 /// sequence. A TPM counter only ever increases; there is no reset.
 ///

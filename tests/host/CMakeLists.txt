@@ -6987,3 +6987,7 @@ foreach(_w3s8_t test_fw_blob_provenance_w3s8 test_fw_blob_provenance_required_w3
 endforeach()
 target_compile_definitions(test_fw_blob_provenance_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
 target_compile_definitions(test_fw_blob_provenance_required_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=1)
+# w3s-cg: S18 ath9k_htc download protocol per Linux hif_usb.c (shared base 0x501000, per-chip entry 0x903000/0x906000 from the VID/PID-matched target, never the overlapping size bands); real ath9k_htc_fw.cpp + ath9k_htc_upload.cpp incl. both boot self-tests.
+add_host_test(ath9k_htc_target_w3scg)
+target_compile_definitions(test_ath9k_htc_target_w3scg PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_ath9k_htc_target_w3scg PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/ath9k_htc_fw.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/ath9k_htc_upload.cpp")

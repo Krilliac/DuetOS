@@ -126,7 +126,8 @@ bool BringUpSlot(const AthHtcUsbId& match, u8 slot_id, AthHtcAdapter& adapter)
     adapter.firmware_loaded = true;
 
     AthHtcFirmwareParsed parsed{};
-    auto pr = AthHtcFirmwareParse(fw.value().data, fw.value().size, &parsed);
+    // The entry address comes from the VID/PID match, never from the size.
+    auto pr = AthHtcFirmwareParse(fw.value().data, fw.value().size, match.target, &parsed);
     if (!pr.has_value() || !parsed.valid)
     {
         ++g_stats.firmware_corrupt;

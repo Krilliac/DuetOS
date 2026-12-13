@@ -168,13 +168,21 @@ bring-up loop, wrap the source-built AR9271/AR7010 firmware with
 ```
 
 At runtime, an `ath9k_htc` request with `vendor="ath9k-htc"` and
-`basename="htc_9271.fw.duetfw"` resolves in this order with the default
-`OpenThenVendor` policy:
+`basename="htc_9271.fw"` (the hardware-native name; the driver never names
+the envelope) resolves in this order with the default `OpenThenVendor`
+policy. At each location the raw basename is tried first and
+`<basename>.duetfw` only on a miss; the first file found wins, and a found
+file that fails verification is an error, not a fall-through:
 
-1. `/lib/firmware/duetos/open/ath9k-htc/htc_9271.fw.duetfw`
-2. `/lib/firmware/duetos/open/htc_9271.fw.duetfw`
-3. `/lib/firmware/ath9k-htc/htc_9271.fw.duetfw`
-4. `/lib/firmware/htc_9271.fw.duetfw`
+1. `/lib/firmware/duetos/open/ath9k-htc/htc_9271.fw`, then `htc_9271.fw.duetfw`
+2. `/lib/firmware/duetos/open/htc_9271.fw`, then `htc_9271.fw.duetfw`
+3. `/lib/firmware/ath9k-htc/htc_9271.fw`, then `htc_9271.fw.duetfw`
+4. `/lib/firmware/htc_9271.fw`, then `htc_9271.fw.duetfw`
+
+Both forms come from the same immutable, build-generated image (the loader
+refuses runtime-created ramfs nodes), so the order is not a trust bypass: a
+raw blob is trusted by the image, a package is digest-checked and, outside
+Debug, signature-checked ([Loader](../kernel/Loader.md) "Trust basis").
 
 This makes installer images boot with Wi-Fi firmware available without bundling
 closed blobs in source control. Closed redistributable vendor firmware uses the

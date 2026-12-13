@@ -10,6 +10,12 @@
 //     the boot check (provision, verify, PCR-policy mismatch, corrupt store
 //     never overwritten, divergent event log, I/O errors) against a fake TPM
 //     whose unseal enforces a PCR policy.
+//   - w3s-cg (S14): the TPM NV monotonic epoch counter anchoring the store
+//     (TestEpochRollback): an older TPMBASE.DAT restored next to its older
+//     OS image is RollbackRejected -> Mismatch, a deleted store next to a
+//     defined counter is StoreMissing without `require`, an undefined
+//     counter next to a store never falls back to floor 0, and an
+//     unreadable / un-advanceable counter fails closed.
 // Linked with tpm_measure/tpm_crb_fde/tpm_crb/kcfi/me_psp_guard + crypto, as
 // test_security_tpm_guard_kcfi_wave25.
 
@@ -338,9 +344,17 @@ struct FakePlatform
     bool pcr_read_fail;
     bool unseal_ignores_policy; // a broken TPM: release the key regardless
     bool unseal_error;
+    bool save_fail; // the FAT32 write fails (after the counter advanced)
     u32 saves;
     u32 rng_counter;
     std::vector<u8> event_log;
+    // Fake TPM NV counter (tpm_nv.h semantics: monotonic; a first define +
+    // initialise starts above 0, like the reference maxCount + 1).
+    bool nv_defined;
+    u64 nv_counter;
+    u32 nv_advances;
+    tpm::TpmNvError nv_read_error;    // forced read failure (None = honest)
+    tpm::TpmNvError nv_advance_error; // forced advance failure (None = honest)
 };
 
 FakePlatform g_fp{};
@@ -370,7 +384,7 @@ tpm::TpmStoreLoad FakeLoad(void*, u8* buf, u32 cap, u32* out_len)
 
 bool FakeSave(void*, const u8* buf, u32 len)
 {
-    if (g_fp.file_present)
+    if (g_fp.file_present || g_fp.save_fail)
         return false;
     g_fp.file.assign(buf, buf + len);
     g_fp.file_present = true;
@@ -418,6 +432,33 @@ bool FakeRandom(void*, u8* out, u32 len)
     return true;
 }
 
+tpm::TpmNvError FakeReadEpoch(void*, u64* out)
+{
+    *out = 0u;
+    if (g_fp.nv_read_error != tpm::TpmNvError::None)
+        return g_fp.nv_read_error;
+    if (!g_fp.nv_defined)
+        return tpm::TpmNvError::NotDefined;
+    *out = g_fp.nv_counter;
+    return tpm::TpmNvError::None;
+}
+
+tpm::TpmNvError FakeAdvanceEpoch(void*, u64* out)
+{
+    *out = 0u;
+    if (g_fp.nv_advance_error != tpm::TpmNvError::None)
+        return g_fp.nv_advance_error;
+    if (!g_fp.nv_defined)
+    {
+        g_fp.nv_defined = true;
+        g_fp.nv_counter = 0x100u;
+    }
+    ++g_fp.nv_counter;
+    ++g_fp.nv_advances;
+    *out = g_fp.nv_counter;
+    return tpm::TpmNvError::None;
+}
+
 tpm::TpmBaselineBootOps Ops()
 {
     tpm::TpmBaselineBootOps ops{};
@@ -427,6 +468,8 @@ tpm::TpmBaselineBootOps Ops()
     ops.unseal_key = FakeUnseal;
     ops.seal_key = FakeSeal;
     ops.get_random = FakeRandom;
+    ops.read_epoch = FakeReadEpoch;
+    ops.advance_epoch = FakeAdvanceEpoch;
     ops.event_log = g_fp.event_log.empty() ? nullptr : g_fp.event_log.data();
     ops.event_log_len = static_cast<u32>(g_fp.event_log.size());
     return ops;
@@ -463,7 +506,9 @@ void TestStoreCodec()
     EXPECT_TRUE(tpm::TpmDecodeBaselineStore(good.data(), static_cast<u32>(good.size()), &m, &b));
     EXPECT_EQ(m.magic, tpm::kTpmBaselineMagic);
     EXPECT_EQ(m.pcr_mask, tpm::kTpmBaselinePcrMask);
-    EXPECT_EQ(m.policy_epoch, 1u);
+    // The manifest carries the NV counter value the provisioning advanced to.
+    EXPECT_EQ(m.policy_epoch, 0x101u);
+    EXPECT_EQ(g_fp.nv_counter, 0x101u);
     EXPECT_EQ(m.event_count, 3u);
     EXPECT_EQ(b.private_len, 64u);
     EXPECT_EQ(b.public_len, 16u);
@@ -602,6 +647,139 @@ void TestBootCheck()
     EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(ops, false, &g_scratch, &rep), tpm::TpmSealedBaselineOutcome::Error);
 }
 
+void TestEpochRollback()
+{
+    tpm::TpmSealedBaselineReport rep{};
+
+    // Image A: provision, then it verifies against the counter it set.
+    ResetPlatform();
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::None);
+    const u64 epoch_a = rep.nv_epoch;
+    EXPECT_TRUE(g_fp.nv_defined);
+    EXPECT_EQ(g_fp.nv_counter, epoch_a);
+    const std::vector<u8> store_a = g_fp.file;
+    u8 pcr10_a[32];
+    std::memcpy(pcr10_a, g_fp.pcrs[10], 32u);
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Verified);
+    EXPECT_EQ(rep.nv_epoch, epoch_a);
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Verified);
+    EXPECT_EQ(g_fp.nv_advances, 1u); // checks never write NV
+
+    // Deleting the store is caught by the counter alone (no `require`).
+    g_fp.file_present = false;
+    g_fp.file.clear();
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(g_fp.saves, 1u);
+
+    // Approved update to image B (new kernel identity in PCR 10): the
+    // operator re-seals; the counter moves past A's epoch.
+    g_fp.pcrs[10][0] = static_cast<u8>(g_fp.pcrs[10][0] ^ 0x5Au);
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+    EXPECT_TRUE(rep.nv_epoch > epoch_a);
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Verified);
+    const std::vector<u8> store_b = g_fp.file;
+    u8 pcr10_b[32];
+    std::memcpy(pcr10_b, g_fp.pcrs[10], 32u);
+
+    // Rollback: image A restored together with its own TPMBASE.DAT. The PCRs
+    // are A's again, so the TPM unseals A's key and A's manifest MAC is
+    // valid; only the NV epoch floor tells it apart.
+    std::memcpy(g_fp.pcrs[10], pcr10_a, 32u);
+    g_fp.file = store_a;
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_EQ(rep.verify_status, tpm::TpmBaselineVerifyStatus::RollbackRejected);
+    EXPECT_EQ(rep.nv_epoch, g_fp.nv_counter);
+    // Even with a TPM that releases the key regardless of policy.
+    g_fp.unseal_ignores_policy = true;
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_EQ(rep.verify_status, tpm::TpmBaselineVerifyStatus::RollbackRejected);
+    g_fp.unseal_ignores_policy = false;
+
+    // Back on image B with its store: verified.
+    std::memcpy(g_fp.pcrs[10], pcr10_b, 32u);
+    g_fp.file = store_b;
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Verified);
+
+    EXPECT_FALSE(rep.anchor_missing);
+
+    // Anchor removed next to a store: never a floor-0 fallback.
+    g_fp.nv_defined = false;
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::NotDefined);
+    EXPECT_TRUE(rep.anchor_missing);
+    g_fp.nv_read_error = tpm::TpmNvError::Uninitialized;
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_TRUE(rep.anchor_missing);
+    // A PCR change is Mismatch before the anchor is consulted: not flagged.
+    g_fp.pcrs[10][1] = static_cast<u8>(g_fp.pcrs[10][1] ^ 0x33u);
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_FALSE(rep.anchor_missing);
+    std::memcpy(g_fp.pcrs[10], pcr10_b, 32u);
+    g_fp.nv_read_error = tpm::TpmNvError::None;
+    g_fp.nv_defined = true;
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Verified);
+
+    // Counter unreadable (busy, taken by other software): Error with a store
+    // and without one (cannot tell provisioned from not).
+    g_fp.nv_read_error = tpm::TpmNvError::NvBusy;
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Error);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::NvBusy);
+    g_fp.nv_read_error = tpm::TpmNvError::IndexMismatch;
+    g_fp.file_present = false;
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Error);
+    g_fp.nv_read_error = tpm::TpmNvError::None;
+
+    // Provisioning whose counter cannot advance writes nothing.
+    ResetPlatform();
+    g_fp.nv_advance_error = tpm::TpmNvError::AuthFailed;
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Error);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::AuthFailed);
+    EXPECT_EQ(g_fp.saves, 0u);
+    EXPECT_FALSE(g_fp.file_present);
+    // Never provisioned: no store, no counter -> NoStore.
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::NoStore);
+
+    // The save fails AFTER the counter advanced: Error, the counter stays
+    // moved, and the next ordinary boot is StoreMissing (fail closed) until
+    // the operator seals again.
+    ResetPlatform();
+    g_fp.save_fail = true;
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Error);
+    EXPECT_EQ(rep.epoch_error, tpm::TpmNvError::None);
+    EXPECT_TRUE(g_fp.nv_defined);
+    EXPECT_EQ(g_fp.nv_advances, 1u);
+    EXPECT_EQ(g_fp.saves, 0u);
+    EXPECT_FALSE(g_fp.file_present);
+    g_fp.save_fail = false;
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::StoreMissing);
+    EXPECT_EQ(Run(true, &rep), tpm::TpmSealedBaselineOutcome::Provisioned);
+    EXPECT_EQ(g_fp.nv_advances, 2u);
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Verified);
+
+    // Upgrade path: a store sealed before the anchor existed (epoch 1, no
+    // counter) is Mismatch with anchor_missing; deleting it and sealing once
+    // recovers.
+    ResetPlatform();
+    EXPECT_EQ(Run(true), tpm::TpmSealedBaselineOutcome::Provisioned);
+    g_fp.nv_defined = false; // what a pre-anchor machine looks like
+    EXPECT_EQ(Run(false, &rep), tpm::TpmSealedBaselineOutcome::Mismatch);
+    EXPECT_TRUE(rep.anchor_missing);
+    g_fp.file_present = false;
+    g_fp.file.clear();
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::NoStore);
+    EXPECT_EQ(Run(true), tpm::TpmSealedBaselineOutcome::Provisioned);
+    EXPECT_EQ(Run(false), tpm::TpmSealedBaselineOutcome::Verified);
+
+    // Missing epoch operations fail closed.
+    tpm::TpmBaselineBootOps ops = Ops();
+    ops.read_epoch = nullptr;
+    EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(ops, false, &g_scratch, &rep), tpm::TpmSealedBaselineOutcome::Error);
+    ops = Ops();
+    ops.advance_epoch = nullptr;
+    EXPECT_EQ(tpm::TpmRunSealedBaselineCheck(ops, true, &g_scratch, &rep), tpm::TpmSealedBaselineOutcome::Error);
+}
+
 void TestOutcomeFolding()
 {
     // No TPM: nothing changes the NoTpm verdict.
@@ -737,6 +915,7 @@ int main()
     TestEventLogParser();
     TestStoreCodec();
     TestBootCheck();
+    TestEpochRollback();
     TestOutcomeFolding();
     TestCmdlineMeasurementPolicy();
     TestLongCmdlineFullyMeasured();

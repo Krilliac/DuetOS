@@ -2,6 +2,7 @@
 
 #include "drivers/tpm/tpm_event_log.h"
 #include "drivers/tpm/tpm_measure.h"
+#include "drivers/tpm/tpm_nv.h"
 #include "drivers/tpm/tpm_seal.h"
 #include "util/types.h"
 
@@ -24,6 +25,27 @@
  *             private[private_len] | public[public_len]
  *   checksum: SHA-256 over every preceding byte (integrity only; the
  *             authenticity comes from the TPM policy + manifest MAC)
+ *
+ * Rollback anchor: the manifest's MAC-covered `policy_epoch` is the value of
+ * the TPM NV monotonic counter `nv::kNvIndexBaselineCounter` right after the
+ * provisioning boot incremented it. Every later check reads the counter and
+ * requires `policy_epoch >= counter`, so an older TPMBASE.DAT restored next
+ * to its older OS image (same PCRs, so the TPM still unseals its key) is
+ * RollbackRejected -> Mismatch once any newer store was provisioned. A
+ * defined counter with no store means the store was deleted (StoreMissing).
+ *
+ * Ordering consequence: provisioning advances the counter BEFORE it writes
+ * the store, so a provisioning boot that fails after the advance (manifest
+ * sealing, encoding or the FAT32 save) leaves a defined counter and no store;
+ * the next ordinary boot reports StoreMissing until an operator boots once
+ * more with `tpm.baseline=seal`. That is the fail-closed direction: the
+ * reverse order would let a crash between save and advance leave a store
+ * the counter does not yet protect.
+ *
+ * Upgrade: a store sealed before this anchor existed (policy_epoch 1, no NV
+ * counter) reads as an anchor-less store -> Mismatch (`anchor_missing`), the
+ * same verdict as a removed anchor; the two cannot be told apart. Recovery is
+ * deleting TPMBASE.DAT and booting once with `tpm.baseline=seal`.
  *
  * The boot check (`TpmRunSealedBaselineCheck`) is pure logic over injected
  * operations so it is host-testable; the kernel binding (FAT32, TPM, ACPI
@@ -73,6 +95,12 @@ enum class TpmUnsealResult : u8
 
 /// Platform operations for the boot check. Every function pointer must be
 /// non-null; `event_log` may be null (no firmware log published).
+/// `read_epoch` reads the baseline NV counter without writing anything
+/// (TpmNvError::None + value, NotDefined / Uninitialized when no provisioning
+/// ever defined it, anything else is a failure; the kernel binding retries a
+/// transient NvBusy a bounded number of times before reporting it);
+/// `advance_epoch` defines the counter if needed and increments it, returning
+/// the new value (only the provisioning boot calls it).
 struct TpmBaselineBootOps
 {
     void* ctx;
@@ -82,6 +110,8 @@ struct TpmBaselineBootOps
     TpmUnsealResult (*unseal_key)(void* ctx, const SealedBlob& blob, u8 out_key[kTpmMeasureDigestBytes]);
     bool (*seal_key)(void* ctx, u32 pcr_mask, const u8 key[kTpmMeasureDigestBytes], SealedBlob* out_blob);
     bool (*get_random)(void* ctx, u8* out, u32 len);
+    TpmNvError (*read_epoch)(void* ctx, u64* out_epoch);
+    TpmNvError (*advance_epoch)(void* ctx, u64* out_epoch);
     const u8* event_log;
     u32 event_log_len;
 };
@@ -102,8 +132,18 @@ struct TpmSealedBaselineReport
     TpmReplayStatus replay_status;
     TpmEventLogCheck event_log;
     u32 log_events;
-    u32 log_replay_mask; // firmware PCRs (0-7) checked against the log
+    u32 log_replay_mask;    // firmware PCRs (0-7) checked against the log
+    TpmNvError epoch_error; // last baseline NV counter read/advance result
+    u64 nv_epoch;           // counter value when epoch_error == None
+    bool anchor_missing;    // a store unsealed but the NV epoch counter is not defined
 };
+
+/// "No provisioning ever defined the baseline counter": the only
+/// `read_epoch` results that mean absence rather than failure.
+inline bool TpmBaselineEpochAbsent(TpmNvError e)
+{
+    return e == TpmNvError::NotDefined || e == TpmNvError::Uninitialized;
+}
 
 /// Scratch space the check needs (no heap; kernel callers keep it in BSS).
 struct TpmBaselineScratch
@@ -125,8 +165,17 @@ struct TpmBaselineScratch
 ///      fail closed, never re-provisions), else provision when
 ///      `provision_requested` (fresh random key + salt, key sealed to
 ///      `kTpmBaselinePcrMask`, manifest over the live PCRs), else NoStore;
-///      present -> decode, unseal the key under the PCR policy,
-///      `TpmVerifySealedBaseline` it.
+///      present -> decode, unseal the key under the PCR policy, read the NV
+///      epoch counter and `TpmVerifySealedBaseline` it with that counter as
+///      the epoch floor (a store older than the counter is a rollback:
+///      Mismatch; an undefined counter next to a store is Mismatch too).
+///   4. absent store and the NV epoch counter is defined: the machine was
+///      provisioned, so StoreMissing unless `provision_requested` (the
+///      operator's re-provisioning path); a counter that cannot be read is
+///      Error (cannot tell, fail closed). Provisioning advances the counter
+///      first and seals its new value into the manifest; a failed advance
+///      is Error and writes nothing, while a failure AFTER the advance is
+///      Error with the counter already moved (next boot: StoreMissing).
 /// An existing store is never overwritten. Fail closed: a divergent event log
 /// turns a verified manifest into Mismatch; every TPM/storage failure is
 /// Error. Key material is wiped before return. Single caller (boot).

@@ -146,7 +146,15 @@ the four PCI hardware shells fail closed before BAR mapping or MMIO:
   candidates, including exact companion-function and alternate-vendor rows)
 - **ath9k_htc** (Qualcomm Atheros AR9271 / AR7010, USB — the
   canonical open-firmware Wi-Fi target; firmware is uploaded over
-  USB control transfers via the `core::FwLoad` path)
+  USB control transfers via the `core::FwLoad` path). As in Linux
+  `hif_usb.c`, every `FIRMWARE_DOWNLOAD` chunk goes to the shared download
+  base `0x501000` + offset for both chips; only `FIRMWARE_DOWNLOAD_COMP`
+  differs, naming the chip's entry address (AR9271 `0x903000`, AR7010
+  `0x906000`, wValue `0x9030` / `0x9060`). The chip, and so the entry
+  address, comes from the USB VID/PID match; the image size is only checked
+  against that chip's band, because the two bands overlap on 56-96 KiB
+  (`AthHtcFirmwareParse`, `AthHtcBuildUploadPlan`,
+  `tests/host/test_ath9k_htc_target_w3scg.cpp`)
 
 Offline parsers, 802.11 frame helpers, crypto/MLME scaffolds, ring structures,
 and self-tests exist, but they are not evidence of a functional PCI driver.

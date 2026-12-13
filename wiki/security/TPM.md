@@ -97,7 +97,7 @@ even locally.
 | Measured-boot tripwire | REAL | See below |
 | Seal / unseal | REAL | Big-endian marshalling + response validation (`CreatePrimary`, `Create`, `Load`, `Unseal`, `StartAuthSession`, `PolicyPCR`, `PolicyGetDigest`) in `tpm_wire.h`, software PCR policy digest builder in `tpm_seal.h`, and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (`kObjUserWithAuth` cleared so password auth cannot bypass PCR policy) |
 | CRB interface | REAL | Start method 7 (AMD fTPM / Intel PTT): `TpmCrbTransactHardened` in `tpm.cpp` (locality, Ready/Idle, bounded `CTRL_START` polling with cancel) over the `tpm_crb` register model; same allow-list gate as TIS |
-| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterIncrement` in `tpm.h`. Not yet consumed: the auth-store rollback epoch (sealing slice 6 wiring) is the first caller. See "NV monotonic counters" below |
+| NV monotonic counters | REAL | `NV_DefineSpace` / `NV_ReadPublic` / `NV_Increment` / `NV_Read` in `tpm_nv.{h,cpp}`; kernel API `TpmNvCounterEnsure` / `TpmNvCounterRead` / `TpmNvCounterIncrement` in `tpm.h`. Consumed by the auth-store rollback epoch (`security/seal_boot.cpp`) and the sealed-baseline epoch (`tpm_baseline_boot.cpp`). See "NV monotonic counters" below |
 
 Registers are at the architectural window `0xFED40000`. That covers a
 discrete LPC/SPI chip and an fTPM in AMD PSP or Intel PTT identically —
@@ -171,18 +171,67 @@ baseline and no pinned boot in that harness can report `match`.
 
 The deeper limitation is that the baseline shares storage with the thing
 it measures, so someone who can edit the boot configuration can add a
-token *and* re-pin. The fix is a baseline that lives outside the
-measured set — a persistent store, ideally with the baseline sealed to
-the TPM. DuetOS has no writable persistent store yet (see
-[Persistence](Persistence.md)); when it lands, it becomes an additional
-baseline source rather than a redesign.
+token *and* re-pin. The isolated alternative is the **sealed baseline**
+(`tpm_baseline_store.h`, `tpm_baseline_boot.cpp`): `tpm.baseline=seal`
+writes `TPMBASE.DAT` (a MAC'd manifest plus a key `TpmSeal`ed to PCRs
+0-7, 10, 11) to the DuetOS system volume, and later boots
+(`tpm.baseline=require`) unseal and verify it.
+
+**Rollback anchor.** Each provisioning defines (first time) and increments
+the NV counter `nv::kNvIndexBaselineCounter` and seals the new value into
+the manifest's `policy_epoch`; every check reads the counter (read-only)
+and requires `policy_epoch >= counter`. An older `TPMBASE.DAT` restored
+together with its older OS image reproduces the old PCRs, so the TPM
+still unseals its key and the MAC still verifies; only the epoch floor
+catches it (`RollbackRejected` -> `MISMATCH`, boot integrity CHANGED).
+A defined counter with no store reads as `STORE-MISSING` even without
+`require`; an undefined counter next to a store is `MISMATCH` (no
+floor-0 fallback); an unreadable counter, or a provisioning whose counter
+cannot advance (owner password set, NV full, index taken), is `error`
+and writes nothing. The boot line shows `nv-epoch=<value>` or the
+`TpmNvError` name.
+
+Operational consequences:
+
+- **Unreadable counter on a never-provisioned machine.** Any NV read
+  failure other than "not defined" / "never incremented" (an auth
+  failure, our index taken by other owner software, a transport fault)
+  is `error` -> boot integrity CHANGED, where before the anchor it was
+  `no-store`: without a readable counter DuetOS cannot tell
+  "never provisioned" from "store deleted", so it fails closed. A
+  transient `NvBusy` (`TPM_RC_RETRY` / `NV_RATE` / ...) is retried up to
+  5 times, 2 ticks apart, before it counts.
+- **Failure after the counter advanced.** Provisioning advances the
+  counter before it writes `TPMBASE.DAT`; if sealing the manifest or the
+  FAT32 save fails after that, the counter stays moved and the next
+  ordinary boot reports `STORE-MISSING` until the operator boots once more
+  with `tpm.baseline=seal`.
+- **Upgrading a store sealed before the anchor existed.** Such a store
+  (`policy_epoch` 1, counter undefined) is indistinguishable from a store
+  whose anchor was removed, so it reports `MISMATCH` (boot integrity
+  CHANGED) with the WARN "sealed baseline has no TPM NV anchor" on every
+  boot. Recovery: delete `TPMBASE.DAT` (system-reserved, so from outside
+  DuetOS or by an operator with access to the volume) and boot once with
+  `tpm.baseline=seal`.
+
+`// GAP:` this narrows rollback, it does not close it. An attacker who
+can restore an old image together with its `TPMBASE.DAT` can equally
+restore the old image, delete `TPMBASE.DAT` and boot once with
+`tpm.baseline=seal`, which re-provisions the old image; `require` does
+not help, since the same attacker controls the boot config. Closing it
+needs re-provisioning to demand owner authorisation. None of this has
+run against a physical TPM or swtpm yet: in particular, whether a real
+TPM's `NV_ReadPublic` on an undefined index classifies as `NotDefined`
+decides whether an unprovisioned machine reports `no-store` or `error`
+(`tests/host/test_tpm_sealed_baseline_wave26.cpp` covers the logic
+against a fake TPM).
 
 ## NV monotonic counters
 
 A TPM NV counter only ever increases; it is what lets a sealed store
 notice that an older copy of itself was put back (rollback).
 
-**Indices.** Both live in the Owner range of the TCG *Registry of
+**Indices.** All three live in the Owner range of the TCG *Registry of
 Reserved TPM 2.0 Handles and Localities* v1.1 rev 1.00, Table 2
 (`01 80 00 00`..`01 BF FF FF`, "OS or application specific usages" per
 Table 3). The registry assigns nothing inside that range, so a value
@@ -191,8 +240,9 @@ refused, never adopted.
 
 | Index | Use |
 |---|---|
-| `0x018D0E00` (`nv::kNvIndexRollbackCounter`) | Auth-store rollback epoch. Defined by the first caller; nothing increments it yet |
+| `0x018D0E00` (`nv::kNvIndexRollbackCounter`) | Auth-store rollback epoch. Defined at key provisioning, incremented once per sealed auth-store save (`security/seal_store.cpp`) |
 | `0x018D0E01` (`nv::kNvIndexSelfTestCounter`) | Boot self-test only, so the self-test's per-boot increment never moves the rollback epoch |
+| `0x018D0E02` (`nv::kNvIndexBaselineCounter`) | Sealed measured-boot baseline epoch. Incremented only by a `tpm.baseline=seal` provisioning (the first one also defines it and spends one increment initialising it); read on every boot check |
 
 **Attributes** (`nv::kCounterAttributes` = `0x02040014`):
 `TPM_NT_COUNTER | AUTHWRITE | AUTHREAD | NO_DA`, SHA-256 nameAlg, empty
