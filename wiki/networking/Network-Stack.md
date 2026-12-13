@@ -115,7 +115,7 @@ translates Winsock onto the same op table. Defined in
 
 | Op | Name | Purpose |
 |----|------|---------|
-| 1 | `kSockOpCreate` | Create a socket (`AF_INET`) |
+| 1 | `kSockOpCreate` | Create a socket (`AF_INET`, or `AF_INET6` as Win32 23 / Linux 10) |
 | 2 | `kSockOpBind` | Bind to a `sockaddr_in` |
 | 3 | `kSockOpConnect` | Connect to a `sockaddr_in` |
 | 4 | `kSockOpListen` | Listen with a backlog |
@@ -129,6 +129,27 @@ translates Winsock onto the same op table. Defined in
 | 12 | `kSockOpResolveA` | Blocking A-record lookup |
 | 13 | `kSockOpGetLease` | Snapshot the active IPv4 configuration and source (legacy op name) |
 | 14 | `kSockOpPollEvents` | Non-blocking readiness probe (FD_READ / FD_WRITE / FD_ACCEPT / FD_CLOSE), backs the Winsock event surface (`net::SocketPollEvents`) |
+
+**Ownership and lifetime.** The op table hands userland a raw pool index,
+so the index is never trusted on its own. `kSockOpCreate` and
+`kSockOpAccept` stamp the new socket's creation reference as the calling
+process's *native handle* (`SocketSetOwner`). Every other op resolves the
+index through `SocketOwnedPin` (live, native handle owned by the caller's
+PID, operation pin taken in one pool-lock transaction) and returns
+`-EBADF` otherwise; `kSockOpClose` goes through `SocketReleaseOwned`, and
+`kSockOpPollEvents` reports 0 for a socket the caller does not own. A
+process therefore cannot read, inject into, accept on, or close another
+process's socket, a Linux-fd-held socket, or a kernel-owned one (DRSH).
+Linux sockets never get a native handle: their creation reference belongs
+to the `KFile`, `fork` inheritance retains it, and the last `close`
+releases it. Process teardown (`SocketReleaseByOwner`) drops only the
+exiting process's own native-handle reference, so a socket a forked child
+still holds survives its parent's exit. `kSockOpResolveA` starts its query
+with a `DnsQueryReceipt` owned by the caller's PID and reads only that
+receipt's answer; a superseded query is retried (bounded) instead of
+returning another caller's IP. Host tests:
+`tests/host/test_net_socket_ownership_deep.cpp`; source contract:
+`tools/test/test-socket-ownership-dns-receipt-contract.py`.
 
 ## HTTP Client
 
@@ -260,7 +281,13 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   blind cache poisoning now requires guessing ~30 bits instead of zero.
   Concurrent/restartable callers use `DnsQueryReceipt` and the exact-result
   overload: the receipt carries both interface generation and monotonic query
-  transaction, so a later answer can never satisfy an older caller.
+  transaction, so a later answer can never satisfy an older caller. It also
+  carries the owner (a PID, or `kDnsOwnerKernel`), and a superseded receipt
+  reads back `superseded = true` so its caller stops waiting at once.
+  Known gap: `kernel/apps/browser.cpp` `ResolveHost` is the last caller of
+  the receipt-less `NetDnsQueryA` / `NetDnsResultRead()` pair, which can
+  observe another kernel caller's answer; once it moves to the receipt
+  API, both receipt-less overloads are deleted.
   (Security audit ML-03, CWE-290.)
 - **NTP** places a random cookie in the client transmit timestamp and
   accepts a response only when the server echoes it as the originate
