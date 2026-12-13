@@ -52,6 +52,7 @@ AUTH = (KERNEL / "security/auth.cpp").read_text(encoding="utf-8")
 SEAL_BOOT = (KERNEL / "security/seal_boot.cpp").read_text(encoding="utf-8") + (
     KERNEL / "security/seal_console.cpp"
 ).read_text(encoding="utf-8")
+CONSOLE = (KERNEL / "security/seal_console.cpp").read_text(encoding="utf-8")
 SYSVOL = (KERNEL / "fs/system_volume.cpp").read_text(encoding="utf-8")
 SEAL_KEY = (KERNEL / "security/seal_key.cpp").read_text(encoding="utf-8")
 SEAL_STORE = (KERNEL / "security/seal_store.cpp").read_text(encoding="utf-8")
@@ -222,11 +223,29 @@ class SealBootContract(unittest.TestCase):
     def test_account_table_fits_sealed_payload(self) -> None:
         self.assertIn("static_assert(kAuthMaxPayloadBytes <= duetos::security::seal::kStoreMaxPayloadBytes", AUTH)
 
+    def test_console_polls_both_sources_and_ignores_absent_uart(self) -> None:
+        # Mythos (sealing slice 4): a missing UART reads LSR 0xFF, which looked
+        # like data forever and starved the PS/2 keyboard.
+        com1 = body(CONSOLE, "i32 Com1TryRead(")
+        self.assertIn("constexpr u8 kLsrNoUart = 0xFF;", CONSOLE)
+        self.assertIn("lsr == kLsrNoUart", com1)
+        outside = CONSOLE.replace(com1, "")
+        self.assertNotIn("arch::Inb(", outside, "a COM1 port read bypasses Com1TryRead's no-UART check")
+        read_line = body(CONSOLE, "bool ReadSecretLine(")
+        self.assertIn("Com1TryRead()", read_line)
+        self.assertIn("line.serial_byte = true;", read_line)
+        self.assertIn("Ps2KeyboardTryReadChar()", read_line)
+        self.assertNotRegex(read_line, r"else\s*\{[^}]*Ps2KeyboardTryReadChar", "PS/2 only polled when COM1 is idle")
+        confirm = body(CONSOLE, "bool SealConfirmReprovision(")
+        self.assertIn("*channel = core::AuthChannel::Serial;", confirm)
+        self.assertIn("if (got && !from_serial)", confirm)
+
     def test_host_tests_registered(self) -> None:
         self.assertIn("add_host_test(seal_key_s4)", HOST_CMAKE)
         self.assertIn("add_host_test(auth_sealed_s4)", HOST_CMAKE)
         self.assertIn("add_host_test(seal_lookup_s4)", HOST_CMAKE)
         self.assertIn("add_host_test(seal_boot_s4)", HOST_CMAKE)
+        self.assertIn("add_host_test(seal_console_sc)", HOST_CMAKE)
 
 
 if __name__ == "__main__":

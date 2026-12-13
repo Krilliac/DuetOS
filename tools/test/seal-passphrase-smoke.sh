@@ -21,6 +21,13 @@
 #   C. reboot and answer nothing: the 60 s prompt times out and the store is
 #      locked for this boot ("[seal] auth store locked: ... RAM-only"), files
 #      kept byte-identical.
+#   D. reboot and type the passphrase on the emulated i8042 (PS/2) keyboard
+#      through the QEMU monitor (`sendkey`, Shift for capitals), COM1 idle:
+#      one prompt, "[seal] auth store unlocked and restored". Proves the
+#      keyboard half of the console answers at that boot stage (the same
+#      ReadSecretLine reads the Local-only REPROVISION confirmation, which
+#      needs a TPM counter and so is host-tested only:
+#      tests/host/test_seal_console_sc.cpp).
 #
 # Usage:   tools/test/seal-passphrase-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOT_TIMEOUT  seconds per boot phase (default 600)
@@ -106,7 +113,7 @@ start_qemu()
         -drive "if=pflash,format=raw,file=${WORK}/vars.fd" \
         -drive "if=none,id=disk,format=raw,file=${DISK}" -device "nvme,drive=disk,serial=s4seal" \
         -chardev "pipe,id=com1,path=${WORK}/com1" -serial chardev:com1 \
-        -display none -monitor none -no-reboot -no-shutdown \
+        -display none -monitor "unix:${WORK}/mon.sock,server=on,wait=off" -no-reboot -no-shutdown \
         -drive "file=$2,media=cdrom,readonly=on,format=raw" -boot d \
         > "${WORK}/qemu.log" 2>&1 &
     QEMU_PID=$!
@@ -136,6 +143,42 @@ wait_count()
 answer()
 {
     printf '%s\r' "$1" > "${WORK}/com1.in"
+}
+
+# ps2_type <text>: type <text> + Enter on the guest's PS/2 keyboard via the
+# QEMU monitor (letters, digits and '-' only; capitals with Shift).
+ps2_type()
+{
+    python3 - "${WORK}/mon.sock" "$1" <<'PYEOF'
+import socket, sys, time
+path, text = sys.argv[1], sys.argv[2]
+mon = socket.socket(socket.AF_UNIX)
+mon.connect(path)
+mon.settimeout(0.5)
+def drain():
+    try:
+        while mon.recv(4096):
+            pass
+    except socket.timeout:
+        pass
+drain()
+for ch in text:
+    if ch.isupper():
+        key = "shift-" + ch.lower()
+    elif ch.isalnum():
+        key = ch
+    elif ch == "-":
+        key = "minus"
+    else:
+        sys.exit("ps2_type: no key for %r" % ch)
+    mon.sendall(("sendkey %s\n" % key).encode())
+    time.sleep(0.2)
+    drain()
+mon.sendall(b"sendkey ret\n")
+time.sleep(0.5)
+drain()
+mon.close()
+PYEOF
 }
 
 # The FAT32 partition holding <file> (byte offset), or nothing.
@@ -211,5 +254,19 @@ mtype -i "${DISK}@@${OFF}" ::/AUTH.DUE > "${WORK}/AUTH.C" 2>/dev/null
 cmp -s "${WORK}/SEALKEY.B" "${WORK}/SEALKEY.C" || fail "boot C changed SEALKEY.DAT"
 cmp -s "${WORK}/AUTH.B" "${WORK}/AUTH.C" || fail "boot C changed AUTH.DUE while locked"
 echo "${TAG} boot C: no passphrase -> locked, RAM-only, files unchanged"
+
+# ---- D. reboot, the passphrase typed on the PS/2 keyboard -----------------------------
+SD="${WORK}/boot-d.serial.log"
+start_qemu "${SD}" "${WORK}/plain.iso"
+wait_count "${SD}" "[seal] boot passphrase: " 1 "${TIMEOUT}" || fail "boot D never asked for the boot passphrase"
+ps2_type "${PASS}" || fail "boot D: could not type on the PS/2 keyboard through the QEMU monitor"
+wait_count "${SD}" "[seal] auth store unlocked and restored" 1 300 \
+    || fail "boot D: the PS/2 keyboard did not answer the prompt: $(tr -d '\r' < "${SD}" | grep -a '\[seal\]' | tail -3)"
+(( $(count_in "${SD}" "[seal] boot passphrase: ") == 1 )) || fail "boot D prompted more than once"
+grep -qaF "${PASS}" "${SD}" && fail "the passphrase was echoed to serial on boot D"
+echo "${TAG} boot D: passphrase typed on the PS/2 keyboard restored the store"
+wait_count "${SD}" "All subsystems online" 1 "${TIMEOUT}" || fail "boot D never finished bring-up"
+sleep 5
+stop_qemu
 echo "${TAG} PASS"
 exit 0

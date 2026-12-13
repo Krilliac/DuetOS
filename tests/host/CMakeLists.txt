@@ -6299,3 +6299,23 @@ if(NOT MSVC)
     target_link_libraries(test_b1m_msvcp140_mtx_timedlock PRIVATE Threads::Threads)
     add_test(NAME b1m_msvcp140_mtx_timedlock COMMAND test_b1m_msvcp140_mtx_timedlock)
 endif()
+
+# sc: sealing console follow-up. kernel/security/seal_console.cpp compiled
+# verbatim over faked port I/O (a generated arch/x86_64/cpu.h declares Inb out
+# of line; the test defines it) and a faked PS/2 ring: an all-PS/2 line is
+# Local, any COM1 byte makes it Serial, no UART (LSR reads 0xFF) still reads
+# PS/2, a timeout wipes, over-long input stays in bounds. GNU inline asm
+# (`pause`) keeps it off MSVC.
+if(NOT MSVC)
+    set(_sc_shim "${CMAKE_CURRENT_BINARY_DIR}/seal_console_sc_shim")
+    file(
+        CONFIGURE
+        OUTPUT "${_sc_shim}/arch/x86_64/cpu.h"
+        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\n}\n"
+        @ONLY
+    )
+    add_host_test(seal_console_sc)
+    target_compile_definitions(test_seal_console_sc PRIVATE DUETOS_HOST_TEST=1)
+    target_include_directories(test_seal_console_sc BEFORE PRIVATE "${_sc_shim}")
+    target_sources(test_seal_console_sc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_console.cpp")
+endif()

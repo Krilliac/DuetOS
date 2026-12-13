@@ -8,7 +8,11 @@
  *
  * Every prompt reads COM1 and the raw PS/2 keyboard ring directly (the
  * serial input pump and the keyboard reader start after BootBringupDevices),
- * never echoes, waits 60 s per line and ends on an empty line or Ctrl-C.
+ * one byte from each per pass, never echoes, waits 60 s per line and ends on
+ * an empty line or Ctrl-C. A COM1 line-status register reading 0xFF (no UART
+ * at 0x3F8) is never data. The keyboard half is the i8042 scancode ring
+ * only: a PS/2 or i8042-emulated keyboard can answer, a USB (HID) keyboard
+ * cannot (HID is not up at this boot stage).
  * Each prints a fixed `[seal] ...: ` sentinel for scripted consoles
  * (tools/test/seal-passphrase-smoke.sh). Secrets never reach serial or
  * klog; every buffer that held one is wiped before return.
@@ -37,7 +41,7 @@ bool SealPromptNewPassphrase(char* out, u32 cap, u32* out_len);
 /// auth store. Not a secret, read unechoed like the passphrase. True when the
 /// line was REPROVISION; `*channel` (always set) says where it was typed:
 /// Local only when every byte of the line, Enter included, came from the
-/// PS/2 keyboard, Serial when any byte came from COM1. The caller decides
+/// i8042 (PS/2) scancode ring, Serial when any byte came from COM1. The caller decides
 /// which channel may confirm (security/seal_boot.cpp: Local only).
 bool SealConfirmReprovision(core::AuthChannel* channel);
 

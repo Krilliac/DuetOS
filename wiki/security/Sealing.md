@@ -29,7 +29,8 @@ anchor below and its [known limits](#known-limits):
 - `kernel/security/seal_boot.{h,cpp}` - kernel glue: system-volume file
   I/O, TPM calls, provisioning and re-provision, the boot attach.
 - `kernel/security/seal_console.{h,cpp}` - the COM1 / PS/2 console
-  prompts (passphrase, new passphrase, re-provision confirmation).
+  prompts (passphrase, new passphrase, re-provision confirmation); a
+  missing UART never counts as input.
 - `kernel/fs/system_volume.cpp` (`SystemVolumeLookupRootFile`) - the
   strict tri-state root-directory lookup every seal file read uses.
 - `kernel/security/auth.cpp` - `AuthAttachSealedStore` /
@@ -128,8 +129,10 @@ key file is to be discarded, or the disk is being reinstalled on the same
 machine) needs the operator twice: boot once with `sealkey=reprovision` on
 the kernel command line, then type `REPROVISION` on the machine's own
 (PS/2) keyboard at the prompt `[seal] type REPROVISION to start a new auth
-store: `. A confirmation with any byte from COM1 (a BMC / IPMI
-serial-over-LAN console looks like this) or from a remote console is
+store: `. Local means every byte of the line, Enter included, came from the
+i8042 (PS/2) scancode ring - the only Local source. A confirmation with any
+byte from COM1 (a BMC / IPMI serial-over-LAN console looks like this) or
+from a remote console is
 refused with a WARN and `[seal] re-provision refused: confirm on the local
 keyboard`, and nothing is deleted. The boot then
 removes `AUTH.DUE.tmp`, `AUTH.DUE` and any `SEALKEY.DAT` (none of them can
@@ -202,8 +205,11 @@ counter-bound stores, where a power cut that loses the unflushed
 closed, RAM-only until an admin replace), never on an older store.
 
 The passphrase prompt reads COM1 and the PS/2 keyboard directly (the
-serial input pump and keyboard reader start after Devices), never
-echoes, waits 60 s per attempt, and ends on an empty line or Ctrl-C.
+serial input pump and keyboard reader start after Devices), one byte from
+each per pass so neither starves the other, never echoes, waits 60 s per
+attempt, and ends on an empty line or Ctrl-C. A COM1 line-status register
+that reads 0xFF (no UART at 0x3F8, the floating bus) is never data, so a
+machine without COM1 still answers on the keyboard.
 Serial sentinels: `[seal] boot passphrase: `, `[seal] new boot
 passphrase: `, `[seal] repeat boot passphrase: `, `[seal] auth store
 unlocked and restored`, `[seal] auth store created from the current
@@ -214,8 +220,11 @@ boot`.
 
 - GAP: a system disk that registers after the boot pass is not attached
   until the next boot (no late attach).
-- GAP: only a PS/2 keyboard or COM1 can answer the passphrase prompt; a
-  USB-only TPM-less machine times out to RAM-only.
+- GAP: only a PS/2 (or i8042-emulated) keyboard or COM1 can answer the
+  passphrase prompt, and only that keyboard can confirm a re-provision: USB
+  HID is not up at this boot stage. A USB-only TPM-less machine times out to
+  RAM-only; a USB-only TPM machine that loses `SEALKEY.DAT` cannot start
+  over in-OS (it needs a PS/2 keyboard, or firmware that emulates one).
 - No TPM (or the TPM disabled in firmware setup): nothing anchors the
   files. Someone with raw disk write access can substitute a passphrase-mode
   key file and store of his own, or delete both and boot with
@@ -239,8 +248,9 @@ boot`.
   the WARN on that boot; later boots look normal. Decided by the owner
   (2026-12-12): accepted as the recovery path for a lost key file and the
   discard path for a `Downgraded` one, but only from the Local channel (the
-  PS/2 keyboard); COM1 and remote confirmations are refused, so a BMC or
-  serial-over-LAN console cannot start a store. Revisit if the command line
+  i8042 / PS/2 scancode ring); COM1 and remote confirmations are refused, so
+  a serial-over-LAN console cannot start a store. The code cannot tell a
+  physical PS/2 keyboard from a BMC or KVM that emulates an i8042 one. Revisit if the command line
   joins the measured PCR set.
 - A device with no flush command counts as flushed, with one WARN per boot
   (Durability, above). Decided by the owner (2026-12-12): kept.
@@ -316,7 +326,15 @@ boot`.
   re-provision (Local channel only, also for a `Downgraded` file, old store
   removed first, never a fallback), the root lookup never using `WalkDirChain` /
   `ReadFatEntry`, the account table fitting the sealed payload.
-- `tools/test/seal-passphrase-smoke.sh [BUILD_DIR]` - three QEMU boots on
+- `tests/host/test_seal_console_sc.cpp` - compiles `seal_console.cpp`
+  over faked port I/O and a faked PS/2 ring: an all-PS/2 line is Local, any
+  COM1 byte (all of it, the Enter alone, one letter, a NUL) makes it Serial,
+  COM1 bytes typed before the prompt are flushed, no UART (LSR reads 0xFF)
+  still reads the keyboard, a timeout / empty line / Ctrl-C wipes the
+  buffer, over-long input stays inside the buffer.
+- `tools/test/seal-passphrase-smoke.sh [BUILD_DIR]` - four QEMU boots on
   one disk: provision with `sealpass=set`, unlock after a wrong attempt,
-  and lock (files unchanged) when nobody answers. The TPM path needs
+  lock (files unchanged) when nobody answers, and unlock with the
+  passphrase typed on the emulated PS/2 keyboard (QEMU monitor `sendkey`)
+  while COM1 stays idle. The TPM path needs
   swtpm and is covered by the host tests only.

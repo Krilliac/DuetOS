@@ -16413,3 +16413,7 @@ Rejected alternatives:
 ### KernelTlbReclaimBarrier flushes its own CPU (2026-12-13)
 
 The kernel TLB reclamation barrier invalidates the range locally on the CPU it pins to, as well as sending a confirmed IPI to every ready peer. Ruled out: requiring every caller to hold a CriticalGuard across its UnmapPage loop and the barrier. The reaper's FreeKernelStack is preemptible and moved between CPUs between those two steps; the barrier skipped `self` as 'already flushed by UnmapPage' and left stale translations to freed, 0xDE-poisoned stack frames, which caused the intermittent `sched/reaper: stack canary corrupted` 0xdededededededede panic. A primitive that is correct only when every caller pins it is fragile, and the local flush costs len/4K invlpg on a non-hot path. Regression: the `tlb-migrate` probe in `[sched-reaper-race-selftest]`.
+
+### Sealing console: COM1 presence judged per read (2026-12-13)
+
+COM1 presence is judged on every read (an LSR of 0xFF, the floating bus, is never data) instead of a once-per-boot presence flag; the boot prompts read one byte from COM1 and one from the i8042 ring per pass. Ruled out: polling PS/2 only while COM1 is idle (a missing UART starved the keyboard).

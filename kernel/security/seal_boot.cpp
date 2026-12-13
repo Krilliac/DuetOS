@@ -351,8 +351,12 @@ void AnnounceProtection(const SealKeyMeta& meta)
 
 // The operator asks for a re-provision on the command line and confirms it
 // by typing REPROVISION on the machine's own keyboard, so neither a disk edit
-// nor a boot-menu edit alone discards the store, and nothing reachable over
-// COM1 (a BMC / IPMI serial-over-LAN) or the network can confirm it. Owner
+// nor a boot-menu edit alone discards the store. Local means every byte of
+// the line came from the i8042 (PS/2) scancode ring, the only Local source;
+// a COM1 byte (a BMC / IPMI serial-over-LAN console) or the network cannot
+// confirm. A BMC or KVM that emulates an i8042 keyboard is indistinguishable
+// from a physical one. USB HID is not up at this stage, so a USB-only TPM
+// machine that lost SEALKEY.DAT cannot confirm here (see seal_console.cpp). Owner
 // decision (2026-12-12, wiki/security/Sealing.md "Known limits"): this gate
 // is the accepted recovery path for a lost SEALKEY.DAT and the discard path
 // for a Downgraded one; the Local channel is the physical-presence factor.
