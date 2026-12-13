@@ -393,7 +393,7 @@ case SYS_VM_FREE: { return; }
             "result.complete = result.missing_mask == 0",
         )
 
-        enter = function_body(self.gdb_server_cpp, r"void\s+GdbServerEnterAndWait")
+        enter = function_body(self.gdb_server_cpp, r"bool\s+GdbServerEnterAndWait")
         require_order(
             enter,
             "SmpStopBroadcastNmiAndWait(kGdbStopRendezvousSpinBudget)",

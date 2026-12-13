@@ -50,7 +50,6 @@ void WriteU64(u64 v)
 // pass, bounded by the ring capacity.
 struct KindCounts
 {
-    u32 probe;
     u32 autoact_improved;
     u32 autoact_worsened;
     u32 autoact_nochange;
@@ -65,9 +64,6 @@ bool CountCb(const CausalEntry& e, void* ctx)
     auto* k = static_cast<KindCounts*>(ctx);
     switch (static_cast<CausalKind>(e.kind))
     {
-    case CausalKind::ProbeFire:
-        ++k->probe;
-        break;
     case CausalKind::AutoAction:
     {
         // Outcome is the high 32 bits of `value` (see
@@ -101,6 +97,7 @@ bool CountCb(const CausalEntry& e, void* ctx)
     case CausalKind::Heal:
         ++k->heal;
         break;
+    case CausalKind::ProbeFire: // no causal-ring producer; probes are counted from the probe ring
     case CausalKind::Annotation:
     case CausalKind::None:
         break;
@@ -220,8 +217,11 @@ void Write()
     CausalRingWalk(&CountCb, &counts);
     ConsoleWrite("recent events (last ");
     WriteU64(CausalRingTotal());
-    ConsoleWrite("): probes=");
-    WriteU64(counts.probe);
+    // Probe fires come from the probe ring itself (debug/probes), which
+    // every armed ProbeFire records; nothing writes CausalKind::ProbeFire
+    // rows, so counting them here always printed 0 (B67).
+    ConsoleWrite("): probe_fires_total=");
+    WriteU64(::duetos::debug::ProbeRingTotalFires());
     ConsoleWrite(" autonomic_actions=");
     WriteU64(static_cast<u64>(counts.autoact_improved) + counts.autoact_worsened + counts.autoact_nochange +
              counts.autoact_diagnostic);

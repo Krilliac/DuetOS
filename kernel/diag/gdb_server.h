@@ -152,16 +152,20 @@ enum class StopReason : duetos::u8
 /// debugger has resumed; the caller (typically the int3 / debug
 /// trap handler) then returns from the trap normally.
 ///
-/// Caller must:
-///   - Have already published a writable register snapshot via
-///     GdbServerPublishRegisters + GdbServerPublishWritableRegisters
-///     so `g`/`G` see the live trap-frame and `c` can pick up
-///     register edits the debugger made.
-///   - Know that the `s` (step) handler sets RFLAGS.TF in the
-///     writable snapshot — the next iretq exits the stop loop and
-///     the next instruction triggers #DB, which re-enters this
-///     same routine through the trap path.
-void GdbServerEnterAndWait(StopReason reason);
+/// The `s` (step) handler sets RFLAGS.TF in the session snapshot — the
+/// next iretq exits the stop loop and the next instruction triggers #DB,
+/// which re-enters this routine through the trap path. The register
+/// snapshot is published to `g`/`G` here, after the stop is owned.
+///
+/// `stop_regs` is the stopping CPU's private register snapshot. It is
+/// copied into the shared session state only after this CPU has claimed
+/// the stop generation, and the (possibly `G`-edited) registers are copied
+/// back into it before the generation is released. Returns false — with
+/// `stop_regs` untouched and no shared state written — when no sink is
+/// installed or another CPU already owns a stop; the caller then resumes
+/// its trap frame unchanged. `keep_tf_on_continue` keeps RFLAGS.TF set on
+/// `c` / vCont continue (a software-breakpoint stop's reinsert step).
+bool GdbServerEnterAndWait(StopReason reason, GdbServerRegSnapshot& stop_regs, bool keep_tf_on_continue);
 
 /// Read what the most recent stop loop's resume command was.
 /// Used by the trap dispatcher to decide whether to wire a single

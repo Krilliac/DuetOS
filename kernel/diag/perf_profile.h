@@ -25,6 +25,10 @@
  *     watchdog's period; there is no separate profiling rate.
  *   - Shell `perf dump` (`kernel/shell/shell_debug.cpp`)
  *     walks the ring and symbolises each RIP.
+ *   - The heartbeat forwards new samples each beat
+ *     (`PerfSnapshotSince`) into the callstack profiler's default
+ *     session (`diag/profiler.h`), which feeds the per-beat
+ *     `[kheartbeat] perf` summary line.
  *
  * THE RING
  *   Records are 16-byte (rip + tick). 4096 entries × 16 B =
@@ -61,6 +65,19 @@ u32 PerfLiveCount();
 /// races with concurrent `PerfRecord` may produce slightly
 /// out-of-order samples.
 u32 PerfSnapshot(PerfSample* out, u32 out_capacity);
+
+/// Incremental reader for a consumer that polls (the heartbeat's
+/// bridge into the callstack profiler's default session). Copies the
+/// samples recorded since `*cursor` oldest-first into `out` and
+/// advances `*cursor` to the total seen at entry, so each sample is
+/// handed to one cursor at most once. When more are pending than
+/// `out_capacity` (or than the ring still holds) only the newest are
+/// copied. `*cursor` starts at 0; a cursor ahead of the total (after
+/// `PerfReset`) restarts from 0. A slot never written (rip 0) is
+/// skipped; a slot a racing `PerfRecord` is rewriting may come back
+/// with the previous lap's rip or a mixed tick — tolerable for a
+/// statistical profiler. Task context; lock-free, no allocation.
+u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity);
 
 /// Reset the ring + total counter back to fresh-boot state.
 /// Pairs with no-op init for fault-domain registration:

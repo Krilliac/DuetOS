@@ -88,6 +88,14 @@ void KFree(void* ptr);
 /// Snapshot of allocator state. Cheap (O(freelist length + bin chunks)).
 KernelHeapStats KernelHeapStatsRead();
 
+/// Panic-path variant for the BSOD: never blocks. Tries the heap lock with
+/// a bounded spin and returns false if a peer holds it (it may be an
+/// NMI-halted CPU that will never release) or this CPU already holds it
+/// (the freelist may be mid-update). The route-cache gauges
+/// (routed_live_bytes, routed_cached_free_bytes) are left zero because
+/// reading them takes each slab cache's own lock.
+bool KernelHeapStatsTryRead(KernelHeapStats* out);
+
 /// Push every chunk currently parked in a size-class bin back onto the
 /// main coalescing freelist. After this returns, the bin fast path is
 /// empty for every size class — the next round of size-class alloc/free

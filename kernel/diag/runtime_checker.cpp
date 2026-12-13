@@ -48,6 +48,7 @@
 #include "security/guard.h"
 #include "diag/fault_react.h"
 #include "diag/fma/ereport.h"
+#include "diag/selfthink.h"
 #include "log/klog.h"
 #include "core/panic.h"
 #include "security/fault_domain.h"
@@ -176,10 +177,53 @@ alignas(16) constinit u8 g_health_scratch[4096] = {};
 // Boot-sector lock: serialises everything that reads LBA 0/1 into
 // g_health_scratch or touches g_baseline_disk_* (CaptureMissingDiskBaselines,
 // CheckBootSectors) with the disk installer's install-grant write window
-// (BootSectorInstallWindow). RuntimeCheckerScan itself is unserialised (the
-// heartbeat and forced scans can overlap); this lock covers the disk part.
+// (BootSectorInstallWindow). Scans take it inside g_scan_lock (order:
+// g_scan_lock -> g_boot_sector_lock; nothing takes them the other way).
 // Sleeping mutex: the holder does block I/O. Task context only.
 constinit sched::Mutex g_boot_sector_lock{};
+
+// Scan lock: serialises whole RuntimeCheckerScan passes (B47). The
+// heartbeat tick, the `health` shell command, attack-sim and the autonomic
+// loop all scan; unserialised, they raced on g_report's counters, on the
+// per-check baselines and on g_scan_from_heartbeat (a forced scan running
+// under a heartbeat bracket inherited the emulator disk throttle).
+// Sleeping mutex: a scan does block I/O. Task context only.
+constinit sched::Mutex g_scan_lock{};
+
+// Holds g_scan_lock for one scan. `wait` false = try once: the heartbeat
+// skips one beat while a forced scan runs (that scan covers the beat)
+// instead of stalling behind it. Before the scheduler has a current task
+// nothing can race, so the caller proceeds unlocked.
+struct ScanLockScope
+{
+    bool held = false;
+    bool ok = false;
+    explicit ScanLockScope(bool wait)
+    {
+        if (sched::CurrentTask() == nullptr)
+        {
+            ok = true;
+            return;
+        }
+        if (wait)
+        {
+            sched::MutexLock(&g_scan_lock);
+            held = true;
+        }
+        else
+        {
+            held = sched::MutexTryLock(&g_scan_lock);
+        }
+        ok = held;
+    }
+    ~ScanLockScope()
+    {
+        if (held)
+            sched::MutexUnlock(&g_scan_lock);
+    }
+    ScanLockScope(const ScanLockScope&) = delete;
+    ScanLockScope& operator=(const ScanLockScope&) = delete;
+};
 
 // Holds g_boot_sector_lock for one scope. `wait` false = try once (the
 // heartbeat skips the disk pass for one beat while an install window is
@@ -476,9 +520,17 @@ bool AttemptHeal(HealthIssue issue)
         return false;
     }
     if (ok)
+    {
         ++g_heal_success_count;
+        // Selfthink's Heal channel ("Heal-class issue resolved") had no
+        // producer, so the narrative always reported heals=0 (B67).
+        ::duetos::diag::selfthink::CausalRecord(::duetos::diag::selfthink::CausalKind::Heal, static_cast<u16>(issue), 1,
+                                                0, "heal");
+    }
     else
+    {
         ++g_heal_failure_count;
+    }
     return ok;
 }
 
@@ -1958,7 +2010,11 @@ bool CheckPanicInProgress()
     return true;
 }
 
-u64 RuntimeCheckerScan()
+namespace
+{
+
+// One full scan pass. Caller holds g_scan_lock (ScanLockScope).
+u64 RuntimeCheckerScanLocked()
 {
     const u64 before = g_report.issues_found_total;
     ++g_report.scans_run;
@@ -2004,14 +2060,28 @@ u64 RuntimeCheckerScan()
     return delta;
 }
 
+} // namespace
+
+u64 RuntimeCheckerScan()
+{
+    // Forced scans (attack-sim, `health`, autonomic) wait their turn.
+    ScanLockScope lock(/*wait=*/true);
+    return RuntimeCheckerScanLocked();
+}
+
 void RuntimeCheckerTick()
 {
+    // A forced scan in progress covers this beat; never stall the heartbeat.
+    ScanLockScope lock(/*wait=*/false);
+    if (!lock.ok)
+        return;
     // Bracket the heartbeat-driven scan so `CheckBootSectors` knows
     // to honour its emulator throttle. Direct callers
     // (`RuntimeCheckerScan` from attack-sim / shell) bypass the
-    // bracket and always do a full read.
+    // bracket and always do a full read. Set under g_scan_lock, so no
+    // forced scan can observe it.
     g_scan_from_heartbeat = true;
-    (void)RuntimeCheckerScan();
+    (void)RuntimeCheckerScanLocked();
     g_scan_from_heartbeat = false;
 }
 

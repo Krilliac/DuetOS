@@ -31,12 +31,21 @@
  *     and per-task DR save/restore land in phase 2.
  *   * No ring-3 syscall API yet — install only via kernel code
  *     or the `bp` shell command. Capability gating also phase 2.
- *   * One-shot re-insertion; recursive BP hits during the
- *     single-step window are rejected (log + resume).
+ *   * Re-insertion via single-step: each hit takes one of a small
+ *     set of reinsert slots owned by the stepping context (task),
+ *     so nested and concurrent hits each re-arm their own BP. A
+ *     hit with every slot busy, or a SW BP firing inside the BP
+ *     handler path itself, removes that BP (WARN) and resumes on
+ *     the original instruction.
  *
  * Context: kernel. All entry points are safe from task context;
  * the trap-handler entry points are safe from IRQ / exception
  * context. All state is serialised by an internal spinlock.
+ *
+ * Locks: `g_lock` (breakpoints.cpp, lockdep class kLockClassBreakpoints)
+ * owns the SW/HW tables, the single-step reinsert slots and the
+ * stepping slot. The per-CPU recursion-depth counters are touched only
+ * by their own CPU with IRQs off.
  */
 
 namespace duetos::debug
@@ -195,9 +204,22 @@ usize BpList(BpInfo* out, usize cap);
 /// handled and the generic LogAndContinue path should NOT run.
 /// Returns false for spurious hits (bare `int3` not in our table,
 /// #DB with no matching DR bit) — caller falls through to the
-/// default LogAndContinue log line.
+/// GDB stub, then the default LogAndContinue log line.
+/// BpHandleDebug also returns false for the single-step #DB of a
+/// software-breakpoint reinsert when a debugger asked for that step
+/// (see BpNoteDebuggerResume): it re-patches the int3, clears TF and
+/// leaves the #DB for gdb::HandleDebugException to report as a stop.
 bool BpHandleBreakpoint(arch::TrapFrame* frame); // #BP, vector 3
 bool BpHandleDebug(arch::TrapFrame* frame);      // #DB, vector 1
+
+/// Debugger hand-off at the end of a stop session, called on the CPU that
+/// owned the stop (trap context, IF=0). `step` = the debugger asked this
+/// context to single-step. If a software-breakpoint reinsert is pending
+/// for it, the following #DB is delivered to the debugger after the
+/// re-patch (BpHandleDebug returns false); with `step == false` the
+/// reinsert claims it. Takes g_lock with a bounded try (a peer frozen by
+/// the stop NMI may hold it); on failure the call changes nothing.
+void BpNoteDebuggerResume(bool step);
 
 /// True iff `va` lies inside one of the unsafe ranges populated
 /// by BpInit. Exposed so a shell-side diagnostic can explain

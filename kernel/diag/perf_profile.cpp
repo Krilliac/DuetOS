@@ -80,6 +80,40 @@ u32 PerfSnapshot(PerfSample* out, u32 out_capacity)
     return to_copy;
 }
 
+u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity)
+{
+    if (cursor == nullptr || out == nullptr || out_capacity == 0)
+    {
+        return 0;
+    }
+    const u64 total = PerfTotalSamples();
+    u64 from = *cursor;
+    if (from > total)
+    {
+        from = 0; // PerfReset rewound the ring under this cursor
+    }
+    *cursor = total;
+    const u64 keep = (out_capacity < kPerfRingCapacity) ? out_capacity : kPerfRingCapacity;
+    if (total - from > keep)
+    {
+        from = total - keep; // older ones are gone or do not fit: keep the newest
+    }
+    u32 copied = 0;
+    for (u64 seq = from; seq < total; ++seq)
+    {
+        const PerfSample& slot = g_ring[seq % kPerfRingCapacity];
+        const u64 rip = __atomic_load_n(&slot.rip, __ATOMIC_SEQ_CST);
+        if (rip == 0)
+        {
+            continue; // claimed but not yet written on the first lap
+        }
+        out[copied].rip = rip;
+        out[copied].tick = __atomic_load_n(&slot.tick, __ATOMIC_RELAXED);
+        ++copied;
+    }
+    return copied;
+}
+
 void PerfReset()
 {
     for (u32 i = 0; i < kPerfRingCapacity; ++i)

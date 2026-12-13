@@ -726,9 +726,14 @@ void KFree(void* ptr)
     ++g_free_count;
 }
 
-KernelHeapStats KernelHeapStatsRead()
+namespace
 {
-    sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+
+// Body of the stats read. Caller holds g_kheap_lock. `include_route_caches`
+// false skips the per-route-cache slab stats, which take each cache's own
+// lock: the BSOD's try-read must not block on any lock a halted CPU holds.
+KernelHeapStats CollectHeapStatsLocked(bool include_route_caches)
+{
     KernelHeapStats stats{};
     stats.pool_bytes = g_pool_bytes;
     stats.alloc_count = g_alloc_count;
@@ -768,7 +773,7 @@ KernelHeapStats KernelHeapStatsRead()
     // by big allocations" from "heap parked in route caches".
     stats.routed_alloc_count = g_routed_alloc_count;
     stats.routed_free_count = g_routed_free_count;
-    if (g_route_enabled)
+    if (include_route_caches && g_route_enabled)
     {
         for (u32 i = 0; i < kSlabRouteClassCount; ++i)
         {
@@ -778,6 +783,30 @@ KernelHeapStats KernelHeapStatsRead()
         }
     }
     return stats;
+}
+
+} // namespace
+
+KernelHeapStats KernelHeapStatsRead()
+{
+    sync::SpinLockRecursiveGuard g_lock(g_kheap_lock);
+    return CollectHeapStatsLocked(/*include_route_caches=*/true);
+}
+
+bool KernelHeapStatsTryRead(KernelHeapStats* out)
+{
+    if (out == nullptr)
+        return false;
+    // Timeout after the bounded spin (a peer holds it — possibly an
+    // NMI-halted CPU that will never release) or Deadlock (this CPU
+    // crashed inside the allocator, so the freelist may be mid-update):
+    // either way, report nothing rather than hang or walk a torn list.
+    auto r = sync::SpinLockTryAcquireFor(g_kheap_lock);
+    if (!r.has_value())
+        return false;
+    *out = CollectHeapStatsLocked(/*include_route_caches=*/false);
+    sync::SpinLockRelease(g_kheap_lock, r.value());
+    return true;
 }
 
 void KMallocSlabRoutingInit()

@@ -133,7 +133,7 @@ class GdbStopRendezvousContractTests(unittest.TestCase):
         self.assertNotRegex(body, r"g_gdb_stop_active_generation\s*=\s*0")
 
     def test_server_waits_and_logs_before_exposing_packet_loop(self) -> None:
-        body = function_body(self.server, r"void\s+GdbServerEnterAndWait")
+        body = function_body(self.server, r"bool\s+GdbServerEnterAndWait")
         ordered(
             body,
             "SmpStopBroadcastNmiAndWait(kGdbStopRendezvousSpinBudget)",
@@ -148,12 +148,12 @@ class GdbStopRendezvousContractTests(unittest.TestCase):
         self.assertNotIn("arch::SerialWriteHex(", body)
 
     def test_rejected_nested_stop_cannot_overwrite_outer_owner(self) -> None:
-        body = function_body(self.server, r"void\s+GdbServerEnterAndWait")
+        body = function_body(self.server, r"bool\s+GdbServerEnterAndWait")
         call = body.index("SmpStopBroadcastNmiAndWait(kGdbStopRendezvousSpinBudget)")
         ownership_check = body.index(
             "if (arch::SmpGdbStopGeneration() != rendezvous.generation)", call
         )
-        rejected_return = body.index("return;", ownership_check)
+        rejected_return = body.index("return false;", ownership_check)
         publish = body.index("g_stop_rendezvous = rendezvous", call)
         self.assertLess(call, ownership_check)
         self.assertLess(ownership_check, rejected_return)
@@ -162,9 +162,48 @@ class GdbStopRendezvousContractTests(unittest.TestCase):
         route = function_body(self.server, r"bool\s+RouteToStopLoop")
         active_guard = route.index("if (arch::SmpGdbStopGeneration() != 0)")
         consumed_return = route.index("return true;", active_guard)
-        snapshot = route.index("TrapFrameToSnapshot(frame, g_trap_snapshot)")
+        snapshot = route.index("TrapFrameToSnapshot(frame, stop_regs)")
         self.assertLess(active_guard, consumed_return)
         self.assertLess(consumed_return, snapshot)
+
+    def test_shared_snapshot_written_only_by_the_stop_owner(self) -> None:
+        # B22: the trapping CPU captures into a private snapshot; only the CPU
+        # that won the stop generation copies it into g_trap_snapshot, and it
+        # copies the edited registers back out before releasing the stop.
+        route = function_body(self.server, r"bool\s+RouteToStopLoop")
+        self.assertNotIn("g_trap_snapshot", route)
+        lost = route.index("if (!GdbServerEnterAndWait(reason, stop_regs, keep_tf_on_continue))")
+        write_back = route.index("SnapshotToTrapFrame(stop_regs, frame)")
+        self.assertLess(lost, write_back)
+        self.assertLess(route.index("return true;", lost), write_back)
+
+        body = function_body(self.server, r"bool\s+GdbServerEnterAndWait")
+        ordered(
+            body,
+            "g_stop_rendezvous = rendezvous",
+            "g_trap_snapshot = stop_regs",
+            "GdbServerPublishRegisters(&g_trap_snapshot)",
+            "SendStop(reason)",
+            "stop_regs = g_trap_snapshot",
+            "GdbServerPublishRegisters(nullptr)",
+            "SmpStopReleaseNmi(g_stop_rendezvous.generation)",
+        )
+
+    def test_bp_reinsert_hand_off_runs_while_the_stop_is_owned(self) -> None:
+        # The resume decision reaches the BP subsystem after the packet loop
+        # picked it and before the peers are released, so a step-over from a
+        # SW-breakpoint stop gets its T05 after the int3 is re-patched.
+        body = function_body(self.server, r"bool\s+GdbServerEnterAndWait")
+        hand_off = "debug::BpNoteDebuggerResume(g_resume_pending == ResumeAction::Step);"
+        self.assertEqual(body.count(hand_off), 1)
+        ordered(
+            body,
+            "while (!g_resume_signalled)",
+            "g_last_resume = g_resume_pending;",
+            hand_off,
+            "SmpStopReleaseNmi(g_stop_rendezvous.generation)",
+        )
+        self.assertNotIn("GAP: stepping from a software-breakpoint stop", self.server)
 
     def test_qrcmd_receives_stack_snapshot_of_rendezvous(self) -> None:
         ordered(

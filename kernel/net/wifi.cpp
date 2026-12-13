@@ -51,7 +51,10 @@ void WifiInit()
     }
 }
 
-bool WifiRegisterBackend(u32 iface_index, const WifiBackendOps& ops)
+namespace
+{
+
+bool RegisterBackendImpl(u32 iface_index, const WifiBackendOps& ops, bool only_if_free)
 {
     if (iface_index >= kWifiMaxIfaces || ops.scan == nullptr || ops.connect == nullptr || ops.disconnect == nullptr)
     {
@@ -63,6 +66,10 @@ bool WifiRegisterBackend(u32 iface_index, const WifiBackendOps& ops)
         sync::SpinLockGuard guard(g_lock);
         (void)guard;
         WifiIfaceState& s = g_ifaces[iface_index];
+        if (only_if_free && s.registered)
+        {
+            return false;
+        }
         s.registered = true;
         s.ops = ops;
         s.status.backend_present = true;
@@ -70,6 +77,37 @@ bool WifiRegisterBackend(u32 iface_index, const WifiBackendOps& ops)
     }
     KLOG_INFO_V("net/wifi", "WifiRegisterBackend: backend online for iface", iface_index);
     core::CleanroomTraceRecord("wifi", "register-ok", iface_index, 0, 0);
+    return true;
+}
+
+} // namespace
+
+bool WifiRegisterBackend(u32 iface_index, const WifiBackendOps& ops)
+{
+    return RegisterBackendImpl(iface_index, ops, /*only_if_free=*/false);
+}
+
+bool WifiRegisterBackendIfFree(u32 iface_index, const WifiBackendOps& ops)
+{
+    return RegisterBackendImpl(iface_index, ops, /*only_if_free=*/true);
+}
+
+bool WifiUnregisterBackend(u32 iface_index, const WifiBackendOps& ops)
+{
+    if (iface_index >= kWifiMaxIfaces)
+        return false;
+    sync::SpinLockGuard guard(g_lock);
+    (void)guard;
+    WifiIfaceState& s = g_ifaces[iface_index];
+    if (!s.registered || s.ops.scan != ops.scan || s.ops.connect != ops.connect || s.ops.disconnect != ops.disconnect ||
+        s.ops.ctx != ops.ctx)
+    {
+        return false; // not ours: some other backend owns the iface now
+    }
+    // Back to the WifiInit state for this iface.
+    s = {};
+    s.status.iface_index = iface_index;
+    s.status.security = WifiSecurity::Open;
     return true;
 }
 

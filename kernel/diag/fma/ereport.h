@@ -36,9 +36,11 @@
  *     top.
  *
  * Context: kernel. `EreportPost` is safe from any context EXCEPT
- * NMI (one __atomic_add_fetch on the head + a store of fixed-size
- * fields into the slot — no locks, no allocation). NMI-safe needs
- * a different ring shape; deferred.
+ * NMI (one __atomic_add_fetch on the head + one lock-free slot post,
+ * diag/trap_mailbox.h — no locks, no waiting, no allocation; the NMI
+ * exclusion is about SchedNowTicks, not the ring). Each slot is
+ * published by its own sequence word, so `EreportWalk` only ever hands
+ * a callback a complete event.
  */
 
 namespace duetos::diag::fma
@@ -106,20 +108,21 @@ void EreportPost(EreportClass cls, EreportSeverity sev, u64 target_id, u64 aux0,
 struct EreportStats
 {
     u64 events_total;        ///< Total `EreportPost` calls.
-    u64 events_dropped;      ///< Ring overruns (newest-overwrites-oldest semantics).
+    u64 events_dropped;      ///< Ring overruns (newest-overwrites-oldest), plus posts dropped on a slot collision.
     u64 diagnoses_total;     ///< `DiagnoseTick` invocations.
     u64 suspects_identified; ///< Suspects appended across all diagnoses.
 };
 EreportStats EreportStatsRead();
 
-/// Walker. Calls `cb` once per ring entry, NEWEST-first. Limited
-/// to the last `max` entries. Safe for the diagnosis engine and
-/// for shell readers; `cb` MUST NOT call `EreportPost` (would
-/// race the head bump).
+/// Walker. Calls `cb` once per complete ring entry, NEWEST-first,
+/// looking at the last `max` tickets; an entry still being written or
+/// already overwritten by a later lap is skipped. `cb` receives a
+/// private copy. Safe for the diagnosis engine and for shell readers,
+/// concurrently with posters.
 using EreportWalkCb = void (*)(const Ereport& ev, void* cookie);
 void EreportWalk(u32 max, EreportWalkCb cb, void* cookie);
 
-/// Ring size — fixed at boot. 256 entries × ~56 B = ~14 KiB BSS.
+/// Ring size — fixed at boot. 256 slots × 80 B (56 B event + ticket + two slot sequence words) = 20 KiB BSS.
 /// At a realistic event rate (a few per heartbeat under healthy
 /// load, dozens per heartbeat during a fault storm) the 60 s
 /// correlation window covers ~6000 heartbeats; even a fault storm
