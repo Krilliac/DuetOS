@@ -25,6 +25,35 @@
  * for all of them. No placement-new, no global operator new — we stay
  * inside the "no naked new" rule.
  *
+ * Per-call scopes (DP-13). A bump arena alone never frees the Env,
+ * argument copies, string and object temporaries a JS call produces, so
+ * a script that calls a function in a loop exhausts the arena. A call
+ * therefore runs inside a SCOPE: Mark() at entry, ScopeEnd() at exit
+ * rewinds the bump pointer, but only when the call provably left no
+ * pointer into the released range:
+ *   - every mutation of a container that stores a pointer (or allocates)
+ *     calls NoteMutation(); the lowest mutated offset is tracked (nested
+ *     scopes save/restore it) and a scope is released only if that
+ *     offset is >= its mark, i.e. only containers born inside the scope
+ *     were touched;
+ *   - a host callback / host property hook retains JsValues in C++
+ *     state, so it calls Poison() (the scope and every enclosing scope
+ *     are kept);
+ *   - allocations the interpreter keeps for good (frame/arg stack
+ *     chunks, RegExp scratch) call Pin(); ScopeEnd never rewinds below
+ *     the pin watermark;
+ *   - a scope that did not return normally is closed with ScopeAbandon
+ *     (kept), and a returned string is moved down with ScopeEndKeeping;
+ *   - a returned pointer that lies anywhere in [mark, Used()) keeps the
+ *     scope (InScope). Testing only the releasable range would be wrong: a
+ *     Pin() taken mid-call can leave the result below the pin while the
+ *     property tables / strings written into it later sit above it.
+ * Anything the checks above cannot prove safe stays allocated, exactly as
+ * before. The proof rests on the write-barrier audit (see the wiki GAP): a
+ * future writer that bypasses the object.cpp primitives without calling
+ * NoteMutation could cause a dangling read, so the guarantee is "audited
+ * safe", not "safe by construction".
+ *
  * Context: kernel, single-threaded per eval. No locking — one Arena
  * belongs to one JsEval invocation.
  */
@@ -72,16 +101,158 @@ class Arena
         return static_cast<T*>(Alloc(sizeof(T) * count, al));
     }
 
+    // ---- per-call scopes (see the block comment at the top) ----
+
+    /// Bump offset to hand back to ScopeEnd / ScopeEndKeeping.
+    u64 Mark() const { return m_used; }
+
+    /// Keep everything allocated so far: a scope end never rewinds below it.
+    void Pin()
+    {
+        if (m_used > m_pinned)
+            m_pinned = m_used;
+    }
+
+    /// Record that the container at `container` (nullptr or an address
+    /// outside the buffer = unattributable state) now holds a pointer that
+    /// may reach a later allocation, or grew. One subtraction, one compare.
+    void NoteMutation(const void* container)
+    {
+        u64 off = 0;
+        if (container)
+        {
+            // Integer compare: the pointer may lie outside the buffer, and
+            // subtracting unrelated pointers is undefined behaviour.
+            const uptr a = reinterpret_cast<uptr>(container);
+            const uptr b = reinterpret_cast<uptr>(m_base);
+            off = (a >= b && a - b < m_cap) ? static_cast<u64>(a - b) : 0;
+        }
+        if (off < m_minDirty)
+            m_minDirty = off;
+    }
+
+    /// State outside the arena retained a JsValue: nothing allocated so far
+    /// in this or any enclosing scope may be released.
+    void Poison() { m_minDirty = 0; }
+
+    /// Open a scope. Returns the enclosing scope's dirty offset, to be
+    /// handed back to ScopeEnd / ScopeEndKeeping / ScopeAbandon.
+    u64 ScopeBegin()
+    {
+        const u64 saved = m_minDirty;
+        m_minDirty = kClean;
+        return saved;
+    }
+
+    /// Close a scope without releasing it (error unwind, or it was dirty).
+    /// Merges the scope's dirt into the enclosing scope.
+    void ScopeAbandon(u64 saved)
+    {
+        if (saved < m_minDirty)
+            m_minDirty = saved;
+    }
+
+    /// True when a scope opened at `mark` is currently clean (ScopeEnd /
+    /// ScopeEndKeeping would release it).
+    bool CanRelease(u64 mark) const { return m_minDirty >= mark && mark <= m_used; }
+
+    /// Close a scope opened at `mark`; rewinds when it is clean. Returns
+    /// true when memory was released.
+    bool ScopeEnd(u64 mark, u64 saved)
+    {
+        if (m_minDirty < mark || mark > m_used)
+        {
+            ScopeAbandon(saved);
+            return false;
+        }
+        m_minDirty = saved;
+        Rewind(mark);
+        return true;
+    }
+
+    /// First offset a ScopeEnd of a scope opened at `mark` would reuse.
+    u64 ReleaseFloor(u64 mark) const { return mark > m_pinned ? mark : m_pinned; }
+
+    /// True when `p` points into the buffer at or above ReleaseFloor(mark),
+    /// i.e. a ScopeEnd would reuse it.
+    bool InReleasable(const void* p, u64 mark) const
+    {
+        const uptr a = reinterpret_cast<uptr>(p);
+        const uptr b = reinterpret_cast<uptr>(m_base);
+        return a >= b && a - b < m_cap && a - b >= ReleaseFloor(mark);
+    }
+
+    /// True when `p` lies anywhere in the scope's allocated range
+    /// [mark, Used()), including below the pin watermark. A result that is
+    /// in scope keeps its whole scope: parts of it may sit above a pin
+    /// taken mid-call and would be rewound.
+    bool InScope(const void* p, u64 mark) const
+    {
+        const uptr a = reinterpret_cast<uptr>(p);
+        const uptr b = reinterpret_cast<uptr>(m_base);
+        return a >= b && a - b >= mark && a - b < m_used;
+    }
+
+    /// ScopeEnd for a scope whose result owns the blob [src, src+bytes)
+    /// (inside the scope): on a clean scope, rewinds and moves the blob to
+    /// the new top (overlap-safe) and returns its new address; on a dirty
+    /// scope keeps everything and returns nullptr.
+    u8* ScopeEndKeeping(u64 mark, u64 saved, const u8* src, u64 bytes, u64 align)
+    {
+        if (m_minDirty < mark || mark > m_used)
+        {
+            ScopeAbandon(saved);
+            return nullptr;
+        }
+        const u64 dst = (ReleaseFloor(mark) + (align - 1)) & ~(align - 1);
+        if (dst > m_cap || bytes > m_cap - dst)
+        {
+            ScopeAbandon(saved);
+            return nullptr;
+        }
+        m_minDirty = saved;
+        memmove(m_base + dst, src, bytes);
+        const u64 end = dst + bytes;
+        if (m_poison && m_used > end)
+            memset(m_base + end, 0xDD, m_used - end);
+        m_used = end;
+        return m_base + dst;
+    }
+
+    /// Test hook: fill released bytes with 0xDD so a dangling read is loud.
+    /// Off by default (Alloc zero-fills on reuse anyway). Compile with
+    /// -DDUETOS_JS_ARENA_POISON_RELEASE to default it on.
+    void SetPoisonOnRelease(bool on) { m_poison = on; }
+
     u64 Used() const { return m_used; }
     u64 Capacity() const { return m_cap; }
     bool OutOfMemory() const { return m_oom; }
     const u8* Base() const { return m_base; }
 
   private:
+    static constexpr u64 kClean = ~0ULL;
+
+    void Rewind(u64 mark)
+    {
+        const u64 to = ReleaseFloor(mark);
+        if (to >= m_used)
+            return;
+        if (m_poison)
+            memset(m_base + to, 0xDD, m_used - to);
+        m_used = to;
+    }
+
     u8* m_base;
     u64 m_cap;
     u64 m_used;
     bool m_oom = false;
+    u64 m_pinned = 0;
+    u64 m_minDirty = kClean;
+#ifdef DUETOS_JS_ARENA_POISON_RELEASE
+    bool m_poison = true;
+#else
+    bool m_poison = false;
+#endif
 };
 
 } // namespace duetos::web::js

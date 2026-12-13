@@ -16365,3 +16365,18 @@ Rejected alternatives:
 A slot owned when the reprogram runs aborts the re-init; its ownership is never cleared. Give-up comes after 3 consecutive attempts.
 
 **NVMe (DP-10).** The queue-lock bypass that `ResumeController` needs is keyed on the resuming CPU's LAPIC id, not a global flag, so other CPUs still serialise among themselves during a suspend rollback. The bypass scope must end before `online` is published, because `online` is what admits I/O. Every entry point, admin SMART reads included, enters `NvmeIoFlightScope` before it samples `online`. Rejected: a global bypass, and publishing `online` while the bypass is still live. `suspended` stays set until `ResumeController` returns, so hotplug/health polls and detach cannot act on a half-resumed controller.
+
+### JS engine: per-call arena scopes instead of a collector (DP-13, 2026-12-12)
+
+The JS engine allocates from one bump arena with no garbage collector, so before DP-13 every closure call's Env, arguments and temporaries stayed allocated until the eval ended. About 3,000 calls exhausted a 256 KiB tab arena. Each closure call on the iterative `Call` frame path now runs in an arena scope (`kernel/web/js/arena.h`). The scope is rewound on return only when the arena can show that no pointer into it survives:
+- **Write barrier:** `Arena::NoteMutation` in the `object.cpp` container primitives and the few direct writers. A store into a container older than the scope keeps the scope.
+- **Host code:** `Arena::Poison` at host callbacks and host property hooks keeps this scope and every enclosing one.
+- **Pinned allocations:** `Arena::Pin` on the frame stack, the argument stack and the RegExp scratch. A release never rewinds below the pin watermark.
+- **Results:** a returned object, function or symbol anywhere in the scope's range `[mark, Used())` keeps the scope, even below the pin watermark. A pin taken partway through a call can leave a result below the pin while the property tables and strings written into it afterwards sit above it. A first review cycle caught exactly that use-after-free in a check that only looked at the releasable range. A returned string is moved down to the new top. An abrupt exit keeps the scope.
+
+When the arena cannot show a scope is safe, it keeps it, which leaks memory rather than freeing it. The guarantee is "audited plus poison-tested", not safe by construction. Any new code that writes JS containers directly must call `NoteMutation` itself.
+
+Rejected alternatives:
+- A tracing or refcounting collector: it would need root enumeration across the interpreter, frame stacks and DOM host state, which is a much larger change to the kernel attack surface.
+- Copying results out and always rewinding: object graphs are not relocatable without a collector.
+- Scoping loop iterations: deferred, and recorded as a GAP.

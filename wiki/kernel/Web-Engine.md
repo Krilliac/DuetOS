@@ -317,6 +317,64 @@ live path.
 Re-derive the live inventory with `git grep -nE "// (STUB|GAP):"
 kernel/web`.
 
+## JS arena call scopes (DP-13)
+
+The JS engine allocates everything from one bump arena
+(`kernel/web/js/arena.h`) and has no collector. Before DP-13 a call's `Env`,
+rest array, strings and object temporaries stayed allocated until the eval
+ended, so about 3,000 calls exhausted a tab's 256 KiB arena. Each JS closure
+call (the iterative `Call` frame path in `interp.cpp`) now runs in an arena
+**scope**: `Mark()` before the call `Env` is bound, `ScopeEnd()` when the
+`JsCall` frame completes. The scope is released (the bump pointer rewinds)
+only when the arena can prove no pointer into it survives:
+
+- **Write barrier.** Every store of a pointer-bearing value, or any store that
+  allocated, into a container calls `Arena::NoteMutation(container)`; the
+  lowest mutated offset is tracked, and a scope is kept if it is below the
+  scope's mark (an older container now reaches scope memory). The barrier
+  lives in the `object.cpp` primitives (`ObjSet`, `ObjDefine`,
+  `ObjDefineAccessor`, `ObjSetSym`, `ArrPush` / `ArrSet` / `ArrResize`,
+  `EnvDefine`, `EnvAssign`) plus the few direct writers (`[[Prototype]]`
+  assignment, `Object.setPrototypeOf`, `unshift`, `Object.defineProperty` on a
+  non-configurable slot, the lazy `Function.props`). A store into an object
+  born inside the scope is free, so the typical pure helper is released.
+- **Host state.** A host callback or host property hook (DOM natives, timers,
+  listeners, and every `kNativeCallback` function) can retain `JsValue`s in C++
+  state, so those entry points call `Arena::Poison()` and the scope and all
+  enclosing scopes are kept. Ordinary `Function.prototype.bind` results and
+  builtin iterator `next()` are `kNativeCallback` too, so using them inside a
+  call also keeps that call's scope (correct, but conservative).
+- **Pinned allocations.** The frame / argument stack chunks and the cached RegExp
+  scratch call `Arena::Pin()`; a release never rewinds below the pin watermark.
+  A pin can be taken in the middle of a call (first RegExp, frame stack past
+  128 frames, more than 64 pushed args), leaving a result below the pin while
+  its later-written property tables and strings sit above it, so the result
+  check uses the whole scope range `[mark, Used())`, not the releasable range.
+- **Results.** A number / boolean / undefined / null result releases the scope;
+  a returned string is moved down to the new top (`ScopeEndKeeping`); a returned
+  object / function / symbol that lives inside the scope keeps it; an abrupt exit
+  (throw, timeout) abandons the scope (`ScopeAbandon`).
+
+Anything the checks cannot prove stays allocated, exactly the old behaviour. The
+proof rests on the write-barrier audit above, so the guarantee is "audited safe
+plus poison-tested", not safe by construction. Pinned by
+`tests/host/test_web_js_scoped_arena.cpp` (20,000 calls leave usage flat;
+returned strings / objects / closures, stores into globals, outer objects,
+arrays, `this`, prototype links, function properties, accessors and thrown
+objects stay valid, including results whose call took a mid-call pin), built
+with `DUETOS_JS_ARENA_POISON_RELEASE` so released bytes read as `0xDD`. Define the same macro to re-run any other JS host test with
+poisoning.
+
+GAP: only closure calls on the iterative `Call` frame path are scoped;
+`super(...)` frames and re-entrant `CallFunction` calls (builtin callbacks such
+as `map` / `forEach`) are not. Per-iteration `for` / `for-of` loop
+environments, template buffers and string temporaries in top-level code (or in
+a long-running loop inside one call) still accumulate until the eval ends; a
+function that stores a pointer into any older object keeps its whole scope; a
+string returned in a loop is re-allocated once per call (the previous value is
+not reclaimed without a collector). A new direct writer of a JS container that
+bypasses the `object.cpp` primitives must call `Arena::NoteMutation` itself.
+
 ## Threading & Locking Model
 
 Every stage (parse, style, script, layout, paint) runs in the

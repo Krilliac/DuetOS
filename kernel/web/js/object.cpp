@@ -35,6 +35,20 @@ static const char* DupKey(Arena& a, const char* key, u32 keyLen)
     return p;
 }
 
+// DP-13 write barrier: a store of a pointer-bearing value (or any store that
+// allocated) into container `c` tells the arena the container now reaches
+// memory a per-call scope might release (see arena.h).
+static bool HoldsPointer(const JsValue& v)
+{
+    return v.type >= JsType::String;
+}
+
+static void NoteStore(Arena& a, const void* c, const JsValue& v, u64 usedBefore)
+{
+    if (HoldsPointer(v) || a.Used() != usedBefore)
+        a.NoteMutation(c);
+}
+
 // Find a slot in a chunk chain matching string key; or the first free slot.
 static Prop* FindSlot(PropChunk* head, const char* key, u32 keyLen, bool& found)
 {
@@ -80,7 +94,7 @@ static Prop* FindSymSlot(PropChunk* head, u32 symId, bool& found)
 }
 
 // Generic chunk-map set used by both objects and environments.
-static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+static bool ChunkSetImpl(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v)
 {
     bool found = false;
     Prop* slot = FindSlot(*head, key, keyLen, found);
@@ -124,6 +138,14 @@ static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u3
     }
     slot->value = v;
     return true;
+}
+
+static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u32 keyLen, const JsValue& v)
+{
+    const u64 before = a.Used();
+    const bool ok = ChunkSetImpl(head, count, a, key, keyLen, v);
+    NoteStore(a, head, v, before);
+    return ok;
 }
 
 // Find-or-create a string-keyed slot without touching its value.
@@ -227,6 +249,7 @@ bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v)
 {
     if (!o || symId == 0)
         return false;
+    a.NoteMutation(&o->head); // DP-13: a symbol slot may add a chunk; kept simple (rare path)
     bool found = false;
     Prop* slot = FindSymSlot(o->head, symId, found);
     if (!found && !slot)
@@ -284,6 +307,7 @@ bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue
 {
     if (!o)
         return false;
+    const u64 before = a.Used();
     Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen);
     if (!slot)
         return false;
@@ -291,6 +315,7 @@ bool ObjDefine(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue
     slot->getter = nullptr;
     slot->setter = nullptr;
     slot->value = v;
+    NoteStore(a, &o->head, v, before);
     return true;
 }
 
@@ -299,6 +324,7 @@ bool ObjDefineAccessor(JsObject* o, Arena& a, const char* key, u32 keyLen, JsFun
 {
     if (!o)
         return false;
+    a.NoteMutation(&o->head); // getter / setter pointers
     Prop* slot = ChunkSlot(&o->head, &o->propCount, a, key, keyLen);
     if (!slot)
         return false;
@@ -369,9 +395,11 @@ bool ArrPush(JsObject* arr, Arena& a, const JsValue& v)
 {
     if (!arr || arr->length >= kMaxArrayIndex)
         return false;
+    const u64 before = a.Used();
     if (!ArrEnsure(arr, a, arr->length + 1))
         return false;
     arr->elems[arr->length++] = v;
+    NoteStore(a, arr, v, before);
     return true;
 }
 
@@ -390,6 +418,7 @@ bool ArrSet(JsObject* arr, Arena& a, u32 idx, const JsValue& v)
     // elems[idx]). Callers fall back to a string-keyed property.
     if (idx >= kMaxArrayIndex)
         return false;
+    const u64 before = a.Used();
     if (!ArrEnsure(arr, a, idx + 1))
         return false;
     // fill any gap with undefined
@@ -398,6 +427,7 @@ bool ArrSet(JsObject* arr, Arena& a, u32 idx, const JsValue& v)
     arr->elems[idx] = v;
     if (idx >= arr->length)
         arr->length = idx + 1;
+    NoteStore(a, arr, v, before);
     return true;
 }
 
@@ -407,10 +437,13 @@ bool ArrResize(JsObject* arr, Arena& a, u32 newLen)
         return false;
     if (newLen > arr->length)
     {
+        const u64 before = a.Used();
         if (!ArrEnsure(arr, a, newLen))
             return false;
         for (u32 i = arr->length; i < newLen; ++i)
             arr->elems[i] = JsValue::Undefined();
+        if (a.Used() != before)
+            a.NoteMutation(arr);
     }
     arr->length = newLen;
     return true;
@@ -440,7 +473,7 @@ bool EnvDefine(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
     return ChunkSet(&e->head, &e->count, a, key, keyLen, v);
 }
 
-bool EnvAssign(Env* e, const char* key, u32 keyLen, const JsValue& v)
+bool EnvAssign(Env* e, Arena& a, const char* key, u32 keyLen, const JsValue& v)
 {
     for (Env* s = e; s; s = s->parent)
     {
@@ -448,6 +481,8 @@ bool EnvAssign(Env* e, const char* key, u32 keyLen, const JsValue& v)
         Prop* slot = FindSlot(s->head, key, keyLen, found);
         if (found)
         {
+            if (HoldsPointer(v))
+                a.NoteMutation(slot); // DP-13 write barrier
             slot->value = v;
             return true;
         }
