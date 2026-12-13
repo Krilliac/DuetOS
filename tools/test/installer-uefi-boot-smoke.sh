@@ -10,9 +10,9 @@
 #      with `boot=tty autologin=1`, and a blank 1 GiB NVMe disk.
 #   2. Boot 1 (OVMF, ISO + blank disk): waits for the shell, logs in as
 #      admin with the first-boot one-time password the kernel prints on
-#      serial (`login admin <one-time> <new>`; install is admin-gated),
-#      runs `policy set lab` (the Production block write guard refuses the
-#      protective-MBR write), reads
+#      serial (`login admin <one-time> <new>`; install is admin-gated; the
+#      Production block write guard stays on: the installer's scoped install
+#      grant authorizes only its own PMBR / GPT writes), reads
 #      the blank disk's block handle from the boot log and types
 #      `install <handle> INSTALL` on COM1 (the serial input pump drives the
 #      shell). Waits until the install record (/SYSVOL.DAT, written last)
@@ -150,18 +150,6 @@ if (( left <= 0 )); then
     exit 1
 fi
 echo "${TAG} logged in as admin"
-# The Production policy (the boot default) sets the block write guard to
-# Deny, which refuses the protective-MBR write GptInitDisk needs. Today the
-# operator lowers it with `policy set lab` before repartitioning a disk.
-labs_before="$(tr -d '\r' < "${S1}" | grep -ac "\[policy\] set Lab")"
-printf 'policy set lab\r' > "${WORK}/com1.in"
-left=60
-while (( left > 0 )) && (( $(tr -d '\r' < "${S1}" | grep -ac "\[policy\] set Lab") <= labs_before )); do
-    sleep 2
-    left=$(( left - 2 ))
-done
-(( left > 0 )) || { echo "${TAG} FAIL: policy set lab not applied"; DUETOS_KEEP_WORK=1; exit 1; }
-echo "${TAG} policy Lab (block write guard Advisory)"
 HANDLE="$(tr -d '\r' < "${S1}" | sed -n 's/^.*\[block\] registered name=nvme0n1 handle=0x0*\([0-9a-fA-F][0-9a-fA-F]*\) .*$/\1/p' | head -1)"
 [[ -n "${HANDLE}" ]] || { echo "${TAG} FAIL: blank disk handle not in the boot log"; DUETOS_KEEP_WORK=1; exit 1; }
 echo "${TAG} blank disk nvme0n1 handle=0x${HANDLE}; typing: install 0x${HANDLE} INSTALL"

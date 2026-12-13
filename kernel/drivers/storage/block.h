@@ -444,6 +444,36 @@ void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* ta
 /// How many writes have been refused since boot.
 u64 BlockWriteGuardDenyCount();
 
+/// Scoped, kernel-owned install grant (see install_grant.h). While one is
+/// held, writes to the boot-sector / GPT guard rules of its ONE bound whole
+/// disk pass the guard even under Deny; every other device, discards, and
+/// all writes outside the grant's lifetime stay governed by the policy. At
+/// most one grant exists system-wide; acquisition fails (`Held()` false) when
+/// another is active, the handle is dead, or it is a partition view. The
+/// grant ends in the destructor (RAII, also on every error return) or when
+/// the device is detached. Only the admin-gated disk installer constructs
+/// one (fs/installer.cpp). Not copyable or movable. Task context.
+class BlockInstallGrant
+{
+  public:
+    explicit BlockInstallGrant(u32 handle);
+    ~BlockInstallGrant();
+    BlockInstallGrant(const BlockInstallGrant&) = delete;
+    BlockInstallGrant& operator=(const BlockInstallGrant&) = delete;
+    [[nodiscard]] bool Held() const { return m_held; }
+
+  private:
+    u32 m_handle = kBlockHandleInvalid;
+    u32 m_generation = 0;
+    bool m_held = false;
+};
+
+/// True (once) when an install-grant write changed guarded LBA `lba` (0 or
+/// 1) of whole-disk `handle` since the last call. The disk-health checker
+/// uses it to re-baseline the installer's own write instead of reporting a
+/// bootkit.
+bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba);
+
 /// Overflow-safe interval overlap check for [a_start, a_start + a_len) and
 /// [b_start, b_start + b_len). Returns false if either range is empty; clamps
 /// half-open ends at UINT64_MAX instead of wrapping around 64 bits.

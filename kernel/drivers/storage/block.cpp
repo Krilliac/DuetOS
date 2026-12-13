@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/boot_safety_policy.h"
 #include "core/panic.h"
+#include "drivers/storage/install_grant.h"
 #include "drivers/storage/owned_write_registry.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -609,6 +610,10 @@ constinit WriteGuardMode g_write_guard_mode = WriteGuardMode::Off;
 // writes from a misbehaving (or malicious) workload cannot wrap the
 // counter to zero and obscure the deny pattern in post-incident audit.
 constinit util::SatU64 g_write_guard_deny_count = 0;
+// Install grant (install_grant.h): the one scoped exemption from the
+// boot-sector write rules above. Guarded by g_slots_lock like the rules.
+static_assert(kInstallGrantMaxDevices == kBlockMaxDevices, "install grant table must cover every block handle");
+constinit InstallGrantState g_install_grant = {};
 
 // Returns the first rule that covers any byte of [lba, lba+count)
 // on the given device, or nullptr if none matches.
@@ -689,6 +694,49 @@ u64 BlockWriteGuardDenyCount()
     return g_write_guard_deny_count;
 }
 
+BlockInstallGrant::BlockInstallGrant(u32 handle)
+{
+    bool is_view = false;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (handle < g_slots.high_water && g_slots.entries[handle].alive)
+        {
+            // Partition views have no boot-sector rules of their own; the
+            // grant is for the whole disk the installer repartitions.
+            is_view = g_slots.entries[handle].desc.ops == &kPartitionBlockOps ||
+                      g_slots.entries[handle].desc.ops == &kPartitionBlockOpsRO;
+            if (!is_view && g_install_grant.Acquire(handle, g_slots.entries[handle].generation))
+            {
+                m_handle = handle;
+                m_generation = g_slots.entries[handle].generation;
+                m_held = true;
+            }
+        }
+    }
+    if (m_held)
+        arch::SerialWrite("[blockguard] install grant acquired\n");
+    else
+        arch::SerialWrite("[blockguard] install grant refused\n");
+}
+
+BlockInstallGrant::~BlockInstallGrant()
+{
+    if (!m_held)
+        return;
+    {
+        sync::SpinLockGuard guard(g_slots_lock);
+        if (g_install_grant.Covers(m_handle, m_generation))
+            g_install_grant.Release();
+    }
+    arch::SerialWrite("[blockguard] install grant released\n");
+}
+
+bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba)
+{
+    sync::SpinLockGuard guard(g_slots_lock);
+    return g_install_grant.TakeAuthorized(handle, lba);
+}
+
 // ---- Owned-region write chokepoint (allow-list) ----
 namespace
 {
@@ -753,6 +801,7 @@ void InvalidateGuardsForHandleLocked(u32 handle)
             g_write_rules[i].valid = false;
     }
     (void)g_owned_registry.InvalidateHandle(handle);
+    (void)g_install_grant.InvalidateHandle(handle);
 }
 } // namespace
 
@@ -884,6 +933,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     // regions; serial logging runs strictly outside the spinlock.
     bool matched_rule = false;
     bool wg_denied = false;
+    bool grant_authorized = false;
     const char* matched_tag = "(untagged)";
     OwnedWriteVerdict owned_verdict = OwnedWriteVerdict::Allowed;
     {
@@ -896,7 +946,15 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             {
                 matched_rule = true;
                 matched_tag = (r->tag != nullptr) ? r->tag : "(untagged)";
-                if (wg_mode == WriteGuardMode::Deny)
+                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation))
+                {
+                    // The admin-authorized installer's own write to its one
+                    // bound target: allowed, and remembered so the health
+                    // checker does not read it as a bootkit.
+                    grant_authorized = true;
+                    g_install_grant.NoteAuthorizedWrite(handle, lba, count);
+                }
+                else if (wg_mode == WriteGuardMode::Deny)
                 {
                     ++g_write_guard_deny_count;
                     wg_denied = true;
@@ -911,7 +969,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
 
     if (matched_rule)
     {
-        arch::SerialWrite("[blockguard] write to guarded LBA: dev=");
+        arch::SerialWrite(grant_authorized ? "[blockguard] install-grant write to guarded LBA: dev="
+                                           : "[blockguard] write to guarded LBA: dev=");
         arch::SerialWriteHex(handle);
         arch::SerialWrite(" lba=");
         arch::SerialWriteHex(lba);
@@ -919,7 +978,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         arch::SerialWriteHex(count);
         arch::SerialWrite(" rule=\"");
         arch::SerialWrite(matched_tag);
-        arch::SerialWrite(wg_denied ? "\" DENIED\n" : "\" (advisory)\n");
+        arch::SerialWrite(wg_denied ? "\" DENIED\n" : (grant_authorized ? "\" (authorized)\n" : "\" (advisory)\n"));
         if (wg_denied)
             return -1;
     }

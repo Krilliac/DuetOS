@@ -6117,3 +6117,11 @@ target_compile_definitions(test_user_rflags_w2p PRIVATE W2P_KERNEL_DIR="${CMAKE_
 # it opens (only the pin's closing sti once fixed).
 add_host_test(as_activate_pinned_w2p)
 host_kernel_function(as_activate_pinned_w2p mm/address_space.cpp "void AddressSpaceActivate" w2p_as_activate)
+
+# w2u: install grant on the block write guard (real block.cpp through
+# BlockDeviceWrite) and the FAT32 FAT-size formula (fatgen103 halving step).
+add_host_test(install_grant_w2u)
+target_compile_definitions(test_install_grant_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(test_install_grant_w2u PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp")
+add_host_test(fat32_fat_size_w2u)
+target_compile_definitions(test_fat32_fat_size_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")

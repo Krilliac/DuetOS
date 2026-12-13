@@ -26,12 +26,14 @@
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/fat32_internal.h"
 #include "fs/gpt.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/system_reserved.h"
 #include "fs/system_volume.h"
 #include "log/klog.h"
+#include "security/auth.h"
 #include "util/random.h"
 
 namespace duetos::fs::installer
@@ -133,7 +135,7 @@ bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* 
     fat32::DirEntry live_target{};
     if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) && fat32::Fat32LookupPath(vol, path, &live_target))
     {
-        if ((stale_tmp.attributes & 0x10) == 0)
+        if ((stale_tmp.attributes & fat32::internal::kAttrDirectory) == 0)
             (void)fat32::Fat32DeleteAtPath(vol, staging);
     }
 
@@ -143,7 +145,8 @@ bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* 
 
     if (st == fat32::Fat32ReplaceStatus::OldPreserved)
     {
-        if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) && (stale_tmp.attributes & 0x10) == 0)
+        if (fat32::Fat32LookupPath(vol, staging, &stale_tmp) &&
+            (stale_tmp.attributes & fat32::internal::kAttrDirectory) == 0)
             (void)fat32::Fat32DeleteAtPath(vol, staging);
     }
     return false;
@@ -156,7 +159,7 @@ bool EnsureEspDir(const fat32::Volume* vol, const char* dir_path)
         return false;
     fat32::DirEntry existing{};
     if (fat32::Fat32LookupPath(vol, dir_path, &existing))
-        return (existing.attributes & 0x10) != 0;
+        return (existing.attributes & fat32::internal::kAttrDirectory) != 0;
     return fat32::Fat32MkdirAtPath(vol, dir_path);
 }
 
@@ -403,7 +406,8 @@ namespace
 bool HasBootLayout(const fat32::Volume* vol)
 {
     fat32::DirEntry boot_dir;
-    return vol != nullptr && fat32::Fat32LookupPath(vol, "/boot", &boot_dir) && (boot_dir.attributes & 0x10) != 0;
+    return vol != nullptr && fat32::Fat32LookupPath(vol, "/boot", &boot_dir) &&
+           (boot_dir.attributes & fat32::internal::kAttrDirectory) != 0;
 }
 
 // The grub.cfg PersistSlotState writes for `state` when the caller passes
@@ -457,7 +461,7 @@ bool BootSlotLayoutPresent()
         const fat32::Volume* v = fat32::Fat32Volume(i);
         fat32::DirEntry entry;
         if (v != nullptr && fat32::Fat32LookupPath(v, boot_slot::kSlotStateFilePath, &entry) &&
-            (entry.attributes & 0x10) == 0)
+            (entry.attributes & fat32::internal::kAttrDirectory) == 0)
             return true;
     }
     return false;
@@ -713,6 +717,22 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     };
     OwnedRegionRollbackGuard owned_guard{storage::BlockOwnedRegionSnapshot(), true};
 
+    // Scoped, kernel-owned install grant: lets the block write guard pass the
+    // PMBR / GPT writes to THIS disk only, and tells the health checker they
+    // are authorized. It requires the admin role here (the shell checks it
+    // too, but the authority is the kernel's) and ends on every return below.
+    if (!core::AuthIsAdmin())
+    {
+        core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, the admin role is required");
+        return Status::NotWritable;
+    }
+    storage::BlockInstallGrant install_grant(block_handle);
+    if (!install_grant.Held())
+    {
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: install grant refused for this device");
+        return Status::NotWritable;
+    }
+
     storage::BlockOwnedRegionAdd(block_handle, 0, disk_sectors, "installer-target");
 
     if (!gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3))
@@ -725,8 +745,18 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     // partitions in the block layer for FAT32 to format. Without
     // this, the next Fat32Format call would touch raw whole-disk
     // LBAs instead of partition-relative LBAs.
+    // GptProbe uses static scratch: hold the storage-pass mutex so it cannot
+    // race the boot-time "sysvol-settle" task. The mutex is a sleeping lock
+    // held only across this probe; the install grant and the block layer's
+    // spinlock are never taken while it is waited on, so the order is
+    // mutex -> (block spinlock, briefly) with the grant only a flag in it.
     u32 gpt_idx = 0;
-    if (!gpt::GptProbe(block_handle, &gpt_idx))
+    bool probed = false;
+    {
+        SystemVolumeStoragePassScope storage_pass;
+        probed = gpt::GptProbe(block_handle, &gpt_idx);
+    }
+    if (!probed)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: re-probe of fresh GPT failed");
         return Status::GptInitFailed;

@@ -16277,3 +16277,21 @@ amend the two w2r sections above.
   publish it from another task. Match is a compare-exchange that never
   overwrites Changed. Ruled out: check-then-store, which could let a
   late Verified hide a revoke.
+
+### Installer boot-sector writes use a scoped install grant (w2u)
+
+- **A kernel-owned, RAII `BlockInstallGrant` replaces `policy set lab` for the
+  installer.** `installer::Install` checks `AuthIsAdmin()`, then holds a grant
+  bound to the target handle and its slot generation. The block write guard
+  lets only that disk's guarded LBAs (PMBR, GPT header) through while it is
+  held; discards, every other device and any write outside the grant's life
+  stay under the policy. The health checker consumes a per-(handle, LBA) mark
+  the block layer sets for a write made under the grant and re-baselines,
+  instead of reporting `BootSectorModified` (which escalated to Production
+  Deny and refused the rest of the install). Ruled out: lowering the policy
+  profile, a bypass flag, and a grant any syscall or Win32/Linux path can
+  construct (the class lives in the storage layer and only `fs/installer.cpp`
+  takes it).
+- **FAT32 FAT size follows fatgen103 including `TmpVal2 / 2`.** The formatter
+  sized the FAT at half the needed length (508 sectors for a 64 MiB ESP that
+  needs 1008); `fat32::ComputeFat32SizeSectors` is the single formula.

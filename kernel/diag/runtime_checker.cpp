@@ -854,6 +854,20 @@ bool CheckBootSectors()
             const u64 now = HashSector(g_health_scratch);
             if (now != g_baseline_disk_hash[i][lba])
             {
+                // The admin-authorized installer (BlockInstallGrant) writes the
+                // PMBR / GPT header of its one target on purpose: a write the
+                // block layer recorded under the grant is re-baselined, not a
+                // bootkit. Any other change still reports and escalates.
+                if (drivers::storage::BlockInstallAuthorizedWriteTake(i, lba))
+                {
+                    g_baseline_disk_hash[i][lba] = now;
+                    arch::SerialWrite("[health] boot sector rewritten by the install grant: dev=");
+                    arch::SerialWriteHex(i);
+                    arch::SerialWrite(" lba=");
+                    arch::SerialWriteHex(lba);
+                    arch::SerialWrite(" (baseline refreshed)\n");
+                    continue;
+                }
                 arch::SerialWrite("[health] boot sector modified: dev=");
                 arch::SerialWriteHex(i);
                 arch::SerialWrite(" lba=");

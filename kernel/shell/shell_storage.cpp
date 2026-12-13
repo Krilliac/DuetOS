@@ -464,8 +464,9 @@ void CmdMkfsDuetfs(u32 argc, char** argv)
 // DESTRUCTIVE. Lays down a fresh GPT (ESP + system + crash-dump),
 // formats the ESP and system, generates /esp/boot/grub/grub.cfg,
 // stages GRUB's x86_64-efi image as the ESP's BOOTX64.EFI plus optional
-// kernel bytes, and mounts the new partitions at /esp + /system. The disk
-// boots under UEFI (GRUB -> Multiboot2); no BIOS boot image is written.
+// kernel bytes, and mounts the new partitions at /esp + /system. The GRUB
+// image is meant to boot the disk under UEFI (not yet proven by
+// installer-uefi-boot-smoke.sh); no BIOS boot image is written.
 // Admin-gated; requires the literal "INSTALL" confirmation token to proceed.
 void CmdInstall(u32 argc, char** argv)
 {

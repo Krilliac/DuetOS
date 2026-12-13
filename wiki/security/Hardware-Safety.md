@@ -155,6 +155,13 @@ class-of-bug that caused the incident) into enforced properties:
    "ownership write-chokepoint" item.) Matches the
    [CLAUDE.md](../../CLAUDE.md) "whitelist incompleteness" class-of-bug
    guidance — convert per-call-site allow-lists into a property test.
+   The one scoped exception to the boot-sector rules is the disk
+   installer's `BlockInstallGrant` (kernel-owned, RAII, bound to one whole
+   disk and its slot generation, taken only inside the admin-checked
+   `installer::Install`; it never exempts discards or other devices, and the
+   health checker re-baselines only LBA 0/1 writes the block layer recorded
+   under it). Window: a mark recorded by the grant stays until the next
+   health scan consumes it.
 2. **Default-inert capability.** Every physical-state mutator (voltage /
    RAPL / thermal, fan PWM, TX power, out-of-EDID timings, TRIM / erase,
    any firmware / NVRAM write) compiles behind a kernel capability that is
