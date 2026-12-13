@@ -361,7 +361,7 @@ class TaskCancellationContractTests(unittest.TestCase):
         flag = function_body(self.sched_cpp, r"void\s+FlagCurrentForKill")
         current = re.search(r"\bTask\s*\*\s*self\s*=\s*CurrentTask\s*\(\s*\)", flag)
         publish = re.search(r"\bPublishKillIntent\s*\(\s*self\s*,\s*reason\s*,\s*exit_code\s*\)", flag)
-        resched = re.search(r"\bNeedResched\s*\(\s*\)\s*=\s*true", flag)
+        resched = re.search(r"\bSetNeedResched\s*\(\s*\)", flag)
         self.assertIsNotNone(current, "kill publication does not use the boot-safe current-task accessor")
         self.assertIsNotNone(publish, "intent helper bypassed")
         self.assertIsNotNone(resched, "accepted current kill does not request reschedule")
