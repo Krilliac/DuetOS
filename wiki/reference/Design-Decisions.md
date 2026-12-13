@@ -16212,9 +16212,10 @@ amend the two w2r sections above.
   Ruled out: selecting on each single probe and relying on a later
   contradiction to revoke. A late single probe can now only revoke, fill in
   a missing ESP or defer. Boot runs a late storage pass (new devices only,
-  then a full selection pass) at the end of device bring-up and on each
-  iteration of the deferred `peexec=` / `elfexec=` volume waits. There is
-  no hot-plug notification to hook (GAP in `fs/system_volume.h`).
+  then a full selection pass) at the end of device bring-up. The
+  `sysvol-settle` task then repeats it for a bounded window (see the next
+  section). There is no hot-plug notification to hook (GAP in
+  `fs/system_volume.h`).
 - **A selected ESP is held like the system volume.** It vanishing revokes
   the selection. Ruled out: refilling the ESP slot from a later volume,
   which would re-point the selection.
@@ -16236,3 +16237,24 @@ amend the two w2r sections above.
   tasks. `SchedEnumerate` misses Blocked tasks and tasks running on other
   CPUs, so a live binding could be dropped. That would turn a Serial or
   Remote line into Local.
+
+### System-volume selection: bounded settle window, one storage-pass mutex, revoke re-publish (w2r, 2026-12-12)
+
+- **Late storage keeps being checked for a bounded window.** The
+  `sysvol-settle` task runs a late storage pass every 0.5 s until 30 s
+  after the last non-RAM block registration (5 minutes at most). Ruled out:
+  claiming the deferred `peexec=` / `elfexec=` waits do this. They exit as
+  soon as volume 0 exists. Also ruled out: the heartbeat, which another
+  lane owns and which would make storage probing a heartbeat duty.
+- **One storage-pass mutex covers every boot-time probe-all.** `GptProbe`
+  scans with static scratch, and the first probe, the settle task and the
+  deferred waits run in different tasks. Ruled out: a single owner task,
+  because the deferred waits must still probe while they wait. The
+  installer's own `GptProbe` is still outside the mutex (GAP).
+- **A revoke re-publishes what consumers already read.** Revoke hooks
+  (`SystemVolumeOnRevoke`) set the TPM verdict to CHANGED and withdraw
+  GUARD.DAT exceptions. Ruled out: a WARN alone, which left a verdict or an
+  allowlist taken from the revoked volume in force.
+- **A recalled history entry keeps the channel that typed it.** Ruled out:
+  running a recall as the recalling task's channel, which let a local
+  `!!` re-run a COM1 line as Local.

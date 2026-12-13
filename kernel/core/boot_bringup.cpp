@@ -2909,8 +2909,14 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::fs::pkg::PkgRdpOpsSelfTest());
 
     SerialWrite("[boot] Probing GPT on block devices.\n");
-    duetos::fs::gpt::GptProbeAllBlockDevices();
-    DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
+    {
+        // GptProbe scans with static scratch: hold the storage-pass mutex so
+        // a deferred peexec= / elfexec= volume wait (spawned by the desktop
+        // bring-up, which runs first) never probes at the same time.
+        duetos::fs::SystemVolumeStoragePassScope storage_pass;
+        duetos::fs::gpt::GptProbeAllBlockDevices();
+        DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
+    }
 
     // virtio-blk IRQ-completion + multi-in-flight self-test. Runs
     // AFTER GptProbe so a partitioned virtio disk is recognisably
@@ -2939,7 +2945,10 @@ void BootBringupDevices(bool force_net_smoke)
 
     duetos::core::BootSlotCrashHookBeforeStorage(); // A/B test hook; no-op without the cmdline flag
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
-    duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    {
+        duetos::fs::SystemVolumeStoragePassScope storage_pass;
+        duetos::fs::fat32::Fat32ProbeAllBlockDevices();
+    }
     // A/B: charge this boot's attempt now that the ESP is mounted, before
     // the rest of boot (security state, registry, desktop, heartbeat) can
     // hang or panic a bad update. A death earlier in boot (PCI, GPU, USB,
@@ -3364,11 +3373,13 @@ void BootBringupDevices(bool force_net_smoke)
     // will actually grep for.
     duetos::diag::introspect::IntrospectComputeAndLog();
 
-    // Storage that registered after the FAT32 probe above (late controllers,
-    // a USB root disk once mass storage registers block devices) gets one
-    // more probe and a full system-volume selection pass, so it can still
-    // contradict or complete the selection (fs/system_volume.h).
-    duetos::fs::SystemVolumeLateStoragePass();
+    // Storage that registers after the FAT32 probe above (late controllers,
+    // a USB root disk once mass storage registers block devices) still
+    // reaches system-volume selection: one late pass now, then the
+    // "sysvol-settle" task repeats it every 0.5 s until 30 s after the last
+    // block registration (at most 5 min), so it can contradict or complete
+    // the selection (fs/system_volume.h).
+    duetos::fs::SystemVolumeSettleStart();
 
     // Sanity-check the tmpfs log sink — by now enough Info+ lines
     // have fired that /tmp/boot.log should be at its 512-byte cap.
@@ -3424,17 +3435,14 @@ void PeexecDeferredTask(void*)
     const fat::Volume* v = nullptr;
     for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
     {
-        // Every iteration, also once volume 0 exists: a device registered
-        // since the last pass must still reach system-volume selection
-        // (fs/system_volume.h). Cheap when nothing is new.
-        duetos::fs::SystemVolumeLateStoragePass();
         v = fat::Fat32Volume(0);
         if (v != nullptr)
         {
             break;
         }
-        duetos::fs::gpt::GptProbeAllBlockDevices();
-        fat::Fat32ProbeAllBlockDevices();
+        // Serialised with the boot probe and the settle task (GptProbe
+        // static scratch; fs/system_volume.h).
+        duetos::fs::SystemVolumeStorageProbeAll();
         v = fat::Fat32Volume(0);
         if (v != nullptr)
         {
@@ -3598,15 +3606,10 @@ void ElfexecDeferredTask(void*)
     const fat::Volume* v = nullptr;
     for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
     {
-        // Every iteration, also once volume 0 exists: a device registered
-        // since the last pass must still reach system-volume selection
-        // (fs/system_volume.h). Cheap when nothing is new.
-        duetos::fs::SystemVolumeLateStoragePass();
         v = fat::Fat32Volume(0);
         if (v == nullptr)
         {
-            duetos::fs::gpt::GptProbeAllBlockDevices();
-            fat::Fat32ProbeAllBlockDevices();
+            duetos::fs::SystemVolumeStorageProbeAll(); // serialised, as in PeexecDeferredTask
             v = fat::Fat32Volume(0);
         }
         const char* sub = nullptr;

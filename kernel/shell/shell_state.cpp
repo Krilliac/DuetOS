@@ -190,8 +190,9 @@ constinit char g_history[kHistoryCap][kInputMax] = {};
 constinit u32 g_history_head = 0;
 constinit u32 g_history_count = 0;
 constinit u32 g_history_cursor = 0;
+constinit u8 g_history_serial = 0;
 
-void HistoryPush(const char* line)
+void HistoryPush(const char* line, bool from_serial)
 {
     // Skip empty submissions and duplicates of the newest entry —
     // matches every shell users are used to. A `!` history
@@ -207,6 +208,8 @@ void HistoryPush(const char* line)
         const u32 newest = (g_history_head + kHistoryCap - 1) % kHistoryCap;
         if (StrEq(g_history[newest], line))
         {
+            if (from_serial)
+                g_history_serial = static_cast<u8>(g_history_serial | (1u << newest)); // keep the lower trust
             return;
         }
     }
@@ -216,6 +219,8 @@ void HistoryPush(const char* line)
         g_history[g_history_head][i] = line[i];
     }
     g_history[g_history_head][i] = '\0';
+    const u8 bit = static_cast<u8>(1u << g_history_head);
+    g_history_serial = static_cast<u8>(from_serial ? (g_history_serial | bit) : (g_history_serial & ~bit));
     g_history_head = (g_history_head + 1) % kHistoryCap;
     if (g_history_count < kHistoryCap)
     {
@@ -233,6 +238,16 @@ const char* HistoryAt(u32 n)
     }
     const u32 idx = (g_history_head + kHistoryCap - n) % kHistoryCap;
     return g_history[idx];
+}
+
+bool HistoryEntryFromSerial(const char* entry)
+{
+    for (u32 slot = 0; slot < kHistoryCap; ++slot)
+    {
+        if (entry == g_history[slot])
+            return (g_history_serial & (1u << slot)) != 0u;
+    }
+    return false;
 }
 
 // Live input edit buffer. g_input holds the bytes the user has
@@ -416,8 +431,10 @@ const char* HistoryExpand(const char* line)
     return RecallOrNull(HistoryAt(inv));
 }
 
-HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap)
+HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap, bool* from_serial)
 {
+    if (from_serial != nullptr)
+        *from_serial = false;
     if (line == nullptr || line[0] != '!')
     {
         return HistoryRecallResult::NotReference;
@@ -443,6 +460,8 @@ HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap)
         out[i] = recalled[i];
     }
     out[i] = '\0';
+    if (from_serial != nullptr)
+        *from_serial = HistoryEntryFromSerial(recalled);
     return HistoryRecallResult::Expanded;
 }
 

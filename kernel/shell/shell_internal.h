@@ -188,10 +188,21 @@ extern constinit char g_history[kHistoryCap][kInputMax];
 extern constinit u32 g_history_head;
 extern constinit u32 g_history_count;
 extern constinit u32 g_history_cursor;
+// Origin of each history slot: bit i set = g_history[i] came from a line COM1
+// edited (security/auth.h AuthChannel::Serial). Recalling such an entry
+// (arrows, `!!`, `!N`) runs as Serial input. Slot-aligned, so a console
+// session switch parks it with the ring (shell.cpp ShellSwitchSession).
+extern constinit u8 g_history_serial;
 // NOLINTEND(bugprone-dynamic-static-initializers)
+static_assert(kHistoryCap <= 8, "g_history_serial holds one bit per history slot");
 
-void HistoryPush(const char* line);
+/// Record a submitted line. `from_serial`: COM1 edited it. A duplicate of the
+/// newest entry is not stored again but keeps the lower trust of the two.
+void HistoryPush(const char* line, bool from_serial = false);
 const char* HistoryAt(u32 n);
+/// True when `entry` (a pointer HistoryAt / HistoryExpand returned) came
+/// from a serial line. False for any other pointer.
+bool HistoryEntryFromSerial(const char* entry);
 const char* HistoryExpand(const char* line);
 
 // `!!` / `!N` recall into a caller-owned buffer. `line` is never
@@ -208,7 +219,9 @@ enum class HistoryRecallResult : u8
     NoSuchEntry,
     TooLong,
 };
-HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap);
+/// `from_serial` (optional): set to whether the recalled entry came from a
+/// serial line (HistoryEntryFromSerial); false unless Expanded.
+HistoryRecallResult HistoryRecallInto(const char* line, char* out, u32 out_cap, bool* from_serial = nullptr);
 
 // Secret masking after expansion (shell_secret_line.h). ShellSecretLookup
 // is the ShellAliasLookupFn every masking / history-exclusion call passes:

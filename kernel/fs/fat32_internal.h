@@ -370,6 +370,13 @@ void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp, Fat32Selec
 Fat32SelectionState Fat32SelectionStateNow();
 // An ESP was published with the current selection (it may no longer resolve).
 bool Fat32SelectionHasEsp();
+// Verdict of the latest selection run (a SystemVolumeSelectResult value,
+// opaque here), kept with the selection state so it is forgotten when the
+// registry empties (Fat32Shutdown, or the last volume forgotten): then it
+// reads kFat32NoSelectionVerdict.
+inline constexpr u8 kFat32NoSelectionVerdict = 0xFFu;
+void Fat32SelectionSetVerdict(u8 verdict);
+u8 Fat32SelectionVerdict();
 void Fat32SelectionRequestPass();
 // A probe-all pass (Fat32ProbeAllBlockDevices / Fat32ProbeNewBlockDevices)
 // already visited `block_handle` at its current device generation.

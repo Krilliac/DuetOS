@@ -44,6 +44,32 @@ constexpr u32 kMaxEventLogBytes = 256u * 1024u;
 
 constinit TpmBaselineScratch g_scratch{};
 
+// Revoke after the check (system_volume.h SystemVolumeOnRevoke): the verdict
+// may have come from a volume that is no longer trusted. `g_checked` is set
+// once the initcall published its outcome; `g_republished` makes the
+// re-publish happen once whichever of the hook and the initcall sees the
+// revoke last.
+constinit bool g_checked = false;
+constinit bool g_revoked = false;
+constinit bool g_republished = false;
+
+void RepublishUnavailable()
+{
+    if (__atomic_exchange_n(&g_republished, true, __ATOMIC_ACQ_REL))
+        return;
+    KLOG_WARN("drivers/tpm", "sealed baseline UNAVAILABLE: the system volume it was read from was revoked "
+                             "(possible tampering); boot integrity re-published as CHANGED");
+    arch::SerialWrite("[tpm-baseline] baseline=UNAVAILABLE system-volume=revoked possible-tampering\n");
+    TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome::Error);
+}
+
+void OnSystemVolumeRevoked()
+{
+    __atomic_store_n(&g_revoked, true, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_checked, __ATOMIC_SEQ_CST))
+        RepublishUnavailable();
+}
+
 // The install-recorded system volume (fat32.h Fat32SystemVolume,
 // fs/system_volume.h); nullptr means no persistence this boot.
 const fs::fat32::Volume* FindDuetOsVolume()
@@ -189,10 +215,14 @@ MappedEventLog MapFirmwareEventLog()
     ops.event_log = log.bytes;
     ops.event_log_len = log.len;
 
+    // Before the check: a revoke while it runs (or later) re-publishes.
+    if (!fs::SystemVolumeOnRevoke(&OnSystemVolumeRevoked))
+        KLOG_WARN("drivers/tpm", "no system-volume revoke hook slot; a later revoke will not re-publish");
     if (fs::SystemVolumeUnavailable())
     {
-        KLOG_WARN("drivers/tpm", "sealed baseline UNAVAILABLE: system volume selection ambiguous or revoked "
-                                 "(possible tampering); reporting a failed check, not \"no baseline\"");
+        KLOG_WARN("drivers/tpm", "sealed baseline UNAVAILABLE: system volume undecided (several DuetOS installs "
+                                 "present) or revoked (possible tampering); reporting a failed check, not \"no "
+                                 "baseline\"");
         arch::SerialWrite(
             "[tpm-baseline] baseline=UNAVAILABLE system-volume=ambiguous-or-revoked possible-tampering\n");
     }
@@ -218,6 +248,10 @@ MappedEventLog MapFirmwareEventLog()
         KLOG_WARN("drivers/tpm", "tpm.baseline=seal ignored: a sealed baseline already exists or sealing failed");
 
     TpmApplySealedBaselineOutcome(outcome);
+    __atomic_store_n(&g_checked, true, __ATOMIC_SEQ_CST);
+    // A revoke that landed during the check (its hook saw g_checked false).
+    if (__atomic_load_n(&g_revoked, __ATOMIC_SEQ_CST) && outcome != TpmSealedBaselineOutcome::Error)
+        RepublishUnavailable();
     return {};
 }
 

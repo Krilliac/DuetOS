@@ -54,16 +54,31 @@ void ShellBackspace();
 
 /// Handle the Enter key — terminate the buffer, dispatch to the
 /// command table, print output, reset the buffer, show a fresh
-/// prompt. A line that COM1 edited (ShellNoteSerialInput) runs bound
-/// as Serial input whoever presses Enter (security/auth.h AuthChannel).
+/// prompt. A line that COM1 edited (ShellSerialEditScope), or that recalls
+/// a history entry COM1 typed, runs bound as Serial input whoever presses
+/// Enter (security/auth.h AuthChannel). The line is snapshotted and the
+/// shared buffer reset before its origin is read.
 void ShellSubmit();
 
-/// The serial-input pump calls this before every edit it makes to the
-/// shared line buffer (character, backspace, tab, history recall). The
-/// keyboard and COM1 share one buffer, so a line any COM1 byte touched is
-/// treated as Serial (the lower trust) even when a local Enter submits it.
-/// Cleared when the line is submitted or discarded. Any task context.
-void ShellNoteSerialInput();
+/// Brackets every edit the serial-input pump makes to the shared line
+/// buffer (character, backspace, tab, history recall). The keyboard and COM1
+/// share one buffer, so a line any COM1 byte touched is treated as Serial
+/// (the lower trust) even when a local Enter submits it. Begin counts an
+/// open edit and marks the line before the edit; End marks it again after
+/// (the edit may have landed in the next line) and closes the count. A
+/// submit that snapshots the buffer while an edit is open, or after it,
+/// therefore always sees the mark: there is no window between mark and
+/// edit. The mark is cleared when a line is submitted or discarded. Any
+/// task context; lock-free (seq_cst atomics).
+void ShellSerialEditBegin();
+void ShellSerialEditEnd();
+struct ShellSerialEditScope
+{
+    ShellSerialEditScope() { ShellSerialEditBegin(); }
+    ~ShellSerialEditScope() { ShellSerialEditEnd(); }
+    ShellSerialEditScope(const ShellSerialEditScope&) = delete;
+    ShellSerialEditScope& operator=(const ShellSerialEditScope&) = delete;
+};
 
 /// Recall the previous history entry into the edit buffer,
 /// rewriting the visible line to match. No-op at the oldest

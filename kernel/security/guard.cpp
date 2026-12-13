@@ -639,6 +639,13 @@ const fs::fat32::Volume* FindDuetOsVolume()
     return fs::fat32::Fat32SystemVolume();
 }
 
+// Digests LoadDiskExceptions added from GUARD.DAT this boot (not ones the
+// RamVol / cmdline path already held), so a later system-volume revoke can
+// take back what the no-longer-trusted volume supplied. Guarded by
+// g_persist_mutex. 8 KiB BSS.
+constinit u8 g_disk_added[kMaxAllowed][kImageDigestBytes] = {};
+constinit u32 g_disk_added_count = 0;
+
 /// Load exceptions from GUARD.DAT on the DuetOS-owned FAT32 volume.
 /// Merges into the in-memory table without duplicating entries that
 /// the RamVol or cmdline path already installed.
@@ -653,8 +660,8 @@ void LoadDiskExceptions()
         {
             // DuetOS volumes exist but none can be trusted (ambiguous /
             // revoked selection): say so, never "no exceptions".
-            KLOG_WARN("security/guard", "system volume UNAVAILABLE (ambiguous or revoked selection, possible "
-                                        "tampering): disk exceptions not loaded");
+            KLOG_WARN("security/guard", "system volume UNAVAILABLE (undecided: several DuetOS installs present, or "
+                                        "revoked: possible tampering): disk exceptions not loaded");
             return;
         }
         arch::SerialWrite("[guard] no DuetOS-owned FAT32 volume — disk exceptions not loaded\n");
@@ -699,9 +706,11 @@ void LoadDiskExceptions()
     for (u32 i = 0; i < to_read; ++i)
     {
         const u8* h = disk_buf + i * kImageDigestBytes;
-        if (!IsHashAllowed(h))
+        if (!IsHashAllowed(h) && AppendAllowedHash(h))
         {
-            AppendAllowedHash(h);
+            for (u32 k = 0; k < kImageDigestBytes; ++k)
+                g_disk_added[g_disk_added_count][k] = h[k];
+            ++g_disk_added_count; // <= to_read <= kMaxAllowed
             ++loaded;
         }
     }
@@ -1996,6 +2005,30 @@ bool GuardPromptActive()
     return g_prompt_active;
 }
 
+namespace
+{
+
+// The system volume GUARD.DAT came from was revoked (fs/system_volume.h
+// SystemVolumeOnRevoke): withdraw the exceptions it supplied. An operator
+// approval of the same digest made since is withdrawn too (fail closed: it
+// asks again). Nothing is saved: a revoked selection has no volume.
+void OnSystemVolumeRevoked()
+{
+    sync::AdaptiveMutexLock(g_persist_mutex);
+    u32 removed = 0;
+    for (u32 i = 0; i < g_disk_added_count; ++i)
+    {
+        if (RemoveAllowedHash(g_disk_added[i]))
+            ++removed;
+    }
+    g_disk_added_count = 0;
+    sync::AdaptiveMutexUnlock(g_persist_mutex);
+    KLOG_WARN_V("security/guard", "system volume revoked (possible tampering): GUARD.DAT exceptions withdrawn",
+                removed);
+}
+
+} // namespace
+
 void GuardLoadDiskExceptions()
 {
     if (g_disk_loaded)
@@ -2004,6 +2037,9 @@ void GuardLoadDiskExceptions()
         return;
     }
     g_disk_loaded = true;
+    // Before loading: a revoke during or after the load withdraws them.
+    if (!fs::SystemVolumeOnRevoke(&OnSystemVolumeRevoked))
+        KLOG_WARN("security/guard", "no system-volume revoke hook slot; a later revoke keeps GUARD.DAT exceptions");
     LoadDiskExceptions();
 
     // Now that the disk path is live, persist whatever the RamVol /

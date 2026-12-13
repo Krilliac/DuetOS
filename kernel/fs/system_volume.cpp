@@ -10,14 +10,20 @@
 #include "util/random.h"
 #ifndef DUETOS_HOST_TEST
 #include "core/init.h"
+#include "sched/sched.h"
+#include "sync/adaptive_mutex.h"
+#else
+#include <mutex>
 #endif
 
 /*
  * System-volume selection from the install records (see system_volume.h).
  *
- * Context: kernel, task context. Runs on the boot thread from
- * Fat32ProbeAllBlockDevices (and from host tests). No locks of its own: the
- * FAT32 calls take the volume guards, the latch lives in fat32.cpp.
+ * Context: kernel, task context. Selection runs from the FAT32 probe paths
+ * (serialised by fat32.cpp; the latch lives there too) and from host tests.
+ * Locks of its own: the storage-pass mutex (sleeping) around the late /
+ * full storage passes, taken with no FAT32 or GPT lock held; the revoke
+ * hook table is lock-free (atomic slots).
  */
 
 namespace duetos::fs
@@ -409,7 +415,13 @@ Decision Decide()
         return d; // NoOwnedVolumes
     if (system_matches > 1)
     {
-        KLOG_WARN_V("fs/sysvol", "several volumes claim to be the recorded system volume; selecting none",
+        // Two real installs (two disks each with a recorded DuetOS system
+        // volume) land here every boot: say it as the configuration problem
+        // it usually is, while still selecting none (a forged stick looks
+        // the same).
+        KLOG_WARN_V("fs/sysvol",
+                    "several DuetOS installs present; system volume undecided (keep one install "
+                    "attached, or a stick forges a record); selecting none",
                     system_matches);
         d.result = SystemVolumeSelectResult::Ambiguous;
         return d;
@@ -471,6 +483,20 @@ bool RecordLegacyAdoption(const fat32::Volume* system, const fat32::Volume* esp)
     return false;
 }
 
+constinit SystemVolumeRevokeHook g_revoke_hooks[kSystemVolumeMaxRevokeHooks] = {};
+
+// Consumers that read the system files before the revoke re-publish their
+// status (system_volume.h SystemVolumeOnRevoke).
+void RunRevokeHooks()
+{
+    for (SystemVolumeRevokeHook& slot : g_revoke_hooks)
+    {
+        const SystemVolumeRevokeHook fn = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        if (fn != nullptr)
+            fn();
+    }
+}
+
 // A selection exists: keep it while the registry still agrees, else revoke
 // it for the rest of this registry generation (never re-point it).
 SystemVolumeSelectResult Recheck(Fat32SelectionState state)
@@ -491,6 +517,7 @@ SystemVolumeSelectResult Recheck(Fat32SelectionState state)
         KLOG_WARN("fs/sysvol", "selected system volume / ESP gone or contradicted by a later volume; selecting none "
                                "for the rest of this boot");
         fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Revoked);
+        RunRevokeHooks();
         return SystemVolumeSelectResult::Revoked;
     }
     // A missing ESP that appears later may complete the selection
@@ -500,10 +527,6 @@ SystemVolumeSelectResult Recheck(Fat32SelectionState state)
     return state == Fat32SelectionState::Provisional ? SystemVolumeSelectResult::Migrated
                                                      : SystemVolumeSelectResult::Selected;
 }
-
-// Result of the latest selection run (SystemVolumeUnavailable). Written by
-// the serialised selection run, read lock-free.
-constinit u8 g_last_result = static_cast<u8>(SystemVolumeSelectResult::NoOwnedVolumes);
 
 SystemVolumeSelectResult SelectImpl(bool full_pass)
 {
@@ -560,7 +583,7 @@ SystemVolumeSelectResult SelectImpl(bool full_pass)
 SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
 {
     const SystemVolumeSelectResult r = SelectImpl(full_pass);
-    fat32::internal::AtomicStoreRelease(&g_last_result, static_cast<u8>(r));
+    fat32::internal::Fat32SelectionSetVerdict(static_cast<u8>(r)); // forgotten when the registry empties
     return r;
 }
 
@@ -571,13 +594,65 @@ bool SystemVolumeUnavailable()
     const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
     if (state != Fat32SelectionState::Unresolved)
         return true; // revoked, or a selected volume that vanished
-    const auto last = static_cast<SystemVolumeSelectResult>(fat32::internal::AtomicLoadAcquire(&g_last_result));
-    return last == SystemVolumeSelectResult::Ambiguous || last == SystemVolumeSelectResult::NoMatch;
+    const u8 last = fat32::internal::Fat32SelectionVerdict();
+    return last == static_cast<u8>(SystemVolumeSelectResult::Ambiguous) ||
+           last == static_cast<u8>(SystemVolumeSelectResult::NoMatch);
 }
 
+bool SystemVolumeOnRevoke(SystemVolumeRevokeHook fn)
+{
+    if (fn == nullptr)
+        return false;
+    for (SystemVolumeRevokeHook& slot : g_revoke_hooks)
+    {
+        SystemVolumeRevokeHook expected = nullptr;
+        if (__atomic_compare_exchange_n(&slot, &expected, fn, /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+    return false;
+}
+
+namespace
+{
+
+// One storage pass at a time: GptProbe scans with static scratch, and the
+// settle task and the deferred volume waits run in different tasks.
 #ifndef DUETOS_HOST_TEST
+constinit sync::AdaptiveMutex g_storage_pass_mutex = {};
+#else
+std::mutex g_storage_pass_mutex;
+#endif
+
+} // namespace
+
+SystemVolumeStoragePassScope::SystemVolumeStoragePassScope()
+{
+#ifndef DUETOS_HOST_TEST
+    sync::AdaptiveMutexLock(g_storage_pass_mutex);
+#else
+    g_storage_pass_mutex.lock();
+#endif
+}
+
+SystemVolumeStoragePassScope::~SystemVolumeStoragePassScope()
+{
+#ifndef DUETOS_HOST_TEST
+    sync::AdaptiveMutexUnlock(g_storage_pass_mutex);
+#else
+    g_storage_pass_mutex.unlock();
+#endif
+}
+
+void SystemVolumeStorageProbeAll()
+{
+    SystemVolumeStoragePassScope guard;
+    gpt::GptProbeAllBlockDevices();
+    fat32::Fat32ProbeAllBlockDevices();
+}
+
 void SystemVolumeLateStoragePass()
 {
+    SystemVolumeStoragePassScope guard;
     // GPT-probe whole disks registered (or replaced) since the last probe-all
     // pass, so their partition views exist for the FAT32 probe below. Not
     // GptProbeAllBlockDevices: it would also probe the partition views and
@@ -599,6 +674,55 @@ void SystemVolumeLateStoragePass()
             (void)gpt::GptProbe(h, &disk_index);
     }
     fat32::Fat32ProbeNewBlockDevices();
+}
+
+#ifndef DUETOS_HOST_TEST
+namespace
+{
+
+// Changes when a non-RAM block device registers, detaches or is replaced
+// (device generations), so the settle window restarts.
+u64 BlockRegistryFingerprint()
+{
+    const u32 count = drivers::storage::BlockDeviceCount();
+    u64 fp = count;
+    for (u32 h = 0; h < count; ++h)
+    {
+        if (drivers::storage::BlockDeviceIsRamBacked(h))
+            continue;
+        fp = fp * 1000003u + (static_cast<u64>(h) << 32) + drivers::storage::BlockDeviceGeneration(h);
+    }
+    return fp;
+}
+
+// Periodic late storage passes for a bounded window after the last block
+// registration (system_volume.h). The only periodic owner of the pass.
+void SettleTask(void*)
+{
+    const u64 start = sched::SchedNowTicks();
+    u64 last_change = start;
+    u64 fingerprint = BlockRegistryFingerprint();
+    while (SystemVolumeSettleOpen(start, last_change, sched::SchedNowTicks()))
+    {
+        sched::SchedSleepTicks(kSystemVolumeSettlePeriodTicks);
+        const u64 now_fp = BlockRegistryFingerprint();
+        if (now_fp != fingerprint)
+        {
+            fingerprint = now_fp;
+            last_change = sched::SchedNowTicks();
+        }
+        SystemVolumeLateStoragePass();
+    }
+    KLOG_DEBUG_V("fs/sysvol", "storage settle window closed after ticks", sched::SchedNowTicks() - start);
+}
+
+} // namespace
+
+void SystemVolumeSettleStart()
+{
+    SystemVolumeLateStoragePass();
+    if (!sched::SchedCreate(&SettleTask, nullptr, "sysvol-settle").created)
+        KLOG_WARN("fs/sysvol", "could not start the storage settle task; late disks only count when probed");
 }
 
 namespace

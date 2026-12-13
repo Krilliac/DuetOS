@@ -1024,6 +1024,7 @@ constinit u64 g_selected_esp = kNoSelection;
 constinit u8 g_selection_state = static_cast<u8>(internal::Fat32SelectionState::Unresolved);
 constinit bool g_selection_pending = true;      // registry changed since the last selection run
 constinit bool g_selection_full_wanted = false; // a deferred legacy adoption waits for a full pass
+constinit u8 g_selection_verdict = internal::kFat32NoSelectionVerdict;
 constinit bool g_selection_running = false;
 constinit internal::Fat32SelectionHook g_selection_hook = nullptr;
 // Block device generation each handle had when a probe-all pass last
@@ -1314,6 +1315,16 @@ bool Fat32ProbeAllSaw(u32 block_handle)
     return gen != 0u && AtomicLoadAcquire(&g_probe_all_seen_gen[block_handle]) == gen;
 }
 
+void Fat32SelectionSetVerdict(u8 verdict)
+{
+    AtomicStoreRelease(&g_selection_verdict, verdict);
+}
+
+u8 Fat32SelectionVerdict()
+{
+    return AtomicLoadAcquire(&g_selection_verdict);
+}
+
 bool Fat32SelectionHasEsp()
 {
     return AtomicLoadAcquire(&g_selected_esp) != kNoSelection;
@@ -1385,6 +1396,11 @@ bool Fat32ForgetVolume(u32 block_handle)
         // A forgotten claimant may resolve an ambiguity on the next run; a
         // forgotten selected volume revokes the selection there.
         NoteRegistryChangedForSelection();
+        bool any_left = false;
+        for (u32 j = 0; j < kMaxVolumes && !any_left; ++j)
+            any_left = AtomicLoadRelaxed(&g_volume_used[j]);
+        if (!any_left)
+            AtomicStoreRelease(&g_selection_verdict, internal::kFat32NoSelectionVerdict); // registry empty
         return true;
     }
     return false;
@@ -1415,6 +1431,7 @@ bool Fat32ForgetVolume(u32 block_handle)
         AtomicStoreRelease(&g_selection_state, static_cast<u8>(internal::Fat32SelectionState::Unresolved));
         AtomicStoreRelease(&g_selection_pending, true);
         AtomicStoreRelease(&g_selection_full_wanted, false);
+        AtomicStoreRelease(&g_selection_verdict, internal::kFat32NoSelectionVerdict);
         // The empty registry has seen no device: the next late pass probes all.
         for (u32 h = 0; h < drivers::storage::kBlockMaxDevices; ++h)
             AtomicStoreRelease(&g_probe_all_seen_gen[h], 0u);

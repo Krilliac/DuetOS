@@ -146,14 +146,18 @@ using duetos::drivers::video::ConsoleWriteln;
 constinit bool g_redraw_suppressed = false;
 constinit duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
 constinit bool g_shell_self_test_passed = false;
-// Some COM1 byte edited the current line (ShellNoteSerialInput); read and
-// cleared at submit / discard. Atomic: the pump and keyboard tasks differ.
+// Some COM1 byte edited the current line (ShellSerialEditScope); read and
+// cleared at submit / discard. `g_serial_edits` counts COM1 edits in
+// progress. Atomic (seq_cst): the pump and keyboard tasks differ.
 constinit bool g_line_from_serial = false;
+constinit u32 g_serial_edits = 0;
 // The same mark for each console session's parked line (session ids are
 // mux slot indices < kMaxMuxSessions), swapped by ShellSwitchSession so a
 // submit in one session never clears another session's mark. A slot left
 // set by a closed session only over-marks its next line (fails safe).
 constinit bool g_session_line_from_serial[duetos::drivers::video::kMaxMuxSessions] = {};
+// History origin bits (g_history_serial) parked per session the same way.
+constinit u8 g_session_history_serial[duetos::drivers::video::kMaxMuxSessions] = {};
 
 static_assert(duetos::drivers::video::kMuxLineEditCap == kInputMax, "console_mux line cap must match shell kInputMax");
 static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
@@ -279,33 +283,54 @@ void ShellBackspace()
     // Same reasoning as ShellFeedChar — no re-arm here.
 }
 
-void ShellNoteSerialInput()
+void ShellSerialEditBegin()
 {
-    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_serial_edits, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+}
+
+void ShellSerialEditEnd()
+{
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&g_serial_edits, 1u, __ATOMIC_SEQ_CST);
 }
 
 void ShellSubmit()
 {
-    // Provenance of this line (ShellNoteSerialInput); the next line starts clean.
-    const bool line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_ACQ_REL);
-    g_input[g_len] = '\0';
+    // Take the line out of the shared buffer first, then read its origin. A
+    // COM1 edit visible in the snapshot began (ShellSerialEditBegin) before
+    // it, so the reads below see either its open count or its mark; an edit
+    // that lands after the snapshot belongs to the next line (End marks it).
+    char line[kInputMax];
+    u32 len = (g_len < kInputMax) ? g_len : kInputMax - 1u;
+    for (u32 i = 0; i < len; ++i)
+    {
+        line[i] = g_input[i];
+    }
+    line[len] = '\0';
+    g_len = 0;
+    duetos::crypto::VolatileZero(g_input, kInputMax);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    bool line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+    line_from_serial = line_from_serial || __atomic_load_n(&g_serial_edits, __ATOMIC_SEQ_CST) != 0u;
+
     ConsoleWriteChar('\n');
     // Expand a `!!` / `!N` reference BEFORE recording, so history
     // holds the command that actually ran. Recording the raw "!!"
     // first made HistoryAt(1) the reference itself and Dispatch
     // recursed until the kernel stack overflowed.
-    if (g_input[0] == '!')
+    if (line[0] == '!')
     {
         char recalled[kInputMax];
-        const HistoryRecallResult rr = HistoryRecallInto(g_input, recalled, sizeof(recalled));
+        bool recalled_serial = false;
+        const HistoryRecallResult rr = HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial);
         if (rr != HistoryRecallResult::Expanded)
         {
             ShellSetExit(1);
             ConsoleWriteln(rr == HistoryRecallResult::TooLong ? "SHELL: HISTORY ENTRY TOO LONG"
                                                               : "SHELL: NO SUCH HISTORY ENTRY");
             g_history_cursor = 0;
-            g_len = 0;
-            g_input[0] = '\0';
+            duetos::crypto::VolatileZero(line, sizeof(line));
             Prompt();
             return;
         }
@@ -313,15 +338,16 @@ void ShellSubmit()
         u32 n = 0;
         for (; recalled[n] != '\0'; ++n)
         {
-            g_input[n] = recalled[n];
+            line[n] = recalled[n];
         }
-        g_input[n] = '\0';
-        g_len = n;
+        line[n] = '\0';
+        // An entry COM1 typed runs as Serial again, whoever recalls it.
+        line_from_serial = line_from_serial || recalled_serial;
         duetos::crypto::VolatileZero(recalled, sizeof(recalled));
     }
-    if (!ShellLineHasSecret(g_input, &ShellSecretLookup))
+    if (!ShellLineHasSecret(line, &ShellSecretLookup))
     {
-        HistoryPush(g_input);
+        HistoryPush(line, line_from_serial);
     }
     g_history_cursor = 0;
     // A line COM1 touched runs as Serial input even when a local Enter (an
@@ -336,18 +362,16 @@ void ShellSubmit()
         if (!bound_here)
         {
             ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
-            g_len = 0;
-            duetos::crypto::VolatileZero(g_input, kInputMax);
+            duetos::crypto::VolatileZero(line, sizeof(line));
             Prompt();
             return;
         }
     }
-    Dispatch(g_input);
+    Dispatch(line);
     if (bound_here)
         duetos::core::AuthTaskChannelUnbind(task_id);
-    g_len = 0;
     // Every line, not only secret-carrying ones: 256 bytes, once per Enter.
-    duetos::crypto::VolatileZero(g_input, kInputMax);
+    duetos::crypto::VolatileZero(line, sizeof(line));
     Prompt();
 }
 
@@ -415,7 +439,10 @@ void ShellHistoryPrev()
         return; // already at the oldest entry
     }
     ++g_history_cursor;
-    ReplaceLine(HistoryAt(g_history_cursor));
+    const char* entry = HistoryAt(g_history_cursor);
+    if (HistoryEntryFromSerial(entry))
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
+    ReplaceLine(entry);
 }
 
 void ShellHistoryNext()
@@ -430,7 +457,10 @@ void ShellHistoryNext()
         ReplaceLine(nullptr); // back to empty live line
         return;
     }
-    ReplaceLine(HistoryAt(g_history_cursor));
+    const char* entry = HistoryAt(g_history_cursor);
+    if (HistoryEntryFromSerial(entry))
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST); // recalled COM1 text
+    ReplaceLine(entry);
 }
 
 // ExtendLine / NamePrefixMatch / CompleteCommandName /
@@ -492,9 +522,14 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
     {
         const bool incoming = sid < kMaxMuxSessions && g_session_line_from_serial[sid];
         const bool outgoing = __atomic_exchange_n(&g_line_from_serial, incoming, __ATOMIC_ACQ_REL);
+        // History is slot-aligned with the ring the mux just swapped.
+        const u8 incoming_history = (sid < kMaxMuxSessions) ? g_session_history_serial[sid] : u8{0};
+        const u8 outgoing_history = g_history_serial;
+        g_history_serial = incoming_history;
         if (prev_sid < kMaxMuxSessions)
         {
             g_session_line_from_serial[prev_sid] = outgoing;
+            g_session_history_serial[prev_sid] = outgoing_history;
         }
     }
     return duetos::drivers::video::ConsoleSetActiveSession(sid);

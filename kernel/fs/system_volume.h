@@ -21,11 +21,14 @@
  * Fat32Probe that adopts a new owned volume re-runs the decision too, but
  * there it can only revoke an existing selection, fill in a missing ESP,
  * or defer to the next probe-all pass. Boot runs probe-all once storage is
- * up and again at the end of device bring-up (late-registered devices).
+ * up; from the end of device bring-up the "sysvol-settle" task runs a late
+ * storage pass every 0.5 s until 30 s after the last block registration
+ * (5 min at most; SystemVolumeSettleStart).
  * GAP: no hot-plug notification exists (no block-registration callback;
  * AHCI / NVMe / SD reattach and future USB storage never call Fat32Probe),
- * so a device registered after boot is only considered when something
- * (shell `mount`, the installer) probes it.
+ * so a device registered after the settle window is only considered when
+ * something (shell `mount`, the installer) probes it. GAP: the installer's
+ * GptProbe does not take the storage-pass mutex yet.
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -161,14 +164,61 @@ SystemVolumeSelectResult SystemVolumeSelect(bool full_pass = true);
 /// Lock-free; any context that may read FAT32 registry state.
 bool SystemVolumeUnavailable();
 
-/// Late storage pass (boot, after device bring-up and in the deferred
-/// volume waits): GPT-probe whole disks registered since the last probe-all
-/// pass, FAT32-probe every new non-RAM block device
+/// Late storage pass: GPT-probe whole disks registered since the last
+/// probe-all pass, FAT32-probe every new non-RAM block device
 /// (fat32::Fat32ProbeNewBlockDevices), then one full selection pass, so a
 /// disk that registered after the first probe-all is seen (and contradicts
-/// or completes the selection). Quiet when nothing is new. Kernel only;
-/// task context; not concurrently with another GPT probe (GptProbe uses
-/// static scratch).
+/// or completes the selection). Quiet when nothing is new.
+/// Serialised with SystemVolumeStorageProbeAll by one storage-pass mutex
+/// (GptProbe uses static scratch). Task context; never with FAT32 or GPT
+/// locks held.
 void SystemVolumeLateStoragePass();
+
+/// GptProbeAllBlockDevices + fat32::Fat32ProbeAllBlockDevices under the same
+/// storage-pass mutex: the deferred peexec= / elfexec= volume waits use it
+/// so they never probe concurrently with the settle task. Task context.
+void SystemVolumeStorageProbeAll();
+
+/// RAII hold of the storage-pass mutex for a caller that runs its own GPT /
+/// FAT32 probe-all (the boot thread's first storage probe). Not recursive:
+/// never call the two passes above inside it. Task context (sleeping lock).
+class SystemVolumeStoragePassScope
+{
+  public:
+    SystemVolumeStoragePassScope();
+    ~SystemVolumeStoragePassScope();
+    SystemVolumeStoragePassScope(const SystemVolumeStoragePassScope&) = delete;
+    SystemVolumeStoragePassScope& operator=(const SystemVolumeStoragePassScope&) = delete;
+};
+
+/// Settle window for late storage. The boot settle task ("sysvol-settle")
+/// runs a late storage pass every kSystemVolumeSettlePeriodTicks until
+/// kSystemVolumeSettleQuietTicks after the last change of the non-RAM
+/// block registry (a device registered, removed or replaced), and never
+/// longer than kSystemVolumeSettleMaxTicks after it started. Ticks are
+/// scheduler ticks (sched::kSchedTickNs, 100 Hz).
+inline constexpr u64 kSystemVolumeSettlePeriodTicks = 50;  // 0.5 s
+inline constexpr u64 kSystemVolumeSettleQuietTicks = 3000; // 30 s
+inline constexpr u64 kSystemVolumeSettleMaxTicks = 30000;  // 5 min
+
+/// Pure: the settle window is still open at `now`.
+constexpr bool SystemVolumeSettleOpen(u64 start, u64 last_change, u64 now)
+{
+    return now - start < kSystemVolumeSettleMaxTicks && now - last_change < kSystemVolumeSettleQuietTicks;
+}
+
+/// Kernel: one late storage pass now, then spawn the settle task. Called
+/// once at the end of device bring-up. Task context.
+void SystemVolumeSettleStart();
+
+/// Callback run after a selection is revoked (the selected system volume or
+/// ESP vanished or was contradicted), so a consumer that already read the
+/// system files can re-publish its status as unavailable. Runs in the
+/// selection run's task context (serialised, no FAT32 locks held); it may
+/// sleep but must not probe storage. Registration is lock-free; up to
+/// kSystemVolumeMaxRevokeHooks; false when full or `fn` is null.
+using SystemVolumeRevokeHook = void (*)();
+inline constexpr u32 kSystemVolumeMaxRevokeHooks = 4;
+bool SystemVolumeOnRevoke(SystemVolumeRevokeHook fn);
 
 } // namespace duetos::fs

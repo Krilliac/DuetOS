@@ -48,10 +48,12 @@
 #include "mm/kheap.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -70,6 +72,23 @@ std::atomic<bool> g_read_only[kDisks] = {};
 std::atomic<duetos::u32> g_generation[kDisks] = {};
 std::atomic<bool> g_ram_backed[kDisks] = {};
 std::atomic<int> g_warns{0};
+// Storage-pass serialisation probe: GPT scans in flight at once (the real
+// GptProbe uses static scratch, so more than one is a bug).
+std::atomic<int> g_gpt_in_flight{0};
+std::atomic<int> g_gpt_max_in_flight{0};
+std::atomic<int> g_gpt_calls{0};
+std::atomic<int> g_gpt_full_calls{0};
+void GptScanBody()
+{
+    const int now = ++g_gpt_in_flight;
+    int seen = g_gpt_max_in_flight.load();
+    while (now > seen && !g_gpt_max_in_flight.compare_exchange_weak(seen, now))
+    {
+    }
+    ++g_gpt_calls;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    --g_gpt_in_flight;
+}
 
 } // namespace
 
@@ -103,6 +122,10 @@ bool BlockDeviceIsRamBacked(u32 handle)
 bool BlockDeviceIsAlive(u32 handle)
 {
     return handle < kDisks;
+}
+bool BlockDeviceIsPartition(u32 handle)
+{
+    return handle <= 2u;
 }
 bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out)
 {
@@ -155,6 +178,16 @@ Disk g_gpt[2] = {};
 u32 GptDiskCount()
 {
     return 2u;
+}
+bool GptProbe(u32, u32*)
+{
+    GptScanBody();
+    return false;
+}
+void GptProbeAllBlockDevices()
+{
+    ++g_gpt_full_calls;
+    GptScanBody();
 }
 const Disk* GptDisk(u32 index)
 {
@@ -859,6 +892,108 @@ void TestLateDevices()
     duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
 }
 
+// Last round, items 1-3 + NIT: the settle window, one storage pass at a
+// time, revoke hooks, and the verdict forgotten with the registry.
+std::atomic<int> g_revoke_calls{0};
+void CountingRevokeHook()
+{
+    ++g_revoke_calls;
+}
+void NoopRevokeHook() {}
+
+void TestSettleSerialiseRevoke()
+{
+    using duetos::fs::kSystemVolumeSettleMaxTicks;
+    using duetos::fs::kSystemVolumeSettleQuietTicks;
+    using duetos::fs::SystemVolumeSettleOpen;
+    // Open until 30 s after the last change, never past 5 min.
+    EXPECT_TRUE(SystemVolumeSettleOpen(100, 100, 100));
+    EXPECT_TRUE(SystemVolumeSettleOpen(100, 100, 100 + kSystemVolumeSettleQuietTicks - 1));
+    EXPECT_FALSE(SystemVolumeSettleOpen(100, 100, 100 + kSystemVolumeSettleQuietTicks));
+    EXPECT_TRUE(SystemVolumeSettleOpen(100, 5000, 5000 + kSystemVolumeSettleQuietTicks - 1));
+    EXPECT_FALSE(SystemVolumeSettleOpen(0, kSystemVolumeSettleMaxTicks - 1, kSystemVolumeSettleMaxTicks));
+
+    // Late passes (settle task) and full passes (deferred volume waits)
+    // from different tasks never scan GPT at the same time.
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
+    Reset();
+    Fat32ProbeAllBlockDevices();
+    g_gpt_in_flight.store(0);
+    g_gpt_max_in_flight.store(0);
+    g_gpt_calls.store(0);
+    g_gpt_full_calls.store(0);
+    std::thread late(
+        []
+        {
+            for (int i = 0; i < 40; ++i)
+            {
+                g_generation[3].fetch_add(1u); // handle 3 "re-registered": scanned again
+                duetos::fs::SystemVolumeLateStoragePass();
+            }
+        });
+    std::thread full(
+        []
+        {
+            for (int i = 0; i < 20; ++i)
+                duetos::fs::SystemVolumeStorageProbeAll();
+        });
+    late.join();
+    full.join();
+    // A full pass may mark handle 3 seen right after a bump, so not every
+    // late iteration scans; the late iterations after the full thread ends
+    // always do.
+    EXPECT_EQ(g_gpt_full_calls.load(), 20);
+    EXPECT_TRUE(g_gpt_calls.load() > g_gpt_full_calls.load());
+    EXPECT_EQ(g_gpt_max_in_flight.load(), 1);
+    // A late pass with nothing new scans nothing.
+    g_gpt_calls.store(0);
+    duetos::fs::SystemVolumeLateStoragePass();
+    EXPECT_EQ(g_gpt_calls.load(), 0);
+
+    // Revoke hooks run once per revoke, not on an undecided (never
+    // selected) registry; registration is bounded.
+    EXPECT_FALSE(duetos::fs::SystemVolumeOnRevoke(nullptr));
+    EXPECT_TRUE(duetos::fs::SystemVolumeOnRevoke(&CountingRevokeHook));
+    g_revoke_calls.store(0);
+    Reset();
+    Format(0);
+    Format(2);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    ForgeOwnRecord(Probe(2));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices(); // both present: undecided
+    EXPECT_EQ(g_revoke_calls.load(), 0);
+    (void)Fat32Shutdown();
+    std::vector<u8> stick;
+    stick.swap(g_disk[2]);
+    Fat32ProbeAllBlockDevices(); // recorded install selected
+    stick.swap(g_disk[2]);
+    (void)Probe(2); // contradicts it
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_EQ(g_revoke_calls.load(), 1);
+    Fat32ProbeAllBlockDevices(); // stays revoked, no second call
+    EXPECT_EQ(g_revoke_calls.load(), 1);
+    u32 extra = 0;
+    while (duetos::fs::SystemVolumeOnRevoke(&NoopRevokeHook))
+        ++extra;
+    EXPECT_EQ(extra, duetos::fs::kSystemVolumeMaxRevokeHooks - 1u);
+
+    // The verdict is forgotten when the registry empties: an undecided
+    // registry reads unavailable, an empty one does not.
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+    (void)Fat32Shutdown();
+    EXPECT_FALSE(duetos::fs::SystemVolumeUnavailable());
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(duetos::fs::SystemVolumeUnavailable());
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    EXPECT_TRUE(Fat32ForgetVolume(2u));
+    EXPECT_FALSE(duetos::fs::SystemVolumeUnavailable());
+
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
+}
+
 // Round B item 2: consumers must tell "no DuetOS volume" (no baseline) from
 // "DuetOS volumes, none trustworthy" (unavailable, possible tampering).
 void TestUnavailable()
@@ -982,6 +1117,7 @@ int main()
     TestRecordedStickBesideLegacyInstall();
     TestLateDevices();
     TestUnavailable();
+    TestSettleSerialiseRevoke();
     TestGenerationAndRamDisk();
     TestTrailingDotSpaceReserved();
     (void)Fat32Shutdown();

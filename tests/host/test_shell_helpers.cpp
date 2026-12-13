@@ -96,12 +96,48 @@ void TestShellState()
     Check(ShellLastExit() == 0, "ShellSetExit-0");
 }
 
+// w2r: each history entry remembers whether COM1 typed it, so a recall
+// (arrows, `!!`, `!N`) runs as Serial input again.
+void TestHistoryOrigin()
+{
+    HistoryPush("whoami", /*from_serial=*/true);
+    HistoryPush("uptime");
+    Check(HistoryEntryFromSerial(HistoryAt(2)), "history-origin-serial-kept");
+    Check(!HistoryEntryFromSerial(HistoryAt(1)), "history-origin-local");
+    Check(!HistoryEntryFromSerial("whoami"), "history-origin-foreign-pointer");
+    char out[64];
+    bool serial = true;
+    Check(HistoryRecallInto("!!", out, sizeof(out), &serial) == HistoryRecallResult::Expanded && !serial,
+          "history-recall-local");
+    const u32 whoami_index = g_history_count - 1u; // display index, oldest first
+    char ref[8] = {'!', static_cast<char>('0' + whoami_index), '\0'};
+    Check(HistoryRecallInto(ref, out, sizeof(out), &serial) == HistoryRecallResult::Expanded && StrEq(out, "whoami") &&
+              serial,
+          "history-recall-serial");
+    Check(HistoryRecallInto("!99", out, sizeof(out), &serial) == HistoryRecallResult::NoSuchEntry && !serial,
+          "history-recall-miss-clears");
+    // A duplicate of the newest entry keeps the lower trust of the two.
+    HistoryPush("uptime", /*from_serial=*/true);
+    Check(HistoryEntryFromSerial(HistoryAt(1)), "history-origin-duplicate-serial");
+    // A slot reused by a local line drops the old serial mark.
+    for (u32 i = 0; i < kHistoryCap; ++i)
+    {
+        char cmd[8] = {'c', 'm', 'd', static_cast<char>('0' + i), '\0'};
+        HistoryPush(cmd);
+    }
+    bool any_serial = false;
+    for (u32 n = 1; n <= g_history_count; ++n)
+        any_serial = any_serial || HistoryEntryFromSerial(HistoryAt(n));
+    Check(!any_serial, "history-origin-slot-reuse");
+}
+
 } // namespace
 
 int main()
 {
     TestPathAndParseHelpers();
     TestShellState();
+    TestHistoryOrigin();
     if (g_failures != 0)
     {
         std::fprintf(stderr, "[test_shell_helpers] FAILED (%d failure(s))\n", g_failures);

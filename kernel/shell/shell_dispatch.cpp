@@ -50,6 +50,7 @@
 #include "diag/cleanroom_trace.h"
 #include "diag/crprobe.h"
 #include "power/reboot.h"
+#include "security/auth.h"
 #include "security/exploit_regression.h"
 #include "shell/shell_internal.h"
 #include "shell/shell_pipe.h"
@@ -1558,7 +1559,8 @@ void Dispatch(char* line)
             return;
         }
         char recalled[kInputMax];
-        const HistoryRecallResult rr = HistoryRecallInto(line, recalled, sizeof(recalled));
+        bool recalled_serial = false;
+        const HistoryRecallResult rr = HistoryRecallInto(line, recalled, sizeof(recalled), &recalled_serial);
         if (rr != HistoryRecallResult::Expanded)
         {
             ShellSetExit(1);
@@ -1566,10 +1568,29 @@ void Dispatch(char* line)
                                                               : "SHELL: NO SUCH HISTORY ENTRY");
             return;
         }
+        // An entry COM1 typed runs as Serial again when recalled from a line
+        // that would otherwise count as Local (security/auth.h AuthChannel);
+        // a Serial / Remote binding already in place stays.
+        const u64 task_id = duetos::sched::CurrentTaskId();
+        bool bound_here = false;
+        if (recalled_serial && duetos::core::AuthTaskChannelOr(task_id, duetos::core::AuthChannel::Local) ==
+                                   duetos::core::AuthChannel::Local)
+        {
+            bound_here = duetos::core::AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Serial);
+            if (!bound_here)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
+                duetos::crypto::VolatileZero(recalled, sizeof(recalled));
+                return;
+            }
+        }
         ShellWriteMaskedLine(recalled);
         ++depth.history;
         Dispatch(recalled);
         --depth.history;
+        if (bound_here)
+            duetos::core::AuthTaskChannelUnbind(task_id);
         duetos::crypto::VolatileZero(recalled, sizeof(recalled));
         return;
     }

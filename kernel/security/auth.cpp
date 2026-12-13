@@ -1373,6 +1373,12 @@ bool AuthTaskChannelBind(u64 task_id, AuthChannel channel)
     // Only the current task binds itself: the reaper ledger is per task.
     if (task_id != duetos::sched::CurrentTaskId())
         return false;
+    // Claim and ledger registration are one step: no cancellation can
+    // finalise between them (sched.h; kernel-only tasks are never cancelled
+    // outside their own explicit boundaries, and this makes the same hold
+    // for a process-backed caller), so a claimed slot is always on the
+    // ledger or rolled back.
+    duetos::sched::ScopedTaskCancellationDeferral no_cancel;
 #endif
     TaskChannel* claimed = nullptr;
     {
@@ -1413,6 +1419,11 @@ bool AuthTaskChannelBind(u64 task_id, AuthChannel channel)
 
 void AuthTaskChannelUnbind(u64 task_id)
 {
+#if !defined(DUETOS_HOST_TEST)
+    // Untrack and free are one step (see AuthTaskChannelBind): a slot is
+    // never left off the ledger yet still claimed.
+    duetos::sched::ScopedTaskCancellationDeferral no_cancel;
+#endif
     TaskChannel* bound = nullptr;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);

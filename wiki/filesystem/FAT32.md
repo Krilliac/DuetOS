@@ -83,16 +83,23 @@ end of a probe-all pass, which sees every registered block device. A single
 but there it can only revoke a selection, fill in a missing ESP, or defer
 to the next probe-all pass. So a self-consistent stick that probes alone is
 never selected before the real install's volumes are seen. Boot runs a
-probe-all once storage is up, then a late storage pass
+probe-all once storage is up. At the end of device bring-up
+`SystemVolumeSettleStart` runs a late storage pass
 (`SystemVolumeLateStoragePass`: a GPT probe of whole disks and a
 `Fat32ProbeNewBlockDevices` probe of devices registered or replaced since
-the last probe-all, RAM disks excluded, then one full selection pass) at the
-end of device bring-up and on every iteration of the deferred
-`peexec=` / `elfexec=` volume waits. GAP: there is no hot-plug
-notification (no block-registration callback, and the AHCI / NVMe / SD
-reattach paths never call `Fat32Probe`), so a device registered after boot
-counts only when something probes it (shell `mount`, the installer). The
-state machine (`Fat32SelectionState`) works like this:
+the last probe-all, RAM disks excluded, then one full selection pass) and
+starts the `sysvol-settle` task, which repeats it every 0.5 s until 30 s
+after the last non-RAM block registration, and for 5 minutes at most.
+Every GPT / FAT32 probe-all at boot holds one storage-pass mutex, because
+`GptProbe` scans with static scratch. That covers the first probe, the
+settle task and the deferred `peexec=` / `elfexec=` volume waits
+(`SystemVolumeStorageProbeAll`). GAP: the installer's own `GptProbe`
+(`fs/installer.cpp`) does not take that mutex yet. GAP: there is no
+hot-plug notification (no block-registration callback, and the AHCI / NVMe
+/ SD reattach paths never call `Fat32Probe`), so a device registered after
+the settle window counts only when something probes it (shell `mount`,
+the installer). The state machine (`Fat32SelectionState`) works like
+this:
 
 - **Unresolved:** the decision is made again on the next adoption.
 - **Selected:** chosen from the install records.
@@ -137,6 +144,13 @@ A selection never moves to another volume.
   `SYSVOL.DAT` to another such stick forges it, and selection then turns
   ambiguous and picks nothing.
 - **RAM disks** (self-test scratch disks) are never candidates.
+
+A revoke runs the hooks registered with `SystemVolumeOnRevoke`. The TPM
+sealed baseline re-publishes boot integrity as CHANGED, with a
+`baseline=UNAVAILABLE system-volume=revoked possible-tampering` line. Guard
+withdraws the GUARD.DAT exceptions that volume supplied. Two recorded
+installs attached at once read as "several DuetOS installs present; system
+volume undecided": a configuration problem, still fail closed.
 
 `SystemVolumeUnavailable()` tells consumers of the system files apart from
 "no DuetOS volume": it is true when the latest decision was Ambiguous or

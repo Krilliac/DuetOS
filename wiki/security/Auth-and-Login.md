@@ -252,16 +252,26 @@ login:
   submits, and drsh binds its session task as Remote
   (`AuthTaskChannelBind`). A feeder that cannot bind refuses the line.
 - The keyboard and COM1 share one line buffer. Every COM1 edit (character,
-  backspace, tab, history recall) marks the line (`ShellNoteSerialInput`),
-  and `ShellSubmit` runs a marked line bound as Serial even when a local
-  Enter submits it: a mixed line takes the lower trust. The mark is parked
-  with its console session on a session switch and cleared when the line
-  is submitted or discarded (Ctrl+C).
+  backspace, tab, history recall) is bracketed by `ShellSerialEditScope`.
+  The line is marked before the edit and again after it, and the edit is
+  counted while it runs. `ShellSubmit` snapshots and resets the buffer
+  before it reads the origin, so the mark cannot be missed. It runs a
+  marked line bound as Serial even when a local Enter submits it: a mixed
+  line takes the lower trust. The mark is parked with its console session
+  on a session switch and cleared when the line is submitted or discarded
+  (Ctrl+C).
+- History entries keep their origin (`g_history_serial`, one bit per
+  slot, parked per session). Recalling a COM1-typed entry with the arrows,
+  `!!` or `!N` runs it as Serial again. That holds in `ShellSubmit` and for
+  a recall nested in `Dispatch`.
 - An unbound, unmarked line (keyboard, desktop) is Local. The shell reads
   only the binding (`tools/test/test-auth-channel-binding-contract.py`).
 - A binding sits on the bound task's abandonable-ownership ledger
   (`sched.h` `AbandonableOwnershipNode`), so a task killed mid-line has
   its slot of the 16 released by the reaper. Only a task can bind itself.
+  Claim plus ledger registration, and untrack plus free, each run under a
+  `ScopedTaskCancellationDeferral`, so a slot is never claimed while off
+  the ledger.
 
 `AuthChangePassword` enforces its own rules for every caller: the new
 password must differ from the old one, and a wrong old password counts

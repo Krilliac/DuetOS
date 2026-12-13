@@ -142,12 +142,12 @@ void HandleByte(u8 byte, EscState& esc)
     case EscState::AfterCsi:
         if (byte == 'A')
         {
-            ShellNoteSerialInput();
+            ShellSerialEditScope serial_edit;
             ShellHistoryPrev();
         }
         else if (byte == 'B')
         {
-            ShellNoteSerialInput();
+            ShellSerialEditScope serial_edit;
             ShellHistoryNext();
         }
         // 'C' (right) and 'D' (left) — swallowed; v0 shell has
@@ -183,14 +183,14 @@ void HandleByte(u8 byte, EscState& esc)
 
     if (byte == 0x7F || byte == 0x08)
     {
-        ShellNoteSerialInput();
+        ShellSerialEditScope serial_edit;
         ShellBackspace();
         return;
     }
 
     if (byte == 0x09)
     {
-        ShellNoteSerialInput();
+        ShellSerialEditScope serial_edit;
         ShellTabComplete();
         return;
     }
@@ -203,9 +203,10 @@ void HandleByte(u8 byte, EscState& esc)
 
     if (byte >= 0x20 && byte <= 0x7E)
     {
-        // The keyboard shares this line buffer: every COM1 edit marks the
-        // line, so a local Enter still runs it as Serial (shell.h).
-        ShellNoteSerialInput();
+        // The keyboard shares this line buffer: every COM1 edit is
+        // bracketed (marked before and after, counted while open), so a
+        // local Enter still runs the line as Serial (shell.h).
+        ShellSerialEditScope serial_edit;
         ShellFeedChar(static_cast<char>(byte));
         return;
     }
