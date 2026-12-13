@@ -79,6 +79,10 @@ void* PhysToVirt(PhysAddr phys)
 namespace duetos::net
 {
 void NetStackInjectRx(u32, const void*, u64) {}
+bool InterfaceIsBound(u32)
+{
+    return false;
+}
 bool NetStackBindInterface(u32, MacAddress, Ipv4Address, NetTxFn)
 {
     return true;
@@ -100,12 +104,17 @@ TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
     return TaskCreateResult{false, 0};
 }
 void SchedSleepTicks(u64) {}
+// The TX path (reachable only through the bound TxTrampoline, which the
+// harness never calls) serialises on a sleeping mutex.
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
 } // namespace duetos::sched
 
 // --- xhci: serve the fuzz input as the device's control responses -
 namespace duetos::drivers::usb::xhci
 {
-bool XhciControlIn(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u16 /*wIndex*/, void* buf, u16 len)
+bool XhciControlInActual(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u16 /*wIndex*/, void* buf, u16 len,
+                         u16* out_actual)
 {
     auto* out = static_cast<u8*>(buf);
     u32 n = (g_cursor < g_in_len) ? (g_in_len - g_cursor) : 0;
@@ -114,9 +123,15 @@ bool XhciControlIn(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u1
     for (u32 i = 0; i < n; ++i)
         out[i] = g_in[g_cursor + i];
     for (u32 i = n; i < len; ++i)
-        out[i] = 0; // short device reply -> zero-pad (a valid fuzz case)
+        out[i] = 0; // short device reply -> zero-pad, as the real xHCI path does
     g_cursor += n;
+    if (out_actual != nullptr)
+        *out_actual = static_cast<u16>(n); // a short reply reports its real length
     return true;
+}
+bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len)
+{
+    return XhciControlInActual(slot_id, bmRequestType, bRequest, wValue, wIndex, buf, len, nullptr);
 }
 bool XhciControlOut(u8, u8, u8, u16, u16, const void*, u16)
 {

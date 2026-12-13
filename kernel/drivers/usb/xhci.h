@@ -365,9 +365,16 @@ u32 XhciIntervalFromBInterval(u8 speed, u8 bInterval);
 void XhciPauseEventConsumer(bool pause);
 
 /// Control-IN transfer on EP0. bmRequestType MUST have bit 7 set
-/// (device-to-host). On success the low `len` bytes of the device's
-/// scratch buffer are copied into `buf`. Returns false on timeout
-/// or non-Success completion code. `len` must be <= mm::kPageSize.
+/// (device-to-host). On success the bytes the device actually sent
+/// (`*out_actual`, <= `len`) are copied into `buf` and the rest of
+/// `buf[0..len)` is zero-filled, so a short reply never exposes stale
+/// bytes. `out_actual` may be null. Returns false on timeout or a
+/// non-Success completion code. `len` must be <= mm::kPageSize.
+bool XhciControlInActual(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len,
+                         u16* out_actual);
+
+/// XhciControlInActual without the length report, for callers that
+/// validate the reply's own length fields.
 bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex, void* buf, u16 len);
 
 /// Control-OUT transfer on EP0 (host-to-device). bmRequestType MUST

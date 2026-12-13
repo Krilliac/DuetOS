@@ -6510,3 +6510,12 @@ host_kernel_function(
     "bool EnsureTlsArraySlotMapped"
     dlc_ensure_tls_array_slot_mapped
 )
+# w3c-4: xHCI event router (B12 Command Completions reach WaitCmdCompletion from any consumer), side cache evicts oldest (B33), short control-IN copies only received bytes (B32), Disable Slot checks its completion (U24), RNDIS RX walker rejects wrapping msg_len (B17), reused command/transfer TRB slots ignore stale cached completions. Real xhci_{ring,event,xfer,control}.cpp + rndis_rx.h.
+add_host_test(xhci_event_router_w3c4)
+target_compile_definitions(test_xhci_event_router_w3c4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_xhci_event_router_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_control.cpp")
+# w3c-4 (cont.): USB-net drivers - free net-stack slot + bind back-out (B29), timed-out TX keeps its buffer (B30), RNDIS MaxTransferSize advertise/cap (B31), CDC Union comm iface (B47), half-allocated DMA pair freed (B48). Real cdc_ecm.cpp + rndis.cpp.
+add_host_test(usbnet_w3c4)
+target_compile_definitions(test_usbnet_w3c4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_usbnet_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/cdc_ecm.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/rndis.cpp")
+add_test(NAME usbnet_w3c4_rndis_small_max COMMAND test_usbnet_w3c4 rndis-small-max)

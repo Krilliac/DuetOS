@@ -17,12 +17,19 @@
  *   packet inside a `RNDIS_PACKET_MSG` header; the framer/
  *   deframer lives here.
  *
- *   A bulk-poll serialisation gap remains: multiple in-flight
- *   bulk transfers race on the xHCI TRB queue. Until that's
- *   fixed, RX is one-at-a-time.
+ *   RX keeps one bulk-IN transfer in flight; TX keeps at most one
+ *   bulk-OUT transfer in flight, serialised by g_tx_mutex. A TX
+ *   transfer that times out stays owned by the controller (its TRB
+ *   may still run) until its completion is seen, and the TX buffer
+ *   is not rewritten before then.
+ *
+ *   Every length the device reports (control replies, RX records)
+ *   is bounded by what was actually transferred; see rndis_rx.h.
  */
 
 #include "drivers/usb/rndis.h"
+#include "drivers/usb/rndis_rx.h"
+#include "drivers/usb/usb_net.h"
 
 #include "arch/x86_64/serial.h"
 #include "log/klog.h"
@@ -30,6 +37,7 @@
 #include "mm/page.h"
 #include "net/stack.h"
 #include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "drivers/usb/xhci.h"
 
 namespace duetos::drivers::usb
@@ -76,9 +84,16 @@ constexpr u32 kPktFilterDirected = 1u << 0;
 constexpr u32 kPktFilterAllMulticast = 1u << 1;
 constexpr u32 kPktFilterBroadcast = 1u << 2;
 
-// MTU + RX buffer sizing. RNDIS adds a 44-byte header to each
-// Ethernet frame, plus possible alignment padding.
+// MTU + buffer sizing. RNDIS adds a 44-byte header to each
+// Ethernet frame, plus possible alignment padding. The RX size is
+// also what INITIALIZE_MSG advertises as the host's MaxTransferSize,
+// so the device never sends a transfer larger than the posted buffer.
 constexpr u32 kRxBufBytes = 2048;
+constexpr u32 kTxBufBytes = 2048;
+
+// Sentinel for "XhciBulkPoll saw no completion" (it only writes
+// out_bytes when it consumes one).
+constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
 
 // RNDIS packet header (44 bytes, §3.4.4).
 struct alignas(4) RndisPacketHeader
@@ -116,11 +131,17 @@ struct RndisState
     u8* rx_buf_virt;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
+    u64 tx_pending_trb; // timed-out bulk-OUT TRB still owning tx_buf, 0 = none
 
     RndisStats stats;
 };
 
 constinit RndisState g_state = {};
+
+// Serialises TX: one bulk-OUT transfer and one writer of tx_buf at a
+// time. Held across XhciBulkPoll (which sleeps), so a sleeping mutex.
+constinit ::duetos::sched::Mutex g_tx_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 // Little-endian u32 read/write helpers — RNDIS messages are LE on
 // the wire. The kernel runs on x86_64 (LE) so a direct memcpy
@@ -150,14 +171,25 @@ bool RndisSendCommand(const u8* msg, u16 len)
     return true;
 }
 
-bool RndisFetchResponse(u8* buf, u16 len)
+// GET_ENCAPSULATED_RESPONSE. Succeeds only when the device sent at
+// least `min_len` bytes and the reply's own MessageLength fits inside
+// what was actually received; bytes past `*out_got` are zero.
+bool RndisFetchResponse(u8* buf, u16 len, u16 min_len, u16* out_got)
 {
-    if (!xhci::XhciControlIn(g_state.slot_id, kReqTypeClassIfaceIn, kRndisGetEncap,
-                             /*wValue=*/0, /*wIndex=*/g_state.ctrl_iface, buf, len))
+    u16 got = 0;
+    if (!xhci::XhciControlInActual(g_state.slot_id, kReqTypeClassIfaceIn, kRndisGetEncap,
+                                   /*wValue=*/0, /*wIndex=*/g_state.ctrl_iface, buf, len, &got))
     {
         ++g_state.stats.control_failures;
         return false;
     }
+    if (got < min_len || got < 8 || LeU32(buf + 4) > got || LeU32(buf + 4) < min_len)
+    {
+        ++g_state.stats.control_failures;
+        return false;
+    }
+    if (out_got != nullptr)
+        *out_got = got;
     return true;
 }
 
@@ -170,12 +202,12 @@ bool RndisInitialize()
     StoreLeU32(msg + 8, ++g_state.next_request_id); // RequestID
     StoreLeU32(msg + 12, 1);                        // MajorVersion
     StoreLeU32(msg + 16, 0);                        // MinorVersion
-    StoreLeU32(msg + 20, 0x4000);                   // MaxTransferSize host can RX
+    StoreLeU32(msg + 20, kRxBufBytes);              // MaxTransferSize host can RX
     if (!RndisSendCommand(msg, sizeof(msg)))
         return false;
 
     u8 reply[52];
-    if (!RndisFetchResponse(reply, sizeof(reply)))
+    if (!RndisFetchResponse(reply, sizeof(reply), /*min_len=*/44, nullptr))
         return false;
     if (LeU32(reply + 0) != kRndisMsgInitCmplt)
         return false;
@@ -211,7 +243,7 @@ bool RndisSetU32Oid(u32 oid, u32 value)
         return false;
 
     u8 reply[16];
-    if (!RndisFetchResponse(reply, sizeof(reply)))
+    if (!RndisFetchResponse(reply, sizeof(reply), /*min_len=*/16, nullptr))
         return false;
     if (LeU32(reply + 0) != kRndisMsgSetCmplt)
         return false;
@@ -234,7 +266,8 @@ bool RndisQueryMac(u8 mac_out[6])
         return false;
 
     u8 reply[64];
-    if (!RndisFetchResponse(reply, sizeof(reply)))
+    u16 got = 0;
+    if (!RndisFetchResponse(reply, sizeof(reply), /*min_len=*/24, &got))
         return false;
     if (LeU32(reply + 0) != kRndisMsgQueryCmplt)
         return false;
@@ -248,12 +281,11 @@ bool RndisQueryMac(u8 mac_out[6])
     // get an absolute offset into the reply buffer.
     //
     // Overflow-safe bound: a malicious peer that returns info_off
-    // close to UINT32_MAX would make `8 + info_off` wrap u32 small,
-    // pass the `abs + 6 > sizeof(reply)` check, and steer the MAC
-    // read to arbitrary attacker-influenced bytes from the front of
-    // `reply`. Compare-the-difference against the static buffer cap
-    // (subtract is constant-folded; cannot wrap).
-    if (info_off > sizeof(reply) - 14)
+    // close to UINT32_MAX would make `8 + info_off` wrap u32 small.
+    // Compare the difference against the bytes actually received
+    // (got >= 24 here, so `got - 14` cannot underflow) — the MAC must
+    // come from this reply, not from the zero fill behind it.
+    if (info_off > u32(got) - 14u)
         return false;
     const u32 abs = 8 + info_off;
     for (u32 i = 0; i < 6; ++i)
@@ -314,7 +346,7 @@ bool RndisParseConfig(const u8* buf, u32 total, RndisState& s)
                 const u8 attr = buf[off + 3];
                 if ((attr & 0x03) == 0x02 /* bulk */)
                 {
-                    const u16 mps = u16(buf[off + 4]) | (u16(buf[off + 5]) << 8);
+                    const u16 mps = u16(u32(buf[off + 4]) | (u32(buf[off + 5]) << 8));
                     if ((ep_addr & 0x80) != 0)
                     {
                         s.bulk_in_ep = ep_addr;
@@ -343,13 +375,40 @@ bool RndisParseConfig(const u8* buf, u32 total, RndisState& s)
     return false;
 }
 
-bool RndisSendImpl(const u8* data, u32 len)
+// Largest RNDIS_PACKET_MSG (header + frame) one bulk-OUT transfer may
+// carry: the TX buffer, further capped by the device's
+// INITIALIZE_CMPLT MaxTransferSize when it reported one.
+u32 TxLimitBytes()
 {
-    if (!g_state.online || data == nullptr || len == 0)
+    const u32 dev_max = g_state.device_max_xfer;
+    return (dev_max != 0 && dev_max < kTxBufBytes) ? dev_max : kTxBufBytes;
+}
+
+// Caller holds g_tx_mutex.
+bool RndisSendLocked(const u8* data, u32 len)
+{
+    // A device MaxTransferSize too small for the header alone admits
+    // no frame at all (and must not underflow the bound below).
+    const u32 limit = TxLimitBytes();
+    if (!g_state.online || data == nullptr || len == 0 || limit <= sizeof(RndisPacketHeader) ||
+        len > limit - sizeof(RndisPacketHeader))
         return false;
+    // A previous transfer that timed out may still be queued: the
+    // controller can read tx_buf until its completion arrives. Reap it
+    // without waiting; while it is outstanding the frame is dropped.
+    if (g_state.tx_pending_trb != 0)
+    {
+        u32 reaped = kPollNoCompletion;
+        (void)xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_out_ep, g_state.tx_pending_trb, &reaped,
+                                 /*timeout_us=*/0);
+        if (reaped == kPollNoCompletion)
+        {
+            ++g_state.stats.tx_failures;
+            return false;
+        }
+        g_state.tx_pending_trb = 0;
+    }
     const u32 total = sizeof(RndisPacketHeader) + len;
-    if (total > kRxBufBytes)
-        return false;
     auto* hdr = reinterpret_cast<RndisPacketHeader*>(g_state.tx_buf_virt);
     hdr->message_type = kRndisMsgPacket;
     hdr->message_length = total;
@@ -371,9 +430,21 @@ bool RndisSendImpl(const u8* data, u32 len)
         ++g_state.stats.tx_failures;
         return false;
     }
-    u32 sent = 0;
+    u32 sent = kPollNoCompletion;
     if (!xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_out_ep, trb_phys, &sent, /*timeout_us=*/50000))
     {
+        if (sent == kPollNoCompletion)
+        {
+            // Still queued; tx_buf stays the controller's until the
+            // completion is reaped above, and every frame until then is
+            // dropped.
+            // GAP: no Stop Endpoint / Set TR Dequeue reclaim of a bulk-OUT
+            // TRB that never completes (or whose completion was evicted
+            // from the shared side cache) — TX stays down until the
+            // device is re-probed; revisit with xHCI endpoint recovery.
+            g_state.tx_pending_trb = trb_phys;
+            KLOG_WARN_V("drivers/usb/rndis", "bulk-OUT timed out — TX paused until it completes, trb", trb_phys);
+        }
         ++g_state.stats.tx_failures;
         return false;
     }
@@ -382,17 +453,24 @@ bool RndisSendImpl(const u8* data, u32 len)
     return true;
 }
 
+bool RndisSendImpl(const u8* data, u32 len)
+{
+    ::duetos::sched::MutexLock(&g_tx_mutex);
+    const bool ok = RndisSendLocked(data, len);
+    ::duetos::sched::MutexUnlock(&g_tx_mutex);
+    return ok;
+}
+
 bool TxTrampoline(u32 iface_index, const void* frame, u64 len)
 {
     (void)iface_index;
-    if (len == 0 || len > kRxBufBytes - sizeof(RndisPacketHeader))
+    if (len == 0 || len > kTxBufBytes - sizeof(RndisPacketHeader))
         return false;
     return RndisSendImpl(static_cast<const u8*>(frame), static_cast<u32>(len));
 }
 
 void RxPollEntry(void*)
 {
-    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
     u64 pending_trb = 0;
     for (;;)
     {
@@ -412,64 +490,27 @@ void RxPollEntry(void*)
             }
         }
         u32 got = kPollNoCompletion;
-        // Short timeout per poll cycle so the bulk-poll lock is
-        // released often — TX from the network stack uses the
-        // same lock and would starve under a long RX hold.
-        // Keep the same pending_trb across timeouts so the ring
-        // does not wrap or race DMA against rx_buf_virt parsing.
+        // Short timeout per poll cycle so an offline transition is
+        // noticed promptly. Keep the same pending_trb across timeouts
+        // so the ring does not wrap or race DMA against rx_buf_virt
+        // parsing.
         if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, pending_trb, &got, /*timeout_us=*/5000))
         {
             pending_trb = 0;
             if (got > kRxBufBytes)
                 got = kRxBufBytes;
             // Each transfer can carry one or more RNDIS_PACKET_MSG
-            // records back to back. Walk them by `msg_len`,
-            // delivering each one's data span to the net stack and
-            // stopping at the first malformed record so a runt
-            // tail byte can't desync the loop.
-            u32 cursor = 0;
-            while (cursor + sizeof(RndisPacketHeader) <= got)
-            {
-                const u8* hdr = g_state.rx_buf_virt + cursor;
-                const u32 msg_type = LeU32(hdr + 0);
-                if (msg_type != kRndisMsgPacket)
-                {
-                    // Probably a control-plane indication
-                    // (RNDIS_INDICATE_STATUS_MSG) — ignore in v0
-                    // and stop walking the buffer.
-                    ++g_state.stats.rx_dropped;
-                    break;
-                }
-                const u32 msg_len = LeU32(hdr + 4);
-                const u32 data_off = LeU32(hdr + 8);
-                const u32 data_len = LeU32(hdr + 12);
-                if (msg_len < sizeof(RndisPacketHeader) || cursor + msg_len > got)
-                {
-                    ++g_state.stats.rx_dropped;
-                    break;
-                }
-                // data_off is measured from offset 8 (the DataOffset field);
-                // the [abs, abs+data_len) data span must lie fully inside this
-                // record. A malicious device can set data_off near UINT32_MAX so
-                // `8 + data_off` wraps to a small abs, or data_len near UINT32_MAX
-                // so `abs + data_len` wraps below msg_len — either makes the naive
-                // `abs + data_len <= msg_len` containment check pass and steers a
-                // multi-gigabyte NetStackInjectRx read off the end of rx_buf.
-                // Bound both with subtraction against msg_len (msg_len >= 44 here,
-                // so the subtracts cannot underflow) — neither side can wrap.
-                if (data_off <= msg_len - 8 && data_len >= 14 && data_len <= msg_len - 8 - data_off)
-                {
-                    const u32 abs = 8 + data_off;
-                    ++g_state.stats.rx_packets;
-                    g_state.stats.rx_bytes += data_len;
-                    duetos::net::NetStackInjectRx(g_state.iface_index, hdr + abs, data_len);
-                }
-                else
-                {
-                    ++g_state.stats.rx_dropped;
-                }
-                cursor += msg_len;
-            }
+            // records back to back; rndis_rx.h bounds every device-
+            // supplied length against the bytes actually received.
+            const RndisRxWalkResult walk =
+                RndisWalkRxRecords(g_state.rx_buf_virt, got,
+                                   [](const u8* frame, u32 frame_len)
+                                   {
+                                       ++g_state.stats.rx_packets;
+                                       g_state.stats.rx_bytes += frame_len;
+                                       duetos::net::NetStackInjectRx(g_state.iface_index, frame, frame_len);
+                                   });
+            g_state.stats.rx_dropped += walk.dropped;
         }
         else if (got != kPollNoCompletion)
         {
@@ -484,6 +525,18 @@ void RxPollEntry(void*)
     }
 }
 
+void ReleaseDmaBuffers()
+{
+    if (g_state.rx_buf_phys != mm::kNullFrame)
+        mm::FreeFrame(g_state.rx_buf_phys);
+    if (g_state.tx_buf_phys != mm::kNullFrame)
+        mm::FreeFrame(g_state.tx_buf_phys);
+    g_state.rx_buf_phys = mm::kNullFrame;
+    g_state.tx_buf_phys = mm::kNullFrame;
+    g_state.rx_buf_virt = nullptr;
+    g_state.tx_buf_virt = nullptr;
+}
+
 bool BringUp(u8 slot_id)
 {
     KLOG_TRACE_SCOPE("drivers/usb/rndis", "BringUp");
@@ -495,7 +548,7 @@ bool BringUp(u8 slot_id)
     if (!xhci::XhciControlIn(slot_id, kReqTypeStandardIn, kUsbReqGetDescriptor, u16(u16(kDescTypeConfig) << 8) | 0,
                              /*wIndex=*/0, hdr, sizeof(hdr)))
         return false;
-    const u16 total = u16(hdr[2]) | (u16(hdr[3]) << 8);
+    const u16 total = u16(u32(hdr[2]) | (u32(hdr[3]) << 8));
     if (total > 1024)
         return false;
     auto cfg_phys_r = mm::AllocateFrame();
@@ -554,15 +607,32 @@ bool BringUp(u8 slot_id)
         return false;
     }
 
-    // DMA buffers.
+    // DMA buffers. Nothing has been submitted on them yet, so a partial
+    // allocation can be returned outright.
     g_state.rx_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
     g_state.tx_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
     if (g_state.rx_buf_phys == mm::kNullFrame || g_state.tx_buf_phys == mm::kNullFrame)
+    {
+        KLOG_ERROR("drivers/usb/rndis", "DMA buffer allocation failed (rx or tx frame)");
+        ReleaseDmaBuffers();
         return false;
+    }
     g_state.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.rx_buf_phys));
     g_state.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.tx_buf_phys));
+    g_state.tx_pending_trb = 0;
 
-    g_state.iface_index = 1; // iface 0 is e1000
+    duetos::net::MacAddress mac{};
+    for (u32 i = 0; i < 6; ++i)
+        mac.octets[i] = g_state.mac[i];
+    // Bind before going online: TxTrampoline refuses frames until
+    // `online`, and a failed bind leaves nothing to unwind but the
+    // (never submitted) DMA buffers.
+    if (!UsbNetBindFreeInterface(mac, TxTrampoline, &g_state.iface_index))
+    {
+        KLOG_ERROR("drivers/usb/rndis", "no free network-stack interface slot");
+        ReleaseDmaBuffers();
+        return false;
+    }
     g_state.online = true;
     g_state.stats.online = true;
     g_state.stats.slot_id = slot_id;
@@ -584,13 +654,10 @@ bool BringUp(u8 slot_id)
     arch::SerialWriteHex(g_state.bulk_in_ep);
     arch::SerialWrite(" bulk_out=");
     arch::SerialWriteHex(g_state.bulk_out_ep);
+    arch::SerialWrite(" iface=");
+    arch::SerialWriteHex(g_state.iface_index);
     arch::SerialWrite("\n");
 
-    duetos::net::MacAddress mac{};
-    for (u32 i = 0; i < 6; ++i)
-        mac.octets[i] = g_state.mac[i];
-    duetos::net::Ipv4Address ip{{0, 0, 0, 0}};
-    duetos::net::NetStackBindInterface(g_state.iface_index, mac, ip, TxTrampoline);
     duetos::sched::SchedCreate(RxPollEntry, nullptr, "rndis-rx");
     duetos::net::DhcpStart(g_state.iface_index);
     return true;
@@ -603,9 +670,9 @@ bool RndisProbe()
     KLOG_TRACE_SCOPE("drivers/usb/rndis", "Probe");
     if (g_state.online)
         return true;
-    xhci::XhciPauseEventConsumer(true);
-    duetos::sched::SchedSleepTicks(1);
 
+    // The xHCI event-ring consumer routes completions by TRB, so the
+    // control / bulk transfers below need no pause of the poll task.
     u8 slots[8];
     const u32 n = xhci::XhciEnumerateDevices(slots, 8);
     for (u32 i = 0; i < n; ++i)
@@ -613,13 +680,12 @@ bool RndisProbe()
         if (slots[i] == 0)
             continue;
         if (BringUp(slots[i]))
-            return true; // pause stays asserted; see CDC-ECM note
+            return true;
         // Reset for next attempt.
         g_state.online = false;
         g_state.slot_id = 0;
         g_state.stats.online = false;
     }
-    xhci::XhciPauseEventConsumer(false);
     return false;
 }
 

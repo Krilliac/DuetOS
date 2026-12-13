@@ -16574,3 +16574,16 @@ NtFreeVirtualMemory (SYS_VM_FREE) and NtProtectVirtualMemory (SYS_VM_PROTECT) on
 
 ### Runtime DLL static TLS: publish, then all-or-nothing (2026-12-13, lane w3a-h10)
 PeSetupRuntimeDllTls publishes the slot right after the main-thread block commits. Every later failure (caller-thread block, any live-thread backfill) runs PeRollbackRuntimeDllTls and fails the load. Ruled out: a best-effort backfill that skips a thread it cannot map, because that thread later faults on its TLS slot. Also ruled out as the fix for the creating-thread race: holding dll_load_lock in DoThreadCreate across SchedCreateUserPrepared, because CreateUserTask takes vm_transaction_lock, which the runtime-load path holds outside dll_load_lock (ABBA).
+
+### xHCI event ring: every consumer parks foreign events under evt_lock; submitters purge reused TRB addresses; the event task runs on every controller (2026-12-13, lane w3c-4)
+Interrupter 0's ring is drained concurrently by the per-controller event task (`HidPollEntry`) and by any thread in `WaitEvent`. All of them pop through `EventRingPopRouted` (`kernel/drivers/usb/xhci_event.cpp`). Under `evt_lock` it either hands the event to the caller's claim or stashes Transfer **and Command Completion** events in the shared side cache before the lock drops. So an event earlier in ring order is always parked before any consumer can see a later one. `DoControlInActual` relies on this to read the Data Stage's short-packet residual after the Status Stage. The side cache evicts its oldest entry when full.
+
+Ring slots are reused after a wrap, so every submitter drops any cached completion for the TRB address it is about to hand the controller before ringing the doorbell: `SubmitCmd` under `cmd_lock` via `CmdCompletionCacheDiscard`, the EP0 control paths, bulk and interrupt submits, and `HidEnqueueNormalTrb`. Rings complete in order, so a slot's old completion is already cached when the slot comes round again. The event task starts for every initialised controller.
+
+Rejected:
+- Pausing the poll task around class-driver transfers (`XhciPauseEventConsumer`): it was a no-op, and a pause gate cannot cover runtime commands issued from syscall threads.
+- Dropping non-Transfer events in the poll task: runtime Configure Endpoint / Disable Slot lost their completions, and callers freed rings the controller had accepted.
+- Stashing outside `evt_lock`: a waiter could see the Status Stage event while the Data Stage event was still held, unstashed, by another consumer.
+- Keeping unclaimed completions with no purge on reuse: a late completion of a timed-out command satisfied the command that reused its slot 255 commands later.
+- Starting the event task only when HID was bound at boot: USB-Ethernet-only controllers saw bulk completions only while some control transfer happened to drain the ring.
+- Evicting a fixed slot when the cache is full: it could drop the newest live completion.

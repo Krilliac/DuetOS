@@ -63,17 +63,19 @@ bool HidProbe(u8 subclass, u8 prog_if)
 }
 
 // MSC class driver. Byte-level CBW/CSW + SCSI CDB builders +
-// response parsers are live (see msc_scsi.{h,cpp}); the BBB wire
-// protocol can be driven as soon as a bulk-transfer path exists.
-// v0 refuses the attach — a future xHCI slice flips this to true
-// and adds the bulk-in / bulk-out transfer wiring.
+// response parsers are live (see msc_scsi.{h,cpp}) and xHCI exposes
+// bulk transfers (XhciConfigureBulkEndpoint / XhciBulkSubmit /
+// XhciBulkPoll), but no Bulk-Only Transport driver drives them or
+// registers a block device.
 bool MscProbe(u8 subclass, u8 prog_if)
 {
+    // STUB: refuses every mass-storage device — needs a BOT transport
+    // over the xHCI bulk API plus block-layer registration.
     arch::SerialWrite("[usb-msc] probe subclass=");
     arch::SerialWriteHex(subclass);
     arch::SerialWrite(" prog_if=");
     arch::SerialWriteHex(prog_if);
-    arch::SerialWrite(" cbw_csw=ready  (not claimed — bulk transfer pending)\n");
+    arch::SerialWrite(" cbw_csw=ready  (not claimed — no BOT transport driver)\n");
     return false;
 }
 

@@ -3,9 +3,8 @@
  *
  * Sibling TU. Houses everything that orchestrates the boot path:
  *
- *   internal::TryReadEvent      — non-blocking event-ring single-step
  *   internal::XhciBindMsix      — MSI-X probe + IMAN.IE arming
- *   internal::HidPollEntry      — per-controller event-ring drain task
+ *   internal::HidPollEntry      — per-controller event-ring consumer task
  *   internal::InitOne           — per-controller bring-up megafunction
  *   XhciInit                    — public, walks every PCI xHCI controller
  *   XhciShutdown                — public, halts every live controller
@@ -48,25 +47,6 @@ namespace
 inline volatile u8* OpBase(const HostControllerInfo& h, u8 caplen)
 {
     return static_cast<volatile u8*>(h.mmio_virt) + caplen;
-}
-
-
-// Non-blocking single-step of the event ring. If a valid TRB is
-// present under the current consumer cycle, copy it out + advance.
-// Returns false if the ring is empty.
-bool TryReadEvent(Runtime& rt, Trb* out)
-{
-    XhciSpinLockGuard evt_guard(rt.evt_lock);
-    if (rt.evt_ring == nullptr || rt.evt_slots == 0 || rt.evt_idx >= rt.evt_slots)
-        return false;
-    const Trb& e = rt.evt_ring[rt.evt_idx];
-    const bool valid = (e.control & 1u) == (rt.evt_cycle & 1u);
-    if (!valid)
-        return false;
-    if (out != nullptr)
-        *out = e;
-    AdvanceEventRing(rt);
-    return true;
 }
 
 
@@ -193,6 +173,51 @@ void WakeHidPollTask(Runtime& rt)
     }
 }
 
+// EventRingPopRouted claim for the poll task: a Transfer Event whose
+// TRB is the outstanding interrupt-IN TRB of a live HID endpoint on
+// this controller. A composite device has several live interrupt-IN
+// endpoints behind one slot, so the match is per-endpoint — matching
+// on the device alone would deliver a gamepad's report to the keyboard
+// injector. Runs under evt_lock. The endpoint state it reads
+// (ready / outstanding_phys) is written by the poll task and bring-up,
+// and also by XhciPortDetach on the hotplug thread with plain stores
+// that are not ordered against this loop. Detach publishes `gone`
+// (release) before clearing those fields and this loop checks `gone`
+// (acquire) first, so the only window is a claim that reads the
+// pre-detach values; HidRouteCompletion re-checks `gone` and drops the
+// report. The plain-store race itself predates the event router.
+struct HidClaim
+{
+    u32 ctrlr_idx;
+    DeviceState* dev;
+    HidEndpoint* ep;
+};
+
+bool ClaimHidCompletion(const Trb& e, void* raw)
+{
+    if (((e.control >> 10) & 0x3F) != kTrbTypeTransferEvent)
+        return false;
+    auto* claim = static_cast<HidClaim*>(raw);
+    const u64 ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        DeviceState& dev = g_devices[i];
+        if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev) ||
+            dev.ctrlr_idx != claim->ctrlr_idx)
+            continue;
+        for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
+        {
+            HidEndpoint& ep = dev.hid_eps[ei];
+            if (!ep.ready || ep.outstanding_phys == 0 || ep.outstanding_phys != ptr)
+                continue;
+            claim->dev = &dev;
+            claim->ep = &ep;
+            return true;
+        }
+    }
+    return false;
+}
+
 void HidPollEntry(void* raw)
 {
     auto* arg = static_cast<PollTaskArg*>(raw);
@@ -212,39 +237,21 @@ void HidPollEntry(void* raw)
     {
         if (XhciIsControllerGone(rt) || XhciCheckControllerGone(rt, "hid-poll"))
             break;
-        // Drain every event currently available, then sleep.
-        Trb e{};
-        while (TryReadEvent(rt, &e))
+        // Drain every event currently available, then sleep. HID
+        // interrupt-IN completions are claimed and routed here; every
+        // other Transfer Event and every Command Completion is parked
+        // in the side cache for its waiter (a runtime Configure
+        // Endpoint / Disable Slot spinning in WaitCmdCompletion, a bulk
+        // poller, a control transfer).
+        for (;;)
         {
-            const u32 type = (e.control >> 10) & 0x3F;
-            if (type != kTrbTypeTransferEvent)
-                continue;
-            const u64 ptr = (u64(e.param_hi) << 32) | u64(e.param_lo);
-            const u32 completion_code = (e.status >> 24) & 0xFF;
-            const u32 residual = e.status & 0x00FFFFFF;
-            // Find which HID ENDPOINT this TRB belongs to. A composite
-            // device has several live interrupt-IN endpoints behind
-            // one slot, so the match is per-endpoint — matching on the
-            // device alone would deliver a gamepad's report to the
-            // keyboard injector.
-            bool consumed_by_hid = false;
-            for (u32 i = 0; i < kMaxDevicesTotal && !consumed_by_hid; ++i)
-            {
-                DeviceState& dev = g_devices[i];
-                if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev))
-                    continue;
-                for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
-                {
-                    HidEndpoint& ep = dev.hid_eps[ei];
-                    if (!ep.ready || ep.outstanding_phys == 0 || ep.outstanding_phys != ptr)
-                        continue;
-                    consumed_by_hid = true;
-                    HidRouteCompletion(rt, dev, ep, completion_code, residual);
-                    break;
-                }
-            }
-            if (!consumed_by_hid)
-                TrbEventCacheStash(ptr, completion_code, residual, /*trb_len=*/0);
+            Trb e{};
+            HidClaim claim{ctrlr_idx, nullptr, nullptr};
+            const EventRouteResult r = EventRingPopRouted(rt, ClaimHidCompletion, &claim, &e);
+            if (r == EventRouteResult::Empty)
+                break;
+            if (r == EventRouteResult::Claimed)
+                HidRouteCompletion(rt, *claim.dev, *claim.ep, (e.status >> 24) & 0xFF, e.status & 0x00FFFFFF);
         }
         // Recover any HID interrupt-IN Transfer Event (keyboard, mouse, or
         // gamepad) that a concurrent EP0 control transfer (e.g. HID SET_REPORT
@@ -279,8 +286,8 @@ void HidPollEntry(void* raw)
             // wakes are fine — the drain-loop above handles them.
             //
             // Re-check the event ring once under Cli: if an event
-            // arrived between the above `while (TryReadEvent)`
-            // returning false and our Cli, the handler's WakeOne
+            // arrived between the drain loop above finding the
+            // ring empty and our Cli, the handler's WakeOne
             // fired into an unparked task, and we skip the
             // deschedule entirely. If something's there we fall
             // through to the next iteration, Sti-free (the
@@ -927,15 +934,19 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             g_poll_rt[idx_any] = rt;
     }
 
-    // Spawn the per-controller HID polling task if any device
-    // came up. The Runtime struct lives in our stack frame here;
-    // copy it into file-scope storage so the task's entry point
-    // has a stable pointer past this function's return. We also
-    // try to bind MSI-X interrupter 0 here so the task can block
-    // on a wait queue the IRQ handler signals instead of polling
-    // at tick cadence — order matters, the task has to see the
-    // final irq_vector when it first runs.
-    if (out.hid_keyboards_bound + out.hid_mice_bound + out.hid_gamepads_bound > 0)
+    // Spawn the per-controller event-ring consumer for EVERY
+    // initialised controller, not only those with a HID device at
+    // boot: bulk / interrupt waiters (USB Ethernet, Bluetooth) only
+    // read the side cache, so a controller without this task would
+    // see their completions only while some control transfer happened
+    // to drain the ring, and a HID device hot-plugged later would
+    // never be serviced. The Runtime struct lives in our stack frame
+    // here; it was copied into file-scope storage above so the task's
+    // entry point has a stable pointer past this function's return.
+    // We also try to bind MSI-X interrupter 0 here so the task can
+    // block on a wait queue the IRQ handler signals instead of
+    // polling at tick cadence — order matters, the task has to see
+    // the final irq_vector when it first runs.
     {
         const u32 idx = u32(&out - g_controllers);
         if (idx < kMaxControllers)

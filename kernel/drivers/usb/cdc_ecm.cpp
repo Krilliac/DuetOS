@@ -1,4 +1,5 @@
 #include "drivers/usb/cdc_ecm.h"
+#include "drivers/usb/usb_net.h"
 
 #include "arch/x86_64/serial.h"
 #include "log/klog.h"
@@ -6,6 +7,7 @@
 #include "mm/page.h"
 #include "net/stack.h"
 #include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "drivers/usb/xhci.h"
 
 namespace duetos::drivers::usb
@@ -22,6 +24,7 @@ constexpr u8 kDescTypeEndpoint = 0x05;
 constexpr u8 kDescTypeCsInterface = 0x24; // Class-Specific Interface descriptor
 
 // CDC functional-descriptor subtypes (CDC1.2 §5.2.3).
+constexpr u8 kCdcFuncSubtypeUnion = 0x06;
 constexpr u8 kCdcFuncSubtypeEthernet = 0x0F;
 
 // USB class codes.
@@ -50,8 +53,13 @@ constexpr u16 kPktFilterDefault = kPktFilterDirected | kPktFilterBroadcast | kPk
 // English (US) language ID for GET_DESCRIPTOR(STRING).
 constexpr u16 kLangIdEnUs = 0x0409;
 
-// RX buffer size — Ethernet MTU + slack, single page.
+// RX / TX buffer size — Ethernet MTU + slack, single page each.
 constexpr u32 kRxBufBytes = 2048;
+constexpr u32 kTxBufBytes = 2048;
+
+// Sentinel for "XhciBulkPoll saw no completion" (it only writes
+// out_bytes when it consumes one).
+constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
 
 struct CdcEcmState
 {
@@ -60,6 +68,8 @@ struct CdcEcmState
     u8 mac[6];
     u8 config_value;
     u8 data_iface;
+    u8 comm_iface; // from the CDC Union descriptor's bControlInterface
+    bool have_union;
     u8 bulk_in_ep;
     u8 bulk_out_ep;
     u16 bulk_in_mps;
@@ -71,11 +81,17 @@ struct CdcEcmState
     u8* rx_buf_virt;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
+    u64 tx_pending_trb; // timed-out bulk-OUT TRB still owning tx_buf, 0 = none
 
     CdcEcmStats stats;
 };
 
 constinit CdcEcmState g_state = {};
+
+// Serialises TX: one bulk-OUT transfer and one writer of tx_buf at a
+// time. Held across XhciBulkPoll (which sleeps), so a sleeping mutex.
+constinit ::duetos::sched::Mutex g_tx_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 bool ParseHexNibble(u8 c, u8& out)
 {
@@ -102,6 +118,9 @@ bool ParseHexNibble(u8 c, u8& out)
 //  - the data interface (class 0x0A) with bAlternateSetting=1
 //  - that interface's bulk-IN + bulk-OUT endpoint descriptors
 //  - the CDC Ethernet Functional Descriptor's iMACAddress index
+//  - the CDC Union Functional Descriptor naming the communication
+//    interface whose subordinate is that data interface (CDC1.2
+//    §5.2.3.2) — class requests go to that interface
 // Returns true iff every required field was filled.
 bool ParseConfigDescriptor(const u8* buf, u32 len, CdcEcmState& s)
 {
@@ -119,6 +138,14 @@ bool ParseConfigDescriptor(const u8* buf, u32 len, CdcEcmState& s)
     u8 cur_iface = 0xFF;
     u8 cur_iface_class = 0xFF;
     u8 cur_iface_alt = 0xFF;
+    // Union descriptors seen (control iface, first subordinate). One
+    // ECM function normally has one; a composite device may have more.
+    constexpr u32 kMaxUnions = 4;
+    u8 union_ctrl[kMaxUnions] = {};
+    u8 union_sub0[kMaxUnions] = {};
+    u32 union_count = 0;
+    s.have_union = false;
+    s.comm_iface = 0;
 
     for (u32 off = 0; off + 2 <= total;)
     {
@@ -147,7 +174,14 @@ bool ParseConfigDescriptor(const u8* buf, u32 len, CdcEcmState& s)
         case kDescTypeCsInterface:
         {
             // bLength, bDescriptorType=0x24, bDescriptorSubtype, ...
-            if (desc_len >= 13 && buf[off + 2] == kCdcFuncSubtypeEthernet)
+            if (desc_len >= 5 && buf[off + 2] == kCdcFuncSubtypeUnion && union_count < kMaxUnions)
+            {
+                // Union: bControlInterface, bSubordinateInterface0, ...
+                union_ctrl[union_count] = buf[off + 3];
+                union_sub0[union_count] = buf[off + 4];
+                ++union_count;
+            }
+            else if (desc_len >= 13 && buf[off + 2] == kCdcFuncSubtypeEthernet)
             {
                 // Ethernet Networking Functional Descriptor:
                 //  bLength=13, bDescriptorType=0x24, bDescriptorSubtype=0x0F,
@@ -172,7 +206,7 @@ bool ParseConfigDescriptor(const u8* buf, u32 len, CdcEcmState& s)
             const u8 attr = buf[off + 3];
             if ((attr & 0x03) != 0x02 /* bulk */)
                 break;
-            const u16 mps = u16(buf[off + 4]) | (u16(buf[off + 5]) << 8);
+            const u16 mps = u16(u32(buf[off + 4]) | (u32(buf[off + 5]) << 8));
             if ((ep_addr & 0x80) != 0)
             {
                 s.bulk_in_ep = ep_addr;
@@ -191,6 +225,18 @@ bool ParseConfigDescriptor(const u8* buf, u32 len, CdcEcmState& s)
             break;
         }
         off += desc_len;
+    }
+    if (got_data_iface)
+    {
+        for (u32 i = 0; i < union_count; ++i)
+        {
+            if (union_sub0[i] == s.data_iface)
+            {
+                s.comm_iface = union_ctrl[i];
+                s.have_union = true;
+                break;
+            }
+        }
     }
     return got_data_iface && got_bulk_in && got_bulk_out && got_imac;
 }
@@ -219,12 +265,26 @@ bool ReadMacFromString(u8 slot_id, u8 string_idx, u8 mac[6])
     return true;
 }
 
-bool CdcEcmSendImpl(const u8* data, u32 len)
+// Caller holds g_tx_mutex.
+bool CdcEcmSendLocked(const u8* data, u32 len)
 {
-    if (!g_state.online || data == nullptr || len == 0)
+    if (!g_state.online || data == nullptr || len == 0 || len > kTxBufBytes)
         return false;
-    if (len > kRxBufBytes)
-        return false;
+    // A previous transfer that timed out may still be queued: the
+    // controller can read tx_buf until its completion arrives. Reap it
+    // without waiting; while it is outstanding the frame is dropped.
+    if (g_state.tx_pending_trb != 0)
+    {
+        u32 reaped = kPollNoCompletion;
+        (void)xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_out_ep, g_state.tx_pending_trb, &reaped,
+                                 /*timeout_us=*/0);
+        if (reaped == kPollNoCompletion)
+        {
+            ++g_state.stats.tx_failures;
+            return false;
+        }
+        g_state.tx_pending_trb = 0;
+    }
     for (u32 i = 0; i < len; ++i)
         g_state.tx_buf_virt[i] = data[i];
     const u64 trb_phys = xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_out_ep, g_state.tx_buf_phys, len);
@@ -233,9 +293,21 @@ bool CdcEcmSendImpl(const u8* data, u32 len)
         ++g_state.stats.tx_failures;
         return false;
     }
-    u32 sent = 0;
+    u32 sent = kPollNoCompletion;
     if (!xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_out_ep, trb_phys, &sent, /*timeout_us=*/200000))
     {
+        if (sent == kPollNoCompletion)
+        {
+            // Still queued; tx_buf stays the controller's until the
+            // completion is reaped above, and every frame until then is
+            // dropped.
+            // GAP: no Stop Endpoint / Set TR Dequeue reclaim of a bulk-OUT
+            // TRB that never completes (or whose completion was evicted
+            // from the shared side cache) — TX stays down until the
+            // device is re-probed; revisit with xHCI endpoint recovery.
+            g_state.tx_pending_trb = trb_phys;
+            KLOG_WARN_V("drivers/usb/cdc-ecm", "bulk-OUT timed out — TX paused until it completes, trb", trb_phys);
+        }
         ++g_state.stats.tx_failures;
         return false;
     }
@@ -244,17 +316,24 @@ bool CdcEcmSendImpl(const u8* data, u32 len)
     return true;
 }
 
+bool CdcEcmSendImpl(const u8* data, u32 len)
+{
+    ::duetos::sched::MutexLock(&g_tx_mutex);
+    const bool ok = CdcEcmSendLocked(data, len);
+    ::duetos::sched::MutexUnlock(&g_tx_mutex);
+    return ok;
+}
+
 bool TxTrampoline(u32 iface_index, const void* frame, u64 len)
 {
     (void)iface_index;
-    if (len == 0 || len > kRxBufBytes)
+    if (len == 0 || len > kTxBufBytes)
         return false;
     return CdcEcmSendImpl(static_cast<const u8*>(frame), static_cast<u32>(len));
 }
 
 void RxPollEntry(void*)
 {
-    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
     u64 pending_trb = 0;
     for (;;)
     {
@@ -305,6 +384,18 @@ void RxPollEntry(void*)
     }
 }
 
+void ReleaseDmaBuffers()
+{
+    if (g_state.rx_buf_phys != mm::kNullFrame)
+        mm::FreeFrame(g_state.rx_buf_phys);
+    if (g_state.tx_buf_phys != mm::kNullFrame)
+        mm::FreeFrame(g_state.tx_buf_phys);
+    g_state.rx_buf_phys = mm::kNullFrame;
+    g_state.tx_buf_phys = mm::kNullFrame;
+    g_state.rx_buf_virt = nullptr;
+    g_state.tx_buf_virt = nullptr;
+}
+
 bool BringUp(u8 slot_id)
 {
     KLOG_TRACE_SCOPE("drivers/usb/cdc-ecm", "BringUp");
@@ -318,7 +409,7 @@ bool BringUp(u8 slot_id)
     {
         return false;
     }
-    const u16 total = u16(hdr[2]) | (u16(hdr[3]) << 8);
+    const u16 total = u16(u32(hdr[2]) | (u32(hdr[3]) << 8));
     if (total > 1024)
     {
         arch::SerialWrite("[cdc-ecm] config descriptor too large\n");
@@ -382,12 +473,16 @@ bool BringUp(u8 slot_id)
     }
 
     // SET_ETHERNET_PACKET_FILTER — class request to the
-    // communication interface. CDC-ECM puts the comm interface
-    // at iface 0 (by convention; spec actually says it's separate
-    // from data iface — the data interface number is data_iface,
-    // so the comm iface is data_iface - 1 typically). For QEMU's
-    // emulation iface 0 is comm.
-    const u8 comm_iface = u8(g_state.data_iface == 0 ? 0 : g_state.data_iface - 1);
+    // communication interface named by the CDC Union descriptor.
+    u8 comm_iface = g_state.comm_iface;
+    if (!g_state.have_union)
+    {
+        // GAP: no Union descriptor (non-compliant device) — fall back to
+        // the common "comm interface precedes its data interface"
+        // layout — revisit if a device in the field breaks this.
+        KLOG_ONCE_WARN("drivers/usb/cdc-ecm", "no CDC Union descriptor — assuming comm iface = data iface - 1");
+        comm_iface = u8(g_state.data_iface == 0 ? 0 : g_state.data_iface - 1);
+    }
     if (!xhci::XhciControlOut(slot_id, kReqTypeClassIfaceOut, kCdcReqSetEthernetPacketFilter,
                               /*wValue=*/kPktFilterDefault, /*wIndex=*/comm_iface, nullptr, 0))
     {
@@ -401,18 +496,32 @@ bool BringUp(u8 slot_id)
         // Don't bail — see above.
     }
 
-    // DMA buffers.
+    // DMA buffers. Nothing has been submitted on them yet, so a partial
+    // allocation can be returned outright.
     g_state.rx_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
     g_state.tx_buf_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
     if (g_state.rx_buf_phys == mm::kNullFrame || g_state.tx_buf_phys == mm::kNullFrame)
     {
         KLOG_ERROR("drivers/usb/cdc-ecm", "DMA buffer allocation failed (rx or tx frame)");
+        ReleaseDmaBuffers();
         return false;
     }
     g_state.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.rx_buf_phys));
     g_state.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.tx_buf_phys));
+    g_state.tx_pending_trb = 0;
 
-    g_state.iface_index = 1; // iface 0 is e1000
+    duetos::net::MacAddress mac{};
+    for (u32 i = 0; i < 6; ++i)
+        mac.octets[i] = g_state.mac[i];
+    // Bind before going online: TxTrampoline refuses frames until
+    // `online`, and a failed bind leaves nothing to unwind but the
+    // (never submitted) DMA buffers.
+    if (!UsbNetBindFreeInterface(mac, TxTrampoline, &g_state.iface_index))
+    {
+        KLOG_ERROR("drivers/usb/cdc-ecm", "no free network-stack interface slot");
+        ReleaseDmaBuffers();
+        return false;
+    }
     g_state.online = true;
     g_state.stats.online = true;
     g_state.stats.slot_id = slot_id;
@@ -440,13 +549,10 @@ bool BringUp(u8 slot_id)
     arch::SerialWriteHex(g_state.bulk_out_ep);
     arch::SerialWrite("/");
     arch::SerialWriteHex(g_state.bulk_out_mps);
+    arch::SerialWrite(" iface=");
+    arch::SerialWriteHex(g_state.iface_index);
     arch::SerialWrite("\n");
 
-    duetos::net::MacAddress mac{};
-    for (u32 i = 0; i < 6; ++i)
-        mac.octets[i] = g_state.mac[i];
-    duetos::net::Ipv4Address ip{{0, 0, 0, 0}};
-    duetos::net::NetStackBindInterface(g_state.iface_index, mac, ip, TxTrampoline);
     duetos::sched::SchedCreate(RxPollEntry, nullptr, "cdc-ecm-rx");
     duetos::net::DhcpStart(g_state.iface_index);
     return true;
@@ -460,28 +566,16 @@ bool CdcEcmProbe()
     if (g_state.online)
         return true;
 
-    // Pause the xHCI HID poll task's event-ring drain for the
-    // duration of our control / bulk transfers. v0 event consumer
-    // isn't TRB-dispatched — an un-paused drain steals the Transfer
-    // Events we need.
-    xhci::XhciPauseEventConsumer(true);
-    // Give the poll task one tick to notice + park at its
-    // pause gate before we start touching the ring.
-    duetos::sched::SchedSleepTicks(1);
+    // The xHCI event-ring consumer routes completions by TRB (events
+    // it doesn't own go to the side cache our waits read), so the
+    // control / bulk transfers below need no pause of the poll task.
 
     // First try the cheap device-level class match. Some CDC-ECM
     // devices (Linux g_ether gadget, most USB-Ethernet dongles)
     // declare class 0x02 / subclass 0x06 at the device descriptor.
     u8 slot = xhci::XhciFindDeviceByClass(kUsbClassCdcComm, kUsbSubclassEcm);
     if (slot != 0 && BringUp(slot))
-    {
-        // Deliberately leave the consumer paused — the RX poll
-        // task will keep racing with HidPollEntry on the event
-        // ring otherwise. With no HID devices on this config
-        // the drain is a no-op anyway. A future slice can route
-        // events by TRB and let both drainers coexist.
         return true;
-    }
 
     // Fall back to "walk every device, try-parse each". Covers the
     // composite-device case where the device reports class 0x00 or
@@ -493,11 +587,7 @@ bool CdcEcmProbe()
         if (slots[i] == 0)
             continue;
         if (BringUp(slots[i]))
-        {
-            // See note above — pause stays asserted while the RX
-            // task runs. Safe because no HID device is attached.
             return true;
-        }
         // BringUp touched g_state — clear the online flag + slot
         // id before the next attempt. Leaving the rest in place
         // is harmless; the successful attempt overwrites what it
@@ -507,7 +597,6 @@ bool CdcEcmProbe()
         g_state.slot_id = 0;
         g_state.stats.online = false;
     }
-    xhci::XhciPauseEventConsumer(false);
     return false;
 }
 

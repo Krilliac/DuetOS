@@ -61,6 +61,7 @@ These are approximate. Counts are confirmed + plausible.
 | DP-17 | virtio | C-B4: wrong sector units when blk_size is 4096 |
 | DP-18 | tests | No ring-3 runtime probe of the return-RIP gate, because any `[task-kill]` line fails the boot verdict |
 | DP-24 | tests | e5abbc59 picks the gdb port before run.sh builds the ISO, and a pinned port collision now exits 2 instead of falling back. Better in practice; CI is unchanged |
+| DP-25 | boot | bringup-4cpu panicked once with "runaway trap recursion" at "[boot] Detecting NICs", before xHCI init (trapped RIPs: Sti, Sha256ProcessBlock, ServiceManagerSelfTest, ProbeE1000State, mm/dma ZeroBuffer). Seen 1 of 6 runs on lane w3c-4 builds (the 5 later runs passed); not investigated |
 
 ## Design decisions (Nathan, 2026-12-10), not yet implemented
 

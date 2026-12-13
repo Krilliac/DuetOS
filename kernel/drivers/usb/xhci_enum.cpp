@@ -1234,14 +1234,9 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
 
         if (!AddressDeviceWithTopology(rt, child_rec, child_topo))
         {
-            const u64 dis_cmd = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(child_slot) << 24);
-            if (dis_cmd != 0u)
-            {
-                u32 dis_st = 0u;
-                u8 dis_slot = 0u;
-                (void)WaitCmdCompletion(rt, dis_cmd, &dis_st, &dis_slot);
-            }
-            if (info.slots_enabled > 0u)
+            // A slot whose Disable Slot failed stays enabled in the
+            // controller and keeps counting against slots_enabled.
+            if (XhciDisableSlot(rt, child_slot) && info.slots_enabled > 0u)
                 --info.slots_enabled;
             continue;
         }
@@ -1313,6 +1308,7 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
     PortRecord& rec = info.ports[port_num - 1u];
 
     bool any_dev_found = false;
+    bool slot_disable_failed = false;
     for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
     {
         if (!__atomic_load_n(&g_devices[i].in_use, __ATOMIC_ACQUIRE) || g_devices[i].ctrlr_idx != ctrlr_idx ||
@@ -1335,18 +1331,9 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
         }
         if (slot_id != 0u)
             (void)UsbAudioDetachSlot(slot_id);
-        if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots)
-        {
-            const u64 cmd_phys = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(slot_id) << 24u);
-            if (cmd_phys != 0u)
-            {
-                u32 status = 0u;
-                u8 slot_out = 0u;
-                (void)WaitCmdCompletion(rt, cmd_phys, &status, &slot_out);
-            }
-            if (rt.dcbaa != nullptr)
-                rt.dcbaa[slot_id] = 0u;
-        }
+        if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots &&
+            !XhciDisableSlot(rt, slot_id))
+            slot_disable_failed = true;
         ResetDeviceState(*dev, /*keep_gone=*/false);
     }
 
@@ -1356,21 +1343,13 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
     if (!any_dev_found && rec.slot_id != 0u)
     {
         (void)UsbAudioDetachSlot(rec.slot_id);
-        if (!XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && rec.slot_id <= rt.max_slots)
-        {
-            const u64 cmd_phys = SubmitCmd(rt, kTrbTypeDisableSlot, 0u, 0u, 0u, static_cast<u32>(rec.slot_id) << 24u);
-            if (cmd_phys != 0u)
-            {
-                u32 status = 0u;
-                u8 slot_out = 0u;
-                (void)WaitCmdCompletion(rt, cmd_phys, &status, &slot_out);
-            }
-            if (rt.dcbaa != nullptr)
-                rt.dcbaa[rec.slot_id] = 0u;
-        }
+        if (!XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && rec.slot_id <= rt.max_slots &&
+            !XhciDisableSlot(rt, rec.slot_id))
+            slot_disable_failed = true;
     }
 
-    if (rec.slot_ok && info.slots_enabled > 0u)
+    // A slot whose Disable Slot failed is still enabled in the controller.
+    if (rec.slot_ok && !slot_disable_failed && info.slots_enabled > 0u)
         --info.slots_enabled;
     for (u8 f = 0u; f < rec.hid_iface_count && f < kMaxHidInterfacesPerPort; ++f)
     {
@@ -1396,8 +1375,12 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
             WriteMmio32(rt.op, portsc_off, (portsc & ~kPortScRw1cMask) | kPortScCsc);
     }
 
-    KLOG_INFO_2V("drivers/usb/xhci", "port detached cleanly", "ctrlr", static_cast<u64>(ctrlr_idx), "port",
-                 static_cast<u64>(port_num));
+    if (slot_disable_failed)
+        KLOG_WARN_2V("drivers/usb/xhci", "port detached; Disable Slot failed, slot left enabled", "ctrlr",
+                     static_cast<u64>(ctrlr_idx), "port", static_cast<u64>(port_num));
+    else
+        KLOG_INFO_2V("drivers/usb/xhci", "port detached cleanly", "ctrlr", static_cast<u64>(ctrlr_idx), "port",
+                     static_cast<u64>(port_num));
     return true;
 }
 
