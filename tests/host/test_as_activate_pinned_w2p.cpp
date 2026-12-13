@@ -10,9 +10,16 @@
 //
 // The fixture compiles the production AddressSpaceActivate against a
 // two-CPU model whose switch-in activates the incoming task's AS the way the
-// scheduler does, fires the migration at every IF=1 interrupt window, then
-// checks per CPU: CR3 == pml4(current_as), and for each AS the mask bit for a
-// CPU is set iff that CPU's current_as is that AS.
+// scheduler does and fires a preempt + migrate at each IF=1 interrupt window
+// the function opens, then checks per CPU: CR3 == pml4(current_as), and for
+// each AS the mask bit for a CPU is set iff that CPU's current_as is that AS.
+// Unpinned (RED), windows open between every step of the body. Pinned
+// (GREEN), the only window is the pin destructor's sti after the last
+// write, so the GREEN run exercises exactly one migration per call and
+// proves it lands after the state is already coherent. AddressSpaceRelease's
+// pin around the same call is not modelled here (its body depends on the
+// region table, frame allocator and shootdown); its KASSERT is the runtime
+// check for that site.
 #include "host_test_helper.h"
 
 #include "util/types.h"

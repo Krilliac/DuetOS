@@ -115,7 +115,16 @@ void CheckSites()
     CheckSite("syscall/syscall.cpp", "if (want_control)", "SchedWriteUserTrapFrameByTid",
               "task_frame.rflags = arch::SanitizeUserRflags(");
     CheckSite("debug/breakpoints.cpp", "tf->rsp = in->rsp;",
-              "tf->cs =", "tf->rflags = arch::SanitizeUserRflags(in->rflags | (tf->rflags & arch::kRflagsRf))");
+              "tf->cs =", "tf->rflags = arch::SanitizeUserRflags(requested | carried_rf)");
+    // The stopped frame's RF is carried only while the operator leaves RIP
+    // where the stop happened; a moved RIP clears RF (and drops any RF the
+    // operator passed) so an execute breakpoint at the new RIP fires.
+    {
+        const std::string site = Between(ReadKernelFile("debug/breakpoints.cpp"), "tf->rsp = in->rsp;", "tf->cs =");
+        EXPECT_TRUE(site.find("(tf->rip == stopped_rip) ? (tf->rflags & arch::kRflagsRf) : 0") != std::string::npos);
+        EXPECT_TRUE(site.find("(tf->rip == stopped_rip) ? in->rflags : (in->rflags & ~arch::kRflagsRf)") !=
+                    std::string::npos);
+    }
     CheckSite("subsystems/linux/signal_deliver.cpp", "saved_rflags is fully attacker-controlled",
               "frame->rsp = stage.saved_rsp;", "frame->rflags = arch::SanitizeUserRflags(stage.saved_rflags)");
 }

@@ -28,37 +28,6 @@ namespace duetos::cpu
 namespace
 {
 
-constexpr u64 kRflagsIf = 1ULL << 9;
-
-// Save and mask local IRQs across a short per-CPU pointer resolution +
-// update sequence so a timer tick cannot preempt and migrate the running
-// task between CurrentCpu() and the critnest/deferred_preempt access.
-class ScopedLocalIrqMask
-{
-  public:
-    ScopedLocalIrqMask() : had_if_((arch::ReadRflags() & kRflagsIf) != 0)
-    {
-        if (had_if_)
-        {
-            arch::Cli();
-        }
-    }
-
-    ~ScopedLocalIrqMask()
-    {
-        if (had_if_)
-        {
-            arch::Sti();
-        }
-    }
-
-    ScopedLocalIrqMask(const ScopedLocalIrqMask&) = delete;
-    ScopedLocalIrqMask& operator=(const ScopedLocalIrqMask&) = delete;
-
-  private:
-    bool had_if_;
-};
-
 // Preserve the old single-instruction, same-CPU read-modify-write semantics
 // without consulting GSBASE a second time. `counter` belongs to the PerCpu
 // pointer already resolved (and, if necessary, recovered) by CurrentCpu().
@@ -89,8 +58,8 @@ void CriticalEnter()
     // Mask local IRQs across CurrentCpu() + critnest update so a timer
     // tick cannot preempt and migrate this task to another CPU between
     // resolving PerCpu* and bumping critnest.
-    ScopedLocalIrqMask irq_mask;
-    PerCpu* p = CurrentCpu();
+    CurrentCpuPinned pcpu;
+    PerCpu* p = pcpu.Get();
     const u32 new_nest = p->critnest + 1;
     p->critnest = new_nest;
 
@@ -116,8 +85,8 @@ void CriticalExit()
         // exit counter update, and reading/clearing deferred_preempt so a
         // timer tick cannot migrate this task onto another CPU right after
         // critnest drops to 0 while we still hold the old PerCpu*.
-        ScopedLocalIrqMask irq_mask;
-        PerCpu* p = CurrentCpu();
+        CurrentCpuPinned pcpu;
+        PerCpu* p = pcpu.Get();
         // Underflow guard — pairs MUST balance. A CriticalExit without a
         // matching Enter is a contract violation; surfacing it here
         // (instead of underflowing critnest to UINT32_MAX and silently
@@ -155,7 +124,7 @@ void CriticalExit()
     if (drain_preempt)
     {
         // Mirror the existing TakeNeedResched + Schedule pattern in
-        // arch/x86_64/traps.cpp (post-IRQ handler). The irq_mask scope
+        // arch/x86_64/traps.cpp (post-IRQ handler). The CurrentCpuPinned scope
         // above has already restored IF if the caller entered with IF=1,
         // so we never hold IF=0 across Schedule().
         sched::Schedule();
@@ -168,7 +137,13 @@ u32 CriticalNesting()
     {
         return 0;
     }
-    return CurrentCpu()->critnest;
+    // Pinned: with IF=1 and critnest == 0 the caller can migrate between
+    // resolving the CPU and the load, and would then read the nesting of a
+    // task inside a critical section on the CPU it left (a false positive
+    // for SchedYield's critnest == 0 assertion). A caller with critnest > 0
+    // cannot migrate, so the pin never changes its answer.
+    CurrentCpuPinned pcpu;
+    return pcpu->critnest;
 }
 
 bool DeferPreemptIfCritical()
@@ -177,8 +152,8 @@ bool DeferPreemptIfCritical()
     {
         return false;
     }
-    ScopedLocalIrqMask irq_mask;
-    PerCpu* p = CurrentCpu();
+    CurrentCpuPinned pcpu;
+    PerCpu* p = pcpu.Get();
     if (p->critnest == 0)
     {
         return false; // caller may proceed to Schedule() directly.

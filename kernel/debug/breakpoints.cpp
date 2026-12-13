@@ -876,6 +876,9 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     arch::TrapFrame* tf = e->stopped_frame;
 
     // GPRs transfer verbatim.
+    // Captured before the copy: whether the operator moved RIP decides
+    // whether the stopped frame's RF still applies (below).
+    const u64 stopped_rip = tf->rip;
     tf->rax = in->rax;
     tf->rbx = in->rbx;
     tf->rcx = in->rcx;
@@ -897,11 +900,14 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
     // RFLAGS: the shared ring-3 allow-list (arch/x86_64/user_rflags.h),
     // same as SYS_THREAD_SET_CONTEXT and rt_sigreturn. Operator-chosen
     // arithmetic flags, DF and RF pass through; IF and reserved bit 1 are
-    // forced; IOPL, NT, TF, VM, AC and ID are cleared. The stopped frame's
-    // own RF is carried over: the execute-breakpoint path set it so the
-    // resume does not re-fire the same breakpoint, and an operator edit
-    // that happens to omit RF must not undo that.
-    tf->rflags = arch::SanitizeUserRflags(in->rflags | (tf->rflags & arch::kRflagsRf));
+    // forced; IOPL, NT, TF, VM, AC and ID are cleared. RF is decided by
+    // RIP: left unchanged, the stopped frame's RF is carried over (the
+    // execute-breakpoint path set it so the resume does not re-fire the
+    // same breakpoint, and an edit that omits RF must not undo that);
+    // moved, RF is cleared so an execute breakpoint at the new RIP fires.
+    const u64 carried_rf = (tf->rip == stopped_rip) ? (tf->rflags & arch::kRflagsRf) : 0;
+    const u64 requested = (tf->rip == stopped_rip) ? in->rflags : (in->rflags & ~arch::kRflagsRf);
+    tf->rflags = arch::SanitizeUserRflags(requested | carried_rf);
 
     // Force ring-3 selectors. A malicious operator (or a buggy
     // GUI binding edit-fields to wide ints) passing kernel

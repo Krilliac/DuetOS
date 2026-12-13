@@ -45,9 +45,17 @@ class CriticalGsbaseFallbackContract(unittest.TestCase):
         for signature, field in expectations.items():
             with self.subTest(signature=signature):
                 body = function_body(CRITICAL_CPP, signature)
-                self.assertIn("PerCpu* p = CurrentCpu();", body)
+                # Either resolve directly, or through the IRQ-off pin, whose
+                # constructor resolves through CurrentCpu() (checked below).
+                direct = "PerCpu* p = CurrentCpu();" in body
+                pinned = "CurrentCpuPinned pcpu;" in body and "PerCpu* p = pcpu.Get();" in body
+                self.assertTrue(direct or pinned, "per-CPU pointer not resolved via CurrentCpu()")
                 self.assertIn(f"IncrementResolvedCounter(&p->{field});", body)
                 self.assertNotIn("ThisCpu", body)
+
+    def test_pin_resolves_through_current_cpu(self) -> None:
+        pin = PERCPU_H.split("class CurrentCpuPinned", 1)[1].split("};", 1)[0]
+        self.assertRegex(pin, r"m_cpu\(CurrentCpu\(\)\)")
 
     def test_critical_module_has_no_raw_gs_relative_counter_path(self) -> None:
         self.assertNotIn('arch/x86_64/percpu_ops.h', CRITICAL_CPP)

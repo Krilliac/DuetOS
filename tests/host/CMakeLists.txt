@@ -6113,6 +6113,7 @@ host_kernel_function(user_gs_base_sched_w2p sched/sched.cpp "void RestoreResumed
 add_host_test(user_rflags_w2p)
 target_compile_definitions(test_user_rflags_w2p PRIVATE W2P_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
 # w2p (review fix): AddressSpaceActivate keeps CR3, current_as and the
-# active_cpu_mask bit on one CPU under a preempt + migrate at every window.
+# active_cpu_mask bit on one CPU under a preempt + migrate at each window
+# it opens (only the pin's closing sti once fixed).
 add_host_test(as_activate_pinned_w2p)
 host_kernel_function(as_activate_pinned_w2p mm/address_space.cpp "void AddressSpaceActivate" w2p_as_activate)
