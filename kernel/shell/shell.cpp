@@ -151,13 +151,11 @@ constinit bool g_shell_self_test_passed = false;
 // progress. Atomic (seq_cst): the pump and keyboard tasks differ.
 constinit bool g_line_from_serial = false;
 constinit u32 g_serial_edits = 0;
-// The same mark for each console session's parked line (session ids are
-// mux slot indices < kMaxMuxSessions), swapped by ShellSwitchSession so a
-// submit in one session never clears another session's mark. A slot left
-// set by a closed session only over-marks its next line (fails safe).
-constinit bool g_session_line_from_serial[duetos::drivers::video::kMaxMuxSessions] = {};
-// History origin bits (g_history_serial) parked per session the same way.
-constinit u8 g_session_history_serial[duetos::drivers::video::kMaxMuxSessions] = {};
+// Per-session parking of the line mark and the history origin bits lives in
+// shell_state.cpp (HistoryOriginSwitch / HistoryOriginFallback).
+static_assert(duetos::drivers::video::kMaxMuxSessions == kOriginSessions,
+              "origin marks are parked per console mux session");
+static_assert(duetos::drivers::video::kConsoleSessionDefault == 0u, "HistoryOriginFallback loads session 0");
 
 static_assert(duetos::drivers::video::kMuxLineEditCap == kInputMax, "console_mux line cap must match shell kInputMax");
 static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
@@ -503,7 +501,14 @@ bool ShellInterruptRequested()
 
 duetos::drivers::video::ConsoleSessionId ShellActiveSession()
 {
+    // The active session was closed externally: ShellMuxResolveActive falls
+    // back to session 0 and reloads its line and history ring, so reload
+    // session 0's origin marks too (the closed session's are dropped, never
+    // parked as session 0's).
+    const bool closed = !duetos::drivers::video::ConsoleMuxIsSessionOpen(g_shell_session);
     const auto sid = ShellMuxResolveActive(LiveSessionView());
+    if (closed)
+        __atomic_store_n(&g_line_from_serial, HistoryOriginFallback(), __ATOMIC_SEQ_CST);
     (void)duetos::drivers::video::ConsoleSetActiveSession(sid);
     return sid;
 }
@@ -517,20 +522,13 @@ bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
     }
     // Park the outgoing line's serial mark with its session, resume the
     // incoming session's.
-    using duetos::drivers::video::kMaxMuxSessions;
     if (sid != prev_sid)
     {
-        const bool incoming = sid < kMaxMuxSessions && g_session_line_from_serial[sid];
-        const bool outgoing = __atomic_exchange_n(&g_line_from_serial, incoming, __ATOMIC_ACQ_REL);
-        // History is slot-aligned with the ring the mux just swapped.
-        const u8 incoming_history = (sid < kMaxMuxSessions) ? g_session_history_serial[sid] : u8{0};
-        const u8 outgoing_history = g_history_serial;
-        g_history_serial = incoming_history;
-        if (prev_sid < kMaxMuxSessions)
-        {
-            g_session_line_from_serial[prev_sid] = outgoing;
-            g_session_history_serial[prev_sid] = outgoing_history;
-        }
+        // History bits are slot-aligned with the ring the mux just swapped.
+        // A mark set concurrently is kept (over-marking fails safe).
+        const bool outgoing = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_SEQ_CST);
+        if (HistoryOriginSwitch(prev_sid, sid, outgoing))
+            __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
     }
     return duetos::drivers::video::ConsoleSetActiveSession(sid);
 }

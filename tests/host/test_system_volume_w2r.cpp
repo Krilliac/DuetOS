@@ -991,6 +991,22 @@ void TestSettleSerialiseRevoke()
     EXPECT_TRUE(Fat32ForgetVolume(2u));
     EXPECT_FALSE(duetos::fs::SystemVolumeUnavailable());
 
+    // A selected device that vanishes (unregistered: new generation, no
+    // media) adopts nothing; the settle pass still notices and revokes, and
+    // the revoke hooks run.
+    Reset();
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+    g_revoke_calls.store(0);
+    g_disk[0].clear();
+    g_generation[0].fetch_add(1u);
+    Fat32ProbeNewBlockDevices();
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_EQ(g_revoke_calls.load(), 1);
+
     duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
 }
 

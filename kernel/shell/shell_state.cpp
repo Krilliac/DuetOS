@@ -240,6 +240,30 @@ const char* HistoryAt(u32 n)
     return g_history[idx];
 }
 
+namespace
+{
+constinit bool g_session_line_serial[kOriginSessions] = {};
+constinit u8 g_session_history_serial[kOriginSessions] = {};
+} // namespace
+
+bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line)
+{
+    if (from_sid < kOriginSessions)
+    {
+        g_session_line_serial[from_sid] = outgoing_line;
+        g_session_history_serial[from_sid] = g_history_serial;
+    }
+    // An unknown session id cannot be told apart: treat it all as serial.
+    g_history_serial = (to_sid < kOriginSessions) ? g_session_history_serial[to_sid] : u8{0xFF};
+    return to_sid >= kOriginSessions || g_session_line_serial[to_sid];
+}
+
+bool HistoryOriginFallback()
+{
+    g_history_serial = g_session_history_serial[0];
+    return g_session_line_serial[0];
+}
+
 bool HistoryEntryFromSerial(const char* entry)
 {
     for (u32 slot = 0; slot < kHistoryCap; ++slot)

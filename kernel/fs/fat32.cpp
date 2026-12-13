@@ -1091,9 +1091,17 @@ void Fat32ProbeNewBlockDevices()
         (void)ProbeImpl(h, nullptr, /*run_selection=*/false);
         AtomicStoreRelease(&g_probe_all_seen_gen[h], gen);
     }
+    // A selected volume whose device vanished (unregistered, replaced: the
+    // device generation is part of the selection) adopts nothing, and the
+    // block layer tells the FS nothing, so nothing would set `pending`:
+    // notice it here so the run below revokes (and runs the revoke hooks).
+    const auto state = static_cast<internal::Fat32SelectionState>(AtomicLoadAcquire(&g_selection_state));
+    if ((state == internal::Fat32SelectionState::Selected || state == internal::Fat32SelectionState::Provisional) &&
+        (Fat32SystemVolume() == nullptr || (internal::Fat32SelectionHasEsp() && Fat32EspVolume() == nullptr)))
+        NoteRegistryChangedForSelection();
     // Every device not visited here was visited at its current generation
     // by an earlier pass, so this is a full pass too. No-op when nothing
-    // was adopted or requested (RunSelectionHook checks).
+    // was adopted, vanished or requested (RunSelectionHook checks).
     RunSelectionHook(/*full_pass=*/true);
 }
 

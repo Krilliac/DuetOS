@@ -203,6 +203,18 @@ const char* HistoryAt(u32 n);
 /// True when `entry` (a pointer HistoryAt / HistoryExpand returned) came
 /// from a serial line. False for any other pointer.
 bool HistoryEntryFromSerial(const char* entry);
+
+/// Origin marks (the live line's serial mark, g_history_serial) parked per
+/// console session; session ids are mux slots < kOriginSessions.
+/// HistoryOriginSwitch parks `outgoing_line` and g_history_serial for
+/// `from_sid`, loads `to_sid`'s history bits and returns its line mark.
+/// HistoryOriginFallback: the active session was closed and session 0's
+/// line and ring were reloaded; loads session 0's history bits (dropping
+/// the closed session's) and returns its line mark. A slot a closed session
+/// left set only over-marks (fails safe). Same thread rules as g_history.
+inline constexpr u32 kOriginSessions = 8;
+bool HistoryOriginSwitch(u32 from_sid, u32 to_sid, bool outgoing_line);
+bool HistoryOriginFallback();
 const char* HistoryExpand(const char* line);
 
 // `!!` / `!N` recall into a caller-owned buffer. `line` is never

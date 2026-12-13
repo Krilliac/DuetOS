@@ -92,8 +92,12 @@ starts the `sysvol-settle` task, which repeats it every 0.5 s until 30 s
 after the last non-RAM block registration, and for 5 minutes at most.
 Every GPT / FAT32 probe-all at boot holds one storage-pass mutex, because
 `GptProbe` scans with static scratch. That covers the first probe, the
-settle task and the deferred `peexec=` / `elfexec=` volume waits
-(`SystemVolumeStorageProbeAll`). GAP: the installer's own `GptProbe`
+settle task, and the deferred `peexec=` / `elfexec=` volume waits with
+their per-device `Fat32Probe` retries (`SystemVolumeStorageProbeAll`).
+The window is checked before each pass, so no pass starts after it
+closes. Each settle pass also notices a selected device that vanished
+without any new adoption (the block layer does not notify the FS) and
+revokes it. GAP: the installer's own `GptProbe`
 (`fs/installer.cpp`) does not take that mutex yet. GAP: there is no
 hot-plug notification (no block-registration callback, and the AHCI / NVMe
 / SD reattach paths never call `Fat32Probe`), so a device registered after
@@ -148,7 +152,9 @@ A selection never moves to another volume.
 A revoke runs the hooks registered with `SystemVolumeOnRevoke`. The TPM
 sealed baseline re-publishes boot integrity as CHANGED, with a
 `baseline=UNAVAILABLE system-volume=revoked possible-tampering` line. Guard
-withdraws the GUARD.DAT exceptions that volume supplied. Two recorded
+withdraws the GUARD.DAT exceptions that volume supplied and rewrites its
+RamVol copy. GUARD.DAT itself is not rewritten, because a revoked
+selection has no volume. Two recorded
 installs attached at once read as "several DuetOS installs present; system
 volume undecided": a configuration problem, still fail closed.
 

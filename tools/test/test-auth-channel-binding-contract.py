@@ -147,9 +147,17 @@ class AuthChannelBindingContract(unittest.TestCase):
         intr = body(SHELL, "void ShellInterruptLine()")
         self.assertIn("__atomic_store_n(&g_line_from_serial, false", intr)
         sw = body(SHELL, "bool ShellSwitchSession(")
-        self.assertIn("g_session_line_from_serial[prev_sid] = outgoing", sw)
-        self.assertIn("g_session_history_serial[prev_sid] = outgoing_history", sw)
-        self.assertIn("__atomic_exchange_n(&g_line_from_serial, incoming", sw)
+        self.assertIn("HistoryOriginSwitch(prev_sid, sid, outgoing)", sw)
+        self.assertIn("__atomic_exchange_n(&g_line_from_serial, false", sw)
+        # A session closed externally falls back to session 0: its marks are
+        # reloaded with its ring, the closed session's dropped.
+        active = body(SHELL, "duetos::drivers::video::ConsoleSessionId ShellActiveSession()")
+        closed = active.index("!duetos::drivers::video::ConsoleMuxIsSessionOpen(g_shell_session)")
+        resolve = active.index("ShellMuxResolveActive(LiveSessionView())")
+        self.assertLess(closed, resolve)
+        self.assertLess(resolve, active.index("HistoryOriginFallback()"))
+        fallback = body(SHELL_STATE, "bool HistoryOriginFallback()")
+        self.assertIn("g_history_serial = g_session_history_serial[0];", fallback)
 
     def test_binding_released_by_reaper(self) -> None:
         bind = body(AUTH, "bool AuthTaskChannelBind(u64 task_id, AuthChannel channel)")

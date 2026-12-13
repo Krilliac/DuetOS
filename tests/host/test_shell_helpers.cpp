@@ -129,6 +129,25 @@ void TestHistoryOrigin()
     for (u32 n = 1; n <= g_history_count; ++n)
         any_serial = any_serial || HistoryEntryFromSerial(HistoryAt(n));
     Check(!any_serial, "history-origin-slot-reuse");
+
+    // Marks follow their console session (the mux swaps the rings; here
+    // only the bits move). Session 0 has no serial entries.
+    g_history_serial = 0;
+    Check(!HistoryOriginSwitch(0, 1, /*outgoing_line=*/true), "origin-switch-to-1");
+    HistoryPush("id", /*from_serial=*/true); // typed on COM1 in session 1
+    Check(g_history_serial != 0, "origin-session1-serial");
+    Check(HistoryOriginSwitch(1, 0, false) && g_history_serial == 0, "origin-back-to-0-line-mark");
+    Check(!HistoryOriginSwitch(0, 1, false) && g_history_serial != 0, "origin-session1-parked");
+    // Session 1 closes externally: the fallback reloads session 0's ring,
+    // so session 0's bits come back and session 1's are dropped, never
+    // parked as session 0's at the next switch.
+    Check(!HistoryOriginFallback() && g_history_serial == 0, "origin-fallback-loads-session0");
+    (void)HistoryOriginSwitch(0, 2, false);
+    (void)HistoryOriginSwitch(2, 0, false);
+    Check(g_history_serial == 0, "origin-fallback-no-leak-into-session0");
+    // An unknown session id is treated as all-serial (fails safe).
+    Check(HistoryOriginSwitch(0, 99, false) && g_history_serial == 0xFF, "origin-unknown-session");
+    (void)HistoryOriginSwitch(99, 0, false);
 }
 
 } // namespace

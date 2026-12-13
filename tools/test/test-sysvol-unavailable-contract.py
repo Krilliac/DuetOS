@@ -30,6 +30,7 @@ Selection behaviour itself: tests/host/test_system_volume_w2r.cpp.
 
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,8 @@ TPM_BOOT = (ROOT / "kernel/drivers/tpm/tpm_baseline_boot.cpp").read_text(encodin
 GUARD = (ROOT / "kernel/security/guard.cpp").read_text(encoding="utf-8")
 BRINGUP = (ROOT / "kernel/core/boot_bringup.cpp").read_text(encoding="utf-8")
 SYSVOL = (ROOT / "kernel/fs/system_volume.cpp").read_text(encoding="utf-8")
+FAT32 = (ROOT / "kernel/fs/fat32.cpp").read_text(encoding="utf-8")
+TPM_MEASURE = (ROOT / "kernel/drivers/tpm/tpm_measure.cpp").read_text(encoding="utf-8")
 
 
 def body(src: str, signature: str) -> str:
@@ -84,6 +87,21 @@ class SysvolUnavailableContract(unittest.TestCase):
         hook = body(GUARD, "void OnSystemVolumeRevoked()")
         self.assertIn("RemoveAllowedHash(g_disk_added[i])", hook)
         self.assertIn("g_disk_added_count = 0;", hook)
+        # The RamVol copy is rewritten, outside g_persist_mutex.
+        self.assertLess(hook.index("AdaptiveMutexUnlock(g_persist_mutex)"), hook.index("SaveAllowlist();"))
+
+    def test_vanished_selection_noticed(self) -> None:
+        fn = body(FAT32, "void Fat32ProbeNewBlockDevices()")
+        notice = fn.index("Fat32SystemVolume() == nullptr")
+        self.assertLess(notice, fn.index("NoteRegistryChangedForSelection();", notice))
+        self.assertLess(fn.index("NoteRegistryChangedForSelection();", notice), fn.index("RunSelectionHook("))
+
+    def test_tpm_state_atomic(self) -> None:
+        self.assertIn("constinit u8 g_state", TPM_MEASURE)
+        self.assertIsNone(re.search(r"^\s+g_(state|sealed_outcome) = ", TPM_MEASURE, re.M))
+        apply = body(TPM_MEASURE, "void TpmApplySealedBaselineOutcome(TpmSealedBaselineOutcome outcome)")
+        self.assertIn("StoreMatchUnlessChanged();", apply)
+        self.assertIn("__atomic_store_n(&g_sealed_outcome", apply)
 
     def test_guard_reports_unavailable(self) -> None:
         fn = body(GUARD, "void LoadDiskExceptions()")
@@ -104,6 +122,11 @@ class SysvolUnavailableContract(unittest.TestCase):
         for task in ("void PeexecDeferredTask(void*)", "void ElfexecDeferredTask(void*)"):
             fn = body(BRINGUP, task)
             self.assertIn("duetos::fs::SystemVolumeStorageProbeAll();", fn)
+            # Their per-device Fat32Probe retry loops hold the mutex too.
+            probe = fn.index("(void)fat::Fat32Probe(h, nullptr);")
+            scope = fn.rfind("duetos::fs::SystemVolumeStoragePassScope storage_pass;", 0, probe)
+            self.assertNotEqual(scope, -1, task)
+            self.assertNotIn("}", fn[scope:probe], task)
             self.assertNotIn("GptProbeAllBlockDevices", fn)
             self.assertNotIn("Fat32ProbeAllBlockDevices", fn)
         late_pass = body(SYSVOL, "void SystemVolumeLateStoragePass()")
@@ -119,8 +142,10 @@ class SysvolUnavailableContract(unittest.TestCase):
         full = body(SYSVOL, "void SystemVolumeStorageProbeAll()")
         self.assertIn("SystemVolumeStoragePassScope guard;", full)
         settle = body(SYSVOL, "void SettleTask(void*)")
-        self.assertIn("while (SystemVolumeSettleOpen(start, last_change, sched::SchedNowTicks()))", settle)
-        self.assertIn("SystemVolumeLateStoragePass();", settle)
+        # The window is checked after each sleep, right before the pass.
+        sleep = settle.index("sched::SchedSleepTicks(kSystemVolumeSettlePeriodTicks);")
+        check = settle.index("if (!SystemVolumeSettleOpen(start, last_change, sched::SchedNowTicks()))", sleep)
+        self.assertLess(check, settle.index("SystemVolumeLateStoragePass();", check))
         self.assertIn("last_change = sched::SchedNowTicks();", settle)
         start = body(SYSVOL, "void SystemVolumeSettleStart()")
         self.assertIn('sched::SchedCreate(&SettleTask, nullptr, "sysvol-settle")', start)

@@ -2011,7 +2011,9 @@ namespace
 // The system volume GUARD.DAT came from was revoked (fs/system_volume.h
 // SystemVolumeOnRevoke): withdraw the exceptions it supplied. An operator
 // approval of the same digest made since is withdrawn too (fail closed: it
-// asks again). Nothing is saved: a revoked selection has no volume.
+// asks again). GUARD.DAT is not rewritten (a revoked selection has no
+// volume); the RamVol copy (/run/guard-allowed) is, so a reload this boot
+// cannot bring the withdrawn digests back.
 void OnSystemVolumeRevoked()
 {
     sync::AdaptiveMutexLock(g_persist_mutex);
@@ -2023,6 +2025,8 @@ void OnSystemVolumeRevoked()
     }
     g_disk_added_count = 0;
     sync::AdaptiveMutexUnlock(g_persist_mutex);
+    if (removed != 0)
+        SaveAllowlist(); // takes g_persist_mutex itself
     KLOG_WARN_V("security/guard", "system volume revoked (possible tampering): GUARD.DAT exceptions withdrawn",
                 removed);
 }

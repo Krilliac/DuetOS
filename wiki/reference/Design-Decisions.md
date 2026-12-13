@@ -16264,3 +16264,16 @@ amend the two w2r sections above.
 - **A recalled history entry keeps the channel that typed it.** Ruled out:
   running a recall as the recalling task's channel, which let a local
   `!!` re-run a COM1 line as Local.
+
+### System-volume selection: vanished devices noticed by the settle pass (w2r, 2026-12-12)
+
+- **The FAT32 side detects a vanished selected device.** Block unregister
+  and reattach tell the FS nothing. Each settle pass therefore checks
+  whether the selected system volume or ESP still resolves, and revokes if
+  it does not. Ruled out: a block-layer callback into FAT32, which would
+  couple the block layer to one filesystem. After the settle window a
+  vanish is noticed only at the next probe (GAP, same as hot-plug).
+- **The boot-integrity state is a single atomic byte.** The revoke hook can
+  publish it from another task. Match is a compare-exchange that never
+  overwrites Changed. Ruled out: check-then-store, which could let a
+  late Verified hide a revoke.

@@ -168,7 +168,9 @@ bool SystemVolumeUnavailable();
 /// probe-all pass, FAT32-probe every new non-RAM block device
 /// (fat32::Fat32ProbeNewBlockDevices), then one full selection pass, so a
 /// disk that registered after the first probe-all is seen (and contradicts
-/// or completes the selection). Quiet when nothing is new.
+/// or completes the selection). Quiet when nothing is new. It also notices a
+/// selected system volume / ESP whose device vanished with no new adoption
+/// (block unregister tells the FS nothing) and makes that run revoke.
 /// Serialised with SystemVolumeStorageProbeAll by one storage-pass mutex
 /// (GptProbe uses static scratch). Task context; never with FAT32 or GPT
 /// locks held.

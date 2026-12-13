@@ -3503,10 +3503,13 @@ void PeexecDeferredTask(void*)
         {
             // Re-probe (a late-mounting volume may succeed on the next pass)
             // and back off briefly.
-            const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
-            for (duetos::u32 h = 0; h < bdc2; ++h)
             {
-                (void)fat::Fat32Probe(h, nullptr);
+                duetos::fs::SystemVolumeStoragePassScope storage_pass; // one storage pass at a time
+                const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
+                for (duetos::u32 h = 0; h < bdc2; ++h)
+                {
+                    (void)fat::Fat32Probe(h, nullptr);
+                }
             }
             duetos::sched::SchedSleepTicks(10);
         }
@@ -3698,9 +3701,12 @@ void ElfexecDeferredTask(void*)
                     }
                 }
             }
-            const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
-            for (duetos::u32 h = 0; h < bdc2; ++h)
-                (void)fat::Fat32Probe(h, nullptr);
+            {
+                duetos::fs::SystemVolumeStoragePassScope storage_pass; // one storage pass at a time
+                const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
+                for (duetos::u32 h = 0; h < bdc2; ++h)
+                    (void)fat::Fat32Probe(h, nullptr);
+            }
             duetos::sched::SchedSleepTicks(10);
         }
     }

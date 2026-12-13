@@ -702,7 +702,7 @@ void SettleTask(void*)
     const u64 start = sched::SchedNowTicks();
     u64 last_change = start;
     u64 fingerprint = BlockRegistryFingerprint();
-    while (SystemVolumeSettleOpen(start, last_change, sched::SchedNowTicks()))
+    for (;;)
     {
         sched::SchedSleepTicks(kSystemVolumeSettlePeriodTicks);
         const u64 now_fp = BlockRegistryFingerprint();
@@ -711,6 +711,11 @@ void SettleTask(void*)
             fingerprint = now_fp;
             last_change = sched::SchedNowTicks();
         }
+        // Checked after the sleep, right before each pass, so no pass
+        // starts past the window. A pass already running when the window
+        // closes finishes (bounded by the devices it has to probe).
+        if (!SystemVolumeSettleOpen(start, last_change, sched::SchedNowTicks()))
+            break;
         SystemVolumeLateStoragePass();
     }
     KLOG_DEBUG_V("fs/sysvol", "storage settle window closed after ticks", sched::SchedNowTicks() - start);
