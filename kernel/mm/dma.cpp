@@ -544,9 +544,18 @@ void DmaDeviceDetach(DmaDevice* dev)
                      : ::duetos::core::Result<void>{::duetos::core::Err{::duetos::core::ErrorCode::BadState}};
         if (!r.has_value())
         {
-            DMA_REGISTRY_GUARD();
-            __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
-            return ::duetos::core::Err{r.error()};
+            {
+                DMA_REGISTRY_GUARD();
+                __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+            }
+            // NotFound is reserved for the registry's own "no such range"
+            // answer, which callers (FreeDmaCoherent, AllocDmaCoherent's map
+            // rollback) read as "safe to free". A failed hardware unmap never
+            // means that, whatever code the IOMMU backend chose, so it is
+            // reported as IoError and the range stays stuck (frames leaked).
+            const ::duetos::core::ErrorCode hw_error =
+                r.error() == ::duetos::core::ErrorCode::NotFound ? ::duetos::core::ErrorCode::IoError : r.error();
+            return ::duetos::core::Err{hw_error};
         }
     }
 

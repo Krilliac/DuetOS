@@ -615,6 +615,28 @@ bool IommuRequireEffective()
 #endif
 }
 
+::duetos::core::Result<void> IommuApplyStrictDefaultDomainVerdict(bool unity_only, bool require)
+{
+    if (unity_only)
+        return {};
+    // Unclaimed devices would keep the full identity map while the boot read
+    // as Strict: refuse strict isolation instead (IommuDmaOps then returns
+    // nullptr and mm/dma stays bookkeeping, as in passthrough).
+    __atomic_store_n(&g_strict_default_domain_unsafe, true, __ATOMIC_RELEASE);
+#if !defined(DUETOS_HOST_TEST)
+    arch::SerialWrite("[iommu] strict: default domain NOT unity-only (paging state mismatch) -- "
+                      "strict isolation REFUSED, devices stay on the default domain (non-strict)\n");
+    KLOG_WARN("iommu", "strict policy refused: default domain is not unity-only");
+#endif
+    if (require)
+    {
+        // DUETOS_IOMMU_REQUIRE promises a boot that never runs without the
+        // protection it asked for: a refused Strict is a failed enable.
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+    return {};
+}
+
 ::duetos::core::Result<void> IommuEnableAtBoot()
 {
     const IommuPolicyMode policy = IommuGetPolicyMode();
@@ -674,21 +696,19 @@ bool IommuRequireEffective()
             auto st = AmdViPagingGet();
             unity_only = unity_only && st.has_value() && st.value().default_unity_only;
         }
-        if (!unity_only)
-        {
-            // Unclaimed devices would keep the full identity map while the boot
-            // read as Strict: refuse strict isolation instead (IommuDmaOps then
-            // returns nullptr and mm/dma stays bookkeeping, as in passthrough).
-            __atomic_store_n(&g_strict_default_domain_unsafe, true, __ATOMIC_RELEASE);
-            arch::SerialWrite("[iommu] strict: default domain NOT unity-only (paging state mismatch) -- "
-                              "strict isolation REFUSED, devices stay on the default domain (non-strict)\n");
-            KLOG_WARN("iommu", "strict policy refused: default domain is not unity-only");
-        }
-        else
+        auto verdict = IommuApplyStrictDefaultDomainVerdict(unity_only, IommuRequireEffective());
+        if (!verdict.has_value())
+            return verdict;
+        if (unity_only)
         {
             arch::SerialWrite("[iommu] strict: default domain unity-only\n");
+            // Assign first, then print the summary: the assignment prints one
+            // `[iommu] legacy-identity bdf=` line per device, and printing the
+            // summary prefix first glued the first device line onto it, hiding
+            // that device from iommu-smoke.sh's line-anchored class gate.
+            const u32 legacy_devices = IommuAssignLegacyIdentityDevices();
             arch::SerialWrite("[iommu] legacy-identity devices=");
-            SerialWriteDec(IommuAssignLegacyIdentityDevices());
+            SerialWriteDec(legacy_devices);
             arch::SerialWrite("\n");
         }
     }

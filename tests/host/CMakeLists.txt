@@ -6842,3 +6842,25 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     string(SUBSTRING "${_w3eg3_scope_tail}" 0 ${_w3eg3_scope_len} _w3eg3_scope_body)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/w3eg3_rc_scan_lock_scope.inc" CONTENT "${_w3eg3_scope_body}\n")
 endif()
+# cl-sec: security leftovers. SYS_PROCESS_VM_WRITE cannot fill a never-writable foreign RX page (CrossAsTransfer + the AddressSpace user-copy transaction verbatim against a fake page walk, real COW state machine); a Strict boot whose default domain is not unity-only fails closed under DUETOS_IOMMU_REQUIRE (real iommu.cpp). The SYS_VM_PROTECT size-0, DMA backend-NotFound unmap and registry rollback re-save / spawn-tree quota cases extend fuvm_nt_vm_syscalls, dma_device_domains and fureg_registry_security. clsec_vm_write_rx is skipped under cl.exe (GCC/Clang __atomic builtins in the extracted bodies).
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    add_host_test(clsec_vm_write_rx)
+    target_compile_definitions(test_clsec_vm_write_rx PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "UserCopyAttempt TryCopyUserMemoryOnce" clsec_try_copy_user_memory_once)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "bool CopyUserMemoryTransaction" clsec_copy_user_memory_transaction)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "bool AddressSpaceReadUserMemory" clsec_as_read_user_memory)
+    host_kernel_function(clsec_vm_write_rx mm/address_space.cpp "bool AddressSpaceWriteUserMemory" clsec_as_write_user_memory)
+    host_kernel_function(clsec_vm_write_rx syscall/syscall.cpp "bool CrossAsTransfer" clsec_cross_as_transfer)
+endif()
+add_host_test(clsec_iommu_strict_require)
+target_compile_definitions(test_clsec_iommu_strict_require PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_clsec_iommu_strict_require
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+)

@@ -205,7 +205,9 @@ void DmaDeviceDetach(DmaDevice* dev);
 
 /// Remove a range previously registered with exactly the same (page-rounded)
 /// bounds. NotFound if no such range; any other error means the device may
-/// still reach the range and the caller must not reuse the memory. Busy when
+/// still reach the range and the caller must not reuse the memory. A failed
+/// IOMMU unmap is never reported as NotFound (a backend NotFound becomes
+/// IoError) and leaves the range stuck, so a retry unmaps again. Busy when
 /// the range is registered but another thread is mapping or unmapping it right
 /// now (e.g. a concurrent DmaDeviceDetach): its hardware state is not settled,
 /// so it is not safe to free.

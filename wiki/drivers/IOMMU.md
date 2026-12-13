@@ -75,7 +75,7 @@ device DMA at boot. Operators opt in per build:
 | Flag | Effect | Accessor |
 |------|--------|----------|
 | `DUETOS_IOMMU_ENABLE` | Allows `IommuEnableAtBoot` to flip translation on (still requires a discovered IOMMU) | `VtdEnableRequested()` / `IommuEnableEffective()` |
-| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection | `IommuRequireEffective()` |
+| `DUETOS_IOMMU_REQUIRE` | A failed `IommuEnableAtBoot` **panics** instead of silently leaving translation off — the deployment-safety gate release builds set so the kernel refuses to run without IOMMU protection. A Strict boot that refuses strict isolation (default domain not unity-only) counts as a failed enable. | `IommuRequireEffective()` |
 
 `IommuEnableEffective()` = `VtdEnableRequested() && IommuDetectedVendor() != None`.
 The boot site, not the driver, is responsible for consulting these gates;
@@ -191,7 +191,11 @@ With policy `Strict` and translation active there are three domain kinds:
    (`IommuLegacyIdentityCandidate`: xHCI 0C/03/30 and USB4 0C/03/40; display
    03/xx from Intel, AMD, NVIDIA, VMware SVGA, virtio-gpu; Wi-Fi 02/80 from
    Intel, Realtek, MediaTek, Broadcom), each with an
-   `[iommu] legacy-identity bdf=.. class=..` WARN line. Driverless functions
+   `[iommu] legacy-identity bdf=.. class=..` WARN line, followed by one
+   `[iommu] legacy-identity devices=<n>` summary (printed after the rows, so no
+   row is glued onto it; `iommu-smoke.sh` strict requires the summary on its own
+   line and `<n>` equal to the row count, with a `qemu-xhci` in the device set
+   so at least one row is checked). Driverless functions
    of those classes (UHCI/OHCI/EHCI, unknown vendors) stay unity-only. DP-20
    closes when that table is empty (xHCI and the GPU/display drivers remain).
    The decision still rests on the IDs the device reports, not on a driver
@@ -212,7 +216,9 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   before the memory is released (the PTEs may already be live); a failed
   rollback keeps the range registered as stuck and the frames leaked.
   `DmaUnmapRange` answers `Busy` (never the "safe to free" `NotFound`) for a
-  range another thread is mapping or unmapping, and `DmaDeviceAttach` answers
+  range another thread is mapping or unmapping, and never `NotFound` for a
+  failed IOMMU unmap either (a backend `NotFound` is reported as `IoError`, the
+  range stays stuck and `FreeDmaCoherent` leaks the frames), and `DmaDeviceAttach` answers
   `Busy` while a detach of the same BDF is in flight. `DmaRangeIsMapped` is
   bounded (fails closed after ~4M retries) so a panic-time caller cannot hang
   on a writer frozen inside its sequence window.
@@ -284,7 +290,11 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   vendor paging state does not confirm the default domain is unity-only after
   enable, the boot logs `[iommu] strict: default domain NOT unity-only ...
   strict isolation REFUSED` and `IommuStrictIsolationActive()` answers false:
-  no per-device domains, mm/dma stays bookkeeping, as in passthrough.
+  no per-device domains, mm/dma stays bookkeeping, as in passthrough. Under
+  `DUETOS_IOMMU_REQUIRE` the refusal is a failed enable
+  (`IommuApplyStrictDefaultDomainVerdict` returns `BadState`, so
+  `IommuEnableAtBoot` fails and boot panics in `boot/iommu`) instead of a boot
+  that continues non-strict.
 - **VT-d keeps Compatibility Format Interrupts allowed** (GCMD.CFI) until
   MSI / MSI-X are routed through the IRT (`PciMsixRouteSimple` does not call
   `IommuAllocIntrRemapEntry` yet). "Interrupt remapping live" therefore covers

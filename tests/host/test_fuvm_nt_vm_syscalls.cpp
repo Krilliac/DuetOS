@@ -577,6 +577,24 @@ void TestProtectUntrackedRangeRules()
     EXPECT_EQ(g_m.protect_calls, 0u);
 }
 
+// cl-sec (1): a zero length is STATUS_INVALID_PARAMETER even with an unaligned
+// base, whose page-cover rounding would otherwise make it one whole page.
+void TestProtectUntrackedZeroSizeRefused()
+{
+    g_m.Reset();
+    auto tp = MakeProc();
+    g_m.current = tp->proc.get();
+    u64 base = 0;
+    EXPECT_EQ(Alloc(kSelf, 0, kPage, 0x04, reinterpret_cast<u64>(&base)), kStSuccess);
+    g_m.protect_calls = 0;
+    u32 old = 0xA5A5A5A5u;
+    EXPECT_EQ(Protect(kSelf, base + 0x10, 0, 0x02, reinterpret_cast<u64>(&old)), kStInvalidParameter);
+    EXPECT_EQ(Protect(kSelf, base, 0, 0x02, 0), kStInvalidParameter);
+    EXPECT_EQ(g_m.protect_calls, 0u);
+    EXPECT_EQ(old, 0xA5A5A5A5u); // nothing delivered
+    EXPECT_TRUE((mm::AddressSpaceProbePteRaw(&tp->as, base) & mm::kPageWritable) != 0);
+}
+
 void TestProtectTrackedResultsAndForeignCaller()
 {
     g_m.Reset();
@@ -614,6 +632,7 @@ int main()
     TestAllocateRefusalsAndRollback();
     TestProtectUntrackedRwToRxRefused();
     TestProtectUntrackedRangeRules();
+    TestProtectUntrackedZeroSizeRefused();
     TestProtectTrackedResultsAndForeignCaller();
     return ::duetos_host_test::finish_main("fuvm_nt_vm_syscalls");
 }

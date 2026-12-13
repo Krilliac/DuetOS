@@ -23,6 +23,7 @@
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "proc/resource_domain.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
 
@@ -227,10 +228,13 @@ constexpr u32 kDynPathMax = 128;
 // get STATUS_INSUFFICIENT_RESOURCES from NtCreateKey. A quarter of the pool
 // leaves room for at least three other writers. Auto-created parent keys
 // count against the creating process too; keys restored from the hive at
-// boot have no owner (owner_pid 0) and count against nobody.
-// GAP: the share is per process and per boot (restored keys carry no owner),
-// so a writer re-run every boot can still fill the pool over four boots —
-// revisit with a durable per-user owner persisted in the hive's k| record.
+// boot have no owner (quota_owner 0) and count against nobody. The share is
+// charged to the creator's spawn-tree ResourceDomain (DynKeyQuotaOwner), not
+// its pid: every child inherits the domain, so spawning children does not
+// reset the share.
+// GAP: the share is per boot (restored keys carry no owner), so a writer
+// re-run every boot can still fill the pool over four boots — revisit with a
+// durable per-user owner persisted in the hive's k| record.
 constexpr u32 kDynKeysPerProcess = kDynKeyCap / 4;
 constexpr u32 kMaxRegWatches = 32;
 constexpr u32 kMaxRegWatchesPerProcess = 8;
@@ -270,7 +274,7 @@ struct DynRegKey
     bool in_use;
     u8 _pad[3];
     u32 generation;
-    u64 owner_pid; // pid that created the key this boot; 0 = restored from the hive
+    u64 quota_owner; // DynKeyQuotaOwner of the creator this boot; 0 = restored from the hive
     char path_buf[kDynPathMax];
     RegKey key;
 };
@@ -674,11 +678,26 @@ bool IsPredefinedRoot(u64 root)
            root == kHkeyCurrentConfig;
 }
 
-// Claim a free dynamic slot for (root, path[0..len)) on behalf of
-// `owner_pid`. Returns the slot index, or kDynKeyCap when none is free.
+// Quota owner that a create by `proc` is charged to: its spawn-tree
+// ResourceDomain, which every child inherits (so a process cannot reset its
+// share by spawning children), or its pid when it has no valid domain. Domain
+// owners carry bit 63 and pids never do, so the two spaces cannot collide; 0
+// is reserved for "no owner" (hive restore).
+u64 DynKeyQuotaOwner(const core::Process* proc)
+{
+    static_assert(core::kResourceDomainCapacity <= 64u, "domain slot packs into bits 0..5");
+    static_assert(core::kResourceDomainGenerationMaximum < (1ULL << 57), "generation packs into bits 6..62");
+    const core::ResourceDomainKey domain = proc->resource_domain;
+    if (core::ResourceDomainKeyIsValid(domain))
+        return (1ULL << 63) | (domain.generation << 6) | static_cast<u64>(domain.slot);
+    return proc->pid;
+}
+
+// Claim a free dynamic slot for (root, path[0..len)) charged to
+// `quota_owner`. Returns the slot index, or kDynKeyCap when none is free.
 // Caller has checked that a slot is free and len < kDynPathMax; holds
 // g_sidecar_lock.
-u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 owner_pid)
+u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 quota_owner)
 {
     for (u32 s = 0; s < kDynKeyCap; ++s)
     {
@@ -688,7 +707,7 @@ u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 owner_pid)
             g_dyn_keys[s].path_buf[j] = path[j];
         g_dyn_keys[s].path_buf[len] = '\0';
         g_dyn_keys[s].in_use = true;
-        g_dyn_keys[s].owner_pid = owner_pid;
+        g_dyn_keys[s].quota_owner = quota_owner;
         g_dyn_keys[s].key.root = root;
         g_dyn_keys[s].key.path = g_dyn_keys[s].path_buf;
         g_dyn_keys[s].key.values = nullptr;
@@ -719,7 +738,7 @@ void FreeDynSlotLocked(u32 i)
     }
     g_dyn_keys[i].in_use = false;
     ++g_dyn_keys[i].generation;
-    g_dyn_keys[i].owner_pid = 0;
+    g_dyn_keys[i].quota_owner = 0;
     ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
     g_dyn_keys[i].key.root = 0;
     g_dyn_keys[i].key.path = "";
@@ -757,7 +776,7 @@ enum class DynCreateStatus : u8
     Ok,        // key found or created
     BadPath,   // empty, non-canonical (empty component) or longer than kDynPathMax
     PoolFull,  // not enough free slots for the key and its missing parents
-    OverQuota, // the creating process would exceed kDynKeysPerProcess
+    OverQuota, // the creator's quota owner would exceed kDynKeysPerProcess
 };
 
 // Outcome of CreateDynKeyLocked. `slots[0..count)` are the slots this call
@@ -777,11 +796,11 @@ static_assert(kDynKeyCap <= 255, "DynCreateResult::slots stores slot indices as 
 // Find or create (root, path), creating missing intermediate parents so
 // EnumerateKey walks cleanly. All-or-nothing: the path, the number of free
 // slots and the owner's quota are checked before any slot is claimed, so a
-// refused create never leaves orphan parent keys behind. `owner_pid` is the
-// creating process (its kDynKeysPerProcess share is enforced) or 0 for a
-// hive restore (no quota). Caller holds g_sidecar_lock; `out` must not be
+// refused create never leaves orphan parent keys behind. `quota_owner` is the
+// creator's DynKeyQuotaOwner (its kDynKeysPerProcess share is enforced) or 0
+// for a hive restore (no quota). Caller holds g_sidecar_lock; `out` must not be
 // null.
-void CreateDynKeyLocked(u64 root, const char* path, u64 owner_pid, DynCreateResult* out)
+void CreateDynKeyLocked(u64 root, const char* path, u64 quota_owner, DynCreateResult* out)
 {
     out->key = nullptr;
     out->status = DynCreateStatus::Ok;
@@ -823,7 +842,7 @@ void CreateDynKeyLocked(u64 root, const char* path, u64 owner_pid, DynCreateResu
     {
         if (!g_dyn_keys[s].in_use)
             ++free_slots;
-        else if (owner_pid != 0 && g_dyn_keys[s].owner_pid == owner_pid)
+        else if (quota_owner != 0 && g_dyn_keys[s].quota_owner == quota_owner)
             ++owned;
     }
     if (free_slots < needed)
@@ -831,7 +850,7 @@ void CreateDynKeyLocked(u64 root, const char* path, u64 owner_pid, DynCreateResu
         out->status = DynCreateStatus::PoolFull;
         return;
     }
-    if (owner_pid != 0 && owned + needed > kDynKeysPerProcess)
+    if (quota_owner != 0 && owned + needed > kDynKeysPerProcess)
     {
         out->status = DynCreateStatus::OverQuota;
         return;
@@ -840,7 +859,7 @@ void CreateDynKeyLocked(u64 root, const char* path, u64 owner_pid, DynCreateResu
     {
         if (i < len && (path[i] != '\\' || PrefixKeyExistsLocked(root, path, i)))
             continue;
-        const u32 s = ClaimDynSlotLocked(root, path, i, owner_pid);
+        const u32 s = ClaimDynSlotLocked(root, path, i, quota_owner);
         out->slots[out->count] = static_cast<u8>(s);
         out->gens[out->count] = g_dyn_keys[s].generation;
         ++out->count;
@@ -2093,8 +2112,8 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
 // already freed or reused (generation moved on) is skipped, and a key that
 // gained a subkey or a value is kept, because it is now someone else's
 // data. Returns true iff any claimed key was kept, in which case the
-// caller still owes the save and the change notification. Caller holds
-// g_sidecar_lock.
+// caller still owes the change notification (it re-saves the hive either
+// way). Caller holds g_sidecar_lock.
 bool RollbackCreatedKeysLocked(const DynCreateResult& created)
 {
     bool kept = false;
@@ -2183,7 +2202,7 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         // A parent deleted since SlotForHandle must not get a child.
         if (parent_key != nullptr && !KeyHandleLiveLocked(parent_key, parent_gen))
             return kNtStatusKeyDeleted;
-        CreateDynKeyLocked(root_sentinel, full_path, proc->pid, &created);
+        CreateDynKeyLocked(root_sentinel, full_path, DynKeyQuotaOwner(proc), &created);
         key_gen = KeyGenerationLocked(created.key);
     }
     const RegKey* key = created.key;
@@ -2215,17 +2234,23 @@ i64 DoCreateKey(arch::TrapFrame* frame)
     }
     if (fail_status != kNtStatusSuccess)
     {
+        if (!created_new)
+            return fail_status;
         bool kept = false;
-        if (created_new)
         {
             sync::SpinLockGuard guard(g_sidecar_lock);
             kept = RollbackCreatedKeysLocked(created);
         }
+        // Re-save whether the claimed keys were kept or freed: a save by
+        // another thread while they sat in the pool (any create / set /
+        // delete in the window) may already have persisted them, so the
+        // hive cannot be assumed unchanged and is rewritten from the pool
+        // as it now stands.
+        (void)RegistryHiveSave();
         if (kept)
         {
             // Another thread built on a key this call created; it stays,
-            // so persist it and tell the watchers like any other create.
-            (void)RegistryHiveSave();
+            // so tell the watchers like any other create.
             NotifyWatchesForKeyTreeMutation(root_sentinel, full_path);
         }
         return fail_status;

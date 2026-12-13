@@ -384,10 +384,22 @@ bool IommuRequireEffective();
 ///   - AMD: AmdViProgramAndEnable
 ///   - Both: enables both
 ///   - None: no-op (returns Ok)
+/// Under Strict, a default domain that is not unity-only refuses strict
+/// isolation (see IommuApplyStrictDefaultDomainVerdict); with
+/// DUETOS_IOMMU_REQUIRE that refusal is returned as BadState.
 /// When `IommuIntrRemapRequested()` is true AND translation activation
 /// succeeded, also invokes `IommuEnableIntrRemapAtBoot()`. Default boots
 /// without `iommu=intremap` perform zero IRTA / GCMD.IRE writes.
 ::duetos::core::Result<void> IommuEnableAtBoot();
+
+/// Strict-policy verdict on the confirmed default domain, applied by
+/// IommuEnableAtBoot after translation is on. `unity_only` false (the default
+/// domain still identity-maps RAM) refuses strict isolation: every later
+/// IommuStrictIsolationActive() answers false and mm/dma stays bookkeeping.
+/// Returns BadState in that case when `require` (DUETOS_IOMMU_REQUIRE) is set,
+/// so the boot fails closed instead of running non-strict; Ok otherwise.
+/// Boot-time, single caller (BSP, before drivers probe); exposed for host tests.
+::duetos::core::Result<void> IommuApplyStrictDefaultDomainVerdict(bool unity_only, bool require);
 
 /// Configure whether live Interrupt Remapping (`iommu=intremap`) was
 /// explicitly opted-in on the boot command line. Default is false.

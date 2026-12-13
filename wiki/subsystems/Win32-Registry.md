@@ -131,14 +131,20 @@ oversized path leaves no orphan parent keys behind, and a create whose
 handle cannot be handed out (the 8-entry per-process handle table is
 full, or the out pointer faults) rolls back the keys it claimed. A key
 another thread gave a subkey or a value in that window is kept (it is
-now someone else's data) and saved. Rules for the key set:
+now someone else's data) and its watchers are signalled. The rollback
+re-saves the hive whether it kept or freed the keys: any save another
+thread made in the window already persisted them. Rules for the key set:
 
-- **Per-process quota.** One process may hold at most 16 of the 64
-  slots (a quarter; auto-created parents count against it), so one
+- **Per-spawn-tree quota.** One spawn tree may hold at most 16 of the
+  64 slots (a quarter; auto-created parents count against it), so one
   writer cannot fill the persisted pool for everyone else; past it
   `NtCreateKey` returns `STATUS_INSUFFICIENT_RESOURCES`
-  (`ERROR_NOT_ENOUGH_MEMORY`). Deleting a key returns its slot to its
-  creator's share, whoever deletes it.
+  (`ERROR_NOT_ENOUGH_MEMORY`). The share is charged to the creator's
+  `ResourceDomain`, which every child inherits, so spawning children
+  does not buy a fresh share (a process without a valid domain falls
+  back to its pid). Processes the kernel starts each get their own
+  domain; a launcher's children share the launcher's 16. Deleting a key
+  returns its slot to its creator's share, whoever deletes it.
 - **Paths are canonical.** Create, open and delete collapse runs of
   backslashes and drop leading / trailing ones (`A\\B\` names
   `A\B`), and the pool refuses any other spelling, hive records
@@ -253,9 +259,11 @@ enumerated once, all-or-nothing create, app-created keys and empty keys
 surviving a reload, `FlushKey` handle check and I/O-failure status),
 and `tests/host/test_fureg_registry_security.cpp` (`FlushKey` cap gate,
 create rollback on a full handle table and a faulting out pointer, the
-keep-what-others-built rule, parent-generation re-check on delete by
-subkey, canonical paths at create / open / hive load, the per-process
-quota, and a threaded create / set / delete stress over the real lock
+keep-what-others-built rule with its save and watcher signal, the
+re-save after a rollback that freed every claimed key, parent-generation
+re-check on delete by subkey, canonical paths at create / open / hive
+load, the per-spawn-tree quota (a child shares its parent's domain
+share), and a threaded create / set / delete stress over the real lock
 discipline).
 
 ## Capability Gates
@@ -325,9 +333,9 @@ issue this syscall.
 - **Hive size cap** — 32 sidecar slots; refusal once full. Increases
   belong in a Roadmap entry.
 - **Path length cap** — 128 chars. Names — 64. Payload — 256 bytes.
-- **Key quota is per process and per boot.** Keys restored from the
-  hive have no owner, so a process that is re-run on every boot can add
-  16 more keys each boot; four boots can still fill the pool. Closing
+- **Key quota is per boot.** Keys restored from the hive have no
+  owner, so a spawn tree that is re-run on every boot can add 16 more
+  keys each boot; four boots can still fill the pool. Closing
   that needs a durable owner (per-user, persisted in the `k|` record) —
   a hive-format change (`// GAP:` at `kDynKeysPerProcess`).
 - **No persistence schema migration.** Format changes need a manual

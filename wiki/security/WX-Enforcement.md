@@ -62,6 +62,8 @@ via `NtProtectVirtualMemory`. Both are now closed:
   untracked `SYS_VM_PROTECT` grant `PAGE_EXECUTE(_READ)` without
   `kCapJitCode` on a page that was never writable (so it can only hold
   zeros), while the tracker refuses every executable protection without it.
+  A zero length is `STATUS_INVALID_PARAMETER` on both paths (an unaligned
+  base with size 0 no longer re-protects the page holding it).
 - **Foreign JIT regions** — `SYS_VM_PROTECT` on another process (gated on
   `kCapDebug`) reaches that process's JIT regions only if the *caller*
   also holds `kCapJitCode`; the target's `jit=1` + `kCapJitCode` say what
@@ -70,6 +72,17 @@ via `NtProtectVirtualMemory`. Both are now closed:
   (RW to RX and RX to RW). `kCapDebug` alone still re-protects, decommits
   and releases a target's non-JIT regions, as it already allowed foreign
   unmap.
+- **Foreign writes** — `SYS_PROCESS_VM_WRITE` (`NtWriteVirtualMemory`,
+  `kCapDebug`) cannot fill an executable page of another process, so the
+  "never-writable RX page without `kCapJitCode`" asymmetry above does not
+  become "write code, then run it" for a debugger. `CrossAsTransfer`
+  writes through `AddressSpaceWriteUserMemory`, which refuses any PTE
+  without the hardware W bit unless it carries `kPageUserCow`, and the COW
+  state machine never puts `kPageUserCow` on an executable PTE (fork shares
+  never-writable pages read-only; a protection change to a non-writable
+  value clears it, and only a writable, hence NX, request sets it). A JIT page in its RX state is refused the same way. Proven by
+  `tests/host/test_clsec_vm_write_rx.cpp` (verbatim `CrossAsTransfer` and
+  user-copy transaction).
 - **Image code pages** — `VirtualProtect` outside a tracked region reports
   an image code page's old protection as `PAGE_EXECUTE_READ`, and refuses
   every executable new protection. A protect-patch-restore sequence on

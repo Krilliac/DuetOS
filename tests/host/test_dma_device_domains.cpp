@@ -124,6 +124,8 @@ struct FakeIommu
     bool fail_map = false;
     bool fail_unmap = false;
     bool fail_detach = false;
+    // Error code a failed unmap reports (cl-sec: a backend may answer NotFound).
+    ErrorCode unmap_error = ErrorCode::IoError;
     // Write the leaf entries, then report failure (a failed IOTLB flush after
     // the page-table write: the device can already reach the range).
     bool map_then_fail = false;
@@ -168,7 +170,7 @@ core::Result<void> FakeUnmap(u16 domain, mm::PhysAddr phys, u64 bytes)
     }
     std::lock_guard<std::mutex> lk(g_iommu.mu);
     if (g_iommu.fail_unmap)
-        return core::Err{ErrorCode::IoError};
+        return core::Err{g_iommu.unmap_error};
     for (u64 p = phys; p < phys + bytes; p += 4096)
         g_iommu.mapped_pages.erase({domain, p});
     return {};
@@ -197,6 +199,7 @@ void ResetAll(bool with_ops)
         g_iommu.map_writes.clear();
         g_iommu.fail_attach = g_iommu.fail_map = g_iommu.fail_unmap = g_iommu.fail_detach = false;
         g_iommu.map_then_fail = false;
+        g_iommu.unmap_error = ErrorCode::IoError;
     }
     g_iommu.unmap_gate = false;
     g_iommu.unmap_parked = false;
@@ -336,6 +339,44 @@ void TestUnmapFailureLeaksFrames()
     g_iommu.fail_unmap = false;
     mm::FreeDmaCoherent(b.value());
     EXPECT_EQ(g_frees.load(), 1u);
+}
+
+// cl-sec (3): an IOMMU backend whose unmap fails with NotFound must not be
+// mistaken for the registry's "no such range" answer. DmaUnmapRange used to
+// return the backend's code unchanged, so FreeDmaCoherent freed frames the
+// device could still reach.
+void TestBackendNotFoundUnmapStillLeaks()
+{
+    ResetAll(true);
+    auto a = mm::DmaDeviceAttach(0, 0, 9, 0, "xhci");
+    if (!a.has_value())
+    {
+        EXPECT_TRUE(false);
+        return;
+    }
+    mm::DmaDevice& dev = *a.value();
+    auto b = mm::AllocDmaCoherent(dev, 2 * 4096, mm::Zone::Normal);
+    if (!b.has_value())
+    {
+        EXPECT_TRUE(false);
+        return;
+    }
+    const mm::DmaBuffer buf = b.value();
+    g_iommu.fail_unmap = true;
+    g_iommu.unmap_error = ErrorCode::NotFound;
+    auto u = mm::DmaUnmapRange(dev, buf.phys, buf.bytes);
+    EXPECT_TRUE(!u.has_value() && u.error() != ErrorCode::NotFound);
+    EXPECT_EQ(MappedPages(), 2u); // the device still reaches it
+    mm::FreeDmaCoherent(buf);     // retries the unmap, fails again: leak
+    EXPECT_EQ(g_frees.load(), 0u);
+    EXPECT_TRUE(PoolPageUsed(buf.phys));
+    EXPECT_TRUE(PoolPageUsed(buf.phys + 4096));
+    // Once the hardware unmap works the stuck range is torn down and freed.
+    g_iommu.fail_unmap = false;
+    mm::FreeDmaCoherent(buf);
+    EXPECT_EQ(MappedPages(), 0u);
+    EXPECT_EQ(g_frees.load(), 1u);
+    EXPECT_FALSE(PoolPageUsed(buf.phys));
 }
 
 void TestMapFailureFreesAndReports()
@@ -681,6 +722,7 @@ int main()
     TestAttachIsolatesAndIsIdempotent();
     TestAllocMapsAndFreeUnmapsBeforeFree();
     TestUnmapFailureLeaksFrames();
+    TestBackendNotFoundUnmapStillLeaks();
     TestMapFailureFreesAndReports();
     TestAttachFailureReleasesSlot();
     TestRangesCoalesceAndExactUnmap();

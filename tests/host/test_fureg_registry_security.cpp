@@ -20,6 +20,12 @@
 //                 processes, with the spinlocks mapped onto a real mutex,
 //                 leave no orphan or non-canonical key and respect the quota.
 //
+//   cl-sec:       a create rollback that frees every claimed key re-saves
+//                 the hive (a save by another thread in the window had
+//                 persisted them); the kept-keys path saves and signals the
+//                 watchers; the key quota is charged to the spawn-tree
+//                 ResourceDomain, so a child cannot reset its parent's share.
+//
 // The interleaving tests hook the spinlock fake: ArmLockHook(n, fn) runs
 // `fn` immediately before the n-th spinlock acquisition after arming, i.e.
 // in a window where the syscall under test holds no lock.
@@ -79,6 +85,12 @@ thread_local core::Process* g_current = nullptr;
 bool g_deny_fs_write = false;              // ProcessHasCap(kCapFsWrite) fails
 const void* g_fail_copy_to_user = nullptr; // CopyToUser to this address faults
 std::atomic<bool> g_volume_present{true};  // false: no FAT32 root (saves are NoVolume)
+
+// Watch event plumbing (cl-sec): HandleTableLookupRef hands out this event
+// while g_watch_event_live is set, and KEventSet records every signal.
+ipc::KEvent g_watch_event{};
+bool g_watch_event_live = false;
+std::vector<ipc::KEvent*> g_events_set;
 
 // Spinlock fake: one recursive mutex stands in for every SpinLock, so the
 // threaded test really serialises the registry's critical sections (one
@@ -190,15 +202,18 @@ bool CopyFromUser(void* kernel_dst, const void* user_src, u64 len)
 }
 } // namespace duetos::mm
 
-// Change-notification plumbing: linked, never reached (no watch is
-// registered here).
+// Change-notification plumbing: only the async watch path is driven (the
+// cl-sec kept-keys test registers one); the sync path stays unreachable.
 namespace duetos::ipc
 {
 ::duetos::core::Result<KEvent*> KEventCreate(bool, bool)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
 }
-void KEventSet(KEvent*) {}
+void KEventSet(KEvent* ev)
+{
+    g_events_set.push_back(ev);
+}
 KEventWaitResult KEventWait(KEvent*)
 {
     return KEventWaitResult::Signaled;
@@ -216,9 +231,9 @@ u32 KObjectRefcount(const KObject*)
 {
     return 0;
 }
-KObject* HandleTableLookupRef(HandleTable&, Handle, KObjectType, u64)
+KObject* HandleTableLookupRef(HandleTable&, Handle, KObjectType type, u64)
 {
-    return nullptr;
+    return (g_watch_event_live && type == KObjectType::Event) ? &g_watch_event.base : nullptr;
 }
 } // namespace duetos::ipc
 
@@ -374,6 +389,18 @@ u64 Flush(u64 handle)
     return Sys(reg::kOpFlushKey, handle);
 }
 
+// Register an async REG_NOTIFY_CHANGE_NAME watch on all of HKCU for the
+// current process, backed by g_watch_event.
+u64 WatchHkcuSubtree()
+{
+    u64 event_handle = 0;
+    if (!ipc::HandleEncodeTagged(ipc::HandleEncode(1, 1), static_cast<u32>(core::Process::kWin32EventBase),
+                                 &event_handle))
+        return ~0ull;
+    g_watch_event_live = true;
+    return Sys(reg::kOpNotifyChangeKey, reg::kHkeyCurrentUser, 0x3 /* subtree | async */, 0x1 /* name */, event_handle);
+}
+
 // True iff (HKCU, path) can be opened by the current process.
 bool Exists(const char* path)
 {
@@ -505,20 +532,37 @@ void TestCreateRollbackKeepsKeysOthersBuiltOn()
         held.push_back(x);
     }
     u64 inner_status = ~0ull;
+    u64 watch_status = ~0ull;
+    bool hive_had_keys = true;
     // Acquisition 1 is DoCreateKey's g_sidecar_lock hold; 2 is
     // OpAllocateSlot's handle lock (which then finds the table full).
     ArmLockHook(2,
-                [&inner_status]
+                [&inner_status, &watch_status, &hive_had_keys]
                 {
                     g_current = &g_proc2;
+                    // cl-sec: the inner create's own save finds no volume, so
+                    // only the outer create's kept-keys path can persist the
+                    // keys; the watch registered after it can only be signalled
+                    // by that path too.
+                    g_volume_present = false;
                     u64 c = 0;
                     inner_status = Create(reg::kHkeyCurrentUser, "Software\\FuKeep\\Leaf\\Child", &c);
                     (void)Close(c);
+                    g_volume_present = true;
+                    hive_had_keys = HiveHas("FuKeep");
+                    watch_status = WatchHkcuSubtree();
                     g_current = &g_proc;
                 });
     u64 h = 0;
     CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\FuKeep\\Leaf", &h), kStatusInsufficientResources);
     CHECK_EQ(inner_status, kStatusSuccess);
+    CHECK_EQ(watch_status, kStatusSuccess);
+    EXPECT_TRUE(!hive_had_keys);
+    EXPECT_TRUE(HiveHas("Software\\FuKeep\\Leaf\\Child")); // the kept keys were saved
+    CHECK_EQ(g_events_set.size(), 1u);                     // and the watcher was told
+    EXPECT_TRUE(!g_events_set.empty() && g_events_set.back() == &g_watch_event);
+    g_watch_event_live = false;
+    g_events_set.clear();
     for (u64 x : held)
         CHECK_EQ(Close(x), kStatusSuccess);
     EXPECT_TRUE(Exists("Software\\FuKeep\\Leaf\\Child"));
@@ -528,6 +572,88 @@ void TestCreateRollbackKeepsKeysOthersBuiltOn()
     CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\FuKeep\\Leaf\\Child"), kStatusSuccess);
     CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\FuKeep\\Leaf"), kStatusSuccess);
     CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\FuKeep"), kStatusSuccess);
+}
+
+// cl-sec (6a): the rollback frees every key the create claimed, but process
+// 2 saved the hive while they sat in the pool, so the hive on disk lists
+// them. The rollback must re-save; it used to save only when a key was kept.
+void TestCreateRollbackFreedKeysResavesHive()
+{
+    std::vector<u64> held;
+    for (u64 i = 0; i < core::Process::kWin32RegistryCap; ++i)
+    {
+        u64 x = 0;
+        CHECK_EQ(Open(reg::kHkeyCurrentUser, "Software", &x), kStatusSuccess);
+        held.push_back(x);
+    }
+    const std::size_t before = DynKeyPaths().size(); // before arming: it takes the lock
+    u64 inner_status = ~0ull;
+    bool phantom_persisted = false;
+    ArmLockHook(2,
+                [&inner_status, &phantom_persisted]
+                {
+                    g_current = &g_proc2;
+                    u64 c = 0;
+                    inner_status = Create(reg::kHkeyCurrentUser, "Software\\FuOther", &c);
+                    (void)Close(c);
+                    phantom_persisted = HiveHas("Software\\FuGone\\Leaf");
+                    g_current = &g_proc;
+                });
+    u64 h = 0;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\FuGone\\Leaf", &h), kStatusInsufficientResources);
+    CHECK_EQ(inner_status, kStatusSuccess);
+    EXPECT_TRUE(phantom_persisted);             // the window really was observable
+    CHECK_EQ(DynKeyPaths().size(), before + 1); // FuGone + Leaf freed, FuOther stays
+    EXPECT_TRUE(!HiveHas("FuGone"));
+    EXPECT_TRUE(HiveHas("Software\\FuOther"));
+    for (u64 x : held)
+        CHECK_EQ(Close(x), kStatusSuccess);
+    CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\FuOther"), kStatusSuccess);
+    CheckPoolInvariants();
+}
+
+// cl-sec (6b): the per-process share is charged to the spawn-tree
+// ResourceDomain. A child (same inherited domain, new pid) used to start a
+// fresh 16-key share, so a process could fill the pool by spawning children.
+void TestKeyQuotaChargedToSpawnTree()
+{
+    constexpr u32 kQuota = reg::detail::kDynKeyPoolSize / 4;
+    static core::Process parent{};
+    static core::Process child{};
+    static core::Process stranger{};
+    parent.pid = 70;
+    parent.resource_domain = core::ResourceDomainKey{5u, 9u};
+    child.pid = 71;
+    child.resource_domain = parent.resource_domain; // inherited at spawn
+    stranger.pid = 72;
+    stranger.resource_domain = core::ResourceDomainKey{6u, 3u};
+    std::vector<std::string> made;
+    u64 h = 0;
+    // "Software\\FuDom" (auto-created) + 7 leaves by the parent = 8 slots,
+    // 8 more leaves by the child = the domain's 16.
+    for (u32 i = 0; i + 1 < kQuota; ++i)
+    {
+        g_current = (i < kQuota / 2 - 1) ? &parent : &child;
+        const std::string p = "Software\\FuDom\\K" + std::to_string(i);
+        CHECK_EQ(Create(reg::kHkeyCurrentUser, p.c_str(), &h), kStatusSuccess);
+        CHECK_EQ(Close(h), kStatusSuccess);
+        made.push_back(p);
+    }
+    g_current = &child;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\FuDom\\Over", &h), kStatusInsufficientResources);
+    g_current = &parent;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\FuDom\\Over", &h), kStatusInsufficientResources);
+    EXPECT_TRUE(!Exists("Software\\FuDom\\Over"));
+    // Another spawn tree keeps its own share.
+    g_current = &stranger;
+    CHECK_EQ(Create(reg::kHkeyCurrentUser, "Software\\FuDom\\Stranger", &h), kStatusSuccess);
+    CHECK_EQ(Close(h), kStatusSuccess);
+    made.push_back("Software\\FuDom\\Stranger");
+    g_current = &g_proc;
+    for (const std::string& p : made)
+        CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, p.c_str()), kStatusSuccess);
+    CHECK_EQ(DeleteKey(reg::kHkeyCurrentUser, "Software\\FuDom"), kStatusSuccess);
+    CheckPoolInvariants();
 }
 
 // Delete gen: DeleteKey(parent handle, "Victim") while the parent is
@@ -759,6 +885,8 @@ int main()
     TestCreateRollsBackWhenHandleTableFull();
     TestCreateRollsBackWhenOutPointerFaults();
     TestCreateRollbackKeepsKeysOthersBuiltOn();
+    TestCreateRollbackFreedKeysResavesHive();
+    TestKeyQuotaChargedToSpawnTree();
     TestDeleteRechecksParentGeneration();
     TestDoubledSeparatorsAreCanonicalised();
     TestPerProcessKeyQuota();

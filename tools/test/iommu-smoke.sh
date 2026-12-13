@@ -14,6 +14,7 @@
 # Env vars:
 #   DUETOS_PRESET   — kernel preset (default x86_64-debug)
 #   DUETOS_TIMEOUT  — wall-clock cap in seconds (default 60)
+#   LOG             — serial log path (default build/<preset>/iommu-smoke-<vendor>.log)
 #   IOMMU_VENDOR    — "intel" (default), "amd", or "intel-intremap" — picks
 #                     which QEMU IOMMU device to plug in. Both paths exist in
 #                     the kernel; default to intel because it matches the slice
@@ -239,7 +240,9 @@ if [[ ! -f "${OVMF_VARS}" ]]; then
     cp /usr/share/OVMF/OVMF_VARS_4M.fd "${OVMF_VARS}"
 fi
 
-LOG="${LOG:-/tmp/iommu-smoke.log}"
+# Per build tree and vendor by default: a shared /tmp name let concurrent runs
+# (other worktrees, the other vendor) overwrite each other's serial log.
+LOG="${LOG:-${BUILD_DIR}/iommu-smoke-${VENDOR}.log}"
 
 # Late-boot liveness marker: printed by the timer IRQ handler
 # (kernel/arch/x86_64/timer.cpp) every 5 s of ticks. It can only appear if
@@ -277,6 +280,9 @@ if [[ "${STRICT}" == "1" ]]; then
         -netdev "user,id=net1" -device "virtio-net-pci,netdev=net1${VPLAT}"
         -device "virtio-rng-pci${VPLAT}"
         -device "virtio-balloon-pci${VPLAT}"
+        # An unconverted class (xHCI 0C/03/30): exercises the legacy-identity
+        # row + summary gate below with at least one real device.
+        -device "qemu-xhci"
     )
 fi
 # The exit status is captured, not discarded: with -no-shutdown the guest
@@ -370,6 +376,17 @@ elif [[ "${STRICT}" == "1" ]]; then
         grep -qiE "class=(0C/03|03/[0-9A-F]{2}|02/80)/" <<< "${lline}" ||
             fail_dp20 "unexpected legacy-identity device: ${lline}"
     done < <(grep -E "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)
+    # Every assigned device must have its own line-anchored row: the summary
+    # count has to be on a line of its own and equal the number of rows the
+    # class gate above just checked (a row glued onto another line escapes it).
+    LEGACY_SUMMARY="$(grep -E "^\[iommu\] legacy-identity devices=" "${LOG}" | tail -1 || true)"
+    LEGACY_SUMMARY="${LEGACY_SUMMARY%$'\r'}"
+    [[ "${LEGACY_SUMMARY}" =~ ^\[iommu\]\ legacy-identity\ devices=([0-9]+)$ ]] ||
+        fail_dp20 "legacy-identity summary line is '${LEGACY_SUMMARY:-absent}', want '[iommu] legacy-identity devices=<n>'"
+    LEGACY_COUNT="${BASH_REMATCH[1]}"
+    LEGACY_ROWS="$(grep -cE "^\[iommu\] legacy-identity bdf=" "${LOG}" || true)"
+    [[ "${LEGACY_COUNT}" == "${LEGACY_ROWS}" ]] ||
+        fail_dp20 "legacy-identity devices=${LEGACY_COUNT} but ${LEGACY_ROWS} line-anchored device rows"
     if [[ "${VIRTIO_PLATFORM}" == "0" ]]; then
         grep -qE "ACCESS_PLATFORM" "${LOG}" ||
             fail_dp20 "virtio without iommu_platform: kernel did not log the missing ACCESS_PLATFORM"

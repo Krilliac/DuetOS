@@ -2327,7 +2327,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // Same gate as SYS_VM_ALLOCATE: AddressSpaceProtectUserPage
         // panics on a kernel-half virt, so refuse out-of-range inputs
         // here instead of letting an unprivileged caller DoS the kernel.
-        if (aligned_size == 0 || !mm::IsUserAddressRangeForMode(aligned_base, aligned_size, target->user_is_pe32))
+        // A zero length is refused outright, as NtProtectVirtualMemory does
+        // (and as the tracked path below does): with an unaligned base the
+        // page-cover rounding alone would turn size 0 into one whole page.
+        if (size == 0 || aligned_size == 0 ||
+            !mm::IsUserAddressRangeForMode(aligned_base, aligned_size, target->user_is_pe32))
         {
             frame->rax = kStatusInvalidParameter;
             return;
