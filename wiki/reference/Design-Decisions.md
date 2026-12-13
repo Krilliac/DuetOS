@@ -16647,3 +16647,14 @@ Every dynamic key path is stored in one canonical spelling: no leading or traili
 
 ### Syscall matrix status is derived from the dispatcher arm and handler body, not from HandlerState (fu-misc, 2026-12-13)
 gen-syscall-matrix.py reads each DispatchSyscall case and the i64 handler it reaches in any kernel/subsystems/linux/*.cpp to set owner and implemented/refused/unimplemented; the kernel HandlerState stays a source-shape heuristic (Do<Name> in syscall*.cpp) because widening it would change syscall_scan coverage, the boot coverage counts and check-syscall-ownership. CI enforces freshness with tools/test/test-syscall-matrix-fresh.py.
+
+### Win32 media DLLs: DXGI back-buffer lifetime, no fake D3D9Ex, synchronous XAudio2 (2026-12-13, lane w3e-g4)
+- DXGI/D3D11 ResizeBuffers returns DXGI_ERROR_INVALID_CALL while any back-buffer reference is alive: a DXGI GetBuffer bridge, a D3D11 view on one, or a caller reference to the D3D11 chain's cached texture. D3D11 views on a bridge AddRef the bridge, which pins the chain. GetBuffer for any IID other than ID3D11Texture2D, ID3D11Resource or IUnknown is E_NOINTERFACE.
+- Direct3DCreate9Ex returns D3DERR_NOTAVAILABLE and QueryInterface refuses IDirect3D9Ex until real Ex vtables exist (5 + 15 methods).
+- XAudio2 source voices consume their buffer queue synchronously inside Start and SubmitSourceBuffer. There is no engine thread; the kernel audio ring paces playback. A Submit or Stop from a callback joins the pass that is already running.
+- The D2D1 render target and IDWriteTextFormat use the exact SDK slot order. The v0 aliases at d2d1 slots 26/28/29/32/38/57 and dwrite slot 18 are removed, not kept beside the SDK slots.
+
+Rejected:
+- A refcounted DxBackBuffer shared by chain, bridges and textures that survives a resize. DXGI already requires callers to release first, and it would keep a stale-size buffer drawable after the resize.
+- Handing out the 17-slot IDirect3D9 object as IDirect3D9Ex, which lets CreateDeviceEx (slot 20) call past the end of the table.
+- Keeping the v0 smoke-compatibility vtable aliases. They put a different method with a different signature on an SDK slot.

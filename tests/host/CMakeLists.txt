@@ -6632,6 +6632,23 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_network.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_storage.cmake")
 # dp20-fix: DP-20 review fixes. test_iommu_hw_wave23 now runs a threaded IrEnableGuard contention test (acceptance A8).
 target_link_libraries(test_iommu_hw_wave23 PRIVATE Threads::Threads)
+# w3e-g4: Win32 graphics/audio/media DLL fixes (E-B16/B17/B29/B30/B31/B33/B52/B53/B54/B62/B63/B64/B65/B32, U26/U27/U29/U31).
+# Each test compiles the shipping DLL source verbatim with its int-0x80 helpers replaced by host mocks; GNU inline asm keeps them off MSVC.
+if(NOT MSVC)
+    foreach(_w3eg4 d3d12_fence dxgi_lifetime d3d11_lifetime d3d9 dwrite_slots d2d1_slots xaudio2 winmm gdiplus imm32 gdi32_dibits)
+        add_executable(test_w3eg4_${_w3eg4} test_w3eg4_${_w3eg4}.c)
+        target_compile_options(
+            test_w3eg4_${_w3eg4}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter -Wno-missing-field-initializers
+        )
+        add_test(NAME w3eg4_${_w3eg4} COMMAND test_w3eg4_${_w3eg4})
+    endforeach()
+    target_link_libraries(test_w3eg4_winmm PRIVATE Threads::Threads)
+else()
+    message(STATUS "w3e-g4 Win32 DLL host tests skipped: MSVC builds cannot compile the GNU inline asm in the DLL TUs")
+endif()
 # fu-reg: Win32 registry security follow-up ([w3b-g]): FlushKey kCapFsWrite gate, CreateKey rollback when the handle cannot be handed out, DeleteKey parent-generation re-check, canonical key paths (create, open and hive load), per-process dynamic key quota, and a threaded create/delete/set stress over the real registry locks.
 add_host_test(fureg_registry_security)
 target_compile_definitions(test_fureg_registry_security PRIVATE DUETOS_HOST_TEST=1)

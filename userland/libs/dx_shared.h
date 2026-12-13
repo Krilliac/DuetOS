@@ -221,6 +221,27 @@ static inline void dx_gfx_trace(int kind)
     (void)discard;
 }
 
+/* SYS_EVENT_SET = 31 — signal a kernel event handle (the syscall behind
+ * kernel32!SetEvent; rdi = handle, rax = 0 on success). Used by D3D12
+ * ID3D12Fence::SetEventOnCompletion. */
+static inline int dx_event_set(HANDLE h)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)h) : "memory");
+    return rv == 0;
+}
+
+/* SYS_SLEEP_MS = 19 — block the calling thread for `ms` milliseconds. */
+static inline void dx_sleep_ms(DWORD ms)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)ms)
+                     : "memory");
+    (void)discard;
+}
+
 /* SYS_WIN_GET_RECT = 70 — read window client geometry into a user RECT
  * { i32 left, top, right, bottom }. rdi = hwnd, rsi = selector (1 = client
  * rect), rdx = user RECT*. Returns 1 on success. */

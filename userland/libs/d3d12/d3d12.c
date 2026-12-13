@@ -440,13 +440,67 @@ static D12HeapImpl* heap_alloc(UINT type, UINT num)
  * ---------------------------------------------------------------- */
 
 #define FENCE_VTBL_SLOTS 11
+#define D12_FENCE_MAX_WAITERS 16
 
+/* One pending SetEventOnCompletion: `evt` is signalled once the fence
+ * value reaches `target`. */
+typedef struct D12FenceWaiter
+{
+    UINT64 target;
+    HANDLE evt;
+} D12FenceWaiter;
+
+/* ID3D12Fence is free-threaded: a render thread may Signal while another
+ * thread arms SetEventOnCompletion. `lock` (a test-and-set spinlock) guards
+ * `waiters` / `waiter_count`; `value` is read and written atomically so
+ * GetCompletedValue and the NULL-event wait need no lock. Events are fired
+ * after the lock is dropped so a SYS_EVENT_SET wake never runs under it. */
 struct D12FenceImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
     UINT64 value;
+    int lock;
+    UINT waiter_count;
+    D12FenceWaiter waiters[D12_FENCE_MAX_WAITERS];
 };
+
+static void fence_lock(D12FenceImpl* f)
+{
+    while (__atomic_exchange_n(&f->lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+        while (__atomic_load_n(&f->lock, __ATOMIC_RELAXED) != 0)
+        {
+        }
+    }
+}
+static void fence_unlock(D12FenceImpl* f)
+{
+    __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
+}
+
+/* Publish a new completed value and fire every armed event it reaches.
+ * Shared by ID3D12Fence::Signal (CPU side) and ID3D12CommandQueue::Signal
+ * (v0 queues complete synchronously, so the queue signal lands at once). */
+static void fence_signal_value(D12FenceImpl* f, UINT64 v)
+{
+    HANDLE fire[D12_FENCE_MAX_WAITERS];
+    UINT nfire = 0;
+    fence_lock(f);
+    __atomic_store_n(&f->value, v, __ATOMIC_RELEASE);
+    UINT keep = 0;
+    for (UINT i = 0; i < f->waiter_count; ++i)
+    {
+        if (f->waiters[i].target <= v)
+            fire[nfire++] = f->waiters[i].evt;
+        else
+            f->waiters[keep++] = f->waiters[i];
+    }
+    f->waiter_count = keep;
+    fence_unlock(f);
+    for (UINT i = 0; i < nfire; ++i)
+        (void)dx_event_set(fire[i]);
+}
 
 static HRESULT fence_QueryInterface(D12FenceImpl* self, REFIID riid, void** out)
 {
@@ -469,6 +523,7 @@ static ULONG fence_Release(D12FenceImpl* self)
 {
     if (--self->refcount == 0)
     {
+        /* Armed events are dropped unsignalled, as when a real fence dies. */
         dx_heap_free(self);
         return 0;
     }
@@ -476,24 +531,47 @@ static ULONG fence_Release(D12FenceImpl* self)
 }
 static UINT64 fence_GetCompletedValue(D12FenceImpl* self)
 {
-    return self ? self->value : 0;
+    return self ? __atomic_load_n(&self->value, __ATOMIC_ACQUIRE) : 0;
 }
+/* SetEventOnCompletion(value, hEvent): signal hEvent once the fence reaches
+ * `value` -- at once if it already has, else from the Signal that gets
+ * there. A NULL hEvent blocks the caller until then (SDK contract), polling
+ * the atomic value; only another thread's Signal can complete it, exactly
+ * as a wait on a GPU fence nobody signals never returns on Windows. */
 static HRESULT fence_SetEventOnCompletion(D12FenceImpl* self, UINT64 v, HANDLE evt)
 {
-    (void)v;
-    (void)evt;
-    /* In v0 every queued op completes synchronously, so any value
-     * up to `self->value` is "already complete" — the event would
-     * be signalled immediately. We don't have an event API here;
-     * apps that wait on events should poll GetCompletedValue. */
-    (void)self;
+    if (!self)
+        return DX_E_POINTER;
+    if (!evt)
+    {
+        while (__atomic_load_n(&self->value, __ATOMIC_ACQUIRE) < v)
+            dx_sleep_ms(1);
+        return DX_S_OK;
+    }
+    fence_lock(self);
+    if (__atomic_load_n(&self->value, __ATOMIC_ACQUIRE) >= v)
+    {
+        fence_unlock(self);
+        (void)dx_event_set(evt);
+        return DX_S_OK;
+    }
+    if (self->waiter_count >= D12_FENCE_MAX_WAITERS)
+    {
+        fence_unlock(self);
+        // GAP: at most 16 armed events per fence — revisit when a title queues deeper frame pipelines.
+        return DX_E_OUTOFMEMORY;
+    }
+    self->waiters[self->waiter_count].target = v;
+    self->waiters[self->waiter_count].evt = evt;
+    self->waiter_count++;
+    fence_unlock(self);
     return DX_S_OK;
 }
 static HRESULT fence_Signal(D12FenceImpl* self, UINT64 v)
 {
     if (!self)
         return DX_E_POINTER;
-    self->value = v;
+    fence_signal_value(self, v);
     return DX_S_OK;
 }
 
@@ -1990,7 +2068,7 @@ static HRESULT q_Signal(D12QueueImpl* self, D12FenceImpl* fence, UINT64 value)
 {
     (void)self;
     if (fence && fence->lpVtbl == g_fence_vtbl)
-        fence->value = value;
+        fence_signal_value(fence, value);
     return DX_S_OK;
 }
 static HRESULT q_Wait(D12QueueImpl* self, D12FenceImpl* fence, UINT64 value)

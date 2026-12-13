@@ -48,9 +48,9 @@ void __cdecl mainCRTStartup(void)
     if (fmt)
     {
         void** fmt_vt = *(void***)fmt;
-        /* slot 18 = GetFontSize → returns float */
+        /* slot 25 = IDWriteTextFormat::GetFontSize → returns float */
         typedef float (*PFN_GFS)(void*);
-        float sz = ((PFN_GFS)fmt_vt[18])(fmt);
+        float sz = ((PFN_GFS)fmt_vt[25])(fmt);
         Out("[dwrite_smoke] Format::GetFontSize  = ");
         Out((sz > 13.5f && sz < 14.5f) ? "PASS\r\n" : "FAIL\r\n");
     }

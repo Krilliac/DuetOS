@@ -310,6 +310,12 @@ typedef struct ID3D11Texture2DImpl
     UINT format;  /* DXGI_FORMAT_B8G8R8A8_UNORM = 87 by default */
     BYTE* stencil;
     UINT stencil_count;
+    /* COM object that owns a borrowed `bb` (owns_bb == 0): the dxgi.dll
+     * DxTex2DBridge a view was created on. AddRef'd by tex_wrap_bridge and
+     * Released by the dtor, so the bridge -- and through it the swap chain,
+     * which refuses ResizeBuffers while a bridge lives -- outlasts every
+     * view that draws into `bb`. NULL for textures that own `bb`. */
+    void* keepalive;
 } ID3D11Texture2DImpl;
 
 struct ID3D11Texture2DVtbl
@@ -353,6 +359,11 @@ static ULONG tx_Release(ID3D11Texture2DImpl* self)
             dx_heap_free(self->stencil);
         if (self->owns_bb && self->bb)
             d3d11_bb_destroy(self->bb);
+        if (self->keepalive)
+        {
+            typedef ULONG (*PFN_Unk)(void*);
+            ((PFN_Unk)(*(void* const* const*)self->keepalive)[2])(self->keepalive);
+        }
         dx_heap_free(self);
         return 0;
     }
@@ -447,6 +458,22 @@ static ID3D11Texture2DImpl* tex_wrap(DxBackBuffer* bb, BOOL owns)
     t->bb = bb;
     t->owns_bb = owns;
     t->format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    return t;
+}
+
+/* Wrap a dxgi.dll back-buffer bridge for a view: borrows br->bb and holds a
+ * COM reference on the bridge (IUnknown::AddRef, slot 1) for the wrapper's
+ * lifetime. */
+static ID3D11Texture2DImpl* tex_wrap_bridge(DxTex2DBridge* br)
+{
+    ID3D11Texture2DImpl* t = tex_wrap(br->bb, /*owns_bb=*/0);
+    if (!t)
+        return NULL;
+    if (br->format != 0)
+        t->format = br->format;
+    typedef ULONG (*PFN_Unk)(void*);
+    ((PFN_Unk)((void* const*)br->lpVtbl)[1])(br);
+    t->keepalive = br;
     return t;
 }
 
@@ -825,9 +852,15 @@ static HRESULT d3d11sc_Present(D3D11SwapChainImpl* self, UINT sync, UINT flags)
 static D11_COLD HRESULT d3d11sc_GetBuffer(D3D11SwapChainImpl* self, UINT idx, REFIID riid, void** out)
 {
     (void)idx;
-    (void)riid;
     if (!out)
         return DX_E_POINTER;
+    if (!riid || !(dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource) ||
+                   dx_guid_eq(riid, &kIID_IUnknown)))
+    {
+        /* Only the texture interface exists behind the back buffer. */
+        *out = NULL;
+        return DX_E_NOINTERFACE;
+    }
     if (!self->back)
     {
         self->back = tex_wrap(self->bb, /*owns_bb=*/1);
@@ -928,16 +961,26 @@ static D11_COLD HRESULT d3d11sc_ResizeBuffers(D3D11SwapChainImpl* self, UINT buf
         if (h == 0)
             h = self->bb->height;
     }
-    /* If a back-buffer texture has been handed out, the caller may
-     * still hold refs; tell them to release first. */
-    if (self->back)
+    /* DXGI contract: every caller reference to the back buffer (GetBuffer
+     * results and views on them, which AddRef it) must be gone. The chain's
+     * own cached reference is the one left at refcount 1. */
+    if (self->back && self->back->refcount > 1)
         return DXGI_ERROR_INVALID_CALL;
     if (w == self->bb->width && h == self->bb->height)
         return DX_S_OK;
     DxBackBuffer* new_bb = d3d11_bb_create(hwnd, w, h);
     if (!new_bb)
         return DX_E_OUTOFMEMORY;
-    d3d11_bb_destroy(self->bb);
+    if (self->back)
+    {
+        /* The cached texture owns the old bb; dropping it frees it. */
+        tx_Release(self->back);
+        self->back = NULL;
+    }
+    else
+    {
+        d3d11_bb_destroy(self->bb);
+    }
     self->bb = new_bb;
     d3d11_vk_try_attach(self->bb); /* re-attach at the new extent */
     return DX_S_OK;
@@ -5023,11 +5066,9 @@ static D11_COLD HRESULT dev_CreateRenderTargetView(ID3D11DeviceImpl* self, void*
     DxTex2DBridge* br = (DxTex2DBridge*)resource;
     if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
     {
-        ID3D11Texture2DImpl* wrapped = tex_wrap(br->bb, /*owns_bb=*/0);
+        ID3D11Texture2DImpl* wrapped = tex_wrap_bridge(br);
         if (!wrapped)
             return DX_E_OUTOFMEMORY;
-        if (br->format != 0)
-            wrapped->format = br->format;
         ID3D11RTVImpl* r = rtv_alloc(wrapped);
         tx_Release(wrapped); /* rtv_alloc AddRef'd wrapped */
         if (!r)
@@ -5205,11 +5246,9 @@ static D11_COLD HRESULT dev_CreateShaderResourceView(ID3D11DeviceImpl* self, voi
     DxTex2DBridge* br = (DxTex2DBridge*)resource;
     if (br->magic == DX_TEX2D_BRIDGE_MAGIC && br->bb && br->bb->magic == DX_BB_MAGIC)
     {
-        ID3D11Texture2DImpl* wrapped = tex_wrap(br->bb, /*owns_bb=*/0);
+        ID3D11Texture2DImpl* wrapped = tex_wrap_bridge(br);
         if (!wrapped)
             return DX_E_OUTOFMEMORY;
-        if (br->format != 0)
-            wrapped->format = br->format;
         ID3D11SRVImpl* v = srv_alloc(wrapped);
         tx_Release(wrapped);
         if (!v)

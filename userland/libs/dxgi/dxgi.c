@@ -61,6 +61,11 @@ typedef struct IDXGISwapChainImpl
     const IDXGISwapChainVtbl* lpVtbl;
     ULONG refcount;
     DxBackBuffer* bb;
+    /* Live DxTex2DBridge objects GetBuffer handed out. Each one borrows
+     * `bb` (and pins this chain); ResizeBuffers refuses while any is alive,
+     * the DXGI contract, so `bb` is never freed under a bridge or under a
+     * D3D11 view that wraps it. */
+    UINT live_buffers;
 } IDXGISwapChainImpl;
 
 struct IDXGISwapChainVtbl
@@ -187,7 +192,12 @@ static ULONG bridge_Release(DxTex2DBridge* self)
     if (--self->refcount == 0)
     {
         if (self->owner_sc)
-            sc_Release((IDXGISwapChainImpl*)self->owner_sc);
+        {
+            IDXGISwapChainImpl* sc = (IDXGISwapChainImpl*)self->owner_sc;
+            if (sc->live_buffers > 0)
+                sc->live_buffers--;
+            sc_Release(sc);
+        }
         self->magic = 0;
         dx_heap_free(self);
         return 0;
@@ -255,7 +265,8 @@ static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, voi
         *out = NULL;
         return DX_E_INVALIDARG;
     }
-    if (riid && (dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource)))
+    if (riid && (dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource) ||
+                 dx_guid_eq(riid, &kIID_IUnknown)))
     {
         DxTex2DBridge* b = (DxTex2DBridge*)dx_heap_alloc(sizeof(*b));
         if (!b)
@@ -271,13 +282,15 @@ static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, voi
         b->bb = self->bb;
         b->owner_sc = self;
         sc_AddRef(self);
+        self->live_buffers++;
         *out = b;
         return DX_S_OK;
     }
-    /* Raw DXGI back buffer handle for non-D3D11 callers. */
-    *out = self->bb;
-    self->refcount++;
-    return DX_S_OK;
+    /* The bridge is the only COM object behind a back buffer; any other
+     * interface (IDXGISurface, ID3D12Resource, ...) is not implemented. */
+    // GAP: no IDXGISurface / ID3D12Resource view of the back buffer — revisit with the D3D12-on-DXGI swap chain.
+    *out = NULL;
+    return DX_E_NOINTERFACE;
 }
 
 /* Win SDK layouts (dxgi.h / dxgitype.h), x64 (the only ABI this DLL is built
@@ -350,6 +363,10 @@ static HRESULT sc_ResizeBuffers(IDXGISwapChainImpl* self, UINT bufs, UINT w, UIN
         return DX_E_POINTER;
     if (!self->bb)
         return DX_E_INVALIDARG;
+    /* DXGI contract: every reference to a back buffer (GetBuffer results and
+     * the views built on them) must be released before ResizeBuffers. */
+    if (self->live_buffers != 0)
+        return DXGI_ERROR_INVALID_CALL;
     HWND hwnd = self->bb->hwnd;
     if (w == 0 || h == 0)
     {

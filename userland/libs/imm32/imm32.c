@@ -34,11 +34,34 @@ typedef struct
 
 static ImmAssoc g_imm_assoc[IMM_ASSOC_CAP];
 
-static void imm_zero(void* dst, unsigned int n)
+/* State of the one input context (every HIMC this DLL hands out is
+ * IMM_DEFAULT_HIMC). No IME is ever installed, so nothing consumes it, but
+ * an app's setters and getters must agree: the getters return what was set,
+ * and the window-form getters fail until a form was set (as the IMC's
+ * INIT_COMPFORM / per-index candidate validity does on Windows).
+ * Like the association table, single-threaded per process. */
+#define IMM_COMPFORM_BYTES 28u /* COMPOSITIONFORM: dwStyle, POINT, RECT */
+#define IMM_CANDFORM_BYTES 32u /* CANDIDATEFORM: dwIndex, dwStyle, POINT, RECT */
+#define IMM_CANDFORM_COUNT 4u
+typedef struct
 {
-    volatile BYTE* p = (volatile BYTE*)dst;
+    BOOL open;
+    DWORD conversion;
+    DWORD sentence;
+    int comp_form_set;
+    BYTE comp_form[IMM_COMPFORM_BYTES];
+    int cand_form_set[IMM_CANDFORM_COUNT];
+    BYTE cand_form[IMM_CANDFORM_COUNT][IMM_CANDFORM_BYTES];
+} ImmContextState;
+
+static ImmContextState g_imm_ctx;
+
+static void imm_copy(void* dst, const void* src, unsigned int n)
+{
+    volatile BYTE* d = (volatile BYTE*)dst;
+    const BYTE* s = (const BYTE*)src;
     for (unsigned int i = 0; i < n; ++i)
-        p[i] = 0;
+        d[i] = s[i];
 }
 
 __declspec(dllexport) HIMC ImmCreateContext(void)
@@ -124,6 +147,9 @@ __declspec(dllexport) LONG ImmGetCompositionStringW(HIMC himc, DWORD idx, void* 
     return 0;
 }
 
+/* ImmSetCompositionString is a request to the active IME; with no IME
+ * there is nothing to carry it out, so it fails (FALSE) rather than
+ * reporting a composition that ImmGetCompositionString would never show. */
 __declspec(dllexport) BOOL ImmSetCompositionStringA(HIMC himc, DWORD idx, const void* comp, DWORD comp_len,
                                                     const void* read, DWORD read_len)
 {
@@ -133,7 +159,7 @@ __declspec(dllexport) BOOL ImmSetCompositionStringA(HIMC himc, DWORD idx, const 
     (void)comp_len;
     (void)read;
     (void)read_len;
-    return 1;
+    return 0;
 }
 
 __declspec(dllexport) BOOL ImmSetCompositionStringW(HIMC himc, DWORD idx, const void* comp, DWORD comp_len,
@@ -145,37 +171,44 @@ __declspec(dllexport) BOOL ImmSetCompositionStringW(HIMC himc, DWORD idx, const 
     (void)comp_len;
     (void)read;
     (void)read_len;
-    return 1;
+    return 0;
 }
 
 __declspec(dllexport) BOOL ImmSetCompositionWindow(HIMC himc, const void* comp_form)
 {
-    (void)himc;
-    (void)comp_form;
+    if (!himc || !comp_form)
+        return 0;
+    imm_copy(g_imm_ctx.comp_form, comp_form, IMM_COMPFORM_BYTES);
+    g_imm_ctx.comp_form_set = 1;
     return 1;
 }
 
 __declspec(dllexport) BOOL ImmGetCompositionWindow(HIMC himc, void* comp_form)
 {
-    (void)himc;
-    if (comp_form)
-        imm_zero(comp_form, 28);
+    if (!himc || !comp_form || !g_imm_ctx.comp_form_set)
+        return 0;
+    imm_copy(comp_form, g_imm_ctx.comp_form, IMM_COMPFORM_BYTES);
     return 1;
 }
 
+/* CANDIDATEFORM.dwIndex (its first DWORD) picks one of the four slots. */
 __declspec(dllexport) BOOL ImmSetCandidateWindow(HIMC himc, const void* cand_form)
 {
-    (void)himc;
-    (void)cand_form;
+    if (!himc || !cand_form)
+        return 0;
+    const DWORD idx = *(const DWORD*)cand_form;
+    if (idx >= IMM_CANDFORM_COUNT)
+        return 0;
+    imm_copy(g_imm_ctx.cand_form[idx], cand_form, IMM_CANDFORM_BYTES);
+    g_imm_ctx.cand_form_set[idx] = 1;
     return 1;
 }
 
 __declspec(dllexport) BOOL ImmGetCandidateWindow(HIMC himc, DWORD idx, void* cand_form)
 {
-    (void)himc;
-    (void)idx;
-    if (cand_form)
-        imm_zero(cand_form, 32);
+    if (!himc || !cand_form || idx >= IMM_CANDFORM_COUNT || !g_imm_ctx.cand_form_set[idx])
+        return 0;
+    imm_copy(cand_form, g_imm_ctx.cand_form[idx], IMM_CANDFORM_BYTES);
     return 1;
 }
 
@@ -199,32 +232,34 @@ __declspec(dllexport) DWORD ImmGetCandidateListW(HIMC himc, DWORD idx, void* can
 
 __declspec(dllexport) BOOL ImmGetOpenStatus(HIMC himc)
 {
-    (void)himc;
-    return 0;
+    return himc ? g_imm_ctx.open : 0;
 }
 
 __declspec(dllexport) BOOL ImmSetOpenStatus(HIMC himc, BOOL open)
 {
-    (void)himc;
-    (void)open;
+    if (!himc)
+        return 0;
+    g_imm_ctx.open = open ? 1 : 0;
     return 1;
 }
 
 __declspec(dllexport) BOOL ImmGetConversionStatus(HIMC himc, DWORD* conversion, DWORD* sentence)
 {
-    (void)himc;
+    if (!himc)
+        return 0;
     if (conversion)
-        *conversion = 0;
+        *conversion = g_imm_ctx.conversion;
     if (sentence)
-        *sentence = 0;
+        *sentence = g_imm_ctx.sentence;
     return 1;
 }
 
 __declspec(dllexport) BOOL ImmSetConversionStatus(HIMC himc, DWORD conversion, DWORD sentence)
 {
-    (void)himc;
-    (void)conversion;
-    (void)sentence;
+    if (!himc)
+        return 0;
+    g_imm_ctx.conversion = conversion;
+    g_imm_ctx.sentence = sentence;
     return 1;
 }
 

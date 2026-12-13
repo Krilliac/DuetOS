@@ -2,11 +2,15 @@
  * userland/libs/xaudio2_8/xaudio2_8.c — DuetOS XAudio2 v0.
  *
  * Apps create an IXAudio2, then a mastering voice, then source
- * voices. v0 hands out objects whose Submit / Start / Stop succeed
- * but no audio is actually played — the kernel HDA driver mixe
- * isn't yet wired through here. This is sufficient for engines that
- * gate startup on XAudio2Create returning S_OK and the master voice
- * existing.
+ * voices. SubmitSourceBuffer queues the caller's XAUDIO2_BUFFER (up to
+ * XAUDIO2_MAX_QUEUED_BUFFERS); a started source voice consumes its queue
+ * in order, mixing each buffer through duet_audio_mix (source -> submix ->
+ * mastering voice) into SYS_AUDIO_WRITE and raising the voice callback's
+ * OnBufferStart / OnBufferEnd / OnStreamEnd around it. There is no engine
+ * thread: consumption runs synchronously inside Start (for the queue built
+ * up while stopped) and inside SubmitSourceBuffer (while playing), and the
+ * kernel audio ring paces playback. A Submit or Stop issued from a voice
+ * callback is honoured by the pass already running, never re-entered.
  *
  * Exports:
  *   XAudio2Create, CreateAudioReverb, CreateAudioVolumeMete
@@ -45,7 +49,26 @@ static const DxGuid kIID_IXAudio2 = {0x60d8dac8, 0x5aa1, 0x4e8e, {0xb5, 0x97, 0x
 #define SOURCE_VTBL_SLOTS 31
 #define VOICE_MAX_CHANNELS 8
 #define VOICE_MAX_MATRIX 16
+#define XA2_MAX_QUEUED_BUFFERS 64 /* XAUDIO2_MAX_QUEUED_BUFFERS */
+#define XA2_MAX_ENGINE_CALLBACKS 8
+#define XA2_END_OF_STREAM 0x40u          /* XAUDIO2_BUFFER.Flags */
+#define XA2_VOICE_NOSAMPLESPLAYED 0x100u /* GetState flags */
+#define XA2_E_INVALID_CALL ((HRESULT)0x88960001UL)
 
+/* XAudio2 structures are byte-packed in the SDK header (sizes checked
+ * against the mingw-w64 xaudio2.h): XAUDIO2_BUFFER is 44 bytes with
+ * pAudioData at +8 and pContext at +36; XAUDIO2_VOICE_STATE is 20 bytes
+ * with BuffersQueued at +8 and SamplesPlayed at +12. */
+#define XA2_BUF_FLAGS 0
+#define XA2_BUF_AUDIO_BYTES 4
+#define XA2_BUF_AUDIO_DATA 8
+#define XA2_BUF_PLAY_BEGIN 16
+#define XA2_BUF_PLAY_LENGTH 20
+#define XA2_BUF_LOOP_COUNT 32
+#define XA2_BUF_CONTEXT 36
+#define XA2_VOICE_STATE_SIZE 20
+
+#ifndef DUETOS_XAUDIO2_HOST_TEST
 static long long xa2_audio_write(const void* pcm, UINT byte_len)
 {
     if (!pcm || byte_len == 0)
@@ -57,6 +80,18 @@ static long long xa2_audio_write(const void* pcm, UINT byte_len)
                      : "memory");
     return rv;
 }
+#endif
+
+/* One XAUDIO2_BUFFER waiting on a source voice: the caller's PCM (it must
+ * stay valid until OnBufferEnd, per the XAudio2 contract), already narrowed
+ * to its PlayBegin/PlayLength region. */
+typedef struct X2QueuedBuffer
+{
+    const BYTE* data;
+    UINT bytes;
+    UINT flags;
+    void* context;
+} X2QueuedBuffer;
 
 typedef struct X2Impl X2Impl;
 
@@ -81,14 +116,30 @@ typedef struct VoiceImpl
     X2Impl* engine;
     struct VoiceImpl* send_target;
     unsigned long long samples_played;
+    /* Source voices only. `callback` is the IXAudio2VoiceCallback given to
+     * CreateSourceVoice (no IUnknown: slots 0..6 are OnVoiceProcessingPass
+     * Start/End, OnStreamEnd, OnBufferStart, OnBufferEnd, OnLoopEnd,
+     * OnVoiceError). queue[queue_head .. +queue_count) is FIFO order; the
+     * head stays queued while it is mixed so GetState reports it. */
+    void* callback;
+    X2QueuedBuffer queue[XA2_MAX_QUEUED_BUFFERS];
+    UINT queue_head;
+    UINT queue_count;
+    UINT draining;
 } VoiceImpl;
 
+/* Single-threaded like the rest of this v0: voices and the engine are
+ * driven from the app's own threads with no engine thread of ours. */
 struct X2Impl
 {
     void* const* lpVtbl;
     ULONG refcount;
     VoiceImpl* mastering_voice;
     UINT engine_running;
+    /* IXAudio2EngineCallback objects from RegisterForCallbacks (slots:
+     * 0 OnProcessingPassStart, 1 OnProcessingPassEnd, 2 OnCriticalError). */
+    void* engine_callbacks[XA2_MAX_ENGINE_CALLBACKS];
+    UINT engine_callback_count;
 };
 
 static void voice_GetVoiceDetails(VoiceImpl* self, void* details)
@@ -241,22 +292,6 @@ static HRESULT master_GetChannelMask(VoiceImpl* self, DWORD* channel_mask)
     return DX_S_OK;
 }
 
-static HRESULT source_Start(VoiceImpl* self, UINT flags, UINT op)
-{
-    (void)flags;
-    (void)op;
-    if (self)
-        self->playing = 1u;
-    return DX_S_OK;
-}
-static HRESULT source_Stop(VoiceImpl* self, UINT flags, UINT op)
-{
-    (void)flags;
-    (void)op;
-    if (self)
-        self->playing = 0u;
-    return DX_S_OK;
-}
 static void xa2_fill_voice_params(const VoiceImpl* v, UINT fmt, UINT src_ch, UINT src_rate, UINT dst_rate,
                                   DuetAudioMixParams* out)
 {
@@ -277,26 +312,16 @@ static void xa2_fill_voice_params(const VoiceImpl* v, UINT fmt, UINT src_ch, UIN
     }
 }
 
-static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, const void* wma)
+/* Mix one buffer's PCM through the voice graph into SYS_AUDIO_WRITE and
+ * advance SamplesPlayed. */
+static void xa2_mix_pcm(VoiceImpl* self, const BYTE* audio_data, UINT audio_bytes)
 {
-    (void)wma;
-    if (!self)
-        return DX_E_POINTER;
-    /* Preserve xaudio2_smoke compatibility (which calls slot 21 with NULL
-     * arguments under the legacy v0 slot map) while handling real XAUDIO2_BUFFER
-     * submissions cleanly. */
-    if (!buffer)
-        return DX_S_OK;
-    /* XAUDIO2_BUFFER (x64): +0 UINT Flags, +4 UINT AudioBytes, +8 const BYTE* pAudioData */
-    const BYTE* b = (const BYTE*)buffer;
-    UINT audio_bytes = *(const UINT*)(b + 4);
-    const BYTE* audio_data = *(const BYTE* const*)(b + 8);
     if (audio_data && audio_bytes > 0)
     {
         UINT align = self->block_align ? self->block_align : 4u;
         UINT total_src_frames = audio_bytes / align;
         if (total_src_frames == 0u)
-            return DX_S_OK;
+            return;
 
         /* Effective source rate incorporates frequency ratio (pitch shift). */
         UINT eff_src_rate = self->sample_rate ? self->sample_rate : 48000u;
@@ -370,11 +395,141 @@ static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, co
         }
         self->samples_played += (unsigned long long)total_src_frames;
     }
+}
+
+typedef void (*PFN_X2VoiceCbVoid)(void* cb);
+typedef void (*PFN_X2VoiceCbCtx)(void* cb, void* ctx);
+typedef void (*PFN_X2EngineCbVoid)(void* cb);
+
+static void xa2_voice_cb_ctx(VoiceImpl* v, int slot, void* ctx)
+{
+    if (v->callback)
+        ((PFN_X2VoiceCbCtx)(*(void* const* const*)v->callback)[slot])(v->callback, ctx);
+}
+static void xa2_voice_cb_void(VoiceImpl* v, int slot)
+{
+    if (v->callback)
+        ((PFN_X2VoiceCbVoid)(*(void* const* const*)v->callback)[slot])(v->callback);
+}
+static void xa2_engine_cb(X2Impl* e, int slot)
+{
+    if (!e)
+        return;
+    for (UINT i = 0; i < e->engine_callback_count; ++i)
+        ((PFN_X2EngineCbVoid)(*(void* const* const*)e->engine_callbacks[i])[slot])(e->engine_callbacks[i]);
+}
+
+/* Consume the queue while the voice is playing: OnBufferStart, mix, pop,
+ * OnBufferEnd, then OnStreamEnd for an XAUDIO2_END_OF_STREAM buffer. The
+ * `draining` latch makes a Submit/Start from inside a callback append to
+ * (or resume) this pass instead of recursing; a Stop from a callback ends
+ * it after the current buffer. */
+static void xa2_source_drain(VoiceImpl* self)
+{
+    if (self->draining || !self->playing || self->queue_count == 0u)
+        return;
+    self->draining = 1u;
+    xa2_engine_cb(self->engine, 0); /* OnProcessingPassStart */
+    while (self->playing && self->queue_count > 0u)
+    {
+        const X2QueuedBuffer cur = self->queue[self->queue_head];
+        xa2_voice_cb_ctx(self, 3, cur.context); /* OnBufferStart */
+        xa2_mix_pcm(self, cur.data, cur.bytes);
+        self->queue_head = (self->queue_head + 1u) % XA2_MAX_QUEUED_BUFFERS;
+        self->queue_count--;
+        xa2_voice_cb_ctx(self, 4, cur.context); /* OnBufferEnd */
+        if ((cur.flags & XA2_END_OF_STREAM) != 0u)
+            xa2_voice_cb_void(self, 2); /* OnStreamEnd */
+    }
+    xa2_engine_cb(self->engine, 1); /* OnProcessingPassEnd */
+    self->draining = 0u;
+}
+
+static HRESULT source_Start(VoiceImpl* self, UINT flags, UINT op)
+{
+    (void)flags;
+    (void)op; /* operation sets: every change commits immediately */
+    if (!self)
+        return DX_E_POINTER;
+    self->playing = 1u;
+    xa2_source_drain(self);
     return DX_S_OK;
 }
+static HRESULT source_Stop(VoiceImpl* self, UINT flags, UINT op)
+{
+    (void)flags;
+    (void)op;
+    if (!self)
+        return DX_E_POINTER;
+    self->playing = 0u;
+    return DX_S_OK;
+}
+
+/* SubmitSourceBuffer(const XAUDIO2_BUFFER*, const XAUDIO2_BUFFER_WMA*).
+ * Queues the buffer; a playing voice consumes it before returning. */
+static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, const void* wma)
+{
+    if (!self || !buffer)
+        return DX_E_POINTER;
+    if (wma)
+        return XA2_E_INVALID_CALL; /* only PCM / IEEE-float voices exist here */
+    const BYTE* b = (const BYTE*)buffer;
+    UINT flags, audio_bytes, play_begin, play_length, loop_count;
+    const BYTE* audio_data;
+    void* context;
+    dx_memcpy(&flags, b + XA2_BUF_FLAGS, 4);
+    dx_memcpy(&audio_bytes, b + XA2_BUF_AUDIO_BYTES, 4);
+    dx_memcpy(&audio_data, b + XA2_BUF_AUDIO_DATA, sizeof(audio_data));
+    dx_memcpy(&play_begin, b + XA2_BUF_PLAY_BEGIN, 4);
+    dx_memcpy(&play_length, b + XA2_BUF_PLAY_LENGTH, 4);
+    dx_memcpy(&loop_count, b + XA2_BUF_LOOP_COUNT, 4);
+    dx_memcpy(&context, b + XA2_BUF_CONTEXT, sizeof(context));
+    if (!audio_data || audio_bytes == 0u)
+        return XA2_E_INVALID_CALL;
+    // GAP: LoopBegin/LoopLength/LoopCount are ignored (each buffer plays once) — revisit when a title loops a buffer.
+    (void)loop_count;
+    const UINT align = self->block_align ? self->block_align : 4u;
+    const UINT total_frames = audio_bytes / align;
+    /* AudioBytes must hold at least one whole frame and PlayBegin must lie
+     * inside it; otherwise `total_frames - play_begin` below would wrap. */
+    if (total_frames == 0u || play_begin >= total_frames)
+        return XA2_E_INVALID_CALL;
+    UINT frames = total_frames - play_begin;
+    if (play_length != 0u)
+    {
+        if (play_length > frames)
+            return XA2_E_INVALID_CALL;
+        frames = play_length;
+    }
+    if (self->queue_count >= XA2_MAX_QUEUED_BUFFERS)
+        return XA2_E_INVALID_CALL;
+    X2QueuedBuffer* q = &self->queue[(self->queue_head + self->queue_count) % XA2_MAX_QUEUED_BUFFERS];
+    q->data = audio_data + (SIZE_T)play_begin * align;
+    q->bytes = frames * align;
+    q->flags = flags;
+    q->context = context;
+    self->queue_count++;
+    xa2_source_drain(self);
+    return DX_S_OK;
+}
+/* FlushSourceBuffers: drop every pending buffer. The caller gets its memory
+ * back through OnBufferEnd for each, as XAudio2 reports flushed buffers. A
+ * buffer being mixed right now (Flush called from one of its callbacks)
+ * stays: the running pass finishes and pops it. */
 static HRESULT source_FlushSourceBuffers(VoiceImpl* self)
 {
-    (void)self;
+    if (!self)
+        return DX_E_POINTER;
+    const UINT keep = (self->draining && self->queue_count > 0u) ? 1u : 0u;
+    void* flushed[XA2_MAX_QUEUED_BUFFERS];
+    UINT nflushed = 0u;
+    for (UINT i = keep; i < self->queue_count; ++i)
+        flushed[nflushed++] = self->queue[(self->queue_head + i) % XA2_MAX_QUEUED_BUFFERS].context;
+    self->queue_count = keep;
+    /* Report in queue order, after the queue is consistent, so a callback
+     * that submits a fresh buffer appends to a clean queue. */
+    for (UINT i = 0u; i < nflushed; ++i)
+        xa2_voice_cb_ctx(self, 4, flushed[i]); /* OnBufferEnd */
     return DX_S_OK;
 }
 static HRESULT source_Discontinuity(VoiceImpl* self)
@@ -388,16 +543,19 @@ static HRESULT source_ExitLoop(VoiceImpl* self, UINT op)
     (void)op;
     return DX_S_OK;
 }
+/* GetState(XAUDIO2_VOICE_STATE*, flags): the packed 20-byte struct --
+ * pCurrentBufferContext @0, BuffersQueued @8, SamplesPlayed @12. */
 static void source_GetState(VoiceImpl* self, void* state, UINT flags)
 {
-    (void)flags;
-    if (state)
-    {
-        /* XAUDIO2_VOICE_STATE (x64): +0 void* pCurrentBufferContext, +8 UINT BuffersQueued, +16 UINT64 SamplesPlayed */
-        dx_memzero(state, 24);
-        if (self)
-            *(unsigned long long*)((BYTE*)state + 16) = self->samples_played;
-    }
+    if (!state)
+        return;
+    BYTE* st = (BYTE*)state;
+    void* ctx = (self && self->queue_count > 0u) ? self->queue[self->queue_head].context : NULL;
+    UINT queued = self ? self->queue_count : 0u;
+    unsigned long long played = (self && (flags & XA2_VOICE_NOSAMPLESPLAYED) == 0u) ? self->samples_played : 0ull;
+    dx_memcpy(st + 0, &ctx, sizeof(ctx));
+    dx_memcpy(st + 8, &queued, 4);
+    dx_memcpy(st + 12, &played, 8);
 }
 static HRESULT source_SetFrequencyRatio(VoiceImpl* self, float ratio, UINT op)
 {
@@ -534,21 +692,36 @@ static ULONG x2_Release(X2Impl* self)
 }
 static HRESULT x2_RegisterForCallbacks(X2Impl* self, void* callback)
 {
-    (void)self;
-    (void)callback;
+    if (!self || !callback)
+        return DX_E_INVALIDARG;
+    for (UINT i = 0; i < self->engine_callback_count; ++i)
+        if (self->engine_callbacks[i] == callback)
+            return DX_S_OK; /* already registered */
+    if (self->engine_callback_count >= XA2_MAX_ENGINE_CALLBACKS)
+        return DX_E_OUTOFMEMORY;
+    self->engine_callbacks[self->engine_callback_count++] = callback;
     return DX_S_OK;
 }
 static void x2_UnregisterForCallbacks(X2Impl* self, void* callback)
 {
-    (void)self;
-    (void)callback;
+    if (!self || !callback)
+        return;
+    for (UINT i = 0; i < self->engine_callback_count; ++i)
+    {
+        if (self->engine_callbacks[i] == callback)
+        {
+            for (UINT j = i + 1u; j < self->engine_callback_count; ++j)
+                self->engine_callbacks[j - 1u] = self->engine_callbacks[j];
+            self->engine_callback_count--;
+            return;
+        }
+    }
 }
 static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt, UINT flags, float max_freq,
                                     void* callback, const void* sends, const void* effect_chain)
 {
     (void)flags;
     (void)max_freq;
-    (void)callback;
     (void)effect_chain;
     if (!voice)
         return DX_E_POINTER;
@@ -559,6 +732,7 @@ static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt,
         return DX_E_OUTOFMEMORY;
     }
     v->engine = self;
+    v->callback = callback;
     if (fmt)
     {
         duet_audio_parse_waveformat(fmt, &v->format_code, &v->channels, &v->sample_rate, &v->bits_per_sample,

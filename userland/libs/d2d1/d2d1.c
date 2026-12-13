@@ -431,8 +431,10 @@ static D2dRoundedRectGeomImpl* geom_rrect_alloc(void* factory, const float* rr)
 /* ---------------------------------------------------------------- *
  * ID2D1HwndRenderTarget                                            *
  *                                                                  *
- * Vtable preserves all DuetOS v0 smoke slots AND wires canonical   *
- * Windows SDK ID2D1RenderTarget / ID2D1HwndRenderTarget slots:     *
+ * Slots follow the Windows SDK d2d1.h ID2D1RenderTarget /          *
+ * ID2D1HwndRenderTarget method order exactly (checked against the  *
+ * mingw-w64 d2d1.h vtable offsets); unlisted slots are inert stubs *
+ * (DX_HSTUB returns 0 = S_OK / D2D1_WINDOW_STATE_NONE):            *
  *   0..2  IUnknown                                                 *
  *   3     GetFactory                                               *
  *   8     CreateSolidColorBrush                                    *
@@ -445,21 +447,15 @@ static D2dRoundedRectGeomImpl* geom_rrect_alloc(void* factory, const float* rr)
  *   21    FillEllipse                                              *
  *   22    DrawGeometry                                             *
  *   23    FillGeometry                                             *
- *   26    Clear          (v0 d2d1_smoke compatibility)             *
- *   27    BeginDraw      (v0 d2d1_smoke compatibility)             *
- *   28    EndDraw        (v0 d2d1_smoke compatibility)             *
- *   29    DrawText       (DuetOS DrawText; 27/28 held by v0 smoke) *
+ *   27    DrawText                                                 *
  *   30    SetTransform   (Windows SDK slot 30)                     *
  *   31    GetTransform   (Windows SDK slot 31)                     *
- *   32    GetSize        (v0 compatibility)                        *
- *   38    FillTriangles  (v0 compatibility)                        *
  *   45    PushAxisAlignedClip  (Windows SDK slot 45)               *
  *   46    PopAxisAlignedClip   (Windows SDK slot 46)               *
  *   47    Clear                (Windows SDK slot 47)               *
  *   48    BeginDraw            (Windows SDK slot 48)               *
  *   49    EndDraw              (Windows SDK slot 49)               *
  *   53    GetSize              (Windows SDK slot 53)               *
- *   57    Resize               (v0 compatibility)                  *
  *   58    Resize               (Windows SDK HwndRenderTarget 58)   *
  *   59    GetHwnd              (Windows SDK HwndRenderTarget 59)   *
  * ---------------------------------------------------------------- */
@@ -1369,9 +1365,11 @@ static void rt_DrawText(D2dRtImpl* self, const WORD* string, UINT string_length,
         {
             if (vt[11] && vt[11] != DX_HSTUB)
                 kernel_align = d2d_win_align_to_kernel(((PFN_GetTextAlignment)vt[11])(text_format));
-            if (vt[18] && vt[18] != DX_HSTUB)
+            /* IDWriteTextFormat::GetFontSize is slot 25 (slot 18 is
+             * GetLineSpacing, which takes three out-pointers). */
+            if (vt[25] && vt[25] != DX_HSTUB)
             {
-                float fs = ((PFN_GetFontSize)vt[18])(text_format);
+                float fs = ((PFN_GetFontSize)vt[25])(text_format);
                 if (fs == fs && fs > 0.0f)
                     em_size = fs;
             }
@@ -1567,36 +1565,6 @@ static void rt_GetTransform(D2dRtImpl* self, void* out)
     dx_memcpy(out, self->xform, 24);
 }
 
-static void rt_FillTriangles(D2dRtImpl* self, const void* triangles, UINT n, void* aa, D2dBrushImpl* brush)
-{
-    (void)aa;
-    if (!self || !self->bb || !triangles || !brush)
-        return;
-    if (self->use_kernel && self->in_draw)
-    {
-        if (self->clip_depth != 0u || self->batch_failed)
-        {
-            self->batch_failed = 1;
-            return;
-        }
-        /* Flush & read back prior kernel draws before rasterising triangles so
-         * EndDraw will not overwrite them; switch remainder of frame to SW. */
-        if (self->kernel_dirty && !rt_sync_kernel_to_bb(self))
-            return;
-        self->sw_dirty = 1;
-    }
-    DWORD packed = brush_pack_bgra(brush);
-    const float* p = (const float*)triangles;
-    for (UINT t = 0; t < n; ++t)
-    {
-        const float* tri = p + t * 6;
-        int x0 = (int)tri[0], y0 = (int)tri[1];
-        int x1 = (int)tri[2], y1 = (int)tri[3];
-        int x2 = (int)tri[4], y2 = (int)tri[5];
-        dxr_fill_tri(self->bb, x0, y0, x1, y1, x2, y2, packed);
-    }
-}
-
 static HRESULT rt_HwndResize(D2dRtImpl* self, const void* size)
 {
     if (!self || !self->bb || !size)
@@ -1641,21 +1609,15 @@ static void rt_init_vtbl_once(void)
     g_rt_vtbl[21] = (void*)rt_FillEllipse;
     g_rt_vtbl[22] = (void*)rt_DrawGeometry;
     g_rt_vtbl[23] = (void*)rt_FillGeometry;
-    g_rt_vtbl[26] = (void*)rt_Clear;
-    g_rt_vtbl[27] = (void*)rt_BeginDraw;
-    g_rt_vtbl[28] = (void*)rt_EndDraw;
-    g_rt_vtbl[29] = (void*)rt_DrawText;
+    g_rt_vtbl[27] = (void*)rt_DrawText;
     g_rt_vtbl[30] = (void*)rt_SetTransform;
     g_rt_vtbl[31] = (void*)rt_GetTransform;
-    g_rt_vtbl[32] = (void*)rt_GetSize;
-    g_rt_vtbl[38] = (void*)rt_FillTriangles;
     g_rt_vtbl[45] = (void*)rt_PushAxisAlignedClip;
     g_rt_vtbl[46] = (void*)rt_PopAxisAlignedClip;
     g_rt_vtbl[47] = (void*)rt_Clear;
     g_rt_vtbl[48] = (void*)rt_BeginDraw;
     g_rt_vtbl[49] = (void*)rt_EndDraw;
     g_rt_vtbl[53] = (void*)rt_GetSize;
-    g_rt_vtbl[57] = (void*)rt_HwndResize;
     g_rt_vtbl[58] = (void*)rt_HwndResize;
     g_rt_vtbl[59] = (void*)rt_GetHwnd;
 }

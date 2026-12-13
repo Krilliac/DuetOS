@@ -18,6 +18,7 @@ typedef int BOOL;
 typedef void* HANDLE;
 
 #define MMSYSERR_NOERROR 0U
+#define MMSYSERR_INVALPARAM 11U /* MMSYSERR_BASE + 11 */
 #define TIME_PERIODIC 0x0001U
 
 /* timeGetTime — ms since boot via SYS_PERF_COUNTER (13) * 10. */
@@ -28,6 +29,10 @@ __declspec(dllexport) DWORD timeGetTime(void)
     return (DWORD)((unsigned long long)rv * 10ULL);
 }
 
+typedef DWORD (*WINMM_THREAD_FN)(void*);
+
+/* Host tests (tests/host/test_w3eg4_winmm.c) supply these. */
+#ifndef DUETOS_WINMM_HOST_TEST
 /* GetTickCount64 equivalent for the timer service. SYS_PERF_COUNTER
  * (13) returns 10-ms ticks since boot; multiply for ms. */
 static ULONGLONG winmm_now_ms(void)
@@ -44,7 +49,6 @@ static ULONGLONG winmm_now_ms(void)
  *   SYS_SLEEP_MS      = 19 (rdi = ms)
  *   SYS_EVENT_SET     = 31 (rdi = event handle)
  *   SYS_EVENT_RESET   = 32 (rdi = event handle) */
-typedef DWORD (*WINMM_THREAD_FN)(void*);
 static long long winmm_thread_create(WINMM_THREAD_FN fn, void* arg)
 {
     long long rv;
@@ -83,6 +87,14 @@ static void winmm_event_reset(void* handle)
                      : "memory");
     (void)rv;
 }
+/* SYS_GETPID = 1: the scheduler task id, i.e. the Win32 thread id. */
+static DWORD winmm_current_tid(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) /* SYS_GETPID */ : "memory");
+    return (DWORD)rv;
+}
+#endif /* !DUETOS_WINMM_HOST_TEST */
 
 __declspec(dllexport) MMRESULT timeBeginPeriod(UINT period)
 {
@@ -137,6 +149,7 @@ typedef void(__stdcall* TIMECALLBACK)(UINT uTimerID, UINT uMsg, DWORD_PTR dwUser
 #define TIME_CALLBACK_EVENT_SET 0x0010U
 #define TIME_CALLBACK_EVENT_PULSE 0x0020U
 #define TIME_CALLBACK_TYPE_MASK 0x0030U
+#define TIME_KILL_SYNCHRONOUS 0x0100U
 
 typedef struct
 {
@@ -145,70 +158,133 @@ typedef struct
     UINT delay_ms;
     UINT flags;
     ULONGLONG due_ms;
-    int active;
+    int active;    /* armed: the service thread may fire it */
+    int in_flight; /* the service thread is inside its callback right now */
+    UINT generation;
 } WINMM_MMTIMER_SLOT;
 
+/* Timer ids carry the slot and a per-slot generation (id = gen * 16 +
+ * slot + 1), so a killed id that is reused for a new timer is refused by
+ * timeKillEvent instead of killing the newcomer.
+ *
+ * Locking: g_mmtimer_lock (a test-and-set spinlock, never held across a
+ * callback or a syscall) guards every slot field. The service thread copies
+ * a due slot under the lock, marks it in_flight, drops the lock, fires, and
+ * re-takes it to rearm. A slot is never handed to a new timer while
+ * in_flight, so TIME_KILL_SYNCHRONOUS can wait on that one flag. */
 #define WINMM_MMTIMER_MAX 16
+#define WINMM_MMTIMER_GEN_MASK 0x07FFFFFFU /* keeps every id below 2^31 and non-zero */
 static WINMM_MMTIMER_SLOT g_mmtimers[WINMM_MMTIMER_MAX];
-static volatile int g_mmtimer_thread_started = 0;
+static int g_mmtimer_lock = 0;
+/* 0 = no service thread, 1 = being created, 2 = running. */
+static int g_mmtimer_thread_state = 0;
+static DWORD g_mmtimer_service_tid = 0;
+
+static void winmm_mmtimer_lock(void)
+{
+    while (__atomic_exchange_n(&g_mmtimer_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    {
+        while (__atomic_load_n(&g_mmtimer_lock, __ATOMIC_RELAXED) != 0)
+        {
+        }
+    }
+}
+static void winmm_mmtimer_unlock(void)
+{
+    __atomic_store_n(&g_mmtimer_lock, 0, __ATOMIC_RELEASE);
+}
+
+static UINT winmm_mmtimer_id(int slot, UINT gen)
+{
+    return (gen & WINMM_MMTIMER_GEN_MASK) * WINMM_MMTIMER_MAX + (UINT)slot + 1U;
+}
+
+/* One sweep of the table: fire every armed timer whose due time has come.
+ * The callback runs on the service thread with no lock held (Win32: timer
+ * callbacks run on a system thread, so callers must not assume the calling
+ * thread's locale / TLS), and may call timeKillEvent / timeSetEvent. */
+static void winmm_mmtimer_service_pass(ULONGLONG now)
+{
+    for (int i = 0; i < WINMM_MMTIMER_MAX; ++i)
+    {
+        winmm_mmtimer_lock();
+        WINMM_MMTIMER_SLOT* t = &g_mmtimers[i];
+        if (!t->active || now < t->due_ms)
+        {
+            winmm_mmtimer_unlock();
+            continue;
+        }
+        const TIMECALLBACK cb = t->callback;
+        const DWORD_PTR user = t->user;
+        const UINT flags = t->flags;
+        const UINT gen = t->generation;
+        if ((flags & TIME_PERIODIC) == 0)
+            t->active = 0; /* one-shot: consumed by this firing */
+        __atomic_store_n(&t->in_flight, 1, __ATOMIC_RELEASE);
+        winmm_mmtimer_unlock();
+
+        const UINT callback_type = flags & TIME_CALLBACK_TYPE_MASK;
+        if (callback_type == TIME_CALLBACK_EVENT_SET)
+        {
+            winmm_event_set((void*)cb);
+        }
+        else if (callback_type == TIME_CALLBACK_EVENT_PULSE)
+        {
+            /* Pulse = Set then Reset: wakes waiters already blocked and
+             * drops the signal before new waiters can latch onto it. */
+            winmm_event_set((void*)cb);
+            winmm_event_reset((void*)cb);
+        }
+        else if (cb)
+        {
+            cb(winmm_mmtimer_id(i, gen), 0 /*MM_TIMER*/, user, 0, 0);
+        }
+
+        winmm_mmtimer_lock();
+        /* Rearm only if the callback did not kill (or replace) the timer. */
+        if ((flags & TIME_PERIODIC) != 0 && t->active && t->generation == gen)
+            t->due_ms = now + t->delay_ms;
+        __atomic_store_n(&t->in_flight, 0, __ATOMIC_RELEASE);
+        winmm_mmtimer_unlock();
+    }
+}
 
 static DWORD winmm_mmtimer_service_thread(void* arg)
 {
     (void)arg;
+    __atomic_store_n(&g_mmtimer_service_tid, winmm_current_tid(), __ATOMIC_RELEASE);
     for (;;)
     {
-        ULONGLONG now = winmm_now_ms();
-        for (int i = 0; i < WINMM_MMTIMER_MAX; ++i)
-        {
-            if (g_mmtimers[i].active && now >= g_mmtimers[i].due_ms)
-            {
-                TIMECALLBACK cb = g_mmtimers[i].callback;
-                DWORD_PTR user = g_mmtimers[i].user;
-                const UINT callback_type = g_mmtimers[i].flags & TIME_CALLBACK_TYPE_MASK;
-                /* Fire callback before rearming so a re-entrant
-                 * callback that calls timeKillEvent on its own id
-                 * sees the slot still alive. The callback runs on
-                 * the service thread — Win32 contract is that the
-                 * timer callback is called from a system thread, so
-                 * callers must not assume the calling thread's
-                 * locale / TLS. */
-                if (callback_type == TIME_CALLBACK_EVENT_SET)
-                {
-                    winmm_event_set((void*)cb);
-                }
-                else if (callback_type == TIME_CALLBACK_EVENT_PULSE)
-                {
-                    /* Pulse = Set then Reset. Wakes any waiters
-                     * who were already blocked; drops the signal
-                     * before new waiters can latch onto it. */
-                    winmm_event_set((void*)cb);
-                    winmm_event_reset((void*)cb);
-                }
-                else if (cb)
-                {
-                    cb((UINT)(i + 1), 0 /*MM_TIMER*/, user, 0, 0);
-                }
-                if ((g_mmtimers[i].flags & TIME_PERIODIC) != 0 && g_mmtimers[i].active)
-                {
-                    g_mmtimers[i].due_ms = now + g_mmtimers[i].delay_ms;
-                }
-                else
-                {
-                    g_mmtimers[i].active = 0;
-                }
-            }
-        }
+        winmm_mmtimer_service_pass(winmm_now_ms());
         winmm_sleep_ms(10);
     }
     return 0;
 }
 
-static void winmm_ensure_mmtimer_service(void)
+/* Start the service thread once. Returns 1 when it is running. The state
+ * only reaches 2 after SYS_THREAD_CREATE succeeded; a failed create drops
+ * it back to 0 so the next timeSetEvent retries instead of arming timers
+ * that nothing will ever fire. Concurrent first callers wait for the one
+ * doing the create. */
+static int winmm_ensure_mmtimer_service(void)
 {
-    if (g_mmtimer_thread_started)
-        return;
-    g_mmtimer_thread_started = 1;
-    (void)winmm_thread_create(winmm_mmtimer_service_thread, (void*)0);
+    for (;;)
+    {
+        int state = __atomic_load_n(&g_mmtimer_thread_state, __ATOMIC_ACQUIRE);
+        if (state == 2)
+            return 1;
+        if (state == 1)
+        {
+            winmm_sleep_ms(1);
+            continue;
+        }
+        int expected = 0;
+        if (!__atomic_compare_exchange_n(&g_mmtimer_thread_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        const long long rv = winmm_thread_create(winmm_mmtimer_service_thread, (void*)0);
+        __atomic_store_n(&g_mmtimer_thread_state, rv < 0 ? 0 : 2, __ATOMIC_RELEASE);
+        return rv < 0 ? 0 : 1;
+    }
 }
 
 __declspec(dllexport) UINT timeSetEvent(UINT delay, UINT resolution, void* cb, unsigned long long user, UINT flags)
@@ -216,32 +292,66 @@ __declspec(dllexport) UINT timeSetEvent(UINT delay, UINT resolution, void* cb, u
     (void)resolution; /* Polling cadence is fixed at 10 ms. */
     if (delay == 0 || cb == (void*)0)
         return 0;
+    if (!winmm_ensure_mmtimer_service())
+        return 0; /* No thread to fire it: fail instead of a dead timer. */
+    winmm_mmtimer_lock();
     int slot = -1;
     for (int i = 0; i < WINMM_MMTIMER_MAX; ++i)
     {
-        if (!g_mmtimers[i].active)
+        if (!g_mmtimers[i].active && !__atomic_load_n(&g_mmtimers[i].in_flight, __ATOMIC_ACQUIRE))
         {
             slot = i;
             break;
         }
     }
     if (slot < 0)
+    {
+        winmm_mmtimer_unlock();
         return 0; /* Out of slots. */
-    g_mmtimers[slot].callback = (TIMECALLBACK)cb;
-    g_mmtimers[slot].user = (DWORD_PTR)user;
-    g_mmtimers[slot].delay_ms = delay;
-    g_mmtimers[slot].flags = flags;
-    g_mmtimers[slot].due_ms = winmm_now_ms() + delay;
-    g_mmtimers[slot].active = 1;
-    winmm_ensure_mmtimer_service();
-    return (UINT)(slot + 1); /* Non-zero MMTIMER id. */
+    }
+    WINMM_MMTIMER_SLOT* t = &g_mmtimers[slot];
+    t->generation = (t->generation + 1U) & WINMM_MMTIMER_GEN_MASK;
+    t->callback = (TIMECALLBACK)cb;
+    t->user = (DWORD_PTR)user;
+    t->delay_ms = delay;
+    t->flags = flags;
+    t->due_ms = winmm_now_ms() + delay;
+    t->active = 1;
+    const UINT id = winmm_mmtimer_id(slot, t->generation);
+    winmm_mmtimer_unlock();
+    return id;
 }
 
+/* timeKillEvent: disarm the timer. With TIME_KILL_SYNCHRONOUS (given to
+ * timeSetEvent) it also waits for a callback already running on the
+ * service thread, so the caller may free the callback's context as soon as
+ * this returns. A callback killing its own timer does not wait (it would
+ * wait on itself). */
 __declspec(dllexport) MMRESULT timeKillEvent(UINT id)
 {
-    if (id == 0 || id > WINMM_MMTIMER_MAX)
-        return 0x60; /* MMSYSERR_INVALPARAM */
-    g_mmtimers[id - 1].active = 0;
+    if (id == 0)
+        return MMSYSERR_INVALPARAM;
+    const int slot = (int)((id - 1U) % WINMM_MMTIMER_MAX);
+    const UINT gen = ((id - 1U) / WINMM_MMTIMER_MAX) & WINMM_MMTIMER_GEN_MASK;
+    winmm_mmtimer_lock();
+    WINMM_MMTIMER_SLOT* t = &g_mmtimers[slot];
+    /* A one-shot timer is disarmed by its own firing, but while that
+     * callback is still running the id stays killable so a synchronous
+     * kill can wait it out before the caller frees the context. */
+    if (t->generation != gen || (!t->active && !__atomic_load_n(&t->in_flight, __ATOMIC_ACQUIRE)))
+    {
+        winmm_mmtimer_unlock();
+        return MMSYSERR_INVALPARAM;
+    }
+    t->active = 0;
+    const int wait = (t->flags & TIME_KILL_SYNCHRONOUS) != 0 &&
+                     winmm_current_tid() != __atomic_load_n(&g_mmtimer_service_tid, __ATOMIC_ACQUIRE);
+    winmm_mmtimer_unlock();
+    if (wait)
+    {
+        while (__atomic_load_n(&t->in_flight, __ATOMIC_ACQUIRE))
+            winmm_sleep_ms(1);
+    }
     return MMSYSERR_NOERROR;
 }
 

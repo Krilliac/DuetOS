@@ -2205,6 +2205,12 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 - `SetDIBits` / `GetDIBits` transfer whole images only; a partial
   scanline band (`start != 0`, or `scans` short of the height) is
   refused — GAP.
+- `GetDIBits(hdc, hbm, 0, 0, NULL, &bmi, ...)` with only `biSize`
+  set (`biBitCount == 0`) fills the header from the size recorded
+  when gdi32 created the bitmap (bottom-up 32bpp `BI_RGB`,
+  `biSizeImage`). Bitmaps gdi32 did not create (or past 64 live
+  ones) are not described — GAP. Host test:
+  `test_w3eg4_gdi32_dibits`.
 - `CreateBitmap` with initial bits accepts 32bpp only; a 24bpp DDB's
   WORD-aligned rows do not match the DWORD DIB stride — GAP.
 - `CreateDIBSection` ignores `section` / `offset` (no file-mapping
@@ -2827,7 +2833,14 @@ service thread invokes the registered TIMECALLBACK when
 due_time arrives. `TIME_PERIODIC` re-arms; one-shot
 self-deactivates. The thread spawns through direct
 `SYS_THREAD_CREATE` / `SYS_SLEEP_MS` syscalls because
-winmm.dll's build pipeline doesn't link kernel32.dll.
+winmm.dll's build pipeline doesn't link kernel32.dll; a failed
+create fails `timeSetEvent` (returns 0) and the next call retries.
+Timer ids carry a per-slot generation, so a stale id is refused
+(`MMSYSERR_INVALPARAM`) instead of killing the timer that reused
+its slot; a spinlock guards the table and is never held across a
+callback. `TIME_KILL_SYNCHRONOUS` makes `timeKillEvent` wait for a
+callback already running, one-shot timers included (a callback
+killing its own timer does not wait). Host test: `test_w3eg4_winmm`.
 `PlaySoundW` — STUB silent. `mciSendStringW` — STUB.
 `waveOut*` — STUB (T12-03 — needs HDA backend wiring).
 
@@ -2849,8 +2862,11 @@ Covered under DirectX peripheral DLLs in §7.
                                   `DuetOS_D3D9_PeekBackBuffer`
 
 **IDirect3D9** vtable slots — REAL: 0..2 IUnknown, 4
-GetAdapterCount, 16 CreateDevice. STUB: 5 GetAdapterIdentifier,
-6..15 (everything else).
+GetAdapterCount, 14 GetDeviceCaps, 16 CreateDevice. STUB: 5
+GetAdapterIdentifier, 6..13, 15. `Direct3DCreate9Ex` returns
+`D3DERR_NOTAVAILABLE` and QueryInterface refuses `IDirect3D9Ex`
+(STUB: no Ex vtables) so titles take their `Direct3DCreate9` path
+instead of calling Ex slots past the 17-slot table.
 
 **IDirect3DDevice9** vtable slots (canonical d3d9.h order) —
 REAL: 0..2 IUnknown, 17 Present, 23 CreateTexture (BGRA8 backing
@@ -2859,7 +2875,12 @@ BeginScene, 42 EndScene, 43 Clear, 44 SetTransform, 45
 GetTransform, 47 SetViewport, 57 SetRenderState, 58
 GetRenderState, 65 SetTexture (no-op), 81 DrawPrimitive,
 82 DrawIndexedPrimitive, 83 DrawPrimitiveUP, 89 SetFVF, 90
-GetFVF, 100 SetStreamSource, 104 SetIndices.
+GetFVF, 100 SetStreamSource, 104 SetIndices. SetStreamSource /
+SetIndices hold a COM reference on the bound buffer; draws skip any
+primitive whose vertex or index lies past the bound buffer's end
+(a stream offset or start index past the end is
+`D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
+Host test: `test_w3eg4_d3d9`.
 
 STUB: every other slot (Reset, GetSwapChain, GetBackBuffer,
 SetMaterial, lighting, clip planes, vertex shaders 91..99,
@@ -2995,7 +3016,10 @@ GetGPUVirtualAddress. STUB: WriteToSubresource,
 ReadFromSubresource, GetHeapProperties.
 
 **ID3D12Fence** — REAL: GetCompletedValue, SetEventOnCompletion,
-Signal.
+Signal. SetEventOnCompletion signals the event at once when the
+value is already reached, otherwise from the CPU or queue Signal
+that reaches it (up to 16 armed events per fence — GAP); a NULL
+event blocks until then. Host test: `test_w3eg4_d3d12_fence`.
 
 **ID3D12RootSignature** / **ID3D12PipelineState** — opaque
 handles; QueryInterface + Release work; methods are STUB.
@@ -3035,7 +3059,15 @@ STUB: gamma controls, ownership, GetDisplaySurfaceData,
 GetFrameStatistics.
 
 **IDXGISwapChain / IDXGISwapChain1** — REAL: Present, GetBuffer,
-GetDesc, ResizeBuffers. STUB: SetFullscreenState,
+GetDesc, ResizeBuffers. GetBuffer hands out the cross-DLL
+`DxTex2DBridge` for `IID_ID3D11Texture2D` / `ID3D11Resource` /
+`IUnknown` only (any other IID is `E_NOINTERFACE`); each live bridge
+pins the chain, and ResizeBuffers returns `DXGI_ERROR_INVALID_CALL`
+while one is alive (the DXGI contract), so the back buffer is never
+freed under a bridge or a D3D11 view on it (views hold a reference
+on the bridge). The D3D11-created swap chain follows the same rule
+for its cached back-buffer texture. Host tests:
+`test_w3eg4_dxgi_lifetime`, `test_w3eg4_d3d11_lifetime`. STUB: SetFullscreenState,
 GetFullscreenState, ResizeTarget, GetContainingOutput,
 GetFrameStatistics, GetLastPresentCount.
 
@@ -3063,12 +3095,15 @@ ReloadSystemMetrics, GetDesktopDpi, the rectangle / rounded-
 rectangle / ellipse / geometry / stroke-style factory methods,
 CreateDxgiSurfaceRenderTarget, CreateDCRenderTarget.
 
-**ID2D1HwndRenderTarget** — REAL: BeginDraw, EndDraw, Clear,
-CreateSolidColorBrush, FillRectangle, DrawRectangle,
-FillEllipse, DrawEllipse, DrawLine, FillTriangles, GetSize,
-SetTransform, GetTransform, Resize. STUB: every text / glyph
-method (DrawText, DrawTextLayout, DrawGlyphRun), every gradient
-brush, every bitmap method, layers, clip rectangles.
+**ID2D1HwndRenderTarget** — REAL, at the SDK `d2d1.h` slots (8
+CreateSolidColorBrush, 15..23 Draw/Fill primitives and geometry,
+27 DrawText, 30/31 Set/GetTransform, 45/46 axis-aligned clip, 47
+Clear, 48 BeginDraw, 49 EndDraw, 53 GetSize, 58 Resize, 59
+GetHwnd). Every other slot is an inert stub; the old v0 aliases
+at 26/27/28/29/32/38/57 (which ran a different method with a
+different signature) are gone. STUB: DrawTextLayout,
+DrawGlyphRun, DrawBitmap, FillMesh, every gradient brush, every
+bitmap method, layers. Host test: `test_w3eg4_d2d1_slots`.
 
 **ID2D1SolidColorBrush** — REAL: AddRef / Release / vtable
 shape. Brush colour mutate / opacity / transform are STUB
@@ -3080,6 +3115,12 @@ shape. Brush colour mutate / opacity / transform are STUB
 (returns object; doesn't actually shape glyphs). STUB:
 CreateFontFileReference, CreateFontFace,
 CreateTextAnalyzer, the rendering-parameter family.
+
+**IDWriteTextFormat** — 28-slot vtable in SDK order: REAL 3
+SetTextAlignment, 11 GetTextAlignment, 18 GetLineSpacing (creation
+default: DEFAULT / 0 / 0), 20 GetFontFamilyNameLength, 21
+GetFontFamilyName, 25 GetFontSize. The layout inherits the same
+slots. Host test: `test_w3eg4_dwrite_slots`.
 
 **IDWriteTextLayout** — REAL: GetMaxWidth (slot 42),
 GetMaxHeight (slot 43), GetMetrics (slot 60 — monospace
@@ -3171,9 +3212,19 @@ it checks are the real connection state.
 ### xaudio2_8.dll  (~315 LOC) — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
 
 **IXAudio2** vtable — REAL: CreateMasteringVoice,
-CreateSourceVoice, StartEngine, StopEngine. **IXAudio2Voice**
-— REAL: SetVolume, GetVolume, Start, Stop, DestroyVoice. STUB:
-audio actually plays (HDA mixer not wired).
+CreateSourceVoice, StartEngine, StopEngine, RegisterForCallbacks /
+UnregisterForCallbacks (engine callbacks get OnProcessingPassStart
+/ End around each consumption pass). **IXAudio2SourceVoice** —
+REAL: SetVolume, GetVolume, Start, Stop, SubmitSourceBuffer
+(queues up to 64 buffers, PlayBegin/PlayLength honoured, a buffer
+shorter than one frame or a PlayBegin past its end is
+`XAUDIO2_E_INVALID_CALL`; a started
+voice consumes the queue in order through the duet_audio_mix graph
+into `SYS_AUDIO_WRITE`), FlushSourceBuffers, GetState (packed
+20-byte `XAUDIO2_VOICE_STATE`), DestroyVoice; the voice callback
+gets OnBufferStart / OnBufferEnd / OnStreamEnd. No engine thread:
+consumption runs synchronously in Start and Submit. GAP: buffer
+loops (LoopCount) play once. Host test: `test_w3eg4_xaudio2`.
 
 ### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 
@@ -4193,10 +4244,10 @@ binaries (`vkcube.exe`, `7zFM.exe`, `WinRAR.exe`, `python.exe` 3.12,
 - **`opengl32.dll`** (`0x10400000`, 110 exports + `wglGetProcAddress` GL 1.2..3.3 / WGL ARB/EXT resolver) — **REAL** WGL context lifecycle + software RGBA backbuffer rasterizer presenting via `SYS_VK_CALL` (`VkOp_PresentClient`), wired to `gdi32.dll` (`ChoosePixelFormat`, `DescribePixelFormat`, `GetPixelFormat`, `SetPixelFormat`, `SwapBuffers`).
 - **`xinput1_3.dll`** (`0x103A0000`, 11 exports) — **REAL** shared XInput surface with canonical Windows ordinals `@2..@8, @100..@103` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputEnable`, `XInputGetStateEx`, etc.).
 - **`hid.dll`** (`0x10360000`, 26 exports) — **STUB** HID device/preparsed-data/caps API (`HidD_GetHidGuid` returns canonical HID GUID; device queries fail closed).
-- **`imm32.dll`** (`0x10370000`, 31 exports) — **STUB** IME context/composition/candidate API (clean non-IME defaults).
+- **`imm32.dll`** (`0x10370000`, 31 exports) — no IME is installed; the one input context keeps the open status, conversion status, composition form and candidate forms an app sets (getters return them; the form getters fail until set), and `ImmSetCompositionString` fails (no IME to carry it out). Host test: `test_w3eg4_imm32`.
 - **`msimg32.dll`** (`0x10380000`, 5 exports) — **STUB** (`AlphaBlend`, `TransparentBlt`, `GradientFill`).
 - **`powrprof.dll`** (`0x10390000`, 13 exports) — **STUB** power scheme / suspend-resume notification / capabilities API.
-- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — **STUB** GDI+ startup/shutdown, graphics, pen/brush/path, and bitmap lifecycle helpers.
+- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — GDI+ startup/shutdown, graphics, pen/brush/path helpers; bitmaps own a straight-ARGB pixel store (`GdipCreateBitmapFromScan0` imports 24/32bpp scan0 data — copied, not aliased (GAP); `GdipBitmapGetPixel` / `SetPixel` bounds-checked; `GdipCloneImage` copies pixels). STUB: `GdipCreateBitmapFromHBITMAP` wraps the handle with fixed 16x16 dimensions and no readable pixels. Host test: `test_w3eg4_gdiplus`.
 - **`wldap32.dll`** (`0x103C0000`, 16 canonical ordinal exports `@22..@301`) — **STUB** LDAP client entry points.
 - **`faultrep.dll`** (`0x103D0000`, 3 exports) — **STUB** (`ReportFault`, `AddERExcludedApplicationA/W`).
 - **`mpr.dll`** (`0x10320000`, 17 exports) — **STUB** `WNet*` network resource enumeration / connection helpers.

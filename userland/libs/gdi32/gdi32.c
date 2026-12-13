@@ -1179,6 +1179,9 @@ static inline int gdi32_outline_edges(int l, int t, int w, int h, GdiRgnRect* ou
 #define GDI_MEM_RELEASE 0x8000u
 #define GDI_PAGE_READWRITE 0x04u
 
+/* tests/host/test_w3eg4_gdi32_dibits.c compiles the DLL body with these
+ * five replaced by a syscall mock. */
+#ifndef DUETOS_GDI32_HOST_SYSCALLS
 static long long gdi32_syscall1(long n, long long a)
 {
     long long rv;
@@ -1220,6 +1223,7 @@ static long long gdi32_syscall6(long n, long long a, long long b, long long c, l
                      : "memory");
     return rv;
 }
+#endif /* !DUETOS_GDI32_HOST_SYSCALLS */
 
 /* Encode the HWND inside the HDC pointer so later GDI calls can
  * recover it. Bit layout: HDC == (HWND | GDI_TAG). GDI_TAG keeps
@@ -1402,6 +1406,67 @@ static int gdi32_brush_lookup(HBRUSH h, COLORREF* out)
         }
     }
     return 0;
+}
+
+/* HBITMAP geometry side table. Like brush colours, a bitmap's size lives
+ * only in the kernel with no query syscall, but GetDIBits' header query
+ * (bits == NULL, biBitCount == 0) has to report it. Every gdi32 bitmap
+ * creator funnels through CreateCompatibleBitmap, which records it here;
+ * DeleteObject forgets it. */
+#define GDI32_MAX_BITMAP_GEOMS 64
+
+typedef struct
+{
+    HBITMAP h; /* 0 == free slot */
+    int w;
+    int h_rows;
+} GDI32_BITMAPGEOM;
+
+static GDI32_BITMAPGEOM g_bitmap_geoms[GDI32_MAX_BITMAP_GEOMS];
+
+static void gdi32_bitmap_remember(HBITMAP h, int w, int rows)
+{
+    if (!h)
+        return;
+    for (int i = 0; i < GDI32_MAX_BITMAP_GEOMS; ++i)
+    {
+        if (!g_bitmap_geoms[i].h)
+        {
+            g_bitmap_geoms[i].h = h;
+            g_bitmap_geoms[i].w = w;
+            g_bitmap_geoms[i].h_rows = rows;
+            return;
+        }
+    }
+    // GAP: past 64 live bitmaps the geometry is not recorded and GetDIBits' header query fails — revisit with a kernel bitmap-info query.
+}
+
+static int gdi32_bitmap_lookup(HBITMAP h, int* w, int* rows)
+{
+    if (!h)
+        return 0;
+    for (int i = 0; i < GDI32_MAX_BITMAP_GEOMS; ++i)
+    {
+        if (g_bitmap_geoms[i].h == h)
+        {
+            *w = g_bitmap_geoms[i].w;
+            *rows = g_bitmap_geoms[i].h_rows;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gdi32_bitmap_forget(HBITMAP h)
+{
+    for (int i = 0; i < GDI32_MAX_BITMAP_GEOMS; ++i)
+    {
+        if (g_bitmap_geoms[i].h == h)
+        {
+            g_bitmap_geoms[i].h = (HBITMAP)0;
+            return;
+        }
+    }
 }
 
 __declspec(dllexport) HBRUSH CreateSolidBrush(COLORREF clr);
@@ -1760,6 +1825,7 @@ __declspec(dllexport) HBITMAP CreateCompatibleBitmap(HDC dc, INT w, INT h)
         return (HBITMAP)0;
     long long hbmp =
         gdi32_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, (long long)(unsigned long long)dc, (long long)w, (long long)h);
+    gdi32_bitmap_remember((HBITMAP)(unsigned long long)hbmp, w, h);
     return (HBITMAP)(unsigned long long)hbmp;
 }
 
@@ -1855,6 +1921,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
                           (long long)GDI_PAGE_READWRITE, 0);
     if (!base)
     {
+        gdi32_bitmap_forget(bmp);
         (void)gdi32_syscall1(SYS_GDI_DELETE_OBJECT, (long long)(unsigned long long)bmp);
         return (HBITMAP)0;
     }
@@ -1974,11 +2041,40 @@ __declspec(dllexport) INT GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans,
 
     (void)dc;
     (void)usage;
-    if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
+    if (!bmp || !bi)
+        return 0;
+    /* Header query: bits == NULL with biBitCount == 0 asks GDI to describe
+     * the bitmap. Fill the BITMAPINFOHEADER from the recorded geometry as a
+     * bottom-up 32bpp BI_RGB DIB (the kernel surface's native layout). */
+    if (!bits && gdi32_rd32((const unsigned char*)bi) >= 40u && gdi32_rd16((const unsigned char*)bi + 14) == 0u)
+    {
+        int bw = 0, brows = 0;
+        if (!gdi32_bitmap_lookup(bmp, &bw, &brows))
+            return 0;
+        unsigned char* hdr = (unsigned char*)bi;
+        /* BITMAPINFOHEADER after the caller's biSize: biWidth @4, biHeight
+         * @8, biPlanes @12 + biBitCount @14, biCompression @16, biSizeImage
+         * @20, XPelsPerMeter / YPelsPerMeter / ClrUsed / ClrImportant @24..39. */
+        unsigned fields[9];
+        fields[0] = (unsigned)bw;
+        fields[1] = (unsigned)brows;
+        fields[2] = 1u | (32u << 16);
+        fields[3] = GDI32_BI_RGB;
+        fields[4] = gdi32_dib_stride(bw, 32u) * (unsigned)brows;
+        for (int f = 5; f < 9; ++f)
+            fields[f] = 0u;
+        for (int f = 0; f < 9; ++f)
+        {
+            for (int b = 0; b < 4; ++b)
+                hdr[4 + 4 * f + b] = (unsigned char)(fields[f] >> (8 * b));
+        }
+        return brows;
+    }
+    if (!gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
     const int rows = gdi32_dib_rows(h);
-    /* Win32 contract: a NULL `bits` means "just fill in the header",
-     * which our caller already supplied in full. Report the height. */
+    /* Win32 contract: a NULL `bits` with a complete header means "just
+     * validate / size it". Report the height. */
     if (!bits)
         return rows;
     if (!gdi32_dib_band_clamp(rows, start, scans, &band_start, &band_lines))
@@ -2300,6 +2396,7 @@ __declspec(dllexport) BOOL DeleteObject(HGDIOBJ obj)
      * kernel handles cannot inherit a previous object's attributes. */
     gdi32_brush_forget((HBRUSH)obj);
     gdi32_pen_forget((HPEN)obj);
+    gdi32_bitmap_forget((HBITMAP)obj);
     return gdi32_syscall1(SYS_GDI_DELETE_OBJECT, (long long)v) ? 1 : 0;
 }
 static INT gdi32_get_object_common(HGDIOBJ obj, INT cb, void* buf)
