@@ -6,8 +6,6 @@
 #include "core/panic.h"
 #include "mm/paging.h"
 #include "drivers/pci/pci.h"
-#include "drivers/usb/hid_descriptor.h"
-#include "net/bluetooth/diag.h"
 
 namespace duetos::drivers::usb
 {
@@ -38,128 +36,6 @@ HciKind KindFromProgIf(u8 prog_if)
         return HciKind::Unknown;
     }
 }
-
-// Stub class-driver probes. Each logs its invocation and refuses
-// the attach (returns false), so a future real driver can take
-// over by changing the return value. They're registered in the
-// table below.
-
-// HID class driver. v0 does not claim the device yet (the host
-// controller can't hand us a descriptor to parse), but when a
-// future xHCI slice starts delivering descriptors we'll feed them
-// straight into hid::HidParseDescriptor. The parser itself is
-// reachable today via HidSelfTest at boot and is exercised by the
-// boot-keyboard + boot-mouse golden descriptors. Logged prog_if
-// values: 0x00 boot-interface, 0x01 keyboard-boot, 0x02 mouse-
-// boot.
-bool HidProbe(u8 subclass, u8 prog_if)
-{
-    arch::SerialWrite("[usb-hid] probe subclass=");
-    arch::SerialWriteHex(subclass);
-    arch::SerialWrite(" prog_if=");
-    arch::SerialWriteHex(prog_if);
-    arch::SerialWrite(" parser=ready  (not claimed — bus enumeration pending)\n");
-    return false;
-}
-
-// MSC class driver. Byte-level CBW/CSW + SCSI CDB builders +
-// response parsers are live (see msc_scsi.{h,cpp}) and xHCI exposes
-// bulk transfers (XhciConfigureBulkEndpoint / XhciBulkSubmit /
-// XhciBulkPoll), but no Bulk-Only Transport driver drives them or
-// registers a block device.
-bool MscProbe(u8 subclass, u8 prog_if)
-{
-    // STUB: refuses every mass-storage device — needs a BOT transport
-    // over the xHCI bulk API plus block-layer registration.
-    arch::SerialWrite("[usb-msc] probe subclass=");
-    arch::SerialWriteHex(subclass);
-    arch::SerialWrite(" prog_if=");
-    arch::SerialWriteHex(prog_if);
-    arch::SerialWrite(" cbw_csw=ready  (not claimed — no BOT transport driver)\n");
-    return false;
-}
-
-bool HubProbe(u8 subclass, u8 prog_if)
-{
-    arch::SerialWrite("[usb-hub] probe subclass=");
-    arch::SerialWriteHex(subclass);
-    arch::SerialWrite(" prog_if=");
-    arch::SerialWriteHex(prog_if);
-    arch::SerialWrite("  (stub — not claimed)\n");
-    return false;
-}
-
-bool AudioProbe(u8 subclass, u8 prog_if)
-{
-    arch::SerialWrite("[usb-audio] probe subclass=");
-    arch::SerialWriteHex(subclass);
-    arch::SerialWrite(" prog_if=");
-    arch::SerialWriteHex(prog_if);
-    arch::SerialWrite(prog_if == 0x20u ? " uac2=ready\n" : " uac1=ready\n");
-    return subclass == 0x01u || subclass == 0x02u;
-}
-
-bool VideoProbe(u8 subclass, u8 prog_if)
-{
-    arch::SerialWrite("[usb-video] probe subclass=");
-    arch::SerialWriteHex(subclass);
-    arch::SerialWrite(" prog_if=");
-    arch::SerialWriteHex(prog_if);
-    arch::SerialWrite("  (stub — not claimed)\n");
-    return false;
-}
-
-// Wireless / Bluetooth class driver. Standards-compliant
-// Bluetooth USB devices declare (class=0xE0, subclass=0x01,
-// prog_if=0x01) on their primary interface (Bluetooth Core Spec
-// Vol 4 Part B §1.2). Other wireless-class devices (UWB radios,
-// Wireless USB hubs) are extremely rare — we log them but do not
-// claim. v0 registers an adapter slot in the diag layer so the
-// `bt` shell command shows the controller exists; the real
-// transport driver lives in btusb.{h,cpp}
-// (duetos::drivers::usb::BtusbProbe). Like CdcEcmProbe it is NOT
-// auto-claimed here — auto-probing races the shared xHCI event
-// ring (see the CdcEcmProbe note in kernel/core/main.cpp); it is
-// invoked on demand via the `bt probe` shell command, and its
-// ACL pump feeds duetos::net::bluetooth::BtHidDeliverAcl (the
-// keyboard upper stack — L2CAP/ATT-HOGP/HIDP -> input queue).
-bool WirelessProbe(u8 subclass, u8 prog_if)
-{
-    arch::SerialWrite("[btusb] probe subclass=");
-    arch::SerialWriteHex(subclass);
-    arch::SerialWrite(" prog_if=");
-    arch::SerialWriteHex(prog_if);
-    if (subclass == kUsbWirelessSubclassRf && prog_if == kUsbWirelessProgIfBluetooth)
-    {
-        auto reg =
-            duetos::net::bluetooth::BluetoothDiagRegisterAdapter(duetos::net::bluetooth::BluetoothTransport::Usb);
-        if (reg.has_value())
-        {
-            duetos::net::bluetooth::BluetoothDiagSetName(reg.value(), "btusb");
-            arch::SerialWrite(" adapter=");
-            arch::SerialWriteHex(reg.value());
-            arch::SerialWrite("  (registered — transport stub, no I/O yet)\n");
-            return false; // do not claim until transport URBs land
-        }
-        // Bluetooth adapter registry saturated — the registration
-        // path holds a static table of N adapters. Saturation means
-        // either too many USB Bluetooth dongles plugged in or a
-        // leaked registration that never released. Either way the
-        // first occurrence should show up in dmesg so the operator
-        // knows why no btusb adapter is online.
-        KLOG_ONCE_WARN("drivers/usb/btusb", "BluetoothDiagRegisterAdapter failed — adapter table full");
-        arch::SerialWrite("  (registration failed — adapter table full)\n");
-        return false;
-    }
-    arch::SerialWrite("  (non-Bluetooth wireless — not claimed)\n");
-    return false;
-}
-
-constexpr UsbClassDriver kClassDrivers[] = {
-    {kUsbClassAudio, "audio", AudioProbe}, {kUsbClassHid, "hid", HidProbe},
-    {kUsbClassMsc, "msc", MscProbe},       {kUsbClassHub, "hub", HubProbe},
-    {kUsbClassVideo, "video", VideoProbe}, {kUsbClassWireless, "wireless", WirelessProbe},
-};
 
 // xHCI capability registers (offsets at the base of the
 // operational MMIO window). See xHCI spec §5.3.
@@ -197,10 +73,19 @@ constexpr UsbClassDriver kClassDrivers[] = {
 // is a future slice; touching them without ring / interrupt
 // handling would leave the controller in a partially-running
 // state.
+//
+// Mmio32 is the single accessor for that probing and refuses (reads
+// as 0) any dword that is not wholly inside the mapped window, so a
+// device-supplied offset can never reach past the mapping even if a
+// caller's bound is wrong. Callers pre-check their bounds, so a
+// refusal means a caller bound regressed: it is logged at DEBUG.
 u32 Mmio32(const HostControllerInfo& h, u64 offset)
 {
-    if (h.mmio_virt == nullptr)
+    if (h.mmio_virt == nullptr || offset > h.mmio_mapped || h.mmio_mapped - offset < sizeof(u32))
+    {
+        KLOG_DEBUG_V("drivers/usb", "Mmio32 refused read outside mapped window, offset", offset);
         return 0;
+    }
     auto* p = reinterpret_cast<volatile u32*>(static_cast<u8*>(h.mmio_virt) + offset);
     return *p;
 }
@@ -209,9 +94,6 @@ u32 Mmio32(const HostControllerInfo& h, u64 offset)
 constexpr u64 kXhciOpUsbCmd = 0x00;
 constexpr u64 kXhciOpUsbSts = 0x04;
 constexpr u64 kXhciOpPageSize = 0x08;
-constexpr u64 kXhciOpConfig = 0x38;
-constexpr u64 kXhciPortRegBase = 0x400;
-constexpr u64 kXhciPortRegStride = 0x10;
 
 // USBSTS bits.
 constexpr u32 kXhciStsHcHalted = 1u << 0;
@@ -249,10 +131,35 @@ const char* XhciPortSpeedName(u32 speed_bits)
     }
 }
 
+// HCIVERSION is the u16 at CAP+0x02 (bits 31:16 of the first
+// capability dword, already extracted by the caller) and is BCD
+// major.minor: 0x0100 = 1.00, 0x0110 = 1.10, 0x0120 = 1.20. Renders
+// "M.mm" (or "MM.mm") into `out`, which must hold 6 bytes, so a reader
+// doesn't decode BCD by hand. A non-BCD nibble prints as '?'.
+void FormatXhciVersion(u16 hciver, char* out)
+{
+    const auto bcd = [](u32 nibble) { return nibble <= 9 ? static_cast<char>('0' + nibble) : '?'; };
+    const u32 major = (hciver >> 8) & 0xFF;
+    const u32 minor = hciver & 0xFF;
+    u32 i = 0;
+    if ((major >> 4) != 0)
+        out[i++] = bcd(major >> 4);
+    out[i++] = bcd(major & 0xF);
+    out[i++] = '.';
+    out[i++] = bcd(minor >> 4);
+    out[i++] = bcd(minor & 0xF);
+    out[i] = '\0';
+}
+
 void DecodeXhciCaps(const HostControllerInfo& h)
 {
-    if (h.mmio_virt == nullptr)
+    // CAPLENGTH..HCCPARAMS1 (and the spec-minimum capability block)
+    // must be mapped before anything else is read.
+    if (h.mmio_virt == nullptr || h.mmio_mapped < kXhciCapRegMinBytes)
+    {
+        arch::SerialWrite("[xhci] cap regs not mapped, skipping decode\n");
         return;
+    }
     const u32 caplen_and_version = Mmio32(h, 0x00);
     const u8 caplen = caplen_and_version & 0xFF;
     const u16 hciver = u16(caplen_and_version >> 16);
@@ -263,14 +170,9 @@ void DecodeXhciCaps(const HostControllerInfo& h)
     arch::SerialWriteHex(caplen);
     arch::SerialWrite(" hciver=");
     arch::SerialWriteHex(hciver);
-    // hciver layout: bits 31:16 = BCD-encoded major.minor (0x0100 = 1.0,
-    // 0x0110 = 1.10 = 1.1, 0x0120 = 1.20 = 1.2). Render as a dotted
-    // version so a reader doesn't have to decode the BCD by hand.
     {
-        const u32 maj = (hciver >> 24) & 0xFF;
-        const u32 min = (hciver >> 16) & 0xFF;
-        char buf[6] = {static_cast<char>('0' + (maj % 10)),  '.', static_cast<char>('0' + ((min >> 4) & 0xF)),
-                       static_cast<char>('0' + (min & 0xF)), 0,   0};
+        char buf[6] = {};
+        FormatXhciVersion(hciver, buf);
         arch::SerialWrite(" (");
         arch::SerialWrite(buf);
         arch::SerialWrite(")");
@@ -288,10 +190,18 @@ void DecodeXhciCaps(const HostControllerInfo& h)
     // Guard against absurd caplen values. Spec minimum is 0x20 bytes
     // (HCSPARAMS1..DBOFF). 0 or a tiny value here means the BAR
     // decode is wrong and the op register bank wouldn't be at a
-    // sensible offset — reading onward would touch garbage.
-    if (caplen < 0x20)
+    // sensible offset — reading onward would touch garbage. The op
+    // registers are dwords, so a CAPLENGTH that is not a multiple of
+    // 4 would make every later read a misaligned volatile u32 access
+    // (UB, and flagged by the UBSan preset): refuse it too.
+    if (caplen < kXhciCapRegMinBytes || (caplen & 0x3) != 0)
     {
-        arch::SerialWrite("[xhci]   caplen below spec minimum; skipping op regs\n");
+        arch::SerialWrite("[xhci]   caplen below spec minimum or not dword-aligned; skipping op regs\n");
+        return;
+    }
+    if (!XhciOpRegsFit(caplen, h.mmio_mapped))
+    {
+        arch::SerialWrite("[xhci]   op regs outside mapped BAR, skipping\n");
         return;
     }
     const u64 opbase = caplen;
@@ -322,10 +232,9 @@ void DecodeXhciCaps(const HostControllerInfo& h)
     arch::SerialWrite("\n");
 
     // Walk PORTSC. Only meaningful if the controller isn't CNR.
-    // Cap the iteration at the spec maximum (255 ports) and the
-    // reasonable MMIO window size.
-    const u64 port_region_bytes = u64(max_ports) * kXhciPortRegStride;
-    if (max_ports == 0 || kXhciPortRegBase + port_region_bytes > h.mmio_size)
+    // max_ports is a u8 (spec maximum 255); the whole bank, offset by
+    // CAPLENGTH, must sit inside the mapped window (not the BAR size).
+    if (max_ports == 0 || !XhciPortRegsFit(caplen, max_ports, h.mmio_mapped))
     {
         arch::SerialWrite("[xhci]   port region outside mapped BAR, skipping\n");
         return;
@@ -450,6 +359,7 @@ void UsbInit()
                 constexpr u64 kMmioCap = 1ULL * 1024 * 1024;
                 const u64 map_bytes = (bar0.size > kMmioCap) ? kMmioCap : bar0.size;
                 h.mmio_virt = mm::MapMmio(bar0.address, map_bytes);
+                h.mmio_mapped = (h.mmio_virt != nullptr) ? map_bytes : 0;
             }
         }
 
@@ -472,18 +382,6 @@ void UsbInit()
     {
         core::Log(core::LogLevel::Warn, "drivers/usb", "no USB host controllers found");
     }
-
-    // Announce which class drivers are compiled in. Nothing actually
-    // dispatches through these today — bus enumeration is deferred —
-    // but printing the list makes the gap visible in the boot log.
-    arch::SerialWrite("[usb] class drivers registered: ");
-    for (u64 i = 0; i < ClassDriverCount(); ++i)
-    {
-        if (i != 0)
-            arch::SerialWrite(", ");
-        arch::SerialWrite(kClassDrivers[i].name);
-    }
-    arch::SerialWrite("\n");
 }
 
 u64 HostControllerCount()
@@ -495,18 +393,6 @@ const HostControllerInfo& HostController(u64 index)
 {
     KASSERT_WITH_VALUE(index < g_hc_count, "drivers/usb", "HostController index out of range", index);
     return g_hcs[index];
-}
-
-u64 ClassDriverCount()
-{
-    constexpr u64 n = sizeof(kClassDrivers) / sizeof(kClassDrivers[0]);
-    return n;
-}
-
-const UsbClassDriver& ClassDriver(u64 index)
-{
-    KASSERT_WITH_VALUE(index < ClassDriverCount(), "drivers/usb", "ClassDriver index out of range", index);
-    return kClassDrivers[index];
 }
 
 } // namespace duetos::drivers::usb

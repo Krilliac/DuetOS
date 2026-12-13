@@ -18,24 +18,27 @@
  *
  * Scope (v0):
  *   - HOST CONTROLLER discovery + classification only.
- *   - BAR 0 mapped as MMIO for each controller.
- *   - Class-driver hooks (HID, MSC) stubbed but not wired —
- *     they need real host-controller enumeration of the bus
- *     topology first.
+ *   - BAR 0 mapped as MMIO for each controller (capped at 1 MiB;
+ *     `mmio_mapped` records the bytes actually mapped).
+ *   - Read-only xHCI capability / operational / PORTSC decode for
+ *     the boot log. Every read is bounded by `mmio_mapped`.
  *
- * The USB stack above the host controllers is structured as:
- *
- *   host controller (xhci/ehci/...) -> bus enumeration ->
- *   devices -> class drivers (HID keyboard/mouse, MSC flash
- *   drive, printer, Wi-Fi dongle, ...).
- *
- * This slice provides the empty class-driver registration
- * surface so a future slice can fill in each class driver
- * without touching the host-controller discovery layer.
+ * Class drivers do NOT bind through this layer. The xHCI driver
+ * (`xhci_enum.cpp`) parses each device's configuration descriptor
+ * and attaches the matching class directly: HID boot keyboard /
+ * mouse, hubs, USB Audio (`UsbAudioAttachFromConfig`) and MSC
+ * Bulk-Only endpoint discovery. CDC-ECM, RNDIS and btusb are probed
+ * on demand from the shell. There is deliberately no second
+ * class-driver table here: the old one was never dispatched and
+ * duplicated the xHCI binding.
  *
  * Context: kernel. `UsbInit` runs once at boot after
- * `PciEnumerate`.
+ * `PciEnumerate`; the HC table is written only there and is
+ * read-only afterwards, so readers need no lock.
  */
+
+// STUB: no USB mass-storage (Bulk-Only Transport) driver — xHCI records the Bulk-Only endpoints (`msc_ready`)
+// and msc_scsi builds CBW/CSW + SCSI CDBs, but nothing drives them or registers a block device.
 
 namespace duetos::drivers::usb
 {
@@ -76,7 +79,8 @@ struct HostControllerInfo
     u8 prog_if;
     HciKind kind;
     u64 mmio_phys;
-    u64 mmio_size;
+    u64 mmio_size;   // BAR 0 size as decoded from PCI config space
+    u64 mmio_mapped; // bytes mapped at mmio_virt (0 when unmapped)
     void* mmio_virt;
 };
 
@@ -91,48 +95,46 @@ u64 HostControllerCount();
 const HostControllerInfo& HostController(u64 index);
 
 // -------------------------------------------------------------------
-// Class-driver registration hooks. v0: stubs that log "probe OK"
-// when a matching (class, subclass, prog_if) triple is seen on the
-// bus. A real slice replaces each stub with a real driver: the HID
-// class driver needs report-descriptor parsing; the MSC class driver
-// needs SCSI-over-USB command execution; the hub driver needs port
-// state management.
-//
-// Class codes per USB.org:
-//   0x03  HID      — keyboard, mouse, gamepad
-//   0x08  MSC      — mass storage (flash drives, external HDDs)
-//   0x09  Hub      — every multi-port USB topology has one
-//   0x0E  Video    — UVC webcams
-//   0xEF  Misc     — IAD-based composite devices
-// -------------------------------------------------------------------
-
-inline constexpr u8 kUsbClassAudio = 0x01;
-inline constexpr u8 kUsbClassHid = 0x03;
-inline constexpr u8 kUsbClassMsc = 0x08;
-inline constexpr u8 kUsbClassHub = 0x09;
-inline constexpr u8 kUsbClassVideo = 0x0E;
-inline constexpr u8 kUsbClassWireless = 0xE0; // wireless controllers (Bluetooth uses this class)
+// USB interface class codes used by on-demand class probes (btusb).
 // Bluetooth Core Spec Vol 4 Part B §1.2: every standards-compliant
 // Bluetooth USB device declares interface descriptor
 // (class=0xE0, subclass=0x01, prog_if=0x01).
+// -------------------------------------------------------------------
+
+inline constexpr u8 kUsbClassWireless = 0xE0;
 inline constexpr u8 kUsbWirelessSubclassRf = 0x01;
 inline constexpr u8 kUsbWirelessProgIfBluetooth = 0x01;
 
-/// Class-driver probe called once per attached device by a future
-/// bus-enumeration slice. Today it's a log-only stub surfaced here
-/// so the class-driver table exists.
-struct UsbClassDriver
-{
-    u8 class_code;
-    const char* name;
-    // On attach: called when a device matching `class_code` is
-    // enumerated. Returns true if the driver claims the device.
-    // v0: always returns false (no real drivers yet).
-    bool (*probe)(u8 subclass, u8 prog_if);
-};
+// -------------------------------------------------------------------
+// xHCI read-only boot decode bounds (xHCI spec §5.3 / §5.4).
+//
+// Operational registers live at opbase = BAR0 + CAPLENGTH, and
+// CAPLENGTH is a device-supplied byte (up to 0xFF). Every bound
+// therefore includes CAPLENGTH and is checked against the bytes
+// actually mapped, never the BAR size: a hostile device with a 4 KiB
+// BAR, CAPLENGTH 0xFF and ~190 ports would otherwise steer the
+// PORTSC walk past the end of the mapping.
+// -------------------------------------------------------------------
 
-/// Enumerate the compiled-in class-driver table (HID, MSC, Hub, ...).
-u64 ClassDriverCount();
-const UsbClassDriver& ClassDriver(u64 index);
+inline constexpr u64 kXhciCapRegMinBytes = 0x20; // spec minimum CAPLENGTH
+inline constexpr u64 kXhciOpConfig = 0x38;       // last op register read (CONFIG)
+inline constexpr u64 kXhciPortRegBase = 0x400;   // PORTSC bank, relative to opbase
+inline constexpr u64 kXhciPortRegStride = 0x10;
+
+/// True when every operational register the boot decode reads
+/// (USBCMD .. CONFIG, i.e. [opbase, opbase + CONFIG + 4)) lies inside
+/// `mapped_bytes`. Pure; cannot overflow (every term is small).
+constexpr bool XhciOpRegsFit(u8 caplen, u64 mapped_bytes)
+{
+    return u64(caplen) + kXhciOpConfig + sizeof(u32) <= mapped_bytes;
+}
+
+/// True when the PORTSC bank for `max_ports` ports,
+/// [opbase + 0x400, opbase + 0x400 + max_ports * 0x10), lies inside
+/// `mapped_bytes`. Pure; cannot overflow (max_ports <= 0xFF).
+constexpr bool XhciPortRegsFit(u8 caplen, u8 max_ports, u64 mapped_bytes)
+{
+    return u64(caplen) + kXhciPortRegBase + u64(max_ports) * kXhciPortRegStride <= mapped_bytes;
+}
 
 } // namespace duetos::drivers::usb

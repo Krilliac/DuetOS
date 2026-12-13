@@ -267,7 +267,6 @@ expected=(
     # exposes neither (both log "none found" warnings).
     'drivers/usb : discovered host controllers'
     'drivers/audio : discovered audio controllers'
-    '[usb] class drivers registered: hid, msc, hub, video'
     # Runtime invariant checker baseline + at least one heartbeat
     # sample. In CI we occasionally observe advisory-only disk
     # integrity findings (`health_last_scan_issues = 1`) from test

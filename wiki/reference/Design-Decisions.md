@@ -16702,3 +16702,13 @@ The Linux dispatcher must not pre-check mseal(2) or tear down io_uring ring mapp
 
 ### USB class drivers bind to an xHCI device token, and DMA is freed only after the controller drops the slot (2026-12-13, lane w3s-c2)
 A USB class driver (CDC-ECM, RNDIS, btusb) binds to one device incarnation, `xhci::XhciDeviceToken(slot)` = (g_devices index + 1) << 32 | device_gen. It does not bind to a bare slot id, which the next Enable Slot can hand to a different device. Every transfer goes through `UsbClassGateEnter` (usb_class_gate.h), which fails once the gate is closed or the token changes. XhciPortDetach and XhciShutdown call each driver's `*DetachDevice(token, dma_released)` before the record is reset. The detach drain is bounded (`kUsbClassGateDrainTicks`). If it times out, the driver's buffers are quarantined, and no probe rebinds until the gate goes idle. Device pages and class buffers go back to the frame allocator only in three cases: the slot was never enabled, its Disable Slot completed, or (on shutdown) its controller latched HCH. Every other case quarantines them: they are leaked on purpose and counted. A timed-out or refused Address Device parks the record until the caller's Disable Slot. The HID poll task is quiesced through `HidConsumerClaim` (hid_busy plus a generation re-check), which ResetDeviceState drains before any HID page is freed. Ruled out: (a) freeing on detach regardless of the Disable Slot result (a recycled frame takes a late DMA); (b) checking the token only before each transfer with no drain (a worker preempted between the check and the submit reaches the new device); (c) class drivers keeping a bare slot id and relying on the gone flag (ResetDeviceState clears gone when the entry is re-allocated); (d) an unbounded drain (one stuck upper-stack callback stalls hotplug forever); (e) freeing HID pages without quiescing the poll task (write-after-free into a recycled frame).
+
+### USB class binding has one owner: xHCI enumeration (2026-12-13, lane w3s-c3)
+`kernel/drivers/usb/usb.cpp` used to hold a `UsbClassDriver` table of
+log-only probes that nothing dispatched. It was deleted instead of
+wired: `xhci_enum.cpp` already binds classes from the configuration
+descriptor, and dispatching the table would have double-registered
+Bluetooth adapters (btusb registers its own) and reported audio as
+claimed without an attach. New class drivers hook into xHCI enumeration
+(or an on-demand probe). Do not reintroduce a parallel registry in
+`usb.cpp`.
