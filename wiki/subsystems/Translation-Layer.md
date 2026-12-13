@@ -166,9 +166,18 @@ Use cases:
   caller's trap frame, perform the shuffle, and call into the target
   ABI's dispatcher. Concurrent translations on different CPUs are
   independent.
-- The coverage counters are atomic `u64` increments. No lock.
-- The miss-sample logger uses one atomic per syscall number plus an
-  `if (popcount(count) == 1)` test to decide whether to emit.
+- The coverage counters (`OverheadTally`, the native `HitTable`, the
+  miss totals) are updated lock-free with relaxed `__atomic` builtins:
+  `calls` / `cycles_total` / the totals are atomic adds, `cycles_max`
+  is a CAS-max, and the `u32` hit / suppressed slots are saturating
+  CAS increments that pin at `0xFFFFFFFF`. Before wave 3 (B58) they
+  were plain `++` and lost updates when CPUs raced. Readers take
+  relaxed loads, so a dump can show `calls` one ahead of
+  `cycles_total`; each value is still exact.
+- The miss-sample logger takes one atomic add per syscall number; the
+  returned count is distinct per caller, so exactly one racing caller
+  emits each sampled hit (first 3, then powers of two). The dump's
+  "reported" watermark only moves forwards.
 
 ## Capability / Privilege Surface
 
@@ -199,6 +208,24 @@ and [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
   yet, so there is nothing to drain. Once alertable waits land it
   must consume the alert flag and run any queued user-APC. `// GAP:`
   marker pins it.
+- **`NtTerminateThread` / `NtTerminateProcess` serve only the
+  caller.** `NtTerminateThread(NULL | NtCurrentThread())` ends the
+  calling thread; `NtTerminateProcess(NtCurrentProcess())` ends the
+  whole process. Any other handle returns `STATUS_NOT_IMPLEMENTED`
+  without touching the caller (before wave 3, B47, a foreign thread
+  handle ran the caller's own exit). Real handle-based termination
+  stays on native `SYS_THREAD_TERMINATE` / `SYS_PROCESS_TERMINATE`,
+  which own the handle table and the `kCapDebug` gate. `// GAP:`
+  markers pin both.
+- **Wall-clock time.** `NtQuerySystemTime` and an absolute
+  (positive) `NtDelayExecution` deadline use `time::RealtimeFiletime()`,
+  the same source as `SYS_GETTIME_FT`; relative waits stay on the
+  monotonic scheduler tick. Before wave 3 (B48) both used
+  ns-since-boot, so the reported date was in 1601 and a deadline one
+  second away slept for centuries. Limits (`// GAP:`): the wall clock
+  is the 1 s-resolution CMOS RTC sample, and a later clock step does
+  not re-arm a deadline that is already sleeping. With no readable
+  RTC an absolute wait returns `STATUS_UNSUCCESSFUL`.
 - **fork() / execve() / clone3()** are intentionally not translated.
   The native ABI does not yet have a process-fork primitive (see
   [Process Model](../kernel/Process-Model.md)) and translation can't

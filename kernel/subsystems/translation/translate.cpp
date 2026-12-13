@@ -46,6 +46,7 @@
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/nt_syscall_table_generated.h"
 #include "sync/spinlock.h"
+#include "time/timekeeper.h"
 
 namespace duetos::subsystems::translation
 {
@@ -132,36 +133,69 @@ inline u64 ReadTsc()
     return ::duetos::arch::TscRead();
 }
 
+// SMP: every translator counter is bumped lock-free from whichever CPU
+// takes the syscall, so each field is touched only through relaxed
+// __atomic builtins — a plain `++` lost increments when two CPUs raced
+// on the same slot. Relaxed ordering is enough: the counters order
+// nothing else, and readers accept a slightly stale snapshot.
 void BumpOverhead(OverheadTally& t, u64 delta)
 {
-    ++t.calls;
-    t.cycles_total += delta;
-    if (delta > t.cycles_max)
-        t.cycles_max = delta;
+    __atomic_fetch_add(&t.calls, 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&t.cycles_total, delta, __ATOMIC_RELAXED);
+    u64 seen_max = __atomic_load_n(&t.cycles_max, __ATOMIC_RELAXED);
+    while (delta > seen_max)
+    {
+        // A failed CAS reloads `seen_max`; stop once another CPU has
+        // already published a max at least as large.
+        if (__atomic_compare_exchange_n(&t.cycles_max, &seen_max, delta, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+// Relaxed saturating increment for a u32 telemetry slot: pins at
+// 0xFFFFFFFF instead of wrapping back to zero.
+void SaturatingBump(u32& slot)
+{
+    u32 current = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+    while (current != 0xFFFFFFFFu)
+    {
+        if (__atomic_compare_exchange_n(&slot, &current, current + 1u, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+// Snapshot of an OverheadTally for the dump paths. The three loads are
+// independent, so the trio can be momentarily inconsistent under load
+// (e.g. calls one ahead of cycles_total); each value is still exact.
+OverheadTally SnapshotOverhead(const OverheadTally& t)
+{
+    OverheadTally out;
+    out.calls = __atomic_load_n(&t.calls, __ATOMIC_RELAXED);
+    out.cycles_total = __atomic_load_n(&t.cycles_total, __ATOMIC_RELAXED);
+    out.cycles_max = __atomic_load_n(&t.cycles_max, __ATOMIC_RELAXED);
+    return out;
 }
 
 void BumpHits(HitTable& t, u64 nr)
 {
-    if (t.buckets[nr & 0x3FF] != 0xFFFFFFFFu)
-    {
-        ++t.buckets[nr & 0x3FF];
-    }
+    SaturatingBump(t.buckets[nr & 0x3FF]);
 }
 
 bool ShouldLogMiss(MissSampleTable& t, u64 nr)
 {
     constexpr u32 kFirstAlways = 3;
     const u64 idx = nr & 0x3FF;
-    const u32 seen = ++t.seen[idx];
+    // The atomic add hands every racing caller a distinct `seen`, so
+    // exactly one of them wins each sampled slot (1,2,3,4,8,16,...).
+    const u32 seen = __atomic_add_fetch(&t.seen[idx], 1u, __ATOMIC_RELAXED);
     if (seen <= kFirstAlways || (seen & (seen - 1u)) == 0u)
     {
-        ++t.emitted_total;
+        __atomic_fetch_add(&t.emitted_total, 1ull, __ATOMIC_RELAXED);
         return true;
     }
 
-    if (t.suppressed[idx] != 0xFFFFFFFFu)
-        ++t.suppressed[idx];
-    ++t.suppressed_total;
+    SaturatingBump(t.suppressed[idx]);
+    __atomic_fetch_add(&t.suppressed_total, 1ull, __ATOMIC_RELAXED);
     return false;
 }
 
@@ -170,10 +204,19 @@ bool ShouldLogMiss(MissSampleTable& t, u64 nr)
 // telemetry consumer can both see history and watch the rate.
 void DumpSuppressedMissSummary(const char* origin, MissSampleTable& t)
 {
-    const u64 cum = t.suppressed_total;
-    const u64 delta = cum - t.suppressed_reported;
-    t.suppressed_reported = cum;
-    const u64 emitted = t.emitted_total;
+    const u64 cum = __atomic_load_n(&t.suppressed_total, __ATOMIC_RELAXED);
+    // Advance the reported watermark only forwards: two concurrent
+    // dumps that sampled `cum` in the opposite order must not move it
+    // back (which would make the next delta underflow).
+    u64 reported = __atomic_load_n(&t.suppressed_reported, __ATOMIC_RELAXED);
+    while (cum > reported)
+    {
+        if (__atomic_compare_exchange_n(&t.suppressed_reported, &reported, cum, true, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
+            break;
+    }
+    const u64 delta = (cum > reported) ? (cum - reported) : 0;
+    const u64 emitted = __atomic_load_n(&t.emitted_total, __ATOMIC_RELAXED);
     arch::SerialLineGuard guard;
     arch::SerialWrite("[translate-miss-suppressed] ");
     arch::SerialWrite(origin);
@@ -475,7 +518,7 @@ i64 NtDoYieldExecution(arch::TrapFrame* /*f*/)
 
 // NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER Interval).
 // Interval is in 100 ns units, negative means relative.
-// Translate to a Linux timespec and call LinuxNanosleep.
+// Converted to scheduler ticks and slept via SchedSleepTicks.
 i64 NtDoDelayExecution(arch::TrapFrame* f)
 {
     const u64 user_interval = f->rdx;
@@ -485,14 +528,15 @@ i64 NtDoDelayExecution(arch::TrapFrame* f)
     i64 interval = 0;
     if (!mm::CopyFromUser(&interval, reinterpret_cast<const void*>(user_interval), sizeof(interval)))
         return kStatusInvalidParam;
-    // Negative = relative (the common case for Sleep(ms)).
-    // Positive = absolute since 1601 — we don't do absolute;
-    // just diff from NowNs for an approximation.
+    // Negative = relative (the common case for Sleep(ms)) and runs on
+    // the monotonic tick. Positive = an absolute FILETIME deadline
+    // (100 ns ticks since 1601-01-01 UTC), measured against the same
+    // wall clock NtQuerySystemTime / SYS_GETTIME_FT report.
     u64 ns = 0;
     // NT FILETIME ticks are 100 ns each. A user-supplied interval of
     // i64-min would underflow `-interval`, and any large absolute
     // value would overflow `interval * 100`. Cap to a max sleep of
-    // ~14 years (UINT64_MAX/100 ≈ 1.84e17 ns ≈ 5.8 years) so the
+    // UINT64_MAX/100 units (≈ 1.84e19 ns ≈ 584 years) so the
     // downstream tick math stays well-formed.
     constexpr u64 kMaxIntervalUnits = 0xFFFFFFFFFFFFFFFFULL / 100ULL;
     if (interval < 0)
@@ -506,14 +550,19 @@ i64 NtDoDelayExecution(arch::TrapFrame* f)
     }
     else
     {
-        // Approximate: compute now in Win FILETIME units, diff.
-        // Good enough for v0; precise absolute wait arrives with
-        // the RTC integration.
-        const u64 now_ns = ::duetos::subsystems::linux::LinuxNowNs();
-        const u64 ticks = static_cast<u64>(interval);
-        const u64 capped = (ticks > kMaxIntervalUnits) ? kMaxIntervalUnits : ticks;
-        const u64 abs_ns = capped * 100ull;
-        ns = (abs_ns > now_ns) ? (abs_ns - now_ns) : 0;
+        // The deadline is a FILETIME, so "now" must be one too: the
+        // old code diffed it against ns-since-boot, turning a deadline
+        // one second away into a ~425-year sleep.
+        // GAP: the wall clock is the 1 s-resolution CMOS RTC sample and
+        // a later wall-clock step does not re-arm a sleeping deadline —
+        // revisit when timekeeper carries a sub-second, steppable clock.
+        const u64 now_ft = ::duetos::time::RealtimeFiletime();
+        if (now_ft == 0)
+            return kStatusUnsuccessful; // RTC unreadable: no wall clock to wait against
+        const u64 deadline_ft = static_cast<u64>(interval);
+        const u64 remaining = (deadline_ft > now_ft) ? (deadline_ft - now_ft) : 0;
+        const u64 capped = (remaining > kMaxIntervalUnits) ? kMaxIntervalUnits : remaining;
+        ns = capped * 100ull;
     }
     struct
     {
@@ -526,7 +575,9 @@ i64 NtDoDelayExecution(arch::TrapFrame* f)
     // directly by faking: for v0 we just compute the tick count
     // and SchedSleepTicks. Simpler than round-tripping.
     const u64 total_ns = static_cast<u64>(req.tv_sec) * 1'000'000'000ull + static_cast<u64>(req.tv_nsec);
-    const u64 ticks = (total_ns + 9'999'999ull) / 10'000'000ull; // 10 ms/tick
+    // Round up without `total_ns + tick - 1`, which wraps for a capped
+    // near-UINT64_MAX sleep and turned it into a zero-tick return.
+    const u64 ticks = total_ns / sched::kSchedTickNs + ((total_ns % sched::kSchedTickNs) != 0 ? 1u : 0u);
     if (ticks > 0)
         sched::SchedSleepTicks(ticks);
     return kStatusSuccess;
@@ -558,13 +609,25 @@ i64 NtDoGetCurrentProcessorNumber(arch::TrapFrame* /*f*/)
     return 0;
 }
 
-// NtTerminateThread(HANDLE Thread, NTSTATUS ExitStatus): we have
-// one task per process in v0, so this behaves like exit. Termination intent is
+// NtTerminateThread(HANDLE Thread, NTSTATUS ExitStatus). NULL and
+// NtCurrentThread() (-2) both mean the calling thread, which exits through
+// the Linux current-task exit (never the whole process). Termination intent is
 // cooperative: both helpers return through this translator so its scopes and
 // the native dispatcher's telemetry unwind before the outer cancellation
-// boundary performs the non-returning task teardown.
+// boundary performs the non-returning task teardown. Any other handle used to
+// fall through to that same self-exit, so "terminate that thread" killed the
+// caller instead; it is now refused without touching the caller.
 i64 NtDoTerminateThread(arch::TrapFrame* f)
 {
+    constexpr u64 kCurrentThread = static_cast<u64>(-2);
+    const u64 handle = f->rsi;
+    if (handle != 0 && handle != kCurrentThread)
+    {
+        // GAP: local and foreign thread handles are only served by native
+        // SYS_THREAD_TERMINATE (handle table + kCapDebug for foreign) —
+        // revisit if a raw SYS_NT_INVOKE caller needs them.
+        return kStatusNotImplemented;
+    }
     const u64 exit_status = f->rdx;
     return ::duetos::subsystems::linux::LinuxExit(exit_status);
 }
@@ -614,16 +677,19 @@ i64 NtDoGetTickCount(arch::TrapFrame* /*f*/)
     return static_cast<i64>(ns / 1'000'000ull);
 }
 
-// NtQuerySystemTime(PLARGE_INTEGER Time): current time as FILETIME
-// (100 ns ticks since 1601). We only know ns-since-boot — report
-// that directly (FILETIME semantics will fall out once the RTC
-// integration provides a real epoch).
+// NtQuerySystemTime(PLARGE_INTEGER Time): current wall-clock time as
+// a FILETIME (100 ns ticks since 1601-01-01 UTC). Same source as the
+// Win32 SYS_GETTIME_FT path (GetSystemTimeAsFileTime), so the two
+// surfaces always agree. It used to report ns-since-boot / 100, i.e. a
+// date in January 1601.
+// GAP: 1 s resolution (CMOS RTC sample) — revisit with a sub-second
+// wall clock in kernel/time/timekeeper.
 i64 NtDoQuerySystemTime(arch::TrapFrame* f)
 {
     const u64 user_time = f->rsi;
     if (user_time == 0)
         return kStatusInvalidParam;
-    const i64 ft = static_cast<i64>(::duetos::subsystems::linux::LinuxNowNs() / 100ull);
+    const i64 ft = static_cast<i64>(::duetos::time::RealtimeFiletime());
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_time), &ft, sizeof(ft)))
         return kStatusInvalidParam;
     return kStatusSuccess;
@@ -1176,7 +1242,7 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         r = {true, NtDoGetTickCount(frame)};
         break;
     case kNtQuerySystemTime:
-        LogNtTranslation(nt_nr, "linux:now-ns->filetime");
+        LogNtTranslation(nt_nr, "native:realtime-filetime");
         r = {true, NtDoQuerySystemTime(frame)};
         break;
     case kNtSetInformationThread:
@@ -1224,7 +1290,7 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         // STATUS_NOT_IMPLEMENTED so the ntdll shim can bail
         // cleanly. Log once at the same sampling cadence as the
         // Linux-miss path.
-        ++g_nt_miss_total;
+        __atomic_fetch_add(&g_nt_miss_total, 1ull, __ATOMIC_RELAXED);
         if (ShouldLogMiss(g_native_miss_sampling, nt_nr))
         {
             const char* name = NtName(nt_nr);
@@ -1255,9 +1321,10 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
 // tell you the TSC Hz.
 void TranslatorOverheadDump()
 {
-    const u64 native_calls = g_native_overhead.calls;
-    const u64 native_total_c = g_native_overhead.cycles_total;
-    const u64 native_max_c = g_native_overhead.cycles_max;
+    const OverheadTally native_snap = SnapshotOverhead(g_native_overhead);
+    const u64 native_calls = native_snap.calls;
+    const u64 native_total_c = native_snap.cycles_total;
+    const u64 native_max_c = native_snap.cycles_max;
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite("[translate-overhead] native calls=");
@@ -1274,10 +1341,11 @@ void TranslatorOverheadDump()
         arch::SerialWrite("\n");
     }
 
-    const u64 nt_calls = g_nt_overhead.calls;
-    const u64 nt_total_c = g_nt_overhead.cycles_total;
-    const u64 nt_max_c = g_nt_overhead.cycles_max;
-    const u64 nt_miss_total = g_nt_miss_total;
+    const OverheadTally nt_snap = SnapshotOverhead(g_nt_overhead);
+    const u64 nt_calls = nt_snap.calls;
+    const u64 nt_total_c = nt_snap.cycles_total;
+    const u64 nt_max_c = nt_snap.cycles_max;
+    const u64 nt_miss_total = __atomic_load_n(&g_nt_miss_total, __ATOMIC_RELAXED);
     {
         arch::SerialLineGuard guard;
         arch::SerialWrite("[translate-overhead] nt     calls=");
@@ -1306,15 +1374,17 @@ void TranslatorOverheadDump()
 // adding new ones is backwards-compatible.
 void TranslatorBootSummaryEmit()
 {
-    const u64 native_calls = g_native_overhead.calls;
-    const u64 native_total_c = g_native_overhead.cycles_total;
-    const u64 native_max_c = g_native_overhead.cycles_max;
-    const u64 native_miss_emitted = g_native_miss_sampling.emitted_total;
-    const u64 native_miss_suppressed = g_native_miss_sampling.suppressed_total;
-    const u64 nt_calls = g_nt_overhead.calls;
-    const u64 nt_total_c = g_nt_overhead.cycles_total;
-    const u64 nt_max_c = g_nt_overhead.cycles_max;
-    const u64 nt_miss_total = g_nt_miss_total;
+    const OverheadTally native_snap = SnapshotOverhead(g_native_overhead);
+    const u64 native_calls = native_snap.calls;
+    const u64 native_total_c = native_snap.cycles_total;
+    const u64 native_max_c = native_snap.cycles_max;
+    const u64 native_miss_emitted = __atomic_load_n(&g_native_miss_sampling.emitted_total, __ATOMIC_RELAXED);
+    const u64 native_miss_suppressed = __atomic_load_n(&g_native_miss_sampling.suppressed_total, __ATOMIC_RELAXED);
+    const OverheadTally nt_snap = SnapshotOverhead(g_nt_overhead);
+    const u64 nt_calls = nt_snap.calls;
+    const u64 nt_total_c = nt_snap.cycles_total;
+    const u64 nt_max_c = nt_snap.cycles_max;
+    const u64 nt_miss_total = __atomic_load_n(&g_nt_miss_total, __ATOMIC_RELAXED);
 
     arch::SerialLineGuard guard;
     arch::SerialWrite("[smoke] translate_summary");

@@ -16492,3 +16492,12 @@ Amends the lane-as entry above ("`logout` follows `elevate`'s owner rule").
 
 Rejected:
 - Checking ownership on a snapshot and then calling plain `AuthLogout()` (through `LoginReopen`): a login that landed in between was ended by a line that never owned it.
+
+### The NT translator's NtTerminateThread / NtTerminateProcess serve only the caller; handle-based termination stays native (2026-12-13, lane w3b-j)
+NtTerminateThread(NULL | NtCurrentThread()) and NtTerminateProcess(NtCurrentProcess()) end the caller through SYS_NT_INVOKE. Any other handle returns STATUS_NOT_IMPLEMENTED without touching the caller. Real handle-based termination is native SYS_THREAD_TERMINATE / SYS_PROCESS_TERMINATE, which own the handle table and the kCapDebug gate for foreign targets.
+
+Rejected:
+- Falling through to the caller's own exit for an unrecognised handle (the B47 bug: "terminate that thread" killed the caller).
+- Copying the native handle lookup and cap gate into translate.cpp: two copies of one gate drift apart.
+
+NtQuerySystemTime and absolute NtDelayExecution deadlines use time::RealtimeFiletime(), the SYS_GETTIME_FT source, so the NT and Win32 wall clocks cannot disagree. Rejected: uptime as the epoch (B48), and the Linux RealtimeNs(), which adds the settimeofday offset that SYS_GETTIME_FT does not.
