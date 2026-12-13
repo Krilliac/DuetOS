@@ -392,8 +392,8 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         char human[13];
         FormatShortName(sfn, human);
         DirEntry tmp;
-        if (FindInDirByName(*v, dir_cluster, human, &tmp))
-            return -1; // duplicate visible name
+        if (FindInDirByName(*v, dir_cluster, human, &tmp) != DirFind::Absent)
+            return -1; // duplicate visible name, or I/O error (never "absent")
         bool sfn_exists = false;
         if (!SfnExistsInDir(*v, dir_cluster, sfn, &sfn_exists) || sfn_exists)
             return -1; // duplicate on-disk SFN or I/O error
@@ -407,7 +407,7 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         // LFN duplicate check via full-name walk — walker already
         // emits the long name in DirEntry.name.
         DirEntry tmp;
-        if (FindInDirByName(*v, dir_cluster, name, &tmp))
+        if (FindInDirByName(*v, dir_cluster, name, &tmp) != DirFind::Absent)
             return -1;
         if (!GenerateUniqueSfn(*v, dir_cluster, name, sfn))
             return -1;
@@ -717,7 +717,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
         char human[13];
         FormatShortName(sfn, human);
         DirEntry tmp;
-        if (FindInDirByName(v, dir_cluster, human, &tmp))
+        if (FindInDirByName(v, dir_cluster, human, &tmp) != DirFind::Absent)
             return false;
         bool sfn_exists = false;
         if (!SfnExistsInDir(v, dir_cluster, sfn, &sfn_exists) || sfn_exists)
@@ -730,7 +730,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
         if (long_len > 127)
             return false;
         DirEntry tmp;
-        if (FindInDirByName(v, dir_cluster, name, &tmp))
+        if (FindInDirByName(v, dir_cluster, name, &tmp) != DirFind::Absent)
             return false;
         if (!GenerateUniqueSfn(v, dir_cluster, name, sfn))
             return false;
@@ -797,7 +797,11 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
 
 // True if a directory's cluster chain contains ANY entry beyond
 // the "." / ".." synthetic pair. Used by rmdir to enforce the
-// "must be empty" precondition.
+// "must be empty" precondition. False when the walk fails (a sector or
+// FAT link read error, an invalid link, an over-long chain): rmdir frees
+// the chain, so "empty" must never be concluded from a truncated walk.
+// WalkDirOnDisk (whole chain, 2 MiB bound) rather than WalkDirChain
+// (64-cluster cap) for the same reason.
 bool DirHasOnlyDots(const Volume& v, u32 dir_cluster)
 {
     struct Ctx
@@ -805,11 +809,10 @@ bool DirHasOnlyDots(const Volume& v, u32 dir_cluster)
         bool only_dots;
     };
     Ctx ctx{true};
-    WalkDirChain(
+    const bool walk_ok = WalkDirOnDisk(
         v, dir_cluster,
-        [](const DirEntry& e, void* cx) -> bool
+        [](u64 /*lba*/, u32 /*off*/, const u8* /*raw*/, const DirEntry& /*e*/, void* cx) -> bool
         {
-            (void)e;
             auto* c = static_cast<Ctx*>(cx);
             // Walker already filters dot entries, so any surviving
             // visit is a real entry — directory is not empty.
@@ -817,7 +820,7 @@ bool DirHasOnlyDots(const Volume& v, u32 dir_cluster)
             return false;
         },
         &ctx);
-    return ctx.only_dots;
+    return walk_ok && ctx.only_dots;
 }
 
 } // namespace
@@ -951,12 +954,12 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
     DirEntry target;
-    if (!FindInDirByName(*v, parent_cluster, basename, &target))
+    if (FindInDirByName(*v, parent_cluster, basename, &target) != DirFind::Found)
         return false;
     if ((target.attributes & 0x10) == 0)
         return false; // not a directory
     if (!DirHasOnlyDots(*v, target.first_cluster))
-        return false; // not empty
+        return false; // not empty, or its chain could not be read
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
     internal::Fat32InvalidatePathCache(v);
@@ -997,11 +1000,22 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
         {
             const u64 take = (len - offset < sizeof(verify)) ? (len - offset) : sizeof(verify);
             if (Fat32ReadAt(v, &entry, offset, verify, take) != static_cast<i64>(take))
+            {
+                core::LogWithValue(core::LogLevel::Warn, "fs/fat32", "replace verify: short read at offset", offset);
                 return false;
+            }
             for (u64 i = 0; i < take; ++i)
             {
                 if (verify[i] != expected[offset + i])
+                {
+                    u8 again = 0;
+                    const bool reread_ok = Fat32ReadAt(v, &entry, offset + i, &again, 1) == 1;
+                    core::LogWith2Values(core::LogLevel::Warn, "fs/fat32", "replace verify: content differs, offset",
+                                         "expected", expected[offset + i], "got", verify[i]);
+                    core::LogWith2Values(core::LogLevel::Warn, "fs/fat32", "replace verify: offset / short re-read",
+                                         "offset", offset + i, "reread", reread_ok ? again : 0x1FFull);
                     return false;
+                }
             }
             offset += take;
         }
@@ -1031,8 +1045,13 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
     }
     else
     {
-        if (Fat32CreateAtPath(v, staging_path, buf, len) != static_cast<i64>(len))
+        const i64 created = Fat32CreateAtPath(v, staging_path, buf, len);
+        if (created != static_cast<i64>(len))
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/fat32", "replace: staging create wrote fewer bytes, wrote",
+                               static_cast<u64>(created));
             return Fat32ReplaceStatus::OldPreserved;
+        }
         if (!file_matches(staging_path))
         {
             (void)Fat32DeleteAtPath(v, staging_path);
@@ -1206,7 +1225,7 @@ bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* ds
     if (!PlantDirEntry(*v, dst_parent, dst_base, src_entry.first_cluster, src_entry.size_bytes, src_entry.attributes))
         return false;
     DirEntry moved{};
-    if (!FindInDirByName(*v, dst_parent, dst_base, &moved))
+    if (FindInDirByName(*v, dst_parent, dst_base, &moved) != DirFind::Found)
     {
         // Cannot name the new record: take it back so the chain is never
         // owned by two records.

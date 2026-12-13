@@ -553,21 +553,27 @@ bool ReadCluster(const Volume& v, u32 cluster)
     return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, scratch) == 0;
 }
 
-u32 ReadFatEntry(const Volume& v, u32 cluster)
+namespace
+{
+
+// Read the raw 28-bit FAT entry for `cluster` through the volume's FAT
+// sector cache. False on an I/O error or an entry outside the first FAT
+// copy (*out untouched). Caller holds `v`'s volume guard.
+bool ReadFatRaw(const Volume& v, u32 cluster, u32* out)
 {
     if (!ValidateGeometry(v, kScratchBytes))
-        return 0x0FFFFFFFu;
+        return false;
     // ML-06: compute the FAT byte offset in 64-bit so a hostile/unmasked
     // cluster (>= 0x40000000) can't wrap the multiply. Mirrors exfat.cpp:346.
     const u64 byte_off = u64(cluster) * 4;
     const u64 sec_off = byte_off / v.bytes_per_sector;
     const u32 byte_in_sec = static_cast<u32>(byte_off % v.bytes_per_sector);
     if (byte_in_sec + 4 > v.bytes_per_sector)
-        return 0x0FFFFFFFu;
+        return false;
     // An entry past the first FAT copy would be read from the next copy or
-    // from data sectors: end the chain instead (mirrors WriteFatEntry).
+    // from data sectors: refuse it instead (mirrors WriteFatEntry).
     if (sec_off >= v.fat_size_sectors)
-        return 0x0FFFFFFFu;
+        return false;
     const u64 lba = v.reserved_sectors + sec_off;
 
     VolumeLockState& state = g_volume_locks[ResolveVolumeSlot(&v)];
@@ -577,11 +583,12 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
     if (cache.cached_gen == cur_gen && cache.block_handle == v.block_handle && cache.lba == lba &&
         cache.sector_bytes == v.bytes_per_sector)
     {
-        return LeU32(cache.data + byte_in_sec) & 0x0FFFFFFFu;
+        *out = LeU32(cache.data + byte_in_sec) & 0x0FFFFFFFu;
+        return true;
     }
 
     if (!ReadSectorInto(v.block_handle, lba, state.io_scratch))
-        return 0x0FFFFFFFu;
+        return false;
 
     const u32 cache_bytes = (v.bytes_per_sector <= kScratchBytes) ? v.bytes_per_sector : kScratchBytes;
 #ifdef DUETOS_HOST_TEST
@@ -594,7 +601,44 @@ u32 ReadFatEntry(const Volume& v, u32 cluster)
     cache.sector_bytes = v.bytes_per_sector;
     cache.cached_gen = (cache_bytes == v.bytes_per_sector && AtomicLoadAcquire(&cache.gen) == cur_gen) ? cur_gen : 0u;
 
-    return LeU32(state.io_scratch + byte_in_sec) & 0x0FFFFFFFu;
+    *out = LeU32(state.io_scratch + byte_in_sec) & 0x0FFFFFFFu;
+    return true;
+}
+
+} // namespace
+
+u32 ReadFatEntry(const Volume& v, u32 cluster)
+{
+    u32 entry = 0;
+    return ReadFatRaw(v, cluster, &entry) ? entry : 0x0FFFFFFFu;
+}
+
+FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next)
+{
+    if (!ValidateGeometry(v, kScratchBytes))
+        return FatLink::Error;
+    // Data clusters are [2, cluster_end); ValidateGeometry bounds the count
+    // to 28 bits, so cluster_end never reaches the 0x0FFFFFF7 bad mark.
+    const u64 cluster_end = (u64(v.total_sectors) - v.data_start_sector) / v.sectors_per_cluster + 2u;
+    if (cluster < 2 || u64(cluster) >= cluster_end)
+        return FatLink::Error;
+    u32 entry = 0;
+    if (!ReadFatRaw(v, cluster, &entry))
+    {
+        KLOG_WARN_V("fs/fat32", "FAT link read failed; chain walk aborted at cluster", cluster);
+        return FatLink::Error;
+    }
+    if (entry >= 0x0FFFFFF8u)
+        return FatLink::End;
+    // 0 (free), 1 (reserved), 0x0FFFFFF0..0x0FFFFFF7 (reserved / bad) and any
+    // link past the volume are corruption, never a tail.
+    if (entry < 2 || u64(entry) >= cluster_end)
+    {
+        KLOG_WARN_V("fs/fat32", "FAT link invalid (free, reserved, bad or past the volume) at cluster", cluster);
+        return FatLink::Error;
+    }
+    *out_next = entry;
+    return FatLink::Next;
 }
 
 } // namespace internal

@@ -185,16 +185,27 @@ enum class Verdict : u8
     Unknown, // I/O error / oversize tree: refuse, never cache
 };
 
-bool ChainHolds(const Volume& v, u32 first_cluster, u32 target)
+// Does the chain from `first_cluster` hold `target`? Reserved = yes, Free =
+// no, Unknown = a link could not be read (or is invalid): the gate fails
+// closed instead of answering "not in this chain" from a truncated walk.
+Verdict ChainHolds(const Volume& v, u32 first_cluster, u32 target)
 {
     u32 c = first_cluster;
     for (u32 hop = 0; hop < kMaxChainHops && c >= 2 && c < 0x0FFFFFF8u; ++hop)
     {
         if (c == target)
-            return true;
-        c = ReadFatEntry(v, c);
+            return Verdict::Reserved;
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, c, &next);
+        if (link == FatLink::Error)
+            return Verdict::Unknown;
+        if (link == FatLink::End)
+            return Verdict::Free;
+        c = next;
     }
-    return false;
+    // Loop exit: `c` was not a data cluster (Free), or the hop bound ran out
+    // (a cycle: no directory chain is that long) - fail closed.
+    return (c >= 2 && c < 0x0FFFFFF8u) ? Verdict::Unknown : Verdict::Free;
 }
 
 struct RootNameCtx
@@ -257,8 +268,9 @@ Verdict ClusterInReservedTree(const Volume& v, u32 target)
     while (head < tail)
     {
         const u32 dir = queue[head++];
-        if (ChainHolds(v, dir, target))
-            return Verdict::Reserved;
+        const Verdict held = ChainHolds(v, dir, target);
+        if (held != Verdict::Free)
+            return held; // Reserved, or Unknown (fail closed)
         SubdirCtx ctx{queue, &tail, false, false};
         if (!WalkDirChain(v, dir, &SubdirVisitor, &ctx) || ctx.overflow)
             return Verdict::Unknown; // also a directory cycle: fail closed
@@ -277,7 +289,10 @@ Verdict ComputeSlotVerdict(const Volume& v, const RecordLoc& loc)
         return Verdict::Unknown;
     const u32 cluster = static_cast<u32>(cluster64);
 
-    if (ChainHolds(v, v.root_cluster, cluster))
+    const Verdict in_root = ChainHolds(v, v.root_cluster, cluster);
+    if (in_root == Verdict::Unknown)
+        return Verdict::Unknown;
+    if (in_root == Verdict::Reserved)
     {
         // A root record: reserved iff its (long) name is. "boot" / "EFI"
         // themselves are the reserved directory records.

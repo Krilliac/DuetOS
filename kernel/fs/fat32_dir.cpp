@@ -385,7 +385,13 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
             if (!visit(decoded, ctx))
                 return true;
         }
-        cluster = ReadFatEntry(v, cluster);
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, cluster, &next);
+        if (link == FatLink::Error)
+            return false;
+        if (link == FatLink::End)
+            return true;
+        cluster = next;
     }
     return true;
 }
@@ -427,6 +433,11 @@ u32 Fat32ListDirByCluster(const Volume* v, u32 first_cluster, DirEntry* out, u32
         u32 n;
     };
     Ctx ctx{out, cap, 0};
+    // GAP: an I/O error mid-walk returns the entries read so far (the u32
+    // count API has no error channel) - revisit when callers need to tell a
+    // truncated listing from a complete one. No FAT32 mutator decides from
+    // this listing (rmdir's emptiness test and every name probe use
+    // WalkDirOnDisk, which fails on an I/O error).
     WalkDirChain(
         *v, first_cluster,
         [](const DirEntry& e, void* cx) -> bool

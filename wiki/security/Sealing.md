@@ -186,9 +186,9 @@ cluster or FAT-sector read, a free, bad or out-of-range chain link, and a
 root chain longer than 64 clusters are all errors (locked or RAM-only),
 never "no key file" (which would provision over the real one) or "no store"
 (which would migrate the default accounts over an unbound store). The
-generic FAT32 walker (`WalkDirChain` with `ReadFatEntry`) reads a failed
-FAT read, a link below 2 and its 64-cluster cap as the end of the
-directory, and `Fat32LookupPath` returns `false` for both a miss and a
+generic FAT32 walker (`WalkDirChain`) stops silently at its 64-cluster
+cap (and, before the FAT32 read-error fix, read a failed FAT read as the
+end of the directory), and `Fat32LookupPath` returns `false` for both a miss and a
 failed walk, so the seal lookup uses neither. This matters in practice: a
 small system volume has 1 sector (16 slots) per cluster, and the staged
 long names (`AUTH.DUE.tmp`) are recreated on every save, so the seal
@@ -244,14 +244,11 @@ boot`.
   joins the measured PCR set.
 - A device with no flush command counts as flushed, with one WARN per boot
   (Durability, above). Decided by the owner (2026-12-12): kept.
-- GAP: the FAT32 write paths the seal glue calls (`Fat32CreateAtPath`,
-  `Fat32DeleteAtPath`, `Fat32RenameAtPathOverwrite`) still walk the root
-  with `WalkDirChain`, so a FAT read failure during their own walk can
-  miss an existing entry (for example create a second `AUTH.DUE` past the
-  failed link). The strict lookup then finds the first copy: a
-  counter-bound store reads RolledBack (fail closed), an unbound one may
-  read an older store (it has no rollback protection anyway) - revisit
-  when `fat32_dir.cpp` reports a failed FAT read apart from end-of-chain.
+- The FAT32 write paths the seal glue calls (`Fat32CreateAtPath`,
+  `Fat32DeleteAtPath`, `Fat32RenameAtPathOverwrite`) read chain links
+  through `ReadFatLink` and probe names with `WalkDirOnDisk`: a failed FAT
+  read or a bad link aborts the write with an I/O error instead of reading
+  as end-of-chain (see [FAT32](../filesystem/FAT32.md)).
 - With the anchor in place, deleting `SEALKEY.DAT` and `AUTH.DUE` on a
   machine whose TPM holds the counter locks the store (RAM-only) instead
   of seeding default accounts. That also means a crash during the very

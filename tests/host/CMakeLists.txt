@@ -6210,3 +6210,22 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# b2f: a FAT32 chain link that cannot be read (or is free / reserved / bad /
+# out of range) is an I/O error, never the end of the chain. A fault device
+# fails chosen FAT-sector reads (incl. fail-then-succeed); create, append,
+# rmdir, truncate, write and read must abort without rewriting a link.
+add_host_test(fat32_link_error_b2f)
+target_compile_definitions(test_fat32_link_error_b2f PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_link_error_b2f
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_link_error_b2f PRIVATE Threads::Threads)

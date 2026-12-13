@@ -261,11 +261,10 @@ namespace
 
 // The strict root-directory walk behind SystemVolumeLookupRootFile.
 //
-// fat32::internal::WalkDirChain cannot be used here: it follows the chain
-// with ReadFatEntry, which returns the end-of-chain value when the FAT
-// sector read fails, and it stops silently at its 64-cluster cap and at a
-// link below 2. Each of those ends the walk with `true`, so a name stored
-// past that point would read as Absent. This walk decodes slots exactly as
+// fat32::internal::WalkDirChain cannot be used here: it stops silently at
+// its 64-cluster cap with `true`, so a name stored past that point would
+// read as Absent. (Its link reads go through ReadFatLink, which reports a
+// failed FAT read or a bad link as an error, not end-of-chain.) This walk decodes slots exactly as
 // WalkDirChain does (same long-name rules), but only a real 0x00
 // end-of-directory slot or a real on-disk end-of-chain marker means
 // "the whole directory was read". All of it runs under Fat32VolumeGuard

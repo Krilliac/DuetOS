@@ -319,12 +319,32 @@ void FormatShortName(const u8* name, char* out);
 bool ReadSectorInto(u32 handle, u64 lba, u8* dst);
 bool ReadCluster(const Volume& v, u32 cluster);
 
-// Read the FAT entry for `cluster`. Returns 0x0FFFFFFF on I/O
-// error so the walker terminates cleanly instead of looping.
+// Read the raw FAT entry for `cluster` (low 28 bits). Returns 0x0FFFFFFF on
+// an I/O error or an entry outside the first FAT copy, i.e. an error reads
+// as end-of-chain. ONLY for scans that treat "not free" as the safe answer
+// (Fat32Trim, which discards free clusters only). Never follow a chain with
+// it: use ReadFatLink, which tells an error from the end of the chain.
 //
 // Backed by a per-volume single-entry FAT sector cache guarded by
 // `v`'s volume mutex.
 u32 ReadFatEntry(const Volume& v, u32 cluster);
+
+// Outcome of reading one chain link (ReadFatLink).
+enum class FatLink : u8
+{
+    Next,  // *out_next = the next data cluster, in [2, data clusters + 2)
+    End,   // end-of-chain mark (0x0FFFFFF8..0x0FFFFFFF); *out_next untouched
+    Error, // read failed, `cluster` is not a data cluster, or the link is
+           // free (0), reserved (1, 0x0FFFFFF0..6), bad (0x0FFFFFF7) or past
+           // the volume. *out_next untouched.
+};
+
+// Read the FAT link that follows data cluster `cluster` (same cache as
+// ReadFatEntry, caller holds `v`'s volume guard). A chain walker that may
+// write anything derived from the walk (a link, data, a record, a freed
+// entry, a "name absent" or "directory empty" verdict) MUST stop with an
+// I/O error on Error: it is never the tail of the chain.
+FatLink ReadFatLink(const Volume& v, u32 cluster, u32* out_next);
 
 // Invalidate the Fat32ReadAt sequential cluster-cursor cache. O(1)
 // atomic generation bump per volume — safe even from paths that don't
@@ -433,7 +453,11 @@ using DirVisitor = bool (*)(const DirEntry& e, void* ctx);
 // Walk a directory's cluster chain, decode each in-use entry
 // (stitching LFN fragments into DirEntry.name when present), and
 // feed it to `visit`. Returns true on clean completion (end-of-dir,
-// EOC, or visitor stop) and false on I/O error.
+// EOC, or visitor stop) and false on I/O error, including a failed or
+// invalid FAT link (ReadFatLink Error).
+// GAP: a chain longer than 64 clusters is reported as complete after the
+// 64th cluster - revisit with a 2 MiB bound like WalkDirOnDisk. Write paths
+// that decide from a walk (name absent, directory empty) use WalkDirOnDisk.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx);
 
 // Directory-slot generations (DirEntry::slot_pos / slot_gen).

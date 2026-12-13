@@ -96,12 +96,24 @@ using OnDiskSfnVisitor = bool (*)(u64 sector_lba, u32 off_in_sec, const u8* raw,
 // once per FAT hop, so a caller can bound the I/O a walk may cost.
 bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, void* ctx, u64* io_count = nullptr);
 
-// Look up an entry by name inside `dir_cluster`'s chain (LFN-aware
-// via WalkDirChain). Returns by value — `out` is caller storage.
-bool FindInDirByName(const Volume& v, u32 dir_cluster, const char* want, DirEntry* out);
+// Look up an entry by name inside `dir_cluster`'s chain (LFN-aware, via
+// WalkDirOnDisk over the whole chain). `out` (caller storage) is filled only
+// on Found. IoError (a failed sector read, a failed or invalid FAT link, an
+// over-long chain) is never Absent: a mutator that would create on Absent
+// must refuse on IoError.
+enum class DirFind : u8
+{
+    Found,
+    Absent,
+    IoError,
+};
+DirFind FindInDirByName(const Volume& v, u32 dir_cluster, const char* want, DirEntry* out);
 
 // Free-slot finder + run reservation, used by every dir-mutation
-// path that plants a new entry.
+// path that plants a new entry. ReserveRunInDir reuses free slots, else
+// grows the directory by one cluster linked after its tail; it fails (no
+// write) when any sector or FAT link on the way cannot be read: a link read
+// error is never taken for the tail.
 bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* out_off);
 bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off);
 

@@ -11,7 +11,7 @@
  * mutators, on-disk dir walker, free-slot finder, path resolver)
  * live below in `namespace duetos::fs::fat32::internal_write` and
  * are declared in fat32_write_internal.h. Read-side primitives
- * (g_scratch, Fat32Guard, ReadFatEntry, WalkDirChain, ...) come
+ * (g_scratch, Fat32Guard, ReadFatLink, WalkDirChain, ...) come
  * from fat32_internal.h.
  */
 
@@ -199,7 +199,7 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
     // this validation an orphan LFN run (left behind by a partial
     // rename, or stale bytes preceding a freshly-seeded SFN like
     // KERNEL.LOG) silently renames the following SFN entry — so
-    // FindInDirByName (via WalkDirChain, which validates) finds a
+    // a WalkDirChain lookup (which validates) finds a
     // file by its real name, but FindEntryLbaInDir (via this
     // walker) compares against the bogus LFN-overwritten name and
     // misses. Symptom: append succeeds in writing data + extending
@@ -341,7 +341,13 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
         }
         if (io_count != nullptr)
             ++*io_count;
-        cluster = ReadFatEntry(v, cluster);
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, cluster, &next);
+        if (link == FatLink::Error)
+            return false; // never a short directory: callers decide "absent" from it
+        if (link == FatLink::End)
+            return true;
+        cluster = next;
     }
     KLOG_WARN_V("fs/fat32", "directory chain longer than the 2 MiB FAT32 maximum (or a cycle); walk failed at cluster",
                 first_cluster);
@@ -376,7 +382,10 @@ bool FindFreeSlotInDir(const Volume& v, u32 first_cluster, u64* out_lba, u32* ou
                 }
             }
         }
-        cluster = ReadFatEntry(v, cluster);
+        u32 next = 0;
+        if (ReadFatLink(v, cluster, &next) != FatLink::Next)
+            return false; // end of chain (no free slot) or I/O error
+        cluster = next;
     }
     return false;
 }
@@ -402,10 +411,18 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
             return true;
-        const u32 next = ReadFatEntry(v, cluster);
+        u32 next = 0x0FFFFFFFu;
+        const FatLink link = ReadFatLink(v, cluster, &next);
+        if (link == FatLink::Error)
+        {
+            // The rest of the chain is unknown: leak it from here rather than
+            // free a cluster on a link nobody could read.
+            Fat32LeakUnpublished(v, cluster, "rollback free: FAT link read failed");
+            return false;
+        }
         if (!WriteFatEntry(v, cluster, 0))
             return false;
-        cluster = next;
+        cluster = (link == FatLink::Next) ? next : 0x0FFFFFFFu;
     }
     return cluster < 2 || cluster >= 0x0FFFFFF8u;
 }
@@ -615,7 +632,14 @@ void Fat32ReleaseChain(const Volume& v, u32 first_cluster)
         }
         if (step == hop_bound)
             break;
-        const u32 next = ReadFatEntry(v, cluster);
+        // A link nobody could read is not the end of the chain: stop before
+        // freeing `cluster` and leak the rest (zeroed_all stays false).
+        u32 next = 0x0FFFFFFFu;
+        const FatLink link = ReadFatLink(v, cluster, &next);
+        if (link == FatLink::Error)
+            break;
+        if (link == FatLink::End)
+            next = 0x0FFFFFFFu;
         if (!WriteFatEntry(v, cluster, 0))
             break;
         if (discard)
@@ -1068,9 +1092,10 @@ void Fat32ReconcileSharedChains(const Volume& v)
 
 // Find an entry by name in `dir_cluster`, returning it by value.
 // Unlike Fat32FindInRoot (which reads the cached snapshot), this
-// walks fresh on-disk — subdirectories have no cache. Uses the
-// generic WalkDirChain so LFN names resolve too.
-bool FindInDirByName(const Volume& v, u32 dir_cluster, const char* want, DirEntry* out)
+// walks fresh on-disk — subdirectories have no cache. WalkDirOnDisk
+// decodes long names like WalkDirChain, walks the whole chain (2 MiB
+// bound) and fails on any read error, so Absent is a real verdict.
+DirFind FindInDirByName(const Volume& v, u32 dir_cluster, const char* want, DirEntry* out)
 {
     struct Ctx
     {
@@ -1083,9 +1108,9 @@ bool FindInDirByName(const Volume& v, u32 dir_cluster, const char* want, DirEntr
     ctx.found = false;
     VZero(&ctx.match, sizeof(ctx.match));
 
-    WalkDirChain(
+    const bool walk_ok = WalkDirOnDisk(
         v, dir_cluster,
-        [](const DirEntry& e, void* cx) -> bool
+        [](u64 /*lba*/, u32 /*off*/, const u8* /*raw*/, const DirEntry& e, void* cx) -> bool
         {
             auto* c = static_cast<Ctx*>(cx);
             if (NameIEqual(e.name, c->want))
@@ -1097,10 +1122,12 @@ bool FindInDirByName(const Volume& v, u32 dir_cluster, const char* want, DirEntr
             return true;
         },
         &ctx);
-    if (!ctx.found)
-        return false;
-    CopyEntry(*out, ctx.match);
-    return true;
+    if (ctx.found)
+    {
+        CopyEntry(*out, ctx.match);
+        return DirFind::Found;
+    }
+    return walk_ok ? DirFind::Absent : DirFind::IoError;
 }
 
 // Resolve the parent directory for a path. On success fills
@@ -1191,21 +1218,34 @@ DUETOS_NO_SANITIZE_WRAP bool SplitPath(const char* path, char* parent_out, u32 p
 // 0xE5 prefix that runs into the 0x00 end-of-dir tail) as well as pure 0x00
 // tail space. Returns true + fills `out_first_lba` / `out_first_off`; `count`
 // slots are guaranteed to fit within that single sector.
-bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
+//
+// Result: Found; Full (the whole chain was scanned, or it is longer than the
+// 64-cluster bound, and no run fits: the caller may grow the directory; the
+// tail walk re-checks the bound); IoError (a sector or FAT link read failed
+// or a link is invalid: the caller must not grow the directory, since it
+// cannot know where the chain really ends).
+enum class FreeRun : u8
+{
+    Found,
+    Full,
+    IoError,
+};
+
+FreeRun FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
 {
     if (count == 0u || !internal::DirRunFitsInSector(0u, count, v.bytes_per_sector))
-        return false;
+        return FreeRun::IoError;
     u8* const scratch = VolumeScratch(&v);
     u32 cluster = dir_cluster;
     for (u32 step = 0; step < 64; ++step)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            return false;
+            return FreeRun::IoError; // not a directory chain
         for (u32 sec = 0; sec < v.sectors_per_cluster; ++sec)
         {
             const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster) + sec;
             if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, scratch) != 0)
-                return false;
+                return FreeRun::IoError;
             u32 first_zero = 0xFFFFFFFFu;
             u32 run_start = 0xFFFFFFFFu;
             u32 run_slots = 0;
@@ -1220,7 +1260,7 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                     {
                         *out_first_lba = lba;
                         *out_first_off = run_start;
-                        return true;
+                        return FreeRun::Found;
                     }
                     continue;
                 }
@@ -1236,7 +1276,7 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                     {
                         *out_first_lba = lba;
                         *out_first_off = candidate;
-                        return true;
+                        return FreeRun::Found;
                     }
                     break;
                 }
@@ -1258,13 +1298,19 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                 if (dirtied)
                 {
                     if (drivers::storage::BlockDeviceWrite(v.block_handle, lba, 1, scratch) != 0)
-                        return false;
+                        return FreeRun::IoError;
                 }
             }
         }
-        cluster = ReadFatEntry(v, cluster);
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, cluster, &next);
+        if (link == FatLink::Error)
+            return FreeRun::IoError;
+        if (link == FatLink::End)
+            return FreeRun::Full;
+        cluster = next;
     }
-    return false;
+    return FreeRun::Full;
 }
 
 bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
@@ -1277,20 +1323,28 @@ bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first
     // sector, so a run cannot straddle two.
     if (!internal::DirRunFitsInSector(0u, count, v.bytes_per_sector))
         return false;
-    if (FindFreeRunInDir(v, dir_cluster, count, out_first_lba, out_first_off))
+    const FreeRun run = FindFreeRunInDir(v, dir_cluster, count, out_first_lba, out_first_off);
+    if (run == FreeRun::Found)
         return true;
+    if (run == FreeRun::IoError)
+        return false;
 
-    // Walk to tail cluster, allocate + zero + chain. Require reaching EOC
-    // within the 64-cluster bound so a cyclic/corrupt directory chain can
-    // never be clobbered mid-link.
+    // Walk to tail cluster, allocate + zero + chain. Require reaching a real
+    // end-of-chain mark within the 64-cluster bound so a cyclic/corrupt
+    // directory chain can never be clobbered mid-link. A link that cannot be
+    // read (or is free / bad / out of range) is NOT the tail: linking the
+    // fresh cluster there would cut the chain and orphan every entry behind.
     u32 tail = dir_cluster;
     bool found_tail = false;
     for (u32 step = 0; step < 64; ++step)
     {
         if (tail < 2 || tail >= 0x0FFFFFF8u)
             return false;
-        const u32 next = ReadFatEntry(v, tail);
-        if (next < 2 || next >= 0x0FFFFFF8u)
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, tail, &next);
+        if (link == FatLink::Error)
+            return false;
+        if (link == FatLink::End)
         {
             found_tail = true;
             break;
@@ -1740,6 +1794,8 @@ bool FindEntryLbaInDir(const Volume& v, u32 first_cluster, const char* want, u64
 
 // Is the directory record at sector `lba` inside the root directory's chain?
 // (Its size field feeds the cached root snapshot, which must be refilled.)
+// A root-chain link that cannot be read answers "maybe": true, so the caller
+// refills the snapshot (a read) rather than keep a stale size.
 bool RecordInRootDir(const Volume& v, u64 lba)
 {
     if (lba < v.data_start_sector || v.sectors_per_cluster == 0)
@@ -1750,7 +1806,13 @@ bool RecordInRootDir(const Volume& v, u64 lba)
     {
         if (c == cluster)
             return true;
-        c = ReadFatEntry(v, c);
+        u32 next = 0;
+        const FatLink link = ReadFatLink(v, c, &next);
+        if (link == FatLink::Error)
+            return true;
+        if (link == FatLink::End)
+            return false;
+        c = next;
     }
     return false;
 }
@@ -1816,12 +1878,17 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len)
         e_val.first_cluster = first;
     }
 
+    // A link read error is not the tail: appending there would overwrite a
+    // mid-chain cluster's data and cut the chain behind it.
     u32 tail = e->first_cluster;
     bool found_tail = false;
     for (u32 step = 0; step < 65536; ++step)
     {
-        const u32 next = ReadFatEntry(*v, tail);
-        if (next < 2 || next >= 0x0FFFFFF8u)
+        u32 next = 0;
+        const FatLink link = ReadFatLink(*v, tail, &next);
+        if (link == FatLink::Error)
+            return -1;
+        if (link == FatLink::End)
         {
             found_tail = true;
             break;
@@ -2017,15 +2084,20 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
     u32 cluster = e->first_cluster;
     for (u64 i = 1; i < keep_clusters; ++i)
     {
-        const u32 next = ReadFatEntry(*v, cluster);
-        if (next < 2 || next >= 0x0FFFFFF8u)
-            return -1;
+        u32 next = 0;
+        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
+            return -1; // chain shorter than the size, or a link read error
         cluster = next;
     }
+    // The link after the last kept cluster is read BEFORE anything is
+    // written: on a read error nothing changes (cutting the chain would leak
+    // the tail without the release ever knowing where it starts).
+    u32 first_to_free = 0x0FFFFFFFu;
+    if (ReadFatLink(*v, cluster, &first_to_free) == FatLink::Error)
+        return -1;
     // W size -> F -> W FAT[last kept] = EOC -> [Fat32ReleaseChain: F -> zero
     // the tail -> F -> discard]. The middle flush keeps a durable cut from
     // landing without the durable size (a size past the end of the chain).
-    const u32 first_to_free = ReadFatEntry(*v, cluster);
     if (!Fat32RecordStore(*v, loc, false, 0, true, static_cast<u32>(new_size)))
         return -1;
     if (!Fat32Barrier(*v))
@@ -2127,9 +2199,10 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1;
     for (u64 i = 0; i < cluster_idx; ++i)
     {
-        cluster = ReadFatEntry(*v, cluster);
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
-            return -1; // chain ended early — filesystem corrupt
+        u32 next = 0;
+        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
+            return -1; // chain ended early (corrupt) or a link read error
+        cluster = next;
     }
 
     u64 written = 0;
@@ -2166,7 +2239,10 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         written += chunk;
         if (written == len)
             break;
-        cluster = ReadFatEntry(*v, cluster);
+        u32 next = 0;
+        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
+            return -1; // chain ended inside the size, or a link read error
+        cluster = next;
         in_cluster_off = 0;
     }
 
@@ -2183,7 +2259,7 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
         return 0;
     u8* const scratch = VolumeScratch(v);
     DirEntry e_val;
-    if (!FindInDirByName(*v, dir_cluster, name, &e_val))
+    if (FindInDirByName(*v, dir_cluster, name, &e_val) != DirFind::Found)
         return -1;
     const DirEntry* e = &e_val;
     if (e->attributes & kAttrDirectory)
@@ -2222,8 +2298,8 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
     for (u64 i = 0; i < cluster_idx; ++i)
     {
         prev = cluster;
-        const u32 next = ReadFatEntry(*v, cluster);
-        if (next < 2 || next >= 0x0FFFFFF8u)
+        u32 next = 0;
+        if (ReadFatLink(*v, cluster, &next) != FatLink::Next)
             return -1;
         cluster = next;
     }
@@ -2266,8 +2342,13 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
             break;
 
         prev = cluster;
-        const u32 next = ReadFatEntry(*v, cluster);
-        if (next >= 2 && next < 0x0FFFFFF8u)
+        // Only a real end-of-chain mark is extended: a link read error is
+        // not the tail (linking there would cut the chain behind it).
+        u32 next = 0;
+        const FatLink link = ReadFatLink(*v, cluster, &next);
+        if (link == FatLink::Error)
+            return -1;
+        if (link == FatLink::Next)
         {
             cluster = next;
         }

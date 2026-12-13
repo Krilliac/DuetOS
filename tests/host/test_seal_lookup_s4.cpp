@@ -20,8 +20,8 @@
 //   3. A directory of that name, a nested path and an empty name are Error.
 //   4. Reads restored: the same answers as in 1 (no cached failure).
 //   5. A root directory over several clusters with only the FAT-sector reads
-//      failing: every seal name past the first cluster is Error (WalkDirChain
-//      + ReadFatEntry read the failed link as end-of-chain, i.e. Absent).
+//      failing: every seal name past the first cluster is Error (the walker
+//      before the FAT32 read-error fix read the failed link as end-of-chain).
 //   6. A root chain past the 64-cluster cap with the entries beyond it is
 //      Error; the entries in the 64th cluster are Found; a free (0) link
 //      mid-chain is Error.
@@ -327,7 +327,7 @@ bool IsLink(u32 link)
 }
 
 // 5. The root directory spans several clusters and only the FAT-sector
-//    read fails. The legacy walker (WalkDirChain + ReadFatEntry) turns the
+//    read fails. The walker before the FAT32 read-error fix turned the
 //    failed link read into end-of-chain and reports every name past the
 //    first cluster as absent; the strict walk must say Error.
 void TestMultiClusterFatReadFailure()

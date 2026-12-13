@@ -222,9 +222,46 @@ filenames from a corrupted directory.
 
 ## Cluster Walking
 
-Cluster chains are walked through the FAT (file allocation table) in
-the standard manner. The driver reads the FAT in 4 KiB chunks
-(matching NVMe's natural granularity).
+Cluster chains are walked through the FAT (file allocation table) one
+link at a time, through a per-volume single-sector FAT cache
+(`internal::ReadFatLink`, `kernel/fs/fat32.cpp`). A link read has three
+outcomes: `Next` (a data cluster inside the volume), `End` (an
+end-of-chain mark, 0x0FFFFFF8..0x0FFFFFFF) and `Error`. `Error` covers a
+failed FAT sector read, a source cluster that is not a data cluster, and
+an invalid link: free (0), reserved (1, 0x0FFFFFF0..0x0FFFFFF6), bad
+(0x0FFFFFF7) or past the volume. It WARNs once per occurrence.
+
+**An error is never the end of the chain.** Before 2026-12 a failed read
+returned 0x0FFFFFFF, and the write paths took it for the tail. Create in
+a full directory linked the fresh cluster after the first cluster whose
+link read failed. When the FAT read then succeeded inside
+`WriteFatEntry`, a mid-chain link was overwritten and every entry behind
+it was orphaned. Append, write-past-end, truncate and rmdir had the same
+fault (rmdir saw a cut-short directory as empty and freed it). Every
+chain walk now aborts on `Error`:
+
+| Path | On a link `Error` |
+|---|---|
+| `ReserveRunInDir` / `FindFreeRunInDir` (create, mkdir, rename planting) | fails, grows nothing (`FreeRun::IoError` is distinct from `Full`) |
+| `FindInDirByName` (every "name exists?" probe before a create) | `DirFind::IoError`, never `Absent`; walks with `WalkDirOnDisk` (whole chain, 2 MiB bound) |
+| rmdir emptiness test (`DirHasOnlyDots`) | not empty (refuses), via `WalkDirOnDisk` |
+| append / write-past-end tail walk | -1, no data, link or size written |
+| truncate | the cut point's link is read before the size store; -1, nothing written |
+| `WriteInPlace` | -1 |
+| `Fat32ReleaseChain` / rollback `FreeClusterChain` | stop before freeing the cluster, leak the rest (volume stays dirty, fsck probe) |
+| `WalkDirOnDisk`, `WalkDirChain` | return false (lookups fail rather than miss) |
+| `Fat32ReadFile` / `ReadAt` / `ReadFileStream` | -1 / false, never a short file |
+| reserved-path gate (`ChainHolds`) | `Unknown`, which refuses (fail closed) |
+| `RecordInRootDir` | "maybe": the root snapshot is refilled |
+
+The raw `internal::ReadFatEntry` (error reads as 0x0FFFFFFF) is left only
+for `Fat32Trim`, which discards free (0) entries only, so an error is the
+safe "not free". GAPs: `Fat32ListDirByCluster` returns the entries read so
+far on an I/O error, because its count API has no error channel. No
+mutator decides from that listing. `WalkDirChain` still reports a chain
+longer than 64 clusters as complete. Host test: `test_fat32_link_error_b2f`
+uses a fault device that fails chosen FAT-sector reads, including
+fail-then-succeed, plus planted free, reserved, bad and out-of-range links.
 
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 
@@ -399,7 +436,8 @@ data clusters (`GeometryStatus::TooManyClusters`: cluster numbers are
 closed (incomplete) on any first cluster past its 256 windows. Clusters past
 the BPB-declared volume (but possibly still on the device) are never read
 as directory or file data (`ReadCluster`, the scan's walk: incomplete), and
-a FAT entry past the first FAT copy reads as end-of-chain. A rename whose source and destination share a chain
+a FAT entry past the first FAT copy is never read (a chain walk reports
+it as an I/O error, see [Cluster Walking](#cluster-walking)). A rename whose source and destination share a chain
 but differ is refused. Whether Windows / Linux honour the clean bit is
 unverified. Host test: `test_fat32_mount_scan_w2f2` (5 GiB sparse
 volume, 12,000 files, 6,000 pairs 2^20 clusters apart, 100 twins, a
