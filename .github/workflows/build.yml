@@ -272,6 +272,7 @@ jobs:
           python3 tools/test/test-irq-vector-free-contract.py
           python3 tools/test/test-linux-mq-keyring-isolation-contract.py
           python3 tools/test/test-linux-sched-sync-security-contract.py
+          python3 tools/test/test-live-os-ux-security-contract.py
           python3 tools/test/test-net-tcp-irqsave-contract.py
           python3 tools/test/test-ntdll-user32-abi-contract.py
           python3 tools/test/test-positional-file-io-contract.py
