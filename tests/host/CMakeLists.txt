@@ -6864,3 +6864,5 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
 )
+# w3s-a2: lockless user-copy prewalk (mm/user_pte_walk.h) vs page-table reclaim: IRQ-masked per-page walk, single entry loads, PS entries fail closed.
+add_host_test(w3sa2_user_pte_walk)

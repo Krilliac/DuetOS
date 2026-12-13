@@ -227,6 +227,17 @@ void ConfirmedUserTlbShootdown(AddressSpace* as, u64 start, u64 end)
     {
         PanicAs("confirmed user TLB CPU limit exceeds target array", limit);
     }
+    // Store->load ordering: the caller's PTE / table-entry clears must be
+    // globally visible before the mask is sampled. AddressSpaceActivate does
+    // the mirror (lock-or of its bit, then CR3 load and walks), so with this
+    // full fence either we see the new CPU's bit and IPI it, or that CPU's
+    // walks already see the cleared entries. The two sides are a Dekker pair:
+    // today only the caller's incidental locked RMW (the regions_lock ticket
+    // release) orders our side on x86, and the C++ model lets the compiler
+    // hoist this acquire load above it. If both sides missed, a pruned table
+    // frame could be freed under an unsynchronised walker
+    // (mm/user_pte_walk.h lifetime rule).
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const u32 active_mask = (as != nullptr) ? __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE) : ~u32{0};
     u32 target_ids[acpi::kMaxCpus] = {};
     u32 target_count = 0;
@@ -297,6 +308,8 @@ void ConfirmedUserTlbFlushAll(AddressSpace* as)
     {
         PanicAs("whole-AS TLB flush CPU limit exceeds target array", limit);
     }
+    // Same store->load fence as ConfirmedUserTlbShootdown.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const u32 active_mask = __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE);
     u32 target_ids[acpi::kMaxCpus] = {};
     u32 target_count = 0;

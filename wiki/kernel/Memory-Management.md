@@ -245,6 +245,39 @@ true, preserving `PagingSelfTest` before BSP per-CPU init):
   `Rip`/`Rsp` against the target's mode limit, and zero-extends compat
   GPRs, matching `exceptions.S` 32-bit trap-entry register scrubbing.
 
+## User-Copy Prewalk vs Page-Table Reclaim
+
+After the bounds check, `CopyFromUser`, `CopyToUser` and
+`ProbeUserWriteRange` walk the active page tables for every 4 KiB page
+of the range (`uwalk::UserRangeAccessible`, `kernel/mm/user_pte_walk.h`,
+kernel platform `ActiveUserTables` in `paging.cpp`). The walk takes no
+lock, while the AddressSpace unmap paths prune empty PT/PD/PDPT frames
+and free them. Freeing is safe because of a read-side rule:
+
+- **Reclaimer:** a pruned table frame is freed only after a confirmed
+  shootdown (`ConfirmedUserTlbShootdown` / `ConfirmedUserTlbFlushAll`)
+  has IPI'd every CPU in `as->active_cpu_mask` and waited for each ack.
+  A full fence sits between the entry clears and the mask sample, so a
+  CPU that activates the AS concurrently is either IPI'd or already sees
+  the cleared entries.
+- **Walker:** CR3 and all four entries of one page are read inside a
+  single IRQ-masked window (pushfq/cli ... sti only if IF was set), so
+  the IPI, and the free behind it, cannot land mid-walk on any CPU, and
+  no preemption can interleave a reclaimer on the walker's own CPU. Each
+  entry is read once with a relaxed atomic load. The mask is per page,
+  so IRQ latency is one walk, not one copy. A page reclaimed between two
+  pages reads as unmapped on the next page's walk.
+- **Fail closed:** a PS (huge) entry under a user VA returns "not
+  accessible" instead of panicking (user address spaces map only 4 KiB
+  leaves; the boot direct map is the only huge mapping in the low half).
+
+Before 2026-12-13 the walk ran at the caller's IF level, so any copy
+issued with IF=1 (a blocking syscall after it re-enabled interrupts, or
+a kernel thread copying into a user AS) could dereference a freed and
+reused table frame through the direct map and panic. Host regression:
+`test_w3sa2_user_pte_walk` (a modelled IPI delivered at the first
+IRQ-enabled point; removing the mask makes it walk a freed frame).
+
 ## Leak Detection
 
 A unified leak detector lives at

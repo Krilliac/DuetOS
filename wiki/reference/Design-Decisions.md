@@ -16688,3 +16688,8 @@ The 16-of-64 dynamic-key share belongs to the creator's `ResourceDomain`, which 
 Rejected:
 - Labelling mixed errno sets `refused`: it contradicted the matrix legend and hid a missing engine behind its cap gate.
 - A third `gated` status: nothing consumes it; the fallback column already lists both errnos.
+
+### User-copy prewalk is an IRQ-masked read-side section, not a locked or refcounted walk (2026-12-13, lane w3s-a2)
+- **Context:** CopyFromUser/CopyToUser/ProbeUserWriteRange walk the active page tables with no lock. AddressSpace unmap paths prune and free empty PT/PD/PDPT frames after a confirmed IPI shootdown to `active_cpu_mask`.
+- **Decision:** `uwalk::UserRangeAccessible` (`kernel/mm/user_pte_walk.h`) reads CR3 and all four entries of each page inside one pushfq/cli window, with a single relaxed atomic load per entry. A PS entry fails closed. The reclaimer issues a SEQ_CST fence between the entry clears and the mask sample. Because a confirmed shootdown can only be acked when the walker's IRQs are on, the shootdown is the grace period.
+- **Ruled out:** (1) asserting IF=0 at every caller: kernel threads and blocking syscalls legitimately copy with IF=1, so the walk now enforces the rule itself; (2) a per-AS reader count or seqcount that reclaim waits on: it adds an atomic RMW to every user copy, and its writer-side wait duplicates the existing shootdown; (3) deferring table frees to a separate RCU grace period: the confirmed shootdown already is one; (4) one mask across the whole range: IRQ latency would grow with copy length, so the mask is taken per page.
