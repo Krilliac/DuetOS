@@ -586,7 +586,13 @@ QEMU_ARGS=(
     # Always present (no-op for full boots that never call
     # TestExit); harmless on bare metal where port 0xf4 is unused.
     -device   "isa-debug-exit,iobase=0xf4,iosize=0x01"
-    -drive    "file=${NVME_IMAGE},if=none,id=nvme0,format=raw"
+    # cache=unsafe on every scratch disk (nvme0, sata0, vblk0): the images are
+    # regenerated per run, so QEMU may complete a guest Flush without waiting
+    # on the host disk. Under host load a host fsync stalled one NVMe Flush
+    # for 20-23 s (3/24 bringup runs, 2026-12-12), past the guest's command
+    # timeout. The guest still issues every Flush, so the driver path is
+    # exercised; data still reaches the image file for multi-boot smokes.
+    -drive    "file=${NVME_IMAGE},if=none,id=nvme0,format=raw,cache=unsafe"
     -device   "nvme,serial=cafebabe,drive=nvme0"
     # Separate AHCI controller with one SATA disk. The q35 machine
     # has a built-in AHCI at 0:1f.2 carrying the CD-ROM; adding a
@@ -594,7 +600,7 @@ QEMU_ARGS=(
     # gives us a clean test path with only a hard-disk device
     # (no ATAPI), which matches the v1 driver scope.
     -device   "ahci,id=ahci1"
-    -drive    "file=${SATA_IMAGE},if=none,id=sata0,format=raw"
+    -drive    "file=${SATA_IMAGE},if=none,id=sata0,format=raw,cache=unsafe"
     -device   "ide-hd,bus=ahci1.0,drive=sata0"
     # xHCI host controller. q35 doesn't ship with one by default,
     # so explicitly attach so the USB stack has something to bring
@@ -633,7 +639,7 @@ QEMU_ARGS=(
     # (the boot self-test spawns concurrent readers/writers against
     # vblk0). disable-legacy=on is mandatory — VirtioInit skips
     # transitional device IDs (0x1000-0x103f).
-    -drive    "file=${VBLK_IMAGE},if=none,id=vblk0,format=raw"
+    -drive    "file=${VBLK_IMAGE},if=none,id=vblk0,format=raw,cache=unsafe"
     -device   "virtio-blk-pci,drive=vblk0,disable-legacy=on"
     # Intel HDA controller + output codec so the audio backend's
     # BDL/stream/DMA byte path is exercised every smoke. audiodev

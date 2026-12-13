@@ -22,7 +22,7 @@
  *       `NvmeCompletionCheckAfterDeadline` before declaring timeout.
  *     - Emulator-aware timeout scaling via `NvmeEvaluateTimeoutBudget`
  *       (bare metal honors `CAP.TO * 500 + 500 ms`; emulator raises floor
- *       to 15000 ms).
+ *       to 30000 ms).
  *     - `cq_irq_lock` + `cq_irq_seq` + `WaitQueueWakeAll` ordering so no
  *       MSI-X completion wakeup is lost across SMP or TCG preemption.
  */

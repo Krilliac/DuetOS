@@ -54,13 +54,15 @@ void TestFl04TimeoutBudgetAndDeadlineRecheck()
     EXPECT_EQ(NvmeEvaluateTimeoutBudget(~0ULL, false), ~0ULL);
     EXPECT_EQ(NvmeEvaluateTimeoutBudget(~0ULL - 100ULL, false), ~0ULL);
 
-    // Emulator (QEMU TCG) lifts the floor to 15000 ms to survive host scheduling stalls,
+    // Emulator (QEMU TCG) lifts the floor to 30000 ms to survive host scheduling stalls,
     // while preserving larger CAP.TO budgets.
-    EXPECT_EQ(NvmeEvaluateTimeoutBudget(0u, true), 15000u);
-    EXPECT_EQ(NvmeEvaluateTimeoutBudget(7500u, true), 15000u);
-    EXPECT_EQ(NvmeEvaluateTimeoutBudget(14500u, true), 15000u);
-    EXPECT_EQ(NvmeEvaluateTimeoutBudget(15000u, true), 15500u);
-    EXPECT_EQ(NvmeEvaluateTimeoutBudget(25000u, true), 25500u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(0u, true), 30000u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(7500u, true), 30000u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(14500u, true), 30000u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(15000u, true), 30000u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(30000u, true), 30500u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(25000u, true), 30000u);
+    EXPECT_EQ(NvmeEvaluateTimeoutBudget(40000u, true), 40500u);
     EXPECT_EQ(NvmeEvaluateTimeoutBudget(~0ULL, true), ~0ULL);
 
     // Before deadline: always StillPending regardless of CQ DW3 contents.
