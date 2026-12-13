@@ -51,13 +51,22 @@ the generated headers.
 
 Commit the updated CSV/header inputs and generated outputs. The
 build does NOT invoke Python; generated artifacts are checked in.
+CI runs `tools/test/test-syscall-matrix-fresh.py`, which fails when
+`docs/syscall-abi-matrix.*` or the Linux table rows differ from a
+fresh run.
 
 ## Scoreboard
 
-The generator tallies how many syscalls have a live mapping to a
-`Do*` handler in `syscall.cpp` (by name match). A boot-time
-log line prints "linux ABI coverage: N/M" once the dispatcher
-pulls the new table in.
+The generator tallies how many syscalls have a `Do<Name>` body in a
+`syscall*.cpp` peer of the dispatcher (`Implemented`, by name match)
+and how many only have a `case kSys<Name>:` arm (`Dispatched`: an
+inline body, or a handler in another `linux/*.cpp` TU). Both are
+source-shape counts, not semantic verdicts. A boot-time log line
+prints "linux ABI coverage: N/M" once the dispatcher pulls the new
+table in. The real per-syscall status (`implemented` / `refused` /
+`unimplemented`) and owner TU are in `docs/syscall-abi-matrix.*`,
+which `tools/build/gen-syscall-matrix.py` derives from the dispatcher
+arm and the handler body it reaches.
 
 ## Syscall ownership policy
 

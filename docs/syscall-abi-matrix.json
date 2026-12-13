@@ -4,7 +4,7 @@
     "number": 0,
     "name": "read",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoRead",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -12,7 +12,7 @@
     "number": 1,
     "name": "write",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoWrite",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -20,7 +20,7 @@
     "number": 2,
     "name": "open",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoOpen",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -28,7 +28,7 @@
     "number": 3,
     "name": "close",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoClose",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -36,7 +36,7 @@
     "number": 4,
     "name": "stat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoStat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -44,7 +44,7 @@
     "number": 5,
     "name": "fstat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoFstat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -52,7 +52,7 @@
     "number": 6,
     "name": "lstat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoLstat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -60,7 +60,7 @@
     "number": 7,
     "name": "poll",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoPoll",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -68,7 +68,7 @@
     "number": 8,
     "name": "lseek",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoLseek",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -76,7 +76,7 @@
     "number": 9,
     "name": "mmap",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMmap",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -84,7 +84,7 @@
     "number": 10,
     "name": "mprotect",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMprotect",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -92,7 +92,7 @@
     "number": 11,
     "name": "munmap",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMunmap",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -100,7 +100,7 @@
     "number": 12,
     "name": "brk",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoBrk",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -108,7 +108,7 @@
     "number": 13,
     "name": "rt_sigaction",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoRtSigaction",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -116,7 +116,7 @@
     "number": 14,
     "name": "rt_sigprocmask",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoRtSigprocmask",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -124,7 +124,7 @@
     "number": 15,
     "name": "rt_sigreturn",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoRtSigreturn",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -132,7 +132,7 @@
     "number": 16,
     "name": "ioctl",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoIoctl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -140,7 +140,7 @@
     "number": 17,
     "name": "pread64",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoPread64",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -148,7 +148,7 @@
     "number": 18,
     "name": "pwrite64",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoPwrite64",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -156,7 +156,7 @@
     "number": 19,
     "name": "readv",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoReadv",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -164,7 +164,7 @@
     "number": 20,
     "name": "writev",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoWritev",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -172,7 +172,7 @@
     "number": 21,
     "name": "access",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoAccess",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -180,7 +180,7 @@
     "number": 22,
     "name": "pipe",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_pipe.cpp::DoPipe",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -188,7 +188,7 @@
     "number": 23,
     "name": "select",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoSelect",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -196,7 +196,7 @@
     "number": 24,
     "name": "sched_yield",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoSchedYield",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -204,7 +204,7 @@
     "number": 25,
     "name": "mremap",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMremap",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -212,7 +212,7 @@
     "number": 26,
     "name": "msync",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMsync",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -220,7 +220,7 @@
     "number": 27,
     "name": "mincore",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMincore",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -228,7 +228,31 @@
     "number": 28,
     "name": "madvise",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMadvise",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 29,
+    "name": "shmget",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoShmget",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 30,
+    "name": "shmat",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoShmat",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 31,
+    "name": "shmctl",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoShmctl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -236,7 +260,7 @@
     "number": 32,
     "name": "dup",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fd.cpp::DoDup",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -244,7 +268,7 @@
     "number": 33,
     "name": "dup2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fd.cpp::DoDup2",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -252,7 +276,7 @@
     "number": 34,
     "name": "pause",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoPause",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -260,7 +284,7 @@
     "number": 35,
     "name": "nanosleep",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoNanosleep",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -268,7 +292,7 @@
     "number": 36,
     "name": "getitimer",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoGetitimer",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -276,7 +300,7 @@
     "number": 37,
     "name": "alarm",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoAlarm",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -284,7 +308,7 @@
     "number": 38,
     "name": "setitimer",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoSetitimer",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -292,7 +316,7 @@
     "number": 39,
     "name": "getpid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoGetPid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -300,7 +324,7 @@
     "number": 40,
     "name": "sendfile",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoSendfile",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -308,7 +332,7 @@
     "number": 41,
     "name": "socket",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoSocket",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -316,7 +340,7 @@
     "number": 42,
     "name": "connect",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoConnect",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -324,7 +348,7 @@
     "number": 43,
     "name": "accept",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoAccept",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -332,7 +356,7 @@
     "number": 44,
     "name": "sendto",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoSendto",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -340,7 +364,7 @@
     "number": 45,
     "name": "recvfrom",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoRecvfrom",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -348,7 +372,7 @@
     "number": 46,
     "name": "sendmsg",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoSendmsg",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -356,7 +380,7 @@
     "number": 47,
     "name": "recvmsg",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoRecvmsg",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -364,7 +388,7 @@
     "number": 48,
     "name": "shutdown",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoShutdown",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -372,7 +396,7 @@
     "number": 49,
     "name": "bind",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoBind",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -380,7 +404,7 @@
     "number": 50,
     "name": "listen",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoListen",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -388,7 +412,7 @@
     "number": 51,
     "name": "getsockname",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoGetsockname",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -396,7 +420,7 @@
     "number": 52,
     "name": "getpeername",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoGetpeername",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -404,7 +428,7 @@
     "number": 53,
     "name": "socketpair",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoSocketpair",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -412,7 +436,7 @@
     "number": 54,
     "name": "setsockopt",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoSetsockopt",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -420,7 +444,7 @@
     "number": 55,
     "name": "getsockopt",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoGetsockopt",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -428,7 +452,7 @@
     "number": 56,
     "name": "clone",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_clone.cpp::DoClone",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -436,7 +460,23 @@
     "number": 57,
     "name": "fork",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_clone.cpp::DoFork",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 58,
+    "name": "vfork",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/syscall_clone.cpp::DoFork",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 59,
+    "name": "execve",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DoLinuxExecve",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -444,7 +484,7 @@
     "number": 60,
     "name": "exit",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoExit",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -452,7 +492,7 @@
     "number": 61,
     "name": "wait4",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoWait4",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -460,7 +500,7 @@
     "number": 62,
     "name": "kill",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoKill",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -468,7 +508,71 @@
     "number": 63,
     "name": "uname",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoUname",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 64,
+    "name": "semget",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoSemget",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 65,
+    "name": "semop",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoSemop",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 66,
+    "name": "semctl",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoSemctl",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 67,
+    "name": "shmdt",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoShmdt",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 68,
+    "name": "msgget",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMsgget",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 69,
+    "name": "msgsnd",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMsgsnd",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 70,
+    "name": "msgrcv",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMsgrcv",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 71,
+    "name": "msgctl",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMsgctl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -476,7 +580,7 @@
     "number": 72,
     "name": "fcntl",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fd.cpp::DoFcntl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -484,7 +588,7 @@
     "number": 73,
     "name": "flock",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoFlock",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -492,7 +596,7 @@
     "number": 74,
     "name": "fsync",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoFsync",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -500,7 +604,7 @@
     "number": 75,
     "name": "fdatasync",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoFdatasync",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -508,7 +612,7 @@
     "number": 76,
     "name": "truncate",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoTruncate",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -516,7 +620,7 @@
     "number": 77,
     "name": "ftruncate",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFtruncate",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -524,7 +628,7 @@
     "number": 78,
     "name": "getdents",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetdents",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -532,7 +636,7 @@
     "number": 79,
     "name": "getcwd",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_path.cpp::DoGetcwd",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -540,7 +644,7 @@
     "number": 80,
     "name": "chdir",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_path.cpp::DoChdir",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -548,7 +652,7 @@
     "number": 81,
     "name": "fchdir",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_path.cpp::DoFchdir",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -556,7 +660,7 @@
     "number": 82,
     "name": "rename",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoRename",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -564,7 +668,7 @@
     "number": 83,
     "name": "mkdir",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoMkdir",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -572,7 +676,7 @@
     "number": 84,
     "name": "rmdir",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoRmdir",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -580,23 +684,23 @@
     "number": 85,
     "name": "creat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoCreat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 86,
     "name": "link",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoLink",
+    "fallback": "-EOPNOTSUPP (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 87,
     "name": "unlink",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUnlink",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -604,7 +708,7 @@
     "number": 88,
     "name": "symlink",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoSymlinkat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -612,7 +716,7 @@
     "number": 89,
     "name": "readlink",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoReadlink",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -620,7 +724,7 @@
     "number": 90,
     "name": "chmod",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoChmod",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -628,7 +732,7 @@
     "number": 91,
     "name": "fchmod",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchmod",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -636,7 +740,7 @@
     "number": 92,
     "name": "chown",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoChown",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -644,7 +748,7 @@
     "number": 93,
     "name": "fchown",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchown",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -652,7 +756,15 @@
     "number": 94,
     "name": "lchown",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoLchown",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 95,
+    "name": "umask",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysUmask), inline",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -660,7 +772,7 @@
     "number": 96,
     "name": "gettimeofday",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoGettimeofday",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -668,7 +780,7 @@
     "number": 97,
     "name": "getrlimit",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_rlimit.cpp::DoGetrlimit",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -676,7 +788,7 @@
     "number": 98,
     "name": "getrusage",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetrusage",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -684,7 +796,7 @@
     "number": 99,
     "name": "sysinfo",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoSysinfo",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -692,23 +804,23 @@
     "number": 100,
     "name": "times",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoTimes",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 101,
     "name": "ptrace",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoPtrace",
+    "fallback": "-ENOSYS / -EPERM (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 102,
     "name": "getuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetUid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -716,7 +828,7 @@
     "number": 103,
     "name": "syslog",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoSyslog",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -724,7 +836,7 @@
     "number": 104,
     "name": "getgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetGid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -732,7 +844,7 @@
     "number": 105,
     "name": "setuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetuid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -740,7 +852,7 @@
     "number": 106,
     "name": "setgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -748,7 +860,7 @@
     "number": 107,
     "name": "geteuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetEuid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -756,7 +868,7 @@
     "number": 108,
     "name": "getegid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetEgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -764,7 +876,7 @@
     "number": 109,
     "name": "setpgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoSetPgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -772,7 +884,7 @@
     "number": 110,
     "name": "getppid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoGetPpid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -780,7 +892,7 @@
     "number": 111,
     "name": "getpgrp",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoGetpgrp",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -788,7 +900,7 @@
     "number": 112,
     "name": "setsid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoSetsid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -796,7 +908,7 @@
     "number": 113,
     "name": "setreuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetreuid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -804,7 +916,7 @@
     "number": 114,
     "name": "setregid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetregid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -812,7 +924,7 @@
     "number": 115,
     "name": "getgroups",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetgroups",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -820,7 +932,7 @@
     "number": 116,
     "name": "setgroups",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetgroups",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -828,7 +940,7 @@
     "number": 117,
     "name": "setresuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetresuid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -836,7 +948,7 @@
     "number": 118,
     "name": "getresuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetresuid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -844,7 +956,7 @@
     "number": 119,
     "name": "setresgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetresgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -852,7 +964,7 @@
     "number": 120,
     "name": "getresgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoGetresgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -860,7 +972,7 @@
     "number": 121,
     "name": "getpgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoGetPgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -868,7 +980,7 @@
     "number": 122,
     "name": "setfsuid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetfsuid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -876,7 +988,7 @@
     "number": 123,
     "name": "setfsgid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoSetfsgid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -884,7 +996,7 @@
     "number": 124,
     "name": "getsid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoGetSid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -892,7 +1004,7 @@
     "number": 125,
     "name": "capget",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoCapget",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -900,7 +1012,7 @@
     "number": 126,
     "name": "capset",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_cred.cpp::DoCapset",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -908,7 +1020,7 @@
     "number": 127,
     "name": "rt_sigpending",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoRtSigpending",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -916,7 +1028,7 @@
     "number": 128,
     "name": "rt_sigtimedwait",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoRtSigtimedwait",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -924,7 +1036,7 @@
     "number": 129,
     "name": "rt_sigqueueinfo",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoRtSigqueueinfo",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -932,7 +1044,7 @@
     "number": 130,
     "name": "rt_sigsuspend",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoRtSigsuspend",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -940,7 +1052,7 @@
     "number": 131,
     "name": "sigaltstack",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sig.cpp::DoSigaltstack",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -948,31 +1060,31 @@
     "number": 132,
     "name": "utime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUtime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 133,
     "name": "mknod",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoMknod",
+    "fallback": "-EPERM (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 134,
     "name": "uselib",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoUselib",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 135,
     "name": "personality",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoPersonality",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -980,15 +1092,31 @@
     "number": 136,
     "name": "ustat",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Ustat)",
     "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 137,
+    "name": "statfs",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoStatfs",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 138,
+    "name": "fstatfs",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoFstatfs",
+    "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 139,
     "name": "sysfs",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Sysfs)",
     "fallback": "-ENOSYS"
   },
   {
@@ -996,7 +1124,7 @@
     "number": 140,
     "name": "getpriority",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetpriority",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1004,7 +1132,7 @@
     "number": 141,
     "name": "setpriority",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoSetpriority",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1012,7 +1140,7 @@
     "number": 142,
     "name": "sched_setparam",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedSetparam",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1020,7 +1148,7 @@
     "number": 143,
     "name": "sched_getparam",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedGetparam",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1028,7 +1156,7 @@
     "number": 144,
     "name": "sched_setscheduler",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedSetscheduler",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1036,7 +1164,7 @@
     "number": 145,
     "name": "sched_getscheduler",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedGetscheduler",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1044,7 +1172,7 @@
     "number": 146,
     "name": "sched_get_priority_max",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedGetPriorityMax",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1052,7 +1180,7 @@
     "number": 147,
     "name": "sched_get_priority_min",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedGetPriorityMin",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1060,7 +1188,7 @@
     "number": 148,
     "name": "sched_rr_get_interval",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedRrGetInterval",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1068,7 +1196,7 @@
     "number": 149,
     "name": "mlock",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMlock",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1076,7 +1204,7 @@
     "number": 150,
     "name": "munlock",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMunlock",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1084,7 +1212,7 @@
     "number": 151,
     "name": "mlockall",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMlockall",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1092,31 +1220,39 @@
     "number": 152,
     "name": "munlockall",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMunlockall",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 153,
     "name": "vhangup",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoVhangup",
+    "fallback": "-EPERM (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 154,
     "name": "modify_ldt",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoModifyLdt",
     "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 155,
+    "name": "pivot_root",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysPivotRoot)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 156,
     "name": "_sysctl",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Sysctl)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1124,7 +1260,7 @@
     "number": 157,
     "name": "prctl",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoPrctl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1132,7 +1268,7 @@
     "number": 158,
     "name": "arch_prctl",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoArchPrctl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1140,7 +1276,7 @@
     "number": 159,
     "name": "adjtimex",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoAdjtimex",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1148,15 +1284,23 @@
     "number": 160,
     "name": "setrlimit",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_rlimit.cpp::DoSetrlimit",
     "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 161,
+    "name": "chroot",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysChroot)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 162,
     "name": "sync",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoSync",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1164,7 +1308,7 @@
     "number": 163,
     "name": "acct",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoAcct",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1172,39 +1316,111 @@
     "number": 164,
     "name": "settimeofday",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoSettimeofday",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 165,
     "name": "mount",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoMount",
+    "fallback": "-EPERM (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 166,
     "name": "umount2",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoUmount2",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 167,
+    "name": "swapon",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysSwapon)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 168,
+    "name": "swapoff",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysSwapoff)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 169,
+    "name": "reboot",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysReboot)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 170,
+    "name": "sethostname",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysSethostname)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 171,
+    "name": "setdomainname",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysSetdomainname)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 172,
+    "name": "iopl",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIopl)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 173,
+    "name": "ioperm",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIoperm)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 174,
     "name": "create_module",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_CreateModule)",
     "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 175,
+    "name": "init_module",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysInitModule)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 176,
+    "name": "delete_module",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysDeleteModule)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 177,
     "name": "get_kernel_syms",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_GetKernelSyms)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1212,15 +1428,23 @@
     "number": 178,
     "name": "query_module",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_QueryModule)",
     "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 179,
+    "name": "quotactl",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysQuotactl)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 180,
     "name": "nfsservctl",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Nfsservctl)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1228,7 +1452,7 @@
     "number": 181,
     "name": "getpmsg",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Getpmsg)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1236,7 +1460,7 @@
     "number": 182,
     "name": "putpmsg",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Putpmsg)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1244,7 +1468,7 @@
     "number": 183,
     "name": "afs_syscall",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_AfsSyscall)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1252,7 +1476,7 @@
     "number": 184,
     "name": "tuxcall",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Tuxcall)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1260,7 +1484,7 @@
     "number": 185,
     "name": "security",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Security)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1268,7 +1492,7 @@
     "number": 186,
     "name": "gettid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoGetTid",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1276,7 +1500,7 @@
     "number": 187,
     "name": "readahead",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoReadahead",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1284,7 +1508,7 @@
     "number": 188,
     "name": "setxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoSetxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1292,7 +1516,7 @@
     "number": 189,
     "name": "lsetxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoLsetxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1300,7 +1524,7 @@
     "number": 190,
     "name": "fsetxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoFsetxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1308,7 +1532,7 @@
     "number": 191,
     "name": "getxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoGetxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1316,7 +1540,7 @@
     "number": 192,
     "name": "lgetxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoLgetxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1324,7 +1548,7 @@
     "number": 193,
     "name": "fgetxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoFgetxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1332,7 +1556,7 @@
     "number": 194,
     "name": "listxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoListxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1340,7 +1564,7 @@
     "number": 195,
     "name": "llistxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoLlistxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1348,7 +1572,7 @@
     "number": 196,
     "name": "flistxattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoFlistxattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1356,7 +1580,7 @@
     "number": 197,
     "name": "removexattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoRemovexattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1364,7 +1588,7 @@
     "number": 198,
     "name": "lremovexattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoLremovexattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1372,7 +1596,7 @@
     "number": 199,
     "name": "fremovexattr",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_xattr.cpp::DoFremovexattr",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1380,7 +1604,7 @@
     "number": 200,
     "name": "tkill",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoTkill",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1388,7 +1612,7 @@
     "number": 201,
     "name": "time",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoTime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1396,7 +1620,7 @@
     "number": 202,
     "name": "futex",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoFutex",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1404,7 +1628,7 @@
     "number": 203,
     "name": "sched_setaffinity",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedSetaffinity",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1412,31 +1636,71 @@
     "number": 204,
     "name": "sched_getaffinity",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_sched.cpp::DoSchedGetaffinity",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 205,
     "name": "set_thread_area",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoSetThreadArea",
+    "fallback": "-EINVAL (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 206,
+    "name": "io_setup",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIoSetup)",
+    "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 207,
+    "name": "io_destroy",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIoDestroy)",
+    "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 208,
+    "name": "io_getevents",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIoGetevents)",
+    "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 209,
+    "name": "io_submit",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIoSubmit)",
+    "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 210,
+    "name": "io_cancel",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysIoCancel)",
+    "fallback": "-ENOSYS"
   },
   {
     "abi": "linux",
     "number": 211,
     "name": "get_thread_area",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoGetThreadArea",
+    "fallback": "-EINVAL (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 212,
     "name": "lookup_dcookie",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_LookupDcookie)",
     "fallback": "-ENOSYS"
   },
   {
@@ -1444,39 +1708,39 @@
     "number": 213,
     "name": "epoll_create",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoEpollCreate",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 214,
     "name": "epoll_ctl_old",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoEpollCtlOld",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 215,
     "name": "epoll_wait_old",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoEpollWaitOld",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 216,
     "name": "remap_file_pages",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoRemapFilePages",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 217,
     "name": "getdents64",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetdents64",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1484,7 +1748,7 @@
     "number": 218,
     "name": "set_tid_address",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoSetTidAddress",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1492,7 +1756,15 @@
     "number": 219,
     "name": "restart_syscall",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoRestartSyscall",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 220,
+    "name": "semtimedop",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/sysv_ipc.cpp::DoSemtimedop",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1500,7 +1772,7 @@
     "number": 221,
     "name": "fadvise64",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoFadvise64",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1508,7 +1780,7 @@
     "number": 222,
     "name": "timer_create",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoTimerCreate",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1516,7 +1788,7 @@
     "number": 223,
     "name": "timer_settime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoTimerSettime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1524,7 +1796,7 @@
     "number": 224,
     "name": "timer_gettime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoTimerGettime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1532,7 +1804,7 @@
     "number": 225,
     "name": "timer_getoverrun",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoTimerGetoverrun",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1540,7 +1812,7 @@
     "number": 226,
     "name": "timer_delete",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_timer.cpp::DoTimerDelete",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1548,7 +1820,7 @@
     "number": 227,
     "name": "clock_settime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoClockSettime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1556,7 +1828,7 @@
     "number": 228,
     "name": "clock_gettime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoClockGetTime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1564,7 +1836,7 @@
     "number": 229,
     "name": "clock_getres",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoClockGetres",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1572,7 +1844,7 @@
     "number": 230,
     "name": "clock_nanosleep",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoClockNanosleep",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1580,7 +1852,7 @@
     "number": 231,
     "name": "exit_group",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoExitGroup",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1588,7 +1860,7 @@
     "number": 232,
     "name": "epoll_wait",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoEpollWait",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1596,7 +1868,7 @@
     "number": 233,
     "name": "epoll_ctl",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoEpollCtl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1604,7 +1876,7 @@
     "number": 234,
     "name": "tgkill",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoTgkill",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1612,7 +1884,7 @@
     "number": 235,
     "name": "utimes",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUtimes",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1620,15 +1892,119 @@
     "number": 236,
     "name": "vserver",
     "status": "unimplemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysEnosys_Vserver)",
     "fallback": "-ENOSYS"
+  },
+  {
+    "abi": "linux",
+    "number": 237,
+    "name": "mbind",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMbind",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 238,
+    "name": "set_mempolicy",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoSetMempolicy",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 239,
+    "name": "get_mempolicy",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoGetMempolicy",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 240,
+    "name": "mq_open",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMqOpen",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 241,
+    "name": "mq_unlink",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMqUnlink",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 242,
+    "name": "mq_timedsend",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMqTimedsend",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 243,
+    "name": "mq_timedreceive",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMqTimedreceive",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 244,
+    "name": "mq_notify",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMqNotify",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 245,
+    "name": "mq_getsetattr",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/msg_queues.cpp::DoMqGetsetattr",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 246,
+    "name": "kexec_load",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysKexecLoad)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 247,
     "name": "waitid",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoWaitid",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 248,
+    "name": "add_key",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/keyrings.cpp::DoAddKey",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 249,
+    "name": "request_key",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/keyrings.cpp::DoRequestKey",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 250,
+    "name": "keyctl",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/keyrings.cpp::DoKeyctl",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1636,7 +2012,7 @@
     "number": 251,
     "name": "ioprio_set",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoIoprioSet",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1644,7 +2020,39 @@
     "number": 252,
     "name": "ioprio_get",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoIoprioGet",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 253,
+    "name": "inotify_init",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/inotify.cpp::InotifyInit",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 254,
+    "name": "inotify_add_watch",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/inotify.cpp::DoInotifyAddWatch",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 255,
+    "name": "inotify_rm_watch",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/inotify.cpp::DoInotifyRmWatch",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 256,
+    "name": "migrate_pages",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMigratePages",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1652,7 +2060,7 @@
     "number": 257,
     "name": "openat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoOpenat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1660,7 +2068,7 @@
     "number": 258,
     "name": "mkdirat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoMkdirat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1668,7 +2076,7 @@
     "number": 259,
     "name": "mknodat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoMknodat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1676,7 +2084,7 @@
     "number": 260,
     "name": "fchownat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchownat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1684,7 +2092,7 @@
     "number": 261,
     "name": "futimesat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFutimesat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1692,7 +2100,7 @@
     "number": 262,
     "name": "newfstatat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoNewFstatat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1700,7 +2108,7 @@
     "number": 263,
     "name": "unlinkat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUnlinkat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1708,7 +2116,7 @@
     "number": 264,
     "name": "renameat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoRenameat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1716,7 +2124,7 @@
     "number": 265,
     "name": "linkat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoLinkat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1724,7 +2132,7 @@
     "number": 266,
     "name": "symlinkat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoSymlinkat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1732,7 +2140,7 @@
     "number": 267,
     "name": "readlinkat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoReadlinkat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1740,7 +2148,7 @@
     "number": 268,
     "name": "fchmodat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchmodat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1748,7 +2156,7 @@
     "number": 269,
     "name": "faccessat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFaccessat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1756,7 +2164,7 @@
     "number": 270,
     "name": "pselect6",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoPselect6",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1764,7 +2172,7 @@
     "number": 271,
     "name": "ppoll",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoPpoll",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1772,7 +2180,7 @@
     "number": 272,
     "name": "unshare",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoUnshare",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1780,7 +2188,7 @@
     "number": 273,
     "name": "set_robust_list",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoSetRobustList",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1788,7 +2196,23 @@
     "number": 274,
     "name": "get_robust_list",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetRobustList",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 275,
+    "name": "splice",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/pidfd_splice.cpp::DoSplice",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 276,
+    "name": "tee",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/pidfd_splice.cpp::DoTee",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1796,7 +2220,23 @@
     "number": 277,
     "name": "sync_file_range",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoSyncFileRange",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 278,
+    "name": "vmsplice",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/pidfd_splice.cpp::DoVmsplice",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 279,
+    "name": "move_pages",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMovePages",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1804,7 +2244,7 @@
     "number": 280,
     "name": "utimensat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoUtimensat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1812,7 +2252,7 @@
     "number": 281,
     "name": "epoll_pwait",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoEpollPwait",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1820,7 +2260,7 @@
     "number": 282,
     "name": "signalfd",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoSignalfd",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1828,7 +2268,7 @@
     "number": 283,
     "name": "timerfd_create",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoTimerfdCreate",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1836,7 +2276,7 @@
     "number": 284,
     "name": "eventfd",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_pipe.cpp::DoEventfd",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1844,7 +2284,7 @@
     "number": 285,
     "name": "fallocate",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoFallocate",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1852,7 +2292,7 @@
     "number": 286,
     "name": "timerfd_settime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoTimerfdSettime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1860,7 +2300,7 @@
     "number": 287,
     "name": "timerfd_gettime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoTimerfdGettime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1868,7 +2308,15 @@
     "number": 288,
     "name": "accept4",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoAccept4",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 289,
+    "name": "signalfd4",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoSignalfd",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1876,7 +2324,7 @@
     "number": 290,
     "name": "eventfd2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_pipe.cpp::DoEventfd2",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1884,7 +2332,7 @@
     "number": 291,
     "name": "epoll_create1",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoEpollCreate1",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1892,7 +2340,7 @@
     "number": 292,
     "name": "dup3",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fd.cpp::DoDup3",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1900,7 +2348,15 @@
     "number": 293,
     "name": "pipe2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_pipe.cpp::DoPipe2",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 294,
+    "name": "inotify_init1",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/inotify.cpp::InotifyInit1",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1908,7 +2364,7 @@
     "number": 295,
     "name": "preadv",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoPreadv",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1916,7 +2372,7 @@
     "number": 296,
     "name": "pwritev",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoPwritev",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1924,15 +2380,39 @@
     "number": 297,
     "name": "rt_tgsigqueueinfo",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoRtTgsigqueueinfo",
     "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 298,
+    "name": "perf_event_open",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysPerfEventOpen)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 299,
     "name": "recvmmsg",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoRecvmmsg",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 300,
+    "name": "fanotify_init",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/fanotify.cpp::DoFanotifyInit",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 301,
+    "name": "fanotify_mark",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/fanotify.cpp::DoFanotifyMark",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1940,7 +2420,23 @@
     "number": 302,
     "name": "prlimit64",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_rlimit.cpp::DoPrlimit64",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 303,
+    "name": "name_to_handle_at",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoNameToHandleAt",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 304,
+    "name": "open_by_handle_at",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoOpenByHandleAt",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1948,7 +2444,7 @@
     "number": 305,
     "name": "clock_adjtime",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_time.cpp::DoClockAdjtime",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1956,7 +2452,7 @@
     "number": 306,
     "name": "syncfs",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_stub.cpp::DoSyncfs",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -1964,71 +2460,79 @@
     "number": 307,
     "name": "sendmmsg",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_socket.cpp::DoSendmmsg",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 308,
     "name": "setns",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoSetns",
+    "fallback": "-EINVAL (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 309,
     "name": "getcpu",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetcpu",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 310,
     "name": "process_vm_readv",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoProcessVmReadv",
+    "fallback": "-ESRCH (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 311,
     "name": "process_vm_writev",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoProcessVmWritev",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 312,
     "name": "kcmp",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoKcmp",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 313,
+    "name": "finit_module",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysFinitModule)",
+    "fallback": "-EPERM"
   },
   {
     "abi": "linux",
     "number": 314,
     "name": "sched_setattr",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoSchedSetattr",
+    "fallback": "-EINVAL (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 315,
     "name": "sched_getattr",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall_proc.cpp::DoSchedGetattr",
+    "fallback": "-EINVAL (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 316,
     "name": "renameat2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoRenameat2",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2036,7 +2540,7 @@
     "number": 317,
     "name": "seccomp",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoSeccomp",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2044,15 +2548,55 @@
     "number": 318,
     "name": "getrandom",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_misc.cpp::DoGetRandom",
     "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 319,
+    "name": "memfd_create",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMemfdCreate",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 320,
+    "name": "kexec_file_load",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysKexecFileLoad)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 321,
+    "name": "bpf",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysBpf)",
+    "fallback": "-EPERM"
+  },
+  {
+    "abi": "linux",
+    "number": 322,
+    "name": "execveat",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/syscall.cpp::DoLinuxExecve",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 323,
+    "name": "userfaultfd",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoUserfaultfd",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 324,
     "name": "membarrier",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMembarrier",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2060,7 +2604,15 @@
     "number": 325,
     "name": "mlock2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_mm.cpp::DoMlock2",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 326,
+    "name": "copy_file_range",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoCopyFileRange",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2068,7 +2620,7 @@
     "number": 327,
     "name": "preadv2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoPreadv2",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2076,23 +2628,143 @@
     "number": 328,
     "name": "pwritev2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_io.cpp::DoPwritev2",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 329,
+    "name": "pkey_mprotect",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoPkeyMprotect",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 330,
+    "name": "pkey_alloc",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoPkeyAlloc",
+    "fallback": "-EINVAL (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 331,
+    "name": "pkey_free",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoPkeyFree",
+    "fallback": "-EINVAL (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 332,
+    "name": "statx",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoStatx",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 333,
     "name": "io_pgetevents",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoIoPgetevents",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 334,
     "name": "rseq",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoRseq",
+    "fallback": "-ENOSYS (handler is a facade)"
+  },
+  {
+    "abi": "linux",
+    "number": 424,
+    "name": "pidfd_send_signal",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/pidfd_splice.cpp::DoPidfdSendSignal",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 425,
+    "name": "io_uring_setup",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoIoUringSetup",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 426,
+    "name": "io_uring_enter",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoIoUringEnter",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 427,
+    "name": "io_uring_register",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoIoUringRegister",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 428,
+    "name": "open_tree",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoOpenTree",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 429,
+    "name": "move_mount",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMoveMount",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 430,
+    "name": "fsopen",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoFsopen",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 431,
+    "name": "fsconfig",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoFsconfig",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 432,
+    "name": "fsmount",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoFsmount",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 433,
+    "name": "fspick",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoFspick",
+    "fallback": "-EPERM (handler never succeeds)"
+  },
+  {
+    "abi": "linux",
+    "number": 434,
+    "name": "pidfd_open",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/pidfd_splice.cpp::DoPidfdOpen",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2100,7 +2772,15 @@
     "number": 435,
     "name": "clone3",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_clone.cpp::DoClone3",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 436,
+    "name": "close_range",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoCloseRange",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2108,7 +2788,15 @@
     "number": 437,
     "name": "openat2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_file.cpp::DoOpenat2",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 438,
+    "name": "pidfd_getfd",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/pidfd_splice.cpp::DoPidfdGetfd",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2116,7 +2804,15 @@
     "number": 439,
     "name": "faccessat2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFaccessat2",
+    "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 440,
+    "name": "process_madvise",
+    "status": "implemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoProcessMadvise",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2124,39 +2820,79 @@
     "number": 441,
     "name": "epoll_pwait2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_async_io.cpp::DoEpollPwait2",
     "fallback": "none (handled in linux dispatcher)"
+  },
+  {
+    "abi": "linux",
+    "number": 442,
+    "name": "mount_setattr",
+    "status": "refused",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMountSetattr",
+    "fallback": "-EPERM (handler never succeeds)"
   },
   {
     "abi": "linux",
     "number": 443,
     "name": "quotactl_fd",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoQuotactlFd",
+    "fallback": "-ENOSYS (handler is a facade)"
+  },
+  {
+    "abi": "linux",
+    "number": 444,
+    "name": "landlock_create_ruleset",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoLandlockCreateRuleset",
+    "fallback": "-ENOSYS (handler is a facade)"
+  },
+  {
+    "abi": "linux",
+    "number": 445,
+    "name": "landlock_add_rule",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoLandlockAddRule",
+    "fallback": "-ENOSYS (handler is a facade)"
+  },
+  {
+    "abi": "linux",
+    "number": 446,
+    "name": "landlock_restrict_self",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoLandlockRestrictSelf",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 447,
     "name": "memfd_secret",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoMemfdSecret",
+    "fallback": "-ENOSYS (handler is a facade)"
+  },
+  {
+    "abi": "linux",
+    "number": 448,
+    "name": "process_mrelease",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoProcessMrelease",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 449,
     "name": "futex_waitv",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoFutexWaitv",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 450,
     "name": "set_mempolicy_home_node",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoSetMempolicyHomeNode",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2164,7 +2900,7 @@
     "number": 451,
     "name": "cachestat",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoCachestat",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -2172,79 +2908,87 @@
     "number": 452,
     "name": "fchmodat2",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/syscall_fs_mut.cpp::DoFchmodat2",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
     "abi": "linux",
     "number": 453,
     "name": "map_shadow_stack",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoMapShadowStack",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 454,
     "name": "futex_wake",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoFutexWake",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 455,
     "name": "futex_wait",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoFutexWait",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 456,
     "name": "futex_requeue",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoFutexRequeue",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 457,
     "name": "statmount",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoStatmount",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 458,
     "name": "listmount",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoListmount",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 459,
     "name": "lsm_get_self_attr",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoLsmGetSelfAttr",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 460,
     "name": "lsm_set_self_attr",
-    "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
-    "fallback": "none (handled in linux dispatcher)"
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoLsmSetSelfAttr",
+    "fallback": "-ENOSYS (handler is a facade)"
   },
   {
     "abi": "linux",
     "number": 461,
     "name": "lsm_list_modules",
+    "status": "unimplemented",
+    "owner": "kernel/subsystems/linux/syscall_aux.cpp::DoLsmListModules",
+    "fallback": "-ENOSYS (handler is a facade)"
+  },
+  {
+    "abi": "linux",
+    "number": 462,
+    "name": "mseal",
     "status": "implemented",
-    "owner": "kernel/subsystems/linux/syscall.cpp::Do*",
+    "owner": "kernel/subsystems/linux/extra_syscalls.cpp::DoMseal",
     "fallback": "none (handled in linux dispatcher)"
   },
   {
@@ -4131,6 +4875,38 @@
     "abi": "native",
     "number": 239,
     "name": "SYS_LIVEPATCH_OP",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 240,
+    "name": "SYS_WIN32_EXT_OP",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 241,
+    "name": "SYS_GDI_EXT",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 242,
+    "name": "SYS_FILE_READ_AT",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 243,
+    "name": "SYS_FILE_WRITE_AT",
     "status": "implemented",
     "owner": "kernel/syscall/syscall.h::SyscallNumber",
     "fallback": "none (native syscall entry)"

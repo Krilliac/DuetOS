@@ -2259,10 +2259,10 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
                                                   return duetos::core::Result<void>{};
                                               });
         // PMU sample profiler (plan D3) — same shape as event_trace
-        // but for sampled RIPs. Sampling source (PMU NMI overflow)
-        // is NOT wired in this slice; the ring + dump are landed so
-        // a future D3-followup can hook PerfRecord into the NMI
-        // handler with a one-line call.
+        // but for sampled RIPs. The sampling source is the NMI
+        // watchdog's counter-0 overflow handler
+        // (arch/x86_64/nmi_watchdog.cpp), which calls PerfRecord
+        // with the interrupted RIP at the watchdog's period.
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Sched, "perf-profile-selftest",
                                               []()
                                               {

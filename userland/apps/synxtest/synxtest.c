@@ -544,7 +544,7 @@ void _start(void)
     // userfaultfd — -ENOSYS (facade only)
     RC("userfaultfd", sc1(323 /*userfaultfd*/, 0));
 
-    // io_uring_setup — -ENOSYS
+    // io_uring_setup — implemented; a NULL params pointer is refused with -EFAULT
     RC("io_uring_setup", sc2(425 /*io_uring_setup*/, 1, 0));
 
     // landlock_create_ruleset — -ENOSYS (avoids false sandbox advertise)

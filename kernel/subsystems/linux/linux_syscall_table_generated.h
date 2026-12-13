@@ -7,7 +7,7 @@
 // Source data: tools/linux-compat/linux-syscalls-x86_64.csv
 // Total syscalls listed: 374
 // Implemented (Do<Name> body in some syscall_*.cpp): 267
-// Dispatched (kSys<Name> case but no Do<Name>; inline impl): 93
+// Dispatched (kSys<Name> case, no Do<Name> in syscall*.cpp): 93
 // Effective coverage (Implemented + Dispatched): 360
 // Coverage (implemented): 71%
 // Coverage (effective): 96%
@@ -25,10 +25,10 @@ enum class HandlerState : u8
 {
     Unknown = 0,   // number outside the known ABI range
     Unimplemented, // deliberate -ENOSYS (kSysEnosys_-block) or no kSys constant at all
-    Dispatched,    // kSys<Name> case exists in dispatch but no Do<Name> body
-                   // (inline impl, alias to non-Do<Name> fn, etc.). Returns a
-                   // coherent value to userspace, just not via the Do<Name>
-                   // convention the script's heuristic looks for.
+    Dispatched,    // kSys<Name> case exists in dispatch but no Do<Name> body in
+                   // a syscall*.cpp peer: an inline body, or a handler in another
+                   // linux/*.cpp TU (extra_syscalls.cpp, sysv_ipc.cpp, ...). The
+                   // real owner/status is in docs/syscall-abi-matrix.*.
     Implemented,   // known name, matching Do<Name> handler exists in some
                    // syscall_*.cpp peer.
 };

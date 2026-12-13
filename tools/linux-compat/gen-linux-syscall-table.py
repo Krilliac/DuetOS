@@ -8,12 +8,14 @@ the translator + dispatcher include for name lookup.
 
 The optional `--mapped-from-dispatcher` argument points at
 `kernel/subsystems/linux/syscall.cpp`; any syscall whose matching
-`Do<Name>` handler appears there is flagged with
-`linux::HandlerState::Implemented` in the generated header. The
-remaining syscalls (which the dispatcher returns -ENOSYS for)
-flag as `HandlerState::Unimplemented`. That gives the translator
-a cheap "implemented vs not" snapshot without duplicating the
-logic inside the dispatcher.
+`Do<Name>` body appears in a `syscall*.cpp` file beside it is flagged
+`linux::HandlerState::Implemented`. A syscall with a `case kSys<Name>:`
+arm in the dispatcher but no such body flags as `Dispatched` (inline
+body, or a handler defined in another linux/*.cpp TU such as
+extra_syscalls.cpp). Everything else flags as `Unimplemented`. The
+state is a source-shape heuristic, not a semantic verdict: a handler
+that only returns -ENOSYS still counts. The per-syscall owner and
+real status live in docs/syscall-abi-matrix.* (gen-syscall-matrix.py).
 
 Usage:
     python3 gen-linux-syscall-table.py \\
@@ -38,7 +40,7 @@ HEADER_TEMPLATE = """// AUTO-GENERATED — do not edit by hand.
 // Source data: tools/linux-compat/linux-syscalls-x86_64.csv
 // Total syscalls listed: {total}
 // Implemented (Do<Name> body in some syscall_*.cpp): {primary}
-// Dispatched (kSys<Name> case but no Do<Name>; inline impl): {dispatched}
+// Dispatched (kSys<Name> case, no Do<Name> in syscall*.cpp): {dispatched}
 // Effective coverage (Implemented + Dispatched): {effective}
 // Coverage (implemented): {primary_pct}%
 // Coverage (effective): {effective_pct}%
@@ -56,10 +58,10 @@ enum class HandlerState : u8
 {{
     Unknown = 0,     // number outside the known ABI range
     Unimplemented,   // deliberate -ENOSYS (kSysEnosys_-block) or no kSys constant at all
-    Dispatched,      // kSys<Name> case exists in dispatch but no Do<Name> body
-                     // (inline impl, alias to non-Do<Name> fn, etc.). Returns a
-                     // coherent value to userspace, just not via the Do<Name>
-                     // convention the script's heuristic looks for.
+    Dispatched,      // kSys<Name> case exists in dispatch but no Do<Name> body in
+                     // a syscall*.cpp peer: an inline body, or a handler in another
+                     // linux/*.cpp TU (extra_syscalls.cpp, sysv_ipc.cpp, ...). The
+                     // real owner/status is in docs/syscall-abi-matrix.*.
     Implemented,     // known name, matching Do<Name> handler exists in some
                      // syscall_*.cpp peer.
 }};
@@ -182,11 +184,10 @@ def classify(name, number, dispatcher_symbols, dispatched_numbers):
     """Three states:
        Implemented   — a Do<Name> body exists in some syscall_*.cpp.
        Dispatched    — kSys<Name> has a switch case in the dispatcher
-                       (inline impl, alias to a non-Do<Name> function,
-                       or routes through a sub-namespace fn) but no
-                       Do<Name> body exists. Reaches the user with a
-                       coherent return value, just not via the
-                       Do<Name> convention.
+                       but no Do<Name> body in a syscall*.cpp peer:
+                       an inline body, or a handler defined in another
+                       linux/*.cpp TU. Says nothing about whether the
+                       arm succeeds (some return a fixed errno).
        Unimplemented — neither of the above. Includes the
                        kSysEnosys_* deliberate-ENOSYS block plus any
                        syscall that has no kSys constant at all.
@@ -219,16 +220,16 @@ def main():
         # bodies, not just the single dispatcher TU.
         dispatcher_dir = args.mapped_from_dispatcher.parent
         for cpp in sorted(dispatcher_dir.glob("syscall*.cpp")):
-            dispatcher_symbols |= build_dispatcher_symbols(cpp.read_text())
+            dispatcher_symbols |= build_dispatcher_symbols(cpp.read_text(encoding="utf-8"))
         # The dispatcher TU is the canonical source for
         # "which kSys numbers have a switch case that isn't
         # the kSysEnosys_-only collapsed arm".
         dispatched_numbers = build_dispatched_numbers(
-            args.mapped_from_dispatcher.read_text()
+            args.mapped_from_dispatcher.read_text(encoding="utf-8")
         )
 
     rows = []
-    with args.csv.open() as f:
+    with args.csv.open(encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for r in reader:
             nr = int(r["number"])
@@ -278,7 +279,11 @@ def main():
             max_nr=max_nr,
             rows="\n".join(row_lines) + ("\n" if row_lines else ""),
             index_rows="\n".join(index_row_lines) + ("\n" if index_row_lines else ""),
-        )
+        ),
+        # UTF-8 + LF on every host: the template has non-ASCII comments and the
+        # repo forces LF, so platform defaults (cp1252/CRLF on Windows) differ.
+        encoding="utf-8",
+        newline="\n",
     )
     print(f"wrote {args.out}")
     print(f"  total syscalls : {total}")

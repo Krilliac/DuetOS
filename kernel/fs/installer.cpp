@@ -190,7 +190,8 @@ bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes
     // takes precedence; otherwise fall back to the build-embedded blob, a
     // GRUB x86_64-efi image (kernel/CMakeLists.txt DUETOS_GRUB_EFI) that
     // reads this ESP's /boot/grub/grub.cfg. Never the experimental
-    // boot/uefi loader, which halts after validating the kernel.
+    // boot/uefi loader: it loads the kernel ELF straight from the ESP and
+    // never reads grub.cfg or grubenv, so it would bypass slot selection.
     const u8* efi_bytes = explicit_efi_bytes;
     u64 efi_len = explicit_efi_len;
     if ((efi_bytes == nullptr || efi_len == 0) && allow_ramfs_fallback)
