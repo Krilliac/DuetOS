@@ -5,6 +5,7 @@
 - [Getting Started](getting-started/Getting-Started.md)
 - [Architecture Overview](getting-started/Architecture-Overview.md)
 - [Project Pillars](getting-started/Project-Pillars.md)
+- [Running Third-Party Software](getting-started/Running-Third-Party-Software.md)
 - [History](getting-started/History.md)
 - [FAQ](getting-started/FAQ.md)
 

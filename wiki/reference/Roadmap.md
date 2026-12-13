@@ -675,7 +675,8 @@ managed PE's entry point is a stub that hands control to a runtime. Supporting
 it is not a DLL surface to fill in but a **runtime to host** — metadata and IL
 parsing, a JIT or interpreter, a garbage collector, and the CLR's own threading
 and exception models layered on top of the SEH work already landed. Every other
-open Win32 item (COM, SxS manifests, console, fibers, D3D9, DirectWrite) is
+open Win32 item (console, fibers, D3D9, DirectWrite; COM and SxS manifests
+have landed) is
 bounded by "implement these functions"; this one is bounded by "implement
 another language runtime", and is a multi-session project of its own.
 
@@ -1109,6 +1110,184 @@ rather than inherit the launch path's extension guess. See
 
 - **Landed:** Magnifier, docked 4-layer On-Screen Keyboard (`kernel/drivers/video/osk.{h,cpp}`, `[osk-selftest] PASS`, Wave 19), AT-SPI-equivalent 64-node accessibility tree + screen-reader narrator queue (`kernel/accessibility/screen_reader.{h,cpp}`, `[i18n-ime-a11y-selftest] PASS`, Wave 20), Wave 21 `A11yCompositorBridge` (`kernel/accessibility/a11y_compositor.{h,cpp}`, `[i18n-a11y-bridge-selftest] PASS`), and Wave 22 live widget/window focus hooks + audio-cue narration draining (`kernel/i18n/live_ui_hooks.{h,cpp}`, `kernel/drivers/video/widget.cpp`, `[ime-a11y-hooks-selftest] PASS`, `tests/host/test_ime_a11y_live_hooks_wave22.cpp`).
 - **Residual:** spoken phoneme/TTS synthesis engine over HDA/USB audio beyond tone cues.
+
+---
+
+## Third-party runtimes — approved plan (2026-12-12)
+
+The approved order for running real third-party software beyond the
+single-binary case. How ELF and PE apps run **today**, and what each runtime
+needs, is explained on [Running Third-Party Software](../getting-started/Running-Third-Party-Software.md);
+the entries below are the work to close each gap. Every "Today" claim cites
+the file that proves it. Acceptance is always a boot-smoke or host test that
+**fails against the tree before the work** — a runtime that merely compiles is
+not done.
+
+### Linux dynamic runtime — musl loader, `/usr` layout, CPython (then glibc)
+
+- **Status:** kernel half present, userland half absent.
+- **Today:** the kernel honours `PT_INTERP`. `SpawnElfLinux` reads the
+  interpreter path (`ElfReadInterp`), loads it with `LoadLinuxInterpElf` and
+  maps it with `ElfLoadEx` (`kernel/proc/spawn.cpp`,
+  `kernel/loader/elf_loader.cpp`); `execve` does the same
+  (`kernel/subsystems/linux/syscall.cpp`). The lookup tries the exact path,
+  then fixed fallbacks: `/lib64/ld-musl-x86_64.so.1`,
+  `/usr/lib/ld-musl-x86_64.so.1`, and four glibc `ld-linux-x86-64.so.2`
+  locations (`kMuslLdFallbacks` / `kGlibcLdFallbacks`). Syscalls a libc needs
+  exist: `mmap` (file-backed via `linux_file_mmap.cpp`), `clone`/`clone3`,
+  `fork`, `futex`, `arch_prctl`, `set_tid_address`
+  (`linux_syscall_table_generated.h`). **No `ld.so`, libc or `/usr` tree ships
+  in the OS image**; dynamic binaries run only when a host glibc closure is
+  staged by `tools/test/run-elf.sh` ([Linux ABI](../subsystems/Linux-ABI.md),
+  "Dynamic linking").
+- **Scope:** (1) build musl and stage `ld-musl-x86_64.so.1` + `libc.so` into
+  the image at the fallback path the kernel already searches; (2) define the
+  image's `/usr` layout (`/usr/lib`, `/usr/bin`, `/usr/share`) and have the
+  image builder and mount table place it. Open routing already works:
+  `DoOpenat` in `syscall_file.cpp` dispatches through
+  `fs::VfsMapPathForProcess` across RamVol, FAT32, DuetFS, ext4, NTFS and
+  exFAT (line 1512), and FAT32 volume 0 is only the last fallback (line
+  1814). The stat path (`LinuxStatCanonicalPath`, lines 1317-1320, fallback
+  1423) behaves the same way. The remaining work is
+  the image-builder and mount-table setup for the `/usr` volume, which is not
+  in the tree today (`tools/build/`); (3) a dynamically linked musl
+  "hello" and a `dlopen` test; (4) CPython built against musl, running a
+  script that uses `os`, `threading`, `socket` and `ctypes`-free stdlib;
+  (5) only then ship glibc (a host-staged glibc closure already loads via
+  `run-elf.sh`; shipping it adds `ld.so.cache`, locale and NSS data, and the
+  `/proc`/`/sys` surface it probes).
+- **Acceptance:** `tools/test/profile-boot-smoke.sh` gains a profile that
+  boots the image, runs a dynamic musl binary that prints a `dlopen`ed
+  symbol, then `python3 -c "import sys, json, threading; print(...)"`
+  and greps a PASS line. Host test pinning the fallback path table.
+- **Depends on:** image-builder and mount-table support for the `/usr` tree
+  (`tools/build/`); file routing itself is already process-root aware.
+- **Blocks:** native compilers (below), PyTorch, any Linux userland.
+
+### Real `msvcp140`
+
+- **Status:** concurrency real; the C++ runtime proper is a stub layer.
+- **Today:** `userland/libs/msvcp140/msvcp140.c` (2485 lines, built by
+  `tools/build/build-msvcp140-dll.sh`) provides real `_Mtx_*` / `_Cnd_*` /
+  `_Thrd_*` primitives over `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS` /
+  `SYS_THREAD_CREATE`. Every `std::_X*` throw helper maps to `msvcp_terminate`
+  and kills the process — there is no C++ EH from this DLL
+  (`msvcp140.def`, header comment and `msvcp140.c:992`). Locale, facet and
+  stream entry points are no-op or `msvcp_return_this` shims. Template-heavy
+  STL code works only because it is header-inline. **Doc drift:**
+  [Win32 Surface Status](Win32-Surface-Status.md) still describes this DLL as
+  "~93 LOC … every body returns the safest default"; refresh it when this
+  item moves.
+- **Scope:** real `std::exception` throw path: the `_X*` helpers raise a C++
+  exception through the landed SEH/unwind machinery instead of terminating;
+  real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale data;
+  `basic_ios` / `ostream` / `istream` / `fstream` over `kernel32` file APIs;
+  `std::string` out-of-line members MSVC code imports; `<filesystem>` and
+  `<regex>` error plumbing.
+- **Acceptance:** a PE built with MSVC (or clang-cl) that uses `try/catch` on
+  `std::out_of_range`, `std::locale("")`, `std::ifstream` and `std::regex`
+  runs in the smoke harness and prints PASS; the matching rows in
+  Win32-Surface-Status flip from STUB to REAL.
+- **Depends on:** SEH/unwind (landed); nothing else.
+
+### Registry beyond 32 slots, and `msi.dll` for real installers
+
+- **Status:** deliberately small v0; no MSI at all.
+- **Today:** runtime writes land in a **32-slot** sidecar pool; paths are
+  capped at 128 chars, names at 64, payload at 256 bytes; a full pool fails the write
+  with `STATUS_INSUFFICIENT_RESOURCES` (`SidecarAlloc` returns null,
+  `registry.cpp:1112-1117`)
+  ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
+  `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
+  `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
+  `userland/libs/` and no `msiexec`.
+- **Scope:** (1) replace the fixed pool with a growable keyed store (hash by
+  full path, per-key value lists, bounded by a per-process and a global byte
+  quota) with a full store still failing the write
+  (never losing a value); raise
+  the 256-byte payload cap (installers write long `REG_MULTI_SZ` / blobs);
+  keep the persisted hive format versioned; (2) `msi.dll` +
+  `msiexec.exe` implementing the installer-visible `MsiOpenDatabase`,
+  `MsiInstallProduct`, `MsiEnumProducts` family over a table/cabinet reader,
+  with file writes going through `SYS_FILE_WRITE` (cap-gated, per the
+  subsystem-isolation rules).
+- **Acceptance:** a host test inserting >1000 keys then reading all back and
+  surviving a hive save/load; a boot smoke that installs a small `.msi`
+  fixture and finds its files and `Uninstall` registry key.
+- **Depends on:** registry rework before `msi.dll`; the
+  [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups) for
+  per-machine installs.
+
+### Native Linux gcc / clang on DuetOS (self-hosting)
+
+- **Status:** not started; gated on the Linux dynamic runtime.
+- **Today:** the OS is cross-built from a host; nothing in-tree compiles on
+  DuetOS. Static binaries run (per-boot `synfull`-class self-tests,
+  [Linux ABI](../subsystems/Linux-ABI.md) "What Will Run").
+- **Scope:** run a musl-hosted `gcc` or `clang` + `binutils` + `make`
+  (and `sh`) on the guest, first compiling a one-file C program, then
+  rebuilding the compiler's own test program, then a DuetOS userland tool.
+  Exercises `fork`/`execve` chains, pipes, many small files, `mmap` of
+  large objects and long-lived processes — the load that exposes VFS
+  and memory-manager bugs.
+- **Acceptance:** in-guest `cc hello.c -o hello && ./hello` prints PASS in a
+  boot smoke; an in-guest build of a small multi-file project matches a
+  host-built checksum.
+- **Depends on:** Linux dynamic runtime (musl, `/usr`), mount-aware
+  routing is already in place. A sustained-FS-write soak (many small
+  files, long-lived writers) is part of this item's scope, not a separate
+  entry.
+
+### .NET through the Win32 path
+
+- **Status:** deferred, owner-acknowledged; see
+  [.NET / CLR hosting](#net--clr-hosting--deferred-owner-acknowledged-2026-07-29).
+  That section holds the scope and rationale; it is **not duplicated here**.
+- **What this plan adds:** the route is the **Win32/PE path** (hosting the
+  Windows CLR or a compatible runtime as PE DLLs over the existing NT
+  surface), not a Linux `dotnet` host. It therefore depends on the
+  `msvcp140` item above (the CLR is C++) and the registry item (the CLR reads
+  `HKLM\SOFTWARE\Microsoft\.NET*`). COM (LANDED 2026-07-29) and SxS manifests
+  (LANDED 2026-07-30) are no longer dependencies; see the Win32 backlog.
+- **Open check carried from that section:** a managed PE should fail with a
+  diagnostic naming the CLR header. A search of `kernel/loader/*.cpp` and
+  `kernel/subsystems/win32/*.cpp` for a COM-descriptor / CLR check found
+  none — **UNVERIFIED** at runtime; add the check and a test when this is
+  picked up.
+
+### GPU compute — real GPU driver, Vulkan compute, then PyTorch Vulkan
+
+- **Status:** no hardware compute path exists.
+- **Today:** the Vulkan ICD is **CPU-side**: `vkCmdDispatch` runs the SPIR-V
+  interpreter on the CPU (`kernel/subsystems/graphics/graphics_vk.cpp`,
+  `ShaderDispatchCompute`) and the ICD "does not route through the Intel ring"
+  (the older line 96 of [Vulkan ICD](../subsystems/Vulkan-ICD.md) is stale on
+  this; see [Graphics Drivers](../drivers/Graphics-Drivers.md) "Known limits").
+  Intel iGPU submission is a NOOP/`MI_STORE_DWORD` self-test, unverified on
+  silicon (the *Intel iGPU command submission* entry above). AMD and NVIDIA
+  have encoders and RPC framing (PM4/SDMA encoders, GPUVM PTE encoding, GSP
+  multi-page cmdq/msgq with typed RPC codecs) but hardware submission is
+  fail-closed or observation-only (`kernel/drivers/gpu/amd_gpu*.cpp`, `nvidia_gsp_*.cpp`); there is **no GPU
+  command queue exposed to userland**.
+- **Scope, in order:** (1) one real driver reaching verified batch execution
+  (Intel Gen9 per the existing entry, or AMD GFX9+), with a kernel GPU
+  virtual-memory/ownership model and fences; (2) a userland submission
+  interface, cap-gated, with per-process GPU address spaces and the IOMMU in
+  front of DMA (see the IOMMU entries); (3) the Vulkan ICD retargeted from the
+  CPU interpreter to that queue for compute (SPIR-V → device ISA, or a vendor
+  compiler); (4) a Linux/musl CPython plus PyTorch built with its Vulkan
+  backend (`USE_VULKAN`), running a tensor add and a small matmul.
+- **CUDA is explicitly out of scope.** CUDA needs NVIDIA's proprietary
+  kernel driver (`nvidia.ko` / the closed `libcuda` stack) and their
+  userspace; there is no open implementation to host, and DuetOS cannot
+  load a Linux kernel module. NVIDIA GPUs are reachable only through the
+  Vulkan path once an open NVIDIA driver (GSP) exists.
+- **Acceptance:** a GPU-resident compute shader writes a checksum buffer that
+  the CPU reads back and compares against the CPU interpreter result; then the
+  PyTorch tensor smoke prints PASS on hardware (QEMU has no Intel/AMD GPU
+  model, so this needs the real-hardware bench named in the Intel entry).
+- **Depends on:** Linux dynamic runtime + CPython; IOMMU; the Intel/AMD driver
+  entries.
 
 ---
 
