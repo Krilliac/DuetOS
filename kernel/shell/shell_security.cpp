@@ -527,13 +527,23 @@ void CmdLogout()
         return;
     }
     ClearShellElevation();
-    ConsoleWrite("LOGOUT: GOODBYE, ");
-    ConsoleWriteln(AuthCurrentUserName());
     // Snapshot theme + window positions before the gate goes
     // back up — the next login should land in the same desktop
     // layout the user just left.
     duetos::core::SessionRestoreSave();
-    LoginReopen();
+    // End the session only if it is still the one checked above. A login on
+    // another console since the snapshot opened a new session (new
+    // generation) that this line does not own: it survives, nothing ends.
+    char user[duetos::core::kAuthNameMax] = {};
+    if (!duetos::core::AuthLogoutIfGeneration(session.generation, user, sizeof(user)))
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED");
+        return;
+    }
+    ConsoleWrite("LOGOUT: GOODBYE, ");
+    ConsoleWriteln(user);
+    LoginReopenGate();
 }
 
 void CmdSu(u32 argc, char** argv)

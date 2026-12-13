@@ -46,6 +46,13 @@ WHY
       - desktop (GUI) admin gates and the guard prompt never read the
         console-global role: GUI gates require a Local admin session, the
         guard prompt reads one snapshot and re-checks its generation,
+      - `logout` ends only the session it checked: after the owner check it
+        calls AuthLogoutIfGeneration with the snapshot's generation (one
+        g_auth_lock hold) and raises the gate (LoginReopenGate) only when that
+        ended it, so a login on another console between the check and the
+        logout survives; deleting the logged-in user ends its session in the
+        deletion's own lock hold, and the desktop's quick-launch lock never
+        logs out on its "no session" branch,
       - there is no separate session-channel getter to pair with AuthIsAdmin,
       - the session generation moves on every write to the session slot.
 
@@ -61,6 +68,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+LOGIN = (ROOT / "kernel/security/login.cpp").read_text(encoding="utf-8")
+BOOT_TASKS = (ROOT / "kernel/core/boot_tasks.cpp").read_text(encoding="utf-8")
 SERIAL = (ROOT / "kernel/core/serial_input.cpp").read_text(encoding="utf-8")
 DRSH = (ROOT / "kernel/net/drsh/drsh_shell.cpp").read_text(encoding="utf-8")
 SHELL_SEC = (ROOT / "kernel/shell/shell_security.cpp").read_text(encoding="utf-8")
@@ -388,15 +397,55 @@ class AuthChannelBindingContract(unittest.TestCase):
         owned = logout.index("if (!duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel()))")
         refused = logout.index("LOGOUT: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)", owned)
         clear = logout.index("ClearShellElevation();")
-        reopen = logout.index("LoginReopen();")
+        end = logout.index("if (!duetos::core::AuthLogoutIfGeneration(session.generation, user, sizeof(user)))")
+        changed = logout.index("LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED", end)
+        bye = logout.index("LOGOUT: GOODBYE, ", changed)
+        reopen = logout.index("LoginReopenGate();")
         # snapshot -> no-session return -> owner check (refusal returns) ->
-        # drop the leases -> end the session. Nothing is dropped before the
-        # owner check.
-        order = [snapshot, inactive, owned, refused, clear, reopen]
+        # drop the leases -> end the session only at the checked generation
+        # (else return without the gate) -> goodbye -> gate. Nothing is
+        # dropped before the owner check.
+        order = [snapshot, inactive, owned, refused, clear, end, changed, bye, reopen]
         self.assertEqual(order, sorted(order))
         self.assertIn("return;", logout[inactive:owned])
         self.assertIn("return;", logout[refused:clear])
+        self.assertIn("return;", logout[changed:bye])
         self.assertEqual(logout.count("ClearShellElevation"), 1)
+        # No unconditional logout: neither AuthLogout nor LoginReopen (which
+        # calls it), and the goodbye names the user the logout ended.
+        self.assertNotIn("AuthLogout()", logout)
+        self.assertNotIn("LoginReopen()", logout)
+        self.assertNotIn("AuthCurrentUserName", logout)
+        self.assertIn("ConsoleWriteln(user);", logout)
+
+    def test_conditional_logout_is_one_lock_hold(self) -> None:
+        fn = body(AUTH, "bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap)")
+        self.assertEqual(fn.count("SpinLockGuard guard(g_auth_lock)"), 1)
+        check = fn.index("if (g_session_generation == generation && g_session.active)")
+        copy = fn.index("StrCopy(ended_user, g_session.name, ended_user_cap);", check)
+        end = fn.index("ended = EndSessionLocked();", copy)
+        log = fn.index('KLOG_INFO("auth", "session end");', end)
+        self.assertEqual([check, copy, end, log], sorted([check, copy, end, log]))
+        self.assertIn("bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap);", AUTH_H)
+        # LoginReopen keeps its unconditional logout; the gate half does not
+        # touch the session.
+        reopen = body(LOGIN, "void LoginReopen()")
+        self.assertIn("AuthLogout();", reopen)
+        self.assertIn("LoginReopenGate();", reopen)
+        self.assertNotIn("AuthLogout", body(LOGIN, "void LoginReopenGate()"))
+        # Deleting the logged-in user ends the session under the deletion's
+        # own hold, never by a later AuthLogout.
+        delete = body(AUTH, "bool AuthDeleteUser(const char* username)")
+        self.assertNotIn("AuthLogout()", delete)
+        lock = delete.index("SpinLockGuard guard(g_auth_lock)")
+        match = delete.index("was_session_user = g_session.active && StrEqual(g_session.name, a->name);", lock)
+        end = delete.index("(void)EndSessionLocked();", match)
+        self.assertLess(end, self._innermost_block_end(delete, lock))
+        # The quick-launch lock's "no session" branch has nothing to end.
+        start = BOOT_TASKS.index("case QuickLaunchCommand::LockScreen:")
+        case = BOOT_TASKS[start:BOOT_TASKS.index("break;", start)]
+        self.assertIn("duetos::core::AuthIsAuthenticated()", case)
+        self.assertNotIn("AuthLogout(", case)
 
     def test_broker_prompt_names_the_requesting_console(self) -> None:
         broker_h = (KERNEL_DIR / "security/broker.h").read_text(encoding="utf-8")

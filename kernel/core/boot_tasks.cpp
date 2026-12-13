@@ -844,7 +844,8 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         }
         else
         {
-            duetos::core::AuthLogout();
+            // No session to end. No AuthLogout here: one could only end a
+            // session another console opened after the check above.
             duetos::core::LoginStart(duetos::core::LoginMode::Gui);
         }
         CompositorUnlock();

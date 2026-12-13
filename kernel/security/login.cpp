@@ -1141,6 +1141,11 @@ void LoginFocusPassword()
 void LoginReopen()
 {
     AuthLogout();
+    LoginReopenGate();
+}
+
+void LoginReopenGate()
+{
     const LoginMode mode = g_login.mode;
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);

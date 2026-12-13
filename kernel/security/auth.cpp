@@ -260,6 +260,21 @@ void StrCopy(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
+// Caller holds g_auth_lock. Ends the open session, if any: the slot is
+// zeroed and the generation moves. Returns whether a session was open. The
+// caller logs "session end" after dropping the lock (no logging under it).
+bool EndSessionLocked()
+{
+    if (!g_session.active)
+    {
+        return false;
+    }
+    SecureZero(&g_session, sizeof(Session));
+    g_session.role = AuthRole::Guest;
+    SessionChangedLocked();
+    return true;
+}
+
 u32 BoundedStrLenU32(const char* s)
 {
     const usize len = StrLen(s);
@@ -1560,18 +1575,32 @@ void AuthLogout()
     bool was_active = false;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        was_active = g_session.active;
-        if (was_active)
-        {
-            SecureZero(&g_session, sizeof(Session));
-            g_session.role = AuthRole::Guest;
-            SessionChangedLocked();
-        }
+        was_active = EndSessionLocked();
     }
     if (was_active)
     {
         KLOG_INFO("auth", "session end");
     }
+}
+
+bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap)
+{
+    bool ended = false;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        if (g_session_generation == generation && g_session.active)
+        {
+            // Unchanged generation: the slot was not written since the
+            // caller's snapshot, so this is the session it checked.
+            StrCopy(ended_user, g_session.name, ended_user_cap);
+            ended = EndSessionLocked();
+        }
+    }
+    if (ended)
+    {
+        KLOG_INFO("auth", "session end");
+    }
+    return ended;
 }
 
 bool AuthAddUser(const char* username, const char* password, AuthRole role)
@@ -1661,7 +1690,14 @@ bool AuthDeleteUser(const char* username)
         {
             return false;
         }
+        // The deleted user's session ends in this same hold: a logout after
+        // the lock drops could instead end a session another console opened
+        // in between.
         was_session_user = g_session.active && StrEqual(g_session.name, a->name);
+        if (was_session_user)
+        {
+            (void)EndSessionLocked();
+        }
         StrCopy(name_copy, a->name, kAuthNameMax);
         role = a->role;
         SecureZero(a, sizeof(Account));
@@ -1678,7 +1714,7 @@ bool AuthDeleteUser(const char* username)
                                            0ULL, name_copy);
     if (was_session_user)
     {
-        AuthLogout();
+        KLOG_INFO("auth", "session end");
     }
     if (should_persist)
     {

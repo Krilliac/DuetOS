@@ -16485,3 +16485,10 @@ Rejected:
 - A per-caller `LSR & 1` check, which reads a phantom 0xFF byte on every poll on machines without COM1: it fed a COM1-owned guard session's key machine, marked seal lines Serial, and left the pump's drain loop spinning without ever sleeping.
 - "COM1 first, PS/2 only if no serial byte", which lets a busy line starve the keyboard.
 - A flush that stops at the first 0 from `Ps2KeyboardTryReadChar`, because a key release also returns 0, so keys typed after it stay queued: a stray 'n' denies the guard prompt, and pre-typed text leaks into a passphrase.
+
+### Auth: `logout` ends only the session it checked (lane lg, 2026-12-13)
+Amends the lane-as entry above ("`logout` follows `elevate`'s owner rule").
+- **`logout` ends only the session it checked.** After the owner check it calls `AuthLogoutIfGeneration(snapshot.generation, ...)`. That call ends the session in one `g_auth_lock` hold only while the generation is unchanged, and the gate is raised (`LoginReopenGate`) only when it ended one. A login on another console between the check and the logout survives (`LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED`). `AuthDeleteUser` ends the deleted user's session inside the deletion's own lock hold.
+
+Rejected:
+- Checking ownership on a snapshot and then calling plain `AuthLogout()` (through `LoginReopen`): a login that landed in between was ended by a line that never owned it.

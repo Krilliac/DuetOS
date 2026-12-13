@@ -316,6 +316,19 @@ bool AuthLoginOn(const char* username, const char* password, AuthChannel channel
 /// active.
 void AuthLogout();
 
+/// End the session only if it is still the one a caller checked: in one
+/// g_auth_lock hold, when a session is open and the session generation still
+/// equals `generation` (from that caller's AuthCurrentSession snapshot), end
+/// it and return true. Otherwise change nothing and return false: a login,
+/// logout, COM1 re-mark or role change since the snapshot moved the
+/// generation, so a session another console opened in between survives.
+/// For a check-then-logout (shell `logout` checks the line owns the session
+/// first). On true and when `ended_user` is non-null, the ended session's
+/// user name is copied there under the same hold (NUL-terminated, truncated
+/// to `ended_user_cap`); on false the buffer is untouched. Task context; no
+/// allocation; logs after the lock drops.
+bool AuthLogoutIfGeneration(u64 generation, char* ended_user, u32 ended_user_cap);
+
 /// Create a new account. Returns false if the table is full, the
 /// username already exists, the name is empty, exceeds the length
 /// cap, or contains a non-printable / whitespace character.

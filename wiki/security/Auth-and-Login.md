@@ -66,7 +66,16 @@ The pieces:
    LoginLock() → blank screen, re-prompt
 ```
 
-Logging out (`logout`) tears the session down and re-prompts.
+Logging out (`logout`) tears the session down and re-prompts. Only the
+line that owns the session may do it (a COM1 or drsh line under a keyboard
+session gets `LOGOUT: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)`), and
+the logout ends only the session that check saw: `AuthLogoutIfGeneration`
+ends it in one `g_auth_lock` hold only while the session generation still
+equals the snapshot's. A login on another console that lands between the
+check and the logout survives; the line gets `LOGOUT: SESSION CHANGED SINCE
+THE CHECK; NOTHING ENDED` and the gate stays down. Deleting the logged-in
+user ends its session inside the deletion's own lock hold for the same
+reason.
 
 Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped

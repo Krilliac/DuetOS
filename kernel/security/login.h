@@ -113,6 +113,14 @@ void LoginFocusPassword();
 /// called before the first activation), re-paints.
 void LoginReopen();
 
+/// LoginReopen without the logout: re-open the gate for a caller that has
+/// already ended the session itself. Shell `logout` ends it with
+/// AuthLogoutIfGeneration so that a session another console opened after
+/// its ownership check survives; it calls this only when that succeeded.
+/// Leaves the auth session untouched. Same context and painting as
+/// LoginReopen.
+void LoginReopenGate();
+
 /// Lock the screen: re-engage the gate WITHOUT clearing the
 /// auth session. Captures the active user at lock time and
 /// rejects unlock attempts with any other username — Windows-

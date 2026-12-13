@@ -33,7 +33,10 @@
 //     during the prompt drops the elevation;
 //   - `logout` follows the same rule: a COM1 or drsh line under a keyboard
 //     session is refused and drops neither the session nor the owner's
-//     leases; the owning line's logout drops both.
+//     leases; the owning line's logout drops both;
+//   - logout ends only the session it checked (AuthLogoutIfGeneration): a
+//     login on another console landing between CmdLogout's snapshot and the
+//     logout opens a new session that survives, and the gate stays down.
 //
 // Reuses the host stubs of test_auth_persist_wave22.cpp; its main() is
 // compiled out by DUETOS_W2G_AUTH_WINDOW_TEST (the switch w2g introduced for
@@ -76,12 +79,17 @@ u64 CurrentTaskId()
 } // namespace duetos::sched
 
 // Logout snapshots the desktop layout for the next login; not under test.
+// It runs between CmdLogout's session snapshot and the logout itself, so
+// `g_as_during_save` injects a login from another console into that window.
 namespace duetos::core
 {
 u32 g_as_session_saves = 0;
+void (*g_as_during_save)() = nullptr;
 void SessionRestoreSave()
 {
     ++g_as_session_saves;
+    if (g_as_during_save != nullptr)
+        g_as_during_save();
 }
 } // namespace duetos::core
 
@@ -157,12 +165,19 @@ class ElevateSlot
 #include "as_require_cap.inc"
 
 // The logout path past the gate: the real LoginReopen ends the session with
-// AuthLogout before raising the login gate; the gate is not under test.
+// AuthLogout before raising the login gate; LoginReopenGate raises the gate
+// only (CmdLogout has already ended the session). The gate is not under test.
+// Both are defined so a RED build of the pre-fix CmdLogout (LoginReopen)
+// still links.
 u32 g_as_login_reopens = 0;
-void LoginReopen()
+void LoginReopenGate()
 {
     ++g_as_login_reopens;
+}
+void LoginReopen()
+{
     duetos::core::AuthLogout();
+    LoginReopenGate();
 }
 #include "as_cmd_logout.inc"
 } // namespace duetos::core::shell::internal
@@ -802,6 +817,103 @@ void TestLogoutRequiresSessionOwner()
     SetLine(AuthChannel::Local);
 }
 
+// AuthLogoutIfGeneration ends a session only at the generation its caller
+// captured, in one lock hold: any session write since (a login replacing the
+// session, a logout, a role change) makes it a no-op, and a snapshot taken
+// with no session never ends anything.
+void TestLogoutIfGenerationEndsOnlyTheCheckedSession()
+{
+    using namespace duetos::core;
+    ResetWithAccounts();
+    char user[kAuthNameMax] = {};
+
+    // No session captured: nothing to end, the generation stays.
+    const AuthSessionSnapshot none = AuthCurrentSession();
+    EXPECT_FALSE(AuthLogoutIfGeneration(none.generation, user, sizeof(user)));
+    EXPECT_EQ(AuthCurrentSession().generation, none.generation);
+    EXPECT_EQ(user[0], '\0');
+
+    // A login on COM1 replaced the checked keyboard session: it survives.
+    EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
+    const AuthSessionSnapshot checked = AuthCurrentSession();
+    EXPECT_TRUE(LoginAs("as_admin", kAdminPw, AuthChannel::Serial));
+    const AuthSessionSnapshot replaced = AuthCurrentSession();
+    EXPECT_FALSE(AuthLogoutIfGeneration(checked.generation, user, sizeof(user)));
+    EXPECT_EQ(user[0], '\0');
+    const AuthSessionSnapshot survived = AuthCurrentSession();
+    EXPECT_TRUE(survived.active);
+    EXPECT_TRUE(survived.channel == AuthChannel::Serial);
+    EXPECT_TRUE(survived.role == AuthRole::Admin);
+    EXPECT_EQ(survived.generation, replaced.generation);
+
+    // A live role change moves the generation too.
+    EXPECT_TRUE(AuthSetRole("as_admin", AuthRole::User));
+    EXPECT_FALSE(AuthLogoutIfGeneration(replaced.generation, nullptr, 0u));
+    EXPECT_TRUE(AuthCurrentSession().active);
+    EXPECT_TRUE(AuthSetRole("as_admin", AuthRole::Admin));
+
+    // The current generation ends it, names the ended user, moves the
+    // generation; the same generation is then stale.
+    const AuthSessionSnapshot current = AuthCurrentSession();
+    EXPECT_TRUE(AuthLogoutIfGeneration(current.generation, user, sizeof(user)));
+    EXPECT_TRUE(std::string(user) == "as_admin");
+    const AuthSessionSnapshot ended = AuthCurrentSession();
+    EXPECT_FALSE(ended.active);
+    EXPECT_TRUE(ended.generation > current.generation);
+    EXPECT_FALSE(AuthLogoutIfGeneration(current.generation, nullptr, 0u));
+    EXPECT_EQ(AuthCurrentSession().generation, ended.generation);
+
+    // A small buffer truncates, NUL-terminated.
+    EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
+    char small[4] = {'x', 'x', 'x', 'x'};
+    EXPECT_TRUE(AuthLogoutIfGeneration(AuthCurrentSession().generation, small, sizeof(small)));
+    EXPECT_TRUE(std::string(small) == "as_");
+
+    // Deleting the logged-in user ends its session in the same hold.
+    EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
+    EXPECT_TRUE(AuthDeleteUser("as_user"));
+    EXPECT_FALSE(AuthCurrentSession().active);
+}
+
+// The race the generation check closes: the keyboard line owns the session
+// when CmdLogout snapshots it, then a login on COM1 completes before the
+// logout runs (injected through SessionRestoreSave, which sits in that
+// window). The COM1 session must survive, the gate must not reopen over it,
+// and the keyboard line is told nothing ended.
+void TestLogoutSparesASessionOpenedAfterTheCheck()
+{
+    using namespace duetos::core;
+    ResetForElevate();
+    const u32 reopens_at_start = sh::g_as_login_reopens;
+
+    EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
+    SetLine(AuthChannel::Local);
+    g_as_during_save = []
+    {
+        g_as_during_save = nullptr;
+        EXPECT_TRUE(duetos::core::AuthLoginOn("as_admin", kAdminPw, duetos::core::AuthChannel::Serial));
+    };
+    const std::string out = Logout();
+    g_as_during_save = nullptr;
+    const AuthSessionSnapshot after = AuthCurrentSession();
+    if (!after.active)
+        std::fprintf(stderr, "logout ended the COM1 session opened after its check: '%s'\n", out.c_str());
+    EXPECT_TRUE(after.active);
+    EXPECT_TRUE(after.channel == AuthChannel::Serial);
+    EXPECT_TRUE(after.role == AuthRole::Admin);
+    EXPECT_TRUE(Has(out, "LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED"));
+    EXPECT_FALSE(Has(out, "GOODBYE"));
+    EXPECT_EQ(sh::g_as_last_exit, 1);
+    EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start);
+
+    // The COM1 session's own line still logs it out normally.
+    SetLine(AuthChannel::Serial);
+    EXPECT_TRUE(Has(Logout(), "LOGOUT: GOODBYE, as_admin"));
+    EXPECT_FALSE(AuthCurrentSession().active);
+    EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start + 1u);
+    SetLine(AuthChannel::Local);
+}
+
 } // namespace
 
 int main()
@@ -813,6 +925,8 @@ int main()
     TestElevationLeaseIsLineBound();
     TestElevateRequiresSessionOwner();
     TestLogoutRequiresSessionOwner();
+    TestLogoutIfGenerationEndsOnlyTheCheckedSession();
+    TestLogoutSparesASessionOpenedAfterTheCheck();
     EXPECT_EQ(g_lock_contract_violations.load(), u64{0});
     return ::duetos_host_test::finish_main("tests/host/test_auth_snapshot_as.cpp");
 }

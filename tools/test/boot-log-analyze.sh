@@ -326,12 +326,27 @@ echo "KPATH (code path execution ledger)"
 kpath_line=$(grep -aoE '\[kpath\] visited=[0-9]+/[0-9]+[^[:cntrl:]]*' "$LOG" | tail -1)
 if [ -n "$kpath_line" ]; then
     echo "  ${kpath_line}"
-    # Extract percentage for a quick coverage gate.
-    pct=$(echo "$kpath_line" | grep -aoE '\([0-9]+%\)' | head -1 | tr -d '()%')
-    if [ -n "$pct" ] && [ "$pct" -lt 20 ]; then
-        echo "  !! kpath visited% suspiciously low (${pct}%) — coverage regression?"
-        # Advisory only — not a gate failure. CI baselines should
-        # decide the floor explicitly via tools/test/kpath-coverage.sh.
+    # No floor on the overall visited%: 512 of its denominator is the
+    # whole syscall (256) and vector (256) table, of which a boot touches
+    # a few dozen at most, so the figure tracks the profile, not health.
+    # A bringup boot (no ring 3) sits at 19% (e.g. 130/664 with
+    # syscall:13/256 vector:13/256) in every bringup log checked from
+    # 2026-12-06 on; ring3 / pe-winapi reach 29-30%. A fixed "< 20%" alarm
+    # therefore fired on every healthy bringup boot. Per-site regressions
+    # are the job of tools/test/kpath-coverage.sh against a baseline TSV.
+    # The one count with a known-correct value on every profile is the
+    # initcall view: every registered initcall runs on every boot
+    # (CLAUDE.md "Every initcall must run"; a failing initcall halts its
+    # phase, core/init.h), so a shortfall at smoke completion is real.
+    # Advisory only, like the rest of this section.
+    ic=$(echo "$kpath_line" | grep -aoE 'initcall:[0-9]+/[0-9]+' | head -1)
+    if [ -n "$ic" ]; then
+        ic_ran=${ic#initcall:}
+        ic_ran=${ic_ran%/*}
+        ic_total=${ic#*/}
+        if [ "$ic_ran" -lt "$ic_total" ]; then
+            echo "  !! kpath: only ${ic_ran}/${ic_total} registered initcalls ran (a phase stopped early, or this is a mid-boot panic summary)"
+        fi
     fi
 else
     echo "  (no [kpath] sentinel — ledger did not emit summary)"
