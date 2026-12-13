@@ -3876,11 +3876,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             task_frame.rip = ctx.Rip;
             task_frame.rsp = ctx.Rsp;
             // RFLAGS: the shared ring-3 allow-list (arch/x86_64/
-            // user_rflags.h). The caller's arithmetic flags and DF
-            // survive; IF and reserved bit 1 are forced; IOPL, NT,
-            // TF, RF, VM, AC and ID are cleared. A clear-list here
-            // used to pass AC (SMAP off at CPL 0 until the next
-            // RFLAGS reload), VM, RF and ID through to iretq.
+            // user_rflags.h). The caller's arithmetic flags, DF and
+            // RF survive; IF and reserved bit 1 are forced; IOPL,
+            // NT, TF, VM, AC and ID are cleared. A clear-list here
+            // used to pass VM, AC and ID through to iretq.
             task_frame.rflags = arch::SanitizeUserRflags(static_cast<u64>(ctx.EFlags));
             // Force ring-3 selectors matching the target's execution mode so a
             // caller cannot pass kernel selectors (ring 0) or promote a compat

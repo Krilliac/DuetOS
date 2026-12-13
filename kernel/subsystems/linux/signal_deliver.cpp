@@ -827,9 +827,10 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // weaker version of this same concern.
     //
     // Keep only the flags a handler may legitimately have altered on behalf
-    // of the interrupted code — the arithmetic flags and DF — then force
-    // reserved bit 1 and IF on. Everything else is cleared, so IOPL, NT, AC,
-    // RF, VM and TF cannot be set from ring 3. execve sanitises the same
+    // of the interrupted code — the arithmetic flags, DF and (as Linux's
+    // FIX_EFLAGS does) RF — then force reserved bit 1 and IF on. Everything
+    // else is cleared, so IOPL, NT, AC, VM and TF cannot be set from ring 3.
+    // RF only skips an instruction breakpoint once. execve sanitises the same
     // register one directory over with a flat frame->rflags = 0x202.
     // The allow-list is shared with SYS_THREAD_SET_CONTEXT and the debugger
     // register write (arch/x86_64/user_rflags.h).

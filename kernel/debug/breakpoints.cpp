@@ -896,9 +896,12 @@ BpError BpWriteRegs(BreakpointId id, const arch::TrapFrame* in)
 
     // RFLAGS: the shared ring-3 allow-list (arch/x86_64/user_rflags.h),
     // same as SYS_THREAD_SET_CONTEXT and rt_sigreturn. Operator-chosen
-    // arithmetic flags and DF pass through; IF and reserved bit 1 are
-    // forced; IOPL, NT, TF, RF, VM, AC and ID are cleared.
-    tf->rflags = arch::SanitizeUserRflags(in->rflags);
+    // arithmetic flags, DF and RF pass through; IF and reserved bit 1 are
+    // forced; IOPL, NT, TF, VM, AC and ID are cleared. The stopped frame's
+    // own RF is carried over: the execute-breakpoint path set it so the
+    // resume does not re-fire the same breakpoint, and an operator edit
+    // that happens to omit RF must not undo that.
+    tf->rflags = arch::SanitizeUserRflags(in->rflags | (tf->rflags & arch::kRflagsRf));
 
     // Force ring-3 selectors. A malicious operator (or a buggy
     // GUI binding edit-fields to wide ints) passing kernel
@@ -1265,7 +1268,7 @@ bool BpHandleDebug(arch::TrapFrame* frame)
             // so set it explicitly here — write breakpoints (trap-after
             // semantics) don't need it.
             if (any_exec)
-                frame->rflags |= 0x10000ULL;
+                frame->rflags |= arch::kRflagsRf;
         }
         // ML-05: only the kernel-owned (owner_pid == 0) hit logs the
         // raw watched address at INFO. A ring-3-owned watch is now

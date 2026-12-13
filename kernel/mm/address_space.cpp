@@ -1405,10 +1405,14 @@ bool MapOwnedUserPageMutationLocked(AddressSpace* as, u64 virt, PhysAddr frame, 
 
     // Invalidation is outside the IRQ-saving structural lock. The outer
     // mutation transaction prevents a same-VA unmap/remap from overtaking
-    // this commit while the local translation state is synchronized.
-    if (AddressSpaceCurrent() == as)
+    // this commit while the local translation state is synchronized. The
+    // check and the invlpg share one pin so they hit the same CPU.
     {
-        Invlpg(virt);
+        cpu::CurrentCpuPinned pcpu;
+        if (pcpu->current_as == as)
+        {
+            Invlpg(virt);
+        }
     }
     return true;
 }
@@ -2312,10 +2316,14 @@ UserFaultResult BreakCowMutationLocked(AddressSpace* as, u64 page)
         return UserFaultResult::Handled;
     case CowFaultAction::ReuseInPlace:
         // Upgrade only (RO -> RW): a peer CPU holding the stale RO entry
-        // takes one spurious fault and finds the page writable.
-        if (AddressSpaceCurrent() == as)
+        // takes one spurious fault and finds the page writable. Check and
+        // invlpg share one pin so they hit the same CPU.
         {
-            Invlpg(page);
+            cpu::CurrentCpuPinned pcpu;
+            if (pcpu->current_as == as)
+            {
+                Invlpg(page);
+            }
         }
         return UserFaultResult::Handled;
     case CowFaultAction::Copy:
@@ -3535,7 +3543,14 @@ bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt)
 
 void AddressSpaceActivate(AddressSpace* as)
 {
-    cpu::PerCpu* p = cpu::CurrentCpu();
+    // One pin across the whole check-and-switch. The CR3 write, current_as
+    // and the active_cpu_mask bit all describe ONE CPU; resolved unpinned, a
+    // preempt + steal moved the caller so CR3 changed on the new CPU while
+    // the old CPU's bit was cleared from an AS it was still running, and a
+    // later shootdown skipped it (stale TLB over recycled frames). The
+    // context switch calls this with IF=0 already, so the pin is a cli no-op.
+    cpu::CurrentCpuPinned pcpu;
+    cpu::PerCpu* const p = pcpu.Get();
     if (p->current_as == as)
     {
         return; // fast path: no-op same-AS switch
@@ -4087,9 +4102,18 @@ void AddressSpaceRelease(AddressSpace* as)
     // the reaper runs on its own task / AS, so this is normally a
     // no-op, but defensive switching is cheaper than diagnosing a
     // freed-page-table fault.
-    if (AddressSpaceCurrent() == as)
+    // Comparison and switch share one pin so they describe the same CPU (see
+    // AddressSpaceActivate); the nested pin inside Activate is a no-op.
     {
-        AddressSpaceActivate(nullptr);
+        cpu::CurrentCpuPinned pcpu;
+        if (pcpu->current_as == as)
+        {
+            AddressSpaceActivate(nullptr);
+            const u32 self_bit = 1u << (pcpu->cpu_id & 31u);
+            KASSERT(pcpu->current_as == nullptr &&
+                        (__atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE) & self_bit) == 0,
+                    "mm/as", "AddressSpaceRelease left the dying AS live on this CPU");
+        }
     }
 
     const u32 active_cpu_mask = __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE);

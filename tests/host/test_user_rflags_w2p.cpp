@@ -2,8 +2,10 @@
 // hands a user- or operator-chosen RFLAGS value to iretq: the Linux
 // rt_sigreturn restore, SYS_THREAD_SET_CONTEXT and the debugger's register
 // write. SYS_THREAD_SET_CONTEXT and the debugger used a clear-list (IF on;
-// IOPL, NT, TF off) that let AC, VM, RF and ID through; AC=1 at CPL 0
-// disables SMAP until the next RFLAGS reload.
+// IOPL, NT, TF off) that let AC, VM and ID through. RF is allowed (Linux's
+// FIX_EFLAGS keeps it): the debugger sets it on an execute-breakpoint stop so
+// the resume does not re-fire the breakpoint, and its register write carries
+// the stopped frame's RF over an operator edit.
 //
 // (1) The helper's semantics bit by bit. (2) A source check that each of the
 // three sites calls the shared helper and that no hand-rolled clear-list or
@@ -42,14 +44,18 @@ constexpr u64 kVip = 1ULL << 20;
 constexpr u64 kId = 1ULL << 21;
 
 static_assert(SanitizeUserRflags(0) == (kReserved1 | kIf));
-static_assert(SanitizeUserRflags(~0ULL) == (kCf | kReserved1 | kPf | kAf | kZf | kSf | kIf | kDf | kOf));
+static_assert(SanitizeUserRflags(~0ULL) == (kCf | kReserved1 | kPf | kAf | kZf | kSf | kIf | kDf | kOf | kRf));
+static_assert(duetos::arch::kRflagsRf == kRf);
 
 void CheckSemantics()
 {
     const u64 arithmetic = kCf | kPf | kAf | kZf | kSf | kDf | kOf;
     EXPECT_EQ(SanitizeUserRflags(arithmetic), arithmetic | kReserved1 | kIf);
 
-    const u64 forbidden[] = {kTf, kIopl, kNt, kRf, kVm, kAc, kVif, kVip, kId, 1ULL << 63, 1ULL << 22};
+    // RF survives (one-shot instruction-breakpoint suppression).
+    EXPECT_EQ(SanitizeUserRflags(kRf | kZf), kRf | kZf | kReserved1 | kIf);
+
+    const u64 forbidden[] = {kTf, kIopl, kNt, kVm, kAc, kVif, kVip, kId, 1ULL << 63, 1ULL << 22};
     for (const u64 bit : forbidden)
     {
         EXPECT_EQ(SanitizeUserRflags(bit) & bit, 0u);
@@ -108,7 +114,8 @@ void CheckSites()
 {
     CheckSite("syscall/syscall.cpp", "if (want_control)", "SchedWriteUserTrapFrameByTid",
               "task_frame.rflags = arch::SanitizeUserRflags(");
-    CheckSite("debug/breakpoints.cpp", "tf->rsp = in->rsp;", "tf->cs =", "tf->rflags = arch::SanitizeUserRflags(");
+    CheckSite("debug/breakpoints.cpp", "tf->rsp = in->rsp;",
+              "tf->cs =", "tf->rflags = arch::SanitizeUserRflags(in->rflags | (tf->rflags & arch::kRflagsRf))");
     CheckSite("subsystems/linux/signal_deliver.cpp", "saved_rflags is fully attacker-controlled",
               "frame->rsp = stage.saved_rsp;", "frame->rflags = arch::SanitizeUserRflags(stage.saved_rflags)");
 }

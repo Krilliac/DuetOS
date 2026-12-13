@@ -16081,11 +16081,20 @@ need-resched flag, the per-CPU task counters and the ring-3 entry preamble.
   republishes both slots for the incoming task, so a migration after the pin
   drops leaves both CPUs correct.
 - **One RFLAGS allow-list for every user-supplied ring-3 frame**
-  (`arch/x86_64/user_rflags.h`: keep `0x0CD5`, force `0x0202`).
+  (`arch/x86_64/user_rflags.h`: keep `0x0CD5 | RF`, force `0x0202`).
   `SYS_THREAD_SET_CONTEXT` and the debugger register write now use the same
   helper as rt_sigreturn. Ruled out: the clear-list they had (IF on; IOPL, NT,
-  TF off). It let AC through, which turns SMAP off at CPL 0 until the next
-  RFLAGS reload, and it let VM, RF and ID through as well.
+  TF off), which let VM, AC and ID through. Dropping AC is policy (kernel
+  entry runs clac anyway). RF is kept, as Linux's FIX_EFLAGS keeps it: it
+  only skips an instruction breakpoint once, and the debugger's register
+  write also carries the stopped frame's RF so an execute breakpoint does not
+  re-fire on resume after an operator edit. Ruled out: clearing RF, which
+  made exactly that happen.
+- **`AddressSpaceActivate` runs entirely under one pin, and so does the
+  release-path "is this AS loaded here?" check that precedes it.** CR3,
+  `current_as` and the `active_cpu_mask` bit describe one CPU; split across a
+  migration they cleared a running CPU's bit and a later shootdown skipped
+  it. The local `invlpg`-if-current sites pin their check too.
 - **A refused AP is a degraded mode, not a debug panic.** When
   `AllocateApGdt` fails (OOM, or KPTI cannot map the CPU's entry area), every
   build now logs a WARN and fires `kSmpApRefused`, and the AP stays offline.

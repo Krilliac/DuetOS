@@ -195,7 +195,9 @@ stays correct afterwards only if it travels with the task: its identity, its
 own AddressSpace (every switch-in activates it), its kernel-stack top. Users:
 `sched::Current()` (a pinned value read; the context switch and `SchedInit`
 write the slot through `CurrentSlotIrqOff()` under `g_sched_lock`),
-`mm::AddressSpaceCurrent()`, `SetNeedResched` / `TakeNeedResched`, the per-CPU
+`mm::AddressSpaceCurrent()`, `mm::AddressSpaceActivate()` (CR3, `current_as`
+and the `active_cpu_mask` bit, plus `AddressSpaceRelease`'s preceding
+"loaded here?" check), `SetNeedResched` / `TakeNeedResched`, the per-CPU
 task counters (the reaper bumps them with IF=1), and
 `sched::SchedPublishCurrentKernelStackTop()`. That last one is the ring-3 entry
 preamble used by `Ring3UserEntry`, `LinuxCloneEntry` and `Ring3ThreadEntry`,
