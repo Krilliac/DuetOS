@@ -192,6 +192,15 @@ D2D1 `FillEllipse` / `DrawEllipse` / `DrawRectangle` / `DrawLine`
 (now joined by `FillTriangles` and `Set/GetTransform`), and DWrite
 `GetMetrics` (monospace approximation against the kernel font).
 
+The ring-3 D2D bridge (`SYS_D2D_CALL = 237`,
+`kernel/subsystems/graphics/d2d_syscall.{h,cpp}`) keeps every render
+target in one static kernel pool: 16 target slots and a pixel slab of
+four 256x256 targets. Each process may hold at most half of each
+(`kMaxD2dTargetsPerOwner = 8`, `kMaxD2dPixelsPerOwner` = two 256x256
+targets); `CreateTarget` past either returns `kD2dSyscallErrNoSpace`,
+and `D2dReapByOwner` refunds the share at process exit. Known limit:
+the pool is still global, so several processes together can fill it.
+
 ## Canonical ABI alignment
 
 D3D9 and D3D12 vtable slot numbers in v0.1 follow the canonical

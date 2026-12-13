@@ -24,6 +24,10 @@
  *   - Bounded static BSS pixel slab (`kD2dSyscallPixelSlabPixels = 4 * 256 * 256`)
  *     and readback staging buffer: zero kernel heap allocation, zero float/double,
  *     and every kernel stack frame kept well under 2 KiB.
+ *   - Per-owner quota: one PID holds at most half the target slots
+ *     (`kMaxD2dTargetsPerOwner`) and half the pixel slab
+ *     (`kMaxD2dPixelsPerOwner`), so a single process cannot starve every
+ *     other D2D client of the shared pool.
  *   - All user pointers are accessed exclusively via `mm::CopyFromUser` /
  *     `mm::CopyToUser` with explicit overflow-checked bounds validation.
  *   - `D2dReapByOwner(u64 pid)` reclaims all targets owned by an exiting
@@ -40,6 +44,10 @@ inline constexpr u32 kMaxD2dSyscallWidth = 256u;
 inline constexpr u32 kMaxD2dSyscallHeight = 256u;
 inline constexpr u32 kMaxD2dSyscallPixels = kMaxD2dSyscallWidth * kMaxD2dSyscallHeight;
 inline constexpr u32 kD2dSyscallPixelSlabPixels = 4u * kMaxD2dSyscallPixels;
+// Per-owner share of the global pool. Half of each leaves the other half for
+// every other process; CreateTarget returns kD2dSyscallErrNoSpace past either.
+inline constexpr u32 kMaxD2dTargetsPerOwner = kMaxD2dSyscallTargets / 2u;
+inline constexpr u32 kMaxD2dPixelsPerOwner = kD2dSyscallPixelSlabPixels / 2u;
 inline constexpr u32 kD2dMaxBatchCmds = kD2dMaxCmds - 2u; // reserves BeginDraw + EndDraw
 
 // Syscall return status codes (returned in rax as u64).

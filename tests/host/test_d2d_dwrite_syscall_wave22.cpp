@@ -85,10 +85,13 @@ void TestTargetLifecyclePoolAndGenerationAba()
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &bad), ErrCode(kD2dSyscallErrInvalidArg));
     D2dHostSetCurrentPid(100ULL);
 
-    // Fill all 16 slots with 32x32 targets.
+    // Fill all 16 slots with 32x32 targets, split across PIDs 100 (even i)
+    // and 101 (odd i): one owner may hold only kMaxD2dTargetsPerOwner.
+    static_assert(kMaxD2dTargetsPerOwner * 2u == kMaxD2dSyscallTargets, "two owners fill the pool");
     u64 handles[kMaxD2dSyscallTargets] = {};
     for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
     {
+        D2dHostSetCurrentPid((i % 2u == 0u) ? 100ULL : 101ULL);
         D2dCreateTargetReq req{};
         req.width = 32u;
         req.height = 32u;
@@ -100,11 +103,13 @@ void TestTargetLifecyclePoolAndGenerationAba()
     }
     EXPECT_EQ(D2dSyscallActiveTargetCount(), kMaxD2dSyscallTargets);
 
-    // 17th target must fail with ErrNoSpace.
+    // 17th target must fail with ErrNoSpace, even for a fresh owner.
+    D2dHostSetCurrentPid(102ULL);
     D2dCreateTargetReq overflow_req{};
     overflow_req.width = 8u;
     overflow_req.height = 8u;
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &overflow_req), ErrCode(kD2dSyscallErrNoSpace));
+    D2dHostSetCurrentPid(100ULL);
 
     // Destroy slot 0, recreate slot 0, verify ABA generation rejects old handle.
     const u64 old_h0 = handles[0];
@@ -131,11 +136,14 @@ void TestTargetLifecyclePoolAndGenerationAba()
 
     // Clean up and test full 256x256 slab capacity + middle-hole reuse.
     D2dReapByOwner(100ULL);
+    D2dReapByOwner(101ULL);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
 
+    // Two 256x256 targets per owner (each owner's full pixel share).
     u64 big_h[4] = {};
     for (u32 i = 0u; i < 4u; ++i)
     {
+        D2dHostSetCurrentPid((i % 2u == 0u) ? 100ULL : 101ULL);
         D2dCreateTargetReq big{};
         big.width = kMaxD2dSyscallWidth;
         big.height = kMaxD2dSyscallHeight;
@@ -143,13 +151,16 @@ void TestTargetLifecyclePoolAndGenerationAba()
         EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big), 0ULL);
         big_h[i] = big.out_handle;
     }
-    // Slab is now 100% full (4 * 256*256); even a 1x1 must fail with ErrNoSpace.
+    // Slab is now 100% full (4 * 256*256); even a 1x1 from a fresh owner
+    // must fail with ErrNoSpace.
+    D2dHostSetCurrentPid(102ULL);
     D2dCreateTargetReq tiny{};
     tiny.width = 1u;
     tiny.height = 1u;
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &tiny), ErrCode(kD2dSyscallErrNoSpace));
 
-    // Destroy slot 1 in the middle and verify a fresh 256x256 fits into its gap.
+    // Destroy slot 1 (PID 101) in the middle and verify a fresh 256x256 fits into its gap.
+    D2dHostSetCurrentPid(101ULL);
     D2dDestroyTargetReq d1{big_h[1], 0ULL};
     EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &d1), 0ULL);
     D2dCreateTargetReq big_reuse{};
@@ -160,6 +171,75 @@ void TestTargetLifecyclePoolAndGenerationAba()
     EXPECT_NE(big_reuse.out_handle, big_h[1]);
 
     D2dReapByOwner(100ULL);
+    D2dReapByOwner(101ULL);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+    D2dHostSetCurrentPid(100ULL);
+}
+
+// ===========================================================================
+// 1b. Per-Owner Quota: one PID cannot starve the shared pool (B-S24)
+// ===========================================================================
+void TestPerOwnerQuota()
+{
+    D2dHostResetAll();
+    constexpr u64 kPidA = 300ULL;
+    constexpr u64 kPidB = 301ULL;
+
+    // Slot quota: owner A gets exactly kMaxD2dTargetsPerOwner small targets.
+    D2dHostSetCurrentPid(kPidA);
+    for (u32 i = 0u; i < kMaxD2dTargetsPerOwner; ++i)
+    {
+        D2dCreateTargetReq req{};
+        req.width = 4u;
+        req.height = 4u;
+        EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &req), 0ULL);
+    }
+    D2dCreateTargetReq over{};
+    over.width = 4u;
+    over.height = 4u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &over), ErrCode(kD2dSyscallErrNoSpace));
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), kMaxD2dTargetsPerOwner);
+
+    // Owner B still succeeds while A is at its slot quota.
+    D2dHostSetCurrentPid(kPidB);
+    D2dCreateTargetReq b_req{};
+    b_req.width = 4u;
+    b_req.height = 4u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &b_req), 0ULL);
+
+    // Reaping A refunds its whole share.
+    D2dReapByOwner(kPidA);
+    D2dReapByOwner(kPidB);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+
+    // Pixel quota: A fills its kMaxD2dPixelsPerOwner share with 256x256
+    // targets, then even a 1x1 is refused for A but not for B.
+    static_assert(kMaxD2dPixelsPerOwner % kMaxD2dSyscallPixels == 0u, "pixel share is whole max-size targets");
+    D2dHostSetCurrentPid(kPidA);
+    for (u32 i = 0u; i < kMaxD2dPixelsPerOwner / kMaxD2dSyscallPixels; ++i)
+    {
+        D2dCreateTargetReq big{};
+        big.width = kMaxD2dSyscallWidth;
+        big.height = kMaxD2dSyscallHeight;
+        EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big), 0ULL);
+    }
+    D2dCreateTargetReq a_tiny{};
+    a_tiny.width = 1u;
+    a_tiny.height = 1u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &a_tiny), ErrCode(kD2dSyscallErrNoSpace));
+
+    D2dHostSetCurrentPid(kPidB);
+    D2dCreateTargetReq b_big{};
+    b_big.width = kMaxD2dSyscallWidth;
+    b_big.height = kMaxD2dSyscallHeight;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &b_big), 0ULL);
+
+    // Reaping A refunds its pixel share: a 1x1 fits again.
+    D2dReapByOwner(kPidB);
+    D2dHostSetCurrentPid(kPidA);
+    D2dReapByOwner(kPidA);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &a_tiny), 0ULL);
+    D2dReapByOwner(kPidA);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
 }
 
@@ -809,6 +889,7 @@ void TestBootSelfTestPass()
 int main()
 {
     TestTargetLifecyclePoolAndGenerationAba();
+    TestPerOwnerQuota();
     TestPidIsolationAndReap();
     TestBatchExecutionValidationAndReadback();
     TestUserCopyFaultSafety();
