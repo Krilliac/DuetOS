@@ -87,7 +87,10 @@ Sources:
 
 A table that fails its checksum fires the `kAcpiMcfgTruncated` probe (or
 the per-table equivalent) and is skipped — the kernel keeps booting on
-the tables that did checksum.
+the tables that did checksum. The FADT-referenced DSDT passes the same
+gate once it is mapped in full (`DsdtTableValid`: `DSDT` signature +
+checksum); a DSDT that fails it is ignored with a WARN, exactly like a
+corrupt SSDT, so the AML namespace is built only from verified bytes.
 
 ## Public Read APIs
 
@@ -121,6 +124,16 @@ The MADT (Multiple APIC Description Table) is the source of truth for:
 The scheduler reads `CpuCount()` to size its per-CPU array
 ([`kernel/cpu/percpu.cpp`](../../kernel/cpu/percpu.cpp)). The interrupt
 router reads `IoApicRecords()` to know which IOAPIC owns which GSI range.
+
+`ParseMadt` checks each entry twice before reading its body: the
+declared length must fit the table (a violation panics as a malformed
+table), and it must be at least the type's minimum length
+(`MadtEntryMinLength`: LAPIC 8, IOAPIC 12, ISO 10, LAPIC address
+override 12, x2APIC 16, x2APIC NMI 12). An entry that fits the table but
+is shorter than its type's body is skipped with a WARN instead of being
+cast, so a truncated IOAPIC entry can never read its neighbour's bytes as
+an address (host test `tests/host/test_acpi_power_h7.cpp` runs the real
+`ParseMadt` body under ASan).
 
 See [CPU Topology](CPU-Topology.md) for the consumer side.
 
@@ -195,6 +208,25 @@ C++ ergonomics. See [Rust Subsystems](../tooling/Rust-Subsystems.md).
   locks and are safe from any context including IRQ tails.
 - `AcpiReset()` / `AcpiShutdown()` are terminal — they take the system
   down, so no concurrency concerns.
+- **EC (`ec.cpp`).** Two task-context sleeping locks
+  (`sync::AdaptiveMutex`, no-ops before `SchedInit`):
+  `g_ec_transaction_lock` covers one whole RD_EC / WR_EC / CMD_QUERY
+  handshake, and the AML EmbeddedControl region handler holds it across a
+  multi-byte field access; `g_ec_router_lock` covers the global `_Qxx`
+  event router (queue, storm window, wake latch, handler table). Order:
+  router -> transaction. Neither is held across the `_Qxx` AML evaluation
+  (that AML reads EC fields itself), and router handlers must not call
+  back into the `AcpiEc*` router functions. Never from IRQ context or
+  with preemption disabled.
+- **SCI GPE re-arm (`acpi_sci.cpp`).** The SCI handler acks and masks
+  each fired GPE; `AcpiSciReenableGpes` re-arms it after env-monitor ran
+  the handler. GPE status latches even while masked, so an edge GPE
+  (`_Exx`, the EC GPE) keeps its status (a new edge fires the SCI again
+  instead of being dropped) and only a level GPE (`_Lxx`) is cleared
+  before unmasking (`AcpiSciGpeBlockReenable`, ACPI 6.5 §5.6.4).
+- **EC power routing.** env-monitor installs `AcpiPowerInstallEcRouting`
+  (default kernel callbacks) right after `AcpiSciInit`; the boot log shows
+  `[acpi/power] EC _Qxx power routing installed`.
 
 ## Capability Gates
 

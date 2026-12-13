@@ -15,7 +15,10 @@
 #include "core/panic.h"
 #include "log/klog.h"
 #if !defined(DUETOS_HOST_TEST)
+#include "sync/adaptive_mutex.h"
 #include "time/timekeeper.h"
+#else
+#include <mutex>
 #endif
 
 namespace duetos::acpi
@@ -54,6 +57,55 @@ constinit u8 g_ec_gpe_bit = 0;
 constinit bool g_has_ec_gpe = false;
 constinit char g_ec_dev_path[64] = {};
 constinit EcQueryEventRouter g_ec_event_router{};
+
+// Lock order: g_ec_router_lock -> g_ec_transaction_lock, never the
+// reverse. Neither is held across AML evaluation of a `_Qxx` method.
+//
+// g_ec_transaction_lock serializes the EC_SC/EC_DATA handshake. Each
+// RD_EC / WR_EC / CMD_QUERY is a multi-step exchange on one shared
+// register pair, so two tasks interleaving steps (env-monitor draining a
+// query while a battery or backlight method reads an EC field through the
+// AML region handler) would hand the EC a command in the middle of
+// another and read each other's data byte.
+//
+// g_ec_router_lock serializes the global `_Qxx` event router (queue, storm
+// window, wake latch, handler table). Registered handlers run under it,
+// so a handler must not call back into the AcpiEc* router functions.
+//
+// Both are task-context sleeping locks (AdaptiveMutex: a no-op before
+// SchedInit, when the BSP is the only runnable context). Never taken from
+// IRQ context or with preemption disabled.
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_ec_transaction_lock;
+std::mutex g_ec_router_lock;
+
+class EcLockGuard
+{
+  public:
+    explicit EcLockGuard(std::mutex& m) : m_lock(m) { m_lock.lock(); }
+    ~EcLockGuard() { m_lock.unlock(); }
+    EcLockGuard(const EcLockGuard&) = delete;
+    EcLockGuard& operator=(const EcLockGuard&) = delete;
+
+  private:
+    std::mutex& m_lock;
+};
+#else
+constinit sync::AdaptiveMutex g_ec_transaction_lock{};
+constinit sync::AdaptiveMutex g_ec_router_lock{};
+
+class EcLockGuard
+{
+  public:
+    explicit EcLockGuard(sync::AdaptiveMutex& m) : m_lock(m) { sync::AdaptiveMutexLock(m_lock); }
+    ~EcLockGuard() { sync::AdaptiveMutexUnlock(m_lock); }
+    EcLockGuard(const EcLockGuard&) = delete;
+    EcLockGuard& operator=(const EcLockGuard&) = delete;
+
+  private:
+    sync::AdaptiveMutex& m_lock;
+};
+#endif
 
 #if defined(DUETOS_HOST_TEST)
 using HostInbFn = u8 (*)(u16);
@@ -169,6 +221,8 @@ bool EcWait(u8 mask, u8 want)
     return true;
 }
 
+// EcReadByte / EcWriteByte / EcReadQueryByteImpl are one EC transaction
+// each. Caller holds g_ec_transaction_lock.
 bool EcReadByte(u8 addr, u8* out)
 {
     if (!g_present)
@@ -238,6 +292,9 @@ bool EcRegionHandler(void* /*ctx*/, bool write, u64 address, u32 width_bits, u64
     if (!g_present || value == nullptr || !EcAddressInRange(address, width_bits))
         return false;
     const u32 nbytes = (width_bits - 1u) / 8u + 1u;
+    // One hold for the whole field access so a multi-byte field is read
+    // or written without another task's transaction in between.
+    EcLockGuard guard(g_ec_transaction_lock);
     if (write)
     {
         for (u32 i = 0; i < nbytes; ++i)
@@ -384,6 +441,7 @@ void AcpiEcInit()
         AmlRegisterRegionHandler(AmlRegionSpace::EmbeddedControl, &EcRegionHandler, nullptr);
         // Drain any stale OBF byte so the first real transaction
         // starts from a known state. Bounded; ignore the result.
+        EcLockGuard guard(g_ec_transaction_lock);
         if ((EcStatus() & kEcObf) != 0)
             (void)EcInb(g_data_port);
         KLOG_INFO_2V("acpi/ec", "embedded controller present", "cmd", g_cmd_port, "data", g_data_port);
@@ -434,16 +492,19 @@ bool AcpiEcRead(u8 addr, u8* value)
 {
     if (value == nullptr)
         return false;
+    EcLockGuard guard(g_ec_transaction_lock);
     return EcReadByte(addr, value);
 }
 
 bool AcpiEcWrite(u8 addr, u8 value)
 {
+    EcLockGuard guard(g_ec_transaction_lock);
     return EcWriteByte(addr, value);
 }
 
 bool AcpiEcReadQueryByte(u8* query)
 {
+    EcLockGuard guard(g_ec_transaction_lock);
     return EcReadQueryByteImpl(query);
 }
 
@@ -452,8 +513,13 @@ bool AcpiEcDispatchPendingQuery()
     if (!g_present)
         return false;
     u8 q = 0;
-    if (!EcReadQueryByteImpl(&q))
-        return false;
+    {
+        // Released before the `_Qxx` evaluation below: that AML reads EC
+        // fields through EcRegionHandler, which takes this lock itself.
+        EcLockGuard guard(g_ec_transaction_lock);
+        if (!EcReadQueryByteImpl(&q))
+            return false;
+    }
     if (q == 0)
     {
         // Nothing pending — the CMD_QUERY drain is complete. Caller
@@ -526,6 +592,7 @@ bool AcpiEcDispatchPendingQuery()
         }
     }
 
+    EcLockGuard router_guard(g_ec_router_lock);
     const EcQueryEnqueueStatus enq = g_ec_event_router.Enqueue(q, EcNowNs(), aml_evaluated);
     if (enq == EcQueryEnqueueStatus::StormThrottled)
     {
@@ -545,51 +612,61 @@ EcQueryEventRouter& AcpiEcEventRouter()
 
 bool AcpiEcRegisterEventHandler(const char* name, EcQueryEventKind kind, bool match_all, EcQueryHandlerFn fn, void* ctx)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.RegisterHandler(name, kind, match_all, fn, ctx);
 }
 
 bool AcpiEcUnregisterEventHandler(const char* name)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.UnregisterHandler(name);
 }
 
 bool AcpiEcBindQueryCode(u8 query_code, EcQueryEventKind kind)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.BindQueryCode(query_code, kind);
 }
 
 void AcpiEcSetStormPolicy(const EcStormPolicy& policy)
 {
+    EcLockGuard guard(g_ec_router_lock);
     g_ec_event_router.SetStormPolicy(policy);
 }
 
 EcQueryEnqueueStatus AcpiEcInjectQueryEvent(u8 query_code, u64 timestamp_ns, bool aml_evaluated)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.Enqueue(query_code, timestamp_ns, aml_evaluated);
 }
 
 u32 AcpiEcDrainEventQueue(u32 max_events)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.Drain(max_events);
 }
 
 EcQueryRouterStats AcpiEcEventStats()
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.Stats();
 }
 
 bool AcpiEcConsumePendingWakeEvent(EcQueryEvent* out)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.ConsumePendingWakeEvent(out);
 }
 
 bool AcpiEcPeekLastWakeEvent(EcQueryEvent* out)
 {
+    EcLockGuard guard(g_ec_router_lock);
     return g_ec_event_router.PeekLastWakeEvent(out);
 }
 
 void AcpiEcClearPendingWakeEvent()
 {
+    EcLockGuard guard(g_ec_router_lock);
     g_ec_event_router.ClearPendingWakeEvent();
 }
 

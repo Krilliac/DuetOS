@@ -360,6 +360,13 @@ IommuVendor IommuDetectedVendor();
 /// policy mode is not `Off`, AND at least one vendor reports an IOMMU.
 bool IommuEnableEffective();
 
+/// True iff IommuEnableAtBoot ran its vendor enable path and it returned
+/// Ok: DMA translation is on. Unlike IommuEnableEffective (eligibility:
+/// build flag + policy + firmware tables), this stays false when the
+/// enable failed and boot continued without translation, so it is what
+/// any "IOMMU active" status display must read.
+bool IommuTranslationActive();
+
 /// True iff the kernel was built with DUETOS_IOMMU_REQUIRE=1 —
 /// when set, a failed IommuEnableAtBoot panics the kernel instead
 /// of silently leaving translation off.
@@ -475,6 +482,9 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id);
 #if defined(DUETOS_HOST_TEST)
 void IommuResetForHostTest();
 void IommuSetDetectedVendorForHostTest(IommuVendor vendor);
+/// Host builds have no vendor ProgramAndEnable; this sets the outcome
+/// IommuEnableAtBoot sees (true = Ok, false = IoError). Unset = Unsupported.
+void IommuSetEnableResultForHostTest(bool ok);
 void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready);
 u64 IommuHostBackendDestroyCountForTest();
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,

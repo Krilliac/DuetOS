@@ -6458,3 +6458,20 @@ target_sources(test_web_render_h8 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/web/
 if(NOT MSVC)
     target_compile_options(test_web_render_h8 PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+# w3a-h7: MADT short entries + DSDT gate (B17/B18) and SCI GPE edge-preserving re-arm (B15) on extracted acpi.cpp bodies; EC lock (B16) and S0ix wake attribution (U19) run in power_s0ix_uefi_s3_wave24; wiring contract (U18/U20/U22/U6).
+if(NOT MSVC)
+    add_host_test(acpi_power_h7)
+    target_compile_definitions(test_acpi_power_h7 PRIVATE DUETOS_HOST_TEST=1)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "constexpr u8 MadtEntryMinLength" h7_madt_min_length)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "void ParseMadt" h7_parse_madt)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "bool BytesEqual" h7_bytes_equal)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "bool ChecksumOk" h7_checksum_ok)
+    host_kernel_function(acpi_power_h7 acpi/acpi.cpp "bool DsdtTableValid" h7_dsdt_table_valid)
+    target_compile_options(test_acpi_power_h7 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_power_s0ix_uefi_s3_wave24 PRIVATE Threads::Threads)
+add_test(
+    NAME acpi_power_wiring_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-acpi-power-wiring-contract.py"
+)

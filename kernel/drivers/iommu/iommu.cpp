@@ -48,12 +48,21 @@ constinit VtdIntrRemapTable* g_vtd_ir_table = nullptr;
 constinit AmdViIntrRemapTable* g_amd_ir_tables[kMaxAttachedAmdIrTables]{};
 constinit bool g_ir_requested = false;
 constinit bool g_ir_active = false;
+// True only after IommuEnableAtBoot's vendor enable path returned Ok,
+// i.e. DMA translation is verified on. Eligibility (policy + build flag
+// + firmware tables) is IommuEnableEffective; this is the outcome. Read
+// and written under g_ir_lock.
+constinit bool g_translation_active = false;
 
 #if defined(DUETOS_HOST_TEST)
 std::mutex g_unity_lock;
 std::mutex g_domain_registry_lock;
 std::mutex g_host_backend_lock;
 std::mutex g_ir_lock;
+// Host stand-in for the vendor ProgramAndEnable outcome, so a test can
+// drive IommuEnableAtBoot through a failing or succeeding enable.
+bool g_host_enable_ok = false;
+bool g_host_enable_set = false;
 std::atomic<u64> g_host_backend_destroy_calls{0ULL};
 bool g_host_ir_wait_hw_ready = false;
 
@@ -314,6 +323,16 @@ void SerialWriteDec(u32 v)
     arch::SerialWrite(buf);
 }
 #endif
+
+void SetTranslationActive(bool active)
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    g_translation_active = active;
+}
 
 } // namespace
 
@@ -627,6 +646,7 @@ bool IommuRequireEffective()
 
     if (!enable_r.has_value())
         return enable_r;
+    SetTranslationActive(true);
 
     // Activate live Interrupt Remapping ONLY when explicitly opted-in via
     // `iommu=intremap` AND IOMMU translation succeeded above. Default boots
@@ -642,8 +662,30 @@ bool IommuRequireEffective()
 
     return {};
 #else
-    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+    if (IommuDetectedVendor() == IommuVendor::None)
+        return {};
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> guard(g_ir_lock);
+        if (!g_host_enable_set)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+        ok = g_host_enable_ok;
+    }
+    if (!ok)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
+    SetTranslationActive(true);
+    return {};
 #endif
+}
+
+bool IommuTranslationActive()
+{
+#if defined(DUETOS_HOST_TEST)
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+#else
+    sync::SpinLockGuard guard(g_ir_lock);
+#endif
+    return g_translation_active;
 }
 
 void IommuSetIntrRemapRequested(bool requested)
@@ -871,7 +913,17 @@ void IommuResetForHostTest()
         g_ir_requested = false;
         g_ir_active = false;
         g_host_ir_wait_hw_ready = false;
+        g_translation_active = false;
+        g_host_enable_ok = false;
+        g_host_enable_set = false;
     }
+}
+
+void IommuSetEnableResultForHostTest(bool ok)
+{
+    std::lock_guard<std::mutex> guard(g_ir_lock);
+    g_host_enable_ok = ok;
+    g_host_enable_set = true;
 }
 
 void IommuSetDetectedVendorForHostTest(IommuVendor vendor)

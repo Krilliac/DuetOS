@@ -128,6 +128,35 @@ constexpr bool AcpiSciAddGpeBit(GpeEnableMasks* masks, u8 gpe, u8 gpe0_half_byte
     return false;
 }
 
+/// Re-arm the bits of `reenable_mask` in one GPE register block
+/// (`half_bytes` status bytes at `base`, enable bytes right after).
+/// ACPI GPE status latches whether or not its enable bit is set, and the
+/// SCI handler has already write-1-cleared each fired bit before masking
+/// it. So:
+///   - an edge bit (`\_GPE._Exx`, EC) keeps its status: a status bit set
+///     now is a new edge that arrived while masked, and unmasking it lets
+///     the SCI fire again for it instead of dropping it;
+///   - a level bit (`\_GPE._Lxx`) is cleared before unmasking, because
+///     its status re-latched while the source was still asserted and the
+///     handler that just ran has deasserted it (ACPI 6.5 5.6.4).
+/// `Io` provides `u8 Inb(u16)` and `void Outb(u16, u8)`. At most 4 bytes
+/// (32 bits) of a block are covered, matching the u32 masks.
+template <typename Io> void AcpiSciGpeBlockReenable(Io& io, u16 base, u8 half_bytes, u32 reenable_mask, u32 level_mask)
+{
+    for (u8 i = 0; i < half_bytes && i < 4u; ++i)
+    {
+        const u8 mask = static_cast<u8>((reenable_mask >> (8u * i)) & 0xFFu);
+        if (mask == 0)
+            continue;
+        const u8 level = static_cast<u8>(mask & ((level_mask >> (8u * i)) & 0xFFu));
+        const u16 sp = static_cast<u16>(base + i);
+        const u16 ep = static_cast<u16>(base + half_bytes + i);
+        if (level != 0)
+            io.Outb(sp, level); // write-1-clear only the level bits
+        io.Outb(ep, static_cast<u8>(io.Inb(ep) | mask));
+    }
+}
+
 /// What the SCI handler observed since the last `AcpiSciTakePending`.
 struct SciPending
 {

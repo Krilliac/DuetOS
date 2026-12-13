@@ -16550,3 +16550,21 @@ Rejected:
 - Baking the sticky offset at layout time against scrollY 0 (the old behaviour): fixed headers scroll away, sticky boxes never stick.
 - A paint-only special case that skips the scroll offset for fixed items: hit-testing and link rects would disagree with what is drawn.
 - A hard-wired 600 px viewport: `position: fixed; bottom: 0` and bottom-sticky boxes landed at the wrong edge on any other window size.
+
+### ACPI DSDT that fails its checksum is ignored (2026-12-13, lane w3a-h7)
+The FADT-referenced DSDT passes the same signature + checksum gate as every SSDT (`DsdtTableValid` in kernel/acpi/acpi.cpp); one that fails is ignored with a WARN, so the AML namespace is built only from verified bytes. Ruled out: loading a bad-checksum DSDT with only a warning (ACPICA-lenient). Revisit only for a named board whose shipped DSDT checksum is wrong, via an explicit quirk, never by relaxing the gate.
+
+### MADT entry shorter than its type is skipped, not parsed (2026-12-13, lane w3a-h7)
+`ParseMadt` checks each entry against a per-type minimum length (`MadtEntryMinLength`) before casting its body; a short entry is skipped with a WARN, while an entry running past the table end still panics. Ruled out: casting on the 2-byte header alone, and panicking on a short entry that still fits the table.
+
+### GPE re-arm keeps edge status, clears level status (2026-12-13, lane w3a-h7)
+`AcpiSciReenableGpes` clears status before unmasking only for `_Lxx` (level) GPEs; edge GPEs (`_Exx`, the EC GPE) keep any status latched while masked, so that event fires the SCI again (`AcpiSciGpeBlockReenable`, ACPI 6.5 5.6.4). Ruled out: clearing every re-armed bit's status, which dropped an edge that arrived while masked.
+
+### S0ix deep-idle wake is attributed only to observed causes (2026-12-13, lane w3a-h7)
+`S0ixCompleteIdleWake` reports only observed, armed causes; an interrupt with no decoded cause (a scheduler tick) is a spurious wake. Ruled out: falling back to RTC or to the armed mask, which let a timer tick satisfy a lid-only request.
+
+### IOMMU status shows the enable outcome, not eligibility (2026-12-13, lane w3a-h7)
+UI and telemetry read `IommuTranslationActive()` (set only after the vendor enable returned Ok). `IommuEnableEffective()` remains the boot-time eligibility gate only.
+
+### EC transaction and `_Qxx` router locking (2026-12-13, lane w3a-h7)
+Two task-context AdaptiveMutexes in kernel/acpi/ec.cpp, router -> transaction order, neither held across `_Qxx` AML; router handlers must not re-enter the AcpiEc* router API. Ruled out: a spinlock or CriticalGuard, because an EC handshake busy-polls for up to 100 ms per phase.

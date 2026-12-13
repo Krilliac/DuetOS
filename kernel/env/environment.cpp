@@ -2,6 +2,7 @@
 
 #include "acpi/acpi.h"
 #include "acpi/acpi_notify.h"
+#include "acpi/acpi_power.h"
 #include "acpi/acpi_sci.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
@@ -238,6 +239,20 @@ void EmitBanner(const SystemEnvironment& e)
     // task) and the IOAPIC is up by the devices phase. It wakes
     // g_env_wq on a power-management interrupt.
     acpi::AcpiSciInit(&g_env_wq);
+
+    // Subscribe the ACPI power policy to EC `_Qxx` events before the
+    // first drain below, so lid / AC / battery / thermal / brightness
+    // queries reach their actions (with the default kernel callbacks)
+    // instead of only being classified and counted. Task context, as the
+    // router's handler table requires.
+    if (acpi::AcpiPowerInstallEcRouting(nullptr))
+    {
+        arch::SerialWrite("[acpi/power] EC _Qxx power routing installed\n");
+    }
+    else
+    {
+        KLOG_WARN("acpi/power", "EC _Qxx power routing install failed (router handler table full)");
+    }
 
     for (;;)
     {

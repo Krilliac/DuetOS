@@ -1068,8 +1068,47 @@ void TestMapRollbackAndLockFreePrealloc()
 
 } // namespace
 
+// H7 / U22: the UI's "IOMMU active" status must come from the enable
+// outcome, not eligibility. Boot continues after a failed
+// IommuEnableAtBoot (unless DUETOS_IOMMU_REQUIRE), so translation-active
+// must stay false then, and become true only after an Ok enable.
+void TestTranslationActiveTracksEnableOutcome()
+{
+    using namespace duetos::drivers::iommu;
+    IommuResetForHostTest();
+    EXPECT_FALSE(IommuTranslationActive());
+
+    IommuSetDetectedVendorForHostTest(IommuVendor::Intel);
+    IommuSetPolicyMode(IommuPolicyMode::Strict);
+    IommuSetEnableResultForHostTest(false);
+    auto failed = IommuEnableAtBoot();
+    EXPECT_FALSE(failed.has_value());
+    EXPECT_FALSE(IommuTranslationActive());
+
+    IommuSetEnableResultForHostTest(true);
+    auto ok = IommuEnableAtBoot();
+    EXPECT_TRUE(ok.has_value());
+    EXPECT_TRUE(IommuTranslationActive());
+
+    // Policy off: Ok no-op, translation never reported active.
+    IommuResetForHostTest();
+    IommuSetDetectedVendorForHostTest(IommuVendor::Intel);
+    IommuSetEnableResultForHostTest(true);
+    IommuSetPolicyMode(IommuPolicyMode::Off);
+    EXPECT_TRUE(IommuEnableAtBoot().has_value());
+    EXPECT_FALSE(IommuTranslationActive());
+
+    // No IOMMU present: Ok no-op, not active.
+    IommuResetForHostTest();
+    IommuSetEnableResultForHostTest(true);
+    EXPECT_TRUE(IommuEnableAtBoot().has_value());
+    EXPECT_FALSE(IommuTranslationActive());
+    IommuResetForHostTest();
+}
+
 int main()
 {
+    TestTranslationActiveTracksEnableOutcome();
     TestPolicyModesAndUnityRegistry();
     TestRmrrBuilderAndHighUnityMapping();
     TestPerDeviceIsolationDomains();

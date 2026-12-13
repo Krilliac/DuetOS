@@ -81,6 +81,14 @@ device DMA at boot. Operators opt in per build:
 The boot site, not the driver, is responsible for consulting these gates;
 `VtdProgramAndEnable()` does **not** check the build flag itself.
 
+`IommuEnableEffective()` is **eligibility**, not outcome: without
+`DUETOS_IOMMU_REQUIRE`, boot continues after a failed `IommuEnableAtBoot`.
+`IommuTranslationActive()` is the outcome: true only after the vendor
+enable path returned Ok. Every "IOMMU active" status (control center
+toggle, top-strip VT-d badge, control-center telemetry) reads
+`IommuTranslationActive()`; `tools/test/test-acpi-power-wiring-contract.py`
+rejects `IommuEnableEffective()` in `boot_tasks.cpp`.
+
 ## Key APIs and Types
 
 ### Vendor-neutral dispatcher — `kernel/drivers/iommu/iommu.h`

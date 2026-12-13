@@ -473,6 +473,29 @@ opt out with `PowerSuspendVeto(name, reason)`. Today:
 | block storage (NVMe / AHCI) | participants — `NvmeSuspendPrepare`/`Resume` (with BAR0 restore if PCI reset cleared it) and `AhciSuspendPrepare`/`Resume`, zero-`MapMmio` re-init with busy-I/O refusal rollback |
 | NIC | participant — `NetSuspendPrepare`/`Resume` zero-`MapMmio` ring/controller re-init |
 
+### UI Sleep: S3 or S0ix
+
+Every UI Sleep entry (quick launcher, control center, Start menu) calls
+`SleepFromUi()` in `kernel/core/boot_tasks.cpp`, which runs
+`PowerSuspendSystem()`: S3 when the platform has `\_S3` and a FACS waking
+vector, S0ix Modern Standby when the FADT advertises
+`LOW_POWER_S0_IDLE_CAPABLE` and S3 is not available. With neither, the
+dispatcher still runs the S3 gate, so the notification shows the precise
+refusal (`device-refused`, `no-acpi-s3-package`, `no-waking-vector`),
+never a blanket one. A refusal is never turned into a fallback to the
+other mode.
+
+S0ix wake attribution: the kernel deep-idle hook reports only causes it
+observed and that were armed (`S0ixCompleteIdleWake`). Today the only
+decodable cause is an EC `_Qxx` event (lid, hotkey, AC, battery,
+thermal); a scheduler tick or any other interrupt is a spurious wake, so a
+lid-only request is no longer satisfied by the next timer tick. GAP: no
+PM1 fixed-event attribution (PWRBTN is consumed as a shutdown request; no
+RTC alarm is programmed) and the LAPIC tick still ends every idle period,
+so a cycle with no EC wake ends `spurious-wake-exhausted` after
+`max_spurious_wakes` ticks. Revisit with a tickless S0ix idle and an RTC
+alarm driver.
+
 ### Proving it
 
 `tools/test/s3-cycle-smoke.sh` defaults to `S3_CMDLINE=s3test=smp` (post-SMP,

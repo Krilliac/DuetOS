@@ -158,7 +158,7 @@ void SyncControlCenterTelemetryOutsideLock(bool* out_guard_on, bool* out_wg_on, 
     *out_guard_on = (duetos::security::GuardMode() != duetos::security::Mode::Off);
     const auto wg_st = duetos::net::wireguard::StatsRead();
     *out_wg_on = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
-    *out_vtd_on = duetos::drivers::iommu::IommuEnableEffective();
+    *out_vtd_on = duetos::drivers::iommu::IommuTranslationActive();
 }
 
 void ApplyControlCenterStatusLocked(bool guard_on, bool wg_on, bool vtd_on)
@@ -174,6 +174,20 @@ void NotifyShowKindSafe(const char* text, duetos::drivers::video::NotifyKind kin
     duetos::drivers::video::CompositorLock();
     duetos::drivers::video::NotifyShowKind(text, kind);
     duetos::drivers::video::CompositorUnlock();
+}
+
+// Every UI "Sleep" entry point (quick launcher, control center, Start
+// menu). PowerSuspendSystem picks S3 or S0ix from the platform's ACPI
+// tables, so an S0ix-only laptop sleeps instead of being refused. Task
+// context, compositor lock NOT held (the suspend path quiesces drivers
+// and may block). Shows the outcome as a notification.
+void SleepFromUi()
+{
+    const auto res = duetos::power::PowerSuspendSystem();
+    const char* outcome = res.used_s0ix ? duetos::power::S0ixOutcomeName(res.s0ix_outcome)
+                                        : duetos::power::SuspendOutcomeName(res.s3_outcome);
+    NotifyShowKindSafe(outcome, res.succeeded ? duetos::drivers::video::NotifyKind::Success
+                                              : duetos::drivers::video::NotifyKind::Warning);
 }
 
 } // namespace
@@ -281,7 +295,7 @@ void UiTickerTask(void*)
         strip_tel.cpu_pct = cpu_pct;
         strip_tel.ram_total_mb = static_cast<duetos::u32>((tot_frames * 4ULL) >> 10);
         strip_tel.ram_used_mb = static_cast<duetos::u32>((used_frames * 4ULL) >> 10);
-        strip_tel.vtd_active = duetos::drivers::iommu::IommuEnableEffective();
+        strip_tel.vtd_active = duetos::drivers::iommu::IommuTranslationActive();
         strip_tel.wg0_up = (wg_st.transport_tx + wg_st.transport_rx + wg_st.handshakes_init_tx) > 0ULL;
         strip_tel.guard_enforcing = (duetos::security::GuardMode() == duetos::security::Mode::Enforce);
 
@@ -1021,9 +1035,7 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
         CloseOverlaysForQuickLauncher();
         compose_desktop_locked();
         CompositorUnlock();
-        const auto out = duetos::power::PowerSuspendToRam();
-        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
-                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SleepFromUi();
         SerialWrite("[ui] s3 trigger complete\n");
         break;
     }
@@ -1088,7 +1100,7 @@ void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterActio
     }
     case ControlCenterActionKind::ToggleVtd:
     {
-        recompose(duetos::drivers::iommu::IommuEnableEffective() ? "VT-d IOMMU: active" : "VT-d IOMMU: inactive");
+        recompose(duetos::drivers::iommu::IommuTranslationActive() ? "VT-d IOMMU: active" : "VT-d IOMMU: inactive");
         SerialWrite("[ui] cc vtd\n");
         break;
     }
@@ -1145,9 +1157,7 @@ void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterActio
         DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
         CursorShow();
         CompositorUnlock();
-        const auto out = duetos::power::PowerSuspendToRam();
-        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
-                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SleepFromUi();
         SerialWrite("[ui] cc s3 complete\n");
         break;
     }
@@ -1244,9 +1254,7 @@ void ExecuteAeroStartAction(const duetos::drivers::video::AeroStartAction& act)
         break;
     case AeroStartActionKind::SleepS3:
     {
-        const auto out = duetos::power::PowerSuspendToRam();
-        NotifyShowKindSafe(duetos::power::SuspendOutcomeName(out),
-                           (out == duetos::power::SuspendOutcome::Cycled) ? NotifyKind::Success : NotifyKind::Warning);
+        SleepFromUi();
         break;
     }
     case AeroStartActionKind::Shutdown:

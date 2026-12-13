@@ -40,8 +40,11 @@
 #include "power/suspend.h"
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 using namespace duetos_host_test;
 using duetos::i32;
@@ -824,6 +827,221 @@ void TestEcQueryEventRouterAndPowerRouting()
     AcpiPowerSelfTest();
 }
 
+// ---------------------------------------------------------------------------
+// H7 / B16: EC transactions from two tasks must not interleave.
+//
+// StrictEc models the EC_SC / EC_DATA handshake as a state machine and
+// counts every protocol violation: a command written while another
+// transaction is mid-flight, a data byte written in the wrong phase, or a
+// data read with no byte ready. Status reads yield the host thread, which
+// widens the window between the steps of one transaction.
+// ---------------------------------------------------------------------------
+
+constexpr u16 kStrictEcCmd = 0x366u;
+constexpr u16 kStrictEcData = 0x362u;
+
+struct StrictEc
+{
+    enum class Phase : u8
+    {
+        Idle,
+        ReadCmd,
+        ReadReady,
+        WriteCmd,
+        WriteAddr,
+    };
+    std::mutex lock;
+    Phase phase = Phase::Idle;
+    bool obf = false;
+    u8 latch = 0u;
+    u8 write_addr = 0u;
+    u8 mem[256]{};
+    u32 violations = 0u;
+};
+
+StrictEc g_strict_ec;
+std::atomic<u64> g_strict_now_ns{0ULL};
+
+u8 StrictEcInb(u16 port)
+{
+    if (port == kStrictEcCmd)
+    {
+        u8 status = 0u;
+        {
+            std::lock_guard<std::mutex> g(g_strict_ec.lock);
+            status = g_strict_ec.obf ? 0x01u : 0x00u; // IBF always drained
+        }
+        std::this_thread::yield();
+        return status;
+    }
+    if (port == kStrictEcData)
+    {
+        std::lock_guard<std::mutex> g(g_strict_ec.lock);
+        if (!g_strict_ec.obf || g_strict_ec.phase != StrictEc::Phase::ReadReady)
+            ++g_strict_ec.violations;
+        g_strict_ec.obf = false;
+        g_strict_ec.phase = StrictEc::Phase::Idle;
+        return g_strict_ec.latch;
+    }
+    return 0u; // port 0x80 delay reads
+}
+
+void StrictEcOutb(u16 port, u8 val)
+{
+    std::lock_guard<std::mutex> g(g_strict_ec.lock);
+    if (port == kStrictEcCmd)
+    {
+        if (g_strict_ec.phase != StrictEc::Phase::Idle || g_strict_ec.obf)
+            ++g_strict_ec.violations;
+        if (val == 0x80u)
+            g_strict_ec.phase = StrictEc::Phase::ReadCmd;
+        else if (val == 0x81u)
+            g_strict_ec.phase = StrictEc::Phase::WriteCmd;
+        else
+            ++g_strict_ec.violations;
+        return;
+    }
+    if (port != kStrictEcData)
+        return;
+    switch (g_strict_ec.phase)
+    {
+    case StrictEc::Phase::ReadCmd:
+        g_strict_ec.latch = g_strict_ec.mem[val];
+        g_strict_ec.obf = true;
+        g_strict_ec.phase = StrictEc::Phase::ReadReady;
+        break;
+    case StrictEc::Phase::WriteCmd:
+        g_strict_ec.write_addr = val;
+        g_strict_ec.phase = StrictEc::Phase::WriteAddr;
+        break;
+    case StrictEc::Phase::WriteAddr:
+        g_strict_ec.mem[g_strict_ec.write_addr] = val;
+        g_strict_ec.phase = StrictEc::Phase::Idle;
+        break;
+    default:
+        ++g_strict_ec.violations;
+        break;
+    }
+}
+
+u64 StrictNowNs()
+{
+    // 0.1 ms per poll: a stalled handshake times out after ~1000 polls.
+    return g_strict_now_ns.fetch_add(100000ULL) + 100000ULL;
+}
+
+void TestEcTransactionsSerialized()
+{
+    using namespace duetos::acpi;
+    g_plat.Reset();
+    g_plat.has_ecdt = true;
+    g_plat.ecdt.control_space_id = 1u;
+    g_plat.ecdt.data_space_id = 1u;
+    g_plat.ecdt.control_address = kStrictEcCmd;
+    g_plat.ecdt.data_address = kStrictEcData;
+    std::memcpy(g_plat.ecdt.ec_id, "\\_SB.EC0", 9u);
+    {
+        std::lock_guard<std::mutex> g(g_strict_ec.lock);
+        g_strict_ec.phase = StrictEc::Phase::Idle;
+        g_strict_ec.obf = false;
+        g_strict_ec.violations = 0u;
+        g_strict_ec.mem[0x10] = 0xA1u;
+        g_strict_ec.mem[0x20] = 0x00u;
+    }
+    AcpiEcSetHostHooksForHostTest(&StrictEcInb, &StrictEcOutb, &StrictNowNs);
+    AcpiEcInit();
+    EXPECT_TRUE(AcpiEcPresent());
+
+    constexpr u32 kIters = 2000u;
+    std::atomic<u32> failures{0u};
+    std::thread reader(
+        [&]()
+        {
+            for (u32 i = 0; i < kIters; ++i)
+            {
+                u8 v = 0u;
+                if (!AcpiEcRead(0x10u, &v) || v != 0xA1u)
+                    failures.fetch_add(1u);
+            }
+        });
+    std::thread writer(
+        [&]()
+        {
+            for (u32 i = 0; i < kIters; ++i)
+            {
+                const u8 want = static_cast<u8>(i & 0x7Fu);
+                u8 back = 0xFFu;
+                if (!AcpiEcWrite(0x20u, want) || !AcpiEcRead(0x20u, &back) || back != want)
+                    failures.fetch_add(1u);
+            }
+        });
+    reader.join();
+    writer.join();
+
+    u32 violations = 0u;
+    {
+        std::lock_guard<std::mutex> g(g_strict_ec.lock);
+        violations = g_strict_ec.violations;
+    }
+    EXPECT_EQ(violations, 0u);
+    EXPECT_EQ(failures.load(), 0u);
+    g_plat.Reset();
+}
+
+// ---------------------------------------------------------------------------
+// H7 / U19: the kernel deep-idle hook's wake attribution
+// (S0ixCompleteIdleWake) must report only observed, armed causes. A plain
+// interrupt (scheduler tick) with no decoded cause is spurious even when
+// RTC is armed; RunCycle then re-enters idle and, with no real cause,
+// ends SpuriousWakeExhausted instead of Resumed.
+// ---------------------------------------------------------------------------
+
+struct NoCauseIdleCtx
+{
+    u32 calls = 0u;
+};
+
+duetos::power::S0ixIdleWakeResult NoCauseIdleHook(const duetos::power::MwaitPlan& plan, u32 armed, u32, void* ctx)
+{
+    ++static_cast<NoCauseIdleCtx*>(ctx)->calls;
+    // What KernelDeepIdleHook reports after a tick: no EC cause drained.
+    return duetos::power::S0ixCompleteIdleWake(plan, armed, 1000ULL, duetos::power::kS0ixWakeNone, 0u);
+}
+
+bool AcceptDsm(const duetos::power::Lps0DsmCall& call, void*)
+{
+    return call.valid;
+}
+
+void TestDeepIdleWakeAttribution()
+{
+    using namespace duetos::power;
+    const MwaitPlan plan = PlanDeepestMwaitHint(0x3u, 0x11142120u, true);
+    const u32 lid_rtc = kS0ixWakeLid | kS0ixWakeRtc;
+
+    EXPECT_EQ(S0ixCompleteIdleWake(plan, lid_rtc, 1000ULL, kS0ixWakeNone, 0u).wake_sources, kS0ixWakeNone);
+    EXPECT_EQ(S0ixCompleteIdleWake(plan, kS0ixWakeLid, 1000ULL, kS0ixWakeNone, 0u).wake_sources, kS0ixWakeNone);
+    EXPECT_EQ(S0ixCompleteIdleWake(plan, lid_rtc, 1000ULL, kS0ixWakeLid, 0x40u).wake_sources, kS0ixWakeLid);
+    // An observed but unarmed cause is not a qualifying wake.
+    EXPECT_EQ(S0ixCompleteIdleWake(plan, kS0ixWakeRtc, 1000ULL, kS0ixWakeLid, 0x40u).wake_sources, kS0ixWakeNone);
+    const S0ixIdleWakeResult r = S0ixCompleteIdleWake(plan, lid_rtc, 2500ULL, kS0ixWakeLid, 0x40u);
+    EXPECT_EQ(r.elapsed_ns, 2500ULL);
+    EXPECT_EQ(r.pc10_delta_ns, 2500ULL);
+    EXPECT_EQ(static_cast<u32>(r.ec_query_code), 0x40u);
+
+    S0ixStateMachine sm{};
+    S0ixConfig cfg{};
+    cfg.max_spurious_wakes = 3u;
+    sm.Configure(cfg);
+    NoCauseIdleCtx ctx{};
+    const S0ixPlatformHooks hooks{&AcceptDsm, &NoCauseIdleHook, &ctx};
+    const S0ixOutcome out = sm.RunCycle(true, lid_rtc, hooks);
+    EXPECT_EQ(static_cast<int>(out), static_cast<int>(S0ixOutcome::SpuriousWakeExhausted));
+    EXPECT_EQ(ctx.calls, 4u);
+    EXPECT_EQ(sm.Stats().total_cycles_resumed, 0ULL);
+    EXPECT_EQ(sm.Stats().total_spurious_wakes, 4ULL);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -979,5 +1197,7 @@ int main()
     TestS0ixCodecMwaitAndStateMachine();
     TestSuspendS0ixWiring();
     TestEcQueryEventRouterAndPowerRouting();
+    TestEcTransactionsSerialized();
+    TestDeepIdleWakeAttribution();
     return finish_main("power_s0ix_uefi_s3_wave24");
 }
