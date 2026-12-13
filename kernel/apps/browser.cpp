@@ -1793,17 +1793,31 @@ bool ResolveHost(const char* host, net::Ipv4Address* out)
     net::Ipv4InterfaceConfig config{};
     if (!net::ActiveIpv4ConfigRead(&iface_index, &config, net::Ipv4ConfigRequirement::Dns))
         return false;
-    if (!net::NetDnsQueryA(iface_index, config.dns, host))
+    // Receipt-bearing query (D-S7): the receipt-less pair read whichever DNS
+    // query was latest, so a concurrent resolver (a ring-3 kSockOpResolveA,
+    // the shell, TLS revocation) could hand this fetch its answer. A
+    // superseded receipt never completes; re-issue it, at most
+    // kMaxDnsAttempts times, inside the same 5-second budget.
+    constexpr u32 kMaxDnsAttempts = 3;
+    constexpr u32 kDnsBudgetTicks = 500;
+    net::DnsQueryReceipt receipt = net::kInvalidDnsQueryReceipt;
+    if (!net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
         return false;
-    // Poll 5 seconds.
-    for (u32 i = 0; i < 500; ++i)
+    u32 attempts = 1;
+    for (u32 i = 0; i < kDnsBudgetTicks; ++i)
     {
         sched::SchedSleepTicks(1);
-        const auto r = net::NetDnsResultRead();
+        const net::DnsResult r = net::NetDnsResultRead(receipt);
         if (r.resolved)
         {
             *out = r.ip;
             return true;
+        }
+        if (r.superseded)
+        {
+            if (attempts >= kMaxDnsAttempts || !net::NetDnsQueryA(iface_index, config.dns, host, &receipt))
+                return false;
+            ++attempts;
         }
     }
     return false;

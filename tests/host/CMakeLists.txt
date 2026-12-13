@@ -6913,3 +6913,8 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function(bp_owner_release_w3s_a9 debug/breakpoints.cpp "void DropHwEntry" w3sa9_bp_drop_hw_entry)
     host_kernel_function(bp_owner_release_w3s_a9 debug/breakpoints.cpp "u32 BpRemoveAllForOwner" w3sa9_bp_remove_all_for_owner)
 endif()
+# w3s-d3: D-S6 full Mozilla Public Suffix List (generated kernel/net/psl_data.inc) behind cookie Domain= and schemeful same-site; real kernel/net/cookies.cpp.
+add_host_test(net_cookies_psl_w3sd3)
+target_compile_definitions(test_net_cookies_psl_w3sd3 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(test_net_cookies_psl_w3sd3 BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim")
+target_sources(test_net_cookies_psl_w3sd3 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp")
