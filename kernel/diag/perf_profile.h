@@ -32,8 +32,10 @@
  *
  * THE RING
  *   Records are 16-byte (rip + tick). 4096 entries × 16 B =
- *   64 KiB BSS. Append is lockless atomic-RMW on the head
- *   index, same shape as `event_trace`.
+ *   64 KiB BSS, plus a u64 sequence word per slot (32 KiB).
+ *   Append is lockless atomic-RMW on the head index plus a
+ *   per-slot sequence lock (odd while written, even = ticket
+ *   published), same protocol as `event_trace`.
  */
 
 namespace duetos::diag
@@ -50,7 +52,9 @@ struct PerfSample
 /// Append one sample. Lockless atomic-RMW; safe from NMI / IRQ
 /// / task context. Wraps on overflow (oldest sample evicted).
 /// Designed to be cheap enough to call from inside the PMU NMI
-/// handler — single fetch_add + 2 stores.
+/// handler — one fetch_add, one slot-claim CAS, 2 stores and the
+/// publishing seq store. Never waits: a slot another CPU is still
+/// writing a lap away drops this sample (it still counts in the total).
 void PerfRecord(u64 rip);
 
 /// Total samples ever captured.
@@ -60,10 +64,11 @@ u64 PerfTotalSamples();
 /// at `kPerfRingCapacity`).
 u32 PerfLiveCount();
 
-/// Walk the ring oldest-first. Same snapshot-and-walk shape as
-/// `EventTraceSnapshot`: returns the count actually copied;
-/// races with concurrent `PerfRecord` may produce slightly
-/// out-of-order samples.
+/// Walk the newest samples oldest-first. Same snapshot-and-walk shape
+/// as `EventTraceSnapshot`: returns the count actually copied. Each
+/// slot is read under its sequence lock, so a sample is copied whole
+/// or skipped (still being written, overwritten by a newer lap, or
+/// rewritten mid-copy); never a rip paired with another sample's tick.
 u32 PerfSnapshot(PerfSample* out, u32 out_capacity);
 
 /// Incremental reader for a consumer that polls (the heartbeat's
@@ -73,10 +78,10 @@ u32 PerfSnapshot(PerfSample* out, u32 out_capacity);
 /// handed to one cursor at most once. When more are pending than
 /// `out_capacity` (or than the ring still holds) only the newest are
 /// copied. `*cursor` starts at 0; a cursor ahead of the total (after
-/// `PerfReset`) restarts from 0. A slot never written (rip 0) is
-/// skipped; a slot a racing `PerfRecord` is rewriting may come back
-/// with the previous lap's rip or a mixed tick — tolerable for a
-/// statistical profiler. Task context; lock-free, no allocation.
+/// `PerfReset`) restarts from 0. A sample is copied only if its slot
+/// still holds that sample, fully published, for the whole copy (the
+/// per-slot sequence lock); slots still being written or already
+/// overwritten are skipped. Task context; lock-free, no allocation.
 u32 PerfSnapshotSince(u64* cursor, PerfSample* out, u32 out_capacity);
 
 /// Reset the ring + total counter back to fresh-boot state.

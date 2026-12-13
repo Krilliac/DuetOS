@@ -40,7 +40,7 @@ The contract every module follows:
 | `gdb_server` | [`gdb_server.h`](../../kernel/diag/gdb_server.h) | GDB remote serial protocol server (g, m, M, s, c, ?, X, Z/z, vCont, qRcmd). | `GdbServerSelfTest()` |
 | `gdb_monitor` | [`gdb_monitor.h`](../../kernel/diag/gdb_monitor.h) | DuetOS-aware `monitor` (`qRcmd`) surface: `duet ps/caps/threads/handles/vm/mods/win/win32/reg/probe/kdbg/watch/trip/dump`. Read-only introspection + kernel-owned debug-facility control; reached via `monitor duet …` from stock gdb or `tools/debug/duetos-gdb-monitor.py`. | `GdbMonitorSelfTest()` → `[gdb-monitor-selftest] PASS` |
 | `recovery` | [`recovery.h`](../../kernel/diag/recovery.h) | Runtime recovery taxonomy (classes A–F) + `RetryWithBackoff<Fn>` template. | none |
-| `minidump` | [`minidump.h`](../../kernel/diag/minidump.h) | Emits Windows-format `.dmp` over debugcon port 0xE9. Persists to NVMe + FAT32. | `MinidumpSelfTest()`, `DiskPersistSelfTest()` |
+| `minidump` | [`minidump.h`](../../kernel/diag/minidump.h) | Emits Windows-format `.dmp` over debugcon port 0xE9 and persists it to the DuetOS crash-dump partition (NVMe/AHCI). One dump at a time through a lock-free emit claim (a ring-3 crash on a second CPU mid-dump is skipped); each build owns its write cursor; the module list comes from the try-lock DLL-ledger snapshot. | `MinidumpSelfTest()`, `DiskPersistSelfTest()` |
 | `leak_detector` | [`leak_detector.h`](../../kernel/diag/leak_detector.h) | Aggregates per-subsystem resource counters; fires `kLeakAttributable` on process exit if any pinned. | none (read-only of existing counters) |
 | `soft_lockup` | [`soft_lockup.h`](../../kernel/diag/soft_lockup.h) | Single-task CPU hog detector (100 ticks ≈ 1 s default). | `SoftLockupSelfTest()` |
 | `stress_driver` | [`stress_driver.h`](../../kernel/diag/stress_driver.h) | Boot-time stress harness driven by `stress=` cmdline. | none |
@@ -50,8 +50,8 @@ The contract every module follows:
 | `fix_journal_persist` | [`fix_journal_persist.h`](../../kernel/diag/fix_journal_persist.h) | Tier-2/3 persistence to FAT32 `/KERNEL.FIX` and NVMe reserved LBAs. | `FixJournalPersistSelfTest()` |
 | `kpath` | [`kpath.h`](../../kernel/diag/kpath.h) | Code path execution ledger. Linker-section sites + auto-enrolled syscall / vector / initcall / probe / fix-journal views. `KPATH(category, name)` macro. Emits `[kpath] visited=N/M ...` sentinel at smoke completion and on panic. See [Code Path Ledger](Code-Path-Ledger.md). | `KPathSelfTest()` |
 | `kpath_persist` | [`kpath_persist.h`](../../kernel/diag/kpath_persist.h) | Tier-2 persistence to FAT32 `KERNEL.KPATH.TSV`. Consumed by `tools/test/kpath-coverage.sh` for cross-boot coverage diff. | none (verified via `KPathSelfTest`) |
-| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (4096 × 16 B), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince`) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
-| `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B). 8 canonical event kinds. | `EventTraceSelfTest()` |
+| `perf_profile` | [`perf_profile.h`](../../kernel/diag/perf_profile.h) | PMU sample ring (4096 × 16 B, per-slot ticket sequence lock), fed by the NMI watchdog's counter-0 overflow (`PerfRecord`). Each heartbeat forwards the samples taken since the last beat (`PerfSnapshotSince`) into the callstack profiler's default session, which drives the per-beat `[kheartbeat] perf` line (silent without perfmon, e.g. QEMU TCG). | `PerfProfileSelfTest()` |
+| `event_trace` | [`event_trace.h`](../../kernel/diag/event_trace.h) | Lock-free per-CPU event ring (4096 × 32 B, per-slot ticket sequence lock: a snapshot never returns a stale-lap or torn record). 8 canonical event kinds. | `EventTraceSelfTest()` |
 | `heartbeat` | [`heartbeat.h`](../../kernel/diag/heartbeat.h) | Stats thread (`kheartbeat`). Calls `RcuTick`, `RuntimeCheckerTick`, fix-journal flush. | none |
 | `hexdump` | [`hexdump.h`](../../kernel/diag/hexdump.h) | Memory/instruction dump helpers; `DumpHexRegionSafe` survives page-faults via extable. | `HexdumpSelfTest()` |
 | `log_names` | [`log_names.h`](../../kernel/diag/log_names.h) | Symbolic resolvers (`SyscallName`, `PciVendorName`, `IdtVectorName`, `LinuxSignalName`, `NtStatusName`, …). | none (pure tables) |
@@ -197,7 +197,12 @@ its self-test belongs in the appropriate block.
 ## Threading and Locking
 
 - **Diag ring writers** (kdbg, event_trace, cleanroom_trace,
-  fix_journal) use lock-free or per-CPU rings. IRQ-safe. Records parked
+  fix_journal) use lock-free or per-CPU rings. IRQ-safe. The event_trace
+  and perf_profile rings guard each slot with a ticket sequence word (odd
+  while written, 2*ticket+2 published): a writer claims the slot by CAS
+  only from an older published ticket and otherwise drops its record
+  (never waits; NMI-safe); a reader copies a slot only if the sequence
+  names the expected ticket before and after the copy. Records parked
   from trap / NMI context for a later task-context drain (fix_journal,
   fault_react, fma/ereport slots) go through `diag/trap_mailbox.h`: a
   per-slot sequence lock where a post never waits (a colliding post is

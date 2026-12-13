@@ -59,6 +59,7 @@ namespace
 {
 PerfSample g_ring[kPerfRingCapacity] = {};
 u64 g_total = 0;
+u64 g_seq[kPerfRingCapacity] = {};
 } // namespace
 
 #include "w3eg3_perf_record.inc"
@@ -128,6 +129,7 @@ void TestSinceCursorEdges()
     for (duetos::u32 i = 0; i < duetos::diag::kPerfRingCapacity; ++i)
     {
         duetos::diag::g_ring[i] = duetos::diag::PerfSample{};
+        duetos::diag::g_seq[i] = 0;
     }
     duetos::diag::g_total = 0;
     duetos::diag::PerfRecord(0x1111u);

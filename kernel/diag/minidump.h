@@ -27,9 +27,15 @@
  * kernel runs `-mno-sse` and never touches XMM. Setting the
  * FLOATING_POINT bit in ContextFlags would lie to the debugger.
  *
- * Buffer is statically allocated (kMinidumpBufBytes); only one
- * CPU can panic at a time (peers are NMI-halted before the dump
- * starts) so the single global buffer is safe.
+ * Buffer is statically allocated (kMinidumpBufBytes) and owned by
+ * one dump at a time through a lock-free emit claim. Ring-3 crash
+ * dumps run with every other CPU live, so a second CPU that crashes
+ * while a dump is in progress logs "another dump is in progress"
+ * and skips its dump; only a real kernel panic (peers NMI-halted)
+ * takes the buffer over. The module list is copied from the
+ * process's DLL ledger with one try-lock (never a spin), and the
+ * write cursor is private to each build, so g_buf can never be
+ * overrun even by a build that bypassed the claim.
  *
  * Context: kernel. Allocation-free. Safe from panic / IRQ / trap
  * context. Bytes egress one at a time via `outb 0xE9, %al` —

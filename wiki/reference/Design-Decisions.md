@@ -16753,3 +16753,9 @@ TPMBASE.DAT's MAC-covered `policy_epoch` is the value of TPM NV counter `nv::kNv
 
 ### ath9k_htc download protocol follows Linux hif_usb.c: shared base, per-chip entry from the VID/PID match (2026-12-13, lane w3s-cg S18)
 Every FIRMWARE_DOWNLOAD chunk goes to `kAthHtcDownloadBase` (0x501000, Linux AR9271_FIRMWARE) + offset for both AR9271 and AR7010; only FIRMWARE_DOWNLOAD_COMP differs, carrying the chip's text/entry address >> 8 (AR9271_FIRMWARE_TEXT 0x903000 -> 0x9030, AR7010_FIRMWARE_TEXT 0x906000 -> 0x9060). The chip, and so the entry address, comes from the USB VID/PID match (`AthHtcFirmwareParse(blob, size, expected, out)`); the size is only checked against that chip's band. Ruled out: per-chip download addresses (AR7010 does not download to 0x903000); finalizing at the download base (AR9271 needs 0x9030, not 0x5010); size-first chip classification (the AR9271 [24,96] KiB and AR7010 [56,160] KiB bands overlap).
+
+### Diag rings: per-slot ticket sequence lock, writers drop instead of wait (2026-12-13, lane w3s-e4 S22)
+The event-trace and PMU-sample rings publish each slot through a sequence word keyed by the writer's ticket (odd while being written, 2*ticket+2 published), and readers accept a slot only when it names the expected ticket before and after the copy. Ruled out:
+(1) A `kind` / `rip` written-last flag. It cannot tell a slot claimed-but-unwritten (still holding the previous lap's record) from a fresh one, and it cannot detect a rewrite mid-copy.
+(2) A per-ring spinlock. Writers run in NMI context, where a lock can deadlock against the CPU it interrupted.
+A writer whose slot is mid-write by another writer a lap away, or already holds a newer ticket, drops its own record (it still counts in the ring total) instead of waiting. trap_mailbox.h stays the primitive for single-slot trap-to-task hand-offs, where a collision must be counted. The rings need ticket order and an MSVC host build, so they use their own helpers.
