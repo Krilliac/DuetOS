@@ -259,10 +259,11 @@ i64 DoFcntl(u64 fd, u64 cmd, u64 arg)
         return finish(4096);
     case 1033: // F_ADD_SEALS
     case 1034: // F_GET_SEALS
-        // memfd seals are not implemented (nothing would enforce
-        // F_SEAL_WRITE/SHRINK/GROW in write, ftruncate or mmap), so report
-        // what Linux reports for a file without sealing support: -EINVAL.
-        // Claiming success let a receiver trust a seal that never existed.
+        // Report what Linux reports for a file without sealing support:
+        // -EINVAL. Claiming success let a receiver trust a seal that never
+        // existed.
+        // GAP: no memfd seals (nothing enforces F_SEAL_WRITE/SHRINK/GROW in
+        // write, ftruncate or mmap) — revisit when a guest needs sealed memfds.
         return finish(kEINVAL);
     default:
         KLOG_WARN_V("linux/fd", "DoFcntl: EINVAL unsupported cmd", cmd);
