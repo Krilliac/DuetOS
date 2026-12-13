@@ -94,7 +94,8 @@ constinit bool g_boot_attempt_charged = false;
     return rc;
 }
 
-// No ESP was selected for the boot-slot record. Returns true for a dev / ISO
+// No writable ESP was selected for the boot-slot record. Returns true for a
+// read-only ESP (it cannot persist at all: one WARN, done) and for a dev / ISO
 // boot (no volume carries a slot record: the state lives in RAM, nothing to
 // charge). Returns false -- not charged, not confirmable, retried on the next
 // beat and on the next boot -- when a slot record exists but the system-volume
@@ -104,6 +105,17 @@ constinit bool g_boot_attempt_charged = false;
 // the persist path: the heartbeat must never block on storage.
 bool BootSlotNoVolumeHandled()
 {
+    const auto* esp = ::duetos::fs::fat32::Fat32EspVolume();
+    if (esp != nullptr && ::duetos::fs::fat32::Fat32VolumeIsReadOnly(esp))
+    {
+        static constinit bool s_read_only_logged = false;
+        if (!s_read_only_logged)
+        {
+            s_read_only_logged = true;
+            Log(LogLevel::Warn, "kheartbeat", "boot-slot: selected ESP is read-only; slot state kept in RAM only");
+        }
+        return true;
+    }
     if (!::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
         return false;
     const bool layout_present = ::duetos::fs::installer::BootSlotLayoutPresent();

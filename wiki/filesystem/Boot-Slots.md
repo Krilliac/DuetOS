@@ -170,6 +170,13 @@ pending with tries left, the generated `grub.cfg`:
   switches `default` to the pending slot. Anything else, including no or
   an unreadable grubenv, boots the active slot (fail safe: that boot's
   charge re-persists the counter, and the pending slot boots next);
+- sets the static `fallback` to the legacy entry only (`"2"`); the
+  counter branch that grants the pending slot a try sets it to the
+  active slot, then legacy. If the active entry fails inside GRUB (no
+  kernel file, bad ELF) with no try granted, GRUB therefore boots the
+  legacy entry, never the pending slot uncharged: the pending slot boots
+  at most budget times. With no install in flight the static fallback
+  is still the other slot, then legacy;
 - in the pending entry only, before `multiboot2`, decrements the value
   with one `if` per step (GRUB script has no arithmetic; ascending order
   so exactly one fires) and `save_env -f "${duetos_env}"`s it. Both
@@ -185,7 +192,16 @@ record → grub.cfg → grubenv sequence boots safely: a pending grub.cfg
 with the old, counter-free grubenv boots the active slot (above), and
 after a confirm or rollback the boot reconcile
 (`BootSlotGrubCfgCurrent`) also rewrites a stale grubenv whenever the
-record has no live counter. The host test drives each window. GRUB may only lower it
+record has no live counter. The host test drives each window.
+
+That fallback costs a try the pending slot never used: the active boot
+in the window is charged against the install (the fold charges any
+reaching-storage boot while an install is pending). This is the safe
+direction (the install ends early, it never boots extra times). With a
+budget of 1 a boot in that window ends the install without the pending
+slot being tried; the update has to be staged again.
+
+GRUB may only lower it
 between persists, and the charge folds that lower count back in with
 min(), so a boot both counters saw is charged once and a pre-storage
 death GRUB counted shows up in the record at the next boot that reaches
@@ -286,8 +302,9 @@ the cfg is regenerated on every persist:
 
 ```
 set timeout=3
-`set default=0            # active slot (pending only via the grubenv counter)
-set fallback="1 2"       # the other slot, then the legacy entry
+set default=0            # active slot (pending only via the grubenv counter)
+set fallback="1 2"       # no install in flight: the other slot, then legacy
+                         # (install in flight: "2"; see the counter above)
 menuentry "DuetOS (slot a)" {        # entry 0
     ... multiboot2 /boot/duetos-kernel-a.elf slot=a
 }

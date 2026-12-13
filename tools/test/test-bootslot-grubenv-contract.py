@@ -79,6 +79,9 @@ class GrubEnvCounter(unittest.TestCase):
         # active slot so that window cannot loop on the pending one.
         gen = body(BOOT_SLOT, "u64 GrubCfgGenerateWithRoot(")
         self.assertIn("const Slot base = loader_counts ? state.active : first;", gen)
+        # ...and its static fallback never names a pending slot: a failing
+        # active entry goes to legacy, not to the pending slot uncharged.
+        self.assertIn("if (!pending_named)", gen)
         self.assertNotIn("if [ -n", gen)
         current = body(INSTALLER, "bool BootSlotGrubCfgCurrent(")
         self.assertIn("FileEquals(vol, bs::kGrubEnvPath, env, sizeof(env))", current)

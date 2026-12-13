@@ -586,8 +586,14 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_WINKILL_HEADER}")
 # installer stages no boot loader (it WARNs), the same graceful degrade as
 # the duetos-iso target.
 # ----------------------------------------------------------------------------
-find_program(GRUB_MKIMAGE grub-mkimage)
-set(DUETOS_GRUB_EFI_MODULE_DIR "/usr/lib/grub/x86_64-efi" CACHE PATH
+# Debian/Ubuntu ship grub-mkimage + /usr/lib/grub; Fedora/openSUSE ship
+# grub2-mkimage + /usr/lib/grub2.
+find_program(GRUB_MKIMAGE NAMES grub-mkimage grub2-mkimage)
+set(_duetos_grub_efi_module_dir_default "/usr/lib/grub/x86_64-efi")
+if(NOT EXISTS "${_duetos_grub_efi_module_dir_default}/moddep.lst" AND EXISTS "/usr/lib/grub2/x86_64-efi/moddep.lst")
+    set(_duetos_grub_efi_module_dir_default "/usr/lib/grub2/x86_64-efi")
+endif()
+set(DUETOS_GRUB_EFI_MODULE_DIR "${_duetos_grub_efi_module_dir_default}" CACHE PATH
     "GRUB x86_64-efi module directory used to build the installer's BOOTX64.EFI")
 set(DUETOS_GRUB_EFI_MODULES
     part_gpt fat normal configfile loadenv test echo search search_fs_file search_fs_uuid

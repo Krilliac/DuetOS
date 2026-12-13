@@ -591,13 +591,24 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
     // counter (no grubenv, or a crash between the grub.cfg and grubenv
     // writes of a persist) therefore boots the active slot, whose charge
     // re-persists the counter; it can never loop on the pending slot.
+    //
+    // The static fallback never names a pending slot (in flight or spent):
+    // if the active entry fails inside GRUB (missing kernel, bad ELF), GRUB
+    // goes to the legacy entry, not to a pending slot it has no try left
+    // for -- that would boot it uncharged on every boot. Only the counter
+    // branch below, which just granted a try, may put the pending slot first.
     const bool loader_counts = (first != state.active);
+    const bool pending_named = state.pending == Slot::kA || state.pending == Slot::kB;
     const u8 loader_budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
     const Slot base = loader_counts ? state.active : first;
     pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(base));
     pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"");
-    pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(Other(base)));
-    pos = AppendStr(buf, buf_cap, pos, " 2\"\n");
+    if (!pending_named)
+    {
+        pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(Other(base)));
+        pos = AppendStr(buf, buf_cap, pos, " ");
+    }
+    pos = AppendStr(buf, buf_cap, pos, "2\"\n");
     if (loader_counts)
     {
         // One fixed file for load_env and save_env: the device grub.cfg was
@@ -895,11 +906,14 @@ void SelfTest()
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg slot entries malformed");
     State pending_b = BeginInstall(Default(), Slot::kB);
     const u64 cfg_pb = GrubCfgGenerate(pending_b, cfg, sizeof(cfg));
-    if (cfg_pb == 0 || !Contains(cfg, cfg_pb, "set default=1") || !Contains(cfg, cfg_pb, "set fallback=\"0 2\""))
+    // Pending B: active A by default, legacy only as the static fallback;
+    // the counter branch moves B (then A, then legacy) to the front.
+    if (cfg_pb == 0 || !Contains(cfg, cfg_pb, "set default=0\nset fallback=\"2\"\n") ||
+        !Contains(cfg, cfg_pb, "then set default=1; set fallback=\"0 2\"; fi"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg default didn't follow pending");
     pending_b.tries_remaining = 0; // exhausted install — boot active again
     const u64 cfg_exhausted = GrubCfgGenerate(pending_b, cfg, sizeof(cfg));
-    if (cfg_exhausted == 0 || !Contains(cfg, cfg_exhausted, "set default=0"))
+    if (cfg_exhausted == 0 || !Contains(cfg, cfg_exhausted, "set default=0\nset fallback=\"2\"\n"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg default ignored exhausted tries");
     State invalid_active = Default();
     invalid_active.active = Slot::kInvalid;

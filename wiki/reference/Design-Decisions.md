@@ -15866,9 +15866,14 @@ Two counters see a pending slot's boots.
   `save_env`s it before `multiboot2`. The top level boots the pending slot
   only while the value is 1..budget; the static default is the active
   slot, so a missing counter (a crash between the grub.cfg and grubenv
-  writes of a persist) cannot loop on the pending slot. `load_env` and
-  `save_env` name one file, `(${root})/boot/grub/grubenv` captured at the
-  top level, so an entry's `set root` cannot split them.
+  writes of a persist) cannot loop on the pending slot. While an install
+  is pending the static `fallback` is the legacy entry alone; only the
+  branch that grants a try puts the pending slot first (then active, then
+  legacy). So a failing active entry never reaches the pending slot
+  uncharged, and the pending slot boots at most budget times. `load_env`
+  and `save_env` name one file, `(${root})/boot/grub/grubenv` captured at
+  the top level (GRUB sets `root` without parentheses; the grubenv smoke
+  proves it), so an entry's `set root` cannot split them.
 - The kernel charges the record (`/boot/duetos-slot.cfg`) once storage
   mounts. `BootBringupDevices` calls `core::BootSlotChargeEarly()` right
   after `Fat32ProbeAllBlockDevices`, which runs before the security state,
@@ -15892,7 +15897,8 @@ slots, and the fold only lowers.
 With no ESP selected but a slot record on some FAT32 volume (selection
 ambiguous or no match), the heartbeat leaves the attempt uncharged and the
 record untouched (WARN + `fs.boot_slot_esp_unselected` probe) instead of
-treating the boot as a dev boot.
+treating the boot as a dev boot. A selected but read-only ESP is "done"
+(one WARN, state in RAM), not retried.
 
 The installer stages GRUB, not `boot/uefi/BOOTX64.EFI`, as the ESP's
 `/EFI/BOOT/BOOTX64.EFI`: the kernel build runs `grub-mkimage -O

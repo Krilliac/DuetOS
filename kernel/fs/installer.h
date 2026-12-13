@@ -22,11 +22,13 @@
  *      boot-slot state + generated grub.cfg (`PersistSlotState`)
  *   5. Mount ESP at /esp, system at /system
  *
- * Under UEFI the installed disk boots GRUB from the ESP, which reads the
- * generated /boot/grub/grub.cfg (+ grubenv) and loads the kernel via
- * Multiboot2 (tools/test/installer-uefi-boot-smoke.sh). The BIOS path is
- * not installed: no i386-pc core image is written to the disk. A build
- * without GRUB x86_64-efi tooling stages no boot loader (WARN).
+ * The staged BOOTX64.EFI is GRUB, built to read the generated
+ * /boot/grub/grub.cfg (+ grubenv) and load the kernel via Multiboot2, so a
+ * completed install is meant to boot under UEFI. That is not proven yet:
+ * tools/test/installer-uefi-boot-smoke.sh does not complete an install
+ * (wiki/filesystem/Boot-Slots.md, Known Limits). The BIOS path is not
+ * installed: no i386-pc core image is written to the disk. A build without
+ * GRUB x86_64-efi tooling stages no boot loader (WARN).
  *
  * When the kernel-ELF embed is OFF, the slot staging is skipped
  * and the operator stages kernel bytes out-of-band (USB /

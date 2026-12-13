@@ -30,6 +30,7 @@
 #include "crypto_host_shims.h"
 #include "fs/boot_slot.h"
 #include "fs/fat32.h"
+#include "fs/fat32_internal.h" // kAttrDirectory (BootSlotLayoutPresent)
 #include "fs/installer.h"
 #include "fs/updater.h"
 #include "host_test_helper.h"
@@ -39,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -70,10 +72,13 @@ std::string FileText(const char* path)
 namespace duetos::core
 {
 int g_unselected_warns = 0;
+int g_read_only_warns = 0;
 void Log(LogLevel level, const char*, const char* message, const char*, u32)
 {
     if (level == LogLevel::Warn && std::strstr(message, "no ESP selected") != nullptr)
         ++g_unselected_warns;
+    if (level == LogLevel::Warn && std::strstr(message, "ESP is read-only") != nullptr)
+        ++g_read_only_warns;
 }
 } // namespace duetos::core
 
@@ -128,6 +133,12 @@ const Volume* Fat32Volume(u32 index)
     if (index == 0)
         return &g_other;
     return (index == 1 && g_esp_registered) ? &g_esp : nullptr;
+}
+// The latched ESP (fs/system_volume.h); nullptr models "none selected".
+const Volume* g_selected_esp = nullptr;
+const Volume* Fat32EspVolume()
+{
+    return g_selected_esp;
 }
 bool g_lock_busy = false;
 bool Fat32BeginBestEffort(u64)
@@ -641,6 +652,9 @@ struct GrubSim
     }
 };
 
+// Kernel paths GRUB cannot load (missing or not a valid ELF).
+std::set<std::string> g_broken_kernels;
+
 // Boot GRUB on g_files' grub.cfg: returns the booted kernel cmdline
 // ("<path> slot=x"), applying any save_env to g_files.
 std::string GrubBoot()
@@ -689,14 +703,27 @@ std::string GrubBoot()
             sim.RunLine(line);
     }
     EXPECT_TRUE(skip.empty());
-    const u32 idx = static_cast<u32>(sim.default_entry - '0');
-    EXPECT_TRUE(idx < entries.size());
-    if (idx >= entries.size())
-        return std::string();
-    for (const std::string& line : entries[idx])
-        sim.RunLine(line);
-    EXPECT_FALSE(sim.error);
-    return sim.booted_cmdline;
+    // GRUB boots `default`; when that entry fails (here: its multiboot2
+    // kernel is in g_broken_kernels), it tries each entry of `fallback` in
+    // order. Every entry it enters runs its commands, save_env included.
+    std::vector<u32> order{static_cast<u32>(sim.default_entry - '0')};
+    std::istringstream fb(sim.Var("fallback"));
+    for (std::string tok; fb >> tok;)
+        order.push_back(static_cast<u32>(std::stoul(tok)));
+    for (const u32 idx : order)
+    {
+        EXPECT_TRUE(idx < entries.size());
+        if (idx >= entries.size())
+            return std::string();
+        sim.booted_cmdline.clear();
+        for (const std::string& line : entries[idx])
+            sim.RunLine(line);
+        EXPECT_FALSE(sim.error);
+        const std::string kernel = sim.booted_cmdline.substr(0, sim.booted_cmdline.find(' '));
+        if (g_broken_kernels.count(kernel) == 0)
+            return sim.booted_cmdline;
+    }
+    return std::string(); // nothing bootable: GRUB stops at its menu
 }
 
 const std::string kBootA = "/boot/duetos-kernel-a.elf slot=a";
@@ -754,7 +781,7 @@ void TestGrubCfgCounterText()
     const std::string text(cfg, cfg + n);
     // Fail safe: the static default is the ACTIVE slot; only a counter of
     // 1..budget picks the pending one. One fixed grubenv path for both.
-    EXPECT_TRUE(text.find("set default=0\nset fallback=\"1 2\"\n"
+    EXPECT_TRUE(text.find("set default=0\nset fallback=\"2\"\n"
                           "set duetos_env=\"(${root})/boot/grub/grubenv\"\n"
                           "load_env -f \"${duetos_env}\" duetos_tries\n"
                           "if [ \"${duetos_tries}\" = \"1\" ]; then set default=1; set fallback=\"0 2\"; fi\n"
@@ -787,7 +814,7 @@ void TestGrubCfgCounterText()
     pend_a = bs::BeginInstall(pend_a, bs::Slot::kA);
     n = bs::GrubCfgGenerate(pend_a, cfg, sizeof(cfg));
     EXPECT_TRUE(n != 0 && std::string(cfg, cfg + n)
-                                  .find("set default=1\nset fallback=\"0 2\"\n"
+                                  .find("set default=1\nset fallback=\"2\"\n"
                                         "set duetos_env=\"(${root})/boot/grub/grubenv\"\n"
                                         "load_env -f \"${duetos_env}\" duetos_tries\n"
                                         "if [ \"${duetos_tries}\" = \"1\" ]; then set default=0; "
@@ -950,6 +977,44 @@ void TestClearCrashWindows()
     }
 }
 
+// A slot entry GRUB cannot load (here: kernel A missing, as in a kernel-B-
+// only install) makes GRUB walk `fallback`. It must never reach the pending
+// slot without spending a try: pending B boots at most budget times, then
+// GRUB goes to the legacy entry.
+void TestGrubFallbackNeverBootsPendingUncharged()
+{
+    const std::string kLegacy = "/boot/duetos-kernel.elf";
+    g_broken_kernels = {"/boot/duetos-kernel-a.elf"};
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    for (u32 boot = 0; boot < 3; ++boot)
+        EXPECT_TRUE(GrubBoot() == kBootB); // each one spends a try in GRUB
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=0\n"));
+    for (u32 boot = 0; boot < 2; ++boot)
+        EXPECT_TRUE(GrubBoot() == kLegacy); // budget spent: never B again
+
+    // No counter at all (crash window): the active entry fails, legacy boots.
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    g_files.erase(bs::kGrubEnvPath);
+    EXPECT_TRUE(GrubBoot() == kLegacy);
+    // Record already spent (no counter script): same.
+    bs::State spent = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    spent.tries_remaining = 0;
+    SeedRecord(spent);
+    EXPECT_TRUE(GrubBoot() == kLegacy);
+
+    // A try GRUB granted but whose kernel fails to load is still spent, and
+    // the counter branch's fallback is the active slot.
+    g_broken_kernels = {"/boot/duetos-kernel-b.elf"};
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    EXPECT_TRUE(GrubBoot() == kBootA);
+    EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=2\n"));
+    // No install in flight: the other slot is still a fallback.
+    SeedRecord(bs::Default());
+    g_broken_kernels = {"/boot/duetos-kernel-a.elf"};
+    EXPECT_TRUE(GrubBoot() == kBootB);
+    g_broken_kernels.clear();
+}
+
 // No ESP selected. No slot record anywhere: a dev / ISO boot, done (RAM
 // only). A slot record on some volume the selection did not pick: not
 // charged, record untouched, WARN + probe once, retried.
@@ -970,6 +1035,19 @@ void TestUnselectedEspIsNotCharged()
     fat::g_lock_busy = false;
     g_files.erase(bs::kSlotStateFilePath); // record gone: a dev boot again
     EXPECT_TRUE(duetos::core::BootSlotNoVolumeHandled());
+
+    // Selected but read-only ESP (FindBootSlotVolume refuses it): done, with
+    // its own WARN once -- not "no ESP selected", not retried every beat.
+    SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    g_esp.read_only = true;
+    fat::g_selected_esp = &g_esp;
+    const int unselected_before = duetos::core::g_unselected_warns;
+    EXPECT_TRUE(duetos::core::BootSlotNoVolumeHandled());
+    EXPECT_TRUE(duetos::core::BootSlotNoVolumeHandled());
+    EXPECT_EQ(duetos::core::g_read_only_warns, 1);
+    EXPECT_EQ(duetos::core::g_unselected_warns, unselected_before);
+    fat::g_selected_esp = nullptr;
+    g_esp.read_only = false;
 }
 
 } // namespace
@@ -1027,5 +1105,6 @@ int main()
     TestInstallCrashWindows();
     TestClearCrashWindows();
     TestUnselectedEspIsNotCharged();
+    TestGrubFallbackNeverBootsPendingUncharged();
     return duetos_host_test::finish_main("w2k_boot_slot_accounting");
 }
