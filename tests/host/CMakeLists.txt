@@ -6262,6 +6262,7 @@ target_sources(test_web_js_scoped_arena PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
 target_compile_definitions(test_web_js_scoped_arena PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
 if(NOT MSVC)
     target_compile_options(test_web_js_scoped_arena PRIVATE -Wno-conversion -Wno-sign-conversion)
