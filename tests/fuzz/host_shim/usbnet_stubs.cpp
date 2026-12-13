@@ -79,13 +79,21 @@ void* PhysToVirt(PhysAddr phys)
 namespace duetos::net
 {
 void NetStackInjectRx(u32, const void*, u64) {}
+void NetStackInjectRx(NetInterfaceBinding, const void*, u64) {}
 bool InterfaceIsBound(u32)
 {
     return false;
 }
-bool NetStackBindInterface(u32, MacAddress, Ipv4Address, NetTxFn)
+bool NetStackBindInterfaceOwned(u32 iface_index, MacAddress, Ipv4Address, NetTxContextFn, void*,
+                                NetInterfaceBinding* out_binding)
 {
+    if (out_binding != nullptr)
+        *out_binding = NetInterfaceBinding{iface_index, 1};
     return true;
+}
+NetInterfaceUnbindResult NetStackUnbindInterface(NetInterfaceBinding, u64)
+{
+    return NetInterfaceUnbindResult::Unbound;
 }
 bool DhcpStart(u32)
 {
@@ -113,6 +121,13 @@ void MutexUnlock(Mutex*) {}
 // --- xhci: serve the fuzz input as the device's control responses -
 namespace duetos::drivers::usb::xhci
 {
+// BringUp binds to the slot's device token before it parses anything;
+// every enumerated slot names one live device on the harness, so the
+// token must be non-zero or the parsers under test would never run.
+u64 XhciDeviceToken(u8 slot_id)
+{
+    return slot_id != 0 ? XhciMakeDeviceToken(0, 1) : 0;
+}
 bool XhciControlInActual(u8, u8 /*bmRequestType*/, u8 /*bRequest*/, u16 /*wValue*/, u16 /*wIndex*/, void* buf, u16 len,
                          u16* out_actual)
 {

@@ -2,8 +2,8 @@
 // wave 3, lane w3c-4). Real code under test:
 //   kernel/drivers/usb/cdc_ecm.cpp, rndis.cpp, usb_net.h
 // driven through the public CdcEcmProbe / RndisProbe entry points and
-// the TX callback each driver hands NetStackBindInterface. The xHCI,
-// mm, net and sched surfaces below are recording fakes.
+// the TX callback each driver hands NetStackBindInterfaceOwned. The
+// xHCI, mm, net and sched surfaces below are recording fakes.
 //
 //   B29  each driver binds the highest free net-stack slot (never slot
 //        0, never a slot another NIC holds) and backs out when no slot
@@ -16,6 +16,15 @@
 //   B47  CDC-ECM sends SET_ETHERNET_PACKET_FILTER to the comm interface
 //        the CDC Union descriptor names
 //   B48  a half-allocated rx/tx DMA pair is freed on failure
+//   S11  (lane w3s-c2) each driver is bound to the xHCI device token it
+//        brought up: once the slot names another device, TX fails closed
+//        without a submit; the detach callback for that exact token takes
+//        the driver offline, unbinds the stack interface, frees its DMA
+//        pair (or quarantines it when the controller kept the slot) and a
+//        re-probe binds the new device; an unbind whose drain timed out is
+//        retried before anything new is bound; a worker stuck inside the
+//        gate past the drain bound leaves its buffers quarantined, and no
+//        probe rebinds until it has left
 //
 // Driver state is file-local and latches "online", so the scenarios run
 // in a fixed order: failing bring-ups first, then the one successful
@@ -36,7 +45,9 @@
 #include "sched/sched.h"
 
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace
@@ -48,7 +59,7 @@ using duetos::u64;
 using duetos::u8;
 
 // ---- mm: a small frame pool with an injectable allocation failure ----
-constexpr u32 kPoolFrames = 8;
+constexpr u32 kPoolFrames = 16;
 constexpr duetos::mm::PhysAddr kPoolBase = 0x100000;
 alignas(16) std::array<std::array<u8, 4096>, kPoolFrames> g_frames{};
 std::array<bool, kPoolFrames> g_frame_used{};
@@ -70,9 +81,13 @@ bool g_refuse_all_binds = false;
 struct BindRecord
 {
     u32 slot;
-    duetos::net::NetTxFn tx;
+    duetos::net::NetTxContextFn tx;
+    duetos::net::NetInterfaceBinding binding;
 };
 std::vector<BindRecord> g_binds;
+u64 g_next_generation = 1;
+std::vector<duetos::net::NetInterfaceBinding> g_unbinds;
+duetos::net::NetInterfaceUnbindResult g_unbind_result = duetos::net::NetInterfaceUnbindResult::Unbound;
 
 // ---- xhci: the fake device ----
 enum class Device
@@ -105,11 +120,15 @@ struct BulkSubmitRecord
 };
 std::vector<BulkSubmitRecord> g_bulk_submits;
 u64 g_next_trb = 0x9000;
-bool g_complete_new_submits = false; // fake controller completes each new TRB at once
-std::vector<u64> g_completed_trbs;   // TRBs whose completion the next poll will report
+bool g_complete_new_submits = false;   // fake controller completes each new TRB at once
+std::vector<u64> g_completed_trbs;     // TRBs whose completion the next poll will report
+std::atomic<bool> g_block_poll{false}; // XhciBulkPoll parks its caller while set
+std::atomic<bool> g_in_poll{false};    // a caller is parked in XhciBulkPoll
 u32 g_polls_with_zero_timeout = 0;
 
 constexpr u8 kSlot = 1;
+// xhci::XhciDeviceToken of the device the fake slot names right now.
+u64 g_device_token = duetos::drivers::usb::xhci::XhciMakeDeviceToken(0, 1);
 const u8 kMac[6] = {0x02, 0x00, 0x00, 0xAA, 0xBB, 0xCC};
 
 void StoreLe32(u8* p, u32 v)
@@ -205,14 +224,24 @@ bool InterfaceIsBound(u32 iface_index)
 {
     return iface_index < g_bound.size() && g_bound[iface_index];
 }
-bool NetStackBindInterface(u32 iface_index, MacAddress, Ipv4Address, NetTxFn tx)
+bool NetStackBindInterfaceOwned(u32 iface_index, MacAddress, Ipv4Address, NetTxContextFn tx, void*,
+                                NetInterfaceBinding* out_binding)
 {
-    if (g_refuse_all_binds || iface_index >= g_bound.size() || g_bound[iface_index])
+    if (g_refuse_all_binds || iface_index >= g_bound.size() || g_bound[iface_index] || out_binding == nullptr)
         return false;
     g_bound[iface_index] = true;
-    g_binds.push_back(BindRecord{iface_index, tx});
+    *out_binding = NetInterfaceBinding{iface_index, g_next_generation++};
+    g_binds.push_back(BindRecord{iface_index, tx, *out_binding});
     return true;
 }
+NetInterfaceUnbindResult NetStackUnbindInterface(NetInterfaceBinding binding, u64)
+{
+    g_unbinds.push_back(binding);
+    if (g_unbind_result == NetInterfaceUnbindResult::Unbound && binding.iface_index < g_bound.size())
+        g_bound[binding.iface_index] = false;
+    return g_unbind_result;
+}
+void NetStackInjectRx(NetInterfaceBinding, const void*, u64) {}
 bool DhcpStart(u32)
 {
     return true;
@@ -249,6 +278,10 @@ TraceScope::~TraceScope() {}
 
 namespace duetos::drivers::usb::xhci
 {
+u64 XhciDeviceToken(u8 slot_id)
+{
+    return (g_device != Device::None && slot_id == kSlot) ? g_device_token : 0;
+}
 bool XhciControlInActual(u8, u8 bmRequestType, u8 bRequest, u16 wValue, u16, void* buf, u16 len, u16* out_actual)
 {
     auto* out = static_cast<u8*>(buf);
@@ -313,6 +346,14 @@ u64 XhciBulkSubmit(u8, u8, u64 buf_phys, u32 len)
 // a timeout returns false WITHOUT writing out_bytes, like the real one.
 bool XhciBulkPoll(u8, u8, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
+    if (g_block_poll.load())
+    {
+        g_in_poll.store(true);
+        while (g_block_poll.load())
+            std::this_thread::yield();
+        g_in_poll.store(false);
+        return false;
+    }
     if (timeout_us == 0)
         ++g_polls_with_zero_timeout;
     for (size_t i = 0; i < g_completed_trbs.size(); ++i)
@@ -351,9 +392,10 @@ namespace
 
 using namespace duetos::drivers::usb;
 
-duetos::net::NetTxFn g_cdc_tx = nullptr;
+duetos::net::NetTxContextFn g_cdc_tx = nullptr;
 u32 g_cdc_slot = 0;
-duetos::net::NetTxFn g_rndis_tx = nullptr;
+duetos::net::NetTxContextFn g_rndis_tx = nullptr;
+u64 g_rndis_token = 0;
 
 void ResetFakes(Device device)
 {
@@ -462,14 +504,14 @@ void TestCdcTxKeepsTimedOutBufferOwned()
     const std::vector<u8> b = Frame(0x22, 60);
     const std::vector<u8> c = Frame(0x33, 60);
     // Frame A's bulk-OUT times out: the TRB stays queued.
-    EXPECT_FALSE(g_cdc_tx(g_cdc_slot, a.data(), a.size()));
+    EXPECT_FALSE(g_cdc_tx(nullptr, g_cdc_slot, a.data(), a.size()));
     EXPECT_EQ(g_bulk_submits.size(), 1u);
     if (g_bulk_submits.size() != 1)
         return;
     const BulkSubmitRecord first = g_bulk_submits[0];
     // Frame B: A is still outstanding, so B is dropped without a submit
     // and without touching the buffer the controller may still read.
-    EXPECT_FALSE(g_cdc_tx(g_cdc_slot, b.data(), b.size()));
+    EXPECT_FALSE(g_cdc_tx(nullptr, g_cdc_slot, b.data(), b.size()));
     EXPECT_EQ(g_bulk_submits.size(), 1u);
     EXPECT_EQ(g_polls_with_zero_timeout, 1u); // a non-blocking reap of A
     const auto* tx_buf = static_cast<const u8*>(duetos::mm::PhysToVirt(first.buf_phys));
@@ -477,7 +519,7 @@ void TestCdcTxKeepsTimedOutBufferOwned()
     // A completes; frame C goes out normally.
     g_completed_trbs.push_back(first.trb);
     g_complete_new_submits = true;
-    EXPECT_TRUE(g_cdc_tx(g_cdc_slot, c.data(), c.size()));
+    EXPECT_TRUE(g_cdc_tx(nullptr, g_cdc_slot, c.data(), c.size()));
     EXPECT_EQ(g_bulk_submits.size(), 2u);
     if (g_bulk_submits.size() == 2)
         EXPECT_EQ(g_bulk_submits[1].bytes[0], 0x33u);
@@ -520,6 +562,7 @@ void TestRndisAdvertisesRxBufferAndBindsFreeSlot()
     EXPECT_EQ(g_binds.back().slot, 1u);
     EXPECT_NE(g_binds.back().slot, g_cdc_slot);
     g_rndis_tx = g_binds.back().tx;
+    g_rndis_token = g_device_token;
 }
 
 void TestRndisTxCappedByDeviceMaxTransfer()
@@ -531,11 +574,11 @@ void TestRndisTxCappedByDeviceMaxTransfer()
     g_complete_new_submits = true;
     const std::vector<u8> fits = Frame(0x44, kRndisDeviceMax - kRndisHeader);
     const std::vector<u8> too_big = Frame(0x45, kRndisDeviceMax - kRndisHeader + 1);
-    EXPECT_TRUE(g_rndis_tx(1, fits.data(), fits.size()));
+    EXPECT_TRUE(g_rndis_tx(nullptr, 1, fits.data(), fits.size()));
     EXPECT_EQ(g_bulk_submits.size(), 1u);
     if (!g_bulk_submits.empty())
         EXPECT_EQ(g_bulk_submits[0].len, kRndisDeviceMax);
-    EXPECT_FALSE(g_rndis_tx(1, too_big.data(), too_big.size()));
+    EXPECT_FALSE(g_rndis_tx(nullptr, 1, too_big.data(), too_big.size()));
     EXPECT_EQ(g_bulk_submits.size(), 1u);
 }
 
@@ -547,19 +590,19 @@ void TestRndisTxKeepsTimedOutBufferOwned()
     const std::vector<u8> a = Frame(0x11, 60);
     const std::vector<u8> b = Frame(0x22, 60);
     const std::vector<u8> c = Frame(0x33, 60);
-    EXPECT_FALSE(g_rndis_tx(1, a.data(), a.size()));
+    EXPECT_FALSE(g_rndis_tx(nullptr, 1, a.data(), a.size()));
     EXPECT_EQ(g_bulk_submits.size(), 1u);
     if (g_bulk_submits.size() != 1)
         return;
     const BulkSubmitRecord first = g_bulk_submits[0];
-    EXPECT_FALSE(g_rndis_tx(1, b.data(), b.size()));
+    EXPECT_FALSE(g_rndis_tx(nullptr, 1, b.data(), b.size()));
     EXPECT_EQ(g_bulk_submits.size(), 1u);
     EXPECT_EQ(g_polls_with_zero_timeout, 1u);
     const auto* tx_buf = static_cast<const u8*>(duetos::mm::PhysToVirt(first.buf_phys));
     EXPECT_TRUE(tx_buf != nullptr && tx_buf[kRndisHeader] == 0x11);
     g_completed_trbs.push_back(first.trb);
     g_complete_new_submits = true;
-    EXPECT_TRUE(g_rndis_tx(1, c.data(), c.size()));
+    EXPECT_TRUE(g_rndis_tx(nullptr, 1, c.data(), c.size()));
     EXPECT_EQ(g_bulk_submits.size(), 2u);
     if (g_bulk_submits.size() == 2)
         EXPECT_EQ(g_bulk_submits[1].bytes[kRndisHeader], 0x33u);
@@ -579,8 +622,145 @@ void TestRndisTinyMaxTransferRefusesTx()
         return;
     g_complete_new_submits = true;
     const std::vector<u8> one = Frame(0x55, 1);
-    EXPECT_FALSE(g_binds.back().tx(g_binds.back().slot, one.data(), one.size()));
+    EXPECT_FALSE(g_binds.back().tx(nullptr, g_binds.back().slot, one.data(), one.size()));
     EXPECT_EQ(g_bulk_submits.size(), 0u);
+}
+
+// ---- S11: device-incarnation binding and detach ----
+
+void TestCdcStaleSlotFailsClosedThenDetachRetires()
+{
+    using duetos::drivers::usb::xhci::XhciMakeDeviceToken;
+    ResetFakes(Device::CdcEcm);
+    g_config = CdcEcmConfig();
+    EXPECT_TRUE(CdcEcmStatsRead().online);
+    const u64 old_token = g_device_token;
+    const u32 frames_before = FramesInUse();
+    // A detach for another device leaves CDC-ECM bound.
+    EXPECT_FALSE(CdcEcmDetachDevice(old_token + 1, /*dma_released=*/true));
+    EXPECT_TRUE(CdcEcmStatsRead().online);
+    // The slot now names a different device: TX fails closed, no submit.
+    g_device_token = XhciMakeDeviceToken(5, 9);
+    g_complete_new_submits = true;
+    const std::vector<u8> f = Frame(0x66, 60);
+    EXPECT_FALSE(g_cdc_tx(nullptr, g_cdc_slot, f.data(), f.size()));
+    EXPECT_EQ(g_bulk_submits.size(), 0u);
+    // The detach for the bound incarnation retires the binding.
+    g_unbinds.clear();
+    EXPECT_TRUE(CdcEcmDetachDevice(old_token, /*dma_released=*/true));
+    EXPECT_FALSE(CdcEcmStatsRead().online);
+    EXPECT_EQ(FramesInUse(), frames_before - 2u);
+    EXPECT_EQ(g_unbinds.size(), 1u);
+    if (!g_unbinds.empty())
+        EXPECT_EQ(g_unbinds[0].iface_index, g_cdc_slot);
+    EXPECT_FALSE(g_bound[g_cdc_slot]);
+    EXPECT_FALSE(CdcEcmDetachDevice(old_token, /*dma_released=*/true)); // already retired
+    EXPECT_FALSE(g_cdc_tx(nullptr, g_cdc_slot, f.data(), f.size()));
+    EXPECT_EQ(g_bulk_submits.size(), 0u);
+    // A re-probe binds the device the slot names now.
+    const size_t binds = g_binds.size();
+    EXPECT_TRUE(CdcEcmProbe());
+    EXPECT_TRUE(CdcEcmStatsRead().online);
+    EXPECT_EQ(FramesInUse(), frames_before);
+    EXPECT_EQ(g_binds.size(), binds + 1);
+    if (g_binds.size() != binds + 1)
+        return;
+    g_cdc_slot = g_binds.back().slot;
+    g_cdc_tx = g_binds.back().tx;
+    EXPECT_TRUE(g_cdc_tx(nullptr, g_cdc_slot, f.data(), f.size()));
+    EXPECT_EQ(g_bulk_submits.size(), 1u);
+}
+
+void TestCdcProbeRetiresBindingResetUnderIt()
+{
+    using duetos::drivers::usb::xhci::XhciMakeDeviceToken;
+    ResetFakes(Device::CdcEcm);
+    g_config = CdcEcmConfig();
+    EXPECT_TRUE(CdcEcmStatsRead().online);
+    // An xHCI restart reset the device without a detach callback.
+    g_device_token = XhciMakeDeviceToken(6, 11);
+    const u32 frames_before = FramesInUse();
+    g_unbinds.clear();
+    EXPECT_TRUE(CdcEcmProbe());
+    // The old pair is quarantined (release unknown), a new pair is live.
+    EXPECT_EQ(FramesInUse(), frames_before + 2u);
+    EXPECT_EQ(g_unbinds.size(), 1u);
+    EXPECT_TRUE(CdcEcmStatsRead().online);
+}
+
+void TestRndisDetachQuarantinesUnreleasedSlot()
+{
+    ResetFakes(Device::Rndis);
+    EXPECT_TRUE(RndisStatsRead().online);
+    EXPECT_NE(g_rndis_token, 0u);
+    const u32 frames_before = FramesInUse();
+    g_unbinds.clear();
+    EXPECT_TRUE(RndisDetachDevice(g_rndis_token, /*dma_released=*/false));
+    EXPECT_FALSE(RndisStatsRead().online);
+    EXPECT_EQ(FramesInUse(), frames_before); // kept: the controller may still DMA
+    EXPECT_TRUE(g_freed.empty());
+    EXPECT_EQ(g_unbinds.size(), 1u);
+    const std::vector<u8> f = Frame(0x77, 60);
+    g_complete_new_submits = true;
+    EXPECT_FALSE(g_rndis_tx(nullptr, 1, f.data(), f.size()));
+    EXPECT_EQ(g_bulk_submits.size(), 0u);
+}
+
+void TestRndisUnbindTimeoutRetriedBeforeRebind()
+{
+    ResetFakes(Device::Rndis);
+    g_config = RndisConfig();
+    g_rndis_dev_max_xfer = kRndisDeviceMax;
+    EXPECT_TRUE(RndisProbe());
+    const u64 token = g_device_token;
+    const u32 frames_bound = FramesInUse();
+    g_unbind_result = duetos::net::NetInterfaceUnbindResult::DrainTimedOut;
+    EXPECT_TRUE(RndisDetachDevice(token, /*dma_released=*/true));
+    EXPECT_FALSE(RndisStatsRead().online);
+    EXPECT_EQ(FramesInUse(), frames_bound - 2u);
+    const size_t binds = g_binds.size();
+    g_unbinds.clear();
+    EXPECT_FALSE(RndisProbe()); // the stale binding still holds its slot
+    EXPECT_EQ(g_unbinds.size(), 1u);
+    EXPECT_EQ(g_binds.size(), binds);
+    g_unbind_result = duetos::net::NetInterfaceUnbindResult::Unbound;
+    EXPECT_TRUE(RndisProbe());
+    EXPECT_EQ(g_unbinds.size(), 2u);
+    EXPECT_EQ(g_binds.size(), binds + 1);
+    EXPECT_TRUE(RndisStatsRead().online);
+}
+
+// A TX worker stuck inside the gate (parked in a bulk poll here; in the
+// kernel, an upper-stack callback that never returns) outlasts the
+// bounded detach drain: the detach still retires the binding but keeps
+// the DMA pair (the worker may still use it), and no probe rebinds until
+// the worker has left the gate.
+void TestCdcDrainTimeoutQuarantinesAndBlocksRebind()
+{
+    ResetFakes(Device::CdcEcm);
+    g_config = CdcEcmConfig();
+    EXPECT_TRUE(CdcEcmStatsRead().online);
+    const u64 token = g_device_token;
+    const u32 frames_bound = FramesInUse();
+    g_block_poll.store(true);
+    const std::vector<u8> f = Frame(0x5A, 60);
+    std::thread tx([&] { (void)g_cdc_tx(nullptr, g_cdc_slot, f.data(), f.size()); });
+    while (!g_in_poll.load())
+        std::this_thread::yield();
+    g_unbinds.clear();
+    EXPECT_TRUE(CdcEcmDetachDevice(token, /*dma_released=*/true));
+    EXPECT_FALSE(CdcEcmStatsRead().online);
+    EXPECT_EQ(g_unbinds.size(), 1u);
+    EXPECT_EQ(FramesInUse(), frames_bound); // quarantined, not freed
+    const size_t binds = g_binds.size();
+    EXPECT_FALSE(CdcEcmProbe()); // the worker is still inside the gate
+    EXPECT_EQ(g_binds.size(), binds);
+    g_block_poll.store(false);
+    tx.join();
+    EXPECT_TRUE(CdcEcmProbe());
+    EXPECT_EQ(g_binds.size(), binds + 1);
+    EXPECT_EQ(FramesInUse(), frames_bound + 2u); // old pair quarantined, new pair live
+    EXPECT_TRUE(CdcEcmStatsRead().online);
 }
 
 } // namespace
@@ -600,5 +780,10 @@ int main(int argc, char** argv)
     TestRndisAdvertisesRxBufferAndBindsFreeSlot();
     TestRndisTxCappedByDeviceMaxTransfer();
     TestRndisTxKeepsTimedOutBufferOwned();
+    TestCdcStaleSlotFailsClosedThenDetachRetires();
+    TestCdcProbeRetiresBindingResetUnderIt();
+    TestRndisDetachQuarantinesUnreleasedSlot();
+    TestRndisUnbindTimeoutRetriedBeforeRebind();
+    TestCdcDrainTimeoutQuarantinesAndBlocksRebind();
     return duetos_host_test::finish_main("usbnet_w3c4");
 }

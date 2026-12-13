@@ -472,6 +472,20 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     return true;
 }
 
+u64 XhciDeviceToken(u8 slot_id)
+{
+    if (slot_id == 0)
+        return 0;
+    for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+    {
+        const DeviceState& d = g_devices[i];
+        if (!d.in_use || XhciIsDeviceGone(d) || d.slot_id != slot_id)
+            continue;
+        return XhciMakeDeviceToken(i, AtomicLoadAcquireU32(&d.device_gen));
+    }
+    return 0;
+}
+
 u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
 {
     if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)

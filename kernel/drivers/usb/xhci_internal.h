@@ -507,6 +507,11 @@ struct DeviceState
     // monotonic generations + locks without zeroing them mid-flight.
     volatile u32 ep0_in_use;
     volatile u32 int_out_busy;
+    // Held by the HID poll task while HidRouteCompletion reads a report
+    // buffer and re-queues a TRB on a HID ring (HidConsumerClaim), and by
+    // ResetDeviceState while it wipes the record. Teardown drains it
+    // before any HID ring / buffer page goes back to the allocator.
+    volatile u32 hid_busy;
     volatile u32 device_gen;
     XhciSpinLock bulk_in_lock;
     XhciSpinLock bulk_out_lock;
@@ -761,6 +766,27 @@ void ZeroBytes(void* p, u64 n);
 // lock so concurrent submitters never observe zeroed locks or torn state.
 void ResetDeviceState(DeviceState& dev, bool keep_gone);
 
+// HID consumer quiesce (pairs with ResetDeviceState's hid_busy drain).
+// The poll task calls HidConsumerClaim before it touches a HID endpoint's
+// ring or report buffer; it succeeds only when it took hid_busy and the
+// record is still the live, non-gone incarnation `expected_gen` (read when
+// the completion was claimed). A false return means a teardown or reset
+// owns the record: drop the completion without touching the endpoint.
+// After a true return the caller must HidConsumerRelease. Never blocks.
+bool HidConsumerClaim(DeviceState& dev, u32 expected_gen);
+void HidConsumerRelease(DeviceState& dev);
+
+// Retire a device record: ResetDeviceState(dev, keep_gone), then return
+// every DMA page it owned to the frame allocator when `dma_released` (the
+// slot was never enabled, its Disable Slot completed, or the controller
+// halted) and quarantine them (counted, WARN) otherwise. Task context.
+void TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone = false);
+
+// Disable Slot for `slot_id` after a failed AddressDeviceWithTopology and
+// retire the record that call parked (in_use + gone, pages intact) with
+// the Disable Slot's result. Returns whether the Disable Slot completed.
+bool DisableSlotAndRetireParked(Runtime& rt, u8 slot_id);
+
 // Allocate the next free entry in g_devices, mark it in_use, bump
 // g_device_count if we landed beyond the current high-water mark.
 DeviceState* AllocDeviceSlot();
@@ -776,7 +802,9 @@ void PatchInputSlotContextTopology(void* input_ctx_virt, u32 ctx_bytes, const Xh
                                    u8 ctx_entries);
 
 // Issue Address Device for a root-attached or hub-downstream device using
-// explicit xHCI slot topology metadata.
+// explicit xHCI slot topology metadata. When the command times out or is
+// refused, the record is parked (in_use + gone, pages intact) for the
+// caller's Disable Slot: XhciPortDetach or DisableSlotAndRetireParked.
 bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopology& topo);
 
 // Issue Enable Slot + Address Device for a freshly reset root port.

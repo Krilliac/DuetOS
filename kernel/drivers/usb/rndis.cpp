@@ -23,12 +23,19 @@
  *   may still run) until its completion is seen, and the TX buffer
  *   is not rewritten before then.
  *
+ *   Every transfer after bring-up runs inside a UsbClassGate bound to
+ *   the device incarnation (usb_class_gate.h); XhciPortDetach calls
+ *   RndisDetachDevice, which closes the gate, drains the RX task and
+ *   TX, unbinds the stack interface and frees the buffers once the
+ *   controller has dropped the slot.
+ *
  *   Every length the device reports (control replies, RX records)
  *   is bounded by what was actually transferred; see rndis_rx.h.
  */
 
 #include "drivers/usb/rndis.h"
 #include "drivers/usb/rndis_rx.h"
+#include "drivers/usb/usb_class_gate.h"
 #include "drivers/usb/usb_net.h"
 
 #include "arch/x86_64/serial.h"
@@ -114,7 +121,6 @@ static_assert(sizeof(RndisPacketHeader) == 44, "RNDIS_PACKET_MSG header must be 
 
 struct RndisState
 {
-    bool online;
     u8 slot_id;
     u8 mac[6];
     u8 ctrl_iface; // class-IFACE wIndex for SEND_/GET_ENCAPSULATED
@@ -125,7 +131,8 @@ struct RndisState
     u32 next_request_id;
     u32 device_max_xfer;
     u32 packet_alignment;
-    u32 iface_index;
+    net::NetInterfaceBinding binding; // owned stack binding; generation 0 = none
+    bool rx_task_started;             // the single rndis-rx task is running
 
     mm::PhysAddr rx_buf_phys;
     u8* rx_buf_virt;
@@ -138,9 +145,19 @@ struct RndisState
 
 constinit RndisState g_state = {};
 
+// Binds every transfer to the device incarnation brought up (see
+// usb_class_gate.h). Open == the driver is online.
+constinit UsbClassGate g_gate = {};
+
 // Serialises TX: one bulk-OUT transfer and one writer of tx_buf at a
 // time. Held across XhciBulkPoll (which sleeps), so a sleeping mutex.
 constinit ::duetos::sched::Mutex g_tx_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
+
+// Serialises the binding lifecycle (probe / bring-up vs the detach
+// callback). Lock order: g_life_mutex before g_tx_mutex; the detach
+// path never takes g_tx_mutex (the gate drain covers TX).
+constinit ::duetos::sched::Mutex g_life_mutex = {
     .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 // Little-endian u32 read/write helpers — RNDIS messages are LE on
@@ -366,9 +383,9 @@ bool RndisParseConfig(const u8* buf, u32 total, RndisState& s)
     }
     if (got_ctrl_iface && got_bulk_in && got_bulk_out)
     {
-        // Stash config_value in s for later SET_CONFIGURATION.
-        // Re-use the iface_index field temporarily — replaced
-        // before BringUp returns.
+        // BringUp reads bConfigurationValue straight from the
+        // descriptor (cfg[5]) for SET_CONFIGURATION, so the parsed
+        // copy is not kept.
         (void)config_value;
         return true;
     }
@@ -384,14 +401,13 @@ u32 TxLimitBytes()
     return (dev_max != 0 && dev_max < kTxBufBytes) ? dev_max : kTxBufBytes;
 }
 
-// Caller holds g_tx_mutex.
+// Caller holds g_tx_mutex and is inside g_gate.
 bool RndisSendLocked(const u8* data, u32 len)
 {
     // A device MaxTransferSize too small for the header alone admits
     // no frame at all (and must not underflow the bound below).
     const u32 limit = TxLimitBytes();
-    if (!g_state.online || data == nullptr || len == 0 || limit <= sizeof(RndisPacketHeader) ||
-        len > limit - sizeof(RndisPacketHeader))
+    if (data == nullptr || len == 0 || limit <= sizeof(RndisPacketHeader) || len > limit - sizeof(RndisPacketHeader))
         return false;
     // A previous transfer that timed out may still be queued: the
     // controller can read tx_buf until its completion arrives. Reap it
@@ -456,90 +472,163 @@ bool RndisSendLocked(const u8* data, u32 len)
 bool RndisSendImpl(const u8* data, u32 len)
 {
     ::duetos::sched::MutexLock(&g_tx_mutex);
-    const bool ok = RndisSendLocked(data, len);
+    bool ok = false;
+    if (UsbClassGateEnter(g_gate))
+    {
+        ok = RndisSendLocked(data, len);
+        UsbClassGateLeave(g_gate);
+    }
     ::duetos::sched::MutexUnlock(&g_tx_mutex);
     return ok;
 }
 
-bool TxTrampoline(u32 iface_index, const void* frame, u64 len)
+bool TxTrampoline(void* driver_context, u32 iface_index, const void* frame, u64 len)
 {
+    (void)driver_context;
     (void)iface_index;
     if (len == 0 || len > kTxBufBytes - sizeof(RndisPacketHeader))
         return false;
     return RndisSendImpl(static_cast<const u8*>(frame), static_cast<u32>(len));
 }
 
+// One RX step on the bound device; the caller is inside g_gate. Returns
+// the ticks to sleep after leaving the gate.
+u64 RxPollOnce(u64& pending_trb)
+{
+    if (pending_trb == 0)
+    {
+        pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_in_ep, g_state.rx_buf_phys, kRxBufBytes);
+        if (pending_trb == 0)
+            return 10;
+    }
+    u32 got = kPollNoCompletion;
+    // Short timeout per poll cycle so an offline transition is
+    // noticed promptly. Keep the same pending_trb across timeouts
+    // so the ring does not wrap or race DMA against rx_buf_virt
+    // parsing.
+    if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, pending_trb, &got, /*timeout_us=*/5000))
+    {
+        pending_trb = 0;
+        if (got > kRxBufBytes)
+            got = kRxBufBytes;
+        // Each transfer can carry one or more RNDIS_PACKET_MSG
+        // records back to back; rndis_rx.h bounds every device-
+        // supplied length against the bytes actually received.
+        const RndisRxWalkResult walk =
+            RndisWalkRxRecords(g_state.rx_buf_virt, got,
+                               [](const u8* frame, u32 frame_len)
+                               {
+                                   ++g_state.stats.rx_packets;
+                                   g_state.stats.rx_bytes += frame_len;
+                                   duetos::net::NetStackInjectRx(g_state.binding, frame, frame_len);
+                               });
+        g_state.stats.rx_dropped += walk.dropped;
+        return 0;
+    }
+    if (got != kPollNoCompletion)
+    {
+        pending_trb = 0;
+        ++g_state.stats.rx_dropped;
+        return 10;
+    }
+    return 1;
+}
+
+// The single RX task (spawned once, reused across re-probes). Each step
+// runs inside g_gate, so a detach waits for it to leave the xHCI calls
+// before the buffers go; a TRB pending on an earlier incarnation is
+// forgotten (that slot was disabled).
 void RxPollEntry(void*)
 {
     u64 pending_trb = 0;
+    u64 pending_token = 0;
     for (;;)
     {
-        if (!g_state.online)
+        if (!UsbClassGateEnter(g_gate))
         {
             pending_trb = 0;
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
-        if (pending_trb == 0)
-        {
-            pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_in_ep, g_state.rx_buf_phys, kRxBufBytes);
-            if (pending_trb == 0)
-            {
-                duetos::sched::SchedSleepTicks(10);
-                continue;
-            }
-        }
-        u32 got = kPollNoCompletion;
-        // Short timeout per poll cycle so an offline transition is
-        // noticed promptly. Keep the same pending_trb across timeouts
-        // so the ring does not wrap or race DMA against rx_buf_virt
-        // parsing.
-        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, pending_trb, &got, /*timeout_us=*/5000))
+        const u64 token = UsbClassGateToken(g_gate);
+        if (token != pending_token)
         {
             pending_trb = 0;
-            if (got > kRxBufBytes)
-                got = kRxBufBytes;
-            // Each transfer can carry one or more RNDIS_PACKET_MSG
-            // records back to back; rndis_rx.h bounds every device-
-            // supplied length against the bytes actually received.
-            const RndisRxWalkResult walk =
-                RndisWalkRxRecords(g_state.rx_buf_virt, got,
-                                   [](const u8* frame, u32 frame_len)
-                                   {
-                                       ++g_state.stats.rx_packets;
-                                       g_state.stats.rx_bytes += frame_len;
-                                       duetos::net::NetStackInjectRx(g_state.iface_index, frame, frame_len);
-                                   });
-            g_state.stats.rx_dropped += walk.dropped;
+            pending_token = token;
         }
-        else if (got != kPollNoCompletion)
-        {
-            pending_trb = 0;
-            ++g_state.stats.rx_dropped;
-            duetos::sched::SchedSleepTicks(10);
-        }
-        else
-        {
-            duetos::sched::SchedSleepTicks(1);
-        }
+        const u64 sleep_ticks = RxPollOnce(pending_trb);
+        UsbClassGateLeave(g_gate);
+        if (sleep_ticks != 0)
+            duetos::sched::SchedSleepTicks(sleep_ticks);
     }
 }
 
-void ReleaseDmaBuffers()
+// Drop the DMA buffer references. `free_frames` returns them to the
+// allocator; without it they are quarantined (leaked on purpose) because
+// the controller may still DMA into them.
+void ForgetDmaBuffers(bool free_frames)
 {
-    if (g_state.rx_buf_phys != mm::kNullFrame)
-        mm::FreeFrame(g_state.rx_buf_phys);
-    if (g_state.tx_buf_phys != mm::kNullFrame)
-        mm::FreeFrame(g_state.tx_buf_phys);
+    if (free_frames)
+    {
+        if (g_state.rx_buf_phys != mm::kNullFrame)
+            mm::FreeFrame(g_state.rx_buf_phys);
+        if (g_state.tx_buf_phys != mm::kNullFrame)
+            mm::FreeFrame(g_state.tx_buf_phys);
+    }
+    else if (g_state.rx_buf_phys != mm::kNullFrame || g_state.tx_buf_phys != mm::kNullFrame)
+    {
+        KLOG_WARN("drivers/usb/rndis", "slot not released by the controller - RX/TX buffers quarantined");
+    }
     g_state.rx_buf_phys = mm::kNullFrame;
     g_state.tx_buf_phys = mm::kNullFrame;
     g_state.rx_buf_virt = nullptr;
     g_state.tx_buf_virt = nullptr;
+    g_state.tx_pending_trb = 0;
+}
+
+void ReleaseDmaBuffers()
+{
+    ForgetDmaBuffers(/*free_frames=*/true);
+}
+
+// Unbind the network interface. False while the stack still holds
+// admitted callbacks (DrainTimedOut): the receipt is kept and the next
+// probe retries before binding anything new.
+bool ReleaseNetBinding()
+{
+    if (!duetos::net::NetInterfaceBindingIsValid(g_state.binding))
+        return true;
+    const duetos::net::NetInterfaceUnbindResult r =
+        duetos::net::NetStackUnbindInterface(g_state.binding, kUsbNetUnbindDrainTicks);
+    if (r == duetos::net::NetInterfaceUnbindResult::DrainTimedOut)
+    {
+        KLOG_WARN_V("drivers/usb/rndis", "network unbind drain timed out - retrying on next probe, iface",
+                    g_state.binding.iface_index);
+        return false;
+    }
+    g_state.binding = duetos::net::kInvalidNetInterfaceBinding;
+    return true;
+}
+
+// Retire the current binding. The gate is closed; when its drain timed
+// out the caller passes dma_released=false, so the buffers a worker still
+// inside may read stay valid (quarantined) and are never freed.
+void RetireBinding(bool dma_released)
+{
+    g_state.stats.online = false;
+    (void)ReleaseNetBinding();
+    ForgetDmaBuffers(dma_released);
+    g_state.slot_id = 0;
 }
 
 bool BringUp(u8 slot_id)
 {
     KLOG_TRACE_SCOPE("drivers/usb/rndis", "BringUp");
+    // The device incarnation this bring-up binds to; every later transfer
+    // is checked against it (usb_class_gate.h).
+    const u64 device_token = xhci::XhciDeviceToken(slot_id);
+    if (device_token == 0)
+        return false;
     g_state.slot_id = slot_id;
     g_state.next_request_id = 0;
 
@@ -621,19 +710,26 @@ bool BringUp(u8 slot_id)
     g_state.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.tx_buf_phys));
     g_state.tx_pending_trb = 0;
 
+    // A device that vanished (or was reset) during bring-up is not bound.
+    if (xhci::XhciDeviceToken(slot_id) != device_token)
+    {
+        ReleaseDmaBuffers();
+        return false;
+    }
+
     duetos::net::MacAddress mac{};
     for (u32 i = 0; i < 6; ++i)
         mac.octets[i] = g_state.mac[i];
-    // Bind before going online: TxTrampoline refuses frames until
-    // `online`, and a failed bind leaves nothing to unwind but the
-    // (never submitted) DMA buffers.
-    if (!UsbNetBindFreeInterface(mac, TxTrampoline, &g_state.iface_index))
+    // Bind before opening the gate: TxTrampoline refuses frames until
+    // then, and a failed bind leaves nothing to unwind but the (never
+    // submitted) DMA buffers.
+    if (!UsbNetBindFreeInterface(mac, TxTrampoline, nullptr, &g_state.binding))
     {
         KLOG_ERROR("drivers/usb/rndis", "no free network-stack interface slot");
         ReleaseDmaBuffers();
         return false;
     }
-    g_state.online = true;
+    UsbClassGateOpen(g_gate, slot_id, device_token);
     g_state.stats.online = true;
     g_state.stats.slot_id = slot_id;
     for (u32 i = 0; i < 6; ++i)
@@ -655,21 +751,38 @@ bool BringUp(u8 slot_id)
     arch::SerialWrite(" bulk_out=");
     arch::SerialWriteHex(g_state.bulk_out_ep);
     arch::SerialWrite(" iface=");
-    arch::SerialWriteHex(g_state.iface_index);
+    arch::SerialWriteHex(g_state.binding.iface_index);
     arch::SerialWrite("\n");
 
-    duetos::sched::SchedCreate(RxPollEntry, nullptr, "rndis-rx");
-    duetos::net::DhcpStart(g_state.iface_index);
+    if (!g_state.rx_task_started)
+        g_state.rx_task_started = duetos::sched::SchedCreate(RxPollEntry, nullptr, "rndis-rx").created;
+    duetos::net::DhcpStart(g_state.binding.iface_index);
     return true;
 }
 
-} // namespace
-
-bool RndisProbe()
+bool ProbeLocked()
 {
-    KLOG_TRACE_SCOPE("drivers/usb/rndis", "Probe");
-    if (g_state.online)
-        return true;
+    if (UsbClassGateIsOpen(g_gate))
+    {
+        const u64 token = UsbClassGateToken(g_gate);
+        if (xhci::XhciDeviceToken(g_state.slot_id) == token)
+            return true;
+        // The device was reset under the binding without a detach callback
+        // (xHCI shutdown / restart). Its slot is gone; whether the halted
+        // controller released the buffers is unknown, so quarantine them.
+        if (UsbClassGateCloseAndDrain(g_gate, token) != UsbClassGateDrain::NotBound)
+            RetireBinding(/*dma_released=*/false);
+    }
+    // A worker left inside by a timed-out drain must leave before a new
+    // binding overwrites the state it may still read.
+    if (!UsbClassGateWaitIdle(g_gate))
+    {
+        KLOG_WARN("drivers/usb/rndis", "probe deferred - a worker of the previous binding is still inside the gate");
+        return false;
+    }
+    // An earlier unbind that timed out still holds a stack slot.
+    if (!ReleaseNetBinding())
+        return false;
 
     // The xHCI event-ring consumer routes completions by TRB, so the
     // control / bulk transfers below need no pause of the poll task.
@@ -682,11 +795,42 @@ bool RndisProbe()
         if (BringUp(slots[i]))
             return true;
         // Reset for next attempt.
-        g_state.online = false;
         g_state.slot_id = 0;
         g_state.stats.online = false;
     }
     return false;
+}
+
+} // namespace
+
+bool RndisProbe()
+{
+    KLOG_TRACE_SCOPE("drivers/usb/rndis", "Probe");
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    const bool ok = ProbeLocked();
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return ok;
+}
+
+bool RndisDetachDevice(u64 device_token, bool dma_released)
+{
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, device_token);
+    if (drain == UsbClassGateDrain::TimedOut)
+    {
+        // A worker is still inside the gate (stuck in an upper-stack
+        // callback): its buffers stay valid (quarantined) and the next
+        // probe waits for the gate to go idle before it binds anything.
+        KLOG_WARN_V("drivers/usb/rndis", "detach drain timed out - worker still inside, buffers quarantined, token",
+                    device_token);
+    }
+    if (drain != UsbClassGateDrain::NotBound)
+    {
+        RetireBinding(dma_released && drain == UsbClassGateDrain::Drained);
+        KLOG_INFO_V("drivers/usb/rndis", "device detached - offline, token", device_token);
+    }
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return drain != UsbClassGateDrain::NotBound;
 }
 
 RndisStats RndisStatsRead()

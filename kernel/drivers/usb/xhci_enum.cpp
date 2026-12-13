@@ -26,6 +26,9 @@
 #include "mm/page.h"
 #include "time/timekeeper.h"
 #include "drivers/usb/xhci_internal.h"
+#include "drivers/usb/btusb.h"
+#include "drivers/usb/cdc_ecm.h"
+#include "drivers/usb/rndis.h"
 #include "drivers/usb/usb_audio.h"
 #include "drivers/input/hid_gamepad.h"
 
@@ -90,11 +93,148 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
         asm volatile("pause" : : : "memory");
 #endif
     }
+    // The HID poll task holds hid_busy across one report hand-off and TRB
+    // re-queue (HidConsumerClaim). `gone` and the new generation are
+    // already published, so once we own it no later claim on this
+    // incarnation succeeds.
+    while (__atomic_exchange_n(&dev.hid_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("pause" : : : "memory");
+#endif
+    }
     ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
     if (keep_gone)
         __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
+}
+
+bool HidConsumerClaim(DeviceState& dev, u32 expected_gen)
+{
+    // Try once: the only other holder is ResetDeviceState, and a record
+    // under reset is a dying (or not yet live) incarnation whose
+    // completion must be dropped anyway.
+    if (__atomic_exchange_n(&dev.hid_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
+        return false;
+    if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&dev.device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+    {
+        __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+void HidConsumerRelease(DeviceState& dev)
+{
+    __atomic_store_n(&dev.hid_busy, 0u, __ATOMIC_RELEASE);
+}
+
+namespace
+{
+
+// Every DMA page a DeviceState can own: device + input context, EP0
+// ring, descriptor scratch, one ring + report buffer per HID endpoint,
+// the bulk pair, the interrupt-IN ring (btusb events / hub status
+// change) and the interrupt-OUT ring + staging buffer.
+constexpr u32 kMaxDevicePages = 4u + 2u * kMaxHidInterfacesPerPort + 5u;
+
+u32 CollectDevicePages(const DeviceState& dev, mm::PhysAddr (&pages)[kMaxDevicePages])
+{
+    u32 n = 0u;
+    auto take = [&](mm::PhysAddr p)
+    {
+        if (p != 0u && n < kMaxDevicePages)
+            pages[n++] = p;
+    };
+    take(dev.device_ctx_phys);
+    take(dev.input_ctx_phys);
+    take(dev.ep0_ring_phys);
+    take(dev.scratch_phys);
+    for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
+    {
+        take(dev.hid_eps[e].ring_phys);
+        take(dev.hid_eps[e].buf_phys);
+    }
+    take(dev.bulk_in_ring_phys);
+    take(dev.bulk_out_ring_phys);
+    take(dev.evt_in_ring_phys);
+    take(dev.int_out_ring_phys);
+    take(dev.int_out_buf_phys);
+    return n;
+}
+
+constinit u64 g_quarantined_pages = 0;
+
+// A page the controller may still reference (its Disable Slot / Configure
+// Endpoint never completed, or the controller vanished mid-teardown) must
+// not go back to the allocator: a recycled frame would take the late DMA.
+// It is leaked on purpose and counted.
+void QuarantinePages(u32 count, const char* why)
+{
+    if (count == 0u)
+        return;
+    const u64 total = __atomic_add_fetch(&g_quarantined_pages, static_cast<u64>(count), __ATOMIC_RELAXED);
+    KLOG_WARN_2V("drivers/usb/xhci", why, "pages", static_cast<u64>(count), "total_quarantined", total);
+}
+
+} // namespace
+
+// Retire a device record. With `dma_released` (the slot was never handed
+// to the controller, or its Disable Slot completed) every DMA page goes
+// back to the frame allocator; otherwise the pages are quarantined.
+void TeardownDeviceState(DeviceState& dev, bool dma_released, bool keep_gone)
+{
+    mm::PhysAddr pages[kMaxDevicePages]; // [0, n) filled below; no aggregate init (no memset in the kernel)
+    const u32 n = CollectDevicePages(dev, pages);
+    // ResetDeviceState publishes `gone` and a new generation, nulls the
+    // bulk / interrupt rings under their locks, drains the EP0 and
+    // interrupt-OUT users (ep0_in_use / int_out_busy) and the HID poll
+    // task (hid_busy, see HidConsumerClaim) before it wipes the record,
+    // so no user of these pages is left when they are freed below.
+    ResetDeviceState(dev, keep_gone);
+    if (!dma_released)
+    {
+        QuarantinePages(n, "device torn down while the controller may own its DMA pages - quarantined");
+        return;
+    }
+    for (u32 i = 0u; i < n; ++i)
+        mm::FreeFrame(pages[i]);
+}
+
+namespace
+{
+
+// Park a record whose Address Device timed out or was refused. The
+// controller has seen its device context and the slot is still Enabled,
+// so its pages may be reused only once a Disable Slot for that slot
+// completes. The record stays in_use but `gone`, which hides it from
+// DeviceForSlot, the HID poll task and the class drivers, until
+// DisableSlotAndRetireParked or XhciPortDetach (which finds it by port)
+// tears it down with that Disable Slot's result.
+void ParkDeviceRecord(DeviceState& dev)
+{
+    __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+}
+
+} // namespace
+
+bool DisableSlotAndRetireParked(Runtime& rt, u8 slot_id)
+{
+    const bool released = XhciDisableSlot(rt, slot_id);
+    const u8 ctrlr_idx = (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
+                             ? u8(rt.info - g_controllers)
+                             : u8(0);
+    for (u32 i = 0u; i < kMaxDevicesTotal; ++i)
+    {
+        DeviceState& dev = g_devices[i];
+        if (__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) && XhciIsDeviceGone(dev) && dev.ctrlr_idx == ctrlr_idx &&
+            dev.slot_id == slot_id)
+            TeardownDeviceState(dev, released);
+    }
+    return released;
 }
 
 DeviceState* AllocDeviceSlot()
@@ -293,7 +433,7 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
     void* devctx_virt = nullptr;
     if (!AllocZeroPage(&dev->device_ctx_phys, &devctx_virt) || !XhciPhysAddressAllowed(dev->device_ctx_phys, rt.ac64))
     {
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
     }
 
@@ -301,7 +441,7 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
     if (!AllocZeroPage(&dev->input_ctx_phys, &dev->input_ctx_virt) ||
         !XhciPhysAddressAllowed(dev->input_ctx_phys, rt.ac64))
     {
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
     }
 
@@ -309,7 +449,7 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
     void* ep0_virt = nullptr;
     if (!AllocZeroPage(&dev->ep0_ring_phys, &ep0_virt) || !XhciPhysAddressAllowed(dev->ep0_ring_phys, rt.ac64))
     {
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
     }
     dev->ep0_ring = static_cast<Trb*>(ep0_virt);
@@ -329,7 +469,7 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
     void* scratch_virt = nullptr;
     if (!AllocZeroPage(&dev->scratch_phys, &scratch_virt) || !XhciPhysAddressAllowed(dev->scratch_phys, rt.ac64))
     {
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
     }
     dev->scratch_virt = static_cast<u8*>(scratch_virt);
@@ -351,8 +491,9 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
                                    0, u32(dev->slot_id) << 24);
     if (cmd_phys == 0)
     {
+        // The command never reached the ring: nothing references the pages.
         rt.dcbaa[dev->slot_id] = 0;
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        TeardownDeviceState(*dev, /*dma_released=*/true);
         return false;
     }
     u32 status = 0;
@@ -363,7 +504,10 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
         arch::SerialWriteHex(dev->slot_id);
         arch::SerialWrite("\n");
         rt.dcbaa[dev->slot_id] = 0;
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        // The controller may still be executing the command against the
+        // input / device contexts: park the record until the caller's
+        // Disable Slot (ordered after it on the command ring) settles it.
+        ParkDeviceRecord(*dev);
         return false;
     }
     const u32 code = (status >> 24) & 0xFF;
@@ -383,7 +527,10 @@ bool AddressDeviceWithTopology(Runtime& rt, PortRecord& port, const XhciSlotTopo
         arch::SerialWriteHex(dev->slot_id);
         arch::SerialWrite("\n");
         rt.dcbaa[dev->slot_id] = 0;
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        // The slot stays Enabled after a refused Address Device and the
+        // controller has seen the device context: park the record until the
+        // caller's Disable Slot completes (or fails, which quarantines).
+        ParkDeviceRecord(*dev);
         return false;
     }
     port.addressed = true;
@@ -415,8 +562,8 @@ bool FetchDeviceDescriptor(Runtime& rt, PortRecord& port)
 
     const u8* d = dev->scratch_virt;
     port.max_packet_size_0 = d[7];
-    port.vendor_id = u16(d[8]) | (u16(d[9]) << 8);
-    port.product_id = u16(d[10]) | (u16(d[11]) << 8);
+    port.vendor_id = u16(u32(d[8]) | (u32(d[9]) << 8));
+    port.product_id = u16(u32(d[10]) | (u32(d[11]) << 8));
     port.device_class = d[4];
     port.device_subclass = d[5];
     port.device_protocol = d[6];
@@ -444,7 +591,7 @@ bool FetchAndParseConfig(Runtime& rt, PortRecord& port)
     if (!DoControlIn(rt, dev, /*bmRequestType=*/0x80, kUsbReqGetDescriptor, kUsbDescriptorConfig, /*wIndex=*/0,
                      /*wLength=*/u16(kConfigDescriptorHeaderBytes), "GET_DESCRIPTOR(Config,hdr)"))
         return false;
-    const u16 total_len = u16(dev->scratch_virt[2]) | (u16(dev->scratch_virt[3]) << 8);
+    const u16 total_len = u16(u32(dev->scratch_virt[2]) | (u32(dev->scratch_virt[3]) << 8));
     if (total_len < kConfigDescriptorHeaderBytes)
         return false;
 
@@ -591,15 +738,25 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     if (xfer_mps == 0u)
         return false;
 
-    // Allocate the transfer ring + report buffer.
+    // Allocate the transfer ring + report buffer. Nothing has been handed
+    // to the controller yet, so a failure frees whatever was allocated.
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
     if (!AllocZeroPage(&ring_phys, &ring_virt) || !XhciPhysAddressAllowed(ring_phys, rt.ac64))
+    {
+        if (ring_phys != 0)
+            mm::FreeFrame(ring_phys);
         return false;
+    }
     mm::PhysAddr buf_phys = 0;
     void* buf_virt = nullptr;
     if (!AllocZeroPage(&buf_phys, &buf_virt) || !XhciPhysAddressAllowed(buf_phys, rt.ac64))
+    {
+        mm::FreeFrame(ring_phys);
+        if (buf_phys != 0)
+            mm::FreeFrame(buf_phys);
         return false;
+    }
 
     ep->ring_phys = ring_phys;
     ep->ring = static_cast<Trb*>(ring_virt);
@@ -630,10 +787,31 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
                                        dev->ctx_entries_high_water);
     PatchInputSlotContextTopology(dev->input_ctx_virt, rt.ctx_bytes, dev->topology, dev->speed,
                                   dev->ctx_entries_high_water);
+    // The caller releases `ep` on failure (ReleaseHidEndpoint zeroes it),
+    // so every failure below first settles the ring + buffer: freed when
+    // the controller never accepted the endpoint, quarantined when it may
+    // own them.
+    auto drop_pages = [&](bool controller_may_own)
+    {
+        if (controller_may_own)
+            QuarantinePages(2u, "HID endpoint abandoned while the controller may own its ring - quarantined");
+        else
+        {
+            mm::FreeFrame(ep->ring_phys);
+            mm::FreeFrame(ep->buf_phys);
+        }
+        ep->ring_phys = 0;
+        ep->ring = nullptr;
+        ep->buf_phys = 0;
+        ep->buf_virt = nullptr;
+    };
     const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(dev->input_ctx_phys),
                                    u32(dev->input_ctx_phys >> 32), 0, u32(dev->slot_id) << 24);
     if (cmd_phys == 0)
+    {
+        drop_pages(/*controller_may_own=*/false);
         return false;
+    }
     u32 cc = 0;
     u8 slot_out = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &slot_out))
@@ -641,6 +819,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
         arch::SerialWrite("[xhci]   Configure Endpoint timed out slot=");
         arch::SerialWriteHex(dev->slot_id);
         arch::SerialWrite("\n");
+        drop_pages(/*controller_may_own=*/true);
         return false;
     }
     const u32 code = (cc >> 24) & 0xFF;
@@ -656,6 +835,7 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
         arch::SerialWrite(" ep=");
         arch::SerialWriteHex(iface.ep_addr);
         arch::SerialWrite("\n");
+        drop_pages(/*controller_may_own=*/false);
         return false;
     }
 
@@ -663,7 +843,12 @@ bool ConfigureHidInterruptIn(Runtime& rt, DeviceState* dev, HidEndpoint* ep, con
     // has a TRB to fill when the device has something to report.
     const u64 trb_phys = HidEnqueueNormalTrb(ep, ep->buf_phys, xfer_mps);
     if (trb_phys == 0)
+    {
+        // The endpoint is configured: the controller owns the ring until
+        // the slot is disabled.
+        drop_pages(/*controller_may_own=*/true);
         return false;
+    }
     ep->outstanding_phys = trb_phys;
     for (u32 i = 0; i < 8; ++i)
         ep->prev[i] = 0;
@@ -960,13 +1145,28 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
     if (hub_dev == nullptr || hub_dev->input_ctx_virt == nullptr)
         return false;
 
+    // The hub's status-change interrupt-IN ring. It is recorded in the
+    // device's generic interrupt-IN slot (evt_in_*) once the controller
+    // accepts the endpoint, so TeardownDeviceState frees it with the rest
+    // of the device's pages.
+    // GAP: the status-change endpoint is configured but never primed or
+    // polled, so a device plugged into a downstream hub port after the
+    // initial scan is not seen (a root-port detach still tears the whole
+    // subtree down) — revisit with a per-route-string downstream detach /
+    // reattach path and a QEMU `device_add` hub-port smoke.
+    mm::PhysAddr ring_phys = 0;
+    Trb* ring = nullptr;
+    u8 dci = 0u;
     if (int_ep_addr != 0u && int_mps != 0u)
     {
-        mm::PhysAddr ring_phys = 0;
         void* ring_virt = nullptr;
         if (!AllocZeroPage(&ring_phys, &ring_virt) || !XhciPhysAddressAllowed(ring_phys, rt.ac64))
+        {
+            if (ring_phys != 0u)
+                mm::FreeFrame(ring_phys);
             return false;
-        auto* ring = static_cast<Trb*>(ring_virt);
+        }
+        ring = static_cast<Trb*>(ring_virt);
         const u32 ring_slots = mm::kPageSize / sizeof(Trb);
         Trb& link = ring[ring_slots - 1u];
         link.param_lo = u32(ring_phys);
@@ -974,7 +1174,7 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
         link.status = 0u;
         link.control = (kTrbTypeLink << 10) | (1u << 1) | 1u;
 
-        const u8 dci = EndpointDci(int_ep_addr);
+        dci = EndpointDci(int_ep_addr);
         if (dci > hub_dev->ctx_entries_high_water)
             hub_dev->ctx_entries_high_water = dci;
         const u32 xhci_int = HidXhciInterval(hub_dev->speed, int_interval);
@@ -997,12 +1197,39 @@ bool ConfigureHubSlotContext(Runtime& rt, DeviceState* hub_dev, u8 int_ep_addr, 
     const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(hub_dev->input_ctx_phys),
                                    u32(hub_dev->input_ctx_phys >> 32), 0u, u32(hub_dev->slot_id) << 24);
     if (cmd_phys == 0u)
+    {
+        if (ring_phys != 0u)
+            mm::FreeFrame(ring_phys);
         return false;
+    }
     u32 cc = 0u;
     u8 slot_out = 0u;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &slot_out))
+    {
+        if (ring_phys != 0u)
+            QuarantinePages(1u, "hub Configure Endpoint timed out - status-change ring quarantined");
         return false;
-    return ((cc >> 24) & 0xFFu) == kCompletionCodeSuccess;
+    }
+    if (((cc >> 24) & 0xFFu) != kCompletionCodeSuccess)
+    {
+        if (ring_phys != 0u)
+            mm::FreeFrame(ring_phys);
+        return false;
+    }
+    if (ring_phys != 0u)
+    {
+        XhciSpinLockGuard guard(hub_dev->evt_in_lock);
+        hub_dev->evt_in_ep_addr = int_ep_addr;
+        hub_dev->evt_in_dci = dci;
+        hub_dev->evt_in_mps = int_mps;
+        hub_dev->evt_in_ring_phys = ring_phys;
+        hub_dev->evt_in_ring = ring;
+        hub_dev->evt_in_ring_slots = mm::kPageSize / sizeof(Trb);
+        hub_dev->evt_in_ring_idx = 0u;
+        hub_dev->evt_in_ring_cycle = 1u;
+        hub_dev->evt_in_ready = true;
+    }
+    return true;
 }
 
 void BringUpEnumeratedHidInterfaces(Runtime& rt, ControllerInfo& info, PortRecord& rec)
@@ -1235,8 +1462,10 @@ void EnumerateHubDownstream(Runtime& rt, ControllerInfo& info, PortRecord& hub_p
         if (!AddressDeviceWithTopology(rt, child_rec, child_topo))
         {
             // A slot whose Disable Slot failed stays enabled in the
-            // controller and keeps counting against slots_enabled.
-            if (XhciDisableSlot(rt, child_slot) && info.slots_enabled > 0u)
+            // controller and keeps counting against slots_enabled. The
+            // record a timed-out / refused Address Device parked is retired
+            // with that Disable Slot's result.
+            if (DisableSlotAndRetireParked(rt, child_slot) && info.slots_enabled > 0u)
                 --info.slots_enabled;
             continue;
         }
@@ -1317,6 +1546,7 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
         any_dev_found = true;
         DeviceState* dev = &g_devices[i];
         const u8 slot_id = dev->slot_id;
+        const u64 device_token = XhciMakeDeviceToken(i, __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE));
         __atomic_store_n(&dev->gone, true, __ATOMIC_RELEASE);
         for (u32 e = 0u; e < kMaxHidInterfacesPerPort; ++e)
         {
@@ -1331,10 +1561,25 @@ bool XhciPortDetach(u32 ctrlr_idx, u8 port_num)
         }
         if (slot_id != 0u)
             (void)UsbAudioDetachSlot(slot_id);
-        if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots &&
-            !XhciDisableSlot(rt, slot_id))
-            slot_disable_failed = true;
-        ResetDeviceState(*dev, /*keep_gone=*/false);
+        // The device's DMA pages (and its class drivers' buffers) may be
+        // reused only once the controller has dropped the slot: a slot that
+        // was never enabled, or whose Disable Slot completed. A failed
+        // Disable Slot or a vanished controller quarantines them instead.
+        bool dma_released = (slot_id == 0u);
+        if (slot_id != 0u && !XhciIsControllerGone(rt) && rt.cmd_ring != nullptr && slot_id <= rt.max_slots)
+        {
+            if (XhciDisableSlot(rt, slot_id))
+                dma_released = true;
+            else
+                slot_disable_failed = true;
+        }
+        // Class drivers bound to this exact incarnation stop their workers,
+        // unbind, and release (or quarantine) their buffers before the
+        // record is reset and its slot id can be handed to a new device.
+        (void)CdcEcmDetachDevice(device_token, dma_released);
+        (void)RndisDetachDevice(device_token, dma_released);
+        (void)BtusbDetachDevice(device_token, dma_released);
+        TeardownDeviceState(*dev, dma_released);
     }
 
     if (!any_dev_found && !rec.connected && !rec.slot_ok)

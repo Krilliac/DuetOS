@@ -80,4 +80,13 @@ struct CdcEcmStats
 
 CdcEcmStats CdcEcmStatsRead();
 
+/// Detach callback, run by XhciPortDetach for every device it retires.
+/// When CDC-ECM is bound to the incarnation `device_token`
+/// (xhci::XhciDeviceToken at bring-up) it closes its binding gate, waits
+/// for the RX worker and any TX out of the xHCI calls, unbinds the
+/// network interface, and frees its DMA buffers when `dma_released`
+/// (the controller dropped the slot) or quarantines them otherwise.
+/// Returns true iff the driver was bound to that device. Task context.
+bool CdcEcmDetachDevice(u64 device_token, bool dma_released);
+
 } // namespace duetos::drivers::usb

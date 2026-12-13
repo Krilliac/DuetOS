@@ -73,4 +73,12 @@ struct RndisStats
 
 RndisStats RndisStatsRead();
 
+/// Detach callback, run by XhciPortDetach for every device it retires.
+/// Same contract as CdcEcmDetachDevice: when RNDIS is bound to
+/// `device_token` it closes its gate, drains the RX worker and TX,
+/// unbinds the network interface and frees (dma_released) or
+/// quarantines its DMA buffers. Returns true iff it was bound there.
+/// Task context.
+bool RndisDetachDevice(u64 device_token, bool dma_released);
+
 } // namespace duetos::drivers::usb

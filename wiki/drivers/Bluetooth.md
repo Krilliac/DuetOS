@@ -171,6 +171,32 @@ the connection manager** — LE scan/connect, SMP pairing, GATT
 keyboard registered, the ACL→keystroke path is fully real and
 self-tested.
 
+btusb binds to the xHCI device token it brought up through a
+`UsbClassGate` (`usb_class_gate.h`, same model as the USB NIC drivers
+in [USB](USB.md#rndis)): both pumps, ACL TX (now serialised by a TX
+mutex, with a timed-out bulk-OUT keeping its buffer until reaped) and
+every HCI command sender run inside the gate. On hot-unplug
+`XhciPortDetach` (and `XhciShutdown`) calls `BtusbDetachDevice`,
+which closes the gate, waits at most `kUsbClassGateDrainTicks` for the
+pumps and senders to leave the xHCI calls, unhooks the HID ACL sink,
+unregisters the diag adapter and frees (or, if the controller kept the
+slot or a worker is still inside after the bound, quarantines) its DMA
+buffers; the pump tasks are spawned once and reused by the next
+`bt probe`, which first waits for the gate to go idle. `BtusbSendAcl`
+reports the result of its own transfer (`AclTxGated`), not a stats
+delta another sender could move. `test_btusb_lifecycle_w3sc2` (real
+`btusb.cpp`) pins the detach, the token re-check and the TX paths.
+Bring-up also reads
+the device descriptor, classifies the adapter against the vendor
+silicon table and, when it wants a patch, checks for a validated blob
+under `/lib/firmware` (`BtusbTryLoadFirmware`), recording VID/PID,
+`fw_required` and `fw_staged` in the stats. GAP: the patch is not
+streamed — the `BtusbFwPatch*` framing models one generic opcode stream
+while real silicon needs per-family sequencing (Intel bootloader-mode
+version / CSS / signature fragments, Realtek ROM-version query and
+per-chip patch selection, MediaTek WMT), so the adapter runs its ROM
+firmware.
+
 ## H4 Framing — `hci_rust` Crate
 
 [`kernel/net/hci_rust/`](../../kernel/net/hci_rust/) is a small Rust

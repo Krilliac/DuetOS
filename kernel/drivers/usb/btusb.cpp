@@ -4,6 +4,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "drivers/usb/usb.h"
+#include "drivers/usb/usb_class_gate.h"
 #include "drivers/usb/xhci.h"
 #include "loader/firmware_loader.h"
 #include "log/klog.h"
@@ -15,6 +16,7 @@
 #include "net/bluetooth/hid.h"
 #include "net/bluetooth/l2cap.h"
 #include "sched/sched.h"
+#include "sync/lockdep.h"
 #endif
 
 namespace duetos::drivers::usb
@@ -122,6 +124,7 @@ constexpr u8 kReqTypeStandardOut = 0x00; // host->dev | standard | device
 
 constexpr u8 kUsbReqGetDescriptor = 0x06;
 constexpr u8 kUsbReqSetConfiguration = 0x09;
+constexpr u8 kDescTypeDevice = 0x01;
 constexpr u8 kDescTypeConfig = 0x02;
 constexpr u8 kDescTypeInterface = 0x04;
 constexpr u8 kDescTypeEndpoint = 0x05;
@@ -152,7 +155,6 @@ constexpr u32 kEvtRxBufBytes = 260; // HCI event max = 2-byte hdr + 255 params.
 
 struct BtusbState
 {
-    bool online;
     u8 slot_id;
     u8 acl_in_ep;
     u16 acl_in_mps;
@@ -168,6 +170,9 @@ struct BtusbState
     u8* evt_buf_virt;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
+    u64 tx_pending_trb; // timed-out bulk-OUT TRB still owning tx_buf, 0 = none
+    bool evt_task_started;
+    bool acl_task_started;
     BtusbAclTxHook acl_tx_hook;
     void* acl_tx_ctx;
     BtusbAclIngressHook acl_ingress_hook;
@@ -178,6 +183,21 @@ struct BtusbState
 };
 
 constinit BtusbState g_state{};
+
+// Binds every transfer after bring-up to the device incarnation brought
+// up (usb_class_gate.h). Open == the driver is online.
+constinit UsbClassGate g_gate = {};
+
+// Serialises ACL TX: one bulk-OUT transfer and one writer of tx_buf at a
+// time (BtusbSendAcl callers and the RX pump's ATT confirmations).
+constinit ::duetos::sched::Mutex g_tx_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
+
+// Serialises the binding lifecycle (probe / bring-up vs the detach
+// callback). Lock order: g_life_mutex before g_tx_mutex; the detach
+// path never takes g_tx_mutex (the gate drain covers TX).
+constinit ::duetos::sched::Mutex g_life_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = ::duetos::sync::kLockClassUnclassified};
 
 // L2CAP reassembly for the ingress hook (Vol 4 Part E 5.4.2 PB flag).
 // LE controllers fragment at their ACL buffer size (often 27 bytes), so
@@ -299,24 +319,82 @@ bool SendHciCommand(u8 slot_id, const u8* cmd, u16 cmd_len)
     return ok;
 }
 
-// ACL egress sink registered with the HID stack: ship one host->
-// controller ACL packet (today only the small ATT Handle Value
-// Confirmation) out the bulk-OUT endpoint. Called from the single
-// ACL RX pump task (BtHidDeliverAcl), so the shared tx buffer needs
-// no extra serialisation; the short poll bounds the RX-pump stall.
-void AclTxSink(const u8* pkt, u32 len)
+// One ACL packet out the bulk-OUT endpoint. Caller holds g_tx_mutex
+// and is inside g_gate. A transfer that timed out keeps tx_buf (the
+// controller may still read it) until its completion is reaped; frames
+// offered meanwhile are dropped. Returns whether this packet completed.
+bool AclTxLocked(const u8* pkt, u32 len)
 {
-    if (pkt == nullptr || len == 0 || g_state.tx_buf_virt == nullptr || !g_state.online)
-        return;
-    if (len > mm::kPageSize)
-        return; // confirmations are ~9 bytes; never near a page
+    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    if (g_state.tx_buf_virt == nullptr)
+        return false;
+    if (g_state.tx_pending_trb != 0)
+    {
+        u32 reaped = kPollNoCompletion;
+        (void)xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_out_ep, g_state.tx_pending_trb, &reaped,
+                                 /*timeout_us=*/0);
+        if (reaped == kPollNoCompletion)
+            return false;
+        g_state.tx_pending_trb = 0;
+    }
     for (u32 i = 0; i < len; ++i)
         g_state.tx_buf_virt[i] = pkt[i];
     const u64 trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_out_ep, g_state.tx_buf_phys, len);
     if (trb == 0)
-        return;
-    if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_out_ep, trb, nullptr, /*timeout_us=*/50000))
+        return false;
+    u32 sent = kPollNoCompletion;
+    if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_out_ep, trb, &sent, /*timeout_us=*/50000))
+    {
         ++g_state.stats.acl_packets_tx;
+        return true;
+    }
+    if (sent == kPollNoCompletion)
+    {
+        // GAP: no Stop Endpoint / Set TR Dequeue reclaim of a bulk-OUT TRB
+        // that never completes — ACL TX stays paused until it does or the
+        // adapter is re-probed; revisit with xHCI endpoint recovery.
+        g_state.tx_pending_trb = trb;
+        KLOG_WARN_V("drivers/usb/btusb", "ACL bulk-OUT timed out - TX paused until it completes, trb", trb);
+    }
+    return false;
+}
+
+// One ACL packet on the bound adapter: g_tx_mutex, then the gate.
+bool AclTxGated(const u8* pkt, u32 len)
+{
+    if (pkt == nullptr || len == 0)
+        return false;
+    if (len > mm::kPageSize)
+        return false; // never near a page (confirmations are ~9 bytes)
+    bool ok = false;
+    ::duetos::sched::MutexLock(&g_tx_mutex);
+    if (UsbClassGateEnter(g_gate))
+    {
+        ok = AclTxLocked(pkt, len);
+        UsbClassGateLeave(g_gate);
+    }
+    ::duetos::sched::MutexUnlock(&g_tx_mutex);
+    return ok;
+}
+
+// ACL egress sink registered with the HID stack: ship one host->
+// controller ACL packet (today only the small ATT Handle Value
+// Confirmation) out the bulk-OUT endpoint. Called from the ACL RX pump
+// task (BtHidDeliverAcl) and from BtusbSendAcl; g_tx_mutex serialises
+// the shared tx buffer and the short poll bounds the RX-pump stall.
+void AclTxSink(const u8* pkt, u32 len)
+{
+    (void)AclTxGated(pkt, len);
+}
+
+// HCI command down EP0 on the bound adapter (public API callers).
+bool SendHciCommandGated(const u8* cmd, u16 cmd_len)
+{
+    if (!UsbClassGateEnter(g_gate))
+        return false;
+    const bool ok = SendHciCommand(g_state.slot_id, cmd, cmd_len);
+    UsbClassGateLeave(g_gate);
+    return ok;
 }
 
 // Parse + act on one HCI event packet from the interrupt-IN
@@ -375,106 +453,202 @@ void ProcessHciEvent(const u8* buf, u32 len)
     }
 }
 
-// HCI event pump: drain the interrupt-IN endpoint and feed each
-// event through ProcessHciEvent. Retain any timed-out pending TRB
-// until completion so the ring cannot wrap onto live buffers.
-void EvtRxEntry(void*)
+// One HCI event-pump step on the bound adapter (caller inside g_gate).
+// Retains a timed-out pending TRB until completion so the ring cannot
+// wrap onto live buffers. Returns the ticks to sleep after the gate.
+u64 EvtRxOnce(u64& pending_trb)
 {
     constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    if (pending_trb == 0)
+    {
+        pending_trb =
+            xhci::XhciInterruptInSubmit(g_state.slot_id, g_state.event_in_ep, g_state.evt_buf_phys, kEvtRxBufBytes);
+        if (pending_trb == 0)
+            return 10;
+    }
+    u32 got = kPollNoCompletion;
+    if (xhci::XhciInterruptInPoll(g_state.slot_id, g_state.event_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+    {
+        pending_trb = 0;
+        if (got >= 2 && got <= kEvtRxBufBytes)
+            ProcessHciEvent(g_state.evt_buf_virt, got);
+        return 0;
+    }
+    if (got != kPollNoCompletion)
+    {
+        pending_trb = 0;
+        return 10;
+    }
+    return 1;
+}
+
+// One ACL RX step (caller inside g_gate): drain bulk-IN ACL packets and
+// hand each to the HID upper stack. One report = one short ACL packet in
+// practice; the stack tolerates fragmentation anyway.
+u64 AclRxOnce(u64& pending_trb)
+{
+    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    if (pending_trb == 0)
+    {
+        pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_in_ep, g_state.rx_buf_phys, kAclRxBufBytes);
+        if (pending_trb == 0)
+            return 10;
+    }
+    u32 got = kPollNoCompletion;
+    if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+    {
+        pending_trb = 0;
+        if (got <= kAclRxBufBytes && AclAcceptLen(got))
+        {
+            ++g_state.stats.acl_packets_rx;
+            g_state.stats.acl_bytes_rx += got;
+            BtusbDeliverAclPacket(g_state.rx_buf_virt, got);
+        }
+        else
+        {
+            ++g_state.stats.acl_short_drops;
+        }
+        return 0;
+    }
+    if (got != kPollNoCompletion)
+    {
+        pending_trb = 0;
+        ++g_state.stats.acl_short_drops;
+        return 10;
+    }
+    return 1;
+}
+
+// Shared pump loop (one task per endpoint, spawned once and reused across
+// re-probes). Each step runs inside g_gate so a detach waits for it to
+// leave the xHCI calls; a TRB pending on an earlier incarnation is
+// forgotten (that slot was disabled).
+void PumpLoop(u64 (*step)(u64& pending_trb))
+{
     u64 pending_trb = 0;
+    u64 pending_token = 0;
     for (;;)
     {
-        if (!g_state.online)
+        if (!UsbClassGateEnter(g_gate))
         {
             pending_trb = 0;
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
-        if (pending_trb == 0)
-        {
-            pending_trb =
-                xhci::XhciInterruptInSubmit(g_state.slot_id, g_state.event_in_ep, g_state.evt_buf_phys, kEvtRxBufBytes);
-            if (pending_trb == 0)
-            {
-                duetos::sched::SchedSleepTicks(10);
-                continue;
-            }
-        }
-        u32 got = kPollNoCompletion;
-        if (xhci::XhciInterruptInPoll(g_state.slot_id, g_state.event_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+        const u64 token = UsbClassGateToken(g_gate);
+        if (token != pending_token)
         {
             pending_trb = 0;
-            if (got >= 2 && got <= kEvtRxBufBytes)
-                ProcessHciEvent(g_state.evt_buf_virt, got);
+            pending_token = token;
         }
-        else if (got != kPollNoCompletion)
-        {
-            pending_trb = 0;
-            duetos::sched::SchedSleepTicks(10);
-        }
-        else
-        {
-            duetos::sched::SchedSleepTicks(1);
-        }
+        const u64 sleep_ticks = step(pending_trb);
+        UsbClassGateLeave(g_gate);
+        if (sleep_ticks != 0)
+            duetos::sched::SchedSleepTicks(sleep_ticks);
     }
 }
 
-// Real, wired keyboard data path: drain bulk-IN ACL packets and
-// hand each to the HID upper stack. One report = one short ACL
-// packet in practice; the stack tolerates fragmentation anyway.
+void EvtRxEntry(void*)
+{
+    PumpLoop(EvtRxOnce);
+}
+
+// Real, wired keyboard data path (see AclRxOnce).
 void AclRxEntry(void*)
 {
-    using namespace duetos::net::bluetooth;
-    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
-    u64 pending_trb = 0;
-    for (;;)
+    PumpLoop(AclRxOnce);
+}
+
+// Drop the DMA buffer references; `free_frames` returns them to the
+// allocator, otherwise they are quarantined (the controller may still
+// DMA into them).
+void ForgetDmaBuffers(bool free_frames)
+{
+    mm::PhysAddr* const bufs[] = {&g_state.rx_buf_phys, &g_state.evt_buf_phys, &g_state.tx_buf_phys};
+    bool quarantined = false;
+    for (mm::PhysAddr* b : bufs)
     {
-        if (!g_state.online)
-        {
-            pending_trb = 0;
-            duetos::sched::SchedSleepTicks(10);
+        if (*b == mm::kNullFrame)
             continue;
-        }
-        if (pending_trb == 0)
-        {
-            pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_in_ep, g_state.rx_buf_phys, kAclRxBufBytes);
-            if (pending_trb == 0)
-            {
-                duetos::sched::SchedSleepTicks(10);
-                continue;
-            }
-        }
-        u32 got = kPollNoCompletion;
-        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_in_ep, pending_trb, &got, /*timeout_us=*/100000))
-        {
-            pending_trb = 0;
-            if (got <= kAclRxBufBytes && AclAcceptLen(got))
-            {
-                ++g_state.stats.acl_packets_rx;
-                g_state.stats.acl_bytes_rx += got;
-                BtusbDeliverAclPacket(g_state.rx_buf_virt, got);
-            }
-            else
-            {
-                ++g_state.stats.acl_short_drops;
-            }
-        }
-        else if (got != kPollNoCompletion)
-        {
-            pending_trb = 0;
-            ++g_state.stats.acl_short_drops;
-            duetos::sched::SchedSleepTicks(10);
-        }
+        if (free_frames)
+            mm::FreeFrame(*b);
         else
-        {
-            duetos::sched::SchedSleepTicks(1);
-        }
+            quarantined = true;
+        *b = mm::kNullFrame;
     }
+    if (quarantined)
+        KLOG_WARN("drivers/usb/btusb", "slot not released by the controller - DMA buffers quarantined");
+    g_state.rx_buf_virt = nullptr;
+    g_state.evt_buf_virt = nullptr;
+    g_state.tx_buf_virt = nullptr;
+    g_state.tx_pending_trb = 0;
+}
+
+// Retire the current binding. The gate is closed; when its drain timed
+// out the caller passes dma_released=false, so the buffers a worker still
+// inside may read stay valid (quarantined) and are never freed.
+void RetireBinding(bool dma_released)
+{
+    g_state.stats.online = false;
+    duetos::net::bluetooth::BtHidSetAclSink(nullptr);
+    if (g_state.diag_slot_valid)
+    {
+        duetos::net::bluetooth::BluetoothDiagUnregisterAdapter(g_state.diag_slot);
+        g_state.diag_slot_valid = false;
+    }
+    ForgetDmaBuffers(dma_released);
+    g_state.slot_id = 0;
+}
+
+// Classify the adapter by VID/PID against the vendor silicon table and,
+// when it wants a patch, check whether a validated blob is staged under
+// /lib/firmware. Records the outcome in the stats (`bt` shell) and logs
+// it. The adapter then runs on its ROM firmware either way.
+void ClassifyVendorFirmware(u8 slot_id)
+{
+    g_state.stats.vendor_id = 0;
+    g_state.stats.product_id = 0;
+    g_state.stats.fw_required = false;
+    g_state.stats.fw_staged = false;
+    u8 dd[18];
+    if (!xhci::XhciControlIn(slot_id, kReqTypeStandardIn, kUsbReqGetDescriptor, u16(u16(kDescTypeDevice) << 8), 0, dd,
+                             sizeof(dd)) ||
+        dd[0] < sizeof(dd) || dd[1] != kDescTypeDevice)
+        return;
+    g_state.stats.vendor_id = ReadLe16Local(dd + 8);
+    g_state.stats.product_id = ReadLe16Local(dd + 10);
+    BtusbDeviceMatch match;
+    if (!BtusbClassifyDevice(g_state.stats.vendor_id, g_state.stats.product_id, &match) || !match.requires_firmware)
+        return;
+    g_state.stats.fw_required = true;
+    BtusbFwPatchState st;
+    BtusbFwPatchInit(&st, match);
+    u32 blob_size = 0;
+    g_state.stats.fw_staged = BtusbTryLoadFirmware(&st, &blob_size);
+    // GAP: the vendor patch download is not streamed to the controller.
+    // The BtusbFwPatch* framing models one generic opcode stream, while
+    // real silicon needs per-family sequencing (Intel bootloader-mode
+    // version / CSS / signature fragments, Realtek ROM-version query and
+    // per-chip patch selection from the epatch, MediaTek WMT), so sending
+    // it would hand invented commands to real hardware. The adapter runs
+    // its ROM firmware — revisit per vendor family against real adapters.
+    KLOG_WARN_2V("drivers/usb/btusb",
+                 g_state.stats.fw_staged ? "adapter wants a vendor patch (staged, not downloaded) - ROM firmware"
+                                         : "adapter wants a vendor patch (none staged) - ROM firmware",
+                 "vid", g_state.stats.vendor_id, "pid", g_state.stats.product_id);
+    if (g_state.stats.fw_staged)
+        KLOG_DEBUG_V("drivers/usb/btusb", "staged patch blob bytes", blob_size);
 }
 
 bool BringUp(u8 slot_id)
 {
     KLOG_TRACE_SCOPE("drivers/usb/btusb", "BringUp");
+
+    // The adapter incarnation this bring-up binds to; every later
+    // transfer is checked against it (usb_class_gate.h).
+    const u64 device_token = xhci::XhciDeviceToken(slot_id);
+    if (device_token == 0)
+        return false;
 
     // GET_DESCRIPTOR(Config) header first to learn wTotalLength,
     // then the full descriptor.
@@ -535,6 +709,7 @@ bool BringUp(u8 slot_id)
         return false;
     }
     g_state.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_state.tx_buf_phys));
+    g_state.tx_pending_trb = 0;
 
     g_state.slot_id = slot_id;
     g_state.acl_in_ep = acl_in;
@@ -579,6 +754,8 @@ bool BringUp(u8 slot_id)
         }
     }
 
+    ClassifyVendorFirmware(slot_id);
+
     // HCI identity bring-up. With the event endpoint drained, the
     // EvtRxEntry pump reads the Command_Complete answers and stamps
     // the diag adapter (version + BD_ADDR). Build via the shared
@@ -596,7 +773,15 @@ bool BringUp(u8 slot_id)
     if (n != 0)
         SendHciCommand(slot_id, cmd, u16(n));
 
-    g_state.online = true;
+    // An adapter that vanished (or was reset) during bring-up is not bound.
+    // No transfer has used the DMA buffers yet (the pumps run only while
+    // the gate is open), so the unwind frees them.
+    if (xhci::XhciDeviceToken(slot_id) != device_token)
+    {
+        RetireBinding(/*dma_released=*/true);
+        return false;
+    }
+    UsbClassGateOpen(g_gate, slot_id, device_token);
     g_state.stats.online = true;
     g_state.stats.slot_id = slot_id;
     g_state.stats.acl_in_ep = acl_in;
@@ -608,9 +793,12 @@ bool BringUp(u8 slot_id)
     // the RX pump can deliver an indication.
     duetos::net::bluetooth::BtHidSetAclSink(AclTxSink);
 
-    if (evt_ok)
-        duetos::sched::SchedCreate(EvtRxEntry, nullptr, "btusb-evt-rx");
-    duetos::sched::SchedCreate(AclRxEntry, nullptr, "btusb-acl-rx");
+    // One pump task per endpoint, spawned once and reused by every later
+    // bring-up (a pump only runs while the gate is open).
+    if (evt_ok && !g_state.evt_task_started)
+        g_state.evt_task_started = duetos::sched::SchedCreate(EvtRxEntry, nullptr, "btusb-evt-rx").created;
+    if (!g_state.acl_task_started)
+        g_state.acl_task_started = duetos::sched::SchedCreate(AclRxEntry, nullptr, "btusb-acl-rx").created;
     KLOG_INFO("drivers/usb/btusb", "online — ACL + event RX pumps started");
     return true;
 }
@@ -1005,14 +1193,33 @@ bool BtusbTryLoadFirmware(BtusbFwPatchState* st, u32* out_blob_size)
 
 #if !defined(DUETOS_HOST_TEST)
 
-bool BtusbProbe()
+namespace
 {
-    if (g_state.online)
-        return true;
 
-    xhci::XhciPauseEventConsumer(true);
-    duetos::sched::SchedSleepTicks(1);
+bool ProbeLocked()
+{
+    if (UsbClassGateIsOpen(g_gate))
+    {
+        const u64 token = UsbClassGateToken(g_gate);
+        if (xhci::XhciDeviceToken(g_state.slot_id) == token)
+            return true;
+        // The adapter was reset under the binding without a detach
+        // callback (xHCI shutdown / restart): retire it, quarantining the
+        // buffers since the halted controller's release is unknown.
+        if (UsbClassGateCloseAndDrain(g_gate, token) != UsbClassGateDrain::NotBound)
+            RetireBinding(/*dma_released=*/false);
+    }
+    // A worker left inside by a timed-out drain must leave before a new
+    // binding overwrites the state it may still read.
+    if (!UsbClassGateWaitIdle(g_gate))
+    {
+        KLOG_WARN("drivers/usb/btusb", "probe deferred - a worker of the previous binding is still inside the gate");
+        return false;
+    }
 
+    // The xHCI event-ring consumer routes completions by TRB (events it
+    // doesn't own go to the side cache our waits read), so bring-up needs
+    // no pause of the poll task.
     bool ok = false;
     u8 slot = xhci::XhciFindDeviceByClass(kUsbClassWireless, kUsbWirelessSubclassRf);
     if (slot != 0 && BringUp(slot))
@@ -1030,15 +1237,40 @@ bool BtusbProbe()
         }
     }
 
-    // Leave the consumer paused on success for the same reason
-    // cdc-ecm does: the ACL RX task races HidPollEntry on the
-    // shared event ring until the TRB-dispatch slice lands. With no
-    // HID device on a BT-only config the drain is a no-op.
-    if (!ok)
-        xhci::XhciPauseEventConsumer(false);
-    else
+    if (ok)
         (void)duetos::net::bluetooth::BtHostAttach(); // LE/SMP/GATT/SSP/SCO host stack
     return ok;
+}
+
+} // namespace
+
+bool BtusbProbe()
+{
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    const bool ok = ProbeLocked();
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return ok;
+}
+
+bool BtusbDetachDevice(u64 device_token, bool dma_released)
+{
+    ::duetos::sched::MutexLock(&g_life_mutex);
+    const UsbClassGateDrain drain = UsbClassGateCloseAndDrain(g_gate, device_token);
+    if (drain == UsbClassGateDrain::TimedOut)
+    {
+        // A worker is still inside the gate (stuck in an upper-stack
+        // callback): its buffers stay valid (quarantined) and the next
+        // probe waits for the gate to go idle before it binds anything.
+        KLOG_WARN_V("drivers/usb/btusb", "detach drain timed out - worker still inside, buffers quarantined, token",
+                    device_token);
+    }
+    if (drain != UsbClassGateDrain::NotBound)
+    {
+        RetireBinding(dma_released && drain == UsbClassGateDrain::Drained);
+        KLOG_INFO_V("drivers/usb/btusb", "adapter detached - offline, token", device_token);
+    }
+    ::duetos::sched::MutexUnlock(&g_life_mutex);
+    return drain != UsbClassGateDrain::NotBound;
 }
 
 BtusbStats BtusbStatsRead()
@@ -1089,27 +1321,23 @@ u32 BtusbBuildLeCreateConnectionCmd(u8* out, u32 out_cap, u16 scan_interval, u16
 
 bool BtusbLeSetScanEnable(bool enable, bool filter_duplicates)
 {
-    if (!g_state.online)
-        return false;
     u8 cmd[8];
     const u32 n = BtusbBuildLeScanEnableCmd(cmd, sizeof(cmd), enable, filter_duplicates);
     if (n == 0u)
         return false;
-    return SendHciCommand(g_state.slot_id, cmd, static_cast<u16>(n));
+    return SendHciCommandGated(cmd, static_cast<u16>(n));
 }
 
 bool BtusbLeCreateConnection(u8 peer_addr_type, const u8 peer_addr[6], u16 conn_interval_min, u16 conn_interval_max,
                              u16 supervision_timeout)
 {
-    if (!g_state.online)
-        return false;
     u8 cmd[32];
     const u32 n = BtusbBuildLeCreateConnectionCmd(cmd, sizeof(cmd), /*scan_interval=*/0x0060u, /*scan_window=*/0x0030u,
                                                   peer_addr_type, peer_addr, conn_interval_min, conn_interval_max,
                                                   /*max_latency=*/0u, supervision_timeout);
     if (n == 0u)
         return false;
-    return SendHciCommand(g_state.slot_id, cmd, static_cast<u16>(n));
+    return SendHciCommandGated(cmd, static_cast<u16>(n));
 }
 
 bool BtusbSendAcl(const u8* acl_pkt, u32 len)
@@ -1123,11 +1351,7 @@ bool BtusbSendAcl(const u8* acl_pkt, u32 len)
             ++g_state.stats.acl_packets_tx;
         return ok;
     }
-    if (!g_state.online || g_state.tx_buf_virt == nullptr)
-        return false;
-    const u64 before = g_state.stats.acl_packets_tx;
-    AclTxSink(acl_pkt, len);
-    return g_state.stats.acl_packets_tx > before;
+    return AclTxGated(acl_pkt, len);
 }
 
 bool BtusbSendL2capPdu(u16 acl_handle, const u8* l2cap_pdu, u32 pdu_len)
@@ -1166,11 +1390,11 @@ void BtusbSetHciEventHook(BtusbHciEventHook hook, void* ctx)
 
 bool BtusbSendHciCommand(const u8* cmd, u32 len)
 {
-    if (!g_state.online || cmd == nullptr || len < 3u || len > 3u + 255u)
+    if (cmd == nullptr || len < 3u || len > 3u + 255u)
         return false;
     if (len != 3u + static_cast<u32>(cmd[2]))
         return false; // header length must match the buffer
-    return SendHciCommand(g_state.slot_id, cmd, static_cast<u16>(len));
+    return SendHciCommandGated(cmd, static_cast<u16>(len));
 }
 
 namespace
