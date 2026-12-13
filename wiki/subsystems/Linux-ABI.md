@@ -207,9 +207,19 @@ portable `IoUringEngine` runs the ring:
 - *NO_MMAP publication order.* `IORING_SETUP_NO_MMAP` copies the CQE array
   first, then only kernel-owned header fields, with `cq_tail` last; user-owned
   `sq_tail`, `cq_head` and `cq_flags` are never overwritten.
+- *munmap of a ring mapping honours mseal.* `DoMunmap` checks the seal,
+  tears down the ring's borrowed mapping (`IoUringUnmapRange`) and releases
+  the remaining pages inside one VM transaction (`ScopedProcessRuntimeAccess`,
+  the lock `DoMseal` records under), seal check first. A sibling thread's
+  `mseal(2)` therefore lands either wholly before (munmap gets `-EPERM`, ring
+  intact) or wholly after (ring already gone); the dispatcher does no
+  pre-check of its own. Lock order: `vm_transaction_lock` ->
+  `g_io_uring_lock` (dropped before every address-space edit).
 
-Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp` and
-`test_iouring_b2_wave16.cpp`; boot coverage: `[io-uring-selftest] PASS`
+Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp`,
+`test_iouring_b2_wave16.cpp` and `test_linux_munmap_uring_seal_w3s.cpp`
+(munmap/mseal transaction, with the source contract in
+`tools/test/test-linux-mmap-vm-receipt-contract.py`); boot coverage: `[io-uring-selftest] PASS`
 (deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
 entry sweep).
 

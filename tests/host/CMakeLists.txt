@@ -6866,3 +6866,9 @@ target_sources(
 )
 # w3s-a2: lockless user-copy prewalk (mm/user_pte_walk.h) vs page-table reclaim: IRQ-masked per-page walk, single entry loads, PS entries fail closed.
 add_host_test(w3sa2_user_pte_walk)
+# w3s-a3: S10 munmap mseal check + io_uring ring teardown share one VM transaction (DoMunmap compiled verbatim).
+add_host_test(linux_munmap_uring_seal_w3s)
+target_compile_definitions(test_linux_munmap_uring_seal_w3s PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "u64 PageUp" lmus_page_up)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "void ReleaseJitPages" lmus_release_jit_pages)
+host_kernel_function(linux_munmap_uring_seal_w3s subsystems/linux/syscall_mm.cpp "i64 DoMunmap" lmus_do_munmap)

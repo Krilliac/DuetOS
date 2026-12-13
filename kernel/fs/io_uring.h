@@ -535,6 +535,10 @@ i64 IoUringTryMmap(core::Process* p, u64 addr, u64 len, u64 prot, u64 flags, u64
 
 /// Unmap any borrowed io_uring ring mappings falling within `[addr, addr + len)`
 /// and drop their `map_refs`. Returns number of pages unmapped.
+/// Called only from Linux `DoMunmap`, after its mseal check and with `p`'s
+/// `vm_transaction_lock` held. Must never take `vm_transaction_lock` itself:
+/// the order is vm_transaction_lock -> g_io_uring_lock, and `g_io_uring_lock`
+/// is dropped before every address-space edit.
 u64 IoUringUnmapRange(core::Process* p, u64 addr, u64 len);
 
 /// Boot-time kernel self-test (`[io-uring-selftest] PASS ...`).

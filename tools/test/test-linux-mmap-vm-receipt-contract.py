@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / "kernel/subsystems/linux/syscall_mm.cpp").read_text(encoding="utf-8")
 ADDRESS_SPACE_HEADER = (ROOT / "kernel/mm/address_space.h").read_text(encoding="utf-8")
 ADDRESS_SPACE_SOURCE = (ROOT / "kernel/mm/address_space.cpp").read_text(encoding="utf-8")
+DISPATCH_SOURCE = (ROOT / "kernel/subsystems/linux/syscall.cpp").read_text(encoding="utf-8")
 
 
 def code_only(source: str) -> str:
@@ -260,6 +261,31 @@ int visible = 7;
             "WalkToPteIn",
             "__atomic_compare_exchange_n(pte",
         )
+
+    def test_munmap_seal_check_and_io_uring_teardown_share_one_transaction(self) -> None:
+        # S10: the seal check and the io_uring ring teardown must both run
+        # inside DoMunmap's VM transaction, check first, so a sibling mseal(2)
+        # cannot land between them.
+        ordered(
+            self,
+            self.munmap,
+            "ScopedProcessRuntimeAccess runtime_access(p)",
+            "if (!runtime_access)",
+            "LinuxIsRangeSealed(p->pid, addr, aligned_len)",
+            "return kEPERM",
+            "IoUringUnmapRange(p, addr, aligned_len)",
+            "AddressSpaceUnmapUserPage",
+        )
+        self.assertEqual(self.munmap.count("IoUringUnmapRange"), 1)
+        dispatch = code_only(DISPATCH_SOURCE)
+        case_start = dispatch.find("case kSysMunmap:")
+        self.assertGreaterEqual(case_start, 0, "missing kSysMunmap dispatch case")
+        case_end = dispatch.find("case ", case_start + len("case kSysMunmap:"))
+        case_body = dispatch[case_start:case_end]
+        self.assertIn("DoMunmap(frame->rdi, frame->rsi)", case_body)
+        for hoisted in ("IoUringUnmapRange", "LinuxIsRangeSealed"):
+            with self.subTest(hoisted=hoisted):
+                self.assertNotIn(hoisted, case_body, "munmap step hoisted outside the VM transaction")
 
 
 if __name__ == "__main__":

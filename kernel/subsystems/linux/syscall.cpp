@@ -1397,20 +1397,11 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         break;
     }
     case kSysMunmap:
-        // DoMunmap re-checks seals inside its VM transaction (authoritative).
-        // This early check is NOT redundant: IoUringUnmapRange below tears
-        // down io_uring ring mappings outside that transaction, so a sealed
-        // ring must be refused before it runs.
-        if (const auto* cp = core::CurrentProcess();
-            cp != nullptr && LinuxIsRangeSealed(cp->pid, frame->rdi, frame->rsi))
-        {
-            rv = kEPERM;
-        }
-        else
-        {
-            (void)fs::IoUringUnmapRange(core::CurrentProcess(), frame->rdi, frame->rsi);
-            rv = DoMunmap(frame->rdi, frame->rsi);
-        }
+        // DoMunmap does the mseal check, the io_uring ring teardown and the
+        // page release inside one VM transaction. Do not hoist any of them
+        // out here: a check outside the transaction is a TOCTOU against a
+        // sibling thread's mseal(2).
+        rv = DoMunmap(frame->rdi, frame->rsi);
         break;
     case kSysArchPrctl:
         rv = DoArchPrctl(frame->rdi, frame->rsi);
