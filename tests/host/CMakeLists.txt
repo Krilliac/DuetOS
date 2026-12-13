@@ -6274,3 +6274,28 @@ target_compile_definitions(test_web_js_scoped_arena PRIVATE DUETOS_JS_ARENA_POIS
 if(NOT MSVC)
     target_compile_options(test_web_js_scoped_arena PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+
+# b1m: msvcp140 narrow-istream numeric extractors and the skipws gate. Compiles the
+# shipping userland/libs/msvcp140/msvcp140.c verbatim (GNU inline asm keeps it off
+# MSVC); the preloaded streambuf get area means no syscall is reached.
+if(NOT MSVC)
+    # The DLL's own -Wall -Wextra build stays the authority on its warnings; these
+    # cover only the host-strict extras (conversion / shadow / pedantic) and the
+    # helpers a single test does not call.
+    set(_b1m_msvcp140_host_flags
+        -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic
+        -Wno-unused-function -Wno-unused-variable -Wno-cast-function-type
+    )
+    add_executable(test_b1m_msvcp140_istream test_b1m_msvcp140_istream.c)
+    target_compile_options(test_b1m_msvcp140_istream PRIVATE ${_b1m_msvcp140_host_flags})
+    target_link_libraries(test_b1m_msvcp140_istream PRIVATE Threads::Threads)
+    add_test(NAME b1m_msvcp140_istream COMMAND test_b1m_msvcp140_istream)
+
+    # _Mtx_timedlock lost-wakeup regression: the same TU over a scripted strict
+    # single-wake futex (DUETOS_MSVCP140_HOST_FUTEX), since the kernel's
+    # SYS_WAKE_BY_ADDRESS wakes every waiter and so cannot expose the bug.
+    add_executable(test_b1m_msvcp140_mtx_timedlock test_b1m_msvcp140_mtx_timedlock.c)
+    target_compile_options(test_b1m_msvcp140_mtx_timedlock PRIVATE ${_b1m_msvcp140_host_flags})
+    target_link_libraries(test_b1m_msvcp140_mtx_timedlock PRIVATE Threads::Threads)
+    add_test(NAME b1m_msvcp140_mtx_timedlock COMMAND test_b1m_msvcp140_mtx_timedlock)
+endif()

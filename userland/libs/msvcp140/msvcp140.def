@@ -7,17 +7,17 @@
 LIBRARY msvcp140.dll
 
 EXPORTS
-    ; Throw helpers -> terminate()
-    ?_Xbad_alloc@std@@YAXXZ                       = msvcp_terminate
-    ?_Xbad_function_call@std@@YAXXZ               = msvcp_terminate
-    ?_Xlength_error@std@@YAXPEBD@Z                = msvcp_terminate
-    ?_Xout_of_range@std@@YAXPEBD@Z                = msvcp_terminate
-    ?_Xinvalid_argument@std@@YAXPEBD@Z            = msvcp_terminate
-    ?_Xoverflow_error@std@@YAXPEBD@Z              = msvcp_terminate
-    ?_Xruntime_error@std@@YAXPEBD@Z               = msvcp_terminate
-    ?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z = msvcp_terminate
-    ?_Throw_C_error@std@@YAXH@Z                   = msvcp_terminate
-    ?_Throw_Cpp_error@std@@YAXH@Z                 = msvcp_terminate
+    ; Throw helpers: raise real C++ exceptions through vcruntime140 (msvcp140_throw.c)
+    ?_Xbad_alloc@std@@YAXXZ                       = msvcp_xbad_alloc
+    ?_Xbad_function_call@std@@YAXXZ               = msvcp_xbad_function_call
+    ?_Xlength_error@std@@YAXPEBD@Z                = msvcp_xlength_error
+    ?_Xout_of_range@std@@YAXPEBD@Z                = msvcp_xout_of_range
+    ?_Xinvalid_argument@std@@YAXPEBD@Z            = msvcp_xinvalid_argument
+    ?_Xoverflow_error@std@@YAXPEBD@Z              = msvcp_xoverflow_error
+    ?_Xruntime_error@std@@YAXPEBD@Z               = msvcp_xruntime_error
+    ?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z = msvcp_xregex_error
+    ?_Throw_C_error@std@@YAXH@Z                   = msvcp_throw_c_error
+    ?_Throw_Cpp_error@std@@YAXH@Z                 = msvcp_throw_cpp_error
 
     ; Err-map & exception-state helpers -> return 0 / NULL
     ?_Syserror_map@std@@YAPEBDH@Z                 = msvcp_return_zero
@@ -31,19 +31,24 @@ EXPORTS
     ??2_Crt_new_delete@std@@SAPEAX_K@Z            = msvcp_crt_new
     ??3_Crt_new_delete@std@@SAXPEAX@Z             = msvcp_crt_delete
 
-    ; exception_ptr runtime
+    ; exception_ptr runtime (msvcp140_throw.c)
     ?__ExceptionPtrCreate@@YAXPEAX@Z              = msvcp_eptr_create
-    ?__ExceptionPtrDestroy@@YAXPEAX@Z             = msvcp_eptr_create
+    ?__ExceptionPtrDestroy@@YAXPEAX@Z             = msvcp_eptr_destroy
     ?__ExceptionPtrCopy@@YAXPEAXPEBX@Z            = msvcp_eptr_copy
-    ?__ExceptionPtrAssign@@YAXPEAXPEBX@Z          = msvcp_eptr_copy
-    ?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z  = msvcp_eptr_create
-    ?__ExceptionPtrCurrentException@@YAXPEAX@Z    = msvcp_eptr_create
-    ?__ExceptionPtrRethrow@@YAXPEBX@Z             = msvcp_terminate
+    ?__ExceptionPtrAssign@@YAXPEAXPEBX@Z          = msvcp_eptr_assign
+    ?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z  = msvcp_eptr_copy_exception
+    ?__ExceptionPtrCurrentException@@YAXPEAX@Z    = msvcp_eptr_current
+    ?__ExceptionPtrRethrow@@YAXPEBX@Z             = msvcp_eptr_rethrow
     ?__ExceptionPtrToBool@@YA_NPEBX@Z             = msvcp_eptr_to_bool
+    ?__ExceptionPtrCompare@@YA_NPEBX0@Z           = msvcp_eptr_compare
+    ?__ExceptionPtrSwap@@YAXPEAX0@Z               = msvcp_eptr_swap
 
     ; std::_Lockit / std::_Locinfo / std::locale::facet
-    ??0_Lockit@std@@QEAA@H@Z                      = msvcp_return_this
-    ??1_Lockit@std@@QEAA@XZ                       = msvcp_void_nop
+    ??0_Lockit@std@@QEAA@XZ                       = msvcp_lockit_ctor_default
+    ??0_Lockit@std@@QEAA@H@Z                      = msvcp_lockit_ctor
+    ??1_Lockit@std@@QEAA@XZ                       = msvcp_lockit_dtor
+    ?_Lockit_ctor@_Lockit@std@@SAXH@Z             = msvcp_lockit_static_ctor
+    ?_Lockit_dtor@_Lockit@std@@SAXH@Z             = msvcp_lockit_static_dtor
     ??0_Locinfo@std@@QEAA@PEBD@Z                  = msvcp_return_this
     ??1_Locinfo@std@@QEAA@XZ                      = msvcp_void_nop
     ??0facet@locale@std@@IEAA@_K@Z                = msvcp_return_this
@@ -87,6 +92,8 @@ EXPORTS
     ?id@?$numpunct@D@std@@2V0locale@2@A           = g_msvcp_id_numpunct_a DATA
     ?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A = g_msvcp_cerr DATA
     ?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A = g_msvcp_cout DATA
+    ?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A = g_msvcp_clog DATA
+    ?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A = g_msvcp_cin DATA
 
     ; _Fiopen
     ?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z          = msvcp_fiopen_a
@@ -211,6 +218,11 @@ EXPORTS
     ?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z = msvcp_is_seekg_off
     ?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z = msvcp_is_seekg_pos
     ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z = msvcp_is_ext_i32
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z = msvcp_is_ext_i32
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z = msvcp_is_ext_u32
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAK@Z = msvcp_is_ext_u32
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z = msvcp_is_ext_i64
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z = msvcp_is_ext_f64
     ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z = msvcp_is_ext_f32
     ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z = msvcp_is_ext_u64
 
@@ -368,9 +380,34 @@ EXPORTS
     msvcp_codecvt_w_in
     msvcp_codecvt_w_out
     msvcp_codecvt_unshift
+    msvcp_xbad_alloc
+    msvcp_xbad_function_call
+    msvcp_xlength_error
+    msvcp_xout_of_range
+    msvcp_xinvalid_argument
+    msvcp_xoverflow_error
+    msvcp_xruntime_error
+    msvcp_xregex_error
+    msvcp_throw_c_error
+    msvcp_throw_cpp_error
     msvcp_eptr_create
+    msvcp_eptr_destroy
     msvcp_eptr_copy
+    msvcp_eptr_assign
+    msvcp_eptr_copy_exception
+    msvcp_eptr_current
+    msvcp_eptr_rethrow
     msvcp_eptr_to_bool
+    msvcp_eptr_compare
+    msvcp_eptr_swap
+    msvcp_lockit_ctor
+    msvcp_lockit_ctor_default
+    msvcp_lockit_dtor
+    msvcp_lockit_static_ctor
+    msvcp_lockit_static_dtor
+    msvcp_is_ext_u32
+    msvcp_is_ext_i64
+    msvcp_is_ext_f64
     g_msvcp_id_cnt DATA
     g_msvcp_id_codecvt_a DATA
     g_msvcp_id_codecvt_w DATA
@@ -380,3 +417,5 @@ EXPORTS
     g_msvcp_id_numpunct_a DATA
     g_msvcp_cerr DATA
     g_msvcp_cout DATA
+    g_msvcp_clog DATA
+    g_msvcp_cin DATA

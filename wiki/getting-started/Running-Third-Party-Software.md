@@ -38,7 +38,7 @@ What PE programs need beyond today:
 
 | Need | Gap | Roadmap item |
 |------|-----|--------------|
-| C++ programs using exceptions, locale, iostreams | `msvcp140` throw helpers terminate the process; locale/stream shims are no-ops | Real `msvcp140` |
+| C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets and `notify_all_at_thread_exit` are still stubs and `std::system_error` is thrown as `runtime_error` (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
 | Installers (`.msi`), registry-heavy apps | 32-slot registry pool, no `msi.dll` ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth + `msi.dll` |
 | .NET / managed executables | Needs a hosted CLR; deferred | .NET through the Win32 path |
 | D3D / GPU apps | Rendering is CPU-side | GPU compute (Roadmap) |

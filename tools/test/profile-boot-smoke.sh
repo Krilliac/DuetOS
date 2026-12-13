@@ -323,6 +323,43 @@ case "${PROFILE}" in
             "[thunk_alias_smoke] kernelbase.dll GetTickCount PASS"
             "[thunk_alias_smoke] api-ms-win-core-sysinfo-l1-1-0.dll GetTickCount64 PASS"
             "[ring3-thunk-alias-smoke] PASS"
+            # msvcp140.dll runtime (C threads layer, std::_X* throwers caught in the PE,
+            # exception_ptr, _Lockit, std::cout). The cout text is the emitted output itself; each
+            # number is one atomic serial write (a whole-line match would be split by
+            # other tasks' log lines), so a regressed formatter fails here; the forbidden "] FAIL" pattern does not
+            # match ": FAIL", hence every PASS line is named.
+            'pe spawn name="ring3-msvcp-pe"'
+            "[msvcp] mutex-lock: PASS"
+            "[msvcp] mutex-threads: PASS"
+            "[msvcp] cond-handshake: PASS"
+            "[msvcp] cond-timeout: PASS"
+            "[msvcp] mtx-timedlock: PASS"
+            "[msvcp] thrd-sleep: PASS"
+            "[msvcp] lockit: PASS"
+            "[msvcp] x-out-of-range: PASS"
+            "[msvcp] x-length-error: PASS"
+            "[msvcp] x-invalid-arg: PASS"
+            "[msvcp] x-runtime-error: PASS"
+            "[msvcp] x-overflow-error: PASS"
+            "[msvcp] x-bad-alloc: PASS"
+            "[msvcp] x-bad-function: PASS"
+            "[msvcp] x-catch-all: PASS"
+            "[msvcp] x-catch-by-value: PASS"
+            "[msvcp] x-unwind-dtor: PASS"
+            "[msvcp] x-regex-error: PASS"
+            "[msvcp] throw-errors: PASS"
+            "[msvcp] eptr-roundtrip: PASS"
+            "[msvcp] eptr-extra: PASS"
+            "[msvcp] cout-text: hello from std::cout"
+            "[msvcp] cout-text: PASS"
+            "-2718281"
+            "3141592"
+            "3000000013"
+            "-5000000017"
+            "18446744073709551611"
+            "27182.8125"
+            "[msvcp] cout-numbers: PASS"
+            "[msvcp] RESULT PASS"
             "exit rc   val=0xbeef"
             "via-dll kernel32.dll!GetCurrentProcess"
             "via-dll kernel32.dll!GetCurrentThread"
@@ -505,9 +542,9 @@ fi
 
 # Forbidden backstop (PANIC / crash / triple fault / health escalate).
 for sig in "${forbidden[@]}"; do
-    if grep -aF "$sig" "${SERIAL_LOG}" > /dev/null; then
+    if grep -aF -- "$sig" "${SERIAL_LOG}" > /dev/null; then
         echo "FORBIDDEN (present): $sig"
-        grep -aF "$sig" "${SERIAL_LOG}" | head -3
+        grep -aF -- "$sig" "${SERIAL_LOG}" | head -3
         fail=1
     fi
 done
@@ -539,7 +576,7 @@ if grep -aqF '[boot-report] begin' "${SERIAL_LOG}"; then
     # The [boot-report] covers boot health only; per-profile scenario
     # output is still asserted explicitly.
     for sig in "${scenario[@]}"; do
-        if ! grep -aF "$sig" "${SERIAL_LOG}" > /dev/null; then
+        if ! grep -aF -- "$sig" "${SERIAL_LOG}" > /dev/null; then
             missing+=("$sig")
             fail=1
         fi
@@ -560,7 +597,7 @@ else
                 continue
             fi
         fi
-        if ! grep -aF "$sig" "${SERIAL_LOG}" > /dev/null; then
+        if ! grep -aF -- "$sig" "${SERIAL_LOG}" > /dev/null; then
             missing+=("$sig")
             fail=1
         fi
@@ -590,7 +627,7 @@ if [[ $fail -ne 0 ]]; then
     grep -aE '^  \[!\] crash analysis|^      hint   :|^      cause\? :|^      next   :' "${SERIAL_LOG}" || true
     echo "=== expected signature presence map ==="
     for sig in "${expected[@]}"; do
-        if grep -aF "$sig" "${SERIAL_LOG}" > /dev/null; then
+        if grep -aF -- "$sig" "${SERIAL_LOG}" > /dev/null; then
             printf '  PRESENT : %s\n' "$sig"
         else
             printf '  MISSING : %s\n' "$sig"

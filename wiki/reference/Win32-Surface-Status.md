@@ -1519,18 +1519,93 @@ lands with the image-load-config slice.
 | `memset` | REAL | `kOffMemset` |
 <!-- AUTO:thunks-by-dll END -->
 
-### msvcp140.dll  (~93 LOC)
+### msvcp140.dll  (~3,400 LOC across `msvcp140.c` + `msvcp140_throw.c`)
 
-C++ stdlib stubs. `?uncaught_exception@std@@YA_NXZ`,
-`?_Xbad_alloc@std@@YAXXZ`, etc. **STUB**: every body returns
-the safest default (false / no-throw / null). Real STL
-containers do work because their methods are inline-templated
-in the PE and don't actually call back here.
-`?_Random_device@std@@YAIXZ` (`std::random_device`) — REAL: 4 bytes
-from the kernel CSPRNG (`SYS_RANDOM_BYTES`); if the kernel cannot
-supply them it takes the `_Xruntime_error` path (process terminate,
-as for every throw helper here) instead of returning a predictable
-value.
+The C++ standard-library runtime. Template-heavy STL code (containers,
+algorithms, `std::string` members) runs inline in the PE; this DLL carries the
+out-of-line runtime those headers import.
+
+- **REAL: C++ exception throw path (`msvcp140_throw.c`).** `std::_Xbad_alloc`,
+  `_Xbad_function_call`, `_Xlength_error`, `_Xout_of_range`,
+  `_Xinvalid_argument`, `_Xoverflow_error`, `_Xruntime_error` and
+  `_Xregex_error` raise real C++ exceptions through
+  `vcruntime140!_CxxThrowException`. The MSVC EH metadata (ThrowInfo,
+  CatchableTypes, TypeDescriptors named `.?AVout_of_range@std@@` etc., RTTI
+  locators behind each vftable) is built in the DLL, so a PE's
+  `catch (const std::out_of_range&)` / `catch (const std::exception&)` /
+  `catch (std::exception e)` / `catch (...)` match and `what()` returns the
+  message. Pinned by `msvcp_pe` (spawned as `ring3-msvcp-pe` in the
+  `pe-winapi` smoke profile, which greps every `[msvcp] x-*: PASS` line and
+  `[msvcp] RESULT PASS`).
+- **REAL: `std::exception_ptr` (`__ExceptionPtr*`).** Create / Destroy / Copy /
+  Assign / Compare / Swap / ToBool / CurrentException / CopyException /
+  Rethrow over a reference-counted control block that owns a copy of the
+  in-flight record and thrown object; a pointer can be rethrown repeatedly.
+  GAP: a foreign (SEH) exception_ptr and an object over 1 KiB terminate on
+  rethrow; heap exhaustion while capturing yields a null exception_ptr.
+- **REAL: `std::_Lockit`.** One recursive mutex per lock kind (`_LOCK_LOCALE`
+  ... spare slots) over `_Mtx_*`; both constructors, the destructor and the
+  static `_Lockit_ctor/_dtor(int)` pair.
+- **REAL: C threads layer.** `_Mtx_*`, `_Cnd_*`, `_Thrd_*`, `xtime_get`,
+  `_Query_perf_*`, over `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS` /
+  `SYS_THREAD_CREATE` / `SYS_SLEEP_MS`. Waits really block (the expected value
+  is passed by value; it was a pointer before, which made every wait return at
+  once). `_Mtx_*` is a three-state futex word; a `_Mtx_timedlock` waiter that
+  leaves on timeout re-marks it contended first, so a fast-path locker's unlock
+  still wakes the remaining sleepers. The kernel wakes every waiter on an
+  address, which hides that hand-off, so the proof is the host test
+  `test_b1m_msvcp140_mtx_timedlock` over a strict single-wake futex model;
+  `msvcp_pe` smokes the same path on DuetOS.
+  `_Thrd_hardware_concurrency` reports 1, matching `GetSystemInfo`.
+  STUB: `_Cnd_register_at_thread_exit` / `_Cnd_unregister_at_thread_exit` /
+  `_Cnd_do_broadcast_at_thread_exit` (`std::notify_all_at_thread_exit`) need a
+  per-thread exit hook user DLLs do not have.
+- **REAL: narrow iostreams.** `std::cout`, `std::cerr`, `std::clog` write fd 1
+  through `SYS_WRITE`; `std::cin` reads the kernel stdin ring through
+  `SYS_STDIN_READ`. Extraction follows MSVC `num_get`: no digit stores 0 and
+  sets failbit, integer overflow clamps to the type limit and sets failbit,
+  a null destination fails the stream. Inserters for `int` / `unsigned` / `long long` /
+  `unsigned long long` / `float` / `double`, extractors for the same, `put` /
+  `write` / `read` / `peek`, `setw` (`setprecision` is stored but has no
+  effect on output). The base `streambuf` virtuals the DLL calls answer as the
+  STL base class does (eof from `overflow` / `underflow` / `pbackfail`,
+  `pos_type(-1)` from `seekoff` / `seekpos`). GAP: decimal only (no
+  hex/octal basefield, no exponent form), no `wcin`, no `std::getline`
+  instantiation, `cerr` is not a separate stream (it shares stdout), `cout`
+  does not honour `std::hex` / `showbase` and the other format flags, and
+  `double` prints as fixed point with up to four decimals (not `%g`); NaN
+  prints `nan`, an infinity or any finite value of magnitude >= 2^64 prints
+  `inf` / `-inf`, and a negative value that rounds to zero (including `-0.0`)
+  prints `-0`.
+- **REAL: `std::random_device`** (`?_Random_device@std@@YAIXZ`): 4 bytes from
+  the kernel CSPRNG (`SYS_RANDOM_BYTES`); when the kernel cannot supply them it
+  throws `std::runtime_error` through `_Xruntime_error` instead of returning a
+  predictable value.
+- **STUB: locale.** `std::locale`, facet `_Getcat` / `_Incref` / `_Decref`,
+  `_Locinfo`, `ctype` / `codecvt` / `collate` / `numpunct` entry points are
+  classic-locale shims (identity conversions, no real facet objects); `_Strcoll`
+  / `_Strxfrm` compare bytes. `std::locale("")` and facet lookups beyond the
+  classic set do not work.
+- **GAP: `std::system_error`.** `_Throw_Cpp_error(code)` takes MSVC's own
+  codes (0 busy, 1 invalid argument, 2 no such process, 3 not enough memory,
+  4 operation not permitted, 5 deadlock, 6 try again) and throws a
+  `std::runtime_error` with the STL's `thread0.cpp` message for that code;
+  `_Throw_C_error(code)` remaps a `_Thrd_*` result onto those codes the way
+  `thread0.cpp` does (nomem/timedout to try-again, busy to busy, error to
+  invalid argument; success or unknown aborts). There are no `error_category`
+  objects and the DLL throws `runtime_error` where the STL throws
+  `system_error` (`what()` is the bare message, where the STL's
+  `_System_error::_Makestr` appends `": "` and the category message), so
+  `catch (std::system_error&)` does not match. GAP: `regex_error::what()`
+  returns the bare class name, not MSVC's per-error text. GAP: a by-value
+  catch of a heap-message exception leaks the message copy until
+  `vcruntime140`'s `__std_exception_destroy` frees it (it is a no-op today). `_Syserror_map` /
+  `_Winerror_map` / `_Winerror_message` / `uncaught_exception(s)` return 0.
+
+Importing `vcruntime140.dll` (`_CxxThrowException`, `__current_exception`) and
+`ntdll.dll` (`RtlLookupFunctionEntry`) makes `msvcp140.dll` load those two DLLs
+as dependencies; `tools/build/build-msvcp140-dll.sh` generates their import
+libraries itself.
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 

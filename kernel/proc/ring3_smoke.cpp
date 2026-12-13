@@ -137,6 +137,7 @@
 #include "generated_delayload_pe.h"
 #include "generated_seh_pe_pe.h"
 #include "generated_cxxeh_pe.h"
+#include "generated_msvcp_pe.h"
 #include "generated_seh_try_pe.h"
 #include "generated_sync_smoke_pe.h"
 #include "generated_pe32_smoke_pe.h"
@@ -3367,6 +3368,10 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-iocp-overlapped-smoke", fs::generated::kBinIocpOverlappedSmokeBytes,
                         fs::generated::kBinIocpOverlappedSmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // msvcp140.dll runtime: C threads layer, std::_X* throwers caught in
+            // the PE, exception_ptr, _Lockit, std::cout. Prints [msvcp] RESULT PASS.
+            SpawnPeFile("ring3-msvcp-pe", fs::generated::kBinMsvcpPeBytes, fs::generated::kBinMsvcpPeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         }
         // Mixed-provider retirement fixture: the Wave 2-6 APIs are
         // intentionally imported across kernel32, kernelbase, and five

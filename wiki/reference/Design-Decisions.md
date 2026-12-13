@@ -16399,3 +16399,13 @@ Rejected alternatives:
 - A tracing or refcounting collector: it would need root enumeration across the interpreter, frame stacks and DOM host state, which is a much larger change to the kernel attack surface.
 - Copying results out and always rewinding: object graphs are not relocatable without a collector.
 - Scoping loop iterations: deferred, and recorded as a GAP.
+
+### msvcp140: real C++ throw path, C threads over futex, deliberate divergences from the STL
+
+- **`msvcp140.def` exports the C++ ABI names; `_Throw_Cpp_error` / `_Throw_C_error` are exported alongside `_Xlength_error` and friends.** The DLL is freestanding C (no kernel headers); every effect goes through syscalls or the `vcruntime140` / `ntdll` exports, so Win32 stays a facade.
+- **`_Throw_Cpp_error` takes MSVC's own code numbering and the `thread0.cpp` message table; `_Throw_C_error` remaps `_Thrd_*` results the way `thread0.cpp` does.** The DLL throws `std::runtime_error` where the STL throws `std::system_error`: there are no `error_category` objects yet, and `what()` is the bare message where `_System_error::_Makestr` appends `": "` plus the category message. A PE's `catch (std::system_error&)` therefore does not match; this is a declared GAP, not parity.
+- **`_Mtx_*` is a three-state futex word (0 free, 1 locked, 2 contended).** A waiter that wakes and leaves without acquiring (`_Mtx_timedlock` timeout) must first re-mark the word contended, so a fast-path locker cannot unlock without waking the remaining sleepers.
+- **Mutex hand-off is proven on the host against a strict single-wake futex, not on DuetOS.** `SYS_WAKE_BY_ADDRESS` wakes every waiter in the bucket, which the Win32 contract permits but which hides a lost wakeup, so no boot smoke can catch one. `test_b1m_msvcp140_mtx_timedlock` builds `msvcp140.c` with `DUETOS_MSVCP140_HOST_FUTEX` over a FIFO futex that wakes exactly one waiter and a test-driven clock. Ruled out: a timing-based in-guest regression test, which passes vacuously under wake-all.
+- **Streambuf vtable slots the DLL calls through typed pointers hold functions of exactly that type.** Generic `(void)` stubs in those slots are undefined behaviour (UBSan `-fsanitize=function`) and answered `'\0'` / a null `fpos*` where the base class answers eof / `pos_type(-1)`.
+
+(The "Not chosen: patching vcruntime140 from this lane" bullet is dropped, per the review nit.)

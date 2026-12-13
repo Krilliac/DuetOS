@@ -1171,24 +1171,24 @@ not done.
 
 ### Real `msvcp140`
 
-- **Status:** concurrency real; the C++ runtime proper is a stub layer.
-- **Today:** `userland/libs/msvcp140/msvcp140.c` (2485 lines, built by
-  `tools/build/build-msvcp140-dll.sh`) provides real `_Mtx_*` / `_Cnd_*` /
+- **Status:** concurrency, the `_X*` throwers, `__ExceptionPtr*`, `_Lockit` and
+  narrow cout/cin are real; locale, fstream and `std::system_error` are not.
+- **Today:** `userland/libs/msvcp140/` (`msvcp140.c` + `msvcp140_throw.c`, built
+  by `tools/build/build-msvcp140-dll.sh`) provides real `_Mtx_*` / `_Cnd_*` /
   `_Thrd_*` primitives over `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS` /
-  `SYS_THREAD_CREATE`. Every `std::_X*` throw helper maps to `msvcp_terminate`
-  and kills the process — there is no C++ EH from this DLL
-  (`msvcp140.def`, header comment and `msvcp140.c:992`). Locale, facet and
-  stream entry points are no-op or `msvcp_return_this` shims. Template-heavy
-  STL code works only because it is header-inline. **Doc drift:**
-  [Win32 Surface Status](Win32-Surface-Status.md) still describes this DLL as
-  "~93 LOC … every body returns the safest default"; refresh it when this
-  item moves.
-- **Scope:** real `std::exception` throw path: the `_X*` helpers raise a C++
-  exception through the landed SEH/unwind machinery instead of terminating;
-  real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale data;
-  `basic_ios` / `ostream` / `istream` / `fstream` over `kernel32` file APIs;
-  `std::string` out-of-line members MSVC code imports; `<filesystem>` and
-  `<regex>` error plumbing.
+  `SYS_THREAD_CREATE`; the `std::_X*` helpers raise real C++ exceptions through
+  vcruntime140's `_CxxThrowException`; `__ExceptionPtr*` and `std::_Lockit` are
+  real; narrow `cout` / `cerr` / `clog` / `cin` with decimal number extraction.
+  Pinned by the `msvcp_pe` test PE in the pe-winapi smoke. Still shims
+  (each carries a `// STUB:` / `// GAP:` marker): `std::locale` and facet data,
+  `std::system_error` / `error_category` (`_Throw_C_error` throws
+  `runtime_error`), `fstream`, `wcin`, hex/octal and exponent number parsing,
+  `notify_all_at_thread_exit`, and `regex_error` message text.
+- **Scope:** real `std::locale` / `facet` / `codecvt` / `ctype` classic-locale
+  data; `basic_ios` / `fstream` over `kernel32` file APIs; `std::string`
+  out-of-line members MSVC code imports; `std::system_error` with
+  `generic_category` / `system_category`; `<filesystem>` and `<regex>` error
+  plumbing; `wcin` and the remaining `ios_base` basefield formatting.
 - **Acceptance:** a PE built with MSVC (or clang-cl) that uses `try/catch` on
   `std::out_of_range`, `std::locale("")`, `std::ifstream` and `std::regex`
   runs in the smoke harness and prints PASS; the matching rows in

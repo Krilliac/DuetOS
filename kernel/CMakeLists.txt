@@ -1594,11 +1594,34 @@ duetos_embed_blob(generated_dbghelp_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/dbghelp/dbghelp.c"
     COMMENT "Compiling + embedding dbghelp.dll (Sym* no-ops)")
 
+# The builder compiles every .c in the DLL directory, so the glob (re-checked at
+# build time via CONFIGURE_DEPENDS) keeps every TU and the shared internal header
+# in the dependency list: an edit to msvcp140_throw.c or msvcp140_internal.h alone
+# must rebuild the DLL. The builder generates its own vcruntime140 / ntdll import
+# libraries, so no build-order edge on those embeds is needed.
+file(GLOB _msvcp140_srcs CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/*.c"
+    "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/*.h")
 duetos_embed_blob(generated_msvcp140_dll.h
-    SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-msvcp140-dll.sh"
-    SRC        "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.c"
-    EXTRA_DEPS "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.def"
-    COMMENT    "Compiling + embedding msvcp140.dll (C++ std throw + ostream helpers)")
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msvcp140-dll.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.c"
+    EXTRA_DEPS
+        ${_msvcp140_srcs}
+        "${CMAKE_SOURCE_DIR}/userland/libs/msvcp140/msvcp140.def"
+    COMMENT "Compiling + embedding msvcp140.dll (C++ throw helpers, exception_ptr, _Lockit, iostream, C threads)")
+
+# msvcp_pe.exe - msvcp140.dll runtime smoke (C threads layer, _X* throwers caught in the PE,
+# exception_ptr, _Lockit, std::cout). Links our own import libs, so it depends on the
+# kernel32 / ntdll / vcruntime140 / msvcp140 embeds having produced their .lib files.
+duetos_embed_blob(generated_msvcp_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msvcp-pe.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/msvcp_pe/msvcp_pe.cpp"
+    EXTRA_DEPS
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_vcruntime140_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_msvcp140_dll.h"
+    COMMENT "Compiling + embedding msvcp_pe.exe (msvcp140 runtime smoke)")
 
 duetos_embed_blob(generated_kernelbase_dll.h
     SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-kernelbase-dll.sh"
