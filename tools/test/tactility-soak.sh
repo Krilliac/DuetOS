@@ -62,12 +62,13 @@ then
     exit 2
 fi
 
-# Canonical ISO default (boot/grub/grub.cfg entry 11) already boots
-# `boot=desktop theme=duet autologin=1` with `gfxmode=1024x768x32` +
-# `gfxpayload=keep` (matching `ThemeId::Duet` default in
-# kernel/drivers/video/theme.cpp). For any other theme, pass
-# `DUETOS_EXTRA_CMDLINE="theme=${THEME}"` so tools/qemu/run.sh builds a
-# gfx-enabled sidecar ISO with the requested theme.
+# The canonical ISO's default entry is the login-gated Duet desktop, so
+# this soak always boots a tools/qemu/run.sh sidecar ISO, which carries
+# `boot=desktop autologin=1` plus GRUB `gfxmode=1024x768x32` /
+# `gfxpayload=keep`. Duet is the kernel's default theme
+# (`ThemeId::Duet` in kernel/drivers/video/theme.cpp), so it needs no
+# extra argument (DUETOS_AUTOLOGIN=1); any other theme passes
+# `DUETOS_EXTRA_CMDLINE="theme=${THEME}"`.
 EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
 if [[ -z "${EXTRA_CMDLINE}" && "${THEME}" != "duet" ]]
 then
@@ -78,6 +79,7 @@ echo "[soak] theme=${THEME} seconds=${SECONDS_RUN} extra_cmdline='${EXTRA_CMDLIN
 
 DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-${SECONDS_RUN}}" \
 DUETOS_EXTRA_CMDLINE="${EXTRA_CMDLINE}" \
+DUETOS_AUTOLOGIN=1 \
     "${REPO_ROOT}/tools/qemu/run.sh" \
     > "$LOG" 2>&1 || true
 

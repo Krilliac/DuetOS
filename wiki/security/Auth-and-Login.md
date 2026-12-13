@@ -117,6 +117,28 @@ the boot self-test window, before any login surface exists. Host test:
 `tests/host/test_auth_gui_logout_gl.cpp`; contract:
 `tools/test/test-auth-channel-binding-contract.py`.
 
+### Skipping the gate: `autologin=1`
+
+`autologin=1` on the kernel cmdline skips `LoginStart`
+(`BootBringupDesktop`, `kernel/core/boot_bringup.cpp`): the desktop or
+shell comes up with no session open, so `AuthIsAdmin()`-gated actions
+stay refused, but nothing holds back input. It exists for unattended
+harness boots (smoke profiles, screenshot and fuzz runs). The ISO's
+default GRUB entry (`boot/grub/grub.cfg`, entry 9, the Duet desktop) has
+no `autologin=1`, so a timed-out menu lands on the login gate; until
+2026-12 the default was entry 11, the autologin Duet desktop. Harnesses
+select an autologin boot explicitly: run.sh sidecars
+(`DUETOS_SMOKE_PROFILE`, `DUETOS_EXTRA_CMDLINE`, `DUETOS_AUTOLOGIN=1`),
+screenshot-theme.sh's own `set default=`, and screenshot.sh's
+`DUETOS_GRUB_ENTRY`. Contract:
+`tools/test/test-grub-default-entry-contract.py`.
+
+Known limit: the kernel honours `autologin=1` in every build flavour, and
+the menu still lists the autologin entries (GRUB has no password, so the
+cmdline is editable anyway). Restricting it to lab builds needs a build
+policy decision: release-flavour CI smoke and `wsl-gui-fuzz.sh` boot
+release kernels with `autologin=1`.
+
 Switching users (`su <name>`) requires the target account's password
 and replaces the current session. The grace cache (below) is dropped
 on `su` — elevations belong to the previous session.
@@ -565,6 +587,9 @@ A failure fires `kBootSelftestFail`.
   granularity not modelled.
 - **Lockout duration is fixed.** Adaptive (exponential) backoff is a
   Roadmap entry.
+- **`autologin=1` is honoured in every build.** The default GRUB entry
+  requires login, but picking an autologin entry or editing the cmdline
+  skips the gate on release kernels too (see "Skipping the gate" above).
 
 ## Related Pages
 

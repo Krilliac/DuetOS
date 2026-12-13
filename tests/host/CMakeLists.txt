@@ -6924,3 +6924,5 @@ target_sources(test_crypto_hardening_w3s_d8 PRIVATE "${CMAKE_SOURCE_DIR}/../../k
 if(NOT MSVC)
     target_compile_options(test_crypto_hardening_w3s_d8 PRIVATE -Wno-comment)
 endif()
+# w3s-a5: the ISO's default GRUB entry never carries autologin=1 (A-S6); run.sh/screenshot.sh select autologin boots explicitly.
+add_test(NAME grub_default_entry_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-default-entry-contract.py")

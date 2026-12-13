@@ -9,6 +9,12 @@
 #   2. quit QEMU.
 # Finally converts the PPM to PNG with ImageMagick.
 #
+# With no DUETOS_GRUB_ENTRY / DUETOS_DEMO / DUETOS_EXTRA_CMDLINE the
+# capture boots the ISO's default GRUB entry, which is login-gated
+# (boot/grub/grub.cfg never defaults to autologin), so the PNG shows
+# the login panel. For a composed desktop pass DUETOS_GRUB_ENTRY=11
+# (Duet, autologin) or another autologin entry; see the GRUB_NAV block.
+#
 # Usage:
 #   tools/qemu/screenshot.sh            -> build/x86_64-debug/screen.png
 #   tools/qemu/screenshot.sh out.png    -> writes to out.png
@@ -180,15 +186,21 @@ QEMU_PID=$!
 trap 'kill "${QEMU_PID}" 2>/dev/null || true; rm -f "${MON_SOCK}"' EXIT
 
 # If DUETOS_DEMO=1, drive GRUB via the monitor DURING its
-# countdown window: arrow-down past "Desktop" + "TTY" entries to
-# land on "Desktop (demo widgets)" (entry 3), then enter. Must
-# happen before GRUB auto-selects the default.
+# countdown window: Home to the first entry, then arrow-down past
+# "Desktop" + "TTY" entries to land on "Desktop (demo widgets)"
+# (entry 3), then enter. Must happen before GRUB auto-selects the
+# default.
 #
 # DUETOS_GRUB_ENTRY=<N> generalises this to any entry index in
 # boot/grub/grub.cfg — useful for the autologin variants
-# (entries 5/6 for Classic/Slate10 autologin, 10/11 for Duet
+# (entries 5/6 for Classic/Slate10 autologin, 10/11 for
 # Amber/Duet autologin) so the screenshot harness captures a
-# composed desktop instead of the login gate.
+# composed desktop instead of the login gate (the default entry,
+# 9, is login-gated).
+#
+# GRUB opens the menu with the highlight on the DEFAULT entry, not
+# entry 0, so N down-arrows alone would land on default+N. The
+# leading Home key makes N an absolute index.
 GRUB_NAV=""
 if [[ -n "${DUETOS_GRUB_ENTRY:-}" ]]; then
     GRUB_NAV="${DUETOS_GRUB_ENTRY}"
@@ -217,6 +229,7 @@ for _ in range(60):
         time.sleep(0.25)
 def send(cmd, settle=0.4):
     s.sendall((cmd + "\n").encode()); time.sleep(settle)
+send("sendkey home")
 for _ in range(n):
     send("sendkey down")
 send("sendkey ret", settle=0.2)

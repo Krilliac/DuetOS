@@ -142,15 +142,27 @@ fi
 # set, the extra string is appended to the profile's cmdline instead
 # (so e.g. `bringup` + `selftests=full` can run together for a manual
 # on-target crypto self-test check). Default empty (no sidecar).
+#
+# With neither knob set, run.sh boots the canonical ISO's default GRUB
+# entry, which is the login-gated Duet desktop (boot/grub/grub.cfg never
+# defaults to an autologin entry). `DUETOS_AUTOLOGIN=1` builds the same
+# sidecar with no extra arguments (`boot=desktop autologin=1`) for
+# harnesses that need a composed desktop without driving the login gate.
+# DUETOS_AUTOLOGIN is ignored when DUETOS_SMOKE_PROFILE is set: every
+# profile cmdline already carries `autologin=1`.
 EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
+AUTOLOGIN_SIDECAR="${DUETOS_AUTOLOGIN:-0}"
 
 SMOKE_PROFILE="${DUETOS_SMOKE_PROFILE:-}"
-if [[ -z "${SMOKE_PROFILE}" && -n "${EXTRA_CMDLINE}" ]]; then
+if [[ -z "${SMOKE_PROFILE}" && ( -n "${EXTRA_CMDLINE}" || "${AUTOLOGIN_SIDECAR}" == "1" ) ]]; then
     if ! command -v grub-mkrescue >/dev/null 2>&1; then
-        echo "error: DUETOS_EXTRA_CMDLINE requires grub-mkrescue" >&2
+        echo "error: DUETOS_EXTRA_CMDLINE / DUETOS_AUTOLOGIN=1 require grub-mkrescue" >&2
         exit 1
     fi
     EXTRA_TAG="$(printf '%s' "${EXTRA_CMDLINE}" | tr -c 'a-zA-Z0-9' '_' | cut -c1-32)"
+    if [[ -z "${EXTRA_TAG}" ]]; then
+        EXTRA_TAG="autologin"
+    fi
     EXTRA_ISO_STAGE="${BUILD_DIR}/extra-iso-stage-${EXTRA_TAG}"
     EXTRA_ISO="${BUILD_DIR}/duetos-extra-${EXTRA_TAG}.iso"
     rm -rf "${EXTRA_ISO_STAGE}"
@@ -188,7 +200,7 @@ EOF
     ISO_IMAGE="${EXTRA_ISO}"
     BOOT_SOURCE=(-cdrom "${ISO_IMAGE}" -boot d)
     echo "[run.sh] extra cmdline ISO: ${ISO_IMAGE}"
-    echo "[run.sh] extra cmdline    : ${EXTRA_CMDLINE}"
+    echo "[run.sh] extra cmdline    : boot=desktop autologin=1 ${EXTRA_CMDLINE}"
 fi
 
 if [[ -n "${SMOKE_PROFILE}" ]]; then

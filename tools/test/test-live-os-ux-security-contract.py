@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -75,7 +76,10 @@ class GrubAndPentestGuiContractTests(unittest.TestCase):
         self.assertEqual(used_idx, idx)
         self.assertIn(f"set default={idx}", patched)
         self.assertIn("set timeout=0", patched)
-        self.assertNotIn("set default=11", patched)
+        original_default = re.search(r"^set default=(\S+)$", grub_text, flags=re.MULTILINE)
+        self.assertIsNotNone(original_default)
+        self.assertNotEqual(original_default.group(1), str(idx), "pentest entry must not be the menu default")
+        self.assertNotIn(original_default.group(0), patched)
         self.assertNotIn("set timeout=10", patched)
 
     def test_patch_pentest_grub_cfg_rejects_missing_directives(self) -> None:

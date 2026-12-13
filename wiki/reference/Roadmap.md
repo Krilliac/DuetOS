@@ -687,8 +687,8 @@ header rather than a confusing loader error -- worth checking that it does.
 
 ### ~~DECISION: should `theme=duet` become the boot default?~~ — SETTLED
 
-**`theme=duet` is the boot default.** `boot/grub/grub.cfg` sets `set default=11`
-(`boot=desktop theme=duet autologin=1`), and `kernel/drivers/video/theme.cpp:1086`
+**`theme=duet` is the boot default.** `boot/grub/grub.cfg` sets `set default=9`
+(`boot=desktop theme=duet`, login-gated; entry 11 is its `autologin=1` twin), and `kernel/drivers/video/theme.cpp:1287`
 initializes `constinit ThemeId g_current = ThemeId::Duet;`. Flat Classic and
 other themes remain selectable via `theme=` cmdline, `Ctrl+Alt+Y`, or Settings.
 
@@ -941,7 +941,7 @@ that `DUETOS_SMOKE_PROFILE` sidecar ISOs in `tools/qemu/run.sh`
 intentionally omit the GRUB `gfxmode=1024x768x32` / `gfxpayload=keep`
 preamble (so `[blend-selftest]` prints `SKIP (framebuffer not available)`
 on minimal serial smoke profiles), whereas the canonical ISO (`boot/grub/grub.cfg`
-default entry 11, `theme=duet`) and `DUETOS_EXTRA_CMDLINE` sidecars
+default entry 9, `theme=duet`, login-gated; run.sh `DUETOS_AUTOLOGIN=1` boots the same theme with `autologin=1`) and `DUETOS_EXTRA_CMDLINE` sidecars
 include GRUB gfxmode setup and emit `[blend-selftest] PASS` +
 `[tactility-selftest] PASS`. Wave 15 aligned `tools/test/tactility-soak.sh`
 to the `theme=duet` default, wired `DUETOS_EXTRA_CMDLINE` theme overrides,

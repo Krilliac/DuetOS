@@ -16735,3 +16735,6 @@ kernel/crypto/aes.cpp computes SubBytes and InvSubBytes with the Boyar-Peralta c
 
 ### X.509 RSA SPKI INTEGERs are strict DER, never clamped (2026-12-13, lane w3s-d8 S17)
 Both the modulus and the exponent must be non-negative, minimally encoded, and no longer than their buffer (512 bytes and 16 bytes). Ruled out: asn1::IntegerToBytesBE's clamp for any key material.
+
+### The ISO's default GRUB entry never carries `autologin=1` (2026-12-13, lane w3s-a5 A-S6)
+An unattended boot of any staged ISO, release media included, must land on the login gate. `boot/grub/grub.cfg` defaults to entry 9 (the Duet desktop, login-gated) instead of entry 11 (the Duet autologin desktop). Harnesses that need a composed desktop select an autologin boot explicitly: run.sh sidecars (`DUETOS_SMOKE_PROFILE`, `DUETOS_EXTRA_CMDLINE`, `DUETOS_AUTOLOGIN=1`), screenshot-theme.sh's own `set default=`, and screenshot.sh's `DUETOS_GRUB_ENTRY` (Home, then N down-arrows). Rules out making an autologin entry the default for screenshot convenience. Enforced by `tools/test/test-grub-default-entry-contract.py` (ctest `grub_default_entry_contract`, CI host structural contracts). Still open: the kernel honours `autologin=1` in every build flavour.

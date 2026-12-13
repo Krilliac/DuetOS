@@ -268,6 +268,7 @@ jobs:
           python3 tools/test/test-auth-channel-binding-contract.py
           python3 tools/test/test-bootslot-early-charge-contract.py
           python3 tools/test/test-bootslot-grubenv-contract.py
+          python3 tools/test/test-grub-default-entry-contract.py
           python3 tools/test/test-hid-report-limits-contract.py
           python3 tools/test/test-iommu-vtd-init-contract.py
           python3 tools/test/test-irq-vector-free-contract.py
