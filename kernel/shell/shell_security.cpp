@@ -13,6 +13,7 @@
 #include "core/session_restore.h"
 #include "security/auth.h"
 #include "security/login.h"
+#include "shell/shell.h"
 
 #include "arch/x86_64/serial.h"
 #include "drivers/video/console.h"
@@ -541,6 +542,9 @@ void CmdLogout()
         ConsoleWriteln("LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED");
         return;
     }
+    // The ended session's command lines must not reach the next user
+    // through `history`, `!N` or arrow-up recall (any console, any session).
+    duetos::core::ShellHistorySecureWipe();
     ConsoleWrite("LOGOUT: GOODBYE, ");
     ConsoleWriteln(user);
     LoginReopenGate();

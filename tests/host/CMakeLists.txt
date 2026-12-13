@@ -6926,3 +6926,13 @@ if(NOT MSVC)
 endif()
 # w3s-a5: the ISO's default GRUB entry never carries autologin=1 (A-S6); run.sh/screenshot.sh select autologin boots explicitly.
 add_test(NAME grub_default_entry_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-grub-default-entry-contract.py")
+# w3s-e2: G2 shell - E-S4 logout wipes every byte of the live and per-session history rings; E-S24 checkpoint list/verify are admin-only (verify forges service-control auth).
+add_host_test(w3s_e2_shell)
+target_compile_definitions(test_w3s_e2_shell PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_w3s_e2_shell PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_mux.cpp")
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "bool ParseU32" w3s_e2_parse_u32)
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "const char* CheckpointStateName" w3s_e2_checkpoint_state_name)
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "void SubcmdCheckpointList" w3s_e2_checkpoint_list)
+host_kernel_function(w3s_e2_shell shell/shell_live_update.cpp "void SubcmdCheckpointVerify" w3s_e2_checkpoint_verify)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "ShellSessionLiveView LiveSessionView" w3s_e2_live_session_view)
+host_kernel_function(w3s_e2_shell shell/shell.cpp "void ShellHistorySecureWipe" w3s_e2_history_secure_wipe)

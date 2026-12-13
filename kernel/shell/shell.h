@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crypto/wipe.h"
 #include "drivers/video/console_mux.h"
 #include "util/types.h"
 
@@ -126,6 +127,14 @@ bool ShellInterruptRequested();
 /// cap matches the internal ring capacity.
 u32 ShellHistoryCount();
 const char* ShellHistoryGet(u32 n);
+
+/// Zero every byte of the shell command history, the live ring and the
+/// saved ring of every open console session, and reset their counters.
+/// Called when a session ends (shell `logout`) so the next user's
+/// `history` / `!N` / arrow-up recall cannot read the previous user's
+/// command lines. Shell-task context: the rings are owned by the task
+/// that runs Dispatch and take no lock.
+void ShellHistorySecureWipe();
 
 /// klog post-emit hook — register at boot via
 /// `core::SetPostEmitHook(&ShellRedrawAfterLogLine)` so that a log
@@ -309,6 +318,33 @@ inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, con
         *view.redraw_suppressed = false;
     }
     return true;
+}
+
+/// The body of ShellHistorySecureWipe over an explicit live view (host
+/// tests drive it against the real console_mux). Wipes through a
+/// volatile store so the zeroing is never dead-store eliminated, then
+/// resets head / count / cursor; the live edit buffer is left alone.
+/// Closed mux slots are unreachable (ConsoleMuxGetSession returns null)
+/// and ConsoleMuxCreateSession resets a slot before reuse.
+inline void ShellMuxWipeAllHistory(const ShellSessionLiveView& view) noexcept
+{
+    using namespace duetos::drivers::video;
+    duetos::crypto::VolatileZero(view.history, u64{kMuxHistoryDepth} * kMuxLineEditCap);
+    *view.history_head = 0u;
+    *view.history_count = 0u;
+    *view.history_cursor = 0u;
+    for (ConsoleSessionId sid = 0u; sid < kMaxMuxSessions; ++sid)
+    {
+        ConsoleMuxSession* sess = ConsoleMuxGetSession(sid);
+        if (sess == nullptr)
+        {
+            continue;
+        }
+        duetos::crypto::VolatileZero(sess->history, sizeof(sess->history));
+        sess->history_head = 0u;
+        sess->history_count = 0u;
+        sess->history_cursor = 0u;
+    }
 }
 
 } // namespace duetos::core

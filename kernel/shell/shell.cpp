@@ -426,6 +426,11 @@ const char* ShellHistoryGet(u32 n)
     return HistoryAt(n);
 }
 
+void ShellHistorySecureWipe()
+{
+    ShellMuxWipeAllHistory(LiveSessionView());
+}
+
 void ShellHistoryPrev()
 {
     if (g_history_count == 0)

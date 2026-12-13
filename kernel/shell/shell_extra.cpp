@@ -491,6 +491,9 @@ void CmdLoadavg()
 
 void CmdClearhist()
 {
+    // Zero the bytes, not just the counters: a cleared ring must not keep
+    // the old lines readable to a later recall or memory dump.
+    duetos::crypto::VolatileZero(g_history, sizeof(g_history));
     g_history_count = 0;
     g_history_head = 0;
     g_history_cursor = 0;

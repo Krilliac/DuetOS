@@ -91,6 +91,13 @@ void SessionRestoreSave()
     if (g_as_during_save != nullptr)
         g_as_during_save();
 }
+// A successful logout wipes the shell history (E-S4); counted so the tests
+// can tell a refused logout (no wipe) from an ended session (one wipe).
+u32 g_as_history_wipes = 0;
+void ShellHistorySecureWipe()
+{
+    ++g_as_history_wipes;
+}
 } // namespace duetos::core
 
 // The shell gate bodies, compiled in their own namespace with console stubs.
@@ -752,6 +759,7 @@ void TestLogoutRequiresSessionOwner()
     ResetForElevate();
     const u32 reopens_at_start = sh::g_as_login_reopens;
     const u32 saves_at_start = g_as_session_saves;
+    const u32 wipes_at_start = g_as_history_wipes;
 
     EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
     SetLine(AuthChannel::Local);
@@ -776,6 +784,7 @@ void TestLogoutRequiresSessionOwner()
         EXPECT_EQ(__atomic_load_n(&sh::g_shell_elevation_owner, __ATOMIC_ACQUIRE), owner);
         EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start);
         EXPECT_EQ(g_as_session_saves, saves_at_start);
+        EXPECT_EQ(g_as_history_wipes, wipes_at_start);
         const AuthSessionSnapshot after = AuthCurrentSession();
         EXPECT_TRUE(after.active);
         EXPECT_EQ(after.generation, before.generation);
@@ -794,6 +803,7 @@ void TestLogoutRequiresSessionOwner()
     EXPECT_EQ(as_fake::g_lease_mask, u64{0});
     EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start + 1u);
     EXPECT_EQ(g_as_session_saves, saves_at_start + 1u);
+    EXPECT_EQ(g_as_history_wipes, wipes_at_start + 1u);
     EXPECT_FALSE(AuthCurrentSession().active);
     EXPECT_FALSE(CapGate(kCapFsWrite));
 
@@ -804,6 +814,7 @@ void TestLogoutRequiresSessionOwner()
         const u32 none_clears = sh::g_as_elevation_clears;
         EXPECT_TRUE(Has(Logout(), "LOGOUT: NO ACTIVE SESSION"));
         EXPECT_EQ(sh::g_as_elevation_clears, none_clears);
+        EXPECT_EQ(g_as_history_wipes, wipes_at_start + 1u);
         EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start + 1u);
     }
 
@@ -886,6 +897,7 @@ void TestLogoutSparesASessionOpenedAfterTheCheck()
     using namespace duetos::core;
     ResetForElevate();
     const u32 reopens_at_start = sh::g_as_login_reopens;
+    const u32 wipes_at_start = g_as_history_wipes;
 
     EXPECT_TRUE(LoginAs("as_user", kUserPw, AuthChannel::Local));
     SetLine(AuthChannel::Local);
@@ -906,12 +918,14 @@ void TestLogoutSparesASessionOpenedAfterTheCheck()
     EXPECT_FALSE(Has(out, "GOODBYE"));
     EXPECT_EQ(sh::g_as_last_exit, 1);
     EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start);
+    EXPECT_EQ(g_as_history_wipes, wipes_at_start);
 
     // The COM1 session's own line still logs it out normally.
     SetLine(AuthChannel::Serial);
     EXPECT_TRUE(Has(Logout(), "LOGOUT: GOODBYE, as_admin"));
     EXPECT_FALSE(AuthCurrentSession().active);
     EXPECT_EQ(sh::g_as_login_reopens, reopens_at_start + 1u);
+    EXPECT_EQ(g_as_history_wipes, wipes_at_start + 1u);
     SetLine(AuthChannel::Local);
 }
 

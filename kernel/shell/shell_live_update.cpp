@@ -844,14 +844,20 @@ void SubcmdCheckpointHelp()
 {
     ConsoleWriteln("checkpoint — process checkpoint session administration");
     ConsoleWriteln("usage:");
-    ConsoleWriteln("  checkpoint list                      list live checkpoint sessions");
+    ConsoleWriteln("  checkpoint list                      list live checkpoint sessions (admin)");
     ConsoleWriteln("  checkpoint save <pid> <path>         create & commit snapshot (admin)");
-    ConsoleWriteln("  checkpoint verify <slot_id>          verify committed slot CRC32 & decode");
+    ConsoleWriteln("  checkpoint verify <slot_id>          verify committed slot CRC32 & decode (admin)");
     ConsoleWriteln("  checkpoint remove <slot_id>          delete session & backing slots (admin)");
 }
 
 void SubcmdCheckpointList()
 {
+    // Admin only, like save/remove: the listing names every session's
+    // target pid, base path and CRCs, whoever owns the checkpointed process.
+    if (!RequireAdmin("CHECKPOINT"))
+    {
+        return;
+    }
     duetos::core::CheckpointRegistrySummary summary{};
     duetos::core::CheckpointGetRegistrySummary(&summary);
     ConsoleWrite("[checkpoint] sessions: live=");
@@ -1010,6 +1016,13 @@ void SubcmdCheckpointSave(u32 argc, char** argv)
 
 void SubcmdCheckpointVerify(u32 argc, char** argv)
 {
+    // Admin only: verify acts as the session's own pid with service-control
+    // authority (the auth below), which skips the syscall's cross-pid
+    // NOT-FOUND masking. Only an admin may run any session's restore check.
+    if (!RequireAdmin("CHECKPOINT"))
+    {
+        return;
+    }
     if (argc < 3u)
     {
         ConsoleWriteln("[checkpoint] USAGE: checkpoint verify <slot_id>");
