@@ -1335,6 +1335,9 @@ sched::WaitQueue* SendWaitQueue(TcbId id)
     return (t == nullptr) ? nullptr : &t->write_wq;
 }
 
+// Stores the flag only: DrainSendBuffer has no Nagle path to switch off
+// (see the GAP there), and the socket layer keeps TCP_NODELAY in its own
+// opt_tcp_nodelay without calling this yet.
 bool SetNoDelay(TcbId id, bool on)
 {
     using namespace internal;

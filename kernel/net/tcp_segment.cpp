@@ -815,6 +815,9 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     if (t.state != State::Established && t.state != State::CloseWait)
         return;
     const u32 seg_cap = SegmentPayloadCap(t);
+    // GAP: no Nagle coalescing (RFC 9293 3.7.4 SHLD-7): a short tail goes out at once even with data in flight, so
+    // every connection behaves as TCP_NODELAY and Tcb::nodelay is never read — revisit once in-kernel TLS/HTTP/DRSH
+    // senders opt in to NODELAY, so default-on Nagle cannot stall them behind the peer's delayed ACK.
     while (t.sndbuf_count > 0 && t.rtx_count < kRtxQueueMax)
     {
         // How many bytes are still allowed by the receiver window

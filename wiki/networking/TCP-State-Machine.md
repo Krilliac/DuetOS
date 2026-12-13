@@ -309,9 +309,19 @@ a time.
   IRQ-save spinlock with zero raw `arch::Cli`/`arch::Sti` calls
   (`tools/test/test-net-tcp-irqsave-contract.py`); per-bucket spinlocks
   remain a future contention optimization.
+- **No Nagle coalescing.** `DrainSendBuffer` sends a short tail at
+  once even with data in flight (RFC 9293 3.7.4 SHLD-7 not
+  implemented), so every connection behaves as `TCP_NODELAY`.
+  The socket option round-trips through `opt_tcp_nodelay`, but
+  `tcp::SetNoDelay` has no caller and `Tcb::nodelay` is never read.
+  Default-on Nagle waits until the in-kernel TLS / HTTP / DRSH
+  senders set NODELAY, so they cannot stall behind a peer's
+  delayed ACK.
 - **Half-open recovery is RST-only.** When a connection's peer
   vanishes mid-stream, the retransmit timer eventually times out
-  and we send RST. Keepalive is opt-in.
+  and we send RST. The keepalive timer exists (`tcp::SetKeepAlive`),
+  but no socket option reaches it yet (`SO_KEEPALIVE` is not
+  plumbed), so in practice no connection sends keepalives.
 
 ## Reading the source
 
