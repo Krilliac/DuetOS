@@ -61,6 +61,12 @@ class EarlyCharge(unittest.TestCase):
         # The heartbeat thread starts much later, in main.cpp.
         self.assertIn("StartHeartbeatThread()", MAIN)
 
+    def test_read_only_esp_logs_one_warn_only(self) -> None:
+        # BootSlotNoVolumeHandled WARNs for a read-only ESP; the dev-boot
+        # INFO must not contradict it on the same boot.
+        step = body(HEARTBEAT, "bool BootSlotStep(")
+        self.assertIn("!s_no_layout_logged && !read_only_esp", step)
+
     def test_heartbeat_never_charges_twice(self) -> None:
         early = body(HEARTBEAT, "void BootSlotChargeEarly(")
         self.assertRegex(early, r"g_boot_attempt_charged\s*=\s*BootSlotStep\(\s*/\*confirm_healthy=\*/false\s*\)")
