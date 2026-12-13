@@ -6442,3 +6442,12 @@ target_sources(
 )
 # w3b-e: io_uring NODROP admission + deferred-CQE backlog, deferred IO_LINK/IO_DRAIN ordering, fixed-file identity, NO_MMAP publication order, GETEVENTS wait plan, io_uring_enter arg decoding.
 add_host_test(iouring_nodrop_link_w3be)
+# w3c-6: U30 DPMS backend hook vetoes a transition a live display backend refused (and rolls back the others). Real display_power.cpp + dpms.cpp against fake Bochs VBE / virtio-gpu.
+add_host_test(display_power_veto)
+target_compile_definitions(test_display_power_veto PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_display_power_veto
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
+)

@@ -22,42 +22,48 @@ namespace
 
 bool g_hook_registered = false;
 
-// Per-backend enable shim. Each returns true iff a real controller
-// was decoded AND accepted the toggle — anything else is "backend
-// not present" and silently no-ops. The dispatcher commits the
-// state regardless so the bookkeeper stays in sync with the
-// operator's request.
-bool ApplyVbe(bool enable)
+// Outcome of driving one backend through a transition. "Absent" (no
+// such controller on this boot) is not a failure; "Failed" (the
+// controller is live but refused or timed out the toggle) is, and must
+// not be committed as if the screen had changed state.
+enum class BackendResult : u8
+{
+    Absent,
+    Applied,
+    Failed,
+};
+
+BackendResult ApplyVbe(bool enable)
 {
     // VbeQuery does its own non-destructive presence probe. If the
     // controller isn't a BGA-family device the call returns
     // `present == false` and we skip the toggle.
     const VbeCaps c = VbeQuery();
     if (!c.present)
-        return false;
-    return VbeSetEnabled(enable);
+        return BackendResult::Absent;
+    return VbeSetEnabled(enable) ? BackendResult::Applied : BackendResult::Failed;
 }
 
-bool ApplyVirtio(bool enable)
+BackendResult ApplyVirtio(bool enable)
 {
     const auto& sc = VirtioGpuScanoutInfo();
     if (!sc.ready)
-        return false;
-    return VirtioGpuSetScanoutEnabled(enable);
+        return BackendResult::Absent;
+    return VirtioGpuSetScanoutEnabled(enable) ? BackendResult::Applied : BackendResult::Failed;
 }
 
 bool BackendHook(DpmsState from, DpmsState to, void* ctx)
 {
-    (void)from;
     (void)ctx;
 
     // virtio-gpu has only an enabled/disabled axis; Bochs VBE
     // ditto. Every low-power DPMS target maps to "off"; only the
     // explicit On state re-enables. A future driver with finer
     // power control (Intel/AMD/NVIDIA real-hardware paths) can
-    // register a richer hook that consumes `from` and walks the
-    // VESA H-sync / V-sync ladder.
+    // register a richer hook that walks the VESA H-sync / V-sync
+    // ladder.
     const bool enable = (to == DpmsState::On);
+    const bool was_enabled = (from == DpmsState::On);
 
     // Drive every backend that's actually live. We don't short-
     // circuit on the first one — a host can have both Bochs VBE
@@ -65,15 +71,32 @@ bool BackendHook(DpmsState from, DpmsState to, void* ctx)
     // -device line that wires them); driving each in turn is
     // cheap and keeps the dispatcher's behaviour orthogonal to
     // PCI enumeration order.
-    bool any_handled = false;
-    any_handled = ApplyVbe(enable) || any_handled;
-    any_handled = ApplyVirtio(enable) || any_handled;
+    const BackendResult vbe = ApplyVbe(enable);
+    const BackendResult virtio = ApplyVirtio(enable);
 
-    // Commit regardless. A boot with no display backend (headless
-    // serial-only run) still benefits from the bookkeeper tracking
-    // the request — shell commands and the settings app surface
-    // `DpmsGet()` for the operator.
-    if (!any_handled)
+    if (vbe == BackendResult::Failed || virtio == BackendResult::Failed)
+    {
+        // A live controller refused the toggle: veto, so the
+        // bookkeeper keeps reporting the state the screen is really
+        // in. Put any backend that did switch back where it was so
+        // the displays stay consistent with that state (best effort:
+        // a rollback failure is logged, the veto stands either way).
+        if (enable != was_enabled)
+        {
+            if (vbe == BackendResult::Applied && !VbeSetEnabled(was_enabled))
+                KLOG_WARN("drivers/gpu/display-power", "Bochs VBE rollback after a vetoed transition failed");
+            if (virtio == BackendResult::Applied && !VirtioGpuSetScanoutEnabled(was_enabled))
+                KLOG_WARN("drivers/gpu/display-power", "virtio-gpu rollback after a vetoed transition failed");
+        }
+        KLOG_WARN_S("drivers/gpu/display-power", "display backend refused DPMS transition; state kept", "target",
+                    DpmsStateName(to));
+        return false;
+    }
+
+    // No live backend at all (headless serial-only run): still
+    // commit, so shell commands and the settings app that surface
+    // `DpmsGet()` track the operator's request.
+    if (vbe == BackendResult::Absent && virtio == BackendResult::Absent)
     {
         // Debug-gated breadcrumb so a headless boot doesn't litter
         // the log with "no backend" warnings on every transition.
@@ -102,9 +125,11 @@ void DisplayPowerSelfTest()
     const DpmsState entry = DpmsGet();
     const u64 entry_count = DpmsTransitionCount();
 
-    // Force the hook through one Off → On cycle. The hook commits
-    // unconditionally so both transitions land; we verify by
-    // sampling DpmsGet() and the transition counter after each.
+    // Force the hook through one Off → On cycle. Both transitions
+    // land when every live backend accepts the toggle (or none is
+    // present); a backend that refuses vetoes the transition, which
+    // this self-test reports as FAIL. We verify by sampling DpmsGet()
+    // and the transition counter after each.
     bool ok = true;
 
     if (!DpmsSetState(DpmsState::Off))

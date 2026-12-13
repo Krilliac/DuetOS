@@ -39,7 +39,15 @@ primitives). See [Compositor and Window Manager](../subsystems/Compositor.md).
 `kernel/drivers/video/`).
 
 - Establishes the virtio device, maps the framebuffer scanout
-  resource.
+  resource. Bring-up (`VirtioGpuBringUp`) requires and accepts
+  `VIRTIO_F_VERSION_1` (feature bit 32, mandatory on the modern PCI
+  transport, like every other DuetOS virtio driver) and accepts no
+  device-specific feature (no VIRGL/EDID). The controlq size is the
+  largest power of two <= min(device cap, 32); a device whose cap is
+  below 2 is refused, because every command is a desc 0 -> desc 1
+  chain, and the driver wraps its ring indices at the size it
+  programmed (it used to wrap at 32 even when the device capped the
+  ring lower).
 - 2D scanout cycle: write pixels, request a `RESOURCE_FLUSH`, present.
 - Used as the default GPU for QEMU smoke tests
   (`-vga virtio` / `-display sdl,gl=on`).
@@ -58,11 +66,21 @@ landed 2026-06-08 (F-029) — see below.
 `VirtioGpuResetScanout(w, h)` (`kernel/drivers/gpu/virtio_gpu.cpp`)
 changes resolution at runtime by tearing the live scanout down and
 rebuilding it: `SET_SCANOUT(resource=0)` (detach) → `RESOURCE_UNREF`
-→ `FreeContiguousFrames` (old backing) → the canonical
-`RESOURCE_CREATE_2D` / `ATTACH_BACKING` / `SET_SCANOUT` sequence at
-the new size. It feasibility-probes the new contiguous backing
-**before** touching the live resource, so an allocation failure
-leaves the old mode on screen.
+→ the canonical `RESOURCE_CREATE_2D` / `ATTACH_BACKING` /
+`SET_SCANOUT` sequence at the new size. The old backing is retired,
+not freed: it is released only once `FramebufferGet()` has moved off
+it. It feasibility-probes the new contiguous backing **before**
+touching the live resource, so an allocation failure leaves the old
+mode on screen.
+
+A failed teardown command never leaves `ready` set over a dark
+scanout. A refused detach leaves the old mode bound. If the detach
+was ACKed but `RESOURCE_UNREF` was refused, the old resource is
+re-bound (`SET_SCANOUT(rebind)`) and the old mode stays live. If that
+re-bind also fails, or either command times out (controlq faulted),
+the scanout is marked down: `ready = false`, the resource's UNREF is
+queued for the next setup, and the old backing stays allocated
+because the CPU framebuffer still maps it.
 
 The user-facing coordinator is `DisplaySetMode(w, h)`
 (`kernel/drivers/gpu/modeset.{h,cpp}`): reset-scanout →
@@ -172,7 +190,13 @@ Each tier-1 vendor now has a dedicated driver TU under
   scaffold/`Unsupported` for the same reason — the smallest
   meaningful bring-up step is the GSP firmware push + RPC
   channel, and that is multi-month work whose RPC schema has no
-  public documentation. `NvidiaGspSelfTest` hooked to
+  public documentation. `gpu.cpp` calls `Bringup` after `Probe`
+  when the BAR0 decode is live and safe mode is off (the same gate
+  as Intel/AMD), so a real NVIDIA boot logs the firmware validation,
+  the WPR layout against the probed VRAM/BAR1 and the RPC ring
+  allocation before it returns `Unsupported`. NVIDIA is therefore
+  discovery + GSP staging only: no GPU register is written.
+  `NvidiaGspSelfTest` hooked to
   `DUETOS_BOOT_SELFTEST` emits the structural sentinel CI greps
   for — `selftest PASS (device present, GSP RPC gated)`,
   `selftest FAIL (BAR0 decode failed)`, or `no NVIDIA device —
@@ -193,9 +217,10 @@ Each driver exposes:
     above). The CP itself stays inert until microcode is pushed;
     submission-style verification needs the MEC/PFP/ME firmware
     loader, which is the next gate.
-  * **NVIDIA** still logs the would-be ring program, frees the
-    buffer, and returns `Unsupported` — Turing+ GSP push is a
-    multi-week effort that has not started.
+  * **NVIDIA** validates the staged GSP firmware, lays out the WPR,
+    allocates and frees the RPC rings, and returns `Unsupported`
+    without writing a GPU register (`// STUB:` at its phase-4 stop):
+    the GSP boot needs a signed SEC2/FWSEC booter.
 - `IsBroughtUp()` — diagnostic accessor.
 
 `gpu.cpp` no longer hosts vendor-specific register pokes; it
@@ -670,6 +695,16 @@ today:
   catches up. `VirtioGpuFlushScanout` silently no-ops while
   detached so the compositor doesn't pump round-trips at a host
   that isn't displaying.
+
+Each backend reports Absent / Applied / Failed. With no live
+backend (headless) the hook still commits, so `DpmsGet()` tracks the
+operator's request. A live backend that refuses or times out the
+toggle **vetoes** the transition: `DpmsSetState` returns false,
+`DpmsGet()` keeps the state the screen is really in, and any other
+backend that already switched is rolled back to the `from` state
+(best effort). It used to commit regardless, so a failed virtio-gpu
+detach left `DpmsGet()` reporting Off with the screen on
+(`test_display_power_veto`).
 
 The hook collapses Standby / Suspend / Off to "scanout off"
 because neither emulated backend models the spec's separate

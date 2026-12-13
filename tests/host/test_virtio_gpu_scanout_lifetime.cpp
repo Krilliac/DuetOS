@@ -1,6 +1,8 @@
 // test_virtio_gpu_scanout_lifetime.cpp -- hosted regression test for the
 // scanout-backing lifetime across a virtio-gpu mode reset
-// (kernel/drivers/gpu/virtio_gpu.cpp VirtioGpuResetScanout, C-S5).
+// (kernel/drivers/gpu/virtio_gpu.cpp VirtioGpuResetScanout, C-S5), for the
+// scanout state after a failed teardown command (B24), and for controlq
+// bring-up feature/queue-size negotiation (B23, B46).
 //
 // DisplaySetMode (modeset.cpp) leaves the CPU framebuffer pointing at the
 // current scanout backing until it can rebind to a live scanout. The reset
@@ -131,6 +133,8 @@ bool RunLiveForVa(const void* va)
 // --- Fake virtio-gpu controlq device ---------------------------------------
 
 constexpr u32 kCmdResourceCreate2d = 0x0101;
+constexpr u32 kCmdResourceUnref = 0x0102;
+constexpr u32 kCmdSetScanout = 0x0103;
 constexpr u32 kCmdResourceAttachBacking = 0x0106;
 constexpr u32 kRespOkNoData = 0x1100;
 constexpr u32 kRespErrUnspec = 0x1200;
@@ -144,6 +148,20 @@ u32 g_ok_create = 0xFFFFFFFFu;
 // completes (transport timeout, controlq faults).
 u32 g_hang_attach_after = 0xFFFFFFFFu;
 
+// Teardown-command failure modes for the B24 tests.
+enum class Fault : u8
+{
+    kNone,
+    kDeviceError, // RESP_ERR_UNSPEC
+    kHang,        // never completes: transport timeout, controlq faults
+};
+Fault g_unref_fault = Fault::kNone;
+Fault g_detach_fault = Fault::kNone;
+Fault g_rebind_fault = Fault::kNone;
+// resource_id of the last SET_SCANOUT the device ACKed (0 = detached):
+// what the host is actually scanning out.
+u32 g_host_scanout_res = 0xFFFFFFFFu;
+
 u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
 {
     if (req_len < 4 || resp_cap < 24)
@@ -151,7 +169,25 @@ u32 Responder(const u8* req, u32 req_len, u8* resp, u32 resp_cap)
     u32 type = 0;
     std::memcpy(&type, req, sizeof(type));
     u32 reply = kRespOkNoData;
-    if (type == kCmdResourceCreate2d)
+    if (type == kCmdResourceUnref && g_unref_fault != Fault::kNone)
+    {
+        if (g_unref_fault == Fault::kHang)
+            return 0;
+        reply = kRespErrUnspec;
+    }
+    else if (type == kCmdSetScanout && req_len >= 48)
+    {
+        u32 res = 0;
+        std::memcpy(&res, req + 44, sizeof(res)); // hdr 24 + rect 16 + scanout_id 4
+        const Fault f = (res == 0) ? g_detach_fault : g_rebind_fault;
+        if (f == Fault::kHang)
+            return 0;
+        if (f == Fault::kDeviceError)
+            reply = kRespErrUnspec;
+        else
+            g_host_scanout_res = res;
+    }
+    else if (type == kCmdResourceCreate2d)
     {
         ++g_creates;
         if (g_creates >= g_fail_create_from && g_creates != g_ok_create)
@@ -172,6 +208,10 @@ void Arm()
     g_fail_create_from = 0xFFFFFFFFu;
     g_ok_create = 0xFFFFFFFFu;
     g_hang_attach_after = 0xFFFFFFFFu;
+    g_unref_fault = Fault::kNone;
+    g_detach_fault = Fault::kNone;
+    g_rebind_fault = Fault::kNone;
+    g_host_scanout_res = 0xFFFFFFFFu;
     EXPECT_TRUE(duetos::drivers::gpu::VirtioGpuInstallTestControlq(&Responder));
 }
 
@@ -306,6 +346,174 @@ void TestInterleavedReleaseFreesOnce()
     g_watch_phys = 0;
 }
 
+// B24: the detach was ACKed but RESOURCE_UNREF was refused. The host is no
+// longer scanning the old resource out, so reporting the old mode as live
+// requires re-binding it first.
+void TestUnrefRefusedRebindsOldResource()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    g_unref_fault = Fault::kDeviceError;
+
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    const auto& sc = VirtioGpuScanoutInfo();
+    EXPECT_TRUE(sc.ready);
+    EXPECT_EQ(sc.width, 800u);
+    EXPECT_EQ(g_host_scanout_res, 1u); // host scans the old resource out again
+    EXPECT_TRUE(sc.backing_va == old.va);
+    EXPECT_TRUE(RunLiveForVa(old.va));
+    EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 16, 16));
+}
+
+// B24: UNREF refused AND the re-bind refused: nothing is scanned out, so
+// the scanout must read as down; the old backing (still attached to a live
+// resource and still framebuffer-mapped) stays allocated, and the next
+// setup retries the UNREF before reusing the resource id.
+void TestUnrefAndRebindRefusedMarksScanoutDown()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    g_unref_fault = Fault::kDeviceError;
+    g_rebind_fault = Fault::kDeviceError;
+
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_EQ(g_host_scanout_res, 0u);
+    EXPECT_TRUE(RunLiveForVa(old.va));
+    EXPECT_FALSE(VirtioGpuFlushScanout(0, 0, 16, 16));
+
+    // The device recovers: a fresh setup first retires the old resource
+    // (pending UNREF) but must not free the CPU-mapped backing.
+    g_unref_fault = Fault::kNone;
+    g_rebind_fault = Fault::kNone;
+    EXPECT_TRUE(VirtioGpuSetupScanout(800, 600));
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(RunLiveForVa(old.va));
+    if (RunLiveForVa(old.va))
+        std::memset(old.va, 0x3C, 64); // stale framebuffer blit stays in owned memory
+}
+
+// B24: UNREF never completes (controlq faults). No re-bind is possible.
+void TestUnrefTimeoutMarksScanoutDown()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    g_unref_fault = Fault::kHang;
+
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(RunLiveForVa(old.va));
+}
+
+// The detach itself never completes: host state unknown, queue faulted.
+void TestDetachTimeoutMarksScanoutDown()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    g_detach_fault = Fault::kHang;
+
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_FALSE(VirtioGpuScanoutInfo().ready);
+    EXPECT_TRUE(RunLiveForVa(old.va));
+}
+
+// The detach is refused: the old resource is still bound, the old mode
+// is genuinely live, and nothing was torn down.
+void TestDetachRefusedKeepsOldMode()
+{
+    using namespace duetos::drivers::gpu;
+    Arm();
+    const Snapshot old = BootMode();
+    g_detach_fault = Fault::kDeviceError;
+
+    EXPECT_FALSE(VirtioGpuResetScanout(1024, 768));
+    EXPECT_TRUE(VirtioGpuScanoutInfo().ready);
+    EXPECT_EQ(g_host_scanout_res, 1u);
+    EXPECT_TRUE(RunLiveForVa(old.va));
+}
+
+// --- Bring-up against a fake common_cfg (B23, B46) --------------------------
+
+// common_cfg register offsets (virtio 1.0 §4.1.4.3). Plain memory: a
+// feature-select write does not page the feature window, so each test
+// stores the page the driver must read (page 1, VERSION_1) at 0x04, and
+// the driver-feature word at 0x0C ends up holding the LAST page written.
+constexpr usize kCcDeviceFeature = 0x04;
+constexpr usize kCcDriverFeature = 0x0C;
+constexpr usize kCcDeviceStatus = 0x14;
+constexpr usize kCcQueueSize = 0x18;
+constexpr u8 kStsFeaturesOk = 0x08;
+constexpr u8 kStsDriverOk = 0x04;
+constexpr u8 kStsFailed = 0x80;
+
+alignas(8) u8 g_common_cfg[64];
+alignas(8) u8 g_notify[8];
+
+u32 Cfg32(usize off)
+{
+    u32 v = 0;
+    std::memcpy(&v, g_common_cfg + off, sizeof(v));
+    return v;
+}
+
+bool BringUpWith(u32 device_features_page1, u16 dev_qsize)
+{
+    std::memset(g_common_cfg, 0, sizeof(g_common_cfg));
+    std::memcpy(g_common_cfg + kCcDeviceFeature, &device_features_page1, sizeof(u32));
+    std::memcpy(g_common_cfg + kCcQueueSize, &dev_qsize, sizeof(u16));
+    duetos::drivers::gpu::VirtioGpuInstallTestDevice(g_common_cfg, g_notify, sizeof(g_notify), &Responder);
+    return duetos::drivers::gpu::VirtioGpuBringUp();
+}
+
+// B23: a modern-transport driver must accept VIRTIO_F_VERSION_1 (bit 32).
+void TestBringUpNegotiatesVersion1()
+{
+    EXPECT_TRUE(BringUpWith(/*VERSION_1*/ 1u, 256));
+    EXPECT_EQ(Cfg32(kCcDriverFeature), 1u); // page 1 bit 0 accepted
+    EXPECT_TRUE((g_common_cfg[kCcDeviceStatus] & kStsDriverOk) != 0);
+}
+
+// B23: a device that does not offer VERSION_1 is legacy-only; refuse it.
+void TestBringUpRefusesDeviceWithoutVersion1()
+{
+    EXPECT_FALSE(BringUpWith(0u, 256));
+    EXPECT_EQ(g_common_cfg[kCcDeviceStatus], kStsFailed);
+}
+
+// B46: every command chains descriptors 0 -> 1, so a 1-entry ring is unusable.
+void TestBringUpRefusesQueueSizeOne()
+{
+    EXPECT_FALSE(BringUpWith(1u, 1));
+    EXPECT_EQ(g_common_cfg[kCcDeviceStatus], kStsFailed);
+}
+
+// B46: a device cap below 32 must be the size the driver wraps at, not
+// just the size it tells the device; non-power-of-two caps round down.
+void TestBringUpHonoursSmallQueue()
+{
+    using namespace duetos::drivers::gpu;
+    EXPECT_TRUE(BringUpWith(1u, 8));
+    u16 programmed = 0;
+    std::memcpy(&programmed, g_common_cfg + kCcQueueSize, sizeof(programmed));
+    EXPECT_EQ(programmed, u16(8));
+    EXPECT_EQ(VirtioGpuTestControlqSize(), u16(8));
+    // Commands keep completing across several ring wraps.
+    EXPECT_TRUE(VirtioGpuSetupScanout(64, 64));
+    for (u32 i = 0; i < 20; ++i)
+        EXPECT_TRUE(VirtioGpuFlushScanout(0, 0, 8, 8));
+
+    EXPECT_TRUE(BringUpWith(1u, 24));
+    std::memcpy(&programmed, g_common_cfg + kCcQueueSize, sizeof(programmed));
+    EXPECT_EQ(programmed, u16(16));
+    EXPECT_EQ(VirtioGpuTestControlqSize(), u16(16));
+    EXPECT_TRUE((g_common_cfg[kCcDeviceStatus] & kStsFeaturesOk) != 0);
+}
+
 } // namespace
 
 // --- Kernel services virtio_gpu.cpp links against ---------------------------
@@ -417,6 +625,15 @@ int main()
     TestRecoveryTransportFailureKeepsOldBacking();
     TestTotalFailureKeepsOldBackingAllocated();
     TestInterleavedReleaseFreesOnce();
+    TestUnrefRefusedRebindsOldResource();
+    TestUnrefAndRebindRefusedMarksScanoutDown();
+    TestUnrefTimeoutMarksScanoutDown();
+    TestDetachTimeoutMarksScanoutDown();
+    TestDetachRefusedKeepsOldMode();
+    TestBringUpNegotiatesVersion1();
+    TestBringUpRefusesDeviceWithoutVersion1();
+    TestBringUpRefusesQueueSizeOne();
+    TestBringUpHonoursSmallQueue();
     ReleaseAllHostMemory();
     return finish_main("virtio_gpu_scanout_lifetime");
 }

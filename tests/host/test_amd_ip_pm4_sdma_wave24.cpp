@@ -293,6 +293,10 @@ void Probe(GpuInfo&) {}
 namespace nvidia
 {
 void Probe(GpuInfo&) {}
+::duetos::core::Result<void> Bringup(GpuInfo&)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
 } // namespace nvidia
 
 namespace amd

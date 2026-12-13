@@ -133,9 +133,15 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
             const u8 bir = CapRead8(addr, static_cast<u8>(cursor + 4));
             const u32 offset = CapRead32(addr, static_cast<u8>(cursor + 8));
             const u32 length = CapRead32(addr, static_cast<u8>(cursor + 12));
+            // Only the common / notify / ISR / device caps describe a BAR
+            // window. cfg_type 5 (PCI configuration access) is driven
+            // through config space and its bar/offset/length are zero on
+            // QEMU, so mapping it only logged a spurious "map failed";
+            // unknown types are ignored the same way.
+            const bool has_bar_window = cfg_type >= kVirtioCfgCommon && cfg_type <= kVirtioCfgDevice;
             u64 phys = 0;
-            volatile u8* mapped = MapCapRegion(addr, bir, offset, length, &phys);
-            if (mapped == nullptr)
+            volatile u8* mapped = has_bar_window ? MapCapRegion(addr, bir, offset, length, &phys) : nullptr;
+            if (has_bar_window && mapped == nullptr)
             {
                 arch::SerialWrite("[virtio-gpu] cap cfg_type=");
                 arch::SerialWriteHex(cfg_type);
@@ -143,7 +149,7 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
                 arch::SerialWriteHex(bir);
                 arch::SerialWrite(")\n");
             }
-            else
+            else if (mapped != nullptr)
             {
                 switch (cfg_type)
                 {
@@ -269,6 +275,22 @@ struct VirtqUsedHdr
 // advertised queue_size. 32 is well under every sane device cap
 // (QEMU's virtio-gpu exposes 256) and keeps per-queue memory tiny.
 constexpr u16 kQueueSize = 32;
+
+// VIRTIO_F_VERSION_1 is feature bit 32: bit 0 of feature page 1.
+constexpr u32 kFeatureHiVersion1 = 1u << 0;
+
+// Controlq size to program for a device advertising `dev_qsize`: the
+// largest power of two <= min(dev_qsize, kQueueSize), or 0 when that is
+// below 2 (every command is a desc 0 -> desc 1 chain).
+constexpr u16 ChooseControlqSize(u16 dev_qsize)
+{
+    u16 size = kQueueSize;
+    while (size > dev_qsize)
+        size = static_cast<u16>(size >> 1);
+    return size >= 2 ? size : 0;
+}
+static_assert(ChooseControlqSize(0) == 0 && ChooseControlqSize(1) == 0 && ChooseControlqSize(2) == 2);
+static_assert(ChooseControlqSize(24) == 16 && ChooseControlqSize(256) == kQueueSize);
 
 // common_cfg offsets (virtio 1.0 §4.1.4.3) — any we didn't need in
 // the probe.
@@ -497,46 +519,53 @@ bool VirtioGpuBringUp()
     WriteStatus(kStsAck);
     WriteStatus(kStsAck | kStsDriver);
 
-    // Spec step 4: feature negotiation. Accept no features — a
-    // bare GET_DISPLAY_INFO has no feature dependencies. Read device
-    // features just for the log.
-    Write32(kCcDeviceFeatureSelect, 0);
-    const u32 feat_lo = *reinterpret_cast<volatile u32*>(g_last.common_cfg + kCcDeviceFeature);
+    // Spec step 4: feature negotiation. This is a modern (virtio 1.x)
+    // PCI transport, so VIRTIO_F_VERSION_1 (bit 32, feature page 1 bit
+    // 0) is mandatory: the driver MUST accept it when offered (virtio
+    // 1.1 §6.1) and a device that does not offer it is a legacy-only
+    // device this driver does not speak. No device-specific feature is
+    // needed — the 2D cycle (GET_DISPLAY_INFO, CREATE_2D, ATTACH,
+    // SET_SCANOUT, TRANSFER, FLUSH) has no feature dependencies — so
+    // VIRGL / EDID / RESOURCE_UUID in page 0 are left unaccepted.
+    Write32(kCcDeviceFeatureSelect, 1);
+    const u32 feat_hi = *reinterpret_cast<volatile u32*>(g_last.common_cfg + kCcDeviceFeature);
+    if ((feat_hi & kFeatureHiVersion1) == 0)
+    {
+        arch::SerialWrite("[virtio-gpu] bring-up: device does not offer VIRTIO_F_VERSION_1 (legacy-only) — FAILED\n");
+        WriteStatus(kStsFailed);
+        return false;
+    }
     Write32(kCcDriverFeatureSelect, 0);
     Write32(kCcDriverFeature, 0);
     Write32(kCcDriverFeatureSelect, 1);
-    Write32(kCcDriverFeature, 0);
-    (void)feat_lo;
+    Write32(kCcDriverFeature, kFeatureHiVersion1);
 
     // Spec step 5: FEATURES_OK. Spec step 6: read back and confirm.
     WriteStatus(kStsAck | kStsDriver | kStsFeaturesOk);
     if ((ReadStatus() & kStsFeaturesOk) == 0)
     {
-        arch::SerialWrite("[virtio-gpu] bring-up: device rejected empty feature set — FAILED\n");
+        arch::SerialWrite("[virtio-gpu] bring-up: device rejected VERSION_1-only feature set — FAILED\n");
         WriteStatus(kStsFailed);
         return false;
     }
 
     // Spec step 7: queue setup. We only need controlq (queue 0).
+    // SubmitControlq chains descriptors 0 -> 1 for every command, so a
+    // ring smaller than 2 cannot carry one request; split-ring sizes
+    // must be powers of two (virtio 1.0 §2.4), so take the largest power
+    // of two that fits both the device's cap and kQueueSize.
     Write16(kCcQueueSelect, 0);
     const u16 dev_qsize = Read16(kCcQueueSize);
-    if (dev_qsize == 0)
+    const u16 chosen_qsize = ChooseControlqSize(dev_qsize);
+    if (chosen_qsize == 0)
     {
-        arch::SerialWrite("[virtio-gpu] bring-up: controlq size=0 — device has no controlq?\n");
+        arch::SerialWrite("[virtio-gpu] bring-up: controlq size=");
+        arch::SerialWriteHex(dev_qsize);
+        arch::SerialWrite(" cannot hold a 2-descriptor command — FAILED\n");
         WriteStatus(kStsFailed);
         return false;
     }
-    if (dev_qsize < kQueueSize)
-    {
-        // Honour the device's cap if it's smaller than our default.
-        Write16(kCcQueueSize, dev_qsize);
-        g_cq.queue_size = dev_qsize;
-    }
-    else
-    {
-        Write16(kCcQueueSize, kQueueSize);
-        g_cq.queue_size = kQueueSize;
-    }
+    Write16(kCcQueueSize, chosen_qsize);
 
     // Validate notify offset BEFORE allocating ring frames so a malformed
     // device fails cleanly without leaking the 5 queue pages.
@@ -556,6 +585,10 @@ bool VirtioGpuBringUp()
         WriteStatus(kStsFailed);
         return false;
     }
+    // AllocateQueueRings defaults queue_size to kQueueSize; the ring the
+    // device was told about is `chosen_qsize`, and every avail/used slot
+    // index must wrap at that size, not at the allocation's capacity.
+    g_cq.queue_size = chosen_qsize;
 
     Write64(kCcQueueDesc, g_cq.desc_phys);
     Write64(kCcQueueDriver, g_cq.avail_phys);
@@ -1143,6 +1176,45 @@ struct ExistingBacking
     void* va;
 };
 
+// Re-point scanout 0 at the live scanout resource after a reset detached
+// it but could not tear the resource down. While DPMS has the scanout
+// detached (g_scanout_enabled false) the detach changed nothing, so there
+// is nothing to re-bind.
+bool RebindLiveScanoutResource()
+{
+    if (!g_scanout_enabled)
+        return true;
+    ClearIoBuffers(sizeof(SetScanout), sizeof(GpuCtrlHdr));
+    auto* req = reinterpret_cast<volatile SetScanout*>(g_cq.req_buf);
+    FillCtrlHdr(&req->hdr, kCmdSetScanout);
+    req->r.x = 0;
+    req->r.y = 0;
+    req->r.width = g_scanout.width;
+    req->r.height = g_scanout.height;
+    req->scanout_id = g_scanout.scanout_id;
+    req->resource_id = g_scanout.resource_id;
+    return SubmitHeaderCommand(sizeof(SetScanout), "SET_SCANOUT(rebind)");
+}
+
+// A reset left the old scanout detached (or, after a controlq fault, in
+// an unknown state) while its resource may still hold `backing`, which
+// the CPU framebuffer also still maps. Mark the scanout down so modeset
+// and the present path stop treating it as live, retire the accountant
+// handles, and queue the resource's UNREF for the next SetupScanoutOn.
+// The backing is never freed (free_backing=false): the framebuffer may
+// keep drawing into it until something rebinds it.
+void AbandonDetachedScanout(const ExistingBacking& backing)
+{
+    g_scanout.ready = false;
+    if (g_scanout_surface != kInvalidGpuResource)
+        GpuSurfaceRelease(g_scanout_surface);
+    if (g_scanout_vram != kInvalidGpuResource)
+        GpuVramRelease(g_scanout_vram);
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    RememberPendingResource(backing.phys, backing.bytes, /*free_backing=*/false);
+}
+
 bool SetupScanoutOn(u32 width, u32 height, const ExistingBacking* existing)
 {
     if (g_scanout.ready && g_scanout.width == width && g_scanout.height == height)
@@ -1361,8 +1433,18 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
         req->r.height = g_scanout.height;
         req->scanout_id = g_scanout.scanout_id;
         req->resource_id = 0u; // detach
-        if (!SubmitHeaderCommand(sizeof(SetScanout), "SET_SCANOUT(detach)"))
+        const HeaderCommandResult detach = SubmitHeaderCommandResultFor(sizeof(SetScanout), "SET_SCANOUT(detach)");
+        if (detach == HeaderCommandResult::kDeviceError)
+            return false; // host refused the detach: old mode still bound and intact
+        if (detach == HeaderCommandResult::kTransportFailure)
+        {
+            // The controlq faulted mid-detach: the host scanout state is
+            // unknown and no further command (UNREF, re-bind) can be sent.
+            AbandonDetachedScanout(old_backing);
+            arch::SerialWrite("[virtio-gpu] reset-scanout: detach did not complete; scanout down, old backing "
+                              "retained\n");
             return false;
+        }
     }
 
     // RESOURCE_UNREF the old 2D resource. Its ACK means the host dropped
@@ -1374,8 +1456,25 @@ bool VirtioGpuResetScanout(u32 width, u32 height)
         FillCtrlHdr(&req->hdr, kCmdResourceUnref);
         req->resource_id = g_scanout.resource_id;
         req->padding = 0;
-        if (!SubmitHeaderCommand(sizeof(ResUnref), "RESOURCE_UNREF"))
+        const HeaderCommandResult unref = SubmitHeaderCommandResultFor(sizeof(ResUnref), "RESOURCE_UNREF");
+        if (unref != HeaderCommandResult::kOk)
+        {
+            // The detach above was ACKed, so the host no longer scans the
+            // old resource out, but the resource (and the backing the CPU
+            // framebuffer maps) still exists. Re-bind it so the old mode is
+            // live again instead of reporting "ready" over a dark scanout;
+            // only a device-error UNREF leaves a controlq to try that on.
+            if (unref == HeaderCommandResult::kDeviceError && RebindLiveScanoutResource())
+            {
+                arch::SerialWrite("[virtio-gpu] reset-scanout: RESOURCE_UNREF refused; previous resource re-bound, "
+                                  "old mode kept\n");
+                return false;
+            }
+            AbandonDetachedScanout(old_backing);
+            arch::SerialWrite("[virtio-gpu] reset-scanout: RESOURCE_UNREF failed and the previous resource could "
+                              "not be re-bound; scanout down, old backing retained\n");
             return false;
+        }
     }
 
     // Retire the resource-accountant handles so the leak detector's
@@ -1572,6 +1671,29 @@ bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder)
     g_cq.up = true;
     g_test_responder = responder;
     return true;
+}
+
+void VirtioGpuInstallTestDevice(volatile u8* common_cfg, volatile u8* notify, u32 notify_len,
+                                VirtioGpuTestResponder responder)
+{
+    g_cq = {};
+    g_scanout = {};
+    g_pending_cleanup = {};
+    g_retired_backing = {};
+    g_scanout_enabled = true;
+    g_scanout_surface = kInvalidGpuResource;
+    g_scanout_vram = kInvalidGpuResource;
+    g_last = {};
+    g_last.present = true;
+    g_last.common_cfg = common_cfg;
+    g_last.notify = notify;
+    g_notify_length = notify_len;
+    g_test_responder = responder;
+}
+
+u16 VirtioGpuTestControlqSize()
+{
+    return g_cq.queue_size;
 }
 #endif
 

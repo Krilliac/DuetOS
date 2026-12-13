@@ -171,6 +171,22 @@ void RunVendorProbe(GpuInfo& g)
                 }
             }
         }
+        if (g_safe_mode)
+        {
+            arch::SerialWrite("[gpu] safe-mode active (nomodeset/hw-safe): skipping NVIDIA GSP staging\n");
+            break;
+        }
+        // Bringup is the GSP staging scaffold: it validates the staged
+        // GSP firmware, lays the WPR out against the probed VRAM/BAR1,
+        // allocates + frees the RPC rings, and stops before the first
+        // GPU register write (it always returns Unsupported today).
+        // Same live-decode gate as Intel/AMD so a dead BAR0 never
+        // reaches it.
+        if (g.mmio_live)
+        {
+            auto br = nvidia::Bringup(g);
+            (void)br; // Unsupported (or NotFound without staged firmware) is the expected outcome today
+        }
         break;
     case kVendorIntel:
     {

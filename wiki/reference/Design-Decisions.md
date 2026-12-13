@@ -16527,3 +16527,17 @@ The TLS 1.2 handshake in `TlsSocketHandshake` reads each server record with `Rea
 - Fixed files store a descriptor-identity token (slot generation) and fail with -EBADF on mismatch. Rejected: retaining the OFD per slot, because Linux I/O is still issued by fd number, so a retained OFD could not be used after close anyway.
 - GETEVENTS waits drop exclusive-enter ownership while sleeping, and wake waiters only on CQE/SQE progress.
 - io_uring_enter argument decoding is a freestanding header (kernel/subsystems/linux/io_uring_enter_args.h) behind a copy callback, so its validation is host-tested; fs/ never parses Linux ABI arguments.
+
+### A DPMS transition a live display backend refused is vetoed, not committed (2026-12-13, lane w3c-6)
+`display_power.cpp`'s hook classifies each backend (Bochs VBE, virtio-gpu) as Absent / Applied / Failed. Any Failed vetoes the transition (`DpmsSetState` returns false, `DpmsGet()` unchanged) and every backend that already switched is rolled back to the `from` state; all-Absent still commits so a headless boot records the request.
+
+Rejected:
+- Committing regardless (the previous behaviour): a failed virtio-gpu `SET_SCANOUT` left `DpmsGet()` reporting Off with the screen on, and the settings panel and screensaver acted on that.
+- Treating an absent backend as a veto: a headless boot could never record a DPMS request.
+
+### virtio-gpu `ready` means the host is scanning the resource out (2026-12-13, lane w3c-6)
+A mode reset whose detach was ACKed but whose `RESOURCE_UNREF` failed re-binds the old resource (`SET_SCANOUT(rebind)`) and keeps `ready` only if that succeeds; otherwise (or after a controlq timeout) the scanout is marked down, the UNREF is queued for the next setup, and the old backing stays allocated.
+
+Rejected:
+- Keeping `ready` true after the failed UNREF: modeset rebound the framebuffer and reported "recovered" while the host scanout was detached.
+- Freeing the old backing when the UNREF fails: the host resource may still reference it and the CPU framebuffer still maps it.

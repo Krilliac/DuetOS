@@ -215,6 +215,17 @@ using VirtioGpuTestResponder = u32 (*)(const u8* req, u32 req_len, u8* resp, u32
 /// stubs, as if VirtioGpuBringUp had succeeded. Returns false if a ring
 /// page could not be allocated.
 bool VirtioGpuInstallTestControlq(VirtioGpuTestResponder responder);
+
+/// Reset the same globals, leave the controlq DOWN, and install
+/// `common_cfg` / `notify` (host memory standing in for the BAR windows)
+/// as the probed layout, so VirtioGpuBringUp runs its real feature
+/// negotiation and queue setup against them. Commands issued after a
+/// successful bring-up complete through `responder`.
+void VirtioGpuInstallTestDevice(volatile u8* common_cfg, volatile u8* notify, u32 notify_len,
+                                VirtioGpuTestResponder responder);
+
+/// The controlq ring size the driver wraps its avail/used indices at.
+u16 VirtioGpuTestControlqSize();
 #endif
 
 } // namespace duetos::drivers::gpu

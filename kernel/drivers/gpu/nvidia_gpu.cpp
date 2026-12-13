@@ -836,6 +836,7 @@ void Probe(GpuInfo& g)
     arch::SerialWrite("\n");
 
     // Phase 4 — boot the GSP (NEEDS SIGNED SEC2/FWSEC BOOTER).
+    // STUB: no GSP boot — returns Unsupported after staging; NVIDIA stays discovery + staging only.
     // Hardware-safety stop: never write SEC2/GSP/clock/voltage regs on
     // real silicon until the signed GSP booter lands.
     arch::SerialWrite("[gpu/nvidia] GSP bring-up reached phase=RingsAllocated; "

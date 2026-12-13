@@ -99,6 +99,7 @@ struct HostGpuMockState
     duetos::u32 intel_probe_calls = 0u;
     duetos::u32 intel_bringup_calls = 0u;
     duetos::u32 nvidia_probe_calls = 0u;
+    duetos::u32 nvidia_bringup_calls = 0u;
     duetos::u32 vbe_selftest_calls = 0u;
     duetos::u32 virtio_probe_calls = 0u;
     duetos::u32 virtio_bringup_calls = 0u;
@@ -130,6 +131,7 @@ struct HostGpuMockState
         intel_probe_calls = 0u;
         intel_bringup_calls = 0u;
         nvidia_probe_calls = 0u;
+        nvidia_bringup_calls = 0u;
         vbe_selftest_calls = 0u;
         virtio_probe_calls = 0u;
         virtio_bringup_calls = 0u;
@@ -359,6 +361,12 @@ void Probe(GpuInfo& g)
     g.mmio_live = (g.probe_reg != 0xFFFFFFFFu);
     if (g_mock.mock_nvidia_arch != nullptr)
         g.arch = g_mock.mock_nvidia_arch;
+}
+
+::duetos::core::Result<void> Bringup(GpuInfo&)
+{
+    ++g_mock.nvidia_bringup_calls;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
 }
 } // namespace nvidia
 
@@ -909,6 +917,7 @@ void TestSafeModeAndBar0Guards()
         EXPECT_STREQ(Gpu(3u).family, "virtio-gpu");
 
         EXPECT_EQ(g_mock.intel_bringup_calls, 0u);
+        EXPECT_EQ(g_mock.nvidia_bringup_calls, 0u); // GSP staging is skipped under SafeMode too
         EXPECT_EQ(g_mock.virtio_bringup_calls, 0u);
         EXPECT_EQ(g_mock.vbe_selftest_calls, 0u);
         EXPECT_EQ(g_mock.dma_alloc_calls, 0u);
@@ -943,6 +952,7 @@ void TestSafeModeAndBar0Guards()
         GpuInit();
         EXPECT_EQ(GpuCount(), 4u);
         EXPECT_EQ(g_mock.intel_bringup_calls, 1u);
+        EXPECT_EQ(g_mock.nvidia_bringup_calls, 1u); // U32: GSP staging scaffold is reached
         EXPECT_EQ(g_mock.virtio_bringup_calls, 1u);
         EXPECT_EQ(g_mock.dma_alloc_calls, 0u); // GFX12 safety-gated before DMA alloc!
         EXPECT_FALSE(amd::IsBroughtUp());
