@@ -317,11 +317,25 @@ a time.
   Default-on Nagle waits until the in-kernel TLS / HTTP / DRSH
   senders set NODELAY, so they cannot stall behind a peer's
   delayed ACK.
+- **No sender-side silly-window avoidance.** The same loop clamps
+  each segment to the remaining send window with no minimum
+  (RFC 9293 3.8.6.2.1 MUST-38 not implemented), so a peer that
+  advertises a window of a few bytes receives one tiny full-header
+  segment per retransmit slot. It is bounded (at most
+  `kRtxQueueMax` segments in flight, each payload clamped to the
+  segment buffer), so it is a throughput / packet-amplification
+  weakness open to a remote peer, not a memory-safety or hang
+  issue. It lands with Nagle, which needs the same queued-tail
+  decision.
 - **Half-open recovery is RST-only.** When a connection's peer
   vanishes mid-stream, the retransmit timer eventually times out
   and we send RST. The keepalive timer exists (`tcp::SetKeepAlive`),
   but no socket option reaches it yet (`SO_KEEPALIVE` is not
-  plumbed), so in practice no connection sends keepalives.
+  plumbed: Linux `setsockopt` accepts and drops it, and ws2_32
+  `setsockopt` ignores every option because `SYS_SOCKET_OP` has no
+  option op), so in practice no connection sends keepalives.
+  `sock_opt_smoke` reports `SO_KEEPALIVE` as `ACCEPTED-IGNORED`
+  rather than `PASS` for that reason.
 
 ## Reading the source
 

@@ -1150,6 +1150,9 @@ i64 DoSetsockopt(u64 fd, u64 level, u64 optname, u64 user_optval, u64 optlen)
             }
         }
     }
+    // GAP: SO_KEEPALIVE (and every SOL_SOCKET option not handled above) is accepted and dropped with rc 0;
+    // tcp::SetKeepAlive exists but the socket layer keeps no opt_keepalive to forward to it — revisit with the
+    // socket-option op (ledger row BS48 / SO_KEEPALIVE).
     else if (level == kIpprotoTcp && optname == kTcpNodelay && user_optval != 0 && optlen >= sizeof(i32))
     {
         i32 val = 0;

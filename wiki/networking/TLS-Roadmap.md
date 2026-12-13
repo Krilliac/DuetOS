@@ -289,14 +289,21 @@ Sourced from live `// GAP:` markers — re-derive with
   takes records up to 2^14 + 2048 bytes into a heap buffer and parks the
   plaintext in `conn.hs_reasm` exactly like `Recv13`, so a 16 KiB record
   drains through any caller buffer size. It skips empty application-data
-  records, and an authenticated `close_notify` returns 0 (EOF) in both
-  versions. TLS 1.3 post-handshake messages (NewSessionTicket, KeyUpdate)
+  records, and an authenticated `close_notify` is the only 0 (EOF) in both
+  versions. A transport EOF without `close_notify`, even at a record
+  boundary, is a possible truncation attack (RFC 8446 §6.1, RFC 5246
+  §7.2.1): `TlsSocketRecv` returns <0, so an HTTP body read to EOF
+  fails instead of accepting a truncated body. That return, and a
+  transport error or a truncated / oversized record, retires the
+  connection (state Failed, keys wiped), so a retry cannot decrypt from
+  mid-record. TLS 1.3 post-handshake messages (NewSessionTicket, KeyUpdate)
   are reassembled across handshake records in `TlsSocketState::post_hs`
   (1 KiB). A fragmented ticket larger than that cannot fit a cache slot,
   so it is skipped, and any other record type arriving mid-message is
   fatal (RFC 8446 §5.1). Pinned by `TestTls12SplitFlight`,
-  `TestTls12RecvStream` and `TestTls13FragmentedTicket` in
-  `tests/host/test_tls13.cpp`.
+  `TestTls12RecvStream`, `TestTls13FragmentedTicket`,
+  `TestTls13FragmentedKeyUpdate` and the truncation cases in
+  `TestPostHandshakeEdges` in `tests/host/test_tls13.cpp`.
 - **One `signature_algorithms` list.** All three ClientHello builders that
   offer TLS 1.3 (`Tls13BuildClientHello*`, including the 0-RTT hello) share
   `kClientSigAlgs` in `tls13.cpp`: RSA-PSS-SHA256, ECDSA

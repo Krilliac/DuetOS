@@ -1349,6 +1349,13 @@ bool SetNoDelay(TcbId id, bool on)
     return true;
 }
 
+// Arms / disarms the keepalive probe consumed by the timer task
+// (tcp_timer.cpp). GAP: no caller — SO_KEEPALIVE is not plumbed: Linux
+// DoSetsockopt (syscall_socket.cpp) accepts the option and drops it, and
+// ws2_32 setsockopt ignores every option because SYS_SOCKET_OP has no
+// socket-option op, so no connection ever sends keepalives — revisit when a
+// socket-option op lands and the socket layer keeps an opt_keepalive it can
+// forward here (ledger row BS48 / SO_KEEPALIVE).
 bool SetKeepAlive(TcbId id, bool on)
 {
     using namespace internal;

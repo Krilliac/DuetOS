@@ -16658,3 +16658,6 @@ Rejected:
 - A refcounted DxBackBuffer shared by chain, bridges and textures that survives a resize. DXGI already requires callers to release first, and it would keep a stale-size buffer drawable after the resize.
 - Handing out the 17-slot IDirect3D9 object as IDirect3D9Ex, which lets CreateDeviceEx (slot 20) call past the end of the table.
 - Keeping the v0 smoke-compatibility vtable aliases. They put a different method with a different signature on an SDK slot.
+
+### TLS receive: only an authenticated close_notify is EOF (2026-12-13, fu-net)
+`TlsSocketRecv` returns 0 only for an authenticated `close_notify`. A transport EOF without one, even at a record boundary, returns <0 and retires the connection (state Failed, keys wiped), as does a transport error or a truncated or oversized record. Ruled out: treating a TCP FIN at a record boundary as an orderly EOF. A network attacker can inject that FIN to truncate the stream (RFC 8446 §6.1, RFC 5246 §7.2.1), and a caller reading a body to EOF cannot tell it from an orderly close. Callers that need the bytes before a bare FIN should use framing (Content-Length or chunked), as http.cpp ReadFixedBody does for those bodies; a close-delimited HTTPS body (no Content-Length, no chunking) from a server that omits close_notify now fails with HttpError::TransportRead.

@@ -1300,8 +1300,16 @@ i64 Recv13(TlsSocketState* s, u8* buf, u32 cap)
     for (u32 iter = 0; iter < 1024; ++iter)
     {
         const i64 n = ReadOneRecord(s->transport, rec, kTls13RecordMax);
-        if (n <= 0)
-            return n; // 0 = clean EOF at record boundary, <0 = error / truncated record
+        // RFC 8446 §6.1: only an authenticated close_notify is an orderly
+        // end of stream. A transport EOF without one — even at a record
+        // boundary — may be an injected FIN truncating the data (truncation
+        // attack), so it is an error, never 0. A transport error or a
+        // truncated / oversized record leaves the reader mid-record; retire
+        // the session here rather than let a retry decrypt from the middle.
+        if (n == 0)
+            return Fail13(s, "transport EOF without close_notify (truncation)");
+        if (n < 0)
+            return Fail13(s, "transport error or truncated record");
         const u32 rec_len = static_cast<u32>(n);
         u32 plen = 0;
         u8 ctype = 0;
@@ -1355,11 +1363,24 @@ i64 Recv13(TlsSocketState* s, u8* buf, u32 cap)
     return Fail13(s, "too many non-application records");
 }
 
+// A fatal TLS 1.2 receive-side error on an established connection: retire the
+// state machine, scrub the keys and any parked plaintext, refuse all further
+// traffic.
+i64 Fail12(TlsSocketState* s, const char* why)
+{
+    s->conn.state = State::Failed;
+    s->conn.err = why;
+    ConnectionWipeSecrets(&s->conn);
+    s->conn.server_flight_consumed = 0;
+    s->version = 0;
+    return -1;
+}
+
 // TLS 1.2 receive: one protected record (up to 2^14 + 2048 bytes on the wire,
 // RFC 5246 §6.2.3) into a heap buffer, its plaintext parked like Recv13's so a
 // small caller buffer drains it across calls. Empty application_data records
 // are skipped (they are legal and are not EOF); an authenticated close_notify
-// is the orderly EOF.
+// is the only orderly EOF (0).
 i64 Recv12(TlsSocketState* s, u8* buf, u32 cap)
 {
     if (cap == 0)
@@ -1378,8 +1399,15 @@ i64 Recv12(TlsSocketState* s, u8* buf, u32 cap)
     for (u32 iter = 0; iter < 1024; ++iter)
     {
         const i64 rec_len = ReadOneRecord(s->transport, rec, kTls12RecordMax);
-        if (rec_len <= 0)
-            return rec_len; // 0 = clean EOF at a record boundary, <0 = error / truncated record
+        // RFC 5246 §7.2.1: as in Recv13, a transport EOF without an
+        // authenticated close_notify is a possible truncation attack and an
+        // error; a transport error / truncated or oversized record retires
+        // the connection so later calls fail closed instead of resuming
+        // mid-record.
+        if (rec_len == 0)
+            return Fail12(s, "transport EOF without close_notify (truncation)");
+        if (rec_len < 0)
+            return Fail12(s, "transport error or truncated record");
         // Decrypt straight into the pending buffer: its 2^14 capacity is the
         // RFC plaintext limit, so a larger plaintext fails as record_overflow.
         u32 pt_len = 0;
@@ -1401,11 +1429,7 @@ i64 Recv12(TlsSocketState* s, u8* buf, u32 cap)
         s->conn.server_flight_consumed = 0;
         return static_cast<i64>(TakePendingPlaintext(s, buf, cap));
     }
-    s->conn.state = State::Failed;
-    s->conn.err = "too many empty application records";
-    ConnectionWipeSecrets(&s->conn);
-    s->version = 0;
-    return -1;
+    return Fail12(s, "too many empty application records");
 }
 
 } // namespace

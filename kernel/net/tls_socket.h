@@ -230,12 +230,17 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
 i64 TlsSocketSend(TlsSocketState* s, const u8* pt, u32 len);
 
 /// Read + decrypt one inbound application-data record into `buf`.
-/// Returns plaintext bytes written (>0), 0 on orderly EOF (TCP EOF or a
-/// TLS close_notify), or <0 on error. TLS 1.2: one record per call (the
-/// record must fit in `cap`). TLS 1.3: stream semantics — handshake-type
-/// records (NewSessionTicket, KeyUpdate) are consumed transparently, and a
-/// record whose plaintext exceeds `cap` is delivered across successive calls
-/// (nothing is lost; the tail is buffered inside `s`).
+/// Returns plaintext bytes written (>0), 0 on orderly EOF (an authenticated
+/// TLS close_notify only), or <0 on error. A transport EOF without
+/// close_notify is a possible truncation attack (RFC 8446 §6.1) and returns
+/// <0, never 0. Every <0 return on an established connection (transport
+/// error, truncated / oversized record, bad MAC, fatal alert, truncation)
+/// retires the connection: keys are wiped and later calls fail closed.
+/// Both versions have stream semantics: a record whose plaintext exceeds
+/// `cap` is delivered across successive calls (nothing is lost; the tail is
+/// buffered inside `s`), and empty application records are skipped. TLS 1.3
+/// additionally consumes handshake-type records (NewSessionTicket, KeyUpdate)
+/// transparently.
 i64 TlsSocketRecv(TlsSocketState* s, u8* buf, u32 cap);
 
 /// Tear the connection down: marks the state machine Failed so a stale

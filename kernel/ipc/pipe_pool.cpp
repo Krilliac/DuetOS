@@ -727,6 +727,24 @@ bool PipeWriteReady(u32 idx)
 namespace
 {
 
+// Pass on a wake this splice/tee consumed but cannot use (B6 baton for the
+// two-pipe case). Caller holds g_pipe_lock. `baton` is the pipe whose queue
+// last woke this call (nullptr if it has not parked yet); `next` is the pipe it
+// is about to park on, or nullptr when it is about to return without a
+// transfer. A splicer popped off src.read_wq that then parks on dst.write_wq
+// (or returns -EPIPE) would otherwise swallow the wake a plain src reader
+// queued behind it needed, stranding that reader with bytes in the ring; the
+// same holds for dst.write_wq and free space. Re-parking on the queue that
+// woke us passes nothing on (the predicate is false there, as in
+// PipeSignalLocked), so the hand-off cannot ping-pong: each pass moves the
+// splicer to a different queue or out of the call.
+void PipePassBatonLocked(Pipe*& baton, const Pipe* next)
+{
+    if (baton != nullptr && baton != next && baton->in_use)
+        PipeSignalLocked(*baton);
+    baton = nullptr;
+}
+
 // Shared body of splice (consume == true) and tee (consume == false).
 // Parks on `src` while it is empty and writers remain, and on `dst` while it
 // is full and readers remain; the PipeTry* entry points return
@@ -742,6 +760,7 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
     PipePin src_pin(src_idx);
     if (!dst_pin || !src_pin)
         return 0;
+    Pipe* baton = nullptr; // queue owner whose wake this call last consumed
     while (true)
     {
         auto flags = LockAcquire(g_pipe_lock);
@@ -750,6 +769,7 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
         if (!src.in_use || !dst.in_use || dst.read_refs == 0)
         {
             const bool src_live = src.in_use;
+            PipePassBatonLocked(baton, nullptr);
             LockRelease(g_pipe_lock, flags);
             return src_live ? kEpipe : 0;
         }
@@ -757,6 +777,7 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
         {
             if (src.write_refs == 0)
             {
+                PipePassBatonLocked(baton, nullptr);
                 LockRelease(g_pipe_lock, flags);
                 return 0;
             }
@@ -765,11 +786,13 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
                 LockRelease(g_pipe_lock, flags);
                 return kEAGAIN;
             }
+            PipePassBatonLocked(baton, &src);
             WaitQueue* wq = &src.read_wq;
             const u64 observed_sequence = WaitSequenceSnapshotLocked(&src.read_sequence);
             LockRelease(g_pipe_lock, flags);
             if (!PipeWaitCancellable(wq, &src.read_sequence, observed_sequence))
                 return kEINTR;
+            baton = src_pin.pipe;
             continue;
         }
         if (dst.count == kPipeBufBytes)
@@ -779,11 +802,13 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
                 LockRelease(g_pipe_lock, flags);
                 return kEAGAIN;
             }
+            PipePassBatonLocked(baton, &dst);
             WaitQueue* wq = &dst.write_wq;
             const u64 observed_sequence = WaitSequenceSnapshotLocked(&dst.write_sequence);
             LockRelease(g_pipe_lock, flags);
             if (!PipeWaitCancellable(wq, &dst.write_sequence, observed_sequence))
                 return kEINTR;
+            baton = dst_pin.pipe;
             continue;
         }
         const u64 dst_free = kPipeBufBytes - dst.count;
@@ -805,6 +830,7 @@ i64 PipeMoveImpl(u32 dst_idx, u32 src_idx, u64 len, bool consume, bool nonblocki
         }
         // to_move > 0 here: src is non-empty and dst has space. Tee leaves src
         // unchanged, so the src cascade hands its bytes to the next src reader.
+        // These two signals also discharge any baton this call was holding.
         PipeSignalLocked(dst);
         PipeSignalLocked(src);
         LockRelease(g_pipe_lock, flags);

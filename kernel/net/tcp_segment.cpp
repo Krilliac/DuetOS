@@ -818,6 +818,11 @@ void DrainSendBuffer(Tcb& t, u32 extra_cwnd)
     // GAP: no Nagle coalescing (RFC 9293 3.7.4 SHLD-7): a short tail goes out at once even with data in flight, so
     // every connection behaves as TCP_NODELAY and Tcb::nodelay is never read — revisit once in-kernel TLS/HTTP/DRSH
     // senders opt in to NODELAY, so default-on Nagle cannot stall them behind the peer's delayed ACK.
+    // GAP: no sender-side silly-window avoidance (RFC 9293 3.8.6.2.1 MUST-38): `take` is clamped to `send_room` with
+    // no minimum, so a peer advertising a window of a few bytes gets one tiny full-header segment per retransmit slot
+    // (bounded by kRtxQueueMax; a throughput / packet-amplification weakness, not memory unsafety) — revisit with
+    // Nagle above, since the MUST-38 "send only if >= min(Eff.snd.MSS, Max(SND.WND)/2) or all data" test needs the
+    // same queued-tail decision.
     while (t.sndbuf_count > 0 && t.rtx_count < kRtxQueueMax)
     {
         // How many bytes are still allowed by the receiver window

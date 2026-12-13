@@ -55,6 +55,10 @@ u64 WaitQueueWakeAll(WaitQueue*)
 }
 } // namespace duetos::sched
 
+// A host test that models the loopback pipes itself (e.g. a competitor in the
+// readiness-probe window, test_net_loopback_pipe_try) defines
+// DUETOS_NET_STUBS_EXTERNAL_PIPES and supplies this whole ipc surface.
+#if !defined(DUETOS_NET_STUBS_EXTERNAL_PIPES)
 namespace duetos::ipc
 {
 i32 PipeAlloc()
@@ -100,6 +104,7 @@ bool PipeWriteReady(u32)
     return false;
 }
 } // namespace duetos::ipc
+#endif // !DUETOS_NET_STUBS_EXTERNAL_PIPES
 
 namespace duetos::debug
 {

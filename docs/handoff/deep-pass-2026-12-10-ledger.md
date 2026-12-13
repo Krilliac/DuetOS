@@ -62,6 +62,7 @@ These are approximate. Counts are confirmed + plausible.
 | DP-18 | tests | No ring-3 runtime probe of the return-RIP gate, because any `[task-kill]` line fails the boot verdict |
 | DP-24 | tests | e5abbc59 picks the gdb port before run.sh builds the ISO, and a pinned port collision now exits 2 instead of falling back. Better in practice; CI is unchanged |
 | DP-25 | boot | bringup-4cpu panicked once with "runaway trap recursion" at "[boot] Detecting NICs", before xHCI init (trapped RIPs: Sti, Sha256ProcessBlock, ServiceManagerSelfTest, ProbeE1000State, mm/dma ZeroBuffer). Seen 1 of 6 runs on lane w3c-4 builds (the 5 later runs passed); not investigated |
+| BS48 / SO_KEEPALIVE (w3d-h1) | net | DEFERRED (design decision in eed0f491): no Nagle coalescing (RFC 9293 3.7.4 SHLD-7) and no sender-side silly-window avoidance (3.8.6.2.1 MUST-38) in `DrainSendBuffer`; both named in the tcp_segment.cpp GAP and the TCP-State-Machine Known limits, and land together. GAP: `tcp::SetKeepAlive` has no caller because SO_KEEPALIVE is not plumbed (Linux DoSetsockopt accepts and drops it; ws2_32 setsockopt ignores every option, SYS_SOCKET_OP has no option op); marked in tcp.cpp. fu-net: sock_opt_smoke now prints ACCEPTED-IGNORED instead of a PASS that could not fail |
 
 ## Design decisions (Nathan, 2026-12-10), not yet implemented
 

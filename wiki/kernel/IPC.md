@@ -152,7 +152,12 @@ same kernel object.
   task moves only its own request, so a bare wake-one stranded every parked
   reader (or writer) after the first; e.g. two parked 1-byte readers and one
   2-byte write left the second reader parked with a byte in the ring
-  (triage B6, fixed 2026-12-13). Splice and tee signal both pipes.
+  (triage B6, fixed 2026-12-13). Splice and tee signal both pipes. A
+  blocking splice/tee that is woken on one pipe but cannot use the wake
+  (it then parks on the other pipe, or returns EOF / -EPIPE) passes that
+  wake on first (`PipePassBatonLocked`), so a plain reader or writer
+  queued behind it on the same queue is not stranded. Re-parking on the
+  queue that woke it passes nothing, so the hand-off cannot ping-pong.
 - **Non-blocking I/O is decided under `g_pipe_lock`.** `PipeTryRead` /
   `PipeTryWrite` / `PipeTryReadKernel` / `PipeTryWriteKernel` /
   `PipeTrySpliceFromPipe` / `PipeTryTeeFromPipe` return
@@ -167,8 +172,15 @@ same kernel object.
   -EAGAIN). They used to return 0, which a `splice(2)` caller reads as EOF.
 - Host coverage: `tests/host/test_pipe_pool.cpp`,
   `tests/host/test_pipe_wake_nonblock.cpp` (cascade, Try semantics, full-dst
-  splice), and `tests/host/test_linux_tty_serial_cap_deep.cpp` (the
-  O_NONBLOCK `DoWrite`/`sendfile` pipe arms never call a blocking write).
+  splice, the splice/tee wake hand-off). The O_NONBLOCK call sites are
+  compiled verbatim against a fake pool whose readiness probe lets a
+  competitor drain or fill the ring before the transfer (the B26 window), and
+  each must return -EAGAIN or move bytes without a blocking call:
+  `tests/host/test_linux_tty_serial_cap_deep.cpp` (`DoWrite`, `sendfile`),
+  `tests/host/test_linux_pipe_try_callsites.cpp` (`DoRead`, `DoSplice`,
+  `DoTee`, `DoVmsplice` both directions) and
+  `tests/host/test_net_loopback_pipe_try.cpp` (the real `socket.cpp`
+  non-blocking loopback stream send/recv).
 
 ### Named pipes ([`named_pipes.h`](../../kernel/ipc/named_pipes.h))
 

@@ -27,6 +27,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -295,6 +296,165 @@ void TestSpliceTeeFullDst()
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
 }
 
+// ---- B6 two-pipe baton (w3a-h3 follow-up) ----
+//
+// Wake-one pops a single waiter. When a blocking splice is the task popped
+// but it cannot use the wake (it moves to the other pipe's queue, or returns
+// -EPIPE), it must pass the wake on; otherwise a plain task queued behind it
+// on the same queue stays parked with bytes / space in the ring. Each case
+// runs with both park orders, since which waiter wake-one pops is up to the
+// platform queue; at least one order hands the wake to the splicer.
+
+void FillPipe(u32 slot)
+{
+    std::vector<u8> full(kPipeBufBytes, 0x44);
+    EXPECT_EQ(PipeWriteKernel(slot, full.data(), full.size()), static_cast<i64>(kPipeBufBytes));
+}
+
+// Start `a`, wait until it is parked, then start `b` and wait for both.
+void ParkInOrder(std::thread& ta, std::thread& tb, const std::function<void()>& a, const std::function<void()>& b,
+                 u32 slot, bool readers)
+{
+    ta = std::thread(a);
+    EXPECT_TRUE(WaitForWaiters(slot, readers, 1));
+    tb = std::thread(b);
+    EXPECT_TRUE(WaitForWaiters(slot, readers, 2));
+}
+
+// A reader and a splicer parked on src.read_wq, dst full: one byte into src.
+// A splicer that takes the wake finds dst full and parks on dst.write_wq; it
+// must hand the src wake to the reader first.
+void TestSpliceParkOnDstPassesSrcWake()
+{
+    for (int order = 0; order < 2; ++order)
+    {
+        PipePoolHostReset();
+        const u32 src = NewPipe();
+        const u32 dst = NewPipe();
+        FillPipe(dst);
+        std::atomic<u32> reader_done{0};
+        i64 got = -999;
+        u8 byte = 0;
+        i64 moved = -999;
+        const std::function<void()> reader = [&]()
+        {
+            got = PipeReadKernel(src, &byte, 1);
+            reader_done.fetch_add(1, std::memory_order_acq_rel);
+        };
+        const std::function<void()> splicer = [&]() { moved = PipeSpliceFromPipe(dst, src, 8); };
+        std::thread t0;
+        std::thread t1;
+        if (order == 0)
+            ParkInOrder(t0, t1, splicer, reader, src, true);
+        else
+            ParkInOrder(t0, t1, reader, splicer, src, true);
+
+        const u8 x = 'x';
+        EXPECT_EQ(PipeWriteKernel(src, &x, 1), 1);
+        EXPECT_TRUE(WaitForDone(reader_done, 1));
+        PipePoolHostCancelWaiters(); // the splicer has nothing left to move
+        t0.join();
+        t1.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(got, 1);
+        EXPECT_EQ(byte, 'x');
+        EXPECT_EQ(moved, kPipeErrInterrupted);
+        ClosePipe(src);
+        ClosePipe(dst);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
+// A dst writer and a splicer parked on dst.write_wq (src had a byte, dst
+// full). The src byte is then read elsewhere and one byte of dst space freed.
+// A splicer that takes the dst wake finds src empty and parks on src.read_wq;
+// it must hand the dst wake to the writer first.
+void TestSpliceParkOnSrcPassesDstWake()
+{
+    for (int order = 0; order < 2; ++order)
+    {
+        PipePoolHostReset();
+        const u32 src = NewPipe();
+        const u32 dst = NewPipe();
+        const u8 x = 'x';
+        EXPECT_EQ(PipeWriteKernel(src, &x, 1), 1);
+        FillPipe(dst);
+        std::atomic<u32> writer_done{0};
+        i64 put = -999;
+        i64 moved = -999;
+        const u8 w = 'w';
+        const std::function<void()> writer = [&]()
+        {
+            put = PipeWriteKernel(dst, &w, 1);
+            writer_done.fetch_add(1, std::memory_order_acq_rel);
+        };
+        const std::function<void()> splicer = [&]() { moved = PipeSpliceFromPipe(dst, src, 8); };
+        std::thread t0;
+        std::thread t1;
+        if (order == 0)
+            ParkInOrder(t0, t1, splicer, writer, dst, false);
+        else
+            ParkInOrder(t0, t1, writer, splicer, dst, false);
+
+        u8 b = 0;
+        EXPECT_EQ(PipeReadKernel(src, &b, 1), 1); // src now empty, writer left
+        EXPECT_EQ(PipeReadKernel(dst, &b, 1), 1); // one byte of dst space: wake one
+        EXPECT_TRUE(WaitForDone(writer_done, 1));
+        PipePoolHostCancelWaiters();
+        t0.join();
+        t1.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(put, 1);
+        EXPECT_EQ(moved, kPipeErrInterrupted);
+        ClosePipe(src);
+        ClosePipe(dst);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
+// A reader and a splicer parked on src.read_wq, then dst loses its last
+// reader and a byte lands in src. A splicer that takes the wake returns
+// -EPIPE; it must hand the src wake to the reader first.
+void TestSpliceEpipePassesSrcWake()
+{
+    for (int order = 0; order < 2; ++order)
+    {
+        PipePoolHostReset();
+        const u32 src = NewPipe();
+        const u32 dst = NewPipe();
+        std::atomic<u32> reader_done{0};
+        i64 got = -999;
+        u8 byte = 0;
+        i64 moved = -999;
+        const std::function<void()> reader = [&]()
+        {
+            got = PipeReadKernel(src, &byte, 1);
+            reader_done.fetch_add(1, std::memory_order_acq_rel);
+        };
+        const std::function<void()> splicer = [&]() { moved = PipeSpliceFromPipe(dst, src, 8); };
+        std::thread t0;
+        std::thread t1;
+        if (order == 0)
+            ParkInOrder(t0, t1, splicer, reader, src, true);
+        else
+            ParkInOrder(t0, t1, reader, splicer, src, true);
+
+        PipeReleaseRead(dst); // wakes dst writers only; the splicer stays on src
+        const u8 x = 'x';
+        EXPECT_EQ(PipeWriteKernel(src, &x, 1), 1);
+        EXPECT_TRUE(WaitForDone(reader_done, 1));
+        PipePoolHostCancelWaiters();
+        t0.join();
+        t1.join();
+        PipePoolHostClearCancel();
+        EXPECT_EQ(got, 1);
+        EXPECT_TRUE(moved == kPipeErrBrokenPipe || moved == kPipeErrInterrupted);
+        ClosePipe(src);
+        ClosePipe(dst);
+        EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+    }
+}
+
 } // namespace
 
 int main()
@@ -304,6 +464,9 @@ int main()
     TestSpliceCascadesToDstReaders();
     TestTryReadWrite();
     TestSpliceTeeFullDst();
+    TestSpliceParkOnDstPassesSrcWake();
+    TestSpliceParkOnSrcPassesDstWake();
+    TestSpliceEpipePassesSrcWake();
     PipePoolHostReset();
     return duetos_host_test::finish_main("pipe_wake_nonblock");
 }
