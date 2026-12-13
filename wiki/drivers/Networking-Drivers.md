@@ -33,6 +33,21 @@ interface only after its staged PCI transport has been revalidated by exact BDF
 and capability/BAR fingerprint. Other AMD NIC identities and transitional
 virtio-net `1AF4:1000` remain inventory-only.
 
+### DMA isolation (DP-20)
+
+Every wired PCI NIC driver that allocates DMA memory owns an IOMMU DMA
+identity: e1000 / e1000e (`net.cpp`), `intel_wired` (I219 / igb / igc; its
+bring-up scaffold allocates the rings but never sets Bus Master Enable),
+`rtl8125`, `pcnet` and virtio-net call `mm::DmaDeviceAttach` before the first
+buffer is allocated, and their descriptor rings and packet buffers come from
+`AllocDmaCoherent(dev, ...)`, so under `iommu=strict` the NIC can reach exactly
+those pages (plus its firmware unity regions) and nothing else. A failed attach
+refuses the bind (`DMA domain attach failed; controller not bound`). Teardown
+frees every buffer (each is unmapped, or leaked on an unmap failure) before
+`DmaDeviceDetach` destroys the domain, so a stopped NIC is blocked fail-closed.
+The PCI Wi-Fi candidates (class 02/80) are still on the legacy identity
+domain; see [IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
+
 ## Realtek RTL8125 (Wired, Exact-Identity v0)
 
 `kernel/drivers/net/rtl8125.cpp` admits only `10EC:8125` with subsystem

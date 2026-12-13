@@ -11,7 +11,10 @@ hand-pasted copy. This test fails when:
     (number, args, HandlerState, name) to any row than the committed header
     (compared row by row, so clang-format layout does not matter);
   * the Linux classifier mislabels a handler kept outside syscall*.cpp, a
-    -ENOSYS facade, a fixed -EPERM refusal or a blocking -EINTR call.
+    -ENOSYS facade, a fixed -EPERM refusal, a blocking -EINTR call, a
+    cap-gated -ENOSYS facade (ptrace: -EPERM without the cap, -ENOSYS with
+    it), a mixed non-ENOSYS refusal, or a label whose two dispatcher arms
+    disagree.
 
 Usage: python3 tools/test/test-syscall-matrix-fresh.py
 Fix a freshness failure with: tools/build/regenerate-syscall-artifacts.sh
@@ -77,6 +80,11 @@ enum : u64 {
     kSysRead = 0,
     kSysPause = 34,
     kSysBpf = 321,
+    kSysPtrace = 101,
+    kSysSyslog = 103,
+    kSysMsgctl = 71,
+    kSysSocket = 41,
+    kSysAcct = 163,
     kSysUserfaultfd = 323,
     kSysIoUringSetup = 425,
 };
@@ -100,7 +108,41 @@ i64 Dispatch(TrapFrame* frame)
     case kSysIoUringSetup:
         rv = DoIoUringSetup(frame->rdi, frame->rsi);
         break;
+    case kSysPtrace:
+        rv = DoPtrace(frame->rdi);
+        break;
+    case kSysSyslog:
+        rv = DoSyslog(frame->rdi);
+        break;
+    case kSysAcct:
+        if (frame->rdi == 0)
+        {
+            rv = kEPERM;
+            break;
+        }
+        rv = kENOSYS;
+        break;
+    case kSysMsgctl:
+        rv = kEPERM;
+        break;
+    case kSysSocket:
+        rv = kEACCES;
+        break;
     default:
+        break;
+    }
+    return rv;
+}
+i64 DispatchInner(TrapFrame* frame)
+{
+    i64 rv = kENOSYS;
+    switch (nr)
+    {
+    case kSysMsgctl:
+        rv = kENOSYS;
+        break;
+    case kSysSocket:
+        rv = DoSocket(frame->rdi);
         break;
     }
     return rv;
@@ -116,6 +158,12 @@ HANDLERS = {
         "i64 DoIoUringSetup(u64 entries, u64 params)\n{\n"
         "    if (params == 0)\n        return kEFAULT;\n    return CreateRing(entries, params);\n}\n"
     ),
+    "syscall_stub.cpp": (
+        "i64 DoPtrace(u64 request)\n{\n    if (!HasCap())\n        return kEPERM;\n"
+        "    (void)request;\n    return kENOSYS;\n}\n"
+        "i64 DoSyslog(u64 type)\n{\n    if (type == 0)\n        return kEPERM;\n    return kEACCES;\n}\n"
+    ),
+    "syscall_net.cpp": "i64 DoSocket(u64 domain)\n{\n    return OpenSocket(domain);\n}\n",
 }
 
 
@@ -155,6 +203,39 @@ class LinuxClassifierTests(unittest.TestCase):
             ("refused", "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysBpf)", "-EPERM"),
             self.classify(321),
         )
+
+    def test_cap_gated_enosys_facade_is_unimplemented(self) -> None:
+        # ptrace shape: -EPERM without kCapDebug, -ENOSYS with it. The engine
+        # is missing, so the legend's `refused` (no -ENOSYS path) is wrong.
+        status, owner, fallback = self.classify(101)
+        self.assertEqual("unimplemented", status)
+        self.assertEqual("kernel/subsystems/linux/syscall_stub.cpp::DoPtrace", owner)
+        self.assertEqual("-ENOSYS / -EPERM (handler is a facade)", fallback)
+
+    def test_mixed_errno_inline_arm_with_enosys_is_unimplemented(self) -> None:
+        self.assertEqual(
+            ("unimplemented", "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysAcct)",
+             "-ENOSYS / -EPERM"),
+            self.classify(163),
+        )
+
+    def test_mixed_errno_handler_without_enosys_is_refused(self) -> None:
+        status, _, fallback = self.classify(103)
+        self.assertEqual("refused", status)
+        self.assertEqual("-EACCES / -EPERM (handler never succeeds)", fallback)
+
+    def test_label_in_two_arms_pools_both_arms(self) -> None:
+        # kSysMsgctl: -EPERM in one arm, -ENOSYS in the other -> unimplemented.
+        self.assertEqual(["kEPERM", "kENOSYS"], self.arms["kSysMsgctl"])
+        self.assertEqual(
+            ("unimplemented", "kernel/subsystems/linux/syscall.cpp::DispatchSyscall (case kSysMsgctl)",
+             "-ENOSYS / -EPERM"),
+            self.classify(71),
+        )
+        # kSysSocket: a gate errno in one arm, a real handler in the other.
+        status, owner, _ = self.classify(41)
+        self.assertEqual("implemented", status)
+        self.assertEqual("kernel/subsystems/linux/syscall_net.cpp::DoSocket", owner)
 
     def test_blocking_eintr_call_counts_as_implemented(self) -> None:
         self.assertEqual("implemented", self.classify(34, "implemented")[0])

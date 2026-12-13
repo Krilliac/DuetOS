@@ -107,6 +107,16 @@ The DLLs are not flat stubs. Real implementations land per slice:
   built-in FileOpenDialog / FileSaveDialog / StdComponentCategoriesMgr
   factories, `REGDB_E_CLASSNOTREG` for unknown CLSIDs, and real
   `CoTaskMem*` / BSTR helpers.
+- **C++ runtime** (`msvcp140`): the `std::_X*` throw helpers raise real C++
+  exceptions through `vcruntime140!_CxxThrowException` (MSVC EH metadata
+  built in the DLL, so `catch (const std::exception&)` in a PE matches and
+  `what()` works), `std::exception_ptr` (`__ExceptionPtr*`), `std::_Lockit`,
+  the `_Mtx_*` / `_Cnd_*` / `_Thrd_*` C threads layer over
+  `SYS_WAIT_ON_ADDRESS` / `SYS_WAKE_BY_ADDRESS`,
+  and narrow `cout` / `cerr` / `clog` / `cin`. Locale facets remain
+  classic-locale shims. Per-export status:
+  [Win32 Surface Status](../reference/Win32-Surface-Status.md); the PE-side
+  proof is `userland/apps/msvcp_pe` (`[msvcp] RESULT PASS`).
 
 ## Threading & Locking Model
 
@@ -181,12 +191,12 @@ named export is real. Page-level limits:
    and refresh `docs/sync-wiki.sh` output.
 
 <!-- AUTO:dll_list -->
-*93 DLLs preloaded into every Win32 PE process.*
+*94 DLLs preloaded into every Win32 PE process.*
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
-| `advapi32_32` | 92 | `userland/libs/advapi32_32/` |
-| `advapi32` | 147 | `userland/libs/advapi32/` |
+| `advapi32_32` | 94 | `userland/libs/advapi32_32/` |
+| `advapi32` | 149 | `userland/libs/advapi32/` |
 | `avrt` | 5 | `userland/libs/avrt/` |
 | `bcrypt_32` | 1 | `userland/libs/bcrypt_32/` |
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
@@ -215,7 +225,7 @@ named export is real. Page-level limits:
 | `dwrite` | 1 | `userland/libs/dwrite/` |
 | `dxgi` | 6 | `userland/libs/dxgi/` |
 | `faultrep` | 3 | `userland/libs/faultrep/` |
-| `gdi32_32` | 72 | `userland/libs/gdi32_32/` |
+| `gdi32_32` | 80 | `userland/libs/gdi32_32/` |
 | `gdi32` | 127 | `userland/libs/gdi32/` |
 | `gdiplus` | 51 | `userland/libs/gdiplus/` |
 | `hid` | 26 | `userland/libs/hid/` |
@@ -223,18 +233,18 @@ named export is real. Page-level limits:
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 243 | `userland/libs/kernel32_32/` |
-| `kernel32` | 625 | `userland/libs/kernel32/` |
+| `kernel32_32` | 253 | `userland/libs/kernel32_32/` |
+| `kernel32` | 626 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
-| `msvcp140` | 159 | `userland/libs/msvcp140/` |
+| `msvcp140` | 189 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
-| `msvcrt` | 210 | `userland/libs/msvcrt/` |
+| `msvcrt` | 212 | `userland/libs/msvcrt/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |
-| `ole32_32` | 24 | `userland/libs/ole32_32/` |
+| `ole32_32` | 28 | `userland/libs/ole32_32/` |
 | `ole32` | 52 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
 | `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
@@ -242,6 +252,7 @@ named export is real. Page-level limits:
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |
+| `rpcrt4_32` | 14 | `userland/libs/rpcrt4_32/` |
 | `rpcrt4` | 35 | `userland/libs/rpcrt4/` |
 | `secur32` | 34 | `userland/libs/secur32/` |
 | `setupapi` | 45 | `userland/libs/setupapi/` |
@@ -254,15 +265,15 @@ named export is real. Page-level limits:
 | `steam_api` | 135 | `userland/libs/steam_api/` |
 | `sxslib` | 2 | `userland/libs/sxslib/` |
 | `ucrtbase_32` | 239 | `userland/libs/ucrtbase_32/` |
-| `ucrtbase` | 389 | `userland/libs/ucrtbase/` |
+| `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
-| `user32_32` | 167 | `userland/libs/user32_32/` |
-| `user32` | 368 | `userland/libs/user32/` |
+| `user32_32` | 177 | `userland/libs/user32_32/` |
+| `user32` | 383 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
 | `vcruntime140_32` | 26 | `userland/libs/vcruntime140_32/` |
-| `vcruntime140` | 38 | `userland/libs/vcruntime140/` |
+| `vcruntime140` | 44 | `userland/libs/vcruntime140/` |
 | `version_32` | 10 | `userland/libs/version_32/` |
 | `version` | 16 | `userland/libs/version/` |
 | `vulkan_1` | 0 | `userland/libs/vulkan_1/` |

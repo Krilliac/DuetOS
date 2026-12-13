@@ -35,9 +35,11 @@ runs `tools/test/test-syscall-matrix-fresh.py`, which fails when the committed
 artefacts differ from a fresh run, so a syscall change has to regenerate them.
 
 Status values: `implemented` (reaches a handler that can return something
-other than a fixed errno), `refused` (every path returns a fixed errno other
-than -ENOSYS, e.g. -EPERM for privileged surfaces), `unimplemented` (every path
-returns -ENOSYS or `STATUS_NOT_IMPLEMENTED`), `translated` (routed to another
+other than a fixed errno), `refused` (every path returns a fixed errno and none
+is -ENOSYS, e.g. -EPERM for privileged surfaces), `unimplemented` (every path
+returns a fixed errno and at least one is -ENOSYS, so a cap gate in front of a
+-ENOSYS facade such as `ptrace` counts; or `STATUS_NOT_IMPLEMENTED`),
+`translated` (routed to another
 ABI's handler). For Linux rows the generator reads the `DispatchSyscall` arm in
 `kernel/subsystems/linux/syscall.cpp` and the handler body it reaches in any
 `kernel/subsystems/linux/*.cpp`, so the owner column names the TU that really

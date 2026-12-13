@@ -77,9 +77,10 @@ using CertVerifyFn = bool (*)(const u8* leaf_der, u32 leaf_len, const u8* const*
                               u32 chain_count, const char* hostname, void* ctx);
 
 /// Install the process-wide certificate verifier. Pass nullptr to
-/// fall back to the permissive default (accept-any + one warning).
-/// Set once during init; not synchronised against concurrent
-/// handshakes.
+/// uninstall it: with no verifier every handshake FAILS CLOSED (the
+/// chain is refused; see RunCertVerifier). The fn/ctx pair is swapped
+/// under the verifier lock, so a concurrent handshake sees either the
+/// old pair or the new one, never a mix.
 void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx);
 
 // ---------------------------------------------------------------------------

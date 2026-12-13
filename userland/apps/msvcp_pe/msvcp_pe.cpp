@@ -486,10 +486,13 @@ static int test_mtx_timedlock()
     xtime nap;
     ThrdT t;
 
-    /* Wake before the deadline: the waiter (500 ms) must mark the mutex contended, then be woken by
-     * the holder's unlock and return long before its deadline. */
+    /* Wake before the deadline: the waiter (5 s) must mark the mutex contended, then be woken by
+     * the holder's unlock and return long before its deadline. A lost wakeup sleeps the waiter to
+     * its deadline, so "returned within the first half of the time left at unlock" separates the
+     * two cases with seconds of margin; a fixed 200 ms bound failed at ~205 ms on a loaded host. */
     _Mtx_lock(&mtx);
-    TimedArgs wake = {&mtx, -1, 0, 0, 500};
+    const long wake_deadline_ms = 5000;
+    TimedArgs wake = {&mtx, -1, 0, 0, wake_deadline_ms};
     ok &= _Thrd_start(&t, timedlock_worker, &wake) == kThrdSuccess;
     int contended = 0;
     for (int i = 0; i < 400 && !contended; ++i)
@@ -508,7 +511,8 @@ static int test_mtx_timedlock()
     _Mtx_unlock(&mtx);
     ok &= _Thrd_join(t, 0) == kThrdSuccess;
     ok &= wake.rc == kThrdSuccess;
-    ok &= wake.t_end - t_unlock < ms * 200;
+    const long long wake_left_at_unlock = wake.t_create + ms * wake_deadline_ms - t_unlock;
+    ok &= wake.t_end - t_unlock < wake_left_at_unlock / 2;
 
     /* Expiry: a worker waits 40 ms on a mutex this thread keeps held and must not give up early. */
     _Mtx_lock(&mtx);

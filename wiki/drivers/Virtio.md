@@ -70,6 +70,18 @@ The split ring layout (`virtio_queue.cpp`) lays out descriptor / avail /
 used rings, computes notify offsets, and exposes `QueueSubmit()` /
 `QueueDrain()` helpers each device class reuses.
 
+**DMA isolation (DP-20).** `VirtioPciProbe` gives every virtio function
+except virtio-gpu (still on the legacy display identity) its own IOMMU DMA
+identity (`mm::DmaDeviceAttach`, tagged with the class) before Bus Master
+Enable is set; the split rings and each class's buffers (blk bounce, net RX/TX,
+console, input event, rng, balloon PFN, vsock, scsi) are allocated against
+`layout.dma_device`. `VIRTIO_F_ACCESS_PLATFORM` is accepted whenever offered,
+and under strict isolation a device that does not offer it is refused and
+parked, since it would bypass the IOMMU (QEMU needs `iommu_platform=on`).
+Parking (`VirtioPciParkUnclaimed`) and driver teardown destroy the domain only
+after the rings are freed. Details and the smoke:
+[IOMMU](IOMMU.md#dp-20-per-device-dma-domains-in-strict).
+
 Feature negotiation follows the standard handshake:
 `ACKNOWLEDGE → DRIVER → FEATURES_OK → DRIVER_OK`. A device that doesn't
 support the features the driver demands ends in `FAILED` state and the
@@ -191,8 +203,12 @@ PCI class 3 (Console).
   `virtio_irq_contract::TranslateConsoleRxByte`, and injects `KeyEvent`s
   into `KeyboardInjectEvent`.
 
-GAP: only port 0 wired; multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`) is
-deferred.
+With `VIRTIO_CONSOLE_F_MULTIPORT` the driver also binds the control queues
+(2 / 3) and per-port queue pairs for up to 8 ports, handling DEVICE_READY,
+PORT_ADD / PORT_REMOVE, PORT_READY, CONSOLE_PORT, PORT_OPEN and PORT_NAME
+(`VirtioConsoleWritePort`, `VirtioConsolePollBytePort`,
+`VirtioConsolePortCount`, `VirtioConsolePortOpen`); port 0 keeps the
+single-port defaults above.
 
 ### virtio-balloon — Memory Pressure
 
@@ -270,11 +286,18 @@ state (scanouts, 2D resources, command rings) that it earns its own
 home. It does negotiate features through the same `VirtioPciLayout`,
 though. See [Graphics Drivers](Graphics-Drivers.md).
 
-### virtio-scsi / -socket — Parked cleanly
+### virtio-scsi / -vsock — Minimal class drivers
 
-The fabric recognises the device IDs, logs them at boot, and calls
-`VirtioPciParkUnclaimed` to set `kStatusFailed` and clear PCI Bus
-Master Enable so unclaimed functions never sit with bus mastering live.
+`virtio_scsi.cpp` attaches a virtio-scsi host adapter (control, event and
+request queues) and exposes one synchronous command path,
+`VirtioScsiExecute(target, lun, cdb, ...)`; its boot self-test checks the
+wire encoding and issues a live INQUIRY when a device is attached.
+`virtio_vsock.cpp` attaches a virtio-vsock device (RX, TX and event queues),
+reads the guest CID and exposes `VirtioVsockSendPacket` /
+`VirtioVsockPollRx`; its self-test covers headers, credit math and the stream
+state machine. Neither is wired into the block layer or a socket family yet.
+A function whose probe fails is parked with `VirtioPciParkUnclaimed`
+(`kStatusFailed`, Bus Master Enable cleared).
 
 ## Probe Lifecycle
 
@@ -326,10 +349,9 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
   `rng`, and reuses cached BAR capability MMIO mappings on re-init while
   leaving live `vblk0` mounts and `"drivers/net"`-owned `virtio-net`
   undisturbed.
-- **virtio-console single-port.** Multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`)
-  support pending.
-- **scsi / socket** detected and parked with `FAILED` + BME off; no
-  class driver yet.
+- **scsi / vsock** have class drivers with a synchronous command / packet
+  API only: no block-layer registration for virtio-scsi LUNs and no
+  `AF_VSOCK` socket family on top of virtio-vsock.
 
 ## Related Pages
 

@@ -9,6 +9,10 @@
  *          accepted as a no-op success; now E_POINTER.
  *   GetState wrote 24 bytes with SamplesPlayed at +16 into the byte-packed
  *          20-byte XAUDIO2_VOICE_STATE (SamplesPlayed at +12).
+ * cl-misc: FlushSourceBuffers from OnBufferEnd / OnStreamEnd kept the next
+ *          (unstarted) buffer, which then played; only a buffer still in its
+ *          OnBufferStart may survive a Flush. OnVoiceProcessingPassStart /
+ *          End now bracket every processing pass.
  * Includes the shipping xaudio2_8.c with SYS_AUDIO_WRITE replaced by a mock
  * (DUETOS_XAUDIO2_HOST_TEST) and malloc-backed allocators. */
 #include "w2a_c_check.h"
@@ -53,6 +57,14 @@ static long long xa2_audio_write(const void* pcm, unsigned int byte_len)
 
 /* IXAudio2VoiceCallback stand-in: logs "S<ctx>", "E<ctx>", "X" (stream end). */
 static char g_log[256];
+static int g_pass_start = 0;
+static int g_pass_end = 0;
+static UINT32 g_pass_bytes = 0xFFFFFFFFu;
+/* Flush hooks: the callback for this context calls FlushSourceBuffers. */
+static VoiceImpl* g_flush_voice = NULL;
+static void* g_flush_on_start_ctx = NULL;
+static void* g_flush_on_end_ctx = NULL;
+static int g_flush_on_stream_end = 0;
 static void log_add(char kind, void* ctx)
 {
     size_t n = strlen(g_log);
@@ -66,26 +78,43 @@ static void log_add(char kind, void* ctx)
 static void cb_pass_start(void* self, UINT32 bytes)
 {
     (void)self;
-    (void)bytes;
+    ++g_pass_start;
+    g_pass_bytes = bytes;
 }
-static void cb_void(void* self)
+static void cb_pass_end(void* self)
 {
     (void)self;
+    ++g_pass_end;
 }
 static void cb_stream_end(void* self)
 {
     (void)self;
     log_add('X', NULL);
+    if (g_flush_on_stream_end)
+    {
+        g_flush_on_stream_end = 0;
+        W2A_EXPECT(source_FlushSourceBuffers(g_flush_voice) == DX_S_OK);
+    }
 }
 static void cb_buffer_start(void* self, void* ctx)
 {
     (void)self;
     log_add('S', ctx);
+    if (ctx && ctx == g_flush_on_start_ctx)
+    {
+        g_flush_on_start_ctx = NULL;
+        W2A_EXPECT(source_FlushSourceBuffers(g_flush_voice) == DX_S_OK);
+    }
 }
 static void cb_buffer_end(void* self, void* ctx)
 {
     (void)self;
     log_add('E', ctx);
+    if (ctx && ctx == g_flush_on_end_ctx)
+    {
+        g_flush_on_end_ctx = NULL;
+        W2A_EXPECT(source_FlushSourceBuffers(g_flush_voice) == DX_S_OK);
+    }
 }
 static void cb_loop_end(void* self, void* ctx)
 {
@@ -98,7 +127,7 @@ static void cb_error(void* self, void* ctx, HRESULT hr)
     (void)ctx;
     (void)hr;
 }
-static void* g_cb_vtbl[7] = {(void*)cb_pass_start, (void*)cb_void,     (void*)cb_stream_end, (void*)cb_buffer_start,
+static void* g_cb_vtbl[7] = {(void*)cb_pass_start, (void*)cb_pass_end, (void*)cb_stream_end, (void*)cb_buffer_start,
                              (void*)cb_buffer_end, (void*)cb_loop_end, (void*)cb_error};
 static struct
 {
@@ -163,6 +192,8 @@ int main(void)
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0 && played == 128 && ctx == NULL);
     W2A_EXPECT(strcmp(g_log, "SaEaSbEbX-") == 0);
+    /* One drain = one voice processing pass, bracketed Start/End. */
+    W2A_EXPECT(g_pass_start == 1 && g_pass_end == 1 && g_pass_bytes == 0u);
 
     /* Playing voice consumes on submit; stopped again, Flush reports. */
     g_log[0] = 0;
@@ -178,6 +209,55 @@ int main(void)
     W2A_EXPECT(strcmp(g_log, "EaEb") == 0);
     get_state(src, &queued, &played, &ctx);
     W2A_EXPECT(queued == 0);
+
+    /* Flush from OnBufferEnd: 'f' is already popped, so 'g' and 'h' are
+     * flushed (reported, never mixed). The old code kept 'g' as if it were
+     * the buffer in flight, and it played. */
+    unsigned char bf[44], bg[44], bh[44];
+    make_buffer(bf, pcm, sizeof(pcm), 0, (void*)(size_t)'f');
+    make_buffer(bg, pcm, sizeof(pcm), 0, (void*)(size_t)'g');
+    make_buffer(bh, pcm, sizeof(pcm), 0, (void*)(size_t)'h');
+    g_flush_voice = src;
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bf, NULL) == DX_S_OK);
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bg, NULL) == DX_S_OK);
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bh, NULL) == DX_S_OK);
+    get_state(src, &queued, &played, &ctx);
+    unsigned long long played_before = played;
+    g_log[0] = 0;
+    g_flush_on_end_ctx = (void*)(size_t)'f';
+    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(strcmp(g_log, "SfEfEgEh") == 0);
+    get_state(src, &queued, &played, &ctx);
+    W2A_EXPECT(queued == 0 && played == played_before + 64);
+    W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+
+    /* Flush from OnStreamEnd: same, the END_OF_STREAM buffer is popped. */
+    make_buffer(bf, pcm, sizeof(pcm), 0x40, (void*)(size_t)'f');
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bf, NULL) == DX_S_OK);
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bg, NULL) == DX_S_OK);
+    played_before = played;
+    g_log[0] = 0;
+    g_flush_on_stream_end = 1;
+    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(strcmp(g_log, "SfEfX-Eg") == 0);
+    get_state(src, &queued, &played, &ctx);
+    W2A_EXPECT(queued == 0 && played == played_before + 64);
+    W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+
+    /* Flush from OnBufferStart: 'f' is still in flight and plays; only 'g'
+     * is flushed. */
+    make_buffer(bf, pcm, sizeof(pcm), 0, (void*)(size_t)'f');
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bf, NULL) == DX_S_OK);
+    W2A_EXPECT(source_SubmitSourceBuffer(src, bg, NULL) == DX_S_OK);
+    played_before = played;
+    g_log[0] = 0;
+    g_flush_on_start_ctx = (void*)(size_t)'f';
+    W2A_EXPECT(source_Start(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(strcmp(g_log, "SfEgEf") == 0);
+    get_state(src, &queued, &played, &ctx);
+    W2A_EXPECT(queued == 0 && played == played_before + 64);
+    W2A_EXPECT(source_Stop(src, 0, 0) == DX_S_OK);
+    W2A_EXPECT(g_pass_start == g_pass_end);
 
     /* A buffer shorter than one frame (block_align 4) with a PlayBegin
      * must be refused: `total_frames - play_begin` would wrap and queue a

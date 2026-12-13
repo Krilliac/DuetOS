@@ -21,6 +21,17 @@ HDA-specific bring-up + codec walking + stream programming lives in
 HDA code grew past the bloat threshold). The shell calls
 `hda::BringUp(controller)` for the first HDA controller it finds.
 
+**DMA isolation (DP-20).** `BringUp` attaches the controller to its own IOMMU
+domain (`mm::DmaDeviceAttach(..., "hda")`) before it sets Bus Master Enable; a
+failed attach means the controller is not brought up. The CORB / RIRB /
+position-buffer page and every stream's BDL and PCM ring (playback and capture
+in the audio backend, `hda_pcm`) are allocated with `AllocDmaCoherent` against
+`hda::ControllerDmaDevice()`, so under `iommu=strict` the controller reaches
+only those buffers; the backend refuses to arm a stream while the controller
+has no DMA identity. `Teardown` frees the scratch page and then detaches,
+which unmaps any ring a stream layer still holds and leaves the controller
+blocked.
+
 The HDA driver:
 
 - Programs CORB / RIRB rings against a single 4 KiB DMA-coherent

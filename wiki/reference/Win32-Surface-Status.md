@@ -3222,9 +3222,21 @@ shorter than one frame or a PlayBegin past its end is
 voice consumes the queue in order through the duet_audio_mix graph
 into `SYS_AUDIO_WRITE`), FlushSourceBuffers, GetState (packed
 20-byte `XAUDIO2_VOICE_STATE`), DestroyVoice; the voice callback
-gets OnBufferStart / OnBufferEnd / OnStreamEnd. No engine thread:
-consumption runs synchronously in Start and Submit. GAP: buffer
-loops (LoopCount) play once. Host test: `test_w3eg4_xaudio2`.
+gets OnVoiceProcessingPassStart (BytesRequired 0) / End around each
+consumption pass and OnBufferStart / OnBufferEnd / OnStreamEnd per
+buffer. FlushSourceBuffers reports every dropped buffer through
+OnBufferEnd; called from a callback it keeps only a buffer still in
+its OnBufferStart (from OnBufferEnd / OnStreamEnd that buffer is
+already done, so the whole remaining queue is flushed). No engine
+thread: consumption runs synchronously in Start and Submit, so
+**every callback runs on the app thread that called Start or
+SubmitSourceBuffer**. An app that holds a lock across Submit and
+takes the same lock in its voice or engine callback deadlocks here
+(on Windows the callbacks come from the XAudio2 engine thread, so
+that pattern only blocks briefly). A Submit / Start / Stop from
+inside a callback is folded into the running pass, never re-entered.
+GAP: buffer loops (LoopCount) play once. Host test:
+`test_w3eg4_xaudio2`.
 
 ### dsound.dll  (~370 LOC) — `DirectSoundCreate{,8}`, `DirectSoundEnumerateA/W`, `GetDeviceID`
 

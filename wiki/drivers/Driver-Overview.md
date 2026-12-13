@@ -103,7 +103,7 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 <!-- AUTO:driver_list -->
 | Class | Source files | Path |
 |-------|--------------|------|
-| `audio` | 6 | `kernel/drivers/audio/` |
+| `audio` | 7 | `kernel/drivers/audio/` |
 | `gpu` | 30 | `kernel/drivers/gpu/` |
 | `input` | 8 | `kernel/drivers/input/` |
 | `iommu` | 6 | `kernel/drivers/iommu/` |
@@ -114,10 +114,10 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `power` | 2 | `kernel/drivers/power/` |
 | `psp` | 1 | `kernel/drivers/psp/` |
 | `storage` | 6 | `kernel/drivers/storage/` |
-| `tpm` | 5 | `kernel/drivers/tpm/` |
+| `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 2 | `kernel/drivers/tty/` |
 | `usb` | 26 | `kernel/drivers/usb/` |
-| `video` | 56 | `kernel/drivers/video/` |
+| `video` | 60 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
 <!-- /AUTO:driver_list -->
 

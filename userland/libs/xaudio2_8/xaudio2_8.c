@@ -126,6 +126,10 @@ typedef struct VoiceImpl
     UINT queue_head;
     UINT queue_count;
     UINT draining;
+    /* 1 while the running drain pass's buffer is still at queue_head
+     * (OnBufferStart and the mix); 0 once it is popped, so a Flush from
+     * OnBufferEnd / OnStreamEnd does not mistake the next buffer for it. */
+    UINT current_queued;
 } VoiceImpl;
 
 /* Single-threaded like the rest of this v0: voices and the engine are
@@ -398,6 +402,7 @@ static void xa2_mix_pcm(VoiceImpl* self, const BYTE* audio_data, UINT audio_byte
 }
 
 typedef void (*PFN_X2VoiceCbVoid)(void* cb);
+typedef void (*PFN_X2VoiceCbBytes)(void* cb, UINT bytes);
 typedef void (*PFN_X2VoiceCbCtx)(void* cb, void* ctx);
 typedef void (*PFN_X2EngineCbVoid)(void* cb);
 
@@ -411,6 +416,11 @@ static void xa2_voice_cb_void(VoiceImpl* v, int slot)
     if (v->callback)
         ((PFN_X2VoiceCbVoid)(*(void* const* const*)v->callback)[slot])(v->callback);
 }
+static void xa2_voice_cb_bytes(VoiceImpl* v, int slot, UINT bytes)
+{
+    if (v->callback)
+        ((PFN_X2VoiceCbBytes)(*(void* const* const*)v->callback)[slot])(v->callback, bytes);
+}
 static void xa2_engine_cb(X2Impl* e, int slot)
 {
     if (!e)
@@ -423,24 +433,37 @@ static void xa2_engine_cb(X2Impl* e, int slot)
  * OnBufferEnd, then OnStreamEnd for an XAUDIO2_END_OF_STREAM buffer. The
  * `draining` latch makes a Submit/Start from inside a callback append to
  * (or resume) this pass instead of recursing; a Stop from a callback ends
- * it after the current buffer. */
+ * it after the current buffer.
+ *
+ * One drain is one processing pass: the engine's OnProcessingPassStart, the
+ * voice's OnVoiceProcessingPassStart, the buffers, then the matching Ends.
+ * BytesRequired is 0 because a pass only runs with a buffer queued (the app
+ * never has to top the voice up to avoid starvation inside it). Every
+ * callback runs on the thread that called Start / SubmitSourceBuffer: an
+ * app holding a lock across Submit that its callback also takes deadlocks
+ * here, where Windows XAudio2 would call back on its engine thread. */
 static void xa2_source_drain(VoiceImpl* self)
 {
     if (self->draining || !self->playing || self->queue_count == 0u)
         return;
     self->draining = 1u;
-    xa2_engine_cb(self->engine, 0); /* OnProcessingPassStart */
+    // GAP: BytesRequired is always 0 (no starvation call when the queue runs dry) — revisit when a title feeds its voice only from OnVoiceProcessingPassStart.
+    xa2_engine_cb(self->engine, 0);  /* OnProcessingPassStart */
+    xa2_voice_cb_bytes(self, 0, 0u); /* OnVoiceProcessingPassStart */
     while (self->playing && self->queue_count > 0u)
     {
         const X2QueuedBuffer cur = self->queue[self->queue_head];
+        self->current_queued = 1u;
         xa2_voice_cb_ctx(self, 3, cur.context); /* OnBufferStart */
         xa2_mix_pcm(self, cur.data, cur.bytes);
         self->queue_head = (self->queue_head + 1u) % XA2_MAX_QUEUED_BUFFERS;
         self->queue_count--;
+        self->current_queued = 0u;
         xa2_voice_cb_ctx(self, 4, cur.context); /* OnBufferEnd */
         if ((cur.flags & XA2_END_OF_STREAM) != 0u)
             xa2_voice_cb_void(self, 2); /* OnStreamEnd */
     }
+    xa2_voice_cb_void(self, 1);     /* OnVoiceProcessingPassEnd */
     xa2_engine_cb(self->engine, 1); /* OnProcessingPassEnd */
     self->draining = 0u;
 }
@@ -514,13 +537,14 @@ static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, co
 }
 /* FlushSourceBuffers: drop every pending buffer. The caller gets its memory
  * back through OnBufferEnd for each, as XAudio2 reports flushed buffers. A
- * buffer being mixed right now (Flush called from one of its callbacks)
- * stays: the running pass finishes and pops it. */
+ * buffer still being processed (Flush from its OnBufferStart) stays: the
+ * running pass finishes and pops it. From OnBufferEnd / OnStreamEnd that
+ * buffer is already popped, so everything left is flushed. */
 static HRESULT source_FlushSourceBuffers(VoiceImpl* self)
 {
     if (!self)
         return DX_E_POINTER;
-    const UINT keep = (self->draining && self->queue_count > 0u) ? 1u : 0u;
+    const UINT keep = (self->draining && self->current_queued && self->queue_count > 0u) ? 1u : 0u;
     void* flushed[XA2_MAX_QUEUED_BUFFERS];
     UINT nflushed = 0u;
     for (UINT i = keep; i < self->queue_count; ++i)

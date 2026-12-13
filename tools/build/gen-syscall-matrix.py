@@ -159,6 +159,16 @@ def errno_text(errnos) -> str:
     return " / ".join(f"-{e[1:]}" for e in sorted(set(errnos)))
 
 
+def errno_only_status(errnos) -> str:
+    """Status of a syscall whose every path returns a fixed errno.
+
+    Any -ENOSYS path means the real engine is missing: a cap gate that
+    answers -EPERM in front of a -ENOSYS facade (ptrace) is unimplemented,
+    not refused. Only an errno set without -ENOSYS is a deliberate refusal.
+    """
+    return "unimplemented" if "kENOSYS" in errnos else "refused"
+
+
 def parse_linux_dispatch_arms(dispatcher_cpp: Path):
     """Return (number -> [kSys label], label -> [result expression]).
 
@@ -212,10 +222,11 @@ def classify_linux_row(nr, table_state, label_numbers, arm_exprs, bodies):
     Status vocabulary:
       implemented   - the dispatcher reaches a handler or inline body that can
                       return something other than a fixed errno.
-      refused       - every path returns a fixed errno other than -ENOSYS
+      refused       - every path returns a fixed errno and none is -ENOSYS
                       (e.g. -EPERM for privileged surfaces).
-      unimplemented - every path returns -ENOSYS (no dispatcher case at all,
-                      or a case/handler that is a pure -ENOSYS facade).
+      unimplemented - every path returns a fixed errno and at least one is
+                      -ENOSYS (no dispatcher case at all, a pure -ENOSYS
+                      facade, or a cap gate in front of one).
     "Every path" is decided from the source text: a handler whose result is
     another function's return value counts as implemented, and so does one
     that can return -EINTR (pause()/rt_sigsuspend() only ever return that).
@@ -257,16 +268,14 @@ def classify_linux_row(nr, table_state, label_numbers, arm_exprs, bodies):
             and not other
             and "kEINTR" not in all_errnos
         ):
-            if set(all_errnos) == {"kENOSYS"}:
-                return "unimplemented", owner, "-ENOSYS (handler is a facade)"
+            if errno_only_status(all_errnos) == "unimplemented":
+                return "unimplemented", owner, f"{errno_text(all_errnos)} (handler is a facade)"
             return "refused", owner, f"{errno_text(all_errnos)} (handler never succeeds)"
         return "implemented", owner, "none (handled in linux dispatcher)"
     if other:
         return "implemented", f"{case_owner}, inline", "none (handled in linux dispatcher)"
     if errnos:
-        if set(errnos) == {"kENOSYS"}:
-            return "unimplemented", case_owner, "-ENOSYS"
-        return "refused", case_owner, errno_text(errnos)
+        return errno_only_status(errnos), case_owner, errno_text(errnos)
     raise RuntimeError(f"linux nr {nr}: dispatcher case {labels[0]} sets no result")
 
 
@@ -372,8 +381,9 @@ def render_markdown(rows):
     out.append("\n")
     out.append(
         "Status: `implemented` = reaches a handler that can return something other than a fixed errno; "
-        "`refused` = every path returns a fixed errno other than -ENOSYS; "
-        "`unimplemented` = every path returns -ENOSYS / STATUS_NOT_IMPLEMENTED; "
+        "`refused` = every path returns a fixed errno and none is -ENOSYS; "
+        "`unimplemented` = every path returns a fixed errno and at least one is -ENOSYS "
+        "(a cap gate in front of a -ENOSYS facade included) / STATUS_NOT_IMPLEMENTED; "
         "`translated` = routed to another ABI's handler. Linux status and owner are derived from the "
         "`DispatchSyscall` arm and the handler body it reaches (a handler that returns another "
         "function's result counts as implemented).\n"

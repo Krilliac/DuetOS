@@ -100,7 +100,7 @@ linux,97,getrlimit,implemented,kernel/subsystems/linux/syscall_rlimit.cpp::DoGet
 linux,98,getrusage,implemented,kernel/subsystems/linux/syscall_misc.cpp::DoGetrusage,none (handled in linux dispatcher)
 linux,99,sysinfo,implemented,kernel/subsystems/linux/syscall_misc.cpp::DoSysinfo,none (handled in linux dispatcher)
 linux,100,times,implemented,kernel/subsystems/linux/syscall_time.cpp::DoTimes,none (handled in linux dispatcher)
-linux,101,ptrace,refused,kernel/subsystems/linux/syscall_stub.cpp::DoPtrace,-ENOSYS / -EPERM (handler never succeeds)
+linux,101,ptrace,unimplemented,kernel/subsystems/linux/syscall_stub.cpp::DoPtrace,-ENOSYS / -EPERM (handler is a facade)
 linux,102,getuid,implemented,kernel/subsystems/linux/syscall_cred.cpp::DoGetUid,none (handled in linux dispatcher)
 linux,103,syslog,implemented,kernel/subsystems/linux/syscall_stub.cpp::DoSyslog,none (handled in linux dispatcher)
 linux,104,getgid,implemented,kernel/subsystems/linux/syscall_cred.cpp::DoGetGid,none (handled in linux dispatcher)

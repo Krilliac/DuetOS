@@ -236,6 +236,11 @@ Passthrough and Off are unchanged; with no IOMMU or translation inactive every
   ACCESS_PLATFORM ... bind refused`) and the function is parked. QEMU needs
   `iommu_platform=on`. A probe that bails out after attaching (device vanished)
   releases the registry slot itself.
+- **Converted network drivers.** e1000 / e1000e, `intel_wired` (I219 / igb /
+  igc), `rtl8125`, `pcnet` and virtio-net attach at bind, allocate their rings
+  and packet buffers in their own domain, refuse the bind on a failed attach,
+  and detach only after every buffer is freed. Wi-Fi (02/80) stays on the
+  legacy identity list. Details: [Networking Drivers](Networking-Drivers.md).
 - **Domain ids.** Round robin below the CAP.ND limit (VT-d) / 16-bit space
   (AMD), 64 isolated domains per vendor, and an id whose destroy flush failed
   is quarantined (never reused).

@@ -5051,9 +5051,10 @@ doc helps future readers audit the trail.
   username doesn't match `locked_user`, displaying a
   "LOCKED — USE THE SAME USER OR LOG OUT TO SWITCH" status
   and emitting a serial diagnostic. Successful unlock
-  clears both fields; `LoginReopen` (the path the existing
-  `logout` shell command takes) also clears them so a
-  fresh login is unconstrained. If `LoginLock` fires with
+  clears both fields; `LoginReopenGate` (the gate re-open the
+  `logout` shell command takes after it has ended the
+  session it checked; it replaced the removed `LoginReopen`)
+  also clears them so a fresh login is unconstrained. If `LoginLock` fires with
   no active session (programmer error — locking an empty
   desktop), the lock policy is not engaged so the box
   doesn't become unreachable.
@@ -5073,8 +5074,9 @@ doc helps future readers audit the trail.
   the gate, mirroring an early-Windows-NT discipline).
 - **Revisit when:** A workload demands automatic lock
   after N minutes of input idle, or an on-screen
-  affordance that does what `LoginReopen` does without
-  the locker having to type the `logout` command first.
+  affordance that does what shell `logout` does (end the
+  owned session, then `LoginReopenGate`) without the
+  locker having to type the `logout` command first.
 - **Related tracks:** Track 12 (Security — auth gate).
 
 ---
@@ -16493,7 +16495,7 @@ Amends the lane-as entry above ("`logout` follows `elevate`'s owner rule").
 - **`logout` ends only the session it checked.** After the owner check it calls `AuthLogoutIfGeneration(snapshot.generation, ...)`. That call ends the session in one `g_auth_lock` hold only while the generation is unchanged, and the gate is raised (`LoginReopenGate`) only when it ended one. A login on another console between the check and the logout survives (`LOGOUT: SESSION CHANGED SINCE THE CHECK; NOTHING ENDED`). `AuthDeleteUser` ends the deleted user's session inside the deletion's own lock hold.
 
 Rejected:
-- Checking ownership on a snapshot and then calling plain `AuthLogout()` (through `LoginReopen`): a login that landed in between was ended by a line that never owned it.
+- Checking ownership on a snapshot and then calling plain `AuthLogout()` (through the since-removed `LoginReopen`): a login that landed in between was ended by a line that never owned it.
 
 ### The NT translator's NtTerminateThread / NtTerminateProcess serve only the caller; handle-based termination stays native (2026-12-13, lane w3b-j)
 NtTerminateThread(NULL | NtCurrentThread()) and NtTerminateProcess(NtCurrentProcess()) end the caller through SYS_NT_INVOKE. Any other handle returns STATUS_NOT_IMPLEMENTED without touching the caller. Real handle-based termination is native SYS_THREAD_TERMINATE / SYS_PROCESS_TERMINATE, which own the handle table and the kCapDebug gate for foreign targets.
@@ -16679,3 +16681,10 @@ A Strict boot whose default domain is not confirmed unity-only refuses strict is
 
 ### Registry key quota is charged to the spawn-tree ResourceDomain (2026-12-13, lane cl-sec)
 The 16-of-64 dynamic-key share belongs to the creator's `ResourceDomain`, which every child inherits, with a pid fallback for processes that have no valid domain. Ruled out: a per-pid share (a process reset it by spawning children) and a per-image share (a writer with kCapFsWrite can copy its image under a new name). Consequence: children of one launcher share its 16 keys, while processes the kernel starts each get their own domain. Still open: the share is per boot, because keys restored from the hive carry no owner.
+
+### Syscall matrix: any -ENOSYS path makes a fixed-errno syscall `unimplemented` (2026-12-13, lane cl-misc)
+`tools/build/gen-syscall-matrix.py` labels a Linux syscall whose every path returns a fixed errno `unimplemented` when any of those errnos is -ENOSYS, and `refused` only when none is. `ptrace` (-EPERM without `kCapDebug`, -ENOSYS with it) is therefore `unimplemented`: the engine is missing, and the cap gate in front of it does not make it a deliberate refusal.
+
+Rejected:
+- Labelling mixed errno sets `refused`: it contradicted the matrix legend and hid a missing engine behind its cap gate.
+- A third `gated` status: nothing consumes it; the fallback column already lists both errnos.

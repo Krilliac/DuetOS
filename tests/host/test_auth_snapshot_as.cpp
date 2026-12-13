@@ -164,10 +164,11 @@ class ElevateSlot
 #include "as_cmd_elevate.inc"
 #include "as_require_cap.inc"
 
-// The logout path past the gate: the real LoginReopen ends the session with
-// AuthLogout before raising the login gate; LoginReopenGate raises the gate
-// only (CmdLogout has already ended the session). The gate is not under test.
-// Both are defined so a RED build of the pre-fix CmdLogout (LoginReopen)
+// The logout path past the gate: LoginReopenGate raises the login gate only
+// (CmdLogout has already ended the session with AuthLogout). The gate is not
+// under test. LoginReopen no longer exists in kernel/security/login.cpp (it
+// ended the session itself, then raised the gate); this fake keeps its old
+// behaviour only so a RED build of the pre-fix CmdLogout, which called it,
 // still links.
 u32 g_as_login_reopens = 0;
 void LoginReopenGate()
