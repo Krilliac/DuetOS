@@ -33,6 +33,34 @@ const char* StatusName(Status s)
 namespace
 {
 
+// Strict DER decode of a non-negative INTEGER into its natural unsigned
+// big-endian bytes (X.690 §8.3 + §10: two's complement, minimal length).
+// Rejects: an empty encoding; a negative value (top bit of the first byte
+// set); a non-minimal encoding (a leading 0x00 that is not needed to clear
+// the sign bit); and a natural length above `cap`, so nothing is ever
+// truncated. Writes the byte count to *out_len on success.
+bool DerPositiveIntegerBytes(const asn1::Element& integer, u8* dst, u32 cap, u32* out_len)
+{
+    if (integer.tag != asn1::kTagInteger || integer.value == nullptr || integer.len == 0)
+        return false;
+    if ((integer.value[0] & 0x80) != 0)
+        return false; // negative
+    u32 natural_len = integer.len;
+    if (integer.len >= 2 && integer.value[0] == 0x00)
+    {
+        if ((integer.value[1] & 0x80) == 0)
+            return false; // non-minimal: the 0x00 does not guard a sign bit
+        natural_len -= 1;
+    }
+    if (natural_len > cap)
+        return false;
+    const u32 copied = asn1::IntegerToBytesBE(integer, dst, cap);
+    if (copied != natural_len)
+        return false;
+    *out_len = copied;
+    return true;
+}
+
 bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
 {
     *out = SignatureAlgo::Unknown;
@@ -155,26 +183,26 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, 
         return false;
     if (exp_int.tag != asn1::kTagInteger)
         return false;
-    // Decode the INTEGER bytes (strip the DER leading-zero
-    // disambiguation if present) and hand to RsaPublicKeyFromBE.
+    // Decode both INTEGERs to their natural unsigned big-endian bytes and
+    // hand them to RsaPublicKeyFromBE. Both go through the same strict
+    // gate (DerPositiveIntegerBytes): a negative or non-minimal INTEGER is
+    // rejected, and so is one longer than its buffer. IntegerToBytesBE
+    // alone would CLAMP an over-long value to the buffer (keeping only the
+    // leading bytes), which turns an attacker's key into a different,
+    // shorter key that this parser accepts while every other parser sees
+    // the original: parser disagreement on the exact key the CA signed.
+    // ML-07 added that guard for the modulus; S17 found the exponent
+    // still went through the clamp with a 16-byte buffer.
     u8 mod_buf[kBigIntBits / 8];
+    // GAP: a public exponent longer than 16 bytes (128 bits) is rejected even
+    // though RFC 8017 allows any odd e < n — real CAs issue e = 65537; revisit
+    // if a trust-store or enterprise key ever carries a large exponent.
     u8 exp_buf[16];
-    // ML-07: IntegerToBytesBE clamps an over-long INTEGER to the
-    // buffer capacity (its contract — the exponent path relies on
-    // it). For the modulus that clamp would silently TRUNCATE a
-    // >4096-bit RSA key from an untrusted cert into a different,
-    // shorter key, feeding key-confusion into real verification.
-    // Reject the over-long modulus here instead of accepting the
-    // clamp. Mirror IntegerToBytesBE's de-padding so the comparison
-    // is against the natural unsigned big-endian length.
-    u32 mod_natural_len = mod_int.len;
-    if (mod_int.len >= 2 && mod_int.value[0] == 0x00 && (mod_int.value[1] & 0x80) != 0)
-        mod_natural_len -= 1;
-    if (mod_natural_len > sizeof(mod_buf))
+    u32 mod_bytes = 0;
+    u32 exp_bytes = 0;
+    if (!DerPositiveIntegerBytes(mod_int, mod_buf, sizeof(mod_buf), &mod_bytes))
         return false;
-    const u32 mod_bytes = asn1::IntegerToBytesBE(mod_int, mod_buf, sizeof(mod_buf));
-    const u32 exp_bytes = asn1::IntegerToBytesBE(exp_int, exp_buf, sizeof(exp_buf));
-    if (mod_bytes == 0 || exp_bytes == 0)
+    if (!DerPositiveIntegerBytes(exp_int, exp_buf, sizeof(exp_buf), &exp_bytes))
         return false;
     if (!RsaPublicKeyFromBE(rsa, mod_buf, mod_bytes, exp_buf, exp_bytes))
         return false;

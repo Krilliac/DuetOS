@@ -143,6 +143,19 @@ documents the shipped client and its known limits.
 - Hostname matching takes the CN **only when subjectAltName is absent**
   (RFC 6125 §6.4.4). A SAN that is present but names no DNS host still
   suppresses the CN.
+- An **IP-literal host** (`10.0.0.1`, `2001:db8::1`, `[2001:db8::1]`) matches
+  only an `iPAddress` SAN, octet-exact: 4 bytes for IPv4, 16 for IPv6, so
+  `::ffff:10.0.0.1` does not match a 4-byte SAN. It never matches a
+  `dNSName` that spells the address and never falls back to the CN, even
+  when the certificate has no SAN (RFC 6125 §6.2.1, RFC 2818 §3.1). A host
+  made only of digits and dots, or containing `:`, is an IP-literal attempt;
+  one that does not parse strictly (`010.0.0.1`, `1.2.3.4.5`, a `%zone`,
+  a second `::`) matches nothing rather than being retried as a DNS name.
+- The RSA `SubjectPublicKeyInfo` INTEGERs (modulus and exponent) must be
+  strict DER: non-negative, minimal, and no longer than their buffer
+  (512 bytes for the modulus, 16 for the exponent). Nothing is truncated;
+  an over-long exponent used to be clamped to its leading 16 bytes, which
+  made this parser accept a different key from the one the CA signed.
 - Embedded root store (`x509_verify.cpp:1063`–`1209`) — DigiCert, Amazon,
   GlobalSign, GoDaddy/AffirmTrust, and ISRG (Let's Encrypt, incl. the
   RSA-4096 ISRG Root X1) roots, plus P-384 ECDSA roots (DigiCert Global
@@ -155,7 +168,7 @@ documents the shipped client and its known limits.
 | Need | Have |
 | --- | --- |
 | SHA-256 / SHA-384 / SHA-512 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `sha512.{h,cpp}`, `hmac.h` |
-| AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` |
+| AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` — constant-time: bitsliced AES S-box, branchless GHASH; AAD and data each capped at 2^31 bytes |
 | TLS PRF (P_SHA256) | `net::tls::TlsPrfSha256` |
 | RSA PKCS#1 v1.5 & RSASSA-PSS verify | `kernel/crypto/rsa.{h,cpp}` (SHA-256 / SHA-384 / SHA-512) |
 | BigInt (4096-bit) | `kernel/crypto/bigint.{h,cpp}` |
@@ -209,8 +222,14 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
   usable. `SanSuppressionChecks()` pins the SAN-suppresses-CN rule
   through `HostMatches()` itself.
   Hosted mirrors: `tests/host/test_x509_verify.cpp`,
-  `tests/host/test_sha512_x509.cpp`, and
-  `tests/host/test_ed25519_x509.cpp` (gate every PR).
+  `tests/host/test_sha512_x509.cpp`,
+  `tests/host/test_ed25519_x509.cpp`, and
+  `tests/host/test_crypto_hardening_w3s_d8.cpp` (IP-literal host matching,
+  strict RSA INTEGERs, GCM AAD cap, wrap-safe block loops, constant-time
+  S-box) (gate every PR).
+- `AesSelfTest` checks the constant-time S-box circuit against the FIPS 197
+  table for all 256 inputs (and the inverse round trip) before the FIPS 197
+  Appendix B / C.1 / C.3 known-answer vectors; a mismatch panics.
 - `[tls] PASS (prf + cke + record-aead + transcript + finished +
   srv-fin verify)`.
 - `[net/tls-selftest] PASS (rfc8446 tls13)` (RFC 8448 key-schedule KATs,
@@ -259,6 +278,13 @@ Sourced from live `// GAP:` markers — re-derive with
   critical `ExtendedKeyUsage` enforcement (`serverAuth`/`clientAuth`/`OCSPSigning`).
   Unimplemented structured forms (`otherName [0]`, `x400Address [3]`,
   `ediPartyName [5]`) still fail closed rather than waving unvalidated entries through.
+- **No AES-NI path.** AES runs a bitsliced constant-time S-box in
+  software (`kernel/crypto/aes.cpp`); the kernel builds with `-mno-sse` and
+  has no kernel-mode SIMD save/restore section yet, so AES-NI waits for that
+  facility.
+- **RSA public exponent capped at 16 bytes** (`kernel/crypto/x509.cpp`) —
+  a larger (still valid, RFC 8017) exponent fails closed instead of
+  connecting; real CAs issue `e = 65537`.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.

@@ -16726,3 +16726,12 @@ DOM native string arguments go through JS ToString (ToJsStringResult, via ArgStr
 - CookieBuildHeader repeats the registrable-domain check at send time, because the jar loader has no setter host to check against.
 - Under an exception rule, the public suffix is the rule minus its leftmost label, so the exception name is the registrable domain ('!city.kobe.jp' gives city.kobe.jp). A 'longest suffix that is a public suffix' walk gets this wrong.
 - The tables are one string literal per rule, binary-searched; a single blob literal fails -Woverlength-strings under -Wpedantic. The build never fetches the list, so a refresh is a regenerate-and-commit step.
+
+### X.509 IP-literal hosts match iPAddress SANs only (2026-12-13, lane w3s-d8 S23)
+An IP-literal host (any host containing ':' or bracketed, or made only of digits and dots) is matched only against iPAddress SANs, byte for byte (4 bytes for IPv4, 16 for IPv6). It never matches a dNSName that spells the address and never falls back to the CN, even when the certificate has no SAN (RFC 6125 §6.2.1, RFC 2818 §3.1). A host that looks like an IP literal but does not parse strictly (leading-zero octet, 5 parts, %zone, second '::') matches nothing; it is not retried as a DNS name. Ruled out: CN fallback for IPs, and treating ::ffff:a.b.c.d as equal to a 4-byte SAN.
+
+### AES uses a constant-time bitsliced S-box; AES-NI waits for kernel SIMD save/restore (2026-12-13, lane w3s-d8 S5)
+kernel/crypto/aes.cpp computes SubBytes and InvSubBytes with the Boyar-Peralta circuit (InvS = A^-1(S(A^-1(x)))) instead of indexing a 256-byte table with secret bytes. A full-table scan was ruled out because it costs about 4x more per byte. AES-NI was ruled out for now because the kernel builds with -mno-sse and has no way to save and restore SIMD registers inside the kernel; add that path once such a facility exists.
+
+### X.509 RSA SPKI INTEGERs are strict DER, never clamped (2026-12-13, lane w3s-d8 S17)
+Both the modulus and the exponent must be non-negative, minimally encoded, and no longer than their buffer (512 bytes and 16 bytes). Ruled out: asn1::IntegerToBytesBE's clamp for any key material.

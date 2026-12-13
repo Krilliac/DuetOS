@@ -26,7 +26,8 @@
  *   VerifySig()     SHA-256(tbs) -> crypto::RsaPkcs1V15Verify against a
  *                   candidate issuer key. sha256WithRSAEncryption only.
  *   ParseTime()     UTCTime / GeneralizedTime value -> Unix seconds.
- *   HostMatches()   SAN dNSName (leftmost "*." wildcard) else CN.
+ *   HostMatches()   DNS host: SAN dNSName (leftmost "*." wildcard) else CN.
+ *                   IP-literal host: iPAddress SAN only, octet-exact.
  *   Verify()        builds leaf -> [intermediate] -> trusted-root and
  *                   AND-folds every check; fails closed on anything.
  */
@@ -2102,6 +2103,229 @@ bool DnsNameMatches(const u8* pat, u32 patlen, const char* host, u32 hostlen)
     return DnsEqual(pat, patlen, host, hostlen);
 }
 
+// How a dialed host must be matched against a leaf certificate.
+enum class HostLiteral : u8
+{
+    DnsName,   // a DNS name: dNSName SANs, else the CN
+    IpAddress, // an IPv4 / IPv6 literal: iPAddress SANs only
+    Malformed, // looks like an IP literal but does not parse: matches nothing
+};
+
+bool IsDecimalDigit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+u32 HexDigitValue(char c)
+{
+    if (c >= '0' && c <= '9')
+        return static_cast<u32>(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return static_cast<u32>(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F')
+        return static_cast<u32>(c - 'A' + 10);
+    return 0xFFu;
+}
+
+// Strict dotted-quad: exactly four decimal octets, each 0..255 with no
+// leading zero ("010" is octal to some resolvers and decimal to others,
+// so it is refused rather than guessed).
+bool ParseIpv4Literal(const char* s, u32 len, u8 out[4])
+{
+    u32 part = 0;
+    u32 i = 0;
+    while (part < 4)
+    {
+        const u32 start = i;
+        u32 value = 0;
+        while (i < len && IsDecimalDigit(s[i]) && i - start < 3)
+        {
+            value = value * 10 + static_cast<u32>(s[i] - '0');
+            ++i;
+        }
+        const u32 digits = i - start;
+        if (digits == 0 || value > 255 || (digits > 1 && s[start] == '0'))
+            return false;
+        out[part++] = static_cast<u8>(value);
+        if (part == 4)
+            break;
+        if (i >= len || s[i] != '.')
+            return false;
+        ++i;
+    }
+    return i == len;
+}
+
+// RFC 4291 §2.2 text form: up to eight 1-4 digit hex groups, at most one
+// "::" standing for one or more zero groups, and an optional dotted-quad
+// tail standing for the last two groups. Zone identifiers ("%eth0") are
+// not part of a certificate identity and fail to parse.
+bool ParseIpv6Literal(const char* s, u32 len, u8 out[16])
+{
+    u16 groups[8]{};
+    u32 count = 0;
+    i32 gap = -1; // group index where "::" sits
+    u32 i = 0;
+    if (len >= 1 && s[0] == ':')
+    {
+        if (len < 2 || s[1] != ':')
+            return false;
+        gap = 0;
+        i = 2;
+    }
+    while (i < len)
+    {
+        if (count >= 8)
+            return false;
+        const u32 start = i;
+        u32 value = 0;
+        while (i < len && HexDigitValue(s[i]) != 0xFFu && i - start < 5)
+        {
+            value = (value << 4) | HexDigitValue(s[i]);
+            ++i;
+        }
+        if (i < len && s[i] == '.')
+        {
+            // Embedded IPv4 tail: occupies the last two groups.
+            u8 v4[4];
+            if (count > 6 || !ParseIpv4Literal(s + start, len - start, v4))
+                return false;
+            groups[count++] = static_cast<u16>((u32(v4[0]) << 8) | v4[1]);
+            groups[count++] = static_cast<u16>((u32(v4[2]) << 8) | v4[3]);
+            i = len;
+            break;
+        }
+        const u32 digits = i - start;
+        if (digits == 0 || digits > 4)
+            return false;
+        groups[count++] = static_cast<u16>(value);
+        if (i == len)
+            break;
+        if (s[i] != ':')
+            return false;
+        ++i;
+        if (i < len && s[i] == ':')
+        {
+            if (gap >= 0)
+                return false; // a second "::"
+            gap = static_cast<i32>(count);
+            ++i;
+        }
+        else if (i == len)
+        {
+            return false; // trailing single ':'
+        }
+    }
+    u16 full[8]{};
+    if (gap >= 0)
+    {
+        if (count > 7)
+            return false; // "::" must stand for at least one group
+        const u32 head = static_cast<u32>(gap);
+        const u32 tail = count - head;
+        for (u32 k = 0; k < head; ++k)
+            full[k] = groups[k];
+        for (u32 k = 0; k < tail; ++k)
+            full[8 - tail + k] = groups[head + k];
+    }
+    else
+    {
+        if (count != 8)
+            return false;
+        for (u32 k = 0; k < 8; ++k)
+            full[k] = groups[k];
+    }
+    for (u32 k = 0; k < 8; ++k)
+    {
+        out[2 * k] = static_cast<u8>(full[k] >> 8);
+        out[2 * k + 1] = static_cast<u8>(full[k] & 0xFFu);
+    }
+    return true;
+}
+
+// Classify the dialed host. Anything with a ':' (or wrapped in "[...]")
+// is an IPv6 literal attempt; anything made only of digits and dots is an
+// IPv4 literal attempt (WHATWG's "ends in a number" rule: such a string is
+// never a DNS name). An attempt that fails to parse is Malformed, not a
+// DNS name, so "010.0.0.1" or "1.2.3.4.5" cannot reach the dNSName/CN
+// paths and match a certificate that merely spells the same text.
+HostLiteral ClassifyHost(const char* host, u32 hlen, u8 ip_out[16], u32* ip_len)
+{
+    *ip_len = 0;
+    const char* s = host;
+    u32 len = hlen;
+    bool bracketed = false;
+    if (len >= 2 && s[0] == '[' && s[len - 1] == ']')
+    {
+        bracketed = true;
+        ++s;
+        len -= 2;
+    }
+    bool has_colon = false;
+    bool only_digits_dots = len > 0;
+    for (u32 i = 0; i < len; ++i)
+    {
+        if (s[i] == ':')
+            has_colon = true;
+        if (!IsDecimalDigit(s[i]) && s[i] != '.')
+            only_digits_dots = false;
+    }
+    if (bracketed || has_colon)
+    {
+        if (!ParseIpv6Literal(s, len, ip_out))
+            return HostLiteral::Malformed;
+        *ip_len = 16;
+        return HostLiteral::IpAddress;
+    }
+    if (only_digits_dots)
+    {
+        if (!ParseIpv4Literal(s, len, ip_out))
+            return HostLiteral::Malformed;
+        *ip_len = 4;
+        return HostLiteral::IpAddress;
+    }
+    return HostLiteral::DnsName;
+}
+
+bool IpSanEquals(const u8* san, u32 san_len, const u8* ip, u32 ip_len)
+{
+    if (san == nullptr || san_len != ip_len)
+        return false;
+    for (u32 i = 0; i < ip_len; ++i)
+        if (san[i] != ip[i])
+            return false;
+    return true;
+}
+
+// RFC 6125 §6.2.1 + RFC 2818 §3.1: an IP-literal host matches ONLY an
+// iPAddress SAN, octet-exact (4 bytes for IPv4, 16 for IPv6). It never
+// matches a dNSName that spells the address and never falls back to the
+// CN, even when the certificate has no SAN at all.
+bool IpHostMatches(const ParsedCert& leaf, const u8* ip, u32 ip_len)
+{
+    if (!leaf.san_seen)
+        return false;
+    for (u32 i = 0; i < leaf.san_ip_count; ++i)
+        if (IpSanEquals(leaf.san_ip[i], leaf.san_ip_len[i], ip, ip_len))
+            return true;
+    // Same overflow walk as the dNSName path: entries past kMaxSan were
+    // validated by ParseSan but not recorded.
+    if (leaf.san_ip_count >= ParsedCert::kMaxSan && leaf.san_seq_value != nullptr)
+    {
+        u32 go = 0;
+        while (go < leaf.san_seq_len)
+        {
+            Element gn{};
+            if (!ReadStrict(leaf.san_seq_value + go, leaf.san_seq_len - go, &gn))
+                return false;
+            if (gn.tag == 0x87 && IpSanEquals(gn.value, gn.len, ip, ip_len))
+                return true;
+            go += gn.header_len + gn.len;
+        }
+    }
+    return false;
+}
+
 bool HostMatches(const ParsedCert& leaf, const char* hostname)
 {
     if (hostname == nullptr || hostname[0] == '\0')
@@ -2109,6 +2333,14 @@ bool HostMatches(const ParsedCert& leaf, const char* hostname)
     u32 hlen = 0;
     while (hostname[hlen] != '\0')
         ++hlen;
+
+    u8 ip[16]{};
+    u32 ip_len = 0;
+    const HostLiteral kind = ClassifyHost(hostname, hlen, ip, &ip_len);
+    if (kind == HostLiteral::Malformed)
+        return false;
+    if (kind == HostLiteral::IpAddress)
+        return IpHostMatches(leaf, ip, ip_len);
 
     // RFC 6125 §6.4.4 / RFC 2818: when a subjectAltName extension is
     // PRESENT, the CN is not consulted at all.
