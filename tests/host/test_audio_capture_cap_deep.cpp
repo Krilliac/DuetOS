@@ -39,6 +39,7 @@ duetos::core::Process* g_current = nullptr;
 duetos::core::CapSet g_caps{};
 u32 g_capture_start_calls = 0;
 u32 g_capture_reads = 0;
+u64 g_capture_read_owner = 0;
 u64 g_denials = 0;
 bool g_capture_active = true;
 duetos::drivers::audio::AudioControllerInfo g_hda{};
@@ -103,9 +104,10 @@ bool CaptureIsActive()
     ++g_capture_start_calls;
     return {};
 }
-u32 ReadCapturePcmS16Stereo(i16* out_samples, u32 max_frames)
+u32 ReadCapturePcmS16Stereo(u64 owner_pid, i16* out_samples, u32 max_frames)
 {
     ++g_capture_reads;
+    g_capture_read_owner = owner_pid;
     // Pretend the microphone holds a recognisable 4-frame burst.
     const u32 frames = (max_frames < 4) ? max_frames : 4;
     for (u32 i = 0; i < frames * kChannels; ++i)
@@ -144,6 +146,7 @@ void Reset(core::CapSet caps, bool with_process = true)
     g_current = with_process ? &g_proc : nullptr;
     g_capture_start_calls = 0;
     g_capture_reads = 0;
+    g_capture_read_owner = 0;
     g_denials = 0;
     g_capture_active = true;
 }
@@ -224,9 +227,12 @@ void TestInputCapAllowed()
     core::CapSet caps = core::CapSetEmpty();
     core::CapSetAdd(caps, core::kCapInput);
     Reset(caps);
+    g_proc.pid = 0x4242;
     alignas(4) unsigned char buf[64] = {};
     EXPECT_EQ(CallRead(buf, sizeof(buf)), 4ull);
     EXPECT_EQ(g_capture_start_calls, 1u);
+    // Capture is read through the calling process's own cursor.
+    EXPECT_EQ(g_capture_read_owner, 0x4242ull);
     EXPECT_EQ(buf[0], 0x5Au);
     EXPECT_EQ(CallInfo(4), 1ull);
     EXPECT_EQ(CallInfo(5), static_cast<u64>(subsystems::audio::kSampleRateHz));

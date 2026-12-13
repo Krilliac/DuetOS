@@ -168,16 +168,28 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   DMA loops the ring forever. A producer that wants longer
   playback than the ring fits (~85 ms at the v0 format) needs
   the IRQ + per-buffer refill path that's a future slice.
-- **No userland microphone / capture consumer yet.** `hda::StreamArm`
-  supports `StreamDirection::Input` and `hda::FindFirstInputPath` +
-  `hda::ConfigureInputPath` wire the codec ADC path, but no capture
-  syscall front-end consumes an input ring yet.
+- **Capture front-end: one read cursor per recording process.**
+  `SYS_AUDIO_READ` reads the shared HDA capture ring through the calling
+  process's own cursor (`kernel/subsystems/audio/audio_capture_readers.h`,
+  `ReadCapturePcmS16Stereo(owner_pid, ...)`). A cursor is acquired on the
+  process's first read at the current write position (no backlog from
+  before it asked), so concurrent recorders each receive the whole stream
+  and one cannot drain another. Process teardown
+  (`ReleaseProducersForOwner` -> `ReleaseCaptureReaderForOwner`) frees the
+  cursor and stops the input stream when the last recorder exits. GAP: 8
+  concurrent recorders, no eviction (a ninth reads 0 frames until one
+  exits); a recorder that stops reading but stays alive keeps the
+  microphone running until it exits, because there is no capture-close
+  syscall yet.
 - **Capture is cap-gated.** `SYS_AUDIO_READ` and the capture ops of
   `SYS_AUDIO_DEVICE_INFO` require `kCapInput`
   (`kernel/syscall/audio_syscall.cpp`); without it the caller sees no
   capture device and the microphone is never started. The refusal is not
   counted as a sandbox denial, so a polling capless app is not killed.
-  Playback is ungated. GAP: capture shares `kCapInput` until a dedicated
+  Playback is ungated by design: it is an output, each process mixes only
+  through its own producer cursor (it cannot read, overwrite or silence
+  another producer), and the per-process mixer volume / mute lets the user
+  silence any process. GAP: capture shares `kCapInput` until a dedicated
   capture cap exists. See [Capabilities](../security/Capabilities.md).
 - **No format conversion / sample-rate conversion.** Producers
   must submit S16LE / 48 kHz / stereo.

@@ -7005,3 +7005,7 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "u32 PerfSnapshotSince" w3s_e4_perf_since)
     host_kernel_function(diag_rings_minidump_w3s_e4 diag/perf_profile.cpp "void PerfReset" w3s_e4_perf_reset)
 endif()
+# w3s-b2: per-process capture read cursors (B-S4 remainder) over the real audio backend.
+add_host_test(audio_capture_readers_w3sb2)
+target_compile_definitions(test_audio_capture_readers_w3sb2 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_audio_capture_readers_w3sb2 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/usb_audio.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/audio/audio_backend.cpp")

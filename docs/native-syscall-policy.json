@@ -7865,7 +7865,7 @@
         "capabilities": [],
         "mode": "dynamic",
         "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "rationale": "Intentionally open: playback is an output, not an eavesdropping surface. Each process mixes only through its own producer cursor (it cannot read, overwrite or silence another producer), and the per-process mixer volume / mute lets the user silence any process."
       },
       "fuzz": {
         "enabled": true,
@@ -7881,7 +7881,7 @@
       },
       "returns": "the number of frames accepted, or 0 if no audio backend is active / bad arguments",
       "status": "implemented",
-      "summary": "SYS_AUDIO_WRITE — submit interleaved S16LE-stereo PCM to the in-kernel HDA audio backend and ensure the stream is running. Backs Win32 winmm `waveOutWrite`. rdi = const i16* user pointer to PCM samples [L,R,L,R,...] rsi = u64 byte length of the PCM buffer The kernel bounded-copies (CopyFromUser, capped at the backend ring size), writes from frame offset 0, and flips the stream RUN bit. Returns the",
+      "summary": "SYS_AUDIO_WRITE — submit interleaved S16LE-stereo PCM to the in-kernel HDA audio backend and ensure the stream is running. Backs Win32 winmm `waveOutWrite`. rdi = const i16* user pointer to PCM samples [L,R,L,R,...] rsi = u64 byte length of the PCM buffer The kernel bounded-copies (CopyFromUser, capped at the backend ring size), mixes the frames at the calling process's own producer cursor (saturating-add with other producers, scaled by that process's mixer volume / mute), and flips the stream RUN bit. Returns the",
       "trace": {
         "category": "audio",
         "sensitive": false
@@ -8887,7 +8887,7 @@
       },
       "returns": "number of captured S16LE-stereo frames copied into rdi, or 0 on inactive/empty/fault or when the caller lacks kCapInput",
       "status": "implemented",
-      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Requires kCapInput (handler-enforced, before the capture stream is started); bounded-copies available frames via CopyToUser and returns frames read (0 if the caller lacks kCapInput, inactive, empty, bad args, or fault).",
+      "summary": "SYS_AUDIO_READ — read captured interleaved S16LE-stereo PCM frames from the in-kernel HDA capture ring. rdi = i16* user destination buffer, rsi = u64 byte capacity. Requires kCapInput (handler-enforced, before the capture stream is started); reads through the calling process's own capture cursor (acquired on its first read at the current write position, released at process exit), so concurrent recorders each receive the whole stream; bounded-copies available frames via CopyToUser and returns frames read (0 if the caller lacks kCapInput, inactive, empty, all capture cursors taken, bad args, or fault).",
       "trace": {
         "category": "audio",
         "sensitive": false

@@ -18,23 +18,19 @@
  *   - The codec output path (DAC → pin → speaker / headphone /
  *     line-out, selected by `hda::FindFirstOutputPath`).
  *   - The Start/Stop bit on the stream descriptor.
+ *   - Per-producer write cursors (`AudioCursorTable`): each producer
+ *     mixes at its own cursor anchored ahead of LPIB, summed via
+ *     saturating-add.
+ *   - The capture/input stream and its ring, read through one cursor
+ *     per recording process (`audio_capture_readers.h`).
  *
  * What this layer does NOT own (yet — recorded for future slices):
- *   - Per-producer write cursors. v0 producers all choose their
- *     own `frame_offset`; if two producers happen to write at the
- *     same offset, their samples now SUM via saturating-add
- *     (`WritePcmS16Stereo`) instead of overwriting each other.
- *     Staggered-offset concurrent producers — where the kernel
- *     assigns each producer a moving cursor anchored ahead of
- *     LPIB — is the next mixer slice.
  *   - Format conversion or sample-rate conversion. v0 is fixed at
  *     S16LE / 48 kHz / stereo — the HDA consumer default.
  *   - IRQ-driven buffer refill (IOC bits stay clear; the HDA DMA
  *     just loops the BDL forever). A future slice that wants to
  *     stream a longer track than the ring fits adds the IRQ path
  *     and a per-buffer refill callback.
- *   - winmm / xaudio2 thunking. That needs a new `SYS_AUDIO_*`
- *     syscall surface; slice 3 work.
  *
  * Studied ToaruOS modules/hda.c for the BDL-loop pattern (one
  * audio buffer broken into N descriptors, looping forever via
@@ -656,9 +652,12 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
 /// one when the table is full). Used by `SYS_AUDIO_WRITE`.
 duetos::u32 WritePcmForOwner(duetos::u64 owner_pid, const duetos::i16* samples, duetos::u32 frame_count);
 
-/// Release all audio mixer producer cursor slots owned by `owner_pid`.
-/// Called on process teardown (`kernel/proc/process.cpp`) so exiting PEs do
-/// not leave stale cursor slots behind. Returns the number of slots released.
+/// Release every per-process audio resource owned by `owner_pid`: its mixer
+/// producer cursor slots, its owner-mixer entry and its capture read cursor
+/// (`ReleaseCaptureReaderForOwner`). Called on process teardown
+/// (`kernel/proc/process.cpp`) so exiting processes leave no stale slots and
+/// the microphone stops with its last recorder. Returns the number of
+/// producer slots released.
 duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid);
 
 // ---------------------------------------------------------------------------
@@ -691,9 +690,20 @@ duetos::u32 CaptureBufferFrames();
 /// Zero the capture ring and reset read/write cursors.
 void CaptureWriteSilence();
 
-/// Read up to `max_frames` of captured S16LE-stereo PCM from the capture
-/// ring (syncing live HDA input DMA position first when running).
-duetos::u32 ReadCapturePcmS16Stereo(duetos::i16* out_samples, duetos::u32 max_frames);
+/// Read up to `max_frames` of captured S16LE-stereo PCM for `owner_pid`
+/// (syncing live HDA input DMA position first when running). Every owner
+/// reads the shared capture ring through its own cursor
+/// (`audio_capture_readers.h`), acquired on its first read at the current
+/// write position, so concurrent recorders each get the full stream. Returns
+/// 0 when capture is inactive or all reader slots are taken.
+duetos::u32 ReadCapturePcmS16Stereo(duetos::u64 owner_pid, duetos::i16* out_samples, duetos::u32 max_frames);
+
+/// Release `owner_pid`'s capture read cursor; stops the input stream when it
+/// was the last recorder. Returns true iff a cursor was released.
+// GAP: a recorder that stops reading but stays alive keeps its cursor and the
+// microphone running until it exits (no capture-close syscall) — revisit when
+// the audio ABI grows an explicit capture open/close pair.
+bool ReleaseCaptureReaderForOwner(duetos::u64 owner_pid);
 
 /// Inject synthetic/loopback S16LE-stereo PCM frames into the capture ring
 /// (used by boot self-test and loopback verification when no physical mic
@@ -844,8 +854,9 @@ duetos::u32 AudioWritePcmConverted(const duetos::i16* samples, duetos::u32 frame
 
 #if defined(DUETOS_HOST_TEST)
 /// Reset audio backend state for hosted tests, optionally activating a host
-/// backing buffer for the 48 kHz stereo S16LE mixer ring (zero real HDA MMIO).
-void AudioHostTestReset(bool activate_hda_ring = true);
+/// backing buffer for the 48 kHz stereo S16LE mixer ring and/or an armed,
+/// stopped capture ring (zero real HDA MMIO).
+void AudioHostTestReset(bool activate_hda_ring = true, bool activate_capture_ring = false);
 
 /// Read-only view of the host-test 48 kHz stereo S16LE mixer ring
 /// (`kBufferFrames * kChannels` samples), or nullptr if not activated.

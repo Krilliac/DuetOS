@@ -144,7 +144,7 @@ void DoAudioWrite(arch::TrapFrame* frame)
 // SYS_AUDIO_READ is a Dynamic syscall (no generated gate row), so this
 // handler is the policy point: capture requires kCapInput (CallerMayCapture),
 // checked before CaptureStart so a capless caller never switches the
-// microphone on or drains the shared capture ring. The refusal returns 0
+// microphone on or reads the capture ring. The refusal returns 0
 // frames, the same "no capture device" shape SYS_AUDIO_DEVICE_INFO ops 4..7
 // report to that caller. It is deliberately NOT counted with
 // RecordSandboxDenial (and the row is not a static SyscallGate row, which
@@ -171,6 +171,10 @@ void DoAudioRead(arch::TrapFrame* frame)
         len = cap;
     len -= len % ab::kBytesPerFrame; // whole frames only
 
+    // Capture is read through this process's own cursor; the cursor (and,
+    // with the last recorder, the microphone) is released at process exit
+    // (ReleaseProducersForOwner -> ReleaseCaptureReaderForOwner).
+    const u64 owner_pid = CurrentProcess()->pid;
     (void)ab::CaptureStart();
 
     alignas(2) unsigned char bounce[2048];
@@ -183,7 +187,7 @@ void DoAudioRead(arch::TrapFrame* frame)
         if (step > sizeof(bounce))
             step = sizeof(bounce);
         const u32 want_frames = static_cast<u32>(step / ab::kBytesPerFrame);
-        const u32 got_frames = ab::ReadCapturePcmS16Stereo(reinterpret_cast<i16*>(bounce), want_frames);
+        const u32 got_frames = ab::ReadCapturePcmS16Stereo(owner_pid, reinterpret_cast<i16*>(bounce), want_frames);
         if (got_frames == 0)
             break;
         const u64 got_bytes = static_cast<u64>(got_frames) * ab::kBytesPerFrame;
