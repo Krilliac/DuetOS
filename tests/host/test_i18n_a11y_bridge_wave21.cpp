@@ -185,7 +185,7 @@ void TestCompositorLifecycleAndTeardown()
         EXPECT_EQ(NodeCount(), 0u);
     }
 
-    // Window binding table enforces kMaxCompositorWindows = 16.
+    // Window binding table enforces kMaxCompositorWindows (== drivers::video::kMaxWindows).
     for (u32 i = 0u; i < kMaxCompositorWindows; ++i)
     {
         EXPECT_NE(bridge.RegisterWindow(1000u + i, "Win"), kInvalidNodeId);

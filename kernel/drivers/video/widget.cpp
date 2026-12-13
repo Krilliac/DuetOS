@@ -4854,6 +4854,9 @@ bool WindowSetTitle(WindowHandle h, const char* ascii_src)
     const u8 abi = ClassifyWindowAbiLocked(h);
     (void)WindowTabsUpdateAbi(static_cast<u32>(h), abi);
     TaskbarSetWindowAbi(static_cast<u32>(h), abi);
+    // Keep the screen reader's window name in step with the visible title
+    // (the sanitised stored copy, same text the title bar paints).
+    duetos::i18n::UiNotifyWindowTitleChanged(WindowPublicHandle(h), g_windows[h].title);
     return true;
 }
 

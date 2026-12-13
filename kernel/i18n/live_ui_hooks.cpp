@@ -3,16 +3,24 @@
 #include "accessibility/screen_reader.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
+#include "drivers/video/widget.h"
 #include "sync/spinlock.h"
 
 #if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/timer.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/sound_cue.h"
+#include "log/klog.h"
 #endif
 
 namespace duetos::i18n
 {
+
+// Every desktop window-registry slot must be bindable to an a11y root node,
+// otherwise windows past the bridge capacity are invisible to the screen
+// reader (UiNotifyWindowOpened is the only path from WindowRegister in).
+static_assert(accessibility::kMaxCompositorWindows == drivers::video::kMaxWindows,
+              "a11y compositor window table must match the desktop window registry");
 
 namespace
 {
@@ -575,13 +583,39 @@ void UiNotifyWindowOpened(u32 window_id, const char* title, i32 x, i32 y, i32 w,
     {
         (void)comp.SetWindowBounds(window_id, bounds);
     }
-    else
+    else if (comp.RegisterWindow(window_id, (title != nullptr) ? title : "", bounds, session_id) ==
+                 accessibility::kInvalidNodeId &&
+             comp.ResolveNode(window_id) == accessibility::kInvalidNodeId)
     {
-        (void)comp.RegisterWindow(window_id, (title != nullptr) ? title : "", bounds, session_id);
+        // Lost a duplicate-registration race is fine (the re-resolve finds
+        // the winner's node); anything else means a full binding table or
+        // node pool and a window the screen reader cannot see.
+        {
+            sync::SpinLockGuard guard(g_live_hooks_lock);
+            ++g_stats.windows_untracked;
+        }
+#if !defined(DUETOS_HOST_TEST)
+        KLOG_WARN_V("a11y", "window not bound to a11y tree (table/node pool full)", window_id);
+#endif
     }
 
     sync::SpinLockGuard guard(g_live_hooks_lock);
     ++g_stats.windows_opened;
+}
+
+void UiNotifyWindowTitleChanged(u32 window_id, const char* title)
+{
+    if (window_id == accessibility::kInvalidWindowId)
+    {
+        return;
+    }
+    if (!accessibility::GlobalA11yCompositor().SetWidgetName(window_id, accessibility::kInvalidWidgetId,
+                                                             (title != nullptr) ? title : ""))
+    {
+        return;
+    }
+    sync::SpinLockGuard guard(g_live_hooks_lock);
+    ++g_stats.titles_changed;
 }
 
 void UiNotifyWindowFocused(u32 window_id, i32 anchor_x, i32 anchor_y, u32 cursor_h, u32 session_id,
@@ -950,39 +984,104 @@ void UiResetLiveHooks(bool reset_bridges, bool screen_reader_enabled)
 
 void ImeA11yLiveHooksSelfTest()
 {
+    // The sub-tests below drive and then reset the GLOBAL compositor, IME
+    // bridge and locale state. Run after the desktop registered its windows,
+    // that reset would silently unbind every window from the screen reader
+    // (and leave the reader disabled), so refuse instead of wiping live state.
+    if (accessibility::GlobalA11yCompositor().WindowCount() != 0u || accessibility::NodeCount() != 0u)
+    {
+        EmitLiveHooksSelfTestFail("live-state-present");
+        return;
+    }
+
     {
         sync::SpinLockGuard guard(g_live_hooks_lock);
         g_suppress_hw_audio_cues = true;
     }
 
+    const char* failed_stage = nullptr;
     if (!SelfTestWindowA11yLifecycle())
     {
-        UiResetLiveHooks(true, false);
-        {
-            sync::SpinLockGuard guard(g_live_hooks_lock);
-            g_suppress_hw_audio_cues = false;
-        }
-        EmitLiveHooksSelfTestFail("window-a11y-lifecycle");
-        return;
+        failed_stage = "window-a11y-lifecycle";
     }
-
-    if (!SelfTestImeKeyHookAndOverlayLayout())
+    else if (!SelfTestImeKeyHookAndOverlayLayout())
     {
-        UiResetLiveHooks(true, false);
-        {
-            sync::SpinLockGuard guard(g_live_hooks_lock);
-            g_suppress_hw_audio_cues = false;
-        }
-        EmitLiveHooksSelfTestFail("ime-key-overlay-cue");
-        return;
+        failed_stage = "ime-key-overlay-cue";
     }
 
-    UiResetLiveHooks(true, false);
+    // Restore the boot defaults a selftests-off boot starts with (the
+    // constinit state of screen_reader.cpp / a11y_compositor.cpp): screen
+    // reader enabled, en-US, IME idle, no bindings.
+    UiResetLiveHooks(true, /*screen_reader_enabled=*/true);
     {
         sync::SpinLockGuard guard(g_live_hooks_lock);
         g_suppress_hw_audio_cues = false;
     }
+
+    if (failed_stage != nullptr)
+    {
+        EmitLiveHooksSelfTestFail(failed_stage);
+        return;
+    }
     arch::SerialWrite("[ime-a11y-hooks-selftest] PASS (ime-key-hook+window-a11y+overlay-rect+narration-cue)\n");
 }
+
+#if !defined(DUETOS_HOST_TEST)
+void UiA11yWindowCoverageSelfTest()
+{
+    namespace video = drivers::video;
+    auto& comp = accessibility::GlobalA11yCompositor();
+
+    // Binding, not naming, is the invariant: apps may legitimately rename a
+    // root (localized title binding, Notes' locale-aware title), so only a
+    // live window with no resolvable root node counts as a failure.
+    u32 live = 0u;
+    u32 unbound = 0u;
+    u32 first_bad = 0u;
+    // Boot-only and single-threaded: BootBringupDesktop runs before the boot
+    // context is a scheduler task, so CompositorLock (a sched::Mutex, which
+    // KASSERTs "MutexLock before scheduler task installation") must not be
+    // taken here; the boot path registers its windows lock-free for the same
+    // reason. The compositor bridge and node tree take their own leaf
+    // spinlocks.
+    const u32 reg_count = video::WindowRegistryCount();
+    for (u32 h = 0u; h < reg_count && h < video::kMaxWindows; ++h)
+    {
+        if (!video::WindowIsAlive(h))
+        {
+            continue;
+        }
+        ++live;
+        const u32 pub = video::WindowPublicHandle(h);
+        const u32 node = comp.ResolveNode(pub);
+        accessibility::A11yNode snap{};
+        if (node == accessibility::kInvalidNodeId || !accessibility::GetNode(node, &snap))
+        {
+            ++unbound;
+            first_bad = (first_bad == 0u) ? pub : first_bad;
+        }
+    }
+
+    char line[80] = {};
+    u32 pos = 0u;
+    if (unbound != 0u)
+    {
+        KLOG_WARN_V("a11y", "coverage: live window missing from a11y tree, first handle", first_bad);
+        KLOG_DEBUG_V("a11y", "coverage: unbound windows", unbound);
+        AppendStrBounded(line, static_cast<u32>(sizeof(line)), pos, "[a11y-coverage-selftest] FAIL (windows=");
+        AppendDecBounded(line, static_cast<u32>(sizeof(line)), pos, live);
+        AppendStrBounded(line, static_cast<u32>(sizeof(line)), pos, " unbound=");
+        AppendDecBounded(line, static_cast<u32>(sizeof(line)), pos, unbound);
+        AppendStrBounded(line, static_cast<u32>(sizeof(line)), pos, ")\n");
+        arch::SerialWrite(line);
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x2218u);
+        return;
+    }
+    AppendStrBounded(line, static_cast<u32>(sizeof(line)), pos, "[a11y-coverage-selftest] PASS (windows=");
+    AppendDecBounded(line, static_cast<u32>(sizeof(line)), pos, live);
+    AppendStrBounded(line, static_cast<u32>(sizeof(line)), pos, ")\n");
+    arch::SerialWrite(line);
+}
+#endif
 
 } // namespace duetos::i18n

@@ -4091,6 +4091,16 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::NotifySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::MagnifierSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::time::TimezoneSelfTest());
+    // The i18n / IME / a11y self-tests reset the GLOBAL accessibility tree,
+    // compositor bindings, IME bridge and locale state, so they must run
+    // BEFORE the first WindowRegister below: run after it, they unbound
+    // every desktop window from the screen reader and left it disabled.
+    // ImeA11yLiveHooksSelfTest runs last of the three: it refuses to run
+    // over live bindings and restores the boot defaults (screen reader on,
+    // en-US) that the first two leave cleared.
+    DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::I18nA11yBridgeSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::i18n::ImeA11yLiveHooksSelfTest());
     const auto& theme0 = duetos::drivers::video::ThemeCurrent();
 
     // CALCULATOR — native DuetOS app. Window chrome first,
@@ -4902,9 +4912,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::subsystems::linux::DevPtsLinuxSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::ShellSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::OskSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::accessibility::I18nImeA11ySelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::i18n::I18nA11yBridgeSelfTest());
-    DUETOS_BOOT_SELFTEST(duetos::i18n::ImeA11yLiveHooksSelfTest());
+    // Every boot desktop window must be visible to the screen reader: a
+    // live window without an a11y root (or with a stale name) fails here.
+    DUETOS_BOOT_SELFTEST(duetos::i18n::UiA11yWindowCoverageSelfTest());
 
     // Demo clickable button, owned by window A. x/y are offsets
     // (The CLICK ME demo button previously registered here has
