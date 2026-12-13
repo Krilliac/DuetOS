@@ -54,16 +54,19 @@ across ring-3 execution. Ring-3 `LoadLibrary*` then invokes TLS
 `DLL_PROCESS_ATTACH` callbacks and `DllMain` lock-free, committing on
 `TRUE` or rolling back (`DllUnload` + `PeRollbackRuntimeDllTls`) on `FALSE`;
 `FreeLibrary` decrements refcounts, runs `DLL_PROCESS_DETACH`, and unmaps
-unpinned modules via `DllUnload`. `PeSetupRuntimeDllTls` publishes the TLS
-slot right after the main-thread block commits and then maps the calling
-thread's block and backfills every live thread; any failure from that
-point (including one live thread whose block cannot be mapped) runs
-`PeRollbackRuntimeDllTls` and fails the load, so no thread is left with a
-dangling slot and a retry reuses the slot cleanly. Known race (GAP in
-`pe_loader.cpp`): a secondary thread still being created is skipped by both
-the backfill and the rollback, because `DoThreadCreate` snapshots the TLS
-module table once without `dll_load_lock`; it can miss a slot published after
-its snapshot or keep the block of a slot rolled back after it. The `customdll2.dll` fixture imports
+unpinned modules via `DllUnload`. `PeSetupRuntimeDllTls` commits the
+main-thread block, maps the calling thread's block and backfills every live
+thread, and only then publishes the slot; any failure before the publish
+(including one live thread whose block cannot be mapped) unwinds the
+unpublished slot through `UnwindRuntimeTlsSlotBlocks` and fails the load, so
+a thread created concurrently can never snapshot a descriptor that is then
+rolled back, and a retry reuses the slot cleanly. Known race (GAP in
+`pe_loader.cpp`): a secondary thread still being created is skipped by the
+backfill, because `DoThreadCreate` snapshots the TLS module table once without
+`dll_load_lock`; it can miss a slot published after its snapshot, and the
+callers' own rollbacks after a successful setup (SxS bind failure, image-table
+full, a `FALSE` `DllMain` batch) can still leave such a thread with a
+rolled-back descriptor. The `customdll2.dll` fixture imports
 `kernel32!GetTickCount` and exercises attach/detach/`FALSE`-rollback;
 `module_smoke` calls that import through a dynamically resolved export, so a
 mapped-but-unbound DLL faults instead of printing the `runtime-dll-iat PASS`

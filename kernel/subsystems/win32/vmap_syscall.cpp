@@ -1180,17 +1180,27 @@ void DoVirtualFree(arch::TrapFrame* frame)
     frame->rax = Win32VmapFreeTracked(proc, frame->rdi, frame->rsi, frame->rdx) == Win32VmapTrackedResult::Ok ? 1 : 0;
 }
 
-Win32VmapTrackedResult Win32VmapProtectTracked(::duetos::core::Process* proc, u64 base_va, u64 size_bytes, u64 new_prot,
-                                               u64 user_old_prot)
+Win32VmapTrackedResult Win32VmapProtectTracked(const ::duetos::core::Process* caller, ::duetos::core::Process* proc,
+                                               u64 base_va, u64 size_bytes, u64 new_prot, u64 user_old_prot)
 {
     using ::duetos::core::Process;
-    if (proc == nullptr || base_va == 0 || size_bytes == 0)
+    if (caller == nullptr || proc == nullptr || base_va == 0 || size_bytes == 0)
         return Win32VmapTrackedResult::Failed;
     const u64 idx = FindRegionContaining(proc, base_va);
     if (idx == Process::kWin32VmapRegionCap)
         return Win32VmapTrackedResult::NotTracked;
     auto& r = proc->vmap_regions[idx];
 
+    // Re-protecting another process's JIT region needs the caller's own JIT
+    // authority, not just kCapDebug: the target's jit=1 + kCapJitCode say what
+    // the TARGET may do to itself, and must not let a debugger that lacks
+    // kCapJitCode mint (or revoke) RX in it. A JIT region's pages carry
+    // kPageUserJit, which only the JIT path may flip, so the whole call is
+    // refused rather than falling back to the plain NX path.
+    if (r.is_jit && caller != proc && !::duetos::core::ProcessHasCap(caller, ::duetos::core::kCapJitCode))
+    {
+        return Win32VmapTrackedResult::Failed;
+    }
     const bool jit_allowed = ProcessAllowsJitWx(proc);
     const bool req_exec = IsWin32ExecProt(new_prot);
     const bool use_jit = r.is_jit && jit_allowed;
@@ -1333,7 +1343,8 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         return;
     }
     core::ScopedProcessVmTransaction vm_tx(proc);
-    const Win32VmapTrackedResult tracked = Win32VmapProtectTracked(proc, base_va, size_bytes, new_prot, user_old_prot);
+    const Win32VmapTrackedResult tracked =
+        Win32VmapProtectTracked(proc, proc, base_va, size_bytes, new_prot, user_old_prot);
     if (tracked == Win32VmapTrackedResult::NotTracked)
     {
         // Not a VirtualAlloc region — the loaded image, the thread

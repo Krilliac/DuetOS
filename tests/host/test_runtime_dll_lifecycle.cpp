@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -151,6 +152,10 @@ std::mutex& MutexForSpinLock(const void* ptr)
 
 duetos::u64 g_host_tid = 101;
 duetos::u64 g_host_teb_va = 0;
+// Called with the requested range on every AddressSpaceReserveUserRange, before
+// the model decides. Stands in for a concurrent DoThreadCreate snapshotting
+// tls_modules at that instant (fu-vm TLS publish-order test).
+std::function<void(duetos::u64)> g_reserve_probe;
 
 void PutU16(std::vector<duetos::u8>& buf, std::size_t off, duetos::u16 v)
 {
@@ -339,6 +344,8 @@ bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpace
 {
     if (as == nullptr || lo >= hi || out_token == nullptr)
         return false;
+    if (g_reserve_probe)
+        g_reserve_probe(lo);
     std::lock_guard<std::mutex> lock(g_vm.mutex);
     auto& res_list = g_vm.reservations[as];
     for (const auto& r : res_list)
@@ -561,6 +568,7 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 
 #include "dlc_reserve_and_populate_tls_block.inc"
 #include "dlc_ensure_tls_array_slot_mapped.inc"
+#include "dlc_unwind_runtime_tls_slot_blocks.inc"
 
 #include "dlc_ascii_to_lower.inc"
 #include "dlc_dll_name_eq.inc"
@@ -970,6 +978,71 @@ void TestRuntimeTlsCallerThreadFailureReleasesMainBlock()
     g_host_teb_va = 0;
 }
 
+// fu-vm (w3a-h10): a failable step after the slot is chosen must never run
+// with the descriptor already published. The probe fires at the failing
+// reservation (live-thread backfill, then caller-thread block) and records
+// what a concurrent DoThreadCreate snapshot would see at that instant.
+void TestRuntimeTlsFailureNeverPublishesSlot()
+{
+    for (int caller_thread = 0; caller_thread < 2; ++caller_thread)
+    {
+        g_vm.Reset();
+        mm::AddressSpace as{};
+        auto proc = MakeTestProcess(&as);
+        const u64 main_teb = 0x70000000ULL;
+        g_vm.InstallPage(&as, main_teb);
+        g_vm.InstallPage(&as, kV0TlsArrayVa);
+        g_vm.WriteValue(&as, main_teb + kTebOffTlsPointer, &kV0TlsArrayVa, 8u);
+        proc->user_gs_base = main_teb;
+        const u64 teb = Process::kPerThreadTlsBase + 3u * Process::kPerThreadTlsStride;
+        g_vm.InstallPage(&as, teb);
+        if (caller_thread != 0)
+            g_host_teb_va = teb; // LoadLibrary from that secondary thread
+        else
+        {
+            g_host_teb_va = 0;
+            proc->win32_threads[3].in_use = true; // a live sibling to backfill
+        }
+        const u64 fail_blk = teb + Process::kPerThreadBlkOff; // slot 0
+        mm::AddressSpaceReservationToken blocker{};
+        EXPECT_TRUE(mm::AddressSpaceReserveUserRange(&as, fail_blk, fail_blk + mm::kPageSize, &blocker));
+
+        bool probed = false;
+        u32 count_at_fail = 0xFFFFFFFFu;
+        u32 active_at_fail = 0xFFFFFFFFu;
+        g_reserve_probe = [&](u64 lo)
+        {
+            if (lo != fail_blk)
+                return;
+            probed = true;
+            count_at_fail = proc->tls_module_count;
+            active_at_fail = proc->tls_modules[0].active;
+        };
+        const u8 file_byte = 0;
+        DllImage img{};
+        img.file = &file_byte;
+        img.file_len = 1u;
+        img.base_va = 0x10400000ULL;
+        img.size = 0x4000u;
+        img.tls_slot = -1;
+        EXPECT_FALSE(PeSetupRuntimeDllTls(proc.get(), img));
+        g_reserve_probe = nullptr;
+        EXPECT_TRUE(probed);
+        EXPECT_EQ(count_at_fail, 0u);
+        EXPECT_EQ(active_at_fail, 0u);
+        // Unwound: nothing published, main block gone, main array pointer cleared.
+        EXPECT_FALSE(img.has_static_tls);
+        EXPECT_EQ(img.tls_slot, -1);
+        EXPECT_EQ(proc->tls_module_count, 0u);
+        EXPECT_FALSE(proc->tls_present);
+        EXPECT_FALSE(g_vm.IsMapped(&as, kV0TlsBlockVa));
+        EXPECT_EQ(g_vm.ReadU64(&as, kV0TlsArrayVa), 0ULL);
+        EXPECT_EQ(g_vm.LiveReservationCount(&as), 1u); // only the blocker
+        EXPECT_TRUE(mm::AddressSpaceReleaseUserReservation(&as, blocker, fail_blk, fail_blk + mm::kPageSize));
+        g_host_teb_va = 0;
+    }
+}
+
 void TestPinPreloadAnd120CycleStress()
 {
     g_vm.Reset();
@@ -1039,6 +1112,7 @@ int main()
     TestStaticTlsRollbackAndPinning();
     TestRuntimeTlsLiveThreadBackfillFailureRollsBack();
     TestRuntimeTlsCallerThreadFailureReleasesMainBlock();
+    TestRuntimeTlsFailureNeverPublishesSlot();
     TestPinPreloadAnd120CycleStress();
     return ::duetos_host_test::finish_main("runtime_dll_lifecycle");
 }

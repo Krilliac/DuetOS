@@ -304,6 +304,10 @@ __declspec(dllimport) NTSTATUS __stdcall NtProtectVirtualMemory(HANDLE hProcess,
                                                                 DWORD NewProtect, DWORD* OldProtect);
 __declspec(dllimport) NTSTATUS __stdcall NtFreeVirtualMemory(HANDLE hProcess, void** BaseAddress, size_t* RegionSize,
                                                              DWORD FreeType);
+#define PAGE_EXECUTE_READ 0x20UL
+__declspec(dllimport) NTSTATUS __stdcall NtAllocateVirtualMemory(HANDLE hProcess, void** BaseAddress, size_t ZeroBits,
+                                                                 size_t* RegionSize, DWORD AllocationType,
+                                                                 DWORD Protect);
 
 // wide-string helpers. lstrlenW counts wide chars
 // until NUL. lstrcmpW is an ordinal compare (no locale fold).
@@ -1140,11 +1144,36 @@ void _start(void)
     const NTSTATUS ntvm_st_release = NtFreeVirtualMemory((HANDLE)-1, &ntvm_free_base, &ntvm_free_size, MEM_RELEASE);
     const BOOL ntvm_refree = ntvm_p != 0 ? VirtualFree(ntvm_p, 0, MEM_RELEASE) : 1;
 
+    // W^X on an UNTRACKED range (NtAllocateVirtualMemory, not VirtualAlloc):
+    // a page that was written may not become executable, neither directly
+    // (RW -> RX) nor laundered through read-only (RW -> RO -> RX).
+    void* ntvm_raw = 0;
+    size_t ntvm_raw_size = 4096;
+    const NTSTATUS ntvm_st_alloc =
+        NtAllocateVirtualMemory((HANDLE)-1, &ntvm_raw, 0, &ntvm_raw_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    NTSTATUS ntvm_st_rx = 0;
+    NTSTATUS ntvm_st_raw_ro = -1;
+    NTSTATUS ntvm_st_ro_rx = 0;
+    NTSTATUS ntvm_st_raw_free = -1;
+    if (ntvm_st_alloc == 0 && ntvm_raw != 0)
+    {
+        *(volatile unsigned char*)ntvm_raw = 0xC3; // ret
+        void* b = ntvm_raw;
+        size_t sz = 4096;
+        DWORD old_prot = 0;
+        ntvm_st_rx = NtProtectVirtualMemory((HANDLE)-1, &b, &sz, PAGE_EXECUTE_READ, &old_prot);
+        ntvm_st_raw_ro = NtProtectVirtualMemory((HANDLE)-1, &b, &sz, PAGE_READONLY, &old_prot);
+        ntvm_st_ro_rx = NtProtectVirtualMemory((HANDLE)-1, &b, &sz, PAGE_EXECUTE_READ, &old_prot);
+        ntvm_st_raw_free = NtFreeVirtualMemory((HANDLE)-1, &b, &sz, MEM_RELEASE);
+    }
+    const BOOL ntvm_wx_pass = ntvm_st_alloc == 0 && ntvm_raw != 0 && ntvm_st_rx != 0 && ntvm_st_raw_ro == 0 &&
+                              ntvm_st_ro_rx != 0 && ntvm_st_raw_free == 0;
+
     const char ntvm_ok[] = "[nt-vm] NtProtectVirtualMemory + NtFreeVirtualMemory OK\n";
     const char ntvm_bad[] = "[nt-vm] ntdll virtual memory FAILED invariants\n";
     const BOOL ntvm_pass = ntvm_p != 0 && ntvm_st_ro == 0 && ntvm_old_rw == PAGE_READWRITE && ntvm_st_rw == 0 &&
                            ntvm_old_ro == PAGE_READONLY && ntvm_st_decommit == 0 && ntvm_st_release == 0 &&
-                           !ntvm_refree;
+                           !ntvm_refree && ntvm_wx_pass;
     DWORD ntvm_written = 0;
     if (ntvm_pass)
         WriteFile(out, ntvm_ok, sizeof(ntvm_ok) - 1, &ntvm_written, 0);

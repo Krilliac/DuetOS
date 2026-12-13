@@ -51,8 +51,25 @@ via `NtProtectVirtualMemory`. Both are now closed:
   (`Win32VmapProtectTracked`), the same one `VirtualProtect` uses, so it
   inherits the tracker's exec/JIT policy instead of bypassing it. Outside
   tracked regions it probes every page before changing any, refuses
-  `PAGE_GUARD` and ranges that straddle a tracked region, and reports the
-  first page's real previous protection.
+  `PAGE_GUARD`, ranges over 1 GiB and ranges that straddle a tracked
+  region, and reports the first page's real previous protection. An
+  untracked page (an `NtAllocateVirtualMemory` allocation) that is or ever
+  was writable cannot become executable, directly or through a read-only
+  hop: `AddressSpaceProtectUserPage` refuses it on the sticky
+  ever-writable PTE bit. Proven by `tests/host/test_fuvm_nt_vm_syscalls.cpp`
+  and at boot by the `[nt-vm]` invariant in `hello_winapi`. What remains
+  is a policy asymmetry, not a W^X hole: `SYS_VM_ALLOCATE` and the
+  untracked `SYS_VM_PROTECT` grant `PAGE_EXECUTE(_READ)` without
+  `kCapJitCode` on a page that was never writable (so it can only hold
+  zeros), while the tracker refuses every executable protection without it.
+- **Foreign JIT regions** — `SYS_VM_PROTECT` on another process (gated on
+  `kCapDebug`) reaches that process's JIT regions only if the *caller*
+  also holds `kCapJitCode`; the target's `jit=1` + `kCapJitCode` say what
+  the target may do to itself and never lend that authority to a
+  debugger. Without it the whole call is refused, in either direction
+  (RW to RX and RX to RW). `kCapDebug` alone still re-protects, decommits
+  and releases a target's non-JIT regions, as it already allowed foreign
+  unmap.
 - **Image code pages** — `VirtualProtect` outside a tracked region reports
   an image code page's old protection as `PAGE_EXECUTE_READ`, and refuses
   every executable new protection. A protect-patch-restore sequence on

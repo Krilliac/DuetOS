@@ -5097,6 +5097,85 @@ void PeLoadDrainIatMisses(Process* proc)
     g_staged_miss_dropped = 0;
 }
 
+namespace
+{
+
+// Clear TLS slot `slot_idx`'s TEB-array pointer and unmap its data block
+// for the main thread, the calling thread and every live secondary thread.
+// `desc` sizes the block. Shared by PeRollbackRuntimeDllTls (slot already
+// unpublished) and PeSetupRuntimeDllTls's failure legs (slot never
+// published). Caller holds `proc->dll_load_lock`; takes
+// `proc->win32_thread_lock` only to snapshot the live-thread set.
+void UnwindRuntimeTlsSlotBlocks(Process* proc, u32 slot_idx, const TlsModuleDesc& desc)
+{
+    using namespace duetos::mm;
+    if (proc == nullptr || proc->as == nullptr)
+        return;
+    const u64 total = desc.tmpl_raw + desc.tmpl_zerofill;
+    const u64 npages = total == 0 ? 1 : ((total + kPageSize - 1) / kPageSize);
+    const u64 zero_ptr = 0;
+    auto clear_slot_ptr = [&](u64 teb_va, u64 default_arr_va)
+    {
+        u64 arr_va = 0;
+        if (teb_va != 0 && ReadUserSpan(proc->as, teb_va + kTebOffTlsPointer, &arr_va, sizeof(arr_va)) && arr_va != 0)
+        {
+            (void)WriteUserSpan(proc->as, arr_va + static_cast<u64>(slot_idx) * 8, &zero_ptr, sizeof(zero_ptr));
+        }
+        else if (default_arr_va != 0 && (AddressSpaceProbePteRaw(proc->as, default_arr_va) & kPagePresent) != 0)
+        {
+            (void)WriteUserSpan(proc->as, default_arr_va + static_cast<u64>(slot_idx) * 8, &zero_ptr, sizeof(zero_ptr));
+        }
+    };
+    auto unmap_block = [&](u64 blk_va)
+    {
+        for (u64 p = 0; p < npages; ++p)
+            (void)AddressSpaceUnmapUserPage(proc->as, blk_va + p * kPageSize);
+    };
+
+    const u64 main_block_va = kV0TlsBlockVa + static_cast<u64>(slot_idx) * kV0TlsModuleStride;
+    clear_slot_ptr(proc->user_gs_base, kV0TlsArrayVa);
+    unmap_block(main_block_va);
+
+    const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
+    if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
+    {
+        const u64 arena_end = Process::kPerThreadTlsBase + Process::kWin32ThreadCap * Process::kPerThreadTlsStride;
+        const bool in_thread_arena = cur_teb_va >= Process::kPerThreadTlsBase && cur_teb_va < arena_end &&
+                                     ((cur_teb_va - Process::kPerThreadTlsBase) % Process::kPerThreadTlsStride) == 0;
+        clear_slot_ptr(cur_teb_va, in_thread_arena ? (cur_teb_va + Process::kPerThreadArrOff) : 0);
+        if (in_thread_arena)
+        {
+            const u64 cur_blk_va =
+                cur_teb_va + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+            unmap_block(cur_blk_va);
+        }
+    }
+
+    bool live_slots[Process::kWin32ThreadCap] = {};
+    {
+        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
+        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+        {
+            const auto& th = proc->win32_threads[s];
+            live_slots[s] = th.in_use && !th.creating && !th.exited;
+        }
+    }
+    for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+    {
+        if (!live_slots[s])
+            continue;
+        const u64 teb_s = Process::kPerThreadTlsBase + s * Process::kPerThreadTlsStride;
+        if (teb_s == cur_teb_va || (AddressSpaceProbePteRaw(proc->as, teb_s) & kPagePresent) == 0)
+            continue;
+        clear_slot_ptr(teb_s, teb_s + Process::kPerThreadArrOff);
+        const u64 blk_s =
+            teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+        unmap_block(blk_s);
+    }
+}
+
+} // namespace
+
 bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
 {
     using namespace duetos::mm;
@@ -5181,12 +5260,117 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
     // 2. Patch the DLL's `_tls_index` variable to `slot_idx`.
     PatchModuleTlsIndex(proc->as, img.base_va, img.size, desc.index_va, slot_idx);
 
-    // 3. Publish the descriptor onto `proc` so future threads allocate it.
-    //    From here on every failure goes through PeRollbackRuntimeDllTls,
-    //    which clears the slot pointer and unmaps the slot's block for the
-    //    main thread, the caller and every live thread, so no thread keeps
-    //    a dangling TLS slot and a retry never collides with a stranded
-    //    block (the slot is released, not leaked).
+    // Steps 3 and 4 can fail, so they run BEFORE the descriptor is published
+    // (step 5). DoThreadCreate snapshots `tls_modules` under static_tls_lock
+    // without dll_load_lock; a slot published and then rolled back would leave
+    // a thread created in that window with a descriptor for a module the
+    // caller is about to DllUnload (its start trampoline would run TLS
+    // callbacks inside the unmapped image) and a stale block a later module
+    // reusing the slot would inherit. Every failure below therefore unwinds an
+    // unpublished slot through UnwindRuntimeTlsSlotBlocks: no thread can have
+    // observed it, and the slot stays free for a retry.
+
+    // 3. If called from a secondary thread, give the calling thread its own
+    //    private TLS block + array slot before returning to ring 3.
+    const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
+    if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
+    {
+        const u64 arena_end = Process::kPerThreadTlsBase + Process::kWin32ThreadCap * Process::kPerThreadTlsStride;
+        const bool in_thread_arena = cur_teb_va >= Process::kPerThreadTlsBase && cur_teb_va < arena_end &&
+                                     ((cur_teb_va - Process::kPerThreadTlsBase) % Process::kPerThreadTlsStride) == 0;
+        if (in_thread_arena)
+        {
+            const u64 cur_blk_va =
+                cur_teb_va + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+            AddressSpaceReservationToken cur_token{};
+            u64 cur_blk_end = 0;
+            if (!ReserveAndPopulateTlsBlock(proc->as, cur_blk_va, desc, &cur_token, &cur_blk_end))
+            {
+                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS block map\n");
+                UnwindRuntimeTlsSlotBlocks(proc, slot_idx, desc);
+                return false;
+            }
+            if (!EnsureTlsArraySlotMapped(proc->as, cur_teb_va, cur_teb_va + Process::kPerThreadArrOff, slot_idx,
+                                          cur_blk_va))
+            {
+                (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
+                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS array wire\n");
+                UnwindRuntimeTlsSlotBlocks(proc, slot_idx, desc);
+                return false;
+            }
+            if (!AddressSpaceCommitUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end))
+            {
+                (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
+                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS commit\n");
+                UnwindRuntimeTlsSlotBlocks(proc, slot_idx, desc);
+                return false;
+            }
+        }
+        else
+        {
+            u64 cur_arr_va = 0;
+            if (ReadUserSpan(proc->as, cur_teb_va + kTebOffTlsPointer, &cur_arr_va, sizeof(cur_arr_va)) &&
+                cur_arr_va != 0)
+            {
+                (void)WriteUserSpan(proc->as, cur_arr_va + static_cast<u64>(slot_idx) * 8, &main_block_va,
+                                    sizeof(main_block_va));
+            }
+        }
+    }
+
+    // 4. Backfill private TLS blocks for any other already-running secondary
+    //    threads spawned before this LoadLibrary call.
+    // GAP: a thread still `creating` is skipped here. DoThreadCreate snapshots
+    // tls_modules once, without dll_load_lock, so a thread whose snapshot
+    // precedes the publish below and which turns live after this scan misses
+    // the slot. The callers' own later rollbacks (SxS batch bind failure,
+    // image-table full, PendingAttach batch retire) still run after publish,
+    // so a thread created in that later window can keep a rolled-back
+    // descriptor — revisit with a creation/loader lock design (holding
+    // dll_load_lock across SchedCreateUserPrepared would invert the loader's
+    // vm_transaction_lock -> dll_load_lock order).
+    bool live_slots[Process::kWin32ThreadCap] = {};
+    {
+        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
+        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+        {
+            const auto& th = proc->win32_threads[s];
+            live_slots[s] = th.in_use && !th.creating && !th.exited;
+        }
+    }
+    for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+    {
+        if (!live_slots[s])
+            continue;
+        const u64 teb_s = Process::kPerThreadTlsBase + s * Process::kPerThreadTlsStride;
+        if (teb_s == cur_teb_va || (AddressSpaceProbePteRaw(proc->as, teb_s) & kPagePresent) == 0)
+            continue;
+        const u64 blk_s =
+            teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+        if ((AddressSpaceProbePteRaw(proc->as, blk_s) & kPagePresent) != 0)
+            continue;
+        // A live thread without its block would fault on its first access
+        // to the module's TLS, so a failed backfill fails the whole load.
+        AddressSpaceReservationToken th_token{};
+        u64 th_blk_end = 0;
+        if (!ReserveAndPopulateTlsBlock(proc->as, blk_s, desc, &th_token, &th_blk_end))
+        {
+            arch::SerialWrite("[pe-tls] runtime FAIL live-thread TLS block map\n");
+            UnwindRuntimeTlsSlotBlocks(proc, slot_idx, desc);
+            return false;
+        }
+        if (!EnsureTlsArraySlotMapped(proc->as, teb_s, teb_s + Process::kPerThreadArrOff, slot_idx, blk_s) ||
+            !AddressSpaceCommitUserReservation(proc->as, th_token, blk_s, th_blk_end))
+        {
+            (void)AddressSpaceReleaseUserReservation(proc->as, th_token, blk_s, th_blk_end);
+            arch::SerialWrite("[pe-tls] runtime FAIL live-thread TLS array wire\n");
+            UnwindRuntimeTlsSlotBlocks(proc, slot_idx, desc);
+            return false;
+        }
+    }
+
+    // 5. Publish the descriptor onto `proc` so future threads allocate it.
+    //    Nothing after this point can fail.
     {
         sync::SpinLockGuard tls_guard(proc->static_tls_lock);
         proc->tls_modules[slot_idx] = desc;
@@ -5222,103 +5406,6 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
         img.tls_slot = static_cast<i16>(slot_idx);
     }
 
-    // 4. If called from a secondary thread, give the calling thread its own
-    //    private TLS block + array slot before returning to ring 3.
-    const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
-    if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
-    {
-        const u64 arena_end = Process::kPerThreadTlsBase + Process::kWin32ThreadCap * Process::kPerThreadTlsStride;
-        const bool in_thread_arena = cur_teb_va >= Process::kPerThreadTlsBase && cur_teb_va < arena_end &&
-                                     ((cur_teb_va - Process::kPerThreadTlsBase) % Process::kPerThreadTlsStride) == 0;
-        if (in_thread_arena)
-        {
-            const u64 cur_blk_va =
-                cur_teb_va + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
-            AddressSpaceReservationToken cur_token{};
-            u64 cur_blk_end = 0;
-            if (!ReserveAndPopulateTlsBlock(proc->as, cur_blk_va, desc, &cur_token, &cur_blk_end))
-            {
-                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS block map\n");
-                PeRollbackRuntimeDllTls(proc, img);
-                return false;
-            }
-            if (!EnsureTlsArraySlotMapped(proc->as, cur_teb_va, cur_teb_va + Process::kPerThreadArrOff, slot_idx,
-                                          cur_blk_va))
-            {
-                (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
-                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS array wire\n");
-                PeRollbackRuntimeDllTls(proc, img);
-                return false;
-            }
-            if (!AddressSpaceCommitUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end))
-            {
-                (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
-                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS commit\n");
-                PeRollbackRuntimeDllTls(proc, img);
-                return false;
-            }
-        }
-        else
-        {
-            u64 cur_arr_va = 0;
-            if (ReadUserSpan(proc->as, cur_teb_va + kTebOffTlsPointer, &cur_arr_va, sizeof(cur_arr_va)) &&
-                cur_arr_va != 0)
-            {
-                (void)WriteUserSpan(proc->as, cur_arr_va + static_cast<u64>(slot_idx) * 8, &main_block_va,
-                                    sizeof(main_block_va));
-            }
-        }
-    }
-
-    // 5. Backfill private TLS blocks for any other already-running secondary
-    //    threads spawned before this LoadLibrary call.
-    // GAP: a thread still `creating` is skipped here and in
-    // PeRollbackRuntimeDllTls. DoThreadCreate snapshots tls_modules once,
-    // without dll_load_lock, so such a thread can miss a slot published after
-    // its snapshot, or keep the block of a slot rolled back after it — revisit
-    // with a creation/loader lock design (holding dll_load_lock across
-    // SchedCreateUserPrepared would invert the loader's vm_transaction_lock ->
-    // dll_load_lock order).
-    bool live_slots[Process::kWin32ThreadCap] = {};
-    {
-        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
-        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
-        {
-            const auto& th = proc->win32_threads[s];
-            live_slots[s] = th.in_use && !th.creating && !th.exited;
-        }
-    }
-    for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
-    {
-        if (!live_slots[s])
-            continue;
-        const u64 teb_s = Process::kPerThreadTlsBase + s * Process::kPerThreadTlsStride;
-        if (teb_s == cur_teb_va || (AddressSpaceProbePteRaw(proc->as, teb_s) & kPagePresent) == 0)
-            continue;
-        const u64 blk_s =
-            teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
-        if ((AddressSpaceProbePteRaw(proc->as, blk_s) & kPagePresent) != 0)
-            continue;
-        // A live thread without its block would fault on its first access
-        // to the module's TLS, so a failed backfill fails the whole load.
-        AddressSpaceReservationToken th_token{};
-        u64 th_blk_end = 0;
-        if (!ReserveAndPopulateTlsBlock(proc->as, blk_s, desc, &th_token, &th_blk_end))
-        {
-            arch::SerialWrite("[pe-tls] runtime FAIL live-thread TLS block map\n");
-            PeRollbackRuntimeDllTls(proc, img);
-            return false;
-        }
-        if (!EnsureTlsArraySlotMapped(proc->as, teb_s, teb_s + Process::kPerThreadArrOff, slot_idx, blk_s) ||
-            !AddressSpaceCommitUserReservation(proc->as, th_token, blk_s, th_blk_end))
-        {
-            (void)AddressSpaceReleaseUserReservation(proc->as, th_token, blk_s, th_blk_end);
-            arch::SerialWrite("[pe-tls] runtime FAIL live-thread TLS array wire\n");
-            PeRollbackRuntimeDllTls(proc, img);
-            return false;
-        }
-    }
-
     arch::SerialWrite("[pe-tls] runtime dll static TLS ready slot=");
     arch::SerialWriteHex(slot_idx);
     arch::SerialWrite(" base=");
@@ -5335,7 +5422,6 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
 
 void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
 {
-    using namespace duetos::mm;
     if (proc == nullptr || !img.has_static_tls)
         return;
 
@@ -5396,73 +5482,7 @@ void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
 #endif
     }
 
-    if (proc->as != nullptr)
-    {
-        const u64 total = removed.tmpl_raw + removed.tmpl_zerofill;
-        const u64 npages = total == 0 ? 1 : ((total + kPageSize - 1) / kPageSize);
-        const u64 zero_ptr = 0;
-        auto clear_slot_ptr = [&](u64 teb_va, u64 default_arr_va)
-        {
-            u64 arr_va = 0;
-            if (teb_va != 0 && ReadUserSpan(proc->as, teb_va + kTebOffTlsPointer, &arr_va, sizeof(arr_va)) &&
-                arr_va != 0)
-            {
-                (void)WriteUserSpan(proc->as, arr_va + static_cast<u64>(slot_idx) * 8, &zero_ptr, sizeof(zero_ptr));
-            }
-            else if (default_arr_va != 0 && (AddressSpaceProbePteRaw(proc->as, default_arr_va) & kPagePresent) != 0)
-            {
-                (void)WriteUserSpan(proc->as, default_arr_va + static_cast<u64>(slot_idx) * 8, &zero_ptr,
-                                    sizeof(zero_ptr));
-            }
-        };
-        auto unmap_block = [&](u64 blk_va)
-        {
-            for (u64 p = 0; p < npages; ++p)
-                (void)AddressSpaceUnmapUserPage(proc->as, blk_va + p * kPageSize);
-        };
-
-        const u64 main_block_va = kV0TlsBlockVa + static_cast<u64>(slot_idx) * kV0TlsModuleStride;
-        clear_slot_ptr(proc->user_gs_base, kV0TlsArrayVa);
-        unmap_block(main_block_va);
-
-        const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
-        if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
-        {
-            const u64 arena_end = Process::kPerThreadTlsBase + Process::kWin32ThreadCap * Process::kPerThreadTlsStride;
-            const bool in_thread_arena =
-                cur_teb_va >= Process::kPerThreadTlsBase && cur_teb_va < arena_end &&
-                ((cur_teb_va - Process::kPerThreadTlsBase) % Process::kPerThreadTlsStride) == 0;
-            clear_slot_ptr(cur_teb_va, in_thread_arena ? (cur_teb_va + Process::kPerThreadArrOff) : 0);
-            if (in_thread_arena)
-            {
-                const u64 cur_blk_va = cur_teb_va + Process::kPerThreadBlkOff +
-                                       static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
-                unmap_block(cur_blk_va);
-            }
-        }
-
-        bool live_slots[Process::kWin32ThreadCap] = {};
-        {
-            sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
-            for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
-            {
-                const auto& th = proc->win32_threads[s];
-                live_slots[s] = th.in_use && !th.creating && !th.exited;
-            }
-        }
-        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
-        {
-            if (!live_slots[s])
-                continue;
-            const u64 teb_s = Process::kPerThreadTlsBase + s * Process::kPerThreadTlsStride;
-            if (teb_s == cur_teb_va || (AddressSpaceProbePteRaw(proc->as, teb_s) & kPagePresent) == 0)
-                continue;
-            clear_slot_ptr(teb_s, teb_s + Process::kPerThreadArrOff);
-            const u64 blk_s =
-                teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
-            unmap_block(blk_s);
-        }
-    }
+    UnwindRuntimeTlsSlotBlocks(proc, slot_idx, removed);
 
     img.has_static_tls = false;
     img.tls_slot = -1;

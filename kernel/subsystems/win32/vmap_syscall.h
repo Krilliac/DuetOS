@@ -56,14 +56,16 @@ enum class Win32VmapTrackedResult : u8
 /// ScopedProcessRuntimeAccess). Shared by SYS_VIRTUAL_FREE and SYS_VM_FREE.
 Win32VmapTrackedResult Win32VmapFreeTracked(::duetos::core::Process* proc, u64 base_va, u64 size_bytes, u64 free_type);
 
-/// VirtualProtect on the tracked region of `proc` containing `base_va`.
-/// Writes the region's last-set protection to the caller's `user_old_prot`
-/// (when nonzero) before changing anything; returns OutFault if that write
-/// faults. Uncommitted pages in the range are skipped, not refused. Same
-/// lock contract as Win32VmapFreeTracked. Shared by SYS_VIRTUAL_PROTECT and
-/// SYS_VM_PROTECT.
-Win32VmapTrackedResult Win32VmapProtectTracked(::duetos::core::Process* proc, u64 base_va, u64 size_bytes, u64 new_prot,
-                                               u64 user_old_prot);
+/// VirtualProtect on the tracked region of `proc` containing `base_va`,
+/// requested by `caller` (== `proc` for the self path; a foreign caller has
+/// already passed the kCapDebug gate). Writes the region's last-set
+/// protection to the caller's `user_old_prot` (when nonzero) before changing
+/// anything; returns OutFault if that write faults. Uncommitted pages in the
+/// range are skipped, not refused. A foreign caller re-protecting a JIT
+/// region must itself hold kCapJitCode. Same lock contract as
+/// Win32VmapFreeTracked. Shared by SYS_VIRTUAL_PROTECT and SYS_VM_PROTECT.
+Win32VmapTrackedResult Win32VmapProtectTracked(const ::duetos::core::Process* caller, ::duetos::core::Process* proc,
+                                               u64 base_va, u64 size_bytes, u64 new_prot, u64 user_old_prot);
 
 /// True when `[lo, hi)` intersects any tracked region of `proc`. Untracked
 /// NT VM paths refuse such ranges so they never desynchronise the

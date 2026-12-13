@@ -328,6 +328,14 @@ constexpr u64 kStatusNoMemory = 0xC0000017ULL;
 constexpr u64 kStatusConflictingAddresses = 0xC0000018ULL;
 constexpr u64 kStatusProcessIsTerminating = 0xC000010AULL;
 
+// Largest range one NT VM call (SYS_VM_ALLOCATE / FREE / PROTECT) walks page
+// by page while holding the target's vm_transaction_lock. An untracked range
+// is one SYS_VM_ALLOCATE allocation, which this same cap bounds, and Win32
+// confines Free/Protect to one allocation, so no legitimate call exceeds it;
+// a larger request is refused instead of letting an unprivileged guest spin
+// the kernel through up to 2^35 page walks under the lock.
+constexpr u64 kNtVmMaxRangeBytes = 0x40000000ULL; // 1 GiB
+
 // Layout the SYS_PROCESS_VM_QUERY caller buffer must conform to.
 // Byte-compatible with the prefix of MEMORY_BASIC_INFORMATION
 // that v0 actually populates. Each field is the same size and
@@ -1996,7 +2004,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 size = frame->rdx;
         const u32 protect = static_cast<u32>(frame->r8);
         const u64 user_out = frame->r9;
-        if (size == 0 || size > 0x40000000ULL /* 1 GiB cap */)
+        if (size == 0 || size > kNtVmMaxRangeBytes)
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -2220,15 +2228,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // overflow guards a hostile (or buggy) caller can pass
         // size = UINT64_MAX so `(size + page_size - 1)` wraps to a
         // small value, then march the loop into the kernel half and
-        // drive AddressSpaceUnmapUserPage into PanicAs.
+        // drive AddressSpaceUnmapUserPage into PanicAs. The loop below has
+        // no early exit (absent pages are skipped, not refused), so the page
+        // count is bounded by kNtVmMaxRangeBytes, not just the user-half limit.
         const u64 kVmUserMax = mm::UserMaxAddressForMode(target->user_is_pe32);
-        if (size == 0 || size > kVmUserMax)
+        if (size == 0 || size > kVmUserMax || size > kNtVmMaxRangeBytes)
         {
             frame->rax = kStatusInvalidParameter;
             return;
         }
-        const u64 aligned_size = (size + page_size - 1) & ~(page_size - 1);
+        // Every page holding a byte of [base, base + size), as on Windows; the
+        // offset term cannot overflow with size <= kNtVmMaxRangeBytes.
         const u64 aligned_base = base & ~(page_size - 1);
+        const u64 aligned_size = ((base - aligned_base) + size + page_size - 1) & ~(page_size - 1);
         if (aligned_size == 0 || !mm::IsUserAddressRangeForLimit(aligned_base, aligned_size, kVmUserMax) ||
             subsystems::win32::Win32VmapRangeOverlapsTracked(target, aligned_base, aligned_base + aligned_size))
         {
@@ -2306,8 +2318,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         const u64 page_size = mm::kPageSize;
-        const u64 aligned_size = (size + page_size - 1) & ~(page_size - 1);
+        // Every page holding a byte of [base, base + size), as on Windows. A
+        // size whose rounding would wrap is refused, not wrapped to a small range.
         const u64 aligned_base = base & ~(page_size - 1);
+        const u64 offset_in_page = base - aligned_base;
+        const bool size_wraps = size > ~u64{0} - offset_in_page - (page_size - 1);
+        const u64 aligned_size = size_wraps ? 0 : ((offset_in_page + size + page_size - 1) & ~(page_size - 1));
         // Same gate as SYS_VM_ALLOCATE: AddressSpaceProtectUserPage
         // panics on a kernel-half virt, so refuse out-of-range inputs
         // here instead of letting an unprivileged caller DoS the kernel.
@@ -2326,7 +2342,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // NtProtectVirtualMemory and VirtualProtect share one implementation
         // (W^X/JIT policy, guard pages, the region's real old protection).
         const subsystems::win32::Win32VmapTrackedResult tracked =
-            subsystems::win32::Win32VmapProtectTracked(target, base, size, protect, user_old);
+            subsystems::win32::Win32VmapProtectTracked(caller, target, base, size, protect, user_old);
         if (tracked != subsystems::win32::Win32VmapTrackedResult::NotTracked)
         {
             if (tracked == subsystems::win32::Win32VmapTrackedResult::Ok)
@@ -2338,13 +2354,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         constexpr u32 kPageGuard = 0x100;
-        if ((protect & kPageGuard) != 0 ||
+        if ((protect & kPageGuard) != 0 || aligned_size > kNtVmMaxRangeBytes ||
             subsystems::win32::Win32VmapRangeOverlapsTracked(target, aligned_base, aligned_base + aligned_size))
         {
             // Guard arming is bookkept per tracked region only (the fault
-            // path could never un-arm an untracked page), and straddling
-            // into a tracked region would desynchronise its recorded
-            // protection from the live PTEs.
+            // path could never un-arm an untracked page), straddling into a
+            // tracked region would desynchronise its recorded protection
+            // from the live PTEs, and the walk below (one TLB shootdown per
+            // page) is bounded like SYS_VM_FREE's.
             frame->rax = kStatusInvalidParameter;
             return;
         }

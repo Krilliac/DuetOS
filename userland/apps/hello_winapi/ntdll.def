@@ -1,9 +1,11 @@
 ; ntdll.def
 ;
 ; ntdll virtual-memory entry points hello_winapi calls directly, to check
-; they share the kernel32 VirtualAlloc region tracker.
+; they share the kernel32 VirtualAlloc region tracker and that an untracked
+; NtAllocateVirtualMemory page cannot be re-protected writable -> executable.
 LIBRARY ntdll.dll
 
 EXPORTS
     NtProtectVirtualMemory
     NtFreeVirtualMemory
+    NtAllocateVirtualMemory
