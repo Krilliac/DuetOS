@@ -5227,6 +5227,13 @@ host_kernel_function_optional(storage_nvme_cid_timeout_deep drivers/storage/nvme
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "i32 NvmeDoIo" nvc_do_io)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "u64 PanicWriteChunked" nvc_panic_write_chunked)
 host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "void ResumeController" nvc_resume_controller)
+# b1s (deep-pass DP-10): the NVMe suspend-rollback detach race. The resume keeps
+# `suspended` set to the end, detach refuses a suspended controller, and the
+# resume lock bypass is per CPU and ends before `online` is published;
+# test_storage_nvme_cid_timeout_deep compiles the production
+# HandleDetachController and NvmeReadSmartLog verbatim.
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool HandleDetachController" nvc_handle_detach)
+host_kernel_function(storage_nvme_cid_timeout_deep drivers/storage/nvme.cpp "bool NvmeReadSmartLog" nvc_read_smart_log)
 
 # Deep pass C-S3/C-S8 (AHCI): IssueSlot0 runs AHCI 1.3.1 sec 6.2.2.1 recovery
 # (ST=0, CR=0, clear errors, COMRESET when needed) before failing, and the
@@ -6229,3 +6236,11 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
 )
 target_link_libraries(test_fat32_link_error_b2f PRIVATE Threads::Threads)
+
+# b1s (deep-pass DP-19b/DP-19c): virtio-blk re-initialises after a quiesce and
+# its polling mode yields then sleeps instead of spinning.
+add_host_test(virtio_blk_dp19)
+target_compile_definitions(test_virtio_blk_dp19 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "i32 ClaimSlot" vbd_claim_slot)
+host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "void QuiesceDevice" vbd_quiesce_device)
+host_kernel_function(virtio_blk_dp19 drivers/virtio/virtio_blk.cpp "bool VirtioBlkTryReinit" vbd_try_reinit)

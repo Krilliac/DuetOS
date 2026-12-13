@@ -490,11 +490,34 @@ bool QueueInit(Queue& q, u32 entries, u32 id)
 constinit bool g_panic_write_active = false;
 
 // Set by ResumeController while it re-creates the I/O queues on S3 resume.
-// That runs with IF=0 and every other task frozen (one may be frozen holding a
-// queue lock), so its admin commands are polled and take no queue mutex. Kept
+// On a real S3 resume that runs with IF=0 and every other task frozen (one may
+// be frozen holding a queue lock); on a suspend rollback IRQs are on and the
+// caller is only pinned to the BSP. Either way its admin commands are polled
+// and take no queue mutex. Kept
 // apart from g_panic_write_active: the resume bypass must not depend on
 // arch::PanicInProgress().
-constinit bool g_resume_polled_active = false;
+//
+// The bypass belongs to the resuming CPU only (DP-10): a suspend rolled back
+// with the APs live (a later participant refused, or the APs would not park)
+// runs the same resume while other CPUs keep working, and a global bypass
+// would let their lock takers race the queue re-creation. The owner is the
+// resuming CPU's LAPIC id; kNoResumeCpu means no resume is running.
+// GAP: the owner is a CPU, not a task. During a rollback the resuming CPU
+// bypasses locks another CPU may hold, and a task preempted onto the same CPU
+// (the resumer may be preempted there) bypasses them too, so such takers are
+// not serialised with the resumer. It is safe only because `online` stays
+// false until the bypass has ended (ResumeController publishes it after
+// ResumePolledScope is gone), so no new I/O is admitted, and because every
+// entry point (NvmeReadSmartLog included) enters NvmeIoFlightScope before it
+// checks `online`, so g_nvme_in_flight was 0 when suspend prepared; revisit if
+// a suspend participant can keep NVMe I/O running after prepare.
+constexpr u32 kNoResumeCpu = 0xFFFFFFFFu;
+constinit u32 g_resume_polled_apic = kNoResumeCpu;
+
+u32 NvmeCurrentApicId()
+{
+    return arch::LapicCurrentId();
+}
 
 // Set when a NvmeLockWait::TryOnly acquire in the panic writer's I/O path
 // found its staging or queue lock held. Written only by the panic writers,
@@ -509,8 +532,8 @@ struct PanicWriteScope
 
 struct ResumePolledScope
 {
-    ResumePolledScope() { __atomic_store_n(&g_resume_polled_active, true, __ATOMIC_RELEASE); }
-    ~ResumePolledScope() { __atomic_store_n(&g_resume_polled_active, false, __ATOMIC_RELEASE); }
+    ResumePolledScope() { __atomic_store_n(&g_resume_polled_apic, NvmeCurrentApicId(), __ATOMIC_RELEASE); }
+    ~ResumePolledScope() { __atomic_store_n(&g_resume_polled_apic, kNoResumeCpu, __ATOMIC_RELEASE); }
     ResumePolledScope(const ResumePolledScope&) = delete;
     ResumePolledScope& operator=(const ResumePolledScope&) = delete;
 };
@@ -519,16 +542,31 @@ struct ResumePolledScope
 //   * the panic writers (g_panic_write_active) inside a real kernel panic
 //     (arch::PanicInProgress(): the panic CPU NMI-halts the others, which may
 //     have died holding a lock);
-//   * S3 resume re-creating the queues (g_resume_polled_active).
+//   * S3 resume re-creating the queues, on the resuming CPU only
+//     (g_resume_polled_apic).
 // A ring-3 crash minidump runs the panic writers on a live system: every
 // other CPU keeps taking the locks like normal I/O, and the writer itself
 // only try-locks them (NvmeLockWait::TryOnly) because it runs in trap context
 // with IF=0 and must never sleep.
 bool NvmePanicBypassLocks()
 {
-    return (__atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress()) ||
-           __atomic_load_n(&g_resume_polled_active, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_panic_write_active, __ATOMIC_ACQUIRE) && arch::PanicInProgress())
+        return true;
+    const u32 resume_owner = __atomic_load_n(&g_resume_polled_apic, __ATOMIC_ACQUIRE);
+    return resume_owner != kNoResumeCpu && resume_owner == NvmeCurrentApicId();
 }
+
+// Keeps Controller::suspended set until ResumeController has finished on
+// every exit path (DP-10). Clearing it first let NvmeHotplugPoll see an
+// offline controller with registered block handles mid-resume and detach it.
+struct ResumeSuspendedScope
+{
+    Controller& ctrl;
+    explicit ResumeSuspendedScope(Controller& c) : ctrl(c) {}
+    ~ResumeSuspendedScope() { __atomic_store_n(&ctrl.suspended, false, __ATOMIC_RELEASE); }
+    ResumeSuspendedScope(const ResumeSuspendedScope&) = delete;
+    ResumeSuspendedScope& operator=(const ResumeSuspendedScope&) = delete;
+};
 
 // How a command path waits for a contended queue/staging lock.
 enum class NvmeLockWait : u8
@@ -2174,6 +2212,16 @@ bool HandleDetachController(Controller& ctrl)
 {
     QueueSubmitScope lifecycle_guard(ctrl.lifecycle_lock);
     NvmeLifecycleBusyScope busy_scope;
+    // A suspended controller is offline by design and ResumeController is (or
+    // is about to be) re-creating its queues; detaching it now would unregister
+    // handles the resume then brings back (DP-10). Nothing is consumed here:
+    // pending_detach is left as it was (the NvmeHotplugPoll trigger is a local
+    // and sets none), and the first poll after the resume recomputes the real
+    // state.
+    if (__atomic_load_n(&ctrl.suspended, __ATOMIC_SEQ_CST))
+    {
+        return false;
+    }
 
     const bool was_online = __atomic_exchange_n(&ctrl.online, false, __ATOMIC_SEQ_CST);
     const bool was_pending = __atomic_exchange_n(&ctrl.pending_detach, false, __ATOMIC_SEQ_CST);
@@ -2557,10 +2605,17 @@ void TeardownController(Controller& ctrl)
 
 void ResumeController(Controller& ctrl)
 {
-    if (!__atomic_exchange_n(&ctrl.suspended, false, __ATOMIC_ACQ_REL))
+    // Suspend and resume are one serial flow (BSP-pinned PowerSuspendToRam),
+    // so a plain load is the claim; `suspended` stays set until the scope
+    // below clears it, so health/hotplug polls and detach skip this
+    // controller for the whole resume.
+    // GAP: nothing enforces a single caller. NvmeSuspendResume is the only one
+    // today; a second caller needs the atomic exchange claim back.
+    if (!__atomic_load_n(&ctrl.suspended, __ATOMIC_ACQUIRE))
     {
         return;
     }
+    ResumeSuspendedScope suspended_scope(ctrl);
     if (!ctrl.suspended_online)
     {
         return;
@@ -2625,36 +2680,41 @@ void ResumeController(Controller& ctrl)
         pci::PciMsixFunctionUnmask(ctrl.pci_addr);
     }
 
-    // S3 resume runs with interrupts disabled and every other task frozen:
-    // ResumePolledScope makes the admin commands below bypass the queue
-    // mutexes (NvmePanicBypassLocks) instead of sleeping on one a frozen task
-    // may hold. Admin completions are always polled (WaitForCqe).
-    ResumePolledScope polled_scope;
-    ConfigurePowerAndQueues(ctrl);
-
-    const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
-
-    SqEntry cq_cmd{};
-    cq_cmd.cdw0 = kAdminOpCreateCq;
-    cq_cmd.prp1 = ctrl.io.cq_phys;
-    cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    cq_cmd.cdw11 = 0x1u | ((ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
-    if (!SubmitAndWait(ctrl, ctrl.admin, cq_cmd))
+    bool io_queues_created = false;
     {
-        return;
+        // On S3 resume interrupts are off and every other task is frozen; on a
+        // suspend rollback neither holds (see g_resume_polled_apic GAP).
+        // ResumePolledScope makes the admin commands below bypass the queue
+        // mutexes (NvmePanicBypassLocks) instead of sleeping on one a frozen
+        // task may hold. Admin completions are always polled (WaitForCqe).
+        ResumePolledScope polled_scope;
+        ConfigurePowerAndQueues(ctrl);
+
+        const u32 qs0 = (ctrl.io_queue_entries - 1u) & 0xFFFFu;
+
+        SqEntry cq_cmd{};
+        cq_cmd.cdw0 = kAdminOpCreateCq;
+        cq_cmd.prp1 = ctrl.io.cq_phys;
+        cq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+        cq_cmd.cdw11 = 0x1u | ((ctrl.irq_vector != 0u) ? (1u << 1u) : 0u);
+
+        SqEntry sq_cmd{};
+        sq_cmd.cdw0 = kAdminOpCreateSq;
+        sq_cmd.prp1 = ctrl.io.sq_phys;
+        sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
+        sq_cmd.cdw11 = 0x1u | (1u << 16u);
+
+        io_queues_created = SubmitAndWait(ctrl, ctrl.admin, cq_cmd) && SubmitAndWait(ctrl, ctrl.admin, sq_cmd);
     }
 
-    SqEntry sq_cmd{};
-    sq_cmd.cdw0 = kAdminOpCreateSq;
-    sq_cmd.prp1 = ctrl.io.sq_phys;
-    sq_cmd.cdw10 = (1u & 0xFFFFu) | (qs0 << 16u);
-    sq_cmd.cdw11 = 0x1u | (1u << 16u);
-    if (!SubmitAndWait(ctrl, ctrl.admin, sq_cmd))
+    // The bypass must be over before `online` is published (DP-10): once it
+    // is true, SubmitAndWait admits I/O, and a task preempted onto this CPU
+    // during a rollback would otherwise post to the I/O queue without q.lock
+    // while another CPU holds it.
+    if (io_queues_created)
     {
-        return;
+        __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
     }
-
-    __atomic_store_n(&ctrl.online, true, __ATOMIC_RELEASE);
 }
 
 } // namespace
@@ -2776,11 +2836,20 @@ bool NvmeReadSmartLog(u32 ctrl_idx, NvmeSmartLog* out)
     {
         *out = NvmeSmartLog{};
     }
-    if (!NvmeControllerOnline(ctrl_idx) || out == nullptr)
+    if (out == nullptr)
     {
         return false;
     }
+    // In-flight scope first, then the `online` check (the order the I/O
+    // entry points use): SubmitAndWait gates only I/O queues on `online`, so
+    // a check made outside the scope could let this admin command run after
+    // NvmeSuspendPrepare saw g_nvme_in_flight == 0, while ResumeController
+    // bypasses the admin queue lock.
     NvmeIoFlightScope flight;
+    if (!NvmeControllerOnline(ctrl_idx))
+    {
+        return false;
+    }
     return ReadSmartLogInternal(g_ctrls[ctrl_idx], out);
 }
 

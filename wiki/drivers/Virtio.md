@@ -109,9 +109,32 @@ device is skipped (with a `KLOG_WARN` for the operator).
   claim/release, the avail-ring publish and used-ring pops;
   descriptor/header fills run outside it (the claimed slot is
   exclusively owned). The old per-device `sched::Mutex` (`req_lock`)
-  survives only as the poll-mode serialiser. A timed-out request
-  quarantines its slot until the late completion lands, so a stalled
-  device degrades capacity instead of corrupting a successor.
+  survives only as the poll-mode serialiser. A request that passes the
+  hard budget (30 s bare metal, 60 s emulator) fails only after
+  `QuiesceDevice` has cleared bus mastering and reset the function, so a
+  late completion cannot DMA into the caller's reused buffer. A quiesced
+  device is not down for good: once every slot is released and a 1 s
+  cool-down has passed, the next request runs `VirtioBlkTryReinit`
+  (re-probe, renegotiate the saved features, re-program the existing
+  queue rings, re-route the MSI-X vectors, `DRIVER_OK`). It gives up after
+  three re-inits in a row without an OK completion, or when the reset was
+  never confirmed (`VirtioBlkDecideReinit`; the give-up logs one WARN). The
+  unconfirmed-reset latch (`reset_unconfirmed`) is sticky: an OK completion
+  cannot clear it, only a fresh `VirtioBlkProbe` does. A failed re-init
+  whose park is not confirmed sets it too. The re-init never rewrites
+  `dev->layout` (other tasks read it without `vq_lock`): the re-probe must
+  land on the same cached register mappings, or the device stays down.
+  Slot admission and the queue reprogram are guarded under `vq_lock`:
+  `ClaimSlot` refuses while the device is down or quiesced
+  (`VirtioBlkMayClaimSlot`), and the re-init re-counts owned slots in the
+  same section as the reprogram and aborts, never clearing ownership
+  (`VirtioBlkMayReprogramQueue`). Success needs `DRIVER_OK` latched with
+  `FAILED` and `NEEDS_RESET` clear. Detach and re-init exclude each other
+  through `reinit_busy`; a request that finds a re-init running fails
+  rather than waits. Polling mode yields for the first 500 us of wall time
+  (4096 polls if the clocksource is not running) and then sleeps one tick
+  between polls (`VirtioBlkPollStepFor`) instead of spinning, inside the
+  same hard budget.
 - **Boot self-test**: `VirtioBlkSelfTest` (after `GptSelfTest`)
   spawns 3 worker lanes doing interleaved patterned write/read
   rounds against `vblk0`, verifies contents and that completions

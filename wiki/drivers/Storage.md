@@ -31,6 +31,25 @@ sectors at LBA" interface.
 
 ## NVMe
 
+**S3 suspend and rollback (DP-10).** `NvmeSuspendPrepare` marks every
+controller `suspended` and offline; `ResumeController` brings it back and
+runs in two situations: the real wake (IF=0, one CPU) and a rolled-back
+suspend (a later participant refused, or the APs would not park) where the
+other CPUs keep running. `suspended` now stays set until `ResumeController`
+returns, so `NvmeHotplugPoll`, `NvmeHealthPoll` and `HandleDetachController`
+cannot detach a half-resumed controller (detach also re-checks `suspended`
+under the lifecycle lock and consumes nothing, so the first poll after the
+resume recomputes the real state). The queue-lock bypass the resume needs (a
+frozen task may hold a queue mutex) is owned by the resuming CPU's APIC id, not
+global, so other CPUs still take the locks among themselves during a rollback.
+They are not excluded from the resumer: that is safe only because the
+controller stays offline until the bypass has ended (`ResumeController` drops
+`ResumePolledScope` before it publishes `online`), and because every entry
+point, `NvmeReadSmartLog` included, enters the in-flight scope before it checks
+`online`, so no I/O was in flight when suspend prepared (GAP marker in
+`nvme.cpp`). `ResumeController` also assumes a single caller. Host test:
+`tests/host/test_storage_nvme_cid_timeout_deep.cpp`, which pins both orders.
+
 `kernel/drivers/storage/nvme.cpp`.
 
 - Polling admin queue (used only during bring-up); **MSI-X

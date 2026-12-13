@@ -13,6 +13,11 @@
 //       without taking any queue mutex, and a ring-3 crash dump (trap
 //       context, IF=0) only try-locks the staging/queue locks: when one is
 //       held it skips the persist and never blocks on it.
+//   DP-10: ResumeController keeps `suspended` set until it has finished (so
+//       NvmeHotplugPoll / HandleDetachController cannot detach a controller
+//       mid-resume), HandleDetachController refuses a suspended controller,
+//       and the resume lock bypass belongs to the resuming CPU only (a suspend
+//       rolled back with the APs live must not let their lock takers bypass).
 //
 // The production functions are compiled verbatim from kernel/drivers/storage/
 // nvme.cpp via host_kernel_function (SubmitAndWait and its helpers,
@@ -32,6 +37,7 @@
 #include "arch/x86_64/lapic.h"
 #include "diag/fma/ereport.h"
 #include "drivers/pci/pci.h"
+#include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
 #include "log/klog.h"
 #include "sched/sched.h"
@@ -120,6 +126,12 @@ bool IsEmulator()
 {
     return false;
 }
+// DP-10: the CPU the test pretends to run on (production: arch/x86_64/lapic.cpp).
+duetos::u32 g_fake_apic_id = 0;
+u32 LapicCurrentId()
+{
+    return g_fake_apic_id;
+}
 // Production: arch/x86_64/traps.cpp, set by core::Panic / the trap panic path
 // before the NMI broadcast; never set by the ring-3 crash minidump path.
 bool PanicInProgress()
@@ -168,6 +180,7 @@ void PciMsixSetEntry(volatile void*, u16, u16, u8, u8) {}
 void PciMsixUnmaskEntry(volatile void*, u16, u16) {}
 void PciMsixEnable(DeviceAddress) {}
 void PciMsixFunctionUnmask(DeviceAddress) {}
+void PciMsixFunctionMask(DeviceAddress) {}
 } // namespace duetos::drivers::pci
 
 namespace duetos::drivers::storage
@@ -183,6 +196,12 @@ const char* NvmeOpcodeName(u8, u8)
 bool NvmeNoDiskWriteEnabled()
 {
     return false;
+}
+duetos::u32 g_unregistered_handles = 0;
+bool BlockDeviceUnregister(u32)
+{
+    ++g_unregistered_handles;
+    return true;
 }
 u64 NvmeDumpReservedLba()
 {
@@ -292,6 +311,12 @@ struct Controller
     pci::MsixRoute msix_route;
     bool suspended;
     bool suspended_online;
+    // DP-10 (HandleDetachController).
+    sched::Mutex lifecycle_lock;
+    u64 ns_sector_count;
+    u32 ns_block_handles[kNvmeMaxNamespaces];
+    u32 prev_ns_block_handles[kNvmeMaxNamespaces];
+    bool detached;
 };
 
 Controller g_ctrls[1];
@@ -307,11 +332,47 @@ struct PanicWriteScope
     PanicWriteScope() { g_panic_write_active = true; }
     ~PanicWriteScope() { g_panic_write_active = false; }
 };
-// Mirror of the production ResumePolledScope (absent before review r1).
+// DP-10 state: the resuming CPU owns the lock bypass (production nvme.cpp).
+[[maybe_unused]] constexpr u32 kNoResumeCpu = 0xFFFFFFFFu;
+[[maybe_unused]] constinit u32 g_resume_polled_apic = kNoResumeCpu;
+[[maybe_unused]] u32 NvmeCurrentApicId()
+{
+    return arch::LapicCurrentId();
+}
+// DP-10 ordering: g_ctrls[0].online as seen when the resume bypass ended.
+// The production ResumeController must end ResumePolledScope before it
+// publishes `online`, so this must read false on a successful resume.
+bool g_bypass_ended = false;
+bool g_online_when_bypass_ended = true;
+// Mirror of the production ResumePolledScope. Sets the pre-DP-10 global flag
+// too, so a HEAD NvmePanicBypassLocks (which reads it) behaves as it did.
 struct ResumePolledScope
 {
-    ResumePolledScope() { g_resume_polled_active = true; }
-    ~ResumePolledScope() { g_resume_polled_active = false; }
+    ResumePolledScope()
+    {
+        g_resume_polled_active = true;
+        g_resume_polled_apic = NvmeCurrentApicId();
+    }
+    ~ResumePolledScope()
+    {
+        g_resume_polled_active = false;
+        g_resume_polled_apic = kNoResumeCpu;
+        g_bypass_ended = true;
+        g_online_when_bypass_ended = __atomic_load_n(&g_ctrls[0].online, __ATOMIC_ACQUIRE);
+    }
+};
+// Mirror of the production ResumeSuspendedScope (absent before DP-10).
+struct ResumeSuspendedScope
+{
+    Controller& ctrl;
+    explicit ResumeSuspendedScope(Controller& c) : ctrl(c) {}
+    ~ResumeSuspendedScope() { ctrl.suspended = false; }
+};
+constinit u32 g_nvme_lifecycle_busy = 0;
+struct NvmeLifecycleBusyScope
+{
+    NvmeLifecycleBusyScope() { ++g_nvme_lifecycle_busy; }
+    ~NvmeLifecycleBusyScope() { --g_nvme_lifecycle_busy; }
 };
 
 // Pre-fix lock-bypass rule (HEAD QueueSubmitScope: held = !g_panic_write_active),
@@ -452,9 +513,19 @@ bool WaitReady(Controller& ctrl, u32 expected)
 }
 // The Set Features commands are not under test; CreateCq/CreateSq are.
 u32 g_configure_calls = 0;
-void ConfigurePowerAndQueues(Controller&)
+// DP-10 observations taken while the resume is mid-flight.
+bool g_suspended_in_configure = false;
+bool g_bypass_on_resume_cpu = false;
+bool g_bypass_on_other_cpu = true;
+void ConfigurePowerAndQueues(Controller& ctrl)
 {
     ++g_configure_calls;
+    g_suspended_in_configure = ctrl.suspended;
+    const u32 saved = arch::g_fake_apic_id;
+    g_bypass_on_resume_cpu = NvmePanicBypassLocks();
+    arch::g_fake_apic_id = saved + 1u;
+    g_bypass_on_other_cpu = NvmePanicBypassLocks();
+    arch::g_fake_apic_id = saved;
 }
 } // namespace
 } // namespace duetos::drivers::storage
@@ -499,6 +570,7 @@ enum class CqeWait : u8
 #include "nvc_do_io.inc"
 #include "nvc_panic_write_chunked.inc"
 #include "nvc_resume_controller.inc"
+#include "nvc_handle_detach.inc"
 } // namespace
 
 // ---- fake controller --------------------------------------------------------
@@ -705,6 +777,10 @@ void TResume()
 {
     ResumeController(C());
 }
+bool TDetach()
+{
+    return HandleDetachController(C());
+}
 i32 TDoIo(bool write, u64 lba, u32 count, void* buf)
 {
     return NvmeDoIo(C(), C().namespaces[0], write, lba, count, buf);
@@ -748,6 +824,12 @@ void Setup(u32 ss)
     g_dsm_page_allocs = 0;
     g_panic_write_active = false;
     g_resume_polled_active = false;
+    g_resume_polled_apic = kNoResumeCpu;
+    arch::g_fake_apic_id = 0;
+    g_suspended_in_configure = false;
+    g_bypass_on_resume_cpu = false;
+    g_bypass_on_other_cpu = true;
+    g_unregistered_handles = 0;
     g_panic_write_lock_busy = false;
     g_held_elsewhere.clear();
     g_blocked_on_held = 0;
@@ -817,6 +899,30 @@ void ModelZeroFrame(u64 phys)
     else if (p == static_cast<void*>(g_io_cq))
         std::memset(p, 0, sizeof(g_io_cq));
 }
+} // namespace duetos::drivers::storage
+
+// DP-10 review: NvmeReadSmartLog (compiled verbatim) must enter the in-flight
+// scope before it samples `online`, like the I/O entry points, so a suspend
+// that saw g_nvme_in_flight == 0 cannot be followed by this admin command.
+namespace duetos::drivers::storage
+{
+namespace
+{
+u32 g_in_flight_at_online_check = 0xFFFFFFFFu;
+u32 g_smart_reads = 0;
+bool g_fake_online = true;
+bool ReadSmartLogInternal(Controller&, NvmeSmartLog*)
+{
+    ++g_smart_reads;
+    return true;
+}
+} // namespace
+bool NvmeControllerOnline(u32 ctrl_idx)
+{
+    g_in_flight_at_online_check = g_nvme_in_flight;
+    return ctrl_idx == 0u && g_fake_online;
+}
+#include "nvc_read_smart_log.inc"
 } // namespace duetos::drivers::storage
 
 namespace
@@ -1098,6 +1204,109 @@ void TestS3ResumeTakesNoQueueMutex()
     EXPECT_EQ(g_mutex_depth, 0);
 }
 
+// DP-10: a suspend rolled back with the APs live runs ResumeController while
+// NvmeHotplugPoll keeps running on another CPU. `suspended` must stay set until
+// the resume is done (the poll skips suspended controllers), and the lock
+// bypass must apply to the resuming CPU only.
+void TestResumeKeepsSuspendedAndScopesBypass()
+{
+    Setup(512);
+    g_panic_in_progress = false;
+    Controller& c = C();
+    c.admin.sq_phys = reinterpret_cast<u64>(g_admin_sq);
+    c.admin.cq_phys = reinterpret_cast<u64>(g_admin_cq);
+    c.io.sq_phys = reinterpret_cast<u64>(g_io_sq);
+    c.io.cq_phys = reinterpret_cast<u64>(g_io_cq);
+    c.admin_queue_entries = 8;
+    c.io_queue_entries = 64;
+    c.has_pci_addr = true;
+    c.online = false;
+    c.suspended = true;
+    c.suspended_online = true;
+    arch::g_fake_apic_id = 3;
+    g_bypass_ended = false;
+    g_online_when_bypass_ended = true;
+    TResume();
+    // The bypass ended while `online` was still false: no I/O submitter on the
+    // resuming CPU can pass the `online` gate and then skip q.lock.
+    EXPECT_TRUE(g_bypass_ended);
+    EXPECT_FALSE(g_online_when_bypass_ended);
+    EXPECT_TRUE(g_suspended_in_configure);
+    EXPECT_TRUE(g_bypass_on_resume_cpu);
+    EXPECT_FALSE(g_bypass_on_other_cpu);
+    EXPECT_TRUE(c.online);
+    EXPECT_FALSE(c.suspended);
+    // Once the resume is over nobody bypasses any more.
+    EXPECT_FALSE(NvmePanicBypassLocks());
+    arch::g_fake_apic_id = 4;
+    EXPECT_FALSE(NvmePanicBypassLocks());
+
+    // A resume that bails out early still ends with `suspended` clear.
+    c.suspended = true;
+    c.suspended_online = false;
+    c.online = false;
+    TResume();
+    EXPECT_FALSE(c.suspended);
+    EXPECT_FALSE(c.online);
+    // Not suspended: a stray resume is a no-op.
+    g_configure_calls = 0;
+    TResume();
+    EXPECT_EQ(g_configure_calls, 0u);
+}
+
+// DP-10 review: the SMART read samples `online` inside NvmeIoFlightScope, and
+// leaves the in-flight count balanced on both outcomes.
+void TestSmartReadChecksOnlineInsideFlightScope()
+{
+    NvmeSmartLog log{};
+    g_nvme_in_flight = 0;
+    g_smart_reads = 0;
+    g_fake_online = true;
+    g_in_flight_at_online_check = 0xFFFFFFFFu;
+    EXPECT_TRUE(NvmeReadSmartLog(0u, &log));
+    EXPECT_EQ(g_in_flight_at_online_check, 1u);
+    EXPECT_EQ(g_smart_reads, 1u);
+    EXPECT_EQ(g_nvme_in_flight, 0u);
+
+    g_fake_online = false;
+    g_in_flight_at_online_check = 0xFFFFFFFFu;
+    EXPECT_FALSE(NvmeReadSmartLog(0u, &log));
+    EXPECT_EQ(g_in_flight_at_online_check, 1u);
+    EXPECT_EQ(g_smart_reads, 1u);
+    EXPECT_EQ(g_nvme_in_flight, 0u);
+    EXPECT_FALSE(NvmeReadSmartLog(0u, nullptr));
+    EXPECT_EQ(g_nvme_in_flight, 0u);
+    g_fake_online = true;
+}
+
+// DP-10: detaching a suspended controller would unregister the handles the
+// resume is about to bring back. HandleDetachController must leave it alone,
+// keep pending_detach for the poll after the resume, and work again afterwards.
+void TestDetachRefusesSuspendedController()
+{
+    Setup(512);
+    Controller& c = C();
+    for (u32 i = 0; i < kNvmeMaxNamespaces; ++i)
+        c.ns_block_handles[i] = kBlockHandleInvalid;
+    c.ns_block_handles[0] = 5u;
+    c.online = false;
+    c.pending_detach = true;
+    c.suspended = true;
+    EXPECT_FALSE(TDetach());
+    EXPECT_EQ(c.ns_block_handles[0], 5u);
+    EXPECT_EQ(g_unregistered_handles, 0u);
+    EXPECT_TRUE(c.pending_detach);
+    EXPECT_FALSE(c.detached);
+    EXPECT_EQ(g_mutex_depth, 0);
+
+    c.suspended = false;
+    EXPECT_TRUE(TDetach());
+    EXPECT_EQ(g_unregistered_handles, 1u);
+    EXPECT_TRUE(c.detached);
+    EXPECT_FALSE(c.pending_detach);
+    EXPECT_EQ(g_mutex_depth, 0);
+}
+
 // Review r1 (IMPORTANT 2): a ring-3 crash dump runs the panic writer in trap
 // context with IF=0. When the staging lock is held elsewhere the writer skips
 // the persist: nothing is posted and the lock is never blocked on.
@@ -1141,6 +1350,9 @@ void TestRing3DumpSkipsPersistWhenQueueBusy()
 int main()
 {
     TestS3ResumeTakesNoQueueMutex();
+    TestResumeKeepsSuspendedAndScopesBypass();
+    TestDetachRefusesSuspendedController();
+    TestSmartReadChecksOnlineInsideFlightScope();
     TestRing3DumpSkipsPersistWhenStagingBusy();
     TestRing3DumpSkipsPersistWhenQueueBusy();
     TestRing3MinidumpWriteStillTakesQueueLocks();
