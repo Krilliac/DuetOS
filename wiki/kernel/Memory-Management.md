@@ -207,7 +207,34 @@ Each slot owns its own `core::UserStackRange` attached to the scheduler
 using `CurrentProcess()->user_is_pe32` (when `cpu::BspInstalled()` is
 true, preserving `PagingSelfTest` before BSP per-CPU init):
 
-- **64-bit native processes:** Low canonical limit `0x00007FFFFFFFFFFF`.
+- **64-bit native processes:** User ceiling `mm::kUserVaMax` =
+  `0x00007FFFFFFFEFFF` (exclusive top `kUserVaTopExclusive` =
+  `0x00007FFFFFFFF000`, Linux `TASK_SIZE_MAX`). The last canonical page
+  `0x7FFFFFFFF000..0x7FFFFFFFFFFF` is never mappable: an instruction
+  ending at 2^47 (`syscall` at `0x7FFFFFFFFFFE`, `int 0x80`, `int3`, a
+  single-step trap) would leave a non-canonical return RIP, and `iretq`
+  would raise #GP at CPL0 after `swapgs`. `AddressSpaceMapUserPage`
+  (the single user-mapping chokepoint) refuses that page, Linux `mmap`
+  `MAP_FIXED` there returns `-ENOMEM`, and the boot self-test
+  `[mm/as] user-va-ceiling self-test OK` pins both. The hardware
+  boundary `kUserCanonicalTopExclusive` (2^47) is kept only for
+  "is this in the user half at all" sanity checks;
+  `tools/test/test-user-va-ceiling-contract.py` rejects a re-introduced
+  literal copy of either limit.
+- **Ring-3 return gate (defence in depth):** every trap-frame return to
+  ring 3 (Linux `syscall_entry.S`, native `native_syscall_entry.S`, NT
+  `nt_syscall_entry.S`, `isr_common`) checks `frame->rip` bits 63..47
+  before `swapgs` (`mm::IsCanonicalUserReturnRip`). A bad RIP goes to
+  `UserReturnNonCanonicalRip` (`arch/x86_64/traps.cpp`): SIGSEGV with
+  `SI_KERNEL` for a Linux process when its handler lands at a canonical
+  RIP, otherwise the task is cancelled; `iretq` never sees the bad RIP.
+  No unprivileged frame writer can reach it today (sigaction handlers,
+  sigreturn, `SYS_THREAD_SET_CONTEXT`, fiber switch and exec entry all
+  validate first), so the slow path has no runtime test (see Known
+  Limits). The first-entry paths in `usermode.S` (`EnterUserMode*`)
+  have no RIP gate; their callers pass loader- or syscall-validated
+  entry points (`SYS_THREAD_CREATE` checks `IsUserAddressRangeForMode`,
+  the ELF/PE loaders bound images by `kUserVaTopExclusive`).
 - **PE32 compat processes (`CS=0x3B`):** Strict 32-bit limit
   `0x00000000FFFFFFFF` (`mm::kPe32UserMax`) with overflow-safe
   `addr + (len - 1)` checking.
@@ -291,6 +318,13 @@ slices land.
   KASAN work.
 - **No reclaim or compaction.** `FreeFrame` is the only path frames
   re-enter the pool.
+- **Ring-3 return-gate slow path is not runtime-tested.** The canonical
+  RIP check in every return stub is exercised on every return (its fast
+  path), but `UserReturnNonCanonicalRip` runs only when a frame writer
+  produces a non-canonical RIP, and none can today. Covered statically by
+  `tools/test/test-user-va-ceiling-contract.py` and the predicate host
+  test `test_uaccess_pe32_bounds`. Revisit with a boot probe in the
+  style of `kpti_bad_iret_probe.cpp` when a new RIP writer lands.
 
 ## Related Pages
 
