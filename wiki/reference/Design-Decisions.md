@@ -16511,3 +16511,8 @@ Each dynamic key slot carries a generation that is bumped when it is freed, and 
 Rejected:
 - Deferred reclaim / per-key refcounts, which would pin slots in the 64-key pool for as long as any process kept a stale handle.
 - Deriving keys from value paths in the hive, which loses empty keys.
+
+### Directory snapshots grow and re-read; ext4 block-map errors are not holes (2026-12-13, lane w3b-i)
+- Snapshot fills are capacity-bounded and re-run with doubled capacity while they fill the buffer (`DirSnapshotCollect`, `kernel/fs/dir_snapshot_core.h`), up to `kDirSnapshotEntryMax` = 4096; a larger directory fails the open with a WARN. This rules out cutting a listing short at what looks like a normal end-of-directory, and splicing two partial passes (each listing is one backend pass). A cursor-based refill is the follow-up if 4096 proves too small.
+- The snapshot dispatcher (`FillNode`) is an exhaustive `switch` over `VfsBackend` with no `default`, so a new backend fails the build (`-Wswitch`). This rules out per-backend if-chains that silently miss a new backend (the U10 ext4/exFAT/SMB2/NFSv3 gap).
+- ext4 block mapping returns `MapResult` {Mapped, Hole, Error}. An Error fails reads with `IoError` and makes the write paths roll back. This rules out reading an unreadable or corrupt map (including a cyclic extent tree) as zero-filled data.

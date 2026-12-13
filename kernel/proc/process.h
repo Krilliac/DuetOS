@@ -1368,8 +1368,9 @@ struct Process
     // Win32 directory iteration handles — backs FindFirstFile /
     // FindNextFile / NtQueryDirectoryFile via SYS_DIR_OPEN +
     // SYS_DIR_NEXT. Each open snapshots the directory's entries
-    // into a KMalloc'd array (capped at kWin32DirEntryMax = 256
-    // entries / handle); SYS_DIR_NEXT pumps the cursor through the
+    // into a KMalloc'd array (grown to at most fs::kDirSnapshotEntryMax =
+    // 4096 entries / handle, larger directories fail the open; see
+    // fs/dir_snapshot_core.h); SYS_DIR_NEXT pumps the cursor through the
     // snapshot and copies one entry per call to user. The snapshot
     // is freed on CloseHandle.
     //
@@ -1379,7 +1380,6 @@ struct Process
     // iterator).
     static constexpr u64 kWin32DirCap = 8;
     static constexpr u64 kWin32DirBase = 0xA00;
-    static constexpr u64 kWin32DirEntryMax = 256;
     struct Win32DirHandle
     {
         bool in_use;

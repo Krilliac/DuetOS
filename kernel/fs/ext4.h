@@ -191,12 +191,25 @@ bool Ext4MarkVolumeDuetosOwned(u8* sb_1024, u32 len, const char* label = nullptr
 /// Names longer than `Ext4DirEntry::name` (127 chars) cannot be matched.
 ::duetos::core::Result<void> Ext4FindInDir(const Volume& v, const InodeInfo& dir, const char* name, Ext4DirEntry* out);
 
+/// Enumerate the live entries of directory inode `dir` (any mapping
+/// layout, htree or linear), skipping "." and "..". Writes up to `cap`
+/// entries into `out_entries` and reports the count via `*out_count`; a
+/// count equal to `cap` may mean more entries follow. IoError when a
+/// directory block or its block map cannot be read, Overflow past the
+/// 4096-block walk bound - never a silently short listing.
+// GAP: names of 128+ bytes are skipped (Ext4DirEntry::name holds 127) — revisit
+// when the directory snapshot entry carries full-length names.
+::duetos::core::Result<void> Ext4ListDir(const Volume& v, const InodeInfo& dir, Ext4DirEntry* out_entries, u32 cap,
+                                         u32* out_count);
+
 /// Read up to `len` bytes of regular-file data starting at byte
 /// `offset` from `inode` on volume `v`. Supports both extent trees
 /// (depth 0..kMaxExtentDepth, strictly decreasing depth, unwritten
 /// extents zero-filled) and classic ext2/3 direct + single/double/triple
 /// indirect block maps. Writes into `buf` and reports the byte count
-/// read via `*out_read` (clamped to `inode.size_bytes`).
+/// read via `*out_read` (clamped to `inode.size_bytes`). Holes read as
+/// zeroes; a block map that cannot be read (device error, corrupt extent
+/// node or indirect block) fails the read with IoError instead.
 ::duetos::core::Result<void> Ext4ReadFile(const Volume& v, const InodeInfo& inode, u64 offset, void* buf, u64 len,
                                           u64* out_read);
 

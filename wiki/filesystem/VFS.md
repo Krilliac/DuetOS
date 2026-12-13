@@ -86,6 +86,25 @@ WRITE / STAT` stay generic. It:
 | DuetFS | `kernel/fs/duetfs.{h,cpp}` + `duetfs/` | Native Rust FS; v8, per-block CRCs, symlinks, hard links, journal/crypto/snapshots (dormant on live path) |
 | GPT | `kernel/fs/gpt.{h,cpp}` | Partition discovery |
 
+## Directory Snapshots
+
+`kernel/fs/dir_snapshot.{h,cpp}` backs Win32 `FindFirstFile` /
+`NtQueryDirectoryFile` (`SYS_DIR_OPEN`) and Linux `open(O_DIRECTORY)` +
+`getdents64`. Opening a directory copies its entries into a per-process
+slot (`Process::win32_dirs`), so a walk is stable against concurrent
+mutation. `FillNode` dispatches every `VfsBackend` through a `switch`
+with no `default` (a new backend is a `-Wswitch` build error): FAT32,
+ramfs, RamVol, DuetFS, NTFS, ext4 (`Ext4ListDir`), exFAT
+(`ExfatListDir`), and SMB2 / NFSv3 (`VfsListDir`).
+
+`DirSnapshotCollect` (`dir_snapshot_core.h`, host-tested in
+`tests/host/test_dir_snapshot.cpp`) starts each fill at 256 slots and
+re-reads with twice the capacity while the backend fills the buffer, so a
+listing is always one complete pass. A directory with more than
+`kDirSnapshotEntryMax` (4096) entries fails the open with a WARN instead
+of ending early at a normal end-of-directory (`// GAP:` — there is no
+backend cursor to refill from).
+
 ## File Handles
 
 Every Win32-PE-side `FILE*` from `ucrtbase` wraps a `FILE*` struct

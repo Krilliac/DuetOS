@@ -22,6 +22,7 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/storage/block.h"
+#include "fs/dir_snapshot.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/vfs.h"
@@ -1107,6 +1108,28 @@ void ExfatSelfTest()
             (void)VfsUmount(mid10);
             Fail("subdir-vfs-dir-node");
             return;
+        }
+        // Directory snapshot (opendir / FindFirstFile) over exFAT: SUB2 lists
+        // DEEP.TXT (16 bytes, not a dir) and the mount root lists all 12
+        // root entries through the synthetic root node.
+        {
+            fat32::DirEntry* snap = nullptr;
+            u32 snap_count = 0;
+            bool snap_ok = DirSnapshotCollectNode(dir_node, snap, snap_count) == kDirSnapshotOk && snap_count == 1 &&
+                           BytesMatch(reinterpret_cast<const u8*>(snap[0].name), "DEEP.TXT", 9) &&
+                           (snap[0].attributes & 0x10u) == 0 && snap[0].size_bytes == 16u;
+            DirSnapshotFreeEntries(snap);
+            snap = nullptr;
+            const VfsNode mount_root = VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest", 128);
+            snap_ok =
+                snap_ok && DirSnapshotCollectNode(mount_root, snap, snap_count) == kDirSnapshotOk && snap_count == 12;
+            DirSnapshotFreeEntries(snap);
+            if (!snap_ok)
+            {
+                (void)VfsUmount(mid10);
+                Fail("subdir-vfs-dir-snapshot");
+                return;
+            }
         }
         if (VfsNodeIsValid(VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/HELLO.TXT/DEEP.TXT", 128)) ||
             VfsNodeIsValid(VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/SUB1/../HELLO.TXT", 128)))

@@ -16,7 +16,20 @@
 namespace duetos::fs
 {
 
-inline constexpr u32 kDirSnapshotEntryMax = 256;
+/// Largest directory a snapshot holds. A backend fill starts at
+/// `kDirSnapshotInitialCap` slots and doubles while it fills the buffer, so a
+/// small directory costs one small allocation; a directory with more than
+/// `kDirSnapshotEntryMax` entries fails the open (`kDirSnapshotOverflow`)
+/// instead of silently ending early.
+// GAP: directories over kDirSnapshotEntryMax entries fail to open (the snapshot
+// is one array, not a backend cursor) — revisit when a cursor-based refill lands.
+inline constexpr u32 kDirSnapshotEntryMax = 4096;
+inline constexpr u32 kDirSnapshotInitialCap = 256;
+
+/// `DirSnapshotCollect` results.
+inline constexpr i64 kDirSnapshotOk = 0;
+inline constexpr i64 kDirSnapshotFailed = -1;
+inline constexpr i64 kDirSnapshotOverflow = -2;
 
 struct DirSnapshotEntry
 {
@@ -161,6 +174,47 @@ inline void DirSnapshotCopyEntry(const fat32::DirEntry& e, DirSnapshotEntry& out
     }
     out_entry.attributes = static_cast<u32>(e.attributes);
     out_entry.size_bytes = static_cast<u64>(e.size_bytes);
+}
+
+/// Snapshot a whole directory through a capacity-bounded backend fill.
+///
+/// `fill(cap, entries, count)` allocates an array of `cap` entries, fills at
+/// most `cap` of them, and returns < 0 on failure (owning nothing then). A
+/// fill that used every slot may have cut the listing short, so the buffer is
+/// freed through `free_entries(entries)` and the fill re-runs with twice the
+/// capacity, up to a final probe of `kDirSnapshotEntryMax + 1` slots: filling
+/// that probe means the directory is too large (`kDirSnapshotOverflow`).
+/// On `kDirSnapshotOk` the caller owns `out_entries` (`out_count` entries).
+/// Re-running a fill re-reads the directory, so a listing is one consistent
+/// pass of the backend, never a splice of two passes.
+template <typename Fill, typename FreeEntries>
+inline i64 DirSnapshotCollect(Fill&& fill, FreeEntries&& free_entries, fat32::DirEntry*& out_entries, u32& out_count)
+{
+    out_entries = nullptr;
+    out_count = 0;
+    u32 cap = kDirSnapshotInitialCap;
+    for (;;)
+    {
+        fat32::DirEntry* entries = nullptr;
+        u32 count = 0;
+        if (fill(cap, entries, count) < 0)
+            return kDirSnapshotFailed;
+        if (entries == nullptr || count > cap)
+        {
+            free_entries(entries);
+            return kDirSnapshotFailed;
+        }
+        if (count < cap)
+        {
+            out_entries = entries;
+            out_count = count;
+            return kDirSnapshotOk;
+        }
+        free_entries(entries);
+        if (cap > kDirSnapshotEntryMax)
+            return kDirSnapshotOverflow;
+        cap = (cap >= kDirSnapshotEntryMax / 2u) ? (kDirSnapshotEntryMax + 1u) : (cap * 2u);
+    }
 }
 
 template <typename Slot> inline i32 DirSnapshotSlotReserve(Slot* slots, u32 cap)

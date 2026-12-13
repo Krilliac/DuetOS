@@ -23,10 +23,22 @@ struct Process;
 namespace duetos::fs
 {
 
+struct VfsNode;
+
+/// Snapshot every entry of the resolved directory `dir` (any VfsBackend)
+/// into a KMalloc'd `fat32::DirEntry` array grown through
+/// `DirSnapshotCollect`. Returns `kDirSnapshotOk` (caller owns
+/// `out_entries`, freed via `DirSnapshotFreeEntries`), `kDirSnapshotFailed`
+/// (not a directory, backend error, OOM), or `kDirSnapshotOverflow` (more
+/// than `kDirSnapshotEntryMax` entries). Process context; takes no
+/// snapshot-table lock. Also the hook backend self-tests drive.
+i64 DirSnapshotCollectNode(const VfsNode& dir, fat32::DirEntry*& out_entries, u32& out_count);
+
 /// Open a directory snapshot for `proc` at `path` ("/disk/<idx>/..." for
-/// FAT32, otherwise Ramfs relative to `proc->root`).
+/// FAT32, otherwise any VFS backend resolved from `proc->root`).
 /// Returns slot index `[0, Process::kWin32DirCap)` on success, or `-1`
-/// on miss, invalid argument, pool saturation, or OOM.
+/// on miss, invalid argument, pool saturation, OOM, backend I/O error, or
+/// a directory over `kDirSnapshotEntryMax` entries.
 i32 DirSnapshotOpen(core::Process* proc, const char* path);
 
 /// Peek the next entry from `slot` without holding `win32_file_lock`

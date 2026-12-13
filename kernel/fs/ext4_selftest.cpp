@@ -32,6 +32,7 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/storage/block.h"
+#include "fs/dir_snapshot.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/vfs.h"
@@ -899,6 +900,51 @@ void Ext4SelfTest()
         if (dbuf[i] != u8(kDeepBody[i]))
         {
             Fail("vfs-deep-content");
+            return;
+        }
+    }
+
+    // ---- Phase 6b: directory snapshot (opendir / FindFirstFile). The
+    // snapshot service must list an ext4 directory through Ext4ListDir:
+    // "sub" holds just deep.txt, and the mount root holds hello.txt,
+    // big.bin and the subdirectory sub ("." / ".." skipped). Type and
+    // size come from each child's inode.
+    {
+        auto name_is = [](const char* a, const char* b)
+        {
+            u32 i = 0;
+            while (a[i] != '\0' && a[i] == b[i])
+                ++i;
+            return a[i] == b[i];
+        };
+        fat32::DirEntry* snap = nullptr;
+        u32 snap_count = 0;
+        bool snap_ok = DirSnapshotCollectNode(subnode, snap, snap_count) == kDirSnapshotOk && snap_count == 1 &&
+                       name_is(snap[0].name, "deep.txt") && (snap[0].attributes & 0x10u) == 0 &&
+                       snap[0].size_bytes == kDeepBodyLen && snap[0].first_cluster == kDeepFileIno;
+        DirSnapshotFreeEntries(snap);
+        snap = nullptr;
+        const VfsNode rootnode = VfsResolve(RamfsTrustedRoot(), "/mnt/ext4-selftest", 256);
+        if (snap_ok && DirSnapshotCollectNode(rootnode, snap, snap_count) == kDirSnapshotOk && snap_count == 3)
+        {
+            u32 dirs = 0;
+            for (u32 i = 0; i < snap_count; ++i)
+            {
+                if ((snap[i].attributes & 0x10u) != 0 && name_is(snap[i].name, "sub"))
+                    ++dirs;
+                if (name_is(snap[i].name, ".") || name_is(snap[i].name, ".."))
+                    snap_ok = false;
+            }
+            snap_ok = snap_ok && dirs == 1;
+        }
+        else
+        {
+            snap_ok = false;
+        }
+        DirSnapshotFreeEntries(snap);
+        if (!snap_ok)
+        {
+            Fail("vfs-dir-snapshot");
             return;
         }
     }

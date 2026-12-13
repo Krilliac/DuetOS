@@ -44,6 +44,7 @@ struct HostDisk
     u32 write_calls = 0u;
     u32 fail_write_at_call = 0xFFFFFFFFu;
     u32 fail_write_at_call_2 = 0xFFFFFFFFu;
+    u64 fail_read_lba = ~u64{0}; // a read covering this sector fails (device error)
     const char* name = "ram0";
 };
 
@@ -1303,6 +1304,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     const HostDisk& d = g_disks[handle];
     if (count == 0u || lba > d.sector_count || count > d.sector_count - lba)
         return -1;
+    if (d.fail_read_lba >= lba && d.fail_read_lba - lba < count)
+        return -1;
     const std::size_t bytes = static_cast<std::size_t>(count) * d.sector_size;
     std::memcpy(buf, &d.bytes[static_cast<std::size_t>(lba) * d.sector_size], bytes);
     return 0;
@@ -1393,6 +1396,196 @@ void TestReusedInodeGenerationDoesNotAlias()
     EXPECT_EQ(a3probe::InodeGenerationOf(after_write), new_gen);
 }
 
+// Byte offset of inode `ino`'s record in a CreateExt4Disk image (inode table
+// starts at block first_data + 4; one block group).
+std::size_t InodeRecordOffset(const Ext4ImageSpec& spec, u32 ino)
+{
+    const u32 first_data = (spec.block_size == 1024u) ? 1u : 0u;
+    const u32 itbl_blk = first_data + 4u;
+    return static_cast<std::size_t>(itbl_blk) * spec.block_size + static_cast<std::size_t>(ino - 1u) * spec.inode_size;
+}
+
+u64 FirstSectorOfBlock(const Ext4ImageSpec& spec, u32 blk)
+{
+    return (static_cast<u64>(blk) * spec.block_size) / spec.sector_size;
+}
+
+// B9: a block map that cannot be read (extent index node or indirect block
+// read failure) fails the read with IoError; it is never reported as a hole
+// and zero-filled. A genuine hole still reads as zeroes.
+void TestUnreadableBlockMapIsIoError()
+{
+    // ---- depth-1 extent tree: i_block holds one index -> node_blk -> leaf.
+    {
+        ResetHostEnv();
+        Ext4ImageSpec spec{};
+        u32 seed_blk = 0u;
+        const u32 h = CreateExt4Disk(spec, nullptr, &seed_blk);
+        HostDisk& d = g_disks[h];
+        const u32 bs = spec.block_size;
+        const u32 node_blk = spec.total_blocks - 1u;
+        u8* ib = &d.bytes[InodeRecordOffset(spec, 3u) + 0x28u];
+        std::memset(ib, 0, 60u);
+        StoreLe16(ib + 0u, 0xF30Au);
+        StoreLe16(ib + 2u, 1u);        // entries
+        StoreLe16(ib + 4u, 4u);        // max
+        StoreLe16(ib + 6u, 1u);        // depth 1
+        StoreLe32(ib + 12u, 0u);       // ei_block
+        StoreLe32(ib + 16u, node_blk); // ei_leaf_lo
+        u8* node = &d.bytes[static_cast<std::size_t>(node_blk) * bs];
+        std::memset(node, 0, bs);
+        StoreLe16(node + 0u, 0xF30Au);
+        StoreLe16(node + 2u, 1u);
+        StoreLe16(node + 4u, static_cast<u16>((bs - 12u) / 12u));
+        StoreLe16(node + 6u, 0u);
+        StoreLe32(node + 12u, 0u);       // ee_block
+        StoreLe16(node + 16u, 1u);       // ee_len
+        StoreLe32(node + 20u, seed_blk); // ee_start_lo
+
+        auto probed = Ext4Probe(h);
+        EXPECT_TRUE(probed.has_value());
+        const Volume* v = Ext4VolumeByHandle(h);
+        EXPECT_TRUE(v != nullptr);
+        if (v == nullptr)
+            return;
+        InodeInfo ino{};
+        EXPECT_TRUE(Ext4ReadInode(*v, 3u, &ino).has_value());
+        u8 buf[16] = {};
+        u64 got = 0u;
+        EXPECT_TRUE(Ext4ReadFile(*v, ino, 0u, buf, sizeof(buf), &got).has_value());
+        EXPECT_EQ(got, 9u);
+        EXPECT_TRUE(std::memcmp(buf, "SEED-DATA", 9u) == 0);
+
+        d.fail_read_lba = FirstSectorOfBlock(spec, node_blk);
+        std::memset(buf, 0xAA, sizeof(buf));
+        got = 0u;
+        auto r = Ext4ReadFile(*v, ino, 0u, buf, sizeof(buf), &got);
+        EXPECT_FALSE(r.has_value());
+        if (!r.has_value())
+            EXPECT_TRUE(r.error() == duetos::core::ErrorCode::IoError);
+        EXPECT_EQ(got, 0u);
+    }
+
+    // ---- classic indirect map: logical 12 goes through i_block[12].
+    {
+        ResetHostEnv();
+        Ext4ImageSpec spec{};
+        u32 seed_blk = 0u;
+        const u32 h = CreateExt4Disk(spec, nullptr, &seed_blk);
+        HostDisk& d = g_disks[h];
+        const u32 bs = spec.block_size;
+        const u32 ind_blk = spec.total_blocks - 1u;
+        u8* rec = &d.bytes[InodeRecordOffset(spec, 3u)];
+        StoreLe32(rec + 0x04u, 13u * bs); // size: 12 hole blocks + 1 indirect-mapped block
+        StoreLe32(rec + 0x20u, 0u);       // no EXTENTS flag: classic block map
+        std::memset(rec + 0x28u, 0, 60u);
+        StoreLe32(rec + 0x28u + 12u * 4u, ind_blk);
+        u8* ind = &d.bytes[static_cast<std::size_t>(ind_blk) * bs];
+        std::memset(ind, 0, bs);
+        StoreLe32(ind, seed_blk);
+
+        auto probed = Ext4Probe(h);
+        EXPECT_TRUE(probed.has_value());
+        const Volume* v = Ext4VolumeByHandle(h);
+        EXPECT_TRUE(v != nullptr);
+        if (v == nullptr)
+            return;
+        InodeInfo ino{};
+        EXPECT_TRUE(Ext4ReadInode(*v, 3u, &ino).has_value());
+        EXPECT_FALSE(ino.uses_extents);
+        u8 buf[16] = {};
+        u64 got = 0u;
+        EXPECT_TRUE(Ext4ReadFile(*v, ino, 12u * bs, buf, 9u, &got).has_value());
+        EXPECT_EQ(got, 9u);
+        EXPECT_TRUE(std::memcmp(buf, "SEED-DATA", 9u) == 0);
+
+        d.fail_read_lba = FirstSectorOfBlock(spec, ind_blk);
+        // A direct-pointer hole never touches the indirect block: zeroes, success.
+        std::memset(buf, 0xAA, sizeof(buf));
+        EXPECT_TRUE(Ext4ReadFile(*v, ino, 0u, buf, 9u, &got).has_value());
+        EXPECT_EQ(got, 9u);
+        bool all_zero = true;
+        for (u32 i = 0u; i < 9u; ++i)
+            all_zero = all_zero && buf[i] == 0u;
+        EXPECT_TRUE(all_zero);
+        // The indirect-mapped block's map is unreadable: IoError, not zeroes.
+        got = 0u;
+        auto r = Ext4ReadFile(*v, ino, 12u * bs, buf, 9u, &got);
+        EXPECT_FALSE(r.has_value());
+        EXPECT_EQ(got, 0u);
+    }
+}
+
+// U10 backend: Ext4ListDir enumerates every live entry (no "." / ".."),
+// bounds the count by `cap`, and fails on an unreadable directory block.
+void TestExt4ListDir()
+{
+    ResetHostEnv();
+    Ext4ImageSpec spec{};
+    spec.total_blocks = 128u;
+    u32 root_blk = 0u;
+    const u32 h = CreateExt4Disk(spec, &root_blk);
+    auto probed = Ext4Probe(h);
+    EXPECT_TRUE(probed.has_value());
+    Volume* v = Ext4VolumeByIndexMutable(probed.value());
+    EXPECT_TRUE(v != nullptr);
+    if (v == nullptr)
+        return;
+    constexpr u32 kFiles = 20u;
+    char names[kFiles][8] = {};
+    for (u32 i = 0u; i < kFiles; ++i)
+    {
+        std::snprintf(names[i], sizeof(names[i]), "f%02u", static_cast<unsigned>(i));
+        u32 ino = 0u;
+        EXPECT_TRUE(Ext4CreateFile(*v, 2u, names[i], 0x01A4u, &ino).has_value());
+    }
+    u32 sub_ino = 0u;
+    EXPECT_TRUE(Ext4Mkdir(*v, 2u, "sub", &sub_ino).has_value());
+
+    InodeInfo root{};
+    EXPECT_TRUE(Ext4ReadInode(*v, 2u, &root).has_value());
+    std::vector<Ext4DirEntry> out(64u);
+    u32 count = 0u;
+    EXPECT_TRUE(Ext4ListDir(*v, root, out.data(), 64u, &count).has_value());
+    EXPECT_EQ(count, kFiles + 2u); // seed.txt + f00..f19 + sub
+    bool seen_seed = false;
+    bool seen_sub = false;
+    u32 seen_files = 0u;
+    for (u32 i = 0u; i < count; ++i)
+    {
+        EXPECT_TRUE(std::strcmp(out[i].name, ".") != 0 && std::strcmp(out[i].name, "..") != 0);
+        if (std::strcmp(out[i].name, "seed.txt") == 0)
+            seen_seed = true;
+        else if (std::strcmp(out[i].name, "sub") == 0)
+            seen_sub = out[i].inode == sub_ino;
+        else if (out[i].name[0] == 'f')
+            ++seen_files;
+    }
+    EXPECT_TRUE(seen_seed);
+    EXPECT_TRUE(seen_sub);
+    EXPECT_EQ(seen_files, kFiles);
+
+    // The empty subdirectory lists nothing ("." and ".." skipped).
+    InodeInfo sub{};
+    EXPECT_TRUE(Ext4ReadInode(*v, sub_ino, &sub).has_value());
+    EXPECT_TRUE(Ext4ListDir(*v, sub, out.data(), 64u, &count).has_value());
+    EXPECT_EQ(count, 0u);
+
+    // A short buffer fills exactly `cap` (the caller's cue to grow).
+    EXPECT_TRUE(Ext4ListDir(*v, root, out.data(), 5u, &count).has_value());
+    EXPECT_EQ(count, 5u);
+
+    // A regular file is not a directory.
+    InodeInfo seed{};
+    EXPECT_TRUE(Ext4ReadInode(*v, 3u, &seed).has_value());
+    EXPECT_FALSE(Ext4ListDir(*v, seed, out.data(), 64u, &count).has_value());
+
+    // An unreadable directory block is an error, never a short listing.
+    g_disks[h].fail_read_lba = FirstSectorOfBlock(spec, root_blk);
+    EXPECT_FALSE(Ext4ListDir(*v, root, out.data(), 64u, &count).has_value());
+    g_disks[h].fail_read_lba = ~u64{0};
+}
+
 int main()
 {
     const u8 stack_top_anchor = 0u;
@@ -1405,6 +1598,8 @@ int main()
     TestWriteCreateMkdirTruncateOnGeometry(4096u);
     TestIoErrorRollbackZeroLeak();
     TestReusedInodeGenerationDoesNotAlias();
+    TestUnreadableBlockMapIsIoError();
+    TestExt4ListDir();
 
     EXPECT_FALSE(g_dma_on_stack_detected);
     return duetos_host_test::finish_main("ext4_write_htree");

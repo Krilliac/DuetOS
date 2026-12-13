@@ -5,6 +5,8 @@
 
 #include "fs/dir_snapshot_core.h"
 
+#include <cstdio>
+
 using namespace duetos_host_test;
 namespace fs = duetos::fs;
 namespace fat32 = duetos::fs::fat32;
@@ -150,6 +152,134 @@ void TestSnapshotSlotLifecycle()
     EXPECT_FALSE(fs::DirSnapshotSlotCommitAdvance(slots, kCap, 0u, 1u, entries_tok));
 }
 
+// Fake capacity-bounded backend: a directory of `total` entries named
+// "e<index>", filled like every real backend (at most `cap`, in order).
+struct FakeDir
+{
+    u32 total = 0;
+    u32 fills = 0;
+    u32 live_buffers = 0;
+    bool fail = false;
+};
+
+void TestCollectGrowsUntilComplete()
+{
+    auto collect = [](FakeDir& dir, fat32::DirEntry*& out, u32& count)
+    {
+        return fs::DirSnapshotCollect(
+            [&dir](u32 cap, fat32::DirEntry*& entries, u32& n) -> duetos::i64
+            {
+                ++dir.fills;
+                if (dir.fail)
+                    return -1;
+                entries = new fat32::DirEntry[cap]{};
+                ++dir.live_buffers;
+                n = (dir.total < cap) ? dir.total : cap;
+                for (u32 i = 0; i < n; ++i)
+                    std::snprintf(entries[i].name, sizeof(entries[i].name), "e%u", static_cast<unsigned>(i));
+                return 0;
+            },
+            [&dir](fat32::DirEntry* entries)
+            {
+                if (entries != nullptr)
+                    --dir.live_buffers;
+                delete[] entries;
+            },
+            out, count);
+    };
+
+    // B43: a 300-entry directory lists all 300 entries, the last one included.
+    {
+        FakeDir dir{300u};
+        fat32::DirEntry* out = nullptr;
+        u32 count = 0;
+        EXPECT_EQ(collect(dir, out, count), fs::kDirSnapshotOk);
+        EXPECT_EQ(count, 300u);
+        EXPECT_TRUE(out != nullptr);
+        if (out != nullptr && count == 300u)
+        {
+            EXPECT_STREQ(out[255].name, "e255");
+            EXPECT_STREQ(out[256].name, "e256");
+            EXPECT_STREQ(out[299].name, "e299");
+        }
+        EXPECT_EQ(dir.live_buffers, 1u);
+        delete[] out;
+    }
+    // A small directory takes one fill.
+    {
+        FakeDir dir{3u};
+        fat32::DirEntry* out = nullptr;
+        u32 count = 0;
+        EXPECT_EQ(collect(dir, out, count), fs::kDirSnapshotOk);
+        EXPECT_EQ(count, 3u);
+        EXPECT_EQ(dir.fills, 1u);
+        delete[] out;
+    }
+    // Exactly the initial capacity: the full buffer may hide more, so it
+    // re-reads once and then knows the listing is complete.
+    {
+        FakeDir dir{fs::kDirSnapshotInitialCap};
+        fat32::DirEntry* out = nullptr;
+        u32 count = 0;
+        EXPECT_EQ(collect(dir, out, count), fs::kDirSnapshotOk);
+        EXPECT_EQ(count, fs::kDirSnapshotInitialCap);
+        EXPECT_EQ(dir.fills, 2u);
+        delete[] out;
+    }
+    // The largest directory a snapshot holds lists in full.
+    {
+        FakeDir dir{fs::kDirSnapshotEntryMax};
+        fat32::DirEntry* out = nullptr;
+        u32 count = 0;
+        EXPECT_EQ(collect(dir, out, count), fs::kDirSnapshotOk);
+        EXPECT_EQ(count, fs::kDirSnapshotEntryMax);
+        EXPECT_EQ(dir.live_buffers, 1u);
+        delete[] out;
+    }
+    // One entry more is refused, not truncated, and nothing leaks.
+    {
+        FakeDir dir{fs::kDirSnapshotEntryMax + 1u};
+        fat32::DirEntry* out = nullptr;
+        u32 count = 77u;
+        EXPECT_EQ(collect(dir, out, count), fs::kDirSnapshotOverflow);
+        EXPECT_TRUE(out == nullptr);
+        EXPECT_EQ(count, 0u);
+        EXPECT_EQ(dir.live_buffers, 0u);
+    }
+    // A backend failure is a failure.
+    {
+        FakeDir dir{10u};
+        dir.fail = true;
+        fat32::DirEntry* out = nullptr;
+        u32 count = 0;
+        EXPECT_EQ(collect(dir, out, count), fs::kDirSnapshotFailed);
+        EXPECT_TRUE(out == nullptr);
+    }
+    // A fill claiming more entries than its capacity is rejected and freed.
+    {
+        u32 live = 0;
+        fat32::DirEntry* out = nullptr;
+        u32 count = 0;
+        const duetos::i64 rc = fs::DirSnapshotCollect(
+            [&live](u32 cap, fat32::DirEntry*& entries, u32& n) -> duetos::i64
+            {
+                entries = new fat32::DirEntry[cap]{};
+                ++live;
+                n = cap + 1u;
+                return 0;
+            },
+            [&live](fat32::DirEntry* entries)
+            {
+                if (entries != nullptr)
+                    --live;
+                delete[] entries;
+            },
+            out, count);
+        EXPECT_EQ(rc, fs::kDirSnapshotFailed);
+        EXPECT_EQ(live, 0u);
+    }
+}
+
 } // namespace
 
 int main()
@@ -157,5 +287,6 @@ int main()
     TestStripDiskPrefix();
     TestRamfsResolveAndPopulate();
     TestSnapshotSlotLifecycle();
+    TestCollectGrowsUntilComplete();
     return finish_main("dir_snapshot");
 }
