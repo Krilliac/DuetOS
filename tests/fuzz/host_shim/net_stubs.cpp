@@ -80,6 +80,15 @@ i64 PipeWriteKernel(u32, const u8*, u64)
 {
     return -1;
 }
+// Non-blocking loopback stream send/recv: an idle mock ring would block.
+i64 PipeTryReadKernel(u32, u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
+i64 PipeTryWriteKernel(u32, const u8*, u64)
+{
+    return kPipeErrWouldBlock;
+}
 void PipeReleaseRead(u32) {}
 void PipeReleaseWrite(u32) {}
 bool PipeReadReady(u32)

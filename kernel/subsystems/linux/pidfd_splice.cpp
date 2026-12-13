@@ -304,10 +304,10 @@ i64 DoPidfdGetfd(u64 pidfd, u64 target_fd, u64 flags)
 // Sub-GAPs (returned as -EINVAL so library fallbacks engage):
 //   - file ↔ pipe paths (would need FAT32 read/write integration)
 //   - true page-grant zero-copy (vmsplice with SPLICE_F_GIFT)
-//   - SPLICE_F_NONBLOCK / SPLICE_F_MOVE / SPLICE_F_MORE flags
-//     (accepted but ignored — splice is already non-blocking on
-//     dst-full and blocks once on src-empty exactly like
-//     PipeRead, which is the practical "blocking" mode anyway).
+//   - SPLICE_F_MOVE / SPLICE_F_MORE flags (accepted, no effect).
+//     SPLICE_F_NONBLOCK and O_NONBLOCK are honoured: the PipeTry*
+//     transfer returns -EAGAIN where the blocking one parks on an
+//     empty src or a full dst.
 //   - splice with explicit offsets (for file ends only — fails
 //     -EINVAL with pipe ends as Linux does).
 namespace
@@ -389,7 +389,11 @@ i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, 
     {
         return 0;
     }
-    return ::duetos::ipc::PipeSpliceFromPipe(dst_idx, src_idx, plan.bounded_len);
+    // The validator's readiness pre-check is only a fast path; the transfer
+    // itself decides would-block under the pool lock so a competitor that
+    // drains src or fills dst after the probe cannot park a non-blocking call.
+    return plan.nonblocking ? ::duetos::ipc::PipeTrySpliceFromPipe(dst_idx, src_idx, plan.bounded_len)
+                            : ::duetos::ipc::PipeSpliceFromPipe(dst_idx, src_idx, plan.bounded_len);
 }
 
 i64 DoTee(u64 fd_in, u64 fd_out, u64 len, u64 flags)
@@ -447,7 +451,9 @@ i64 DoTee(u64 fd_in, u64 fd_out, u64 len, u64 flags)
     {
         return 0;
     }
-    return ::duetos::ipc::PipeTeeFromPipe(dst_idx, src_idx, plan.bounded_len);
+    // Same lock-held would-block decision as DoSplice.
+    return plan.nonblocking ? ::duetos::ipc::PipeTryTeeFromPipe(dst_idx, src_idx, plan.bounded_len)
+                            : ::duetos::ipc::PipeTeeFromPipe(dst_idx, src_idx, plan.bounded_len);
 }
 
 i64 DoVmsplice(u64 fd, u64 user_iov, u64 nr_segs, u64 flags)
@@ -510,13 +516,20 @@ i64 DoVmsplice(u64 fd, u64 user_iov, u64 nr_segs, u64 flags)
             {
                 return static_cast<i64>(total);
             }
-            const bool ready = is_write ? ::duetos::ipc::PipeWriteReady(pidx) : ::duetos::ipc::PipeReadReady(pidx);
-            if (nonblock && !ready)
+            // Non-blocking segments use the PipeTry* calls, which decide
+            // would-block under the pool lock (kPipeErrWouldBlock == -EAGAIN);
+            // a readiness probe followed by a blocking call raced competitors.
+            i64 xfer = 0;
+            if (is_write)
             {
-                return (total > 0) ? static_cast<i64>(total) : kEAGAIN;
+                xfer = nonblock ? ::duetos::ipc::PipeTryWrite(pidx, base + seg_off, chunk)
+                                : ::duetos::ipc::PipeWrite(pidx, base + seg_off, chunk);
             }
-            const i64 xfer = is_write ? ::duetos::ipc::PipeWrite(pidx, base + seg_off, chunk)
-                                      : ::duetos::ipc::PipeRead(pidx, base + seg_off, chunk);
+            else
+            {
+                xfer = nonblock ? ::duetos::ipc::PipeTryRead(pidx, base + seg_off, chunk)
+                                : ::duetos::ipc::PipeRead(pidx, base + seg_off, chunk);
+            }
             if (xfer < 0)
             {
                 return (total > 0) ? static_cast<i64>(total) : xfer;

@@ -16501,3 +16501,6 @@ Rejected:
 - Copying the native handle lookup and cap gate into translate.cpp: two copies of one gate drift apart.
 
 NtQuerySystemTime and absolute NtDelayExecution deadlines use time::RealtimeFiletime(), the SYS_GETTIME_FT source, so the NT and Win32 wall clocks cannot disagree. Rejected: uptime as the epoch (B48), and the Linux RealtimeNs(), which adds the settimeofday offset that SYS_GETTIME_FT does not.
+
+### Non-blocking pipe I/O is decided under the pool lock (2026-12-13, triage B26)
+O_NONBLOCK pipe callers (Linux read/write/sendfile, splice/tee/vmsplice with SPLICE_F_NONBLOCK, non-blocking loopback stream sockets) call the `PipeTry*` entry points in `kernel/ipc/pipe_pool.h`. These return `kPipeErrWouldBlock` (-EAGAIN) under `g_pipe_lock`, at exactly the point where the blocking twin would park. Ruled out: checking `PipeReadReady`/`PipeWriteReady` and then calling the blocking op. That is a TOCTOU: a competitor can drain or fill the ring in the gap and park an O_NONBLOCK caller. The readiness probes are advisory snapshots for poll/select/epoll only. Also ruled out: a bare wake-one per transfer. Every transfer now wakes the next reader while bytes remain and the next writer while space remains (B6).

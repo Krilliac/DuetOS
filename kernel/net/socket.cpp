@@ -2496,9 +2496,10 @@ i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len)
         return 0;
     if (state.loopback_paired && state.loopback_pipe_send_idx >= 0)
     {
-        if (!::duetos::ipc::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx)))
-            return -11; // -EAGAIN
-        const i64 wrote = ::duetos::ipc::PipeWriteKernel(static_cast<u32>(state.loopback_pipe_send_idx), data, len);
+        // Decided under the pool lock: a PipeWriteReady probe followed by the
+        // blocking PipeWriteKernel could park this non-blocking send when a
+        // competing sender filled the ring in the gap.
+        const i64 wrote = ::duetos::ipc::PipeTryWriteKernel(static_cast<u32>(state.loopback_pipe_send_idx), data, len);
         if (wrote > 0)
         {
             {
@@ -2553,9 +2554,8 @@ i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap)
         return -107;
     if (state.loopback_paired && state.loopback_pipe_recv_idx >= 0)
     {
-        if (!::duetos::ipc::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx)))
-            return -11; // -EAGAIN
-        const i64 got = ::duetos::ipc::PipeReadKernel(static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
+        // kPipeErrWouldBlock is -EAGAIN; decided under the pool lock (see send).
+        const i64 got = ::duetos::ipc::PipeTryReadKernel(static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
         if (got > 0)
         {
             {

@@ -1,0 +1,309 @@
+/*
+ * Hosted tests for two pipe-pool wake/blocking contracts (deep-pass triage
+ * B6 and B26, lane w3a-h3).
+ *
+ * Covers: kernel/ipc/pipe_pool.cpp, compiled verbatim with DUETOS_HOST_TEST.
+ *
+ * B6: every transfer used to wake exactly one waiter on the opposite queue.
+ * A woken task takes only its own request, so a 2-byte write woke one of two
+ * parked 1-byte readers and left the other parked while a byte sat in the
+ * ring (same for writers and free space, and for splice into a pipe with
+ * parked readers). The fix cascades a same-direction wake whenever bytes or
+ * space remain.
+ *
+ * B26: O_NONBLOCK callers probed PipeReadReady/PipeWriteReady and then made
+ * the blocking call; the PipeTry* calls now decide would-block under the pool
+ * lock. Also covered: splice/tee into a full dst used to return 0 (read as EOF
+ * by splice(2) callers); the blocking variant now parks on dst, the Try
+ * variant returns kPipeErrWouldBlock.
+ *
+ * Every blocking step runs on a worker thread with a deadline: a regression
+ * reports a FAIL, cancels the stranded waiters and still exits.
+ */
+
+#include "host_test_helper.h"
+#include "ipc/pipe_pool.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+using namespace duetos;
+using namespace duetos::ipc;
+
+namespace
+{
+
+constexpr auto kDeadline = std::chrono::seconds(2);
+
+// Spin until `want` tasks are parked on the slot's read or write queue.
+bool WaitForWaiters(u32 slot, bool readers, u32 want)
+{
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (PipePoolHostWaiterCount(slot, readers) < want)
+    {
+        if (std::chrono::steady_clock::now() > until)
+            return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// Wait for `done` to reach `want`; on timeout cancel every waiter so the
+// worker threads unwind and the caller can still join them.
+bool WaitForDone(const std::atomic<u32>& done, u32 want)
+{
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (done.load(std::memory_order_acquire) < want)
+    {
+        if (std::chrono::steady_clock::now() > until)
+        {
+            PipePoolHostCancelWaiters();
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+u32 NewPipe()
+{
+    const i32 idx = PipeAlloc();
+    EXPECT_TRUE(idx >= 0);
+    return static_cast<u32>(idx);
+}
+
+void ClosePipe(u32 slot)
+{
+    PipeReleaseRead(slot);
+    PipeReleaseWrite(slot);
+}
+
+void TestReadersCascade()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    std::atomic<u32> done{0};
+    i64 got[2] = {-999, -999};
+    u8 byte[2] = {0, 0};
+    std::thread r0(
+        [&]()
+        {
+            got[0] = PipeReadKernel(slot, &byte[0], 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    std::thread r1(
+        [&]()
+        {
+            got[1] = PipeReadKernel(slot, &byte[1], 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    EXPECT_TRUE(WaitForWaiters(slot, true, 2));
+
+    const u8 tx[2] = {'a', 'b'};
+    EXPECT_EQ(PipeWriteKernel(slot, tx, 2), 2);
+    // Both parked 1-byte readers must return; before the fix the second one
+    // stayed parked with a byte in the ring.
+    EXPECT_TRUE(WaitForDone(done, 2));
+    r0.join();
+    r1.join();
+    PipePoolHostClearCancel();
+    EXPECT_EQ(got[0], 1);
+    EXPECT_EQ(got[1], 1);
+    EXPECT_TRUE((byte[0] == 'a' && byte[1] == 'b') || (byte[0] == 'b' && byte[1] == 'a'));
+    ClosePipe(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+void TestWritersCascade()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    std::vector<u8> full(kPipeBufBytes, 0x5A);
+    EXPECT_EQ(PipeWriteKernel(slot, full.data(), full.size()), static_cast<i64>(kPipeBufBytes));
+
+    std::atomic<u32> done{0};
+    i64 put[2] = {-999, -999};
+    const u8 one[2] = {0x01, 0x02};
+    std::thread w0(
+        [&]()
+        {
+            put[0] = PipeWriteKernel(slot, &one[0], 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    std::thread w1(
+        [&]()
+        {
+            put[1] = PipeWriteKernel(slot, &one[1], 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    EXPECT_TRUE(WaitForWaiters(slot, false, 2));
+
+    u8 rx[2] = {};
+    EXPECT_EQ(PipeReadKernel(slot, rx, 2), 2);
+    // Two bytes of space freed: both parked 1-byte writers must finish.
+    EXPECT_TRUE(WaitForDone(done, 2));
+    w0.join();
+    w1.join();
+    PipePoolHostClearCancel();
+    EXPECT_EQ(put[0], 1);
+    EXPECT_EQ(put[1], 1);
+    ClosePipe(slot);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+void TestSpliceCascadesToDstReaders()
+{
+    PipePoolHostReset();
+    const u32 src = NewPipe();
+    const u32 dst = NewPipe();
+    const u8 tx[2] = {'s', 't'};
+    EXPECT_EQ(PipeWriteKernel(src, tx, 2), 2);
+
+    std::atomic<u32> done{0};
+    i64 got[2] = {-999, -999};
+    u8 byte[2] = {};
+    std::thread r0(
+        [&]()
+        {
+            got[0] = PipeReadKernel(dst, &byte[0], 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    std::thread r1(
+        [&]()
+        {
+            got[1] = PipeReadKernel(dst, &byte[1], 1);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    EXPECT_TRUE(WaitForWaiters(dst, true, 2));
+    EXPECT_EQ(PipeSpliceFromPipe(dst, src, 2), 2);
+    EXPECT_TRUE(WaitForDone(done, 2));
+    r0.join();
+    r1.join();
+    PipePoolHostClearCancel();
+    EXPECT_EQ(got[0], 1);
+    EXPECT_EQ(got[1], 1);
+    ClosePipe(src);
+    ClosePipe(dst);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+void TestTryReadWrite()
+{
+    PipePoolHostReset();
+    const u32 slot = NewPipe();
+    u8 rx[8] = {};
+
+    // Empty with a writer left: would block, nothing parked.
+    EXPECT_EQ(PipeTryReadKernel(slot, rx, sizeof(rx)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryRead(slot, reinterpret_cast<u64>(rx), sizeof(rx)), kPipeErrWouldBlock);
+    EXPECT_EQ(PipePoolHostWaiterCount(slot, true), 0u);
+
+    // Data present: same result as the blocking call.
+    const u8 tx[3] = {1, 2, 3};
+    EXPECT_EQ(PipeTryWriteKernel(slot, tx, 3), 3);
+    EXPECT_EQ(PipeTryRead(slot, reinterpret_cast<u64>(rx), 2), 2);
+    EXPECT_EQ(PipeTryReadKernel(slot, rx + 2, 8), 1);
+    EXPECT_EQ(std::memcmp(rx, tx, 3), 0);
+
+    // Full with a reader left: would block.
+    std::vector<u8> full(kPipeBufBytes, 0x77);
+    EXPECT_EQ(PipeTryWrite(slot, reinterpret_cast<u64>(full.data()), 256), 256);
+    EXPECT_EQ(PipeTryWriteKernel(slot, full.data(), full.size()), static_cast<i64>(kPipeBufBytes - 256));
+    EXPECT_EQ(PipeTryWriteKernel(slot, tx, 1), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryWrite(slot, reinterpret_cast<u64>(tx), 1), kPipeErrWouldBlock);
+    EXPECT_EQ(PipePoolHostWaiterCount(slot, false), 0u);
+
+    // Zero length and bad slots keep the blocking calls' answers.
+    EXPECT_EQ(PipeTryReadKernel(slot, rx, 0), 0);
+    EXPECT_EQ(PipeTryWriteKernel(kPipePoolCap, tx, 1), 0);
+
+    // Drain, then EOF wins over would-block once every writer is gone.
+    std::vector<u8> drain(kPipeBufBytes, 0);
+    EXPECT_EQ(PipeTryReadKernel(slot, drain.data(), drain.size()), static_cast<i64>(kPipeBufBytes));
+    PipeReleaseWrite(slot);
+    EXPECT_EQ(PipeTryReadKernel(slot, rx, sizeof(rx)), 0);
+    PipeReleaseRead(slot);
+
+    // Broken pipe wins over would-block once every reader is gone.
+    const u32 other = NewPipe();
+    EXPECT_EQ(PipeTryWriteKernel(other, full.data(), full.size()), static_cast<i64>(kPipeBufBytes));
+    PipeReleaseRead(other);
+    EXPECT_EQ(PipeTryWriteKernel(other, tx, 1), kPipeErrBrokenPipe);
+    EXPECT_EQ(PipeTryWrite(other, reinterpret_cast<u64>(tx), 1), kPipeErrBrokenPipe);
+    PipeReleaseWrite(other);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+void TestSpliceTeeFullDst()
+{
+    PipePoolHostReset();
+    const u32 src = NewPipe();
+    const u32 dst = NewPipe();
+
+    // Empty src with a writer left.
+    EXPECT_EQ(PipeTrySpliceFromPipe(dst, src, 8), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryTeeFromPipe(dst, src, 8), kPipeErrWouldBlock);
+
+    // Full dst with data in src: would block (it returned 0 == EOF before).
+    const u8 tx[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+    EXPECT_EQ(PipeWriteKernel(src, tx, sizeof(tx)), 8);
+    std::vector<u8> full(kPipeBufBytes, 0x33);
+    EXPECT_EQ(PipeWriteKernel(dst, full.data(), full.size()), static_cast<i64>(kPipeBufBytes));
+    EXPECT_EQ(PipeTrySpliceFromPipe(dst, src, 8), kPipeErrWouldBlock);
+    EXPECT_EQ(PipeTryTeeFromPipe(dst, src, 8), kPipeErrWouldBlock);
+
+    // The blocking splice parks on dst until space appears, then moves bytes.
+    std::atomic<u32> done{0};
+    i64 moved = -999;
+    std::thread splicer(
+        [&]()
+        {
+            moved = PipeSpliceFromPipe(dst, src, 8);
+            done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    const bool parked = WaitForWaiters(dst, false, 1);
+    EXPECT_TRUE(parked);
+    EXPECT_EQ(done.load(std::memory_order_acquire), 0u);
+    std::vector<u8> drain(8, 0);
+    EXPECT_EQ(PipeReadKernel(dst, drain.data(), drain.size()), 8);
+    EXPECT_TRUE(WaitForDone(done, 1));
+    splicer.join();
+    PipePoolHostClearCancel();
+    EXPECT_EQ(moved, 8);
+
+    // A cancelled dst-full wait reports -EINTR, not EOF.
+    EXPECT_EQ(PipeWriteKernel(src, tx, sizeof(tx)), 8);
+    std::atomic<u32> tee_done{0};
+    i64 teed = -999;
+    std::thread teer(
+        [&]()
+        {
+            teed = PipeTeeFromPipe(dst, src, 8);
+            tee_done.fetch_add(1, std::memory_order_acq_rel);
+        });
+    EXPECT_TRUE(WaitForWaiters(dst, false, 1));
+    PipePoolHostCancelWaiters();
+    teer.join();
+    PipePoolHostClearCancel();
+    EXPECT_EQ(teed, kPipeErrInterrupted);
+
+    ClosePipe(src);
+    ClosePipe(dst);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+} // namespace
+
+int main()
+{
+    TestReadersCascade();
+    TestWritersCascade();
+    TestSpliceCascadesToDstReaders();
+    TestTryReadWrite();
+    TestSpliceTeeFullDst();
+    PipePoolHostReset();
+    return duetos_host_test::finish_main("pipe_wake_nonblock");
+}

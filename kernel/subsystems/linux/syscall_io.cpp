@@ -756,20 +756,19 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
     if (state == 4)
     {
         // O_NONBLOCK (pipe2 flag or F_SETFL): -EAGAIN instead of blocking
-        // when the ring is full and readers remain. Ready also covers
-        // "no readers" so the write below reports EPIPE without waiting.
+        // when the ring is full and readers remain; no readers is still EPIPE.
+        // PipeTryWrite decides under the pool lock: a readiness probe followed
+        // by the blocking PipeWrite let a competing writer fill the ring in
+        // the gap and park this O_NONBLOCK caller.
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kEBADF;
         }
-        if (nonblocking && len != 0 && !::duetos::ipc::PipeWriteReady(acquired.snapshot.first_cluster))
-        {
-            core::LinuxFdAcquiredRelease(&acquired);
-            return kEAGAIN;
-        }
-        const i64 result = ::duetos::ipc::PipeWrite(acquired.snapshot.first_cluster, user_buf, len);
+        const u32 pipe_idx = acquired.snapshot.first_cluster;
+        const i64 result = nonblocking ? ::duetos::ipc::PipeTryWrite(pipe_idx, user_buf, len)
+                                       : ::duetos::ipc::PipeWrite(pipe_idx, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
             LinuxPollEventWake();
@@ -858,19 +857,17 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     if (state == 3)
     {
         // O_NONBLOCK: -EAGAIN instead of blocking when the ring is empty
-        // and writers remain. Ready also covers "no writers" (EOF -> 0).
+        // and writers remain; no writers is still EOF (0). PipeTryRead
+        // decides under the pool lock (see the DoWrite pipe arm).
         bool nonblocking = false;
         if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kEBADF;
         }
-        if (nonblocking && len != 0 && !::duetos::ipc::PipeReadReady(acquired.snapshot.first_cluster))
-        {
-            core::LinuxFdAcquiredRelease(&acquired);
-            return kEAGAIN;
-        }
-        const i64 result = ::duetos::ipc::PipeRead(acquired.snapshot.first_cluster, user_buf, len);
+        const u32 pipe_idx = acquired.snapshot.first_cluster;
+        const i64 result = nonblocking ? ::duetos::ipc::PipeTryRead(pipe_idx, user_buf, len)
+                                       : ::duetos::ipc::PipeRead(pipe_idx, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
             LinuxPollEventWake();
@@ -1571,12 +1568,9 @@ i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64
             core::LinuxFdAcquiredRelease(&acquired);
             return kEBADF;
         }
-        if (nonblocking && len != 0 && !::duetos::ipc::PipeWriteReady(acquired.snapshot.first_cluster))
-        {
-            core::LinuxFdAcquiredRelease(&acquired);
-            return kEAGAIN;
-        }
-        const i64 result = ::duetos::ipc::PipeWriteKernel(acquired.snapshot.first_cluster, kernel_src, len);
+        const u32 pipe_idx = acquired.snapshot.first_cluster;
+        const i64 result = nonblocking ? ::duetos::ipc::PipeTryWriteKernel(pipe_idx, kernel_src, len)
+                                       : ::duetos::ipc::PipeWriteKernel(pipe_idx, kernel_src, len);
         core::LinuxFdAcquiredRelease(&acquired);
         if (result > 0)
             LinuxPollEventWake();

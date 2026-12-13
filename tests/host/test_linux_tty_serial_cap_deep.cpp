@@ -48,6 +48,11 @@ u8 g_fd_state[16] = {};    // LinuxFd::state per fd
 bool g_fd_devtty[16] = {}; // state-2 fd open on /dev/tty (VirtualDev subkind 5)
 u32 g_sendfile_reads = 0;  // SendfileReadRegular calls
 u32 g_regular_writes = 0;  // WriteRegularAcquired calls
+// w3a-h3 (triage B26): O_NONBLOCK pipe writes must not park.
+bool g_fd_nonblock = false; // SnapshotAcquiredNonblocking result
+bool g_pipe_full = false;   // the fake ring has no free space
+bool g_competitor = false;  // a competing writer fills the ring on the next probe
+u32 g_blocking_parks = 0;   // blocking PipeWrite* calls that hit a full ring
 } // namespace
 
 namespace duetos::arch
@@ -134,23 +139,49 @@ bool CopyToUser(void* user_dst, const void* kernel_src, u64 len)
 
 namespace duetos::ipc
 {
-i64 PipeWrite(u32 idx, u64 user_src, u64 len)
+namespace
+{
+// A full ring is where the real blocking call parks; record it and return the
+// interrupted code a cancelled wait would produce.
+i64 FakePipeWrite(u32 idx, const char* src, u64 len, bool nonblocking)
 {
     if (idx != 7)
         return -9;
-    g_pipe.append(reinterpret_cast<const char*>(user_src), static_cast<std::size_t>(len));
+    if (g_pipe_full)
+    {
+        if (nonblocking)
+            return kPipeErrWouldBlock;
+        ++g_blocking_parks;
+        return kPipeErrInterrupted;
+    }
+    g_pipe.append(src, static_cast<std::size_t>(len));
     return static_cast<i64>(len);
+}
+} // namespace
+i64 PipeWrite(u32 idx, u64 user_src, u64 len)
+{
+    return FakePipeWrite(idx, reinterpret_cast<const char*>(user_src), len, false);
 }
 i64 PipeWriteKernel(u32 idx, const u8* src, u64 len)
 {
-    if (idx != 7)
-        return -9;
-    g_pipe.append(reinterpret_cast<const char*>(src), static_cast<std::size_t>(len));
-    return static_cast<i64>(len);
+    return FakePipeWrite(idx, reinterpret_cast<const char*>(src), len, false);
 }
+i64 PipeTryWrite(u32 idx, u64 user_src, u64 len)
+{
+    return FakePipeWrite(idx, reinterpret_cast<const char*>(user_src), len, true);
+}
+i64 PipeTryWriteKernel(u32 idx, const u8* src, u64 len)
+{
+    return FakePipeWrite(idx, reinterpret_cast<const char*>(src), len, true);
+}
+// The probe sees free space; a competitor then fills the ring before the
+// caller's transfer runs (the TOCTOU window).
 bool PipeWriteReady(u32)
 {
-    return true;
+    const bool ready = !g_pipe_full;
+    if (g_competitor)
+        g_pipe_full = true;
+    return ready;
 }
 } // namespace duetos::ipc
 
@@ -180,7 +211,7 @@ constexpr u8 kDevTty = 5;
 
 bool SnapshotAcquiredNonblocking(const core::LinuxFdAcquired&, bool* nonblocking_out)
 {
-    *nonblocking_out = false;
+    *nonblocking_out = g_fd_nonblock;
     return true;
 }
 i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64, u64 len, bool, u64)
@@ -242,6 +273,10 @@ void Reset(core::CapSet caps)
     g_fd_state[5] = 2; // regular input file
     g_sendfile_reads = 0;
     g_regular_writes = 0;
+    g_fd_nonblock = false;
+    g_pipe_full = false;
+    g_competitor = false;
+    g_blocking_parks = 0;
 }
 
 core::CapSet SerialOnly()
@@ -393,6 +428,55 @@ void TestDevTtyVirtualFileGated()
     (void)kDevRandom;
 }
 
+// w3a-h3 (triage B26): the O_NONBLOCK pipe arms of DoWrite and sendfile used
+// to probe PipeWriteReady and then call the blocking PipeWrite*. A competing
+// writer filling the ring in that gap parked the non-blocking caller. They now
+// call PipeTryWrite*, which decides would-block under the pool lock.
+void TestNonblockingPipeWriteNeverParks()
+{
+    const char msg[] = "xyz";
+
+    // A competitor that would fill the ring right after any readiness probe.
+    Reset(core::CapSetEmpty());
+    g_fd_state[3] = 4;
+    g_fd_nonblock = true;
+    g_competitor = true;
+    const i64 wrote = DoWrite(3, Addr(msg), 3);
+    EXPECT_EQ(g_blocking_parks, 0u);
+    EXPECT_TRUE(wrote == 3 || wrote == kEAGAIN);
+
+    // Ring already full: -EAGAIN, no park.
+    Reset(core::CapSetEmpty());
+    g_fd_state[3] = 4;
+    g_fd_nonblock = true;
+    g_pipe_full = true;
+    EXPECT_EQ(DoWrite(3, Addr(msg), 3), kEAGAIN);
+    EXPECT_EQ(g_blocking_parks, 0u);
+
+    // A blocking fd still takes the blocking path.
+    Reset(core::CapSetEmpty());
+    g_fd_state[3] = 4;
+    g_pipe_full = true;
+    EXPECT_EQ(DoWrite(3, Addr(msg), 3), kEINTR);
+    EXPECT_EQ(g_blocking_parks, 1u);
+
+    // sendfile's pipe out arm (SendfileWriteChunk) has the same contract.
+    Reset(core::CapSetEmpty());
+    g_fd_state[3] = 4;
+    g_fd_nonblock = true;
+    g_competitor = true;
+    const i64 sent = DoSendfile(3, 5, 0, 3);
+    EXPECT_EQ(g_blocking_parks, 0u);
+    EXPECT_TRUE(sent == 3 || sent == kEAGAIN);
+
+    Reset(core::CapSetEmpty());
+    g_fd_state[3] = 4;
+    g_fd_nonblock = true;
+    g_pipe_full = true;
+    EXPECT_EQ(SendfileWriteChunk(&g_proc, 3, reinterpret_cast<const u8*>(msg), 3), kEAGAIN);
+    EXPECT_EQ(g_blocking_parks, 0u);
+}
+
 void TestNullProcessDenied()
 {
     Reset(core::CapSetTrusted());
@@ -411,5 +495,6 @@ int main()
     TestSendfileHonoursRedirectedStdout();
     TestDevTtyVirtualFileGated();
     TestNullProcessDenied();
+    TestNonblockingPipeWriteNeverParks();
     return duetos_host_test::finish_main("linux_tty_serial_cap_deep");
 }

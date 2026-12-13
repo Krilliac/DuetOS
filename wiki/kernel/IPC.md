@@ -147,6 +147,28 @@ same kernel object.
   (`read_sequence` / `write_sequence`) paired with sequence-linearized
   cancellable waits (enforced by
   `tools/test/test-linux-pipe-wait-cancellation-contract.py`).
+- **Wake cascade.** Every transfer goes through `PipeSignalLocked`: it wakes
+  one reader while bytes remain and one writer while space remains. A woken
+  task moves only its own request, so a bare wake-one stranded every parked
+  reader (or writer) after the first; e.g. two parked 1-byte readers and one
+  2-byte write left the second reader parked with a byte in the ring
+  (triage B6, fixed 2026-12-13). Splice and tee signal both pipes.
+- **Non-blocking I/O is decided under `g_pipe_lock`.** `PipeTryRead` /
+  `PipeTryWrite` / `PipeTryReadKernel` / `PipeTryWriteKernel` /
+  `PipeTrySpliceFromPipe` / `PipeTryTeeFromPipe` return
+  `kPipeErrWouldBlock` (-EAGAIN) exactly where the blocking twin would park;
+  EOF and EPIPE still win. Linux O_NONBLOCK `read`/`write`/`sendfile`,
+  `splice`/`tee`/`vmsplice` with `SPLICE_F_NONBLOCK`, and non-blocking
+  loopback stream sockets use them. `PipeReadReady` / `PipeWriteReady` are
+  advisory poll/epoll snapshots only: probing them and then calling a
+  blocking op let a competitor drain or fill the ring in the gap and park the
+  O_NONBLOCK caller (triage B26, fixed 2026-12-13).
+- **Splice/tee into a full pipe park on `dst`** (the Try variants return
+  -EAGAIN). They used to return 0, which a `splice(2)` caller reads as EOF.
+- Host coverage: `tests/host/test_pipe_pool.cpp`,
+  `tests/host/test_pipe_wake_nonblock.cpp` (cascade, Try semantics, full-dst
+  splice), and `tests/host/test_linux_tty_serial_cap_deep.cpp` (the
+  O_NONBLOCK `DoWrite`/`sendfile` pipe arms never call a blocking write).
 
 ### Named pipes ([`named_pipes.h`](../../kernel/ipc/named_pipes.h))
 

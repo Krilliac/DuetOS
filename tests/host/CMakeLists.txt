@@ -6425,3 +6425,8 @@ if(NOT MSVC)
     host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "i64 NtDoQuerySystemTime" w3b_nt_query_system_time)
     host_kernel_function(w3b_nt_translator subsystems/translation/translate.cpp "i64 NtDoTerminateThread" w3b_nt_terminate_thread)
 endif()
+# w3a-h3: pipe wake cascade (triage B6) and lock-held O_NONBLOCK decisions (B26).
+add_host_test(pipe_wake_nonblock)
+target_compile_definitions(test_pipe_wake_nonblock PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_pipe_wake_nonblock PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
+target_link_libraries(test_pipe_wake_nonblock PRIVATE Threads::Threads)
