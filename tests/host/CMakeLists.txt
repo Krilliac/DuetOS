@@ -6475,3 +6475,38 @@ add_test(
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-acpi-power-wiring-contract.py"
 )
+# w3a-h10: KEvent auto-reset ResetEvent (B28) against the shipping kevent.cpp; advapi32 + advapi32_32 ignore_etw (U26).
+add_host_test(kevent_reset_auto)
+target_compile_definitions(test_kevent_reset_auto PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_kevent_reset_auto PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kevent.cpp")
+if(NOT MSVC)
+    add_executable(test_w2a_advapi32_ignore_etw test_w2a_advapi32_ignore_etw.c)
+    target_compile_options(
+        test_w2a_advapi32_ignore_etw
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type
+    )
+    add_test(NAME w2a_advapi32_ignore_etw COMMAND test_w2a_advapi32_ignore_etw)
+    add_executable(test_w3a_advapi32_32_ignore_etw test_w3a_advapi32_32_ignore_etw.c)
+    target_compile_options(
+        test_w3a_advapi32_32_ignore_etw
+        PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                -Wno-cast-function-type
+    )
+    add_test(NAME w3a_advapi32_32_ignore_etw COMMAND test_w3a_advapi32_32_ignore_etw)
+endif()
+host_kernel_function(runtime_dll_lifecycle loader/pe_loader.cpp "bool PeSetupRuntimeDllTls" dlc_pe_setup_runtime_dll_tls)
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "bool ReserveAndPopulateTlsBlock"
+    dlc_reserve_and_populate_tls_block
+)
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "bool EnsureTlsArraySlotMapped"
+    dlc_ensure_tls_array_slot_mapped
+)

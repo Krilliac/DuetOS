@@ -74,8 +74,9 @@ __declspec(dllexport) NTSTATUS NtReturnNotImpl(void)
  *   SYS_EXIT         = 0  — NtTerminateProcess / Thread / NtContinue
  *   SYS_YIELD        = 3  — NtYieldExecution
  *   SYS_FILE_CLOSE   = 22 — NtClose
- *   SYS_VMAP         = 28 — NtAllocateVirtualMemory
- *   SYS_VUNMAP       = 29 — NtFreeVirtualMemory
+ *   SYS_VM_ALLOCATE  = 148 — NtAllocateVirtualMemory
+ *   SYS_VM_FREE      = 149 — NtFreeVirtualMemory
+ *   SYS_VM_PROTECT   = 150 — NtProtectVirtualMemory
  *   SYS_EVENT_SET    = 31 — NtSetEvent
  *   SYS_EVENT_RESET  = 32 — NtResetEvent
  *   SYS_EVENT_WAIT   = 33 / SYS_MUTEX_WAIT = 26 / SYS_SEM_WAIT = 53 /
@@ -270,8 +271,9 @@ __declspec(dllexport) NTSTATUS ZwFreeVirtualMemory(HANDLE hProcess, void** BaseA
 
 /* NtProtectVirtualMemory — change page protection on an
  * already-mapped range. v0 honours self + foreign (cap-gated).
- * The kernel-side handler walks pages in the range and calls
- * AddressSpaceProtectUserPage on each; W^X is enforced. */
+ * A base inside a VirtualAlloc region goes through the region
+ * tracker (same code as VirtualProtect); other ranges are probed
+ * page-by-page before any change. W^X is enforced either way. */
 __declspec(dllexport) NTSTATUS NtProtectVirtualMemory(HANDLE hProcess, void** BaseAddress, SIZE_T* RegionSize,
                                                       ULONG NewProtect, ULONG* OldProtect)
 {

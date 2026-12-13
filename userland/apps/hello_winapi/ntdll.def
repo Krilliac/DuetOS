@@ -1,0 +1,9 @@
+; ntdll.def
+;
+; ntdll virtual-memory entry points hello_winapi calls directly, to check
+; they share the kernel32 VirtualAlloc region tracker.
+LIBRARY ntdll.dll
+
+EXPORTS
+    NtProtectVirtualMemory
+    NtFreeVirtualMemory

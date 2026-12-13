@@ -280,9 +280,10 @@ __declspec(dllimport) BOOL __stdcall SetConsoleCP(unsigned int wCodePageID);
 __declspec(dllimport) BOOL __stdcall SetConsoleOutputCP(unsigned int wCodePageID);
 __declspec(dllimport) void __stdcall OutputDebugStringW(LPCWSTR lpOutputString);
 
-// virtual memory. VirtualAlloc bump-allocates RW+NX
-// pages in a per-process arena at 0x40000000..+512 KiB.
-// VirtualFree / VirtualProtect are no-ops with validation.
+// virtual memory. VirtualAlloc reserves/commits RW+NX pages in the
+// per-process region tracker (arena at 0x40000000). VirtualFree and
+// VirtualProtect act on tracked regions: MEM_RELEASE unmaps the whole
+// reservation, and VirtualProtect returns the region's previous protection.
 #define MEM_COMMIT 0x1000UL
 #define MEM_RESERVE 0x2000UL
 #define MEM_RELEASE 0x8000UL
@@ -293,6 +294,16 @@ __declspec(dllimport) void* __stdcall VirtualAlloc(void* lpAddress, size_t dwSiz
 __declspec(dllimport) BOOL __stdcall VirtualFree(void* lpAddress, size_t dwSize, DWORD dwFreeType);
 __declspec(dllimport) BOOL __stdcall VirtualProtect(void* lpAddress, size_t dwSize, DWORD flNewProtect,
                                                     DWORD* lpflOldProtect);
+
+// ntdll virtual memory: NtProtectVirtualMemory / NtFreeVirtualMemory on a
+// VirtualAlloc region go through the same region tracker as kernel32.
+#define MEM_DECOMMIT 0x4000UL
+#define PAGE_READONLY 0x02UL
+typedef long NTSTATUS;
+__declspec(dllimport) NTSTATUS __stdcall NtProtectVirtualMemory(HANDLE hProcess, void** BaseAddress, size_t* RegionSize,
+                                                                DWORD NewProtect, DWORD* OldProtect);
+__declspec(dllimport) NTSTATUS __stdcall NtFreeVirtualMemory(HANDLE hProcess, void** BaseAddress, size_t* RegionSize,
+                                                             DWORD FreeType);
 
 // wide-string helpers. lstrlenW counts wide chars
 // until NUL. lstrcmpW is an ordinal compare (no locale fold).
@@ -1104,6 +1115,41 @@ void _start(void)
         WriteFile(out, vmem_ok, sizeof(vmem_ok) - 1, &vmem_written, 0);
     else
         WriteFile(out, vmem_bad, sizeof(vmem_bad) - 1, &vmem_written, 0);
+
+    // Exercise — ntdll VM calls on a VirtualAlloc region.
+    //
+    // Invariants checked:
+    //   * NtProtectVirtualMemory reports the region's real previous
+    //     protection (RW, then RO), not a constant.
+    //   * NtFreeVirtualMemory MEM_DECOMMIT keeps the reservation, and
+    //     MEM_RELEASE with size 0 frees the whole reservation, so a
+    //     later VirtualFree of the same base fails.
+    void* ntvm_p = VirtualAlloc(0, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* ntvm_base = ntvm_p;
+    size_t ntvm_size = 4096;
+    DWORD ntvm_old_rw = 0;
+    DWORD ntvm_old_ro = 0;
+    const NTSTATUS ntvm_st_ro = NtProtectVirtualMemory((HANDLE)-1, &ntvm_base, &ntvm_size, PAGE_READONLY, &ntvm_old_rw);
+    const NTSTATUS ntvm_st_rw =
+        NtProtectVirtualMemory((HANDLE)-1, &ntvm_base, &ntvm_size, PAGE_READWRITE, &ntvm_old_ro);
+    void* ntvm_free_base = ntvm_p;
+    size_t ntvm_free_size = 4096;
+    const NTSTATUS ntvm_st_decommit = NtFreeVirtualMemory((HANDLE)-1, &ntvm_free_base, &ntvm_free_size, MEM_DECOMMIT);
+    ntvm_free_base = ntvm_p;
+    ntvm_free_size = 0;
+    const NTSTATUS ntvm_st_release = NtFreeVirtualMemory((HANDLE)-1, &ntvm_free_base, &ntvm_free_size, MEM_RELEASE);
+    const BOOL ntvm_refree = ntvm_p != 0 ? VirtualFree(ntvm_p, 0, MEM_RELEASE) : 1;
+
+    const char ntvm_ok[] = "[nt-vm] NtProtectVirtualMemory + NtFreeVirtualMemory OK\n";
+    const char ntvm_bad[] = "[nt-vm] ntdll virtual memory FAILED invariants\n";
+    const BOOL ntvm_pass = ntvm_p != 0 && ntvm_st_ro == 0 && ntvm_old_rw == PAGE_READWRITE && ntvm_st_rw == 0 &&
+                           ntvm_old_ro == PAGE_READONLY && ntvm_st_decommit == 0 && ntvm_st_release == 0 &&
+                           !ntvm_refree;
+    DWORD ntvm_written = 0;
+    if (ntvm_pass)
+        WriteFile(out, ntvm_ok, sizeof(ntvm_ok) - 1, &ntvm_written, 0);
+    else
+        WriteFile(out, ntvm_bad, sizeof(ntvm_bad) - 1, &ntvm_written, 0);
 
     // Exercise — wide-string helpers.
     //

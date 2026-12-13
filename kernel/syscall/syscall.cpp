@@ -2074,6 +2074,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusInvalidParameter;
             return;
         }
+        // Reserved-but-uncommitted pages of a Win32 VirtualAlloc region are
+        // absent from the AS, so the reservation below alone would let a hint
+        // map inside them behind the region tracker's back. target_runtime
+        // holds the VM lock the tracker query needs.
+        if (subsystems::win32::Win32VmapRangeOverlapsTracked(target, base_va, base_va + aligned_size))
+        {
+            frame->rax = kStatusConflictingAddresses;
+            return;
+        }
         // Reserve the entire range before installing a frame. The AS-scoped,
         // non-reused token excludes ordinary VM_FREE/remap and makes every
         // failure rollback exact even if sibling tasks race this syscall.
@@ -2144,9 +2153,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
     case SYS_VM_FREE:
     {
-        // NtFreeVirtualMemory(handle, base, size, FreeType). v0
-        // always releases (MEM_RELEASE / MEM_DECOMMIT collapse
-        // onto the same unmap-and-free path).
+        // NtFreeVirtualMemory(handle, base, size, FreeType). FreeType is
+        // exactly one of MEM_DECOMMIT / MEM_RELEASE (no placeholder
+        // support). A base inside a Win32 VirtualAlloc region goes through
+        // the region tracker with the full contract (MEM_RELEASE with
+        // size 0 frees the whole reservation; MEM_DECOMMIT keeps it), so
+        // NtFreeVirtualMemory and VirtualFree share one implementation.
         Process* caller = CurrentProcess();
         if (caller == nullptr)
         {
@@ -2156,6 +2168,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 handle = frame->rdi;
         const u64 base = frame->rsi;
         const u64 size = frame->rdx;
+        const u64 free_type = frame->r10;
+        constexpr u64 kMemDecommit = 0x4000;
+        constexpr u64 kMemRelease = 0x8000;
+        if ((free_type != kMemDecommit && free_type != kMemRelease) || base == 0)
+        {
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
         constexpr u64 kCurrentProcess = static_cast<u64>(-1);
         ScopedProcessRef target_ref;
         Process* target = caller;
@@ -2175,6 +2195,26 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 return;
             }
         }
+        // Holds target->vm_transaction_lock, the tracker's lock contract.
+        ScopedProcessRuntimeAccess target_runtime(target);
+        if (!target_runtime)
+        {
+            frame->rax = kStatusProcessIsTerminating;
+            return;
+        }
+        const subsystems::win32::Win32VmapTrackedResult tracked =
+            subsystems::win32::Win32VmapFreeTracked(target, base, size, free_type);
+        if (tracked != subsystems::win32::Win32VmapTrackedResult::NotTracked)
+        {
+            frame->rax =
+                tracked == subsystems::win32::Win32VmapTrackedResult::Ok ? kStatusSuccess : kStatusInvalidParameter;
+            return;
+        }
+        // Untracked range (an SYS_VM_ALLOCATE allocation): there is no
+        // reservation to keep, so DECOMMIT and RELEASE both unmap.
+        // GAP: SYS_VM_ALLOCATE records no allocation extent, so the
+        // size-0 whole-reservation form cannot be honoured here — revisit
+        // when SYS_VM_ALLOCATE moves onto the Win32 vmap region tracker.
         const u64 page_size = mm::kPageSize;
         // Same gate as SYS_VM_ALLOCATE / SYS_VM_PROTECT — without
         // overflow guards a hostile (or buggy) caller can pass
@@ -2189,15 +2229,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const u64 aligned_size = (size + page_size - 1) & ~(page_size - 1);
         const u64 aligned_base = base & ~(page_size - 1);
-        if (aligned_size == 0 || !mm::IsUserAddressRangeForLimit(aligned_base, aligned_size, kVmUserMax))
+        if (aligned_size == 0 || !mm::IsUserAddressRangeForLimit(aligned_base, aligned_size, kVmUserMax) ||
+            subsystems::win32::Win32VmapRangeOverlapsTracked(target, aligned_base, aligned_base + aligned_size))
         {
+            // A range straddling a tracked region would unmap its pages
+            // behind the tracker's back.
             frame->rax = kStatusInvalidParameter;
-            return;
-        }
-        ScopedProcessRuntimeAccess target_runtime(target);
-        if (!target_runtime)
-        {
-            frame->rax = kStatusProcessIsTerminating;
             return;
         }
         for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
@@ -2285,39 +2322,65 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = kStatusProcessIsTerminating;
             return;
         }
-        u32 first_old_protect = 0x04; // best-effort: PAGE_READWRITE
+        // A Win32 VirtualAlloc region goes through the region tracker, so
+        // NtProtectVirtualMemory and VirtualProtect share one implementation
+        // (W^X/JIT policy, guard pages, the region's real old protection).
+        const subsystems::win32::Win32VmapTrackedResult tracked =
+            subsystems::win32::Win32VmapProtectTracked(target, base, size, protect, user_old);
+        if (tracked != subsystems::win32::Win32VmapTrackedResult::NotTracked)
+        {
+            if (tracked == subsystems::win32::Win32VmapTrackedResult::Ok)
+                frame->rax = kStatusSuccess;
+            else if (tracked == subsystems::win32::Win32VmapTrackedResult::OutFault)
+                frame->rax = kStatusAccessViolation; // same as the untracked path below
+            else
+                frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        constexpr u32 kPageGuard = 0x100;
+        if ((protect & kPageGuard) != 0 ||
+            subsystems::win32::Win32VmapRangeOverlapsTracked(target, aligned_base, aligned_base + aligned_size))
+        {
+            // Guard arming is bookkept per tracked region only (the fault
+            // path could never un-arm an untracked page), and straddling
+            // into a tracked region would desynchronise its recorded
+            // protection from the live PTEs.
+            frame->rax = kStatusInvalidParameter;
+            return;
+        }
+        // Unlike VirtualFree, NtProtectVirtualMemory is NOT idempotent over
+        // not-present pages: Win32 fails the whole call when any page in the
+        // range is uncommitted, and changes nothing. Probe every page first.
+        for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
+        {
+            if ((mm::AddressSpaceProbePteRaw(target->as, va) & mm::kPagePresent) == 0)
+            {
+                frame->rax = kStatusInvalidParameter;
+                return;
+            }
+        }
+        if (user_old != 0)
+        {
+            // *OldProtect is the first page's protection before the change,
+            // delivered before anything is modified so a faulting out-pointer
+            // leaves the range untouched.
+            const u32 first_old_protect =
+                subsystems::win32::Win32ProtFromUserPte(mm::AddressSpaceProbePteRaw(target->as, aligned_base));
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &first_old_protect, sizeof(first_old_protect)))
+            {
+                frame->rax = kStatusAccessViolation;
+                return;
+            }
+        }
         bool any_protect_failed = false;
         for (u64 va = aligned_base; va < aligned_base + aligned_size; va += page_size)
         {
-            // Unlike VirtualFree, NtProtectVirtualMemory is NOT
-            // idempotent over not-present pages — Win32 returns
-            // STATUS_INVALID_PARAMETER when asked to change protection
-            // on an unmapped page. Track partial-failure so the caller
-            // sees the contract-correct status; the pages that DID
-            // change remain changed (Win32 has no rollback semantics
-            // here either).
             if (!mm::AddressSpaceProtectUserPage(target->as, va, pte_flags | mm::kPagePresent))
             {
                 any_protect_failed = true;
             }
         }
-        if (any_protect_failed)
-        {
-            frame->rax = kStatusInvalidParameter;
-            return;
-        }
-        if (user_old != 0)
-        {
-            if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &first_old_protect, sizeof(first_old_protect)))
-            {
-                // Same contract as VM_ALLOCATE / QUERY_INFORMATION:
-                // *OldProtect must be set on STATUS_SUCCESS or the
-                // caller reads uninitialised memory.
-                frame->rax = kStatusAccessViolation;
-                return;
-            }
-        }
-        frame->rax = kStatusSuccess;
+        frame->rax = any_protect_failed ? kStatusInvalidParameter : kStatusSuccess;
         return;
     }
 

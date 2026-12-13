@@ -5178,7 +5178,51 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
         return false;
     }
 
-    // 2. If called from a secondary thread, give the calling thread its own
+    // 2. Patch the DLL's `_tls_index` variable to `slot_idx`.
+    PatchModuleTlsIndex(proc->as, img.base_va, img.size, desc.index_va, slot_idx);
+
+    // 3. Publish the descriptor onto `proc` so future threads allocate it.
+    //    From here on every failure goes through PeRollbackRuntimeDllTls,
+    //    which clears the slot pointer and unmaps the slot's block for the
+    //    main thread, the caller and every live thread, so no thread keeps
+    //    a dangling TLS slot and a retry never collides with a stranded
+    //    block (the slot is released, not leaked).
+    {
+        sync::SpinLockGuard tls_guard(proc->static_tls_lock);
+        proc->tls_modules[slot_idx] = desc;
+        if (slot_idx == 0)
+        {
+            proc->tls_tmpl_src_va = desc.tmpl_src_va;
+            proc->tls_tmpl_raw = desc.tmpl_raw;
+            proc->tls_tmpl_zerofill = desc.tmpl_zerofill;
+            proc->tls_index_va = desc.index_va;
+            proc->tls_cb_count = desc.cb_count;
+            for (u32 i = 0; i < desc.cb_count && i < Process::kTlsMaxCallbacks; ++i)
+                proc->tls_callbacks[i] = desc.callbacks[i];
+#if defined(_MSC_VER) // same spelling as PeRollbackRuntimeDllTls; hosted tests build this on MSVC
+            if (proc->tls_module_count == 0)
+                std::atomic_ref<u32>(proc->tls_module_count).store(1u, std::memory_order_release);
+            std::atomic_ref<bool>(proc->tls_present).store(true, std::memory_order_release);
+#else
+            if (proc->tls_module_count == 0)
+                __atomic_store_n(&proc->tls_module_count, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&proc->tls_present, true, __ATOMIC_RELEASE);
+#endif
+        }
+        else if (slot_idx >= proc->tls_module_count)
+        {
+#if defined(_MSC_VER)
+            std::atomic_ref<u32>(proc->tls_module_count).store(slot_idx + 1u, std::memory_order_release);
+#else
+            __atomic_store_n(&proc->tls_module_count, slot_idx + 1u, __ATOMIC_RELEASE);
+#endif
+        }
+        img.has_static_tls = true;
+        img.pinned = true;
+        img.tls_slot = static_cast<i16>(slot_idx);
+    }
+
+    // 4. If called from a secondary thread, give the calling thread its own
     //    private TLS block + array slot before returning to ring 3.
     const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
     if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
@@ -5195,6 +5239,7 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
             if (!ReserveAndPopulateTlsBlock(proc->as, cur_blk_va, desc, &cur_token, &cur_blk_end))
             {
                 arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS block map\n");
+                PeRollbackRuntimeDllTls(proc, img);
                 return false;
             }
             if (!EnsureTlsArraySlotMapped(proc->as, cur_teb_va, cur_teb_va + Process::kPerThreadArrOff, slot_idx,
@@ -5202,11 +5247,14 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
             {
                 (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
                 arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS array wire\n");
+                PeRollbackRuntimeDllTls(proc, img);
                 return false;
             }
             if (!AddressSpaceCommitUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end))
             {
                 (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
+                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS commit\n");
+                PeRollbackRuntimeDllTls(proc, img);
                 return false;
             }
         }
@@ -5222,37 +5270,15 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
         }
     }
 
-    // 3. Patch the DLL's `_tls_index` variable to `slot_idx`.
-    PatchModuleTlsIndex(proc->as, img.base_va, img.size, desc.index_va, slot_idx);
-
-    // 4. Publish the descriptor onto `proc` so future threads allocate it.
-    {
-        sync::SpinLockGuard tls_guard(proc->static_tls_lock);
-        proc->tls_modules[slot_idx] = desc;
-        if (slot_idx == 0)
-        {
-            proc->tls_tmpl_src_va = desc.tmpl_src_va;
-            proc->tls_tmpl_raw = desc.tmpl_raw;
-            proc->tls_tmpl_zerofill = desc.tmpl_zerofill;
-            proc->tls_index_va = desc.index_va;
-            proc->tls_cb_count = desc.cb_count;
-            for (u32 i = 0; i < desc.cb_count && i < Process::kTlsMaxCallbacks; ++i)
-                proc->tls_callbacks[i] = desc.callbacks[i];
-            if (proc->tls_module_count == 0)
-                __atomic_store_n(&proc->tls_module_count, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&proc->tls_present, true, __ATOMIC_RELEASE);
-        }
-        else if (slot_idx >= proc->tls_module_count)
-        {
-            __atomic_store_n(&proc->tls_module_count, slot_idx + 1u, __ATOMIC_RELEASE);
-        }
-        img.has_static_tls = true;
-        img.pinned = true;
-        img.tls_slot = static_cast<i16>(slot_idx);
-    }
-
     // 5. Backfill private TLS blocks for any other already-running secondary
     //    threads spawned before this LoadLibrary call.
+    // GAP: a thread still `creating` is skipped here and in
+    // PeRollbackRuntimeDllTls. DoThreadCreate snapshots tls_modules once,
+    // without dll_load_lock, so such a thread can miss a slot published after
+    // its snapshot, or keep the block of a slot rolled back after it — revisit
+    // with a creation/loader lock design (holding dll_load_lock across
+    // SchedCreateUserPrepared would invert the loader's vm_transaction_lock ->
+    // dll_load_lock order).
     bool live_slots[Process::kWin32ThreadCap] = {};
     {
         sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
@@ -5273,14 +5299,23 @@ bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
             teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
         if ((AddressSpaceProbePteRaw(proc->as, blk_s) & kPagePresent) != 0)
             continue;
+        // A live thread without its block would fault on its first access
+        // to the module's TLS, so a failed backfill fails the whole load.
         AddressSpaceReservationToken th_token{};
         u64 th_blk_end = 0;
         if (!ReserveAndPopulateTlsBlock(proc->as, blk_s, desc, &th_token, &th_blk_end))
-            continue;
+        {
+            arch::SerialWrite("[pe-tls] runtime FAIL live-thread TLS block map\n");
+            PeRollbackRuntimeDllTls(proc, img);
+            return false;
+        }
         if (!EnsureTlsArraySlotMapped(proc->as, teb_s, teb_s + Process::kPerThreadArrOff, slot_idx, blk_s) ||
             !AddressSpaceCommitUserReservation(proc->as, th_token, blk_s, th_blk_end))
         {
             (void)AddressSpaceReleaseUserReservation(proc->as, th_token, blk_s, th_blk_end);
+            arch::SerialWrite("[pe-tls] runtime FAIL live-thread TLS array wire\n");
+            PeRollbackRuntimeDllTls(proc, img);
+            return false;
         }
     }
 

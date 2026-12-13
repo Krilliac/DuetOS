@@ -46,6 +46,20 @@ via `NtProtectVirtualMemory`. Both are now closed:
   (`subsystems/win32/section.cpp`) refuses an executable view of a
   section that has (or had) a writable view, and vice-versa. (SEC-004,
   CWE-693.)
+- **NT protect path** — `NtProtectVirtualMemory` (`SYS_VM_PROTECT`) on a
+  `VirtualAlloc` region runs the region tracker's protect core
+  (`Win32VmapProtectTracked`), the same one `VirtualProtect` uses, so it
+  inherits the tracker's exec/JIT policy instead of bypassing it. Outside
+  tracked regions it probes every page before changing any, refuses
+  `PAGE_GUARD` and ranges that straddle a tracked region, and reports the
+  first page's real previous protection.
+- **Image code pages** — `VirtualProtect` outside a tracked region reports
+  an image code page's old protection as `PAGE_EXECUTE_READ`, and refuses
+  every executable new protection. A protect-patch-restore sequence on
+  `.text` therefore fails on the restore (it used to "succeed" by silently
+  dropping X); either way the page ends up non-executable. Re-arming X on
+  an image page would be a JIT-style W→X grant and is deliberately not
+  offered.
 - **mprotect transitions** — `AddressSpaceProtectUserPage`
   (`mm/address_space.cpp`) refuses to add EXECUTE to a currently-writable
   user page (the W→X transition), keeping the invariant at protect time

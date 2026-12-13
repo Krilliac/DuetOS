@@ -526,6 +526,42 @@ bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 le
     return true;
 }
 
+// PeSetupRuntimeDllTls runs against the real ReserveAndPopulateTlsBlock /
+// EnsureTlsArraySlotMapped; only PE parsing is stubbed, to a synthetic TLS
+// descriptor (zero-fill only, so no template read is needed).
+constexpr u64 kDirEntryTls = 9;
+struct PeHeaders
+{
+    bool is_pe32;
+};
+struct PeDataDir
+{
+    u32 rva;
+    u32 size;
+};
+PeStatus ParseHeaders(const u8*, u64, PeHeaders& out)
+{
+    out.is_pe32 = false;
+    return PeStatus::TlsPresent;
+}
+PeDataDir ReadDataDir(const u8*, u64, const PeHeaders&, u64 idx)
+{
+    return idx == kDirEntryTls ? PeDataDir{0x2000u, 0x28u} : PeDataDir{0u, 0u};
+}
+bool ParseMappedTlsDirectory(const u8*, u64, const PeHeaders&, u64 mod_base, u64, duetos::mm::AddressSpace*,
+                             bool* out_present, TlsModuleDesc* out_desc)
+{
+    *out_present = true;
+    *out_desc = TlsModuleDesc{};
+    out_desc->module_base = mod_base;
+    out_desc->tmpl_zerofill = 64u;
+    return true;
+}
+void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
+
+#include "dlc_reserve_and_populate_tls_block.inc"
+#include "dlc_ensure_tls_array_slot_mapped.inc"
+
 #include "dlc_ascii_to_lower.inc"
 #include "dlc_dll_name_eq.inc"
 #include "dlc_trim_dll_suffix.inc"
@@ -545,6 +581,7 @@ bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 le
 } // namespace
 
 #include "dlc_pe_rollback_runtime_dll_tls.inc"
+#include "dlc_pe_setup_runtime_dll_tls.inc"
 #include "dlc_find_by_name_tid.inc"
 #include "dlc_find_by_name.inc"
 #include "dlc_find_by_va.inc"
@@ -859,6 +896,80 @@ void TestStaticTlsRollbackAndPinning()
     EXPECT_TRUE(g_vm.IsMapped(&as, keep.base_va));
 }
 
+// B19: a live secondary thread whose private TLS block cannot be mapped
+// must fail the runtime load and roll everything back, not return success
+// and leave that thread to fault on its first TLS access.
+void TestRuntimeTlsLiveThreadBackfillFailureRollsBack()
+{
+    g_vm.Reset();
+    g_host_teb_va = 0; // LoadLibrary from the main thread
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+    const u64 live_teb = Process::kPerThreadTlsBase + 1u * Process::kPerThreadTlsStride;
+    g_vm.InstallPage(&as, live_teb);
+    proc->win32_threads[1].in_use = true;
+    const u64 live_blk = live_teb + Process::kPerThreadBlkOff; // slot 0
+    mm::AddressSpaceReservationToken blocker{};
+    EXPECT_TRUE(mm::AddressSpaceReserveUserRange(&as, live_blk, live_blk + mm::kPageSize, &blocker));
+
+    const u8 file_byte = 0;
+    DllImage img{};
+    img.file = &file_byte;
+    img.file_len = 1u;
+    img.base_va = 0x10200000ULL;
+    img.size = 0x4000u;
+    img.tls_slot = -1;
+    EXPECT_FALSE(PeSetupRuntimeDllTls(proc.get(), img));
+    EXPECT_FALSE(img.has_static_tls);
+    EXPECT_EQ(img.tls_slot, -1);
+    EXPECT_EQ(proc->tls_module_count, 0u);
+    EXPECT_EQ(proc->tls_modules[0].active, 0u);
+    EXPECT_FALSE(proc->tls_present);
+    EXPECT_FALSE(g_vm.IsMapped(&as, kV0TlsBlockVa));
+    EXPECT_EQ(g_vm.LiveReservationCount(&as), 1u); // only the blocker
+    EXPECT_TRUE(mm::AddressSpaceReleaseUserReservation(&as, blocker, live_blk, live_blk + mm::kPageSize));
+}
+
+// B20: a caller-thread block failure after the main block was committed must
+// release the main block, so a retry reuses the slot instead of colliding
+// with a stranded block.
+void TestRuntimeTlsCallerThreadFailureReleasesMainBlock()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+    const u64 caller_teb = Process::kPerThreadTlsBase + 2u * Process::kPerThreadTlsStride;
+    g_vm.InstallPage(&as, caller_teb);
+    g_host_teb_va = caller_teb;                                    // LoadLibrary from a secondary thread
+    const u64 caller_blk = caller_teb + Process::kPerThreadBlkOff; // slot 0
+    mm::AddressSpaceReservationToken blocker{};
+    EXPECT_TRUE(mm::AddressSpaceReserveUserRange(&as, caller_blk, caller_blk + mm::kPageSize, &blocker));
+
+    const u8 file_byte = 0;
+    DllImage img{};
+    img.file = &file_byte;
+    img.file_len = 1u;
+    img.base_va = 0x10300000ULL;
+    img.size = 0x4000u;
+    img.tls_slot = -1;
+    EXPECT_FALSE(PeSetupRuntimeDllTls(proc.get(), img));
+    EXPECT_FALSE(img.has_static_tls);
+    EXPECT_EQ(proc->tls_module_count, 0u);
+    EXPECT_FALSE(g_vm.IsMapped(&as, kV0TlsBlockVa));
+
+    // Retry once the caller block is free: same slot, no collision.
+    EXPECT_TRUE(mm::AddressSpaceReleaseUserReservation(&as, blocker, caller_blk, caller_blk + mm::kPageSize));
+    EXPECT_TRUE(PeSetupRuntimeDllTls(proc.get(), img));
+    EXPECT_TRUE(img.has_static_tls);
+    EXPECT_EQ(img.tls_slot, 0);
+    EXPECT_EQ(proc->tls_module_count, 1u);
+    EXPECT_EQ(proc->tls_modules[0].module_base, img.base_va);
+    EXPECT_TRUE(g_vm.IsMapped(&as, kV0TlsBlockVa));
+    EXPECT_TRUE(g_vm.IsMapped(&as, caller_blk));
+    EXPECT_EQ(g_vm.ReadU64(&as, caller_teb + Process::kPerThreadArrOff), caller_blk);
+    g_host_teb_va = 0;
+}
+
 void TestPinPreloadAnd120CycleStress()
 {
     g_vm.Reset();
@@ -926,6 +1037,8 @@ int main()
     TestCascadeUnloadAndKeepaliveOrder();
     TestNestedBatchesAndNestedUnload();
     TestStaticTlsRollbackAndPinning();
+    TestRuntimeTlsLiveThreadBackfillFailureRollsBack();
+    TestRuntimeTlsCallerThreadFailureReleasesMainBlock();
     TestPinPreloadAnd120CycleStress();
     return ::duetos_host_test::finish_main("runtime_dll_lifecycle");
 }

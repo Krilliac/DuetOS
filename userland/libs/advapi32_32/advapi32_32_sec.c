@@ -591,9 +591,47 @@ __declspec(dllexport) BOOL __stdcall AccessCheck(const void* sd, HANDLE token, D
  * ETW — in-process provider/session registry + bounded event ring
  * ------------------------------------------------------------------ */
 
+/* App-compat `ignore_etw` (SYS_COMPAT_QUERY = 206, bit 1 of
+ * CompatPolicyBits in kernel/syscall/syscall.h): EventRegister /
+ * EventWrite* succeed as no-ops. Mirrors advapi32.c. The policy never
+ * changes for a process's lifetime, so it is read once; racing first
+ * callers all store the same answer. */
+#define SEC32_COMPAT_BIT_IGNORE_ETW (1u << 1)
+#define SEC32_COMPAT_CACHE_PRIMED (1u << 31)
+/* Nonzero, so callers that treat 0 as "not registered" stay on their
+ * registered path. */
+#define SEC32_ETW_IGNORED_HANDLE 1ull
+
+static unsigned g_sec32_compat_cache = 0;
+
+#ifndef DUETOS_ADVAPI32_32_SEC_HOST_TEST
+static unsigned sec32_compat_query_raw(void)
+{
+    return (unsigned)duet_syscall0(206 /* SYS_COMPAT_QUERY */);
+}
+#endif /* host tests (tests/host/test_w3a_advapi32_32_ignore_etw.c) supply a recorder */
+
+static int sec32_ignore_etw(void)
+{
+    unsigned bits = g_sec32_compat_cache;
+    if ((bits & SEC32_COMPAT_CACHE_PRIMED) == 0)
+    {
+        bits = sec32_compat_query_raw() | SEC32_COMPAT_CACHE_PRIMED;
+        g_sec32_compat_cache = bits;
+    }
+    return (bits & SEC32_COMPAT_BIT_IGNORE_ETW) != 0;
+}
+
 __declspec(dllexport) DWORD __stdcall EventRegister(const void* provider_id, void* callback, void* context,
                                                     unsigned long long* handle)
 {
+    if (sec32_ignore_etw())
+    {
+        if (handle == (unsigned long long*)0)
+            return ERROR_INVALID_PARAMETER;
+        *handle = SEC32_ETW_IGNORED_HANDLE;
+        return ERROR_SUCCESS;
+    }
     DuetEtwState* st = sec32_get_etw();
     if (!st)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -602,6 +640,8 @@ __declspec(dllexport) DWORD __stdcall EventRegister(const void* provider_id, voi
 
 __declspec(dllexport) DWORD __stdcall EventUnregister(unsigned long long handle)
 {
+    if (sec32_ignore_etw())
+        return ERROR_SUCCESS;
     DuetEtwState* st = sec32_get_etw();
     if (!st)
         return ERROR_INVALID_HANDLE;
@@ -612,6 +652,8 @@ __declspec(dllexport) DWORD __stdcall EventWriteTransfer(unsigned long long hand
                                                          const void* activity, const void* related, DWORD count,
                                                          void* data)
 {
+    if (sec32_ignore_etw())
+        return ERROR_SUCCESS;
     DuetEtwState* st = sec32_get_etw();
     if (!st)
         return ERROR_INVALID_HANDLE;
@@ -627,6 +669,8 @@ __declspec(dllexport) DWORD __stdcall EventWrite(unsigned long long handle, cons
 
 __declspec(dllexport) BOOL __stdcall EventEnabled(unsigned long long handle, const void* descriptor)
 {
+    if (sec32_ignore_etw())
+        return 0; /* no session ever consumes a dropped event */
     DuetEtwState* st = sec32_get_etw();
     if (!st)
         return 0;

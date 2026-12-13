@@ -96,7 +96,46 @@ static long long adv_random_bytes(void* buf, unsigned long long len)
                      : "memory");
     return rv;
 }
+
+/* SYS_COMPAT_QUERY (206): the per-process app-compat policy bits the PE
+ * loader baked in from `<exe>.duetcompat` (CompatPolicyBits in
+ * kernel/syscall/syscall.h). */
+static unsigned long long adv_compat_query_raw(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)206) : "memory");
+    return (unsigned long long)rv;
+}
+#elif !defined(DUETOS_ADVAPI32_HOST_COMPAT)
+/* Host tests that do not exercise the compat policy see "no policy". */
+static unsigned long long adv_compat_query_raw(void)
+{
+    return 0;
+}
 #endif /* DUETOS_ADVAPI32_HOST_TEST */
+
+/* App-compat `ignore_etw`: EventRegister / EventWrite* succeed as no-ops so
+ * a binary whose ETW use misbehaves can run. The policy never changes for a
+ * process's lifetime, so it is read once; racing first callers all store the
+ * same answer. Bit values mirror kernel/syscall/syscall.h. */
+#define ADV_COMPAT_BIT_IGNORE_ETW (1ull << 1)
+#define ADV_COMPAT_CACHE_PRIMED (1ull << 63)
+/* Handle EventRegister hands out under ignore_etw; nonzero so callers that
+ * treat 0 as "not registered" still take their registered path. */
+#define ADV_ETW_IGNORED_HANDLE 1ull
+
+static unsigned long long g_adv_compat_cache = 0;
+
+static int adv_ignore_etw(void)
+{
+    unsigned long long bits = g_adv_compat_cache;
+    if ((bits & ADV_COMPAT_CACHE_PRIMED) == 0)
+    {
+        bits = adv_compat_query_raw() | ADV_COMPAT_CACHE_PRIMED;
+        g_adv_compat_cache = bits;
+    }
+    return (bits & ADV_COMPAT_BIT_IGNORE_ETW) != 0;
+}
 
 static void* adv_heap_alloc(size_t bytes)
 {
@@ -2630,6 +2669,13 @@ __declspec(dllexport) DWORD SetEntriesInAclW(DWORD cCountOfExplicitEntries, void
 __declspec(dllexport) DWORD EventRegister(const void* provider_id, void* callback, void* context,
                                           unsigned long long* handle)
 {
+    if (adv_ignore_etw())
+    {
+        if (handle == (unsigned long long*)0)
+            return ERROR_INVALID_PARAMETER;
+        *handle = ADV_ETW_IGNORED_HANDLE;
+        return ERROR_SUCCESS;
+    }
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -2638,6 +2684,8 @@ __declspec(dllexport) DWORD EventRegister(const void* provider_id, void* callbac
 
 __declspec(dllexport) DWORD EventUnregister(unsigned long long handle)
 {
+    if (adv_ignore_etw())
+        return ERROR_SUCCESS;
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return ERROR_INVALID_HANDLE;
@@ -2646,6 +2694,8 @@ __declspec(dllexport) DWORD EventUnregister(unsigned long long handle)
 
 __declspec(dllexport) BOOL EventEnabled(unsigned long long handle, const void* descriptor)
 {
+    if (adv_ignore_etw())
+        return 0; /* no session ever consumes a dropped event */
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return 0;
@@ -2655,6 +2705,8 @@ __declspec(dllexport) BOOL EventEnabled(unsigned long long handle, const void* d
 __declspec(dllexport) DWORD EventWriteTransfer(unsigned long long handle, const void* descriptor, const void* activity,
                                                const void* related, DWORD count, void* data)
 {
+    if (adv_ignore_etw())
+        return ERROR_SUCCESS;
     DuetEtwState* st = adv_get_etw_state();
     if (!st)
         return ERROR_INVALID_HANDLE;
@@ -2981,6 +3033,8 @@ __declspec(dllexport) DWORD EventSetInformation(unsigned long long RegHandle, in
                                                 void* EventInformation, DWORD InformationLength)
 {
     (void)InformationClass;
+    if (adv_ignore_etw())
+        return ERROR_SUCCESS;
     if (InformationLength > 0u && EventInformation == (void*)0)
     {
         return ERROR_INVALID_PARAMETER;

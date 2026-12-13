@@ -299,6 +299,7 @@ case "${PROFILE}" in
             "[interlocked] InterlockedInc/Dec/XAdd/Xchg/CmpXchg OK"
             "[tls] real TLS (Alloc/Set/Get/Free) OK"
             "[heap-resize] HeapSize + HeapReAlloc + realloc OK"
+            "[nt-vm] NtProtectVirtualMemory + NtFreeVirtualMemory OK"
             "[calculator-selftest] PASS"
             "[files] self-test OK"
             "[clock] self-test OK"

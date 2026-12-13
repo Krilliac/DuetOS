@@ -124,7 +124,19 @@ calls have backing.
 - `NtQueryPerformanceCounter`, `NtQuerySystemTime`
 - `NtTerminateProcess`, `NtTerminateThread`, `NtContinue`
 - `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`,
-  `NtProtectVirtualMemory`
+  `NtProtectVirtualMemory` — on a `VirtualAlloc` region the free and
+  protect calls run the same region tracker as kernel32 (MEM_RELEASE
+  with size 0, MEM_DECOMMIT, and OldProtect = the protection last set on
+  the region); the PE32 `ntdll_32` family routes all three through it
+  and writes back the page-rounded range (checked by `pe32_rich`'s
+  `ntdll-vm` probe; x64 by `hello_winapi`'s `[nt-vm]` line in the
+  pe-winapi smoke). Outside tracked regions OldProtect is the first
+  page's live protection. GAPs: an x64 `NtAllocateVirtualMemory`
+  (`SYS_VM_ALLOCATE`) range has no recorded extent, so it cannot be
+  released with size 0; the tracker keeps one protection per region,
+  so after a sub-range protect OldProtect for another page is the last
+  one set anywhere in the region; on a tracked region, protect skips
+  reserved-only pages and succeeds, where Windows fails the call.
 - `NtCreateEvent` / `NtOpenEvent` / `NtSetEvent` /
   `NtResetEvent` / `NtWaitForSingleObject`
 - `NtCreateMutant` / `NtOpenMutant` / `NtReleaseMutant`
@@ -3572,8 +3584,12 @@ above and are deliberately absent from this list.
 
 ### Tooling / instrumentation
 
-- **ETW (Event Tracing for Windows)** — `EventRegister`,
-  `EventWrite`, all of `tdh.h` — STUB.
+- **ETW (Event Tracing for Windows)** — `EventRegister` /
+  `EventWrite*` / `EventEnabled` / `EventSetInformation` run an
+  in-process provider/session registry with a bounded event ring
+  (`advapi32`, `advapi32_32`); the per-process `ignore_etw` app-compat
+  flag (`<exe>.duetcompat`, `SYS_COMPAT_QUERY` bit 1) turns them into
+  success no-ops. `tdh.h` decoding — MISSING (no `tdh.dll`).
 - **PerfMon** — STUB.
 - **WMI** — STUB.
 - **Windows Error Reporting** — STUB.

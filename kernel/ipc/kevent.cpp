@@ -100,12 +100,13 @@ void KEventSet(KEvent* e)
 
 void KEventReset(KEvent* e)
 {
+    // Win32 ResetEvent clears the event whatever its reset mode. An
+    // auto-reset event that was Set with no waiter queued stays signaled
+    // until a wait consumes it; Reset must drop that pending signal, or
+    // the next WaitForSingleObject returns WAIT_OBJECT_0 instead of
+    // WAIT_TIMEOUT.
     sched::MutexLock(&e->inner);
-    if (e->manual_reset)
-    {
-        e->signaled = false;
-    }
-    // No-op on auto-reset — Set/Wait pair handles the clearing.
+    e->signaled = false;
     sched::MutexUnlock(&e->inner);
 }
 
@@ -348,6 +349,13 @@ void KEventSelfTest()
     {
         core::Panic("ipc/kevent", "self-test: auto event set did not signal");
     }
+    // ResetEvent on a signaled auto-reset event drops the pending signal.
+    KEventReset(auto_ev);
+    if (auto_ev->signaled)
+    {
+        core::Panic("ipc/kevent", "self-test: auto event reset did not clear");
+    }
+    KEventSet(auto_ev);
 
     // Timed-wait fast paths. Already-signaled event consumes the
     // signal regardless of the budget. Cleared event with a zero

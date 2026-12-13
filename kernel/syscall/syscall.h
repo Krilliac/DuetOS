@@ -1517,9 +1517,11 @@ enum SyscallNumber : u64
     //                     success).
     //                     rax = NTSTATUS.
     //   SYS_VM_FREE     — rdi = ProcessHandle, rsi = base_addr,
-    //                     rdx = size, r10 = FreeType (MEM_RELEASE
-    //                     ignored; v0 always releases). rax =
-    //                     NTSTATUS.
+    //                     rdx = size, r10 = FreeType (exactly one
+    //                     of MEM_DECOMMIT / MEM_RELEASE; Win32
+    //                     VirtualAlloc regions follow the tracker's
+    //                     full contract, incl. size-0 release).
+    //                     rax = NTSTATUS.
     //   SYS_VM_PROTECT  — rdi = ProcessHandle, rsi = base_addr,
     //                     rdx = size, r10 = new protect flags,
     //                     r8  = user u32* old protect (out).

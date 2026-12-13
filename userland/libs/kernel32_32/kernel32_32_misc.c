@@ -758,13 +758,19 @@ __declspec(dllexport) BOOL __stdcall VirtualProtect(void* lpAddress, DWORD dwSiz
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
         return 0;
     }
-    DWORD old_prot = 0x04u; /* PAGE_READWRITE */
+    /* The kernel handles both VirtualAlloc regions and other committed pages
+     * (the PE image, preloaded DLLs, the stack) and reports each one's real
+     * previous protection, so its verdict is returned as-is, matching the
+     * x64 kernel32. */
+    DWORD old_prot = 0;
     int rv = duet_syscall4(201 /* SYS_VIRTUAL_PROTECT */, (unsigned)(unsigned long)lpAddress, dwSize, flNewProtect,
                            (unsigned)(unsigned long)&old_prot);
+    if (rv == 0)
+    {
+        SetLastError(487 /* ERROR_INVALID_ADDRESS */);
+        return 0;
+    }
     *lpflOldProtect = old_prot;
-    /* Callers like zipalign may call VirtualProtect on PE image pages outside
-     * the vmap ledger; succeed with PAGE_READWRITE reported as old protect. */
-    (void)rv;
     return 1;
 }
 

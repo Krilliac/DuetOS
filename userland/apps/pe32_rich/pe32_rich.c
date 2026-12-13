@@ -275,6 +275,79 @@ static int HeapTimeProbe(void)
     return 0;
 }
 
+typedef long(__stdcall* NtAllocateVirtualMemoryFn)(HANDLE, void**, unsigned, unsigned*, DWORD, DWORD);
+typedef long(__stdcall* NtFreeVirtualMemoryFn)(HANDLE, void**, unsigned*, DWORD);
+typedef long(__stdcall* NtProtectVirtualMemoryFn)(HANDLE, void**, unsigned*, DWORD, DWORD*);
+
+#define NT_CURRENT_PROCESS ((HANDLE)(unsigned long)0xFFFFFFFFu)
+#define MEM_COMMIT 0x1000u
+#define MEM_RESERVE 0x2000u
+#define MEM_DECOMMIT 0x4000u
+#define MEM_RELEASE 0x8000u
+#define PAGE_READONLY 0x02u
+#define PAGE_READWRITE 0x04u
+
+/*
+ * ntdll_32 virtual-memory probe. Until the w3a-h10 fix the PE32
+ * NtAllocateVirtualMemory passed the base address where SYS_VMAP expects
+ * the byte count, NtFreeVirtualMemory reported success whatever happened,
+ * and NtProtectVirtualMemory returned a constant old protection. Each
+ * assertion below fails against one of those.
+ *
+ * Returns 0 on success, or the number of the step that failed.
+ */
+static int NtVmProbe(void)
+{
+    HANDLE ntdll = GetModuleHandleA("ntdll.dll");
+    NtAllocateVirtualMemoryFn nt_alloc;
+    NtFreeVirtualMemoryFn nt_free;
+    NtProtectVirtualMemoryFn nt_protect;
+    void* base = (void*)0;
+    void* p;
+    unsigned size = 5000; /* rounds up to two pages */
+    DWORD old = 0;
+
+    if (ntdll == (HANDLE)0)
+        return 1;
+    nt_alloc = (NtAllocateVirtualMemoryFn)GetProcAddress(ntdll, "NtAllocateVirtualMemory");
+    nt_free = (NtFreeVirtualMemoryFn)GetProcAddress(ntdll, "NtFreeVirtualMemory");
+    nt_protect = (NtProtectVirtualMemoryFn)GetProcAddress(ntdll, "NtProtectVirtualMemory");
+    if (nt_alloc == 0 || nt_free == 0 || nt_protect == 0)
+        return 2;
+
+    if (nt_alloc(NT_CURRENT_PROCESS, &base, 0, &size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) != 0)
+        return 3;
+    if (base == (void*)0 || ((unsigned long)base & 4095u) != 0 || size != 8192)
+        return 4;
+    p = base;
+    ((volatile unsigned char*)p)[0] = 0x5A;
+    ((volatile unsigned char*)p)[8191] = 0xA5;
+
+    /* The old protection is the region's real one, not a constant. */
+    size = 4096;
+    if (nt_protect(NT_CURRENT_PROCESS, &base, &size, PAGE_READONLY, &old) != 0 || old != PAGE_READWRITE)
+        return 5;
+    size = 4096;
+    if (nt_protect(NT_CURRENT_PROCESS, &base, &size, PAGE_READWRITE, &old) != 0 || old != PAGE_READONLY)
+        return 6;
+
+    /* DECOMMIT keeps the reservation; RELEASE with size 0 frees all of it. */
+    size = 4096;
+    if (nt_free(NT_CURRENT_PROCESS, &base, &size, MEM_DECOMMIT) != 0)
+        return 7;
+    base = p;
+    size = 0;
+    if (nt_free(NT_CURRENT_PROCESS, &base, &size, MEM_RELEASE) != 0)
+        return 8;
+    /* A second release of the same base must fail honestly. */
+    base = p;
+    size = 0;
+    if (nt_free(NT_CURRENT_PROCESS, &base, &size, MEM_RELEASE) == 0)
+        return 9;
+
+    return 0;
+}
+
 static void say(const char* s)
 {
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -415,6 +488,21 @@ void __cdecl mainCRTStartup(void)
             ExitProcess(1);
         }
         say("[pe32-rich] kernel32-fileio ok\r\n");
+    }
+
+    /* ntdll NT virtual-memory family through the region tracker. */
+    {
+        const int step = NtVmProbe();
+        if (step != 0)
+        {
+            char msg[] = "[pe32-rich] ntdll-vm FAIL step=NN\r\n";
+            msg[31] = (char)('0' + (step / 10));
+            msg[32] = (char)('0' + (step % 10));
+            say(msg);
+            say("[ring3-pe32-rich] FAIL ntdll-vm\r\n");
+            ExitProcess(1);
+        }
+        say("[pe32-rich] ntdll-vm ok\r\n");
     }
 
     say("[pe32-rich] all 13 DLLs exercised — exit rc=0x42\r\n");
