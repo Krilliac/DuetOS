@@ -176,9 +176,13 @@ bool BootSlotStep(bool confirm_healthy)
     if (vol == nullptr)
     {
         // Dev boot: no volume carries the ESP /boot layout, so the record
-        // lives in RAM only. Expected, so say it once at INFO.
+        // lives in RAM only. Expected, so say it once at INFO. A selected
+        // read-only ESP also lands here; BootSlotNoVolumeHandled already
+        // WARNed for it, so stay quiet.
         static constinit bool s_no_layout_logged = false;
-        if (!s_no_layout_logged)
+        const auto* selected_esp = ::duetos::fs::fat32::Fat32EspVolume();
+        const bool read_only_esp = selected_esp != nullptr && ::duetos::fs::fat32::Fat32VolumeIsReadOnly(selected_esp);
+        if (!s_no_layout_logged && !read_only_esp)
         {
             s_no_layout_logged = true;
             Log(LogLevel::Info, "kheartbeat", "boot-slot: no ESP layout; slot state kept in RAM only");

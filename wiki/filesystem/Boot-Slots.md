@@ -176,7 +176,10 @@ pending with tries left, the generated `grub.cfg`:
   kernel file, bad ELF) with no try granted, GRUB therefore boots the
   legacy entry, never the pending slot uncharged: the pending slot boots
   at most budget times. With no install in flight the static fallback
-  is still the other slot, then legacy;
+  is legacy too: the other slot then holds either the image a rollback
+  rejected or the one a promotion superseded (below `installed_epoch`),
+  the record cannot tell which, and the kernel would treat that boot as
+  an unknown running slot (nothing charged or confirmed);
 - in the pending entry only, before `multiboot2`, decrements the value
   with one `if` per step (GRUB script has no arithmetic; ascending order
   so exactly one fires) and `save_env -f "${duetos_env}"`s it. Both
@@ -200,6 +203,15 @@ reaching-storage boot while an install is pending). This is the safe
 direction (the install ends early, it never boots extra times). With a
 budget of 1 a boot in that window ends the install without the pending
 slot being tried; the update has to be staged again.
+
+**Design limit: an externally damaged grubenv.** If grubenv is deleted or
+corrupted by something other than the persist path while an install is
+pending, GRUB reads no counter and boots the active slot; that boot's
+charge rewrites grubenv from the record's `tries_remaining`, which never
+saw the pre-storage deaths GRUB had counted. The rebuilt counter can
+therefore grant up to budget−1 extra pending boots. grubenv carries no
+MAC (GRUB rewrites it), so this cannot be closed without a loader-side
+integrity check.
 
 GRUB may only lower it
 between persists, and the charge folds that lower count back in with
@@ -303,8 +315,8 @@ the cfg is regenerated on every persist:
 ```
 set timeout=3
 set default=0            # active slot (pending only via the grubenv counter)
-set fallback="1 2"       # no install in flight: the other slot, then legacy
-                         # (install in flight: "2"; see the counter above)
+set fallback="2"         # legacy only; the counter branch puts a granted
+                         # pending slot first: default=<pending>, fallback="<active> 2"
 menuentry "DuetOS (slot a)" {        # entry 0
     ... multiboot2 /boot/duetos-kernel-a.elf slot=a
 }
@@ -337,6 +349,22 @@ byte-for-byte read-back, then `BeginInstall` + `PersistSlotState`
 with the legacy system-partition kernel as the GRUB fallback
 chain's last resort. A failed stage/validate is non-fatal: the
 state stays `Default()` so GRUB never defaults to an empty slot.
+
+**The install grant.** The Production block write guard refuses writes to
+the protective MBR and GPT primary header of every whole disk, and the disk
+health checker reads any change there as a bootkit. `installer::Install` does
+not lower the policy: after the admin check it holds a `BlockInstallGrant`
+(drivers/storage/install_grant.h) bound to the target block handle and its
+slot generation. While held, only the target disk's boot-sector / GPT writes
+pass the guard (every other disk, and discards, stay refused), and the
+checker re-baselines LBA 0 / 1 of the target instead of reporting. The grant
+is RAII: it ends on every return from `Install` or when the device detaches.
+`Fat32Format` sizes each FAT per Microsoft fatgen103 for FAT32 (the
+`TmpVal2 / 2` step, `fat32::ComputeFat32SizeSectors`), so mtools accepts
+the ESP. GAP: the embedded kernel of a `DUETOS_INSTALLER_KERNEL_EMBED` debug
+build (about 80 MiB) does not fit the 64 MiB ESP (`kEspSectors`), so
+`installer-uefi-boot-smoke.sh` still fails at the slot-kernel staging until
+the ESP or the embedded image changes.
 
 **The ESP boot file is GRUB.** `/EFI/BOOT/BOOTX64.EFI` (the firmware's
 removable-media path) is a GRUB x86_64-efi image the kernel build makes

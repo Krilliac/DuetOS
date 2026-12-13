@@ -592,23 +592,20 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
     // writes of a persist) therefore boots the active slot, whose charge
     // re-persists the counter; it can never loop on the pending slot.
     //
-    // The static fallback never names a pending slot (in flight or spent):
-    // if the active entry fails inside GRUB (missing kernel, bad ELF), GRUB
-    // goes to the legacy entry, not to a pending slot it has no try left
-    // for -- that would boot it uncharged on every boot. Only the counter
-    // branch below, which just granted a try, may put the pending slot first.
+    // The static fallback is the legacy entry alone: the other slot never
+    // holds an image the record authorises without a try. While an install
+    // is pending it is that install (in flight or spent), and booting it
+    // after the active entry fails inside GRUB (missing kernel, bad ELF)
+    // would boot it uncharged on every boot. With no install in flight it is
+    // either the image a rollback rejected or the one a promotion superseded
+    // (below installed_epoch); the record cannot tell which, and the kernel
+    // treats a boot of it as an unknown running slot (nothing charged or
+    // confirmed). Only the counter branch below, which just granted a try,
+    // may put the pending slot first.
     const bool loader_counts = (first != state.active);
-    const bool pending_named = state.pending == Slot::kA || state.pending == Slot::kB;
     const u8 loader_budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
-    const Slot base = loader_counts ? state.active : first;
-    pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(base));
-    pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"");
-    if (!pending_named)
-    {
-        pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(Other(base)));
-        pos = AppendStr(buf, buf_cap, pos, " ");
-    }
-    pos = AppendStr(buf, buf_cap, pos, "2\"\n");
+    pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(state.active));
+    pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"2\"\n");
     if (loader_counts)
     {
         // One fixed file for load_env and save_env: the device grub.cfg was
@@ -899,7 +896,7 @@ void SelfTest()
     const u64 cfg_n = GrubCfgGenerate(Default(), cfg, sizeof(cfg));
     if (cfg_n == 0)
         ::duetos::core::Panic("fs/boot_slot", "self-test: GrubCfgGenerate(Default) returned 0");
-    if (!Contains(cfg, cfg_n, "set default=0") || !Contains(cfg, cfg_n, "set fallback=\"1 2\""))
+    if (!Contains(cfg, cfg_n, "set default=0\nset fallback=\"2\"\n"))
         ::duetos::core::Panic("fs/boot_slot", "self-test: cfg default/fallback wrong for Default state");
     if (!Contains(cfg, cfg_n, "/boot/duetos-kernel-a.elf slot=a") ||
         !Contains(cfg, cfg_n, "/boot/duetos-kernel-b.elf slot=b"))

@@ -1008,10 +1008,18 @@ void TestGrubFallbackNeverBootsPendingUncharged()
     SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
     EXPECT_TRUE(GrubBoot() == kBootA);
     EXPECT_TRUE(FileText(bs::kGrubEnvPath) == ExpectedEnv("duetos_tries=2\n"));
-    // No install in flight: the other slot is still a fallback.
-    SeedRecord(bs::Default());
+    // No install in flight: the other slot holds a rolled-back (or a
+    // superseded) image, never a fallback. Active A fails -> legacy.
+    bs::State rolled_back = bs::BeginInstall(bs::Default(), bs::Slot::kB);
+    rolled_back = bs::Rollback(rolled_back);
+    EXPECT_TRUE(rolled_back.active == bs::Slot::kA && rolled_back.pending == bs::Slot::kInvalid);
+    SeedRecord(rolled_back);
     g_broken_kernels = {"/boot/duetos-kernel-a.elf"};
-    EXPECT_TRUE(GrubBoot() == kBootB);
+    EXPECT_TRUE(GrubBoot() == kLegacy);
+    bs::State promoted = bs::MarkHealthy(bs::BeginInstall(bs::Default(), bs::Slot::kB), bs::Slot::kB);
+    SeedRecord(promoted); // active B; A is the superseded image
+    g_broken_kernels = {"/boot/duetos-kernel-b.elf"};
+    EXPECT_TRUE(GrubBoot() == kLegacy);
     g_broken_kernels.clear();
 }
 
@@ -1039,6 +1047,7 @@ void TestUnselectedEspIsNotCharged()
     // Selected but read-only ESP (FindBootSlotVolume refuses it): done, with
     // its own WARN once -- not "no ESP selected", not retried every beat.
     SeedRecord(bs::BeginInstall(bs::Default(), bs::Slot::kB));
+    const std::map<std::string, std::vector<u8>> files_before = g_files;
     g_esp.read_only = true;
     fat::g_selected_esp = &g_esp;
     const int unselected_before = duetos::core::g_unselected_warns;
@@ -1046,6 +1055,7 @@ void TestUnselectedEspIsNotCharged()
     EXPECT_TRUE(duetos::core::BootSlotNoVolumeHandled());
     EXPECT_EQ(duetos::core::g_read_only_warns, 1);
     EXPECT_EQ(duetos::core::g_unselected_warns, unselected_before);
+    EXPECT_TRUE(g_files == files_before); // record, grub.cfg, grubenv untouched
     fat::g_selected_esp = nullptr;
     g_esp.read_only = false;
 }
