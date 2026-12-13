@@ -154,10 +154,17 @@ bool InspectReadFatFile(const char* path, const u8** out_bytes, u64* out_len);
 /// Locate the first executable section of a PE image. Returns
 /// false if `file` is not a PE or no executable section is
 /// found.
+///
+/// Both locators take untrusted bytes: the spawn latch calls them
+/// before the loader has validated the image. Every header offset
+/// and size is range-checked against `len` in wrap-free u64
+/// arithmetic, and a returned section always satisfies
+/// `file_off + size <= len`.
 bool InspectFindPeText(const u8* file, u64 len, InspectSection* out);
 
 /// Locate the first executable PT_LOAD of a 64-bit ELF. Returns
-/// false if `file` is not an ELF64 or has no PT_LOAD with PF_X.
+/// false if `file` is not an ELF64, has e_phentsize below
+/// sizeof(Elf64_Phdr), or has no in-bounds PT_LOAD with PF_X.
 bool InspectFindElfText(const u8* file, u64 len, InspectSection* out);
 
 } // namespace duetos::debug

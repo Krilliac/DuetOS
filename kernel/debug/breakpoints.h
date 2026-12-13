@@ -194,6 +194,15 @@ BreakpointId BpInstallHardware(u64 va, BpKind kind, BpLen len, u64 owner_pid, bo
 /// another process's BPs.
 BpError BpRemove(BreakpointId id, u64 requester_pid);
 
+/// Process-exit cleanup: remove every breakpoint owned by `owner_pid`
+/// (SYS_BP_INSTALL tags each HW BP with the caller's pid), freeing its
+/// debug-register slot. Returns the number removed. `owner_pid == 0`
+/// (kernel-owned) is a no-op: kernel BPs outlive any process. Task
+/// context; takes g_lock. Called from process runtime teardown, so
+/// the four DR slots cannot leak across process lifetimes and a later
+/// process that reuses the pid cannot inherit (or remove) them.
+u32 BpRemoveAllForOwner(u64 owner_pid);
+
 /// Snapshot up to `cap` entries into `out`. Returns the count
 /// actually written. No allocation — caller supplies the buffer.
 usize BpList(BpInfo* out, usize cap);

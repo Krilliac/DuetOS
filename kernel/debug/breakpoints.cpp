@@ -270,7 +270,8 @@ ReinsertSlot* ClaimReinsertSlot(u64 addr, bool debugger_step)
 // original byte back, free the table row. A reinsert still pending for
 // the address stays pending (its TF is already in a trap frame); the #DB
 // sees the entry is gone and skips the 0xCC write. Caller holds g_lock
-// (except the recursion exit in BpHandleBreakpoint; see there).
+// (the recursion exit in BpHandleBreakpoint may run on the CPU that already
+// holds it, inside the outer handler's critical section; see there).
 void DropSwEntry(BpEntry& e)
 {
     if (e.stopped_task_id != 0)
@@ -387,6 +388,21 @@ void ClearDrSlot(u8 slot)
     dr7 &= ~dr::Dr7SlotMask(slot);
     dr7 &= ~dr::Dr7SlotEnableBit(slot);
     dr::WriteDr7(dr7);
+}
+
+// Take a hardware BP out of service: wake any task parked on it, disarm
+// its debug-register slot, free the table row. Caller holds g_lock.
+void DropHwEntry(BpEntry& e)
+{
+    if (e.stopped_task_id != 0)
+    {
+        sched::WaitQueueWakeAll(&e.wq);
+        e.stopped_task_id = 0;
+        e.stopped_frame = nullptr;
+        e.stopped_as = nullptr;
+    }
+    ClearDrSlot(e.hw_slot);
+    e.id = 0;
 }
 
 u64 KindToRw(BpKind k)
@@ -919,17 +935,9 @@ BpError BpRemove(BreakpointId id, u64 requester_pid)
             {
                 if (requester_pid != 0 && hw->owner_pid != requester_pid)
                     return BpError::NotInstalled;
-                if (hw->stopped_task_id != 0)
-                {
-                    sched::WaitQueueWakeAll(&hw->wq);
-                    hw->stopped_task_id = 0;
-                    hw->stopped_frame = nullptr;
-                    hw->stopped_as = nullptr;
-                }
-                ClearDrSlot(hw->hw_slot);
                 removed_kind = RemovedKind::Hardware;
                 removed_id = hw->id;
-                hw->id = 0;
+                DropHwEntry(*hw);
             }
         }
     }
@@ -944,6 +952,31 @@ BpError BpRemove(BreakpointId id, u64 requester_pid)
         return BpError::None;
     }
     return BpError::NotInstalled;
+}
+
+u32 BpRemoveAllForOwner(u64 owner_pid)
+{
+    // Kernel-owned BPs (shell, self-test, GDB stub) are never tied to a
+    // process lifetime.
+    if (owner_pid == 0)
+        return 0;
+    u32 removed = 0;
+    {
+        sync::SpinLockGuard g(g_lock);
+        // Only HW entries carry a non-zero owner: SYS_BP_INSTALL arms HW
+        // watches, and software BPs are kernel-scope (owner_pid = 0).
+        for (auto& hw : g_hw_table)
+        {
+            if (hw.id != 0 && hw.owner_pid == owner_pid)
+            {
+                DropHwEntry(hw);
+                ++removed;
+            }
+        }
+    }
+    if (removed != 0)
+        KLOG_DEBUG_V("debug/bp", "HW BPs released at owner exit, count=", removed);
+    return removed;
 }
 
 // ------------------ Phase 3: resume + step + inspect --------
@@ -1229,10 +1262,13 @@ bool BpHandleBreakpoint(arch::TrapFrame* frame)
     {
         bool removed = false;
         {
-            // Deadlock (this CPU holds g_lock in the outer handler) or
-            // Timeout: go on unlocked. The outer handler is on this CPU
-            // and is working on a different entry.
-            sync::SpinLockTryGuard g(g_lock, sync::kSpinTryDefaultSpins);
+            // This CPU already holding g_lock (the outer handler is inside
+            // its critical section, working on a different entry): go on
+            // without re-taking it; no other CPU can be in the table. Any
+            // other holder is a peer CPU in a short IRQ-off section: wait
+            // for it, so DropSwEntry's PokeByte and the row free never race
+            // that holder's table walk or patch.
+            sync::SpinLockRecursiveGuard g(g_lock);
             BpEntry* e = FindSwByAddr(bp_addr);
             if (e != nullptr)
             {
@@ -1369,23 +1405,25 @@ bool BpHandleDebug(arch::TrapFrame* frame)
             if (!deliver_to_debugger)
                 claimed = true;
         }
-    }
 
-    // Stepping-session path. BpStep set g_stepping.{task_id,bp_id}
-    // and woke a task whose BP had suspend_on_hit. The task ran one
-    // instruction (the CPU single-stepped via TF) and now we're in
-    // #DB with BS=1 — re-suspend it on the same BP. Must run AFTER
-    // the reinsert block so a SW-BP step first re-patches 0xCC,
-    // then re-parks. The `task_id != 0` check runs first only to
-    // skip the lookup in the common case (CurrentTaskId() itself is
-    // safe pre-scheduler: it returns ~0 before per-CPU install).
-    if ((dr6 & dr::kDr6Bs) != 0 && g_stepping.task_id != 0 && g_stepping.task_id == sched::CurrentTaskId())
-    {
-        suspend_id = g_stepping.bp_id;
-        g_stepping.task_id = 0;
-        g_stepping.bp_id = 0;
-        frame->rflags &= ~0x100ULL; // cancel TF before re-parking
-        claimed = true;
+        // Stepping-session path. BpStep set g_stepping.{task_id,bp_id}
+        // and woke a task whose BP had suspend_on_hit. The task ran one
+        // instruction (the CPU single-stepped via TF) and now we're in
+        // #DB with BS=1 — re-suspend it on the same BP. Must run AFTER
+        // the reinsert block so a SW-BP step first re-patches 0xCC,
+        // then re-parks. Read and consumed under g_lock: BpStep writes
+        // the pair under it from another CPU, and an unlocked
+        // read-then-clear could pair one session's task with another's
+        // bp_id or wipe a session armed in between. CurrentTaskId() is
+        // safe pre-scheduler (it returns ~0 before per-CPU install).
+        if (g_stepping.task_id != 0 && g_stepping.task_id == sched::CurrentTaskId())
+        {
+            suspend_id = g_stepping.bp_id;
+            g_stepping.task_id = 0;
+            g_stepping.bp_id = 0;
+            frame->rflags &= ~0x100ULL; // cancel TF before re-parking
+            claimed = true;
+        }
     }
 
     // Hardware-breakpoint hits. B0..B3 map to DR0..DR3; sticky

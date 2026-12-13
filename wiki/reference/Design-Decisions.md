@@ -16712,3 +16712,6 @@ Bluetooth adapters (btusb registers its own) and reported audio as
 claimed without an attach. New class drivers hook into xHCI enumeration
 (or an on-demand probe). Do not reintroduce a parallel registry in
 `usb.cpp`.
+
+### Inspector locators validate untrusted images instead of moving the spawn latch (2026-12-13, lane w3s-a9)
+`inspect arm` fires `InspectOnSpawn` before `ElfLoad` / `PeLoad` validates the image. The alternative was to move the latch after loader validation in spawn.cpp. That was rejected: the latch exists to scan "before it goes live", including images the loader would refuse. Instead, `InspectFindPeText` / `InspectFindElfText` treat their input as untrusted. Every header offset and size is checked with the subtraction-form `RangeInFile(off, n, len)` in u64, and e_phentsize must be >= sizeof(Elf64_Phdr). A future locator or header walker in kernel/debug must follow the same rule and never form `off + n` from file-controlled values.

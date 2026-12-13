@@ -223,7 +223,11 @@ its self-test belongs in the appropriate block.
   re-patch. A breakpoint is removed with a WARN when it fires inside the
   breakpoint handler path itself (recursion, per-CPU depth) or when
   every reinsert slot is busy; either way the trap resumes on the
-  original instruction.
+  original instruction. That recursion exit, and the `bp step` session
+  the single-step #DB consumes, run under `g_lock` (the recursion exit
+  re-uses the hold when its own CPU's outer handler owns it). Process
+  runtime teardown calls `debug::BpRemoveAllForOwner(pid)`, so hardware
+  watches a process armed through `SYS_BP_INSTALL` never outlive it.
 - **GDB server** runs from process context. It enters a busy-wait stop
   loop when the attached debugger halts the kernel (for example on a
   `b duetos::debug::ProbeFire` breakpoint) so the rest of the CPU is

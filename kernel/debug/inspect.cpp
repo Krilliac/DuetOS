@@ -34,7 +34,7 @@ namespace
 
 u16 Rd16(const u8* p)
 {
-    return static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8);
+    return static_cast<u16>(p[0] | (p[1] << 8));
 }
 u32 Rd32(const u8* p)
 {
@@ -44,6 +44,14 @@ u32 Rd32(const u8* p)
 u64 Rd64(const u8* p)
 {
     return static_cast<u64>(Rd32(p)) | (static_cast<u64>(Rd32(p + 4)) << 32);
+}
+
+// Subtraction-form range check: true iff [off, off + n) lies inside a
+// buffer of `len` bytes. Never forms `off + n`, so a header-controlled
+// offset or size near 2^64 cannot wrap the comparison.
+bool RangeInFile(u64 off, u64 n, u64 len)
+{
+    return off <= len && n <= len - off;
 }
 
 const char* StripFatPrefix(const char* p)
@@ -117,44 +125,50 @@ bool InspectReadFatFile(const char* path, const u8** out_bytes, u64* out_len)
 
 bool InspectFindPeText(const u8* file, u64 len, InspectSection* out)
 {
-    if (len < 0x40)
+    if (file == nullptr || out == nullptr || len < 0x40)
         return false;
     if (file[0] != 'M' || file[1] != 'Z')
         return false;
-    const u32 pe_off = Rd32(file + 0x3C);
-    if (pe_off + 4 >= len)
+    // Every offset below is u64 and every bound is subtraction-form
+    // (RangeInFile): e_lfanew is a raw u32 from the file, and the spawn
+    // latch runs this before the loader has validated anything.
+    const u64 pe_off = Rd32(file + 0x3C);
+    // "PE\0\0" signature (4 bytes) + IMAGE_FILE_HEADER (20 bytes).
+    if (!RangeInFile(pe_off, 24, len))
         return false;
     if (file[pe_off] != 'P' || file[pe_off + 1] != 'E' || file[pe_off + 2] != 0 || file[pe_off + 3] != 0)
         return false;
-    const u8* coff = file + pe_off + 4;
-    if (pe_off + 24 >= len)
+    const u64 coff_off = pe_off + 4;
+    const u16 num_sections = Rd16(file + coff_off + 2);
+    const u16 opt_size = Rd16(file + coff_off + 16);
+    const u64 opt_off = coff_off + 20;
+    if (!RangeInFile(opt_off, opt_size, len))
         return false;
-    const u16 num_sections = Rd16(coff + 2);
-    const u16 opt_size = Rd16(coff + 16);
-    const u8* opt = coff + 20;
-    if ((opt + opt_size) >= (file + len))
-        return false;
+    const u8* opt = file + opt_off;
     u64 image_base = 0;
-    if (opt_size >= 24)
+    if (opt_size >= 32)
     {
         // PE32+ (magic 0x20B) stores ImageBase at offset 24 as
-        // u64; PE32 (magic 0x10B) at offset 28 as u32.
+        // u64; PE32 (magic 0x10B) at offset 28 as u32. Both end
+        // at offset 32, inside the bounded optional header.
         const u16 magic = Rd16(opt);
-        if (magic == 0x20B && opt_size >= 32)
+        if (magic == 0x20B)
         {
             image_base = Rd64(opt + 24);
         }
-        else if (magic == 0x10B && opt_size >= 32)
+        else if (magic == 0x10B)
         {
             image_base = Rd32(opt + 28);
         }
     }
-    const u8* sections = opt + opt_size;
+    const u64 sections_off = opt_off + opt_size;
     for (u16 i = 0; i < num_sections; ++i)
     {
-        const u8* s = sections + i * 40;
-        if (s + 40 > file + len)
+        // IMAGE_SECTION_HEADER is 40 bytes.
+        const u64 s_off = sections_off + static_cast<u64>(i) * 40;
+        if (!RangeInFile(s_off, 40, len))
             break;
+        const u8* s = file + s_off;
         const u32 virt_size = Rd32(s + 8);
         const u32 virt_addr = Rd32(s + 12);
         const u32 raw_size = Rd32(s + 16);
@@ -164,7 +178,7 @@ bool InspectFindPeText(const u8* file, u64 len, InspectSection* out)
         if ((chars & 0x20000000u) == 0)
             continue;
         const u64 size_on_disk = (raw_size < virt_size) ? raw_size : virt_size;
-        if (raw_ptr + size_on_disk > len)
+        if (!RangeInFile(raw_ptr, size_on_disk, len))
             continue;
         out->file_off = raw_ptr;
         out->size = size_on_disk;
@@ -176,7 +190,10 @@ bool InspectFindPeText(const u8* file, u64 len, InspectSection* out)
 
 bool InspectFindElfText(const u8* file, u64 len, InspectSection* out)
 {
-    if (len < 64)
+    // sizeof(Elf64_Phdr). A smaller e_phentsize would make the
+    // p_filesz read (bytes 32..39) run past each table entry.
+    constexpr u64 kElf64PhdrSize = 56;
+    if (file == nullptr || out == nullptr || len < 64)
         return false;
     if (file[0] != 0x7F || file[1] != 'E' || file[2] != 'L' || file[3] != 'F')
         return false;
@@ -185,7 +202,11 @@ bool InspectFindElfText(const u8* file, u64 len, InspectSection* out)
     const u64 e_phoff = Rd64(file + 32);
     const u16 e_phentsize = Rd16(file + 54);
     const u16 e_phnum = Rd16(file + 56);
-    if (e_phoff + static_cast<u64>(e_phentsize) * e_phnum > len)
+    if (e_phentsize < kElf64PhdrSize)
+        return false;
+    // u16 * u16 fits in u64 without wrap; e_phoff is attacker-sized,
+    // so the table bound is subtraction-form.
+    if (!RangeInFile(e_phoff, static_cast<u64>(e_phentsize) * e_phnum, len))
         return false;
     for (u16 i = 0; i < e_phnum; ++i)
     {
@@ -199,7 +220,7 @@ bool InspectFindElfText(const u8* file, u64 len, InspectSection* out)
         const u64 p_offset = Rd64(ph + 8);
         const u64 p_vaddr = Rd64(ph + 16);
         const u64 p_filesz = Rd64(ph + 32);
-        if (p_offset + p_filesz > len)
+        if (!RangeInFile(p_offset, p_filesz, len))
             continue;
         out->file_off = p_offset;
         out->size = p_filesz;

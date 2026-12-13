@@ -48,6 +48,10 @@ duetos::u64 g_fake_dr6 = 0;
 duetos::u64 g_fake_task = 1;
 duetos::u32 g_fake_cpu = 0;
 duetos::u8 g_text[32] = {};
+// w3s-a9: CurrentTaskId calls made while g_lock is not held. Points at
+// debug::g_lock.held once Reset() runs (the lock is declared further down).
+const int* g_lock_held_watch = nullptr;
+int g_task_id_unlocked = 0;
 } // namespace
 
 #define KLOG_WARN(subsys, msg) ((void)0)
@@ -141,6 +145,8 @@ struct WaitQueue
 void WaitQueueWakeAll(WaitQueue*) {}
 u64 CurrentTaskId()
 {
+    if (g_lock_held_watch != nullptr && *g_lock_held_watch == 0)
+        ++g_task_id_unlocked;
     return g_fake_task;
 }
 } // namespace duetos::sched
@@ -302,6 +308,10 @@ void MaybeSuspend(u32, arch::TrapFrame*)
 
 #include "w3eg3_bp_handle_breakpoint.inc"
 #include "w3eg3_bp_handle_debug.inc"
+namespace
+{
+#include "w3sa9_g3_drop_hw_entry.inc"
+} // namespace
 #include "w3eg3_bp_remove.inc"
 #include "w3eg3_bp_install_software.inc"
 #include "w3eg3_bp_note_debugger_resume.inc"
@@ -446,6 +456,8 @@ void Reset()
     g_self_deadlocks = 0;
     g_maybe_suspend_calls = 0;
     g_trylock_fails = false;
+    g_lock_held_watch = &g_lock.held;
+    g_task_id_unlocked = 0;
     g_fake_task = 1;
     g_fake_cpu = 0;
     g_fake_dr6 = dr::kDr6InitValue;
@@ -702,11 +714,14 @@ void TestRehitWithStaleTf()
 
 // A SW BP firing inside the BP handler path on this CPU: the BP is taken out
 // of service and the trap resumes on the original instruction.
-void TestRecursionRemovesBreakpoint(bool lock_fails)
+// `peer_holds_lock`: a bounded try-lock would time out (another CPU holds
+// g_lock). w3s-a9 (A-S16 remainder): the restore must still happen under
+// the lock, never as an unlocked PokeByte racing the holder.
+void TestRecursionRemovesBreakpoint(bool peer_holds_lock)
 {
     Reset();
     debug::g_handler_depth[0] = 1;
-    g_trylock_fails = lock_fails;
+    g_trylock_fails = peer_holds_lock;
     arch::TrapFrame f = Hit(AddrA());
     EXPECT_EQ(f.rip, AddrA());
     EXPECT_EQ(g_text[4], kOrigA);
@@ -714,8 +729,25 @@ void TestRecursionRemovesBreakpoint(bool lock_fails)
     EXPECT_TRUE((f.rflags & kTf) == 0);
     EXPECT_EQ(debug::PendingSlots(), 0u);
     EXPECT_EQ(diag::gdb::g_stops.size(), 0u);
-    EXPECT_EQ(g_poke_unlocked, lock_fails ? 1 : 0);
+    EXPECT_EQ(g_poke_unlocked, 0);
     EXPECT_EQ(debug::g_lock.held, 0);
+}
+
+// The recursion exit on the CPU whose outer handler already holds g_lock:
+// it works inside that critical section without self-deadlocking.
+void TestRecursionWhileThisCpuHoldsLock()
+{
+    Reset();
+    debug::g_handler_depth[0] = 1;
+    debug::g_lock.held = 1;
+    arch::TrapFrame f = Hit(AddrA());
+    EXPECT_EQ(f.rip, AddrA());
+    EXPECT_EQ(g_text[4], kOrigA);
+    EXPECT_TRUE(debug::FindSwByAddr(AddrA()) == nullptr);
+    EXPECT_EQ(g_self_deadlocks, 0);
+    EXPECT_EQ(g_poke_unlocked, 0);
+    EXPECT_EQ(debug::g_lock.held, 1);
+    debug::g_lock.held = 0;
 }
 
 // Another CPU inside a handler is not recursion on this CPU.
@@ -764,12 +796,16 @@ void TestShellStepThroughReinsert()
     arch::TrapFrame f = Hit(AddrA());
     debug::g_stepping = {1, kIdA};
     g_maybe_suspend_calls = 0;
+    g_task_id_unlocked = 0;
     EXPECT_TRUE(DeliverDebugTrap(&f));
     EXPECT_EQ(g_text[4], u8{0xCC});
     EXPECT_TRUE((f.rflags & kTf) == 0);
     EXPECT_EQ(g_maybe_suspend_calls, 1);
     EXPECT_EQ(debug::g_stepping.task_id, 0u);
     EXPECT_EQ(g_poke_unlocked, 0);
+    // w3s-a9 (A-S16): the stepping session is matched and consumed under
+    // g_lock (BpStep writes it under the lock from another CPU).
+    EXPECT_EQ(g_task_id_unlocked, 0);
 }
 
 // A debugger step whose #DB also matches a hardware BP with a callback: the
@@ -888,8 +924,9 @@ int main()
     TestSameTaskNesting();
     TestTwoContextsSameAddress();
     TestRehitWithStaleTf();
-    TestRecursionRemovesBreakpoint(/*lock_fails=*/false);
-    TestRecursionRemovesBreakpoint(/*lock_fails=*/true);
+    TestRecursionRemovesBreakpoint(/*peer_holds_lock=*/false);
+    TestRecursionRemovesBreakpoint(/*peer_holds_lock=*/true);
+    TestRecursionWhileThisCpuHoldsLock();
     TestDepthIsPerCpu();
     TestSlotExhaustionRemovesBreakpoint();
     TestShellStepThroughReinsert();

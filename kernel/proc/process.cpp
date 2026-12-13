@@ -13,6 +13,7 @@
 #include "diag/leak_detector.h"
 #include "diag/log_names.h"
 #include "diag/runtime_checker.h"
+#include "debug/breakpoints.h"
 #include "debug/probes.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
@@ -2503,6 +2504,12 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
 
     // Release any audio mixer producer cursors claimed by this PID.
     ::duetos::subsystems::audio::ReleaseProducersForOwner(p->pid);
+
+    // Free every hardware breakpoint this PID armed through SYS_BP_INSTALL.
+    // There are only four debug-register slots; without this a debug-cap
+    // process that exits with watches installed strands them for the rest
+    // of the boot, and a later process reusing the PID could remove them.
+    (void)::duetos::debug::BpRemoveAllForOwner(p->pid);
 
     // Atomically detach every Section handle and view row before touching the
     // global pool or this address space. The Published -> Exiting transition

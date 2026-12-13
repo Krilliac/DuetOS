@@ -36,7 +36,10 @@ panic dumps interactively.
 - `inspect opcodes <path>` — first-byte opcode histogram +
   instruction-class counters over a file's executable sections.
 - `inspect arm` — latch the next spawn so we scan whatever gets
-  loaded next.
+  loaded next. The latch fires before the loader validates the image,
+  so the PE / ELF section locators treat the bytes as untrusted: every
+  header offset and size is checked in wrap-free u64 arithmetic
+  (`tests/host/test_inspect_bounds_w3s_a9.cpp`).
 
 The kernel shell also exposes ~15 `inspect *` subcommands that read
 cheap counter accessors across every subsystem (sched / mm / fs /
