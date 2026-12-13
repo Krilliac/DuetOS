@@ -151,11 +151,18 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertIn("__atomic_exchange_n(&g_line_from_serial, false", sw)
         # A session closed externally falls back to session 0: its marks are
         # reloaded with its ring, the closed session's dropped.
+        # One observation: the resolve's own open-check reports the fallback
+        # (a second check could miss a close from another task).
         active = body(SHELL, "duetos::drivers::video::ConsoleSessionId ShellActiveSession()")
-        closed = active.index("!duetos::drivers::video::ConsoleMuxIsSessionOpen(g_shell_session)")
-        resolve = active.index("ShellMuxResolveActive(LiveSessionView())")
-        self.assertLess(closed, resolve)
-        self.assertLess(resolve, active.index("HistoryOriginFallback()"))
+        self.assertNotIn("ConsoleMuxIsSessionOpen", active)
+        resolve = active.index("ShellMuxResolveActive(LiveSessionView(), &fell_back)")
+        self.assertLess(resolve, active.index("LoadFallbackOrigin();"))
+        self.assertIn("ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back)", sw)
+        self.assertIn("prev_sid = duetos::drivers::video::kConsoleSessionDefault;", sw)
+        # The fallback only raises the live mark (a concurrent COM1 mark stays).
+        load = body(SHELL, "void LoadFallbackOrigin()")
+        self.assertIn("__atomic_store_n(&g_line_from_serial, true", load)
+        self.assertNotIn("false", load)
         fallback = body(SHELL_STATE, "bool HistoryOriginFallback()")
         self.assertIn("g_history_serial = g_session_history_serial[0];", fallback)
 
