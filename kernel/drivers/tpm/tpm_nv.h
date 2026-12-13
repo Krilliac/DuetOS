@@ -103,8 +103,9 @@ inline constexpr u16 kCounterDataSize = 8;
 // The registry assigns nothing inside that range (Table 4: "<N/A>"), so
 // any value there may collide with other owner software; a collision is
 // detected by the attribute + Name check and refused, never adopted.
-/// Auth-store rollback epoch (consumed by the sealing slice that wires
-/// the durable store; nothing increments it yet).
+/// Auth-store rollback epoch: defined at key provisioning and incremented
+/// once per sealed auth-store save (security/seal_store.cpp); its existence
+/// is the TPM anchor of security/seal_key.cpp.
 inline constexpr u32 kNvIndexRollbackCounter = 0x018D0E00u;
 /// Boot self-test counter. Kept separate so the self-test's per-boot
 /// increment can never desynchronise the rollback epoch.

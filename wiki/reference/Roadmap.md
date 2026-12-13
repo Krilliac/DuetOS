@@ -999,16 +999,21 @@ rather than inherit the launch path's extension guess. See
   legacy PBKDF2 rows, hardened with strict parallelism/time/overflow bounds
   and lazy migration on `AuthVerify`). Verified via `tests/host/test_auth_argon2_v2.cpp`.
   See [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
-- **v1 — Persistence (RBAC landed Wave 10/11; Auth residual).**
-  `RbacInit` now persists and reloads `/system/secrets/rbac.duet` via
-  Argon2id + ChaCha20-Poly1305 sealed envelopes (`RbacSavePersisted` /
-  `RbacLoadPersisted`, SMP-guarded by `g_rbac_lock` in Wave 11).
-  Remaining: wire `AuthInit` account-table persistence to
-  `/system/secrets/` and TPM wrap-key sealing.
+- **v1 — Persistence (Auth landed in sealing slice 4; RBAC residual).**
+  The account table is durable on an installed system: `AUTH.DUE` on the
+  install-recorded system FAT32 volume, sealed (ChaCha20-Poly1305) under a
+  key derived from the per-install root key in `SEALKEY.DAT` (TPM PolicyPCR
+  seal, or an Argon2id boot passphrase on TPM-less machines), with a TPM NV
+  rollback counter. See [Sealing](../security/Sealing.md). Not
+  `/system/secrets/`: that RamVol path is only the RAM-only store of a
+  machine without an installed system volume. Remaining: `RbacInit` still
+  persists `/system/secrets/rbac.duet` (RamVol) under the in-kernel constant
+  `kRbacDefaultBootSealKey`. Move it under the install root key next to
+  `AUTH.DUE` in a later sealing slice.
 - **v1 — First-boot installer flow.** Replace the per-boot random
   admin one-time password (deep-pass A-S3; printed to COM1 only, never
   to the console) with a userland
-  install wizard launched by init when `/system/secrets/` is empty.
+  install wizard launched by init when the system volume has no sealed store yet (no `AUTH.DUE`).
   Blocks on the persistence work above.
 - **v1 — Secure Attention Key.** Reserve Ctrl+Alt+Del at the
   PS/2 driver level → kernel-drawn full-screen broker prompt, so

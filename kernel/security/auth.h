@@ -446,6 +446,65 @@ enum class AuthReplaceResult : u8
 /// persist mutex, in the same locked step that commits to the write.
 AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* password);
 
+// ---------------------------------------------------------------------
+// Durable sealed store (sealing slice 4; security/seal_key.h, bound by
+// security/seal_boot.cpp to AUTH.DUE on the install-recorded system volume).
+// Once attached it is the ONLY place the account table is saved to or
+// loaded from: the public-key RamVol store above is never used again that
+// boot, in either direction.
+// ---------------------------------------------------------------------
+
+/// What the sealed store's load found.
+enum class AuthSealedLoad : u8
+{
+    NoStore,      // nothing committed yet: migrate the live table into it
+    Ok,           // authenticated plaintext payload returned
+    Unreadable,   // a store exists and does not authenticate
+    RolledBack,   // a store exists but its epoch is not the TPM counter's
+    CounterError, // the store is counter-bound and the counter failed
+    IoError,      // the volume failed
+};
+
+/// The sealed store as auth sees it: plaintext in, plaintext out. The
+/// callbacks run under auth's persist mutex, never under g_auth_lock.
+struct AuthSealedStore
+{
+    AuthSealedLoad (*load)(void* ctx, u8* plain, u32 cap, u32* out_len);
+    bool (*save)(void* ctx, const u8* plain, u32 len);
+    void* ctx;
+};
+
+enum class AuthSealedAttach : u8
+{
+    Restored,        // the sealed store was adopted
+    Migrated,        // no store yet: the live table was written into it
+    Blocked,         // a store exists but cannot be used: RAM-only, kept
+    MigrationFailed, // the first write failed: RAM-only
+};
+
+/// Attach the sealed store (boot, once a key is unlocked). Restored: the
+/// table is replaced (the session, if any, ends) and a still-unchanged
+/// one-time admin password is re-issued, as AuthInit does for a restored
+/// store. Migrated: when the live table came from the public-key store,
+/// every admin with a password is flagged must-change first (that store
+/// was forgeable). Blocked / MigrationFailed: persistence is blocked
+/// (AuthPersistenceBlocked), the store is never written except through
+/// AuthReplaceUnreadableStore. Task context.
+AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store);
+
+/// A sealed store exists but its key could not be unlocked this boot
+/// (unseal refused, wrong passphrase, tampered or foreign key file):
+/// RAM-only, every save refused, nothing written anywhere - never the
+/// unsealed fallback. Task context.
+void AuthSealedStoreUnavailable();
+
+#if defined(DUETOS_HOST_TEST)
+/// Host tests only: forget the sealed attach (a simulated power cycle).
+/// Deliberately absent from kernel builds - a running kernel never
+/// detaches the sealed store (that would reopen the public-key fallback).
+void AuthSealedResetForTest();
+#endif
+
 /// Clear the built-in persisted sealed store (test helper for simulating a
 /// clean first boot).
 void AuthClearPersistedForTest();

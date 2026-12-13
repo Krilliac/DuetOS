@@ -458,6 +458,7 @@
 #include "security/canary.h"
 #include "security/event_ring.h"
 #include "security/guard.h"
+#include "security/seal_boot.h"
 #include "security/ir_runbook.h"
 #include "security/password_hash.h"
 #include "security/pentest_gui.h"
@@ -3055,6 +3056,14 @@ void BootBringupDevices(bool force_net_smoke)
     // pass that brings in the on-disk exceptions.
     SerialWrite("[boot] Loading guard disk exceptions.\n");
     duetos::security::GuardLoadDiskExceptions();
+
+    // Sealing slice 4: unlock (or provision) the install root key on the
+    // selected system volume and attach the durable auth store (AUTH.DUE).
+    // After the probe-all pass that selected the volume; before the serial
+    // pump and kbd-reader start, so a boot passphrase prompt owns COM1 and
+    // the PS/2 ring. Failure is RAM-only, never a refused boot.
+    SerialWrite("[boot] Attaching the sealed auth store.\n");
+    duetos::security::SealBootAttach();
 
     SerialWrite("[boot] Cross-mount VfsResolve self-test.\n");
     DUETOS_BOOT_SELFTEST(duetos::fs::VfsResolveCrossMountSelfTest());

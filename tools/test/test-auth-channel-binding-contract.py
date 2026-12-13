@@ -184,7 +184,13 @@ class AuthChannelBindingContract(unittest.TestCase):
         self.assertTrue(first_member.startswith("duetos::sched::AbandonableOwnershipNode abandon;"), first_member)
 
     def test_replace_authority_and_snapshot_under_one_lock(self) -> None:
-        fn = body(AUTH, "bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority)\n{")
+        # SavePersistedImpl takes the persist mutex and runs the body in
+        # SavePersistedHeld (the sealed-store migration calls the body with
+        # the mutex already held).
+        impl = body(AUTH, "bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority)\n{")
+        self.assertLess(impl.index("AuthPersistMutexGuard persist_guard;"),
+                        impl.index("return SavePersistedHeld(replace_unreadable, authority);"))
+        fn = body(AUTH, "bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authority)\n{")
         lock = fn.index("duetos::sync::SpinLockGuard guard(g_auth_lock);")
         check = fn.index("AuthReplaceResult::SessionChanged", lock)
         encode = fn.index("EncodeSnapshotPlainLocked(plain, &payload_bytes)", check)

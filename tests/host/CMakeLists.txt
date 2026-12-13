@@ -6125,3 +6125,88 @@ target_compile_definitions(test_install_grant_w2u PRIVATE DUETOS_HOST_TEST=1 DUE
 target_sources(test_install_grant_w2u PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp")
 add_host_test(fat32_fat_size_w2u)
 target_compile_definitions(test_fat32_fat_size_w2u PRIVATE DUETOS_HOST_TEST=1 DUETOS_KERNEL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../kernel")
+
+# s4 (sealing slice 4): sealed install root key (SEALKEY.DAT: TPM PolicyPCR or
+# Argon2id boot passphrase, HKDF subkeys, authenticated metadata + binding) and
+# the durable auth store (AUTH.DUE: AEAD under K_auth, epoch == TPM NV counter,
+# stage -> increment -> rename crash windows), over a fake volume + TPM; then
+# auth.cpp's sealed-store bridge (migration, restore, replay block, locked
+# store) driven through the real seal core.
+add_host_test(seal_key_s4)
+target_compile_definitions(test_seal_key_s4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_seal_key_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+add_host_test(auth_sealed_s4)
+target_compile_definitions(test_auth_sealed_s4 PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1)
+target_sources(
+    test_auth_sealed_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_sealed_s4 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_sealed_s4 PRIVATE Threads::Threads)
+# Tri-state root-file lookup the seal glue reads its files through (Mythos fix 1):
+# a failed directory read is Error, never Absent.
+add_host_test(seal_lookup_s4)
+target_compile_definitions(test_seal_lookup_s4 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_seal_lookup_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_seal_lookup_s4 PRIVATE Threads::Threads)
+# The boot-time sealing glue executed end to end (Mythos fix B): confirmed
+# operator re-provision, the Local-keyboard-only gate, failures midway ending
+# RAM-only, the Downgraded discard; fake TPM + fake system volume.
+add_host_test(seal_boot_s4)
+target_compile_definitions(test_seal_boot_s4 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_seal_boot_s4
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_boot.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_key.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_store.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)

@@ -18,6 +18,7 @@
 #include "security/password_hash.h"
 #include "security/auth_store_read.h"
 #include "security/persistence.h"
+#include "security/seal_key.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
@@ -61,7 +62,8 @@ constexpr u8 kAccountFlagWeakSecret = 0x02u;
 constexpr u8 kAccountFlagsKnown = kAccountFlagMustChange | kAccountFlagWeakSecret;
 
 // All accesses to `g_accounts`, `g_session`, `g_decoy_record`, `g_initialized`,
-// `g_persist_suspended`, `g_persist_blocked`, `g_custom_backend`, `g_has_custom_backend`, and
+// `g_persist_suspended`, `g_persist_blocked`, `g_custom_backend`, `g_has_custom_backend`,
+// `g_sealed_mode`, `g_sealed_store`, `g_restored_public_key`, and
 // `g_fallback_sealed_*` are serialized by `g_auth_lock`.
 //
 // LOCKING CONTRACT: NEVER log (`KLOG_*`, `SerialWrite`), NEVER call
@@ -157,6 +159,21 @@ constexpr const char* kAuthDefaultBootSealKey = "duetos-auth-boot-seal-v1";
 
 AuthPersistenceBackend g_custom_backend{};
 bool g_has_custom_backend = false;
+
+// Durable sealed store (AuthAttachSealedStore). Attached: the only save /
+// load target. Unavailable: a sealed store exists but is locked this boot,
+// so nothing is saved anywhere. g_restored_public_key: the live table was
+// adopted from the public-key store (forgeable), so a migration flags its
+// admins must-change. All three guarded by g_auth_lock.
+enum class SealedMode : u8
+{
+    None,
+    Attached,
+    Unavailable,
+};
+SealedMode g_sealed_mode = SealedMode::None;
+AuthSealedStore g_sealed_store{};
+bool g_restored_public_key = false;
 
 // In-kernel sealed snapshot fallback store (used when RamVol is unavailable
 // or in host tests without a custom backend).
@@ -847,6 +864,7 @@ struct ReplaceAuthority
 // Defined with the persistence bridge below.
 PersistLoad LoadPersistedImpl();
 bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority = nullptr);
+bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authority);
 
 } // namespace
 
@@ -919,6 +937,7 @@ void AuthInit()
         g_initialized = true;
         g_persist_suspended = true;
         g_persist_blocked = false;
+        g_restored_public_key = false;
         SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
         g_first_boot_pw_active = false;
         g_first_boot_admin_gen = 0u;
@@ -1958,6 +1977,9 @@ constexpr u32 kAuthMaxPayloadBytes = kAuthSubHeaderBytes + kAuthMaxAccounts * kA
 static_assert(kAuthNameMax == 32, "AccountSnapshotRecord layout assumes name=32");
 static_assert(sizeof(duetos::security::PasswordHashRecordV2) == 72,
               "AccountSnapshotRecord layout assumes V2 record=72");
+// Every sealed save must fit AUTH.DUE's payload, or SealStoreEncode refuses it.
+static_assert(kAuthMaxPayloadBytes <= duetos::security::seal::kStoreMaxPayloadBytes,
+              "the account table outgrows the sealed AUTH.DUE payload");
 static_assert(kAuthMaxPayloadBytes + duetos::security::kPersistenceHeaderBytes +
                       duetos::security::kPersistenceMacBytes <=
                   kAuthPersistedEnvelopeCap,
@@ -2298,6 +2320,9 @@ bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
     return true;
 }
 
+// Defined after AuthImportSnapshot.
+bool ImportPlainPayload(const u8* plain, u32 record_size);
+
 // Seal an encoded payload (Argon2id; never under g_auth_lock).
 bool SealSnapshotPlain(const u8* plain, u32 payload_bytes, const char* password, const AuthSnapshotParams& params,
                        u8* out, u32 out_capacity, u32* out_len)
@@ -2377,6 +2402,17 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     {
         return false;
     }
+    return ImportPlainPayload(plain, record_size);
+}
+
+namespace
+{
+
+// Validate a decrypted account payload and, only if every record decodes,
+// replace the live table with it (the session ends). Shared by the
+// public-key envelope and the sealed store.
+bool ImportPlainPayload(const u8* plain, u32 record_size)
+{
     if (record_size < kAuthSubHeaderBytes || record_size > kAuthMaxPayloadBytes)
     {
         return false;
@@ -2461,6 +2497,8 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     return true;
 }
 
+} // namespace
+
 void AuthSetPersistenceBackend(const AuthPersistenceBackend* backend)
 {
     duetos::sync::SpinLockGuard guard(g_auth_lock);
@@ -2488,7 +2526,12 @@ namespace
 bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority)
 {
     AuthPersistMutexGuard persist_guard;
+    return SavePersistedHeld(replace_unreadable, authority);
+}
 
+// SavePersistedImpl's body; the caller holds g_auth_persist_mutex.
+bool SavePersistedHeld(bool replace_unreadable, const ReplaceAuthority* authority)
+{
     // Allocations first: nothing may allocate under g_auth_lock.
     u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
     if (plain == nullptr)
@@ -2506,6 +2549,8 @@ bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authorit
     ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
 
     u32 payload_bytes = 0;
+    SealedMode sealed_mode = SealedMode::None;
+    AuthSealedStore sealed{};
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         if (g_persist_blocked && !replace_unreadable)
@@ -2529,10 +2574,28 @@ bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authorit
             *authority->refusal = AuthReplaceResult::SessionChanged;
             return false;
         }
+        if (g_sealed_mode == SealedMode::Unavailable)
+        {
+            return false; // a locked sealed store: never write anywhere else
+        }
+        sealed_mode = g_sealed_mode;
+        sealed = g_sealed_store;
         if (!EncodeSnapshotPlainLocked(plain, &payload_bytes))
         {
             return false;
         }
+    }
+
+    if (sealed_mode == SealedMode::Attached)
+    {
+        // The durable sealed store is the only target once attached.
+        const bool sealed_ok = sealed.save != nullptr && sealed.save(sealed.ctx, plain, payload_bytes);
+        if (sealed_ok && replace_unreadable)
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_persist_blocked = false;
+        }
+        return sealed_ok;
     }
 
     const u32 needed = duetos::security::PersistenceEncodedSize(1, payload_bytes);
@@ -2589,6 +2652,36 @@ PersistLoad LoadPersistedImpl()
 {
     AuthPersistMutexGuard persist_guard;
 
+    SealedMode sealed_mode = SealedMode::None;
+    AuthSealedStore sealed{};
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        sealed_mode = g_sealed_mode;
+        sealed = g_sealed_store;
+    }
+    if (sealed_mode == SealedMode::Unavailable)
+    {
+        return PersistLoad::Unreadable; // locked: never read the public-key store instead
+    }
+    if (sealed_mode == SealedMode::Attached)
+    {
+        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+        if (plain == nullptr)
+        {
+            return PersistLoad::Unreadable;
+        }
+        ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+        u32 len = 0;
+        const AuthSealedLoad r = (sealed.load != nullptr) ? sealed.load(sealed.ctx, plain, kAuthMaxPayloadBytes, &len)
+                                                          : AuthSealedLoad::IoError;
+        if (r == AuthSealedLoad::NoStore)
+        {
+            return PersistLoad::NoStore;
+        }
+        return (r == AuthSealedLoad::Ok && ImportPlainPayload(plain, len)) ? PersistLoad::Restored
+                                                                           : PersistLoad::Unreadable;
+    }
+
     bool has_custom = false;
     AuthPersistenceBackend backend{};
     SnapshotBackend(&has_custom, &backend);
@@ -2623,7 +2716,17 @@ PersistLoad LoadPersistedImpl()
     {
         return PersistLoad::Unreadable;
     }
-    return AuthImportSnapshot(seal_key, envelope, read_len) ? PersistLoad::Restored : PersistLoad::Unreadable;
+    if (!AuthImportSnapshot(seal_key, envelope, read_len))
+    {
+        return PersistLoad::Unreadable;
+    }
+    if (StrEqual(seal_key, kAuthDefaultBootSealKey))
+    {
+        // Adopted under the public constant: anyone could have written it.
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        g_restored_public_key = true;
+    }
+    return PersistLoad::Restored;
 }
 
 } // namespace
@@ -2682,6 +2785,104 @@ AuthReplaceResult AuthReplaceUnreadableStore(AuthChannel from, const char* passw
                                            admin_name);
     return AuthReplaceResult::Replaced;
 }
+
+AuthSealedAttach AuthAttachSealedStore(const AuthSealedStore& store)
+{
+    AuthSealedAttach result = AuthSealedAttach::Blocked;
+    bool flagged_admins = false;
+    {
+        AuthPersistMutexGuard persist_guard;
+        u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+        ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+        u32 len = 0;
+        AuthSealedLoad load = AuthSealedLoad::IoError;
+        if (plain != nullptr && store.load != nullptr && store.save != nullptr)
+        {
+            load = store.load(store.ctx, plain, kAuthMaxPayloadBytes, &len);
+        }
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_sealed_store = store;
+            g_sealed_mode = SealedMode::Attached;
+        }
+        if (load == AuthSealedLoad::Ok && ImportPlainPayload(plain, len))
+        {
+            // A block set by AuthInit protected the public-key store, which
+            // the sealed store supersedes.
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_persist_blocked = false;
+            result = AuthSealedAttach::Restored;
+        }
+        else if (load == AuthSealedLoad::NoStore)
+        {
+            {
+                duetos::sync::SpinLockGuard guard(g_auth_lock);
+                if (g_restored_public_key)
+                {
+                    // Same rule as the v1 decode: a forgeable source never
+                    // carries an admin password over unchanged.
+                    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+                    {
+                        Account& a = g_accounts[i];
+                        if (a.in_use && a.role == AuthRole::Admin && a.has_password)
+                        {
+                            a.flags = static_cast<u8>(a.flags | kAccountFlagMustChange);
+                            flagged_admins = true;
+                        }
+                    }
+                }
+                // The block protected the public-key store, which the sealed
+                // store supersedes; this write does not touch it.
+                g_persist_blocked = false;
+            }
+            result = SavePersistedHeld(false, nullptr) ? AuthSealedAttach::Migrated : AuthSealedAttach::MigrationFailed;
+        }
+        if (result != AuthSealedAttach::Restored && result != AuthSealedAttach::Migrated)
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            g_persist_blocked = true; // RAM-only; the store is kept as it is
+        }
+    }
+
+    if (result == AuthSealedAttach::Restored)
+    {
+        // As AuthInit does for a restored store: the seeded one-time password
+        // is void, a passwordless guest is disabled, and an admin still on a
+        // one-time password from an earlier boot gets a fresh one (saved).
+        {
+            duetos::sync::SpinLockGuard guard(g_auth_lock);
+            SecureZero(g_first_boot_pw, sizeof(g_first_boot_pw));
+            g_first_boot_pw_active = false;
+            g_first_boot_admin_gen = 0u;
+        }
+        DisablePasswordlessGuest();
+        RotateAdminIfSelfTestCredential();
+    }
+    if (flagged_admins)
+    {
+        KLOG_WARN("auth", "migrated a public-key auth store into the sealed store: admin passwords must be changed");
+    }
+    return result;
+}
+
+void AuthSealedStoreUnavailable()
+{
+    AuthPersistMutexGuard persist_guard;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_sealed_mode = SealedMode::Unavailable;
+    g_sealed_store = AuthSealedStore{};
+    g_persist_blocked = true;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void AuthSealedResetForTest()
+{
+    AuthPersistMutexGuard persist_guard;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_sealed_mode = SealedMode::None;
+    g_sealed_store = AuthSealedStore{};
+}
+#endif
 
 void AuthClearPersistedForTest()
 {

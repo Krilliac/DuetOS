@@ -16295,3 +16295,57 @@ amend the two w2r sections above.
 - **FAT32 FAT size follows fatgen103 including `TmpVal2 / 2`.** The formatter
   sized the FAT at half the needed length (508 sectors for a 64 MiB ESP that
   needs 1008); `fat32::ComputeFat32SizeSectors` is the single formula.
+
+### Sealed auth store: TPM-anchored key file, strict tri-state root lookup, operator re-provision (sealing slice 4, 2026-12-12)
+
+The account table moves from the public-key RamVol store to `AUTH.DUE` on
+the install-recorded system volume, sealed under a key derived from a
+per-install root key (`SEALKEY.DAT`, TPM PolicyPCR or boot passphrase). See
+[Sealing](../security/Sealing.md).
+
+- **The rollback anchor is the TPM's NV state, not the key file.** Once the
+  DuetOS rollback counter exists on the TPM, an unbound key file is refused
+  before any unseal or prompt (`Downgraded`), an unreadable counter fails
+  closed (`AnchorUnknown`), and a missing key file is `CounterExists`
+  (RAM-only). Ruled out: trusting a `counter_bound` flag inside the key
+  file (its MAC key comes from the IRK the same file delivers, so a
+  disk writer can mint a self-consistent unbound file).
+- **Seal file reads use a strict root walk, never `WalkDirChain`.**
+  `fs::SystemVolumeLookupRootFile` returns Absent only after a 0x00
+  end-of-directory slot or an on-disk end-of-chain marker; a failed FAT or
+  cluster read, a free / bad / out-of-range link and a chain past 64
+  clusters are Error. Ruled out: `Fat32LookupPath` (false for a miss and a
+  failed walk alike) and `WalkDirChain` (its `ReadFatEntry` returns
+  end-of-chain on a failed FAT read, and it stops silently at its cap), both
+  of which turned an I/O error into "no key file" / "no store" and so into
+  provisioning or migration over the real files. The FAT32 write paths keep
+  the old walk until the FAT32 write-path fix lands (GAP in Sealing.md).
+- **A flush-less device (`NoBarrier`) counts as flushed, with one WARN per
+  boot (owner decision, 2026-12-12).** Ruled out: refusing, which leaves
+  such machines with no durable accounts at all. The cost is fail-closed
+  only (a lost unflushed staging file after the increment reads
+  RolledBack).
+- **Starting over takes `sealkey=reprovision` plus typing REPROVISION on
+  the machine's own keyboard, and discards the old store first (owner
+  decision, 2026-12-12).** It applies to a lost key file (`CounterExists`)
+  and to a `Downgraded` one. `AUTH.DUE.tmp`, `AUTH.DUE` and any
+  `SEALKEY.DAT` are removed before the new key is provisioned, so a crash
+  leaves `CounterExists`, never a new key beside an unopenable store, and
+  any failure is RAM-only (`AuthSealedStoreUnavailable`). Only the Local
+  channel confirms: a line with any byte from COM1, or from a remote
+  console, is refused with a WARN, so a BMC / serial-over-LAN console
+  cannot start a store. Ruled out: silent re-provisioning (a deleted key
+  file would become a fresh default store), keeping the old `AUTH.DUE` (the
+  boot ended Blocked), accepting the serial console (remote reach through a
+  BMC), and requiring an existing admin's credentials (impossible when the
+  key is lost). Neither factor is authenticated: disk write plus physical
+  keyboard access can start a store of one's own. The owner accepts that
+  as the recovery path.
+- **The destructive path is proven by execution, not by source matching.**
+  `tests/host/test_seal_boot_s4.cpp` compiles `seal_boot.cpp` over a fake
+  TPM and a fake system volume and fails under each of twelve
+  single-decision mutations (confirmation, channel, each removal, the
+  error-as-absent lookup, both `anchored` latches, the Downgraded gate, the
+  provision flag, the flush result, the NoBarrier WARN). Ruled out: relying
+  on `test-seal-boot-contract.py` text checks alone for code that deletes
+  user data.

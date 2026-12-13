@@ -27,8 +27,8 @@
  * GAP: no hot-plug notification exists (no block-registration callback;
  * AHCI / NVMe / SD reattach and future USB storage never call Fat32Probe),
  * so a device registered after the settle window is only considered when
- * something (shell `mount`, the installer) probes it. GAP: the installer's
- * GptProbe does not take the storage-pass mutex yet.
+ * something (shell `mount`, the installer) probes it. The installer's GptProbe
+ * holds the storage-pass mutex (fs/installer.cpp).
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -68,7 +68,10 @@
  *     Trust on first use: a crafted volume present at that boot while the
  *     real disk has not enumerated yet is adopted until the real disk
  *     appears (then the selection is revoked, below). Sealing slice 4 binds
- *     the identity into the sealed key blob, which closes this.
+ *     the identity + install id into SEALKEY.DAT's authenticated metadata
+ *     (security/seal_key.h): a crafted volume's key file opens only with
+ *     this TPM's PCR policy or the operator's passphrase, so it can deny
+ *     persistence but cannot supply accounts.
  * State (fat32_internal.h Fat32SelectionState): an unresolved decision is
  * re-made whenever another owned volume is adopted; a selection is never
  * re-pointed to a different volume. When a later volume contradicts it (a
@@ -84,7 +87,8 @@
 namespace duetos::fs::fat32
 {
 struct Volume;
-}
+struct DirEntry;
+} // namespace duetos::fs::fat32
 
 namespace duetos::fs
 {
@@ -127,6 +131,33 @@ SystemVolumeIdentity SystemVolumeIdentityOf(const fat32::Volume* v);
 /// CRC, empty role set or unknown id kind.
 void SystemVolumeRecordEncode(const SystemVolumeRecord& rec, u8 out[kSystemVolumeRecordBytes]);
 bool SystemVolumeRecordDecode(const u8* buf, u64 len, SystemVolumeRecord* out);
+
+/// Read `v`'s own SYSVOL.DAT. True only for a present, valid record whose
+/// System role is set and whose recorded identity matches `v` as it is now
+/// (the selection rule). Sealing (security/seal_boot.cpp) binds the install
+/// root key to this identity + install id. Task context (FAT32 I/O).
+bool SystemVolumeReadOwnRecord(const fat32::Volume* v, SystemVolumeRecord* out);
+
+/// Outcome of SystemVolumeLookupRootFile.
+enum class SystemFileLookup : u8
+{
+    Found,  ///< a regular file of that name is in the root directory
+    Absent, ///< read up to a 0x00 end slot or an on-disk end-of-chain; no such name
+    Error,  ///< any read failed, the chain is broken or too long, the name is a directory, or bad args
+};
+
+/// Look up one regular file in `v`'s ROOT directory, keeping "not there"
+/// apart from "could not tell". Fat32LookupPath returns false for both a
+/// miss and a failed directory read; the sealed files (security/seal_boot.cpp)
+/// must not confuse them, or a transient read error reads as "no key file"
+/// and provisioning runs over the real one. `name` is a single component (a
+/// leading '/' is tolerated). Walks the directory itself, never the path
+/// cache, and never through WalkDirChain/ReadFatEntry (which end the chain
+/// silently on a FAT read failure): Absent only after a real end-of-directory
+/// slot or a real end-of-chain marker; a failed FAT or cluster read, a free /
+/// bad / out-of-range link, or a chain past 64 clusters is Error. On Found
+/// fills `*out`. Task context; takes the volume guard.
+SystemFileLookup SystemVolumeLookupRootFile(const fat32::Volume* v, const char* name, fat32::DirEntry* out);
 
 /// Installer entry point: write the records of a fresh install. `esp` gets
 /// the Esp role; `system_fat32` (nullptr when the system partition is

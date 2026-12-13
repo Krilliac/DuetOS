@@ -101,17 +101,15 @@ The salt is generated once at first-boot install, stored in
 memory is 64 MiB; the emulator profile drops to 4 MiB so QEMU
 boot stays fast.
 
-When TPM sealing lands: a random 32-byte session key encrypts the
-account/role files; the KEK derived from the user password wraps
-the session key; the wrap is TPM-sealed to a PCR policy. The TPM
-driver itself is in — TIS transport, PCR extend/read and the
-hardware RNG are live (see [TPM](TPM.md)) — so what this waits on
-is the `TPM2_Create` / `Load` / `Unseal` marshalling, not the
-driver. Note that DuetOS implements the sealing half of TPM only:
-sealing a KEK is in scope, remote attestation of the result never
-will be. Operators who
-swap the disk into a different machine see "sealed wrap mismatch"
-and can choose to re-key with the recovery password.
+TPM sealing has landed for the account table (sealing slice 4, see
+[Sealed Auth Store](Sealing.md)): a random 32-byte install root key is
+TPM-sealed to PCRs 0, 2, 4, 7 and 10 (or, without a TPM, wrapped under an
+Argon2id boot passphrase) in `SEALKEY.DAT`, and HKDF subkeys encrypt
+`AUTH.DUE` with a TPM NV counter as the rollback epoch. DuetOS implements
+the sealing half of TPM only: sealing a key is in scope, remote
+attestation of the result never will be. A disk moved to another machine
+(or a changed boot chain) fails the unseal; the boot then runs with the
+accounts RAM-only and the store kept, and an admin can replace it.
 
 ## Record format V2 (in-kernel)
 
@@ -193,9 +191,11 @@ the same predicate. In Deny mode it also refuses them on any volume.
 Guard and the TPM baseline read and write these files only on the system
 volume chosen from the install record (`SYSVOL.DAT`; see
 [FAT32](../filesystem/FAT32.md#system-volume-selection-install-record)),
-never on another marker-carrying volume, whatever the probe order. The
-files themselves carry no MAC yet, and the record is trusted on its own
-until sealing slice 4 binds it into the sealed key blob.
+never on another marker-carrying volume, whatever the probe order.
+`GUARD.DAT` and `TPMBASE.DAT` carry no MAC yet. Sealing slice 4 binds the
+selected volume's identity and install id into the authenticated metadata
+of `SEALKEY.DAT`, so a volume whose record was forged or swapped cannot
+unlock the auth store (`WrongVolume`, accounts RAM-only).
 
 ## What's wired up today
 
@@ -211,7 +211,7 @@ until sealing slice 4 binds it into the sealed key blob.
 | Lazy V1→V2 (PBKDF2→Argon2id) upgrade | REAL — fires on `AuthVerify` success; boot self-test pins behaviour    |
 | `/system/secrets/` layout (on FS)    | MISSING — no writable system FS yet (next dependent slice)             |
 | Installer flow                       | MISSING — needs the writable FS                                        |
-| TPM sealing                          | MISSING — the TPM driver landed (see [TPM](TPM.md)); seal/unseal marshalling is the remaining piece |
+| TPM sealing (auth store)             | REAL — `SEALKEY.DAT` + `AUTH.DUE`, see [Sealed Auth Store](Sealing.md) |
 
 The cryptographic + serialisation layers are complete and exercised
 at every boot via the security self-test sequence. The remaining
@@ -229,7 +229,7 @@ first; the API contract is already pinned and will not change shape.
 4. DuetSecretsFile envelope + Auth snapshot API           — DONE
 5. Writable system FS partition + /system/secrets/ mount  — pending
 6. First-boot installer flow                              — pending
-7. (later) TPM driver + KEK sealing                       — pending
+7. TPM driver + install-root-key sealing (auth store)     — DONE (Sealing.md)
 ```
 
 Steps 1–4 land in this slice. The remaining steps depend on the
