@@ -5,10 +5,9 @@
  * mprotect / madvise / mremap / msync / mincore / mlock /
  * munlock / mlockall / munlockall.
  *
- * v0 supports MAP_PRIVATE + MAP_ANONYMOUS (the canonical malloc
- * shape) and MAP_PRIVATE + file-backed (private writable copy of
- * a regular FAT32 file). MAP_SHARED is rejected — that would
- * need a page cache + writeback we don't have. mprotect /
+ * Supports MAP_PRIVATE and MAP_SHARED, anonymous and file-backed
+ * (see DoMmap below for the backing kinds; memfd MAP_SHARED borrows
+ * the shared physical frames). mprotect /
  * madvise / mremap / msync / mincore / mlock validate inputs the
  * way Linux does but mostly accept as no-op since there's no
  * swap and no page reclaim.

@@ -22,7 +22,7 @@ binary plus pointers to what's coming.
 | `list --installed` | Implemented | Reads `/var/lib/duet-pkg/installed/*.toml` (override with `DUET_PKG_REGISTRY`). |
 | `info <repo.toml> <name>` | Implemented | Parses a local repo manifest and prints one package's fields. Phase 4 swaps the path argument out for a synced-repo lookup. |
 | `--help` / `-h` | Implemented | Lists every documented subcommand + which phase implements each. |
-| `install` / `remove` / `update` / `search` / `repo *` / `key *` / `install-local` / `build` | Stubs | Print `not yet implemented in this phase`. The verbs are recognised so misspellings still produce `unknown subcommand`; the implementations land in later phases. |
+| `install` / `remove` / `update` / `search` / `repo *` / `key *` / `install-local` / `build` | Implemented | Dispatched in `tools/pkg/src/cli/cli.cpp` (installer in `src/install/`, repo/key/search/build in their own modules). Unknown verbs still produce `unknown subcommand`. |
 
 Phase 2 added the crypto core (`src/crypto/`):
 SHA-256 (`Sha256HexOfFile`, `VerifySha256`), Ed25519 detached

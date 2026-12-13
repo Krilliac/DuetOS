@@ -3329,10 +3329,13 @@ above and are deliberately absent from this list.
 - **wevtapi.dll** — Windows Event Log API.
 - **dxgidebug.dll** — DXGI debug runtime (we expose
   DXGIGetDebugInterface but the real debug DLL is separate).
-- **api-ms-win-crt-*-l1-1-0.dll** — UCRT API-Set DLLs. We
-  have a single ucrtbase.dll; real Windows ships ~30 API-set
-  shims that all forward into ucrtbase. Some PEs import
-  through the API-set names rather than ucrtbase directly.
+- **api-ms-win-crt-*-l1-1-0.dll** — UCRT API-Set DLLs: REAL as
+  forwarders. `kernel/loader/apiset_static.cpp` maps every
+  `api-ms-win-crt-*-l1` contract (conio, convert, environment,
+  filesystem, heap, locale, math, multibyte, private, process,
+  runtime, stdio, string, time, utility) to the single
+  `ucrtbase.dll`, so PEs importing through the API-set names
+  resolve. No separate shim DLLs exist on disk.
 
 ---
 

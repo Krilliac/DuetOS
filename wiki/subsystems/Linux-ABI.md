@@ -185,11 +185,12 @@ mapping is Linux-ABI specific). Frame OOM during spawn leaves
 the fields zero and logs a `[linux/signal] no SA_RESTORER and no
 vDSO` warning at the first signal delivery on that process.
 
-**GAP:** the blob is not yet a real ELF shared object — no PHT,
-no dynamic symbol table, no `AT_SYSINFO_EHDR` in the auxv. Static
-binaries that never dynamic-resolve vDSO symbols work fine.
-Dynamic glibc that scans `AT_SYSINFO_EHDR` for `__vdso_*` exports
-will skip the page; promoting to a proper ELF .so is a follow-up.
+The blob is a real ELF shared object (`linux-vdso.so.1`, one PT_LOAD,
+DT_HASH + DT_GNU_HASH, symbol version `LINUX_2.6`) built by
+`tools/build/build-linux-vdso.sh`. Spawn passes its base as
+`AT_SYSINFO_EHDR` whenever the page is really mapped, and it exports
+`__kernel_rt_sigreturn`, `__vdso_clock_gettime`, `__vdso_gettimeofday`,
+`__vdso_time` and `__vdso_getcpu`.
 
 ## Key Difference from Win32 Path
 
@@ -204,10 +205,9 @@ will skip the page; promoting to a proper ELF .so is a follow-up.
 ## What Will Run
 
 Static-linked simple Linux binaries run today — the per-boot
-`synfull`-class self-tests are exactly this shape. Dynamic-linked
-binaries (`glibc` that scans `AT_SYSINFO_EHDR` for vDSO exports)
-still need the dynamic-loader path and the promoted ELF-`.so` vDSO;
-that is its own slice (see the vDSO GAP above).
+`synfull`-class self-tests are exactly this shape. Dynamic binaries: the
+kernel honours `PT_INTERP` and maps the interpreter (see
+"Dynamic linking" in the limits list below).
 
 ## File Mutation Semantics
 
@@ -237,10 +237,14 @@ that is its own slice (see the vDSO GAP above).
   `tests/host/test_linux_cgroup_rt_wave22.cpp`) cleanly through the Linux
   FD layer. Full mount-table routing for arbitrary disk filesystems
   remains a follow-on.
-- **vDSO is not yet a real ELF `.so`** — no PHT, no dynamic symbol
-  table, no `AT_SYSINFO_EHDR` in the auxv (see the vDSO section).
-- **Dynamic linking** — no `ld.so` path yet; only static binaries
-  are validated.
+- **Dynamic linking** — the kernel honours `PT_INTERP`: spawn loads the
+  interpreter from the guest filesystem and maps it with `AT_BASE` set
+  (`kernel/proc/spawn.cpp`, `ElfLoadEx` in `kernel/loader/elf_loader.cpp`).
+  No `ld.so` or libc ships in the OS image; a dynamic binary runs only when
+  a host-supplied loader and shared libraries are staged at their exact guest
+  paths (`tools/test/run-elf.sh` copies a host glibc, its `ld-linux` and the
+  `ldd` closure onto the FAT32 image). Static binaries are the validated
+  default; a missing interpreter fails the spawn.
 - Re-derive the live per-handler inventory with
   `git grep -nE "// (STUB|GAP):" kernel/subsystems/linux`.
 
