@@ -16417,3 +16417,7 @@ The kernel TLB reclamation barrier invalidates the range locally on the CPU it p
 ### Sealing console: COM1 presence judged per read (2026-12-13)
 
 COM1 presence is judged on every read (an LSR of 0xFF, the floating bus, is never data) instead of a once-per-boot presence flag; the boot prompts read one byte from COM1 and one from the i8042 ring per pass. Ruled out: polling PS/2 only while COM1 is idle (a missing UART starved the keyboard).
+
+### FAT32 system-reserved gate decides only from bounded-failing walks (2026-12-13)
+
+The FAT32 system-reserved gate (fat32_reserved.cpp) decides only from WalkDirOnDisk walks (whole chain, 2 MiB FAT32 bound, fails past it or on any read or link error), never from WalkDirChain. WalkDirChain stops after 64 clusters and reports the walk complete, so a gate built on it misses /boot or /EFI records, or their subdirectories, past cluster 64 and allows writes into a reserved tree. Rejected: raising WalkDirChain's cap in place. Lookups, listings and the mount-time root snapshot rely on its fixed-cost behaviour, and none of them decides whether a write may proceed. The general rule: any check that lets a write through must use a walk that fails, rather than stops quietly, at its bound.

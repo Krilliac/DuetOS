@@ -457,7 +457,8 @@ using DirVisitor = bool (*)(const DirEntry& e, void* ctx);
 // invalid FAT link (ReadFatLink Error).
 // GAP: a chain longer than 64 clusters is reported as complete after the
 // 64th cluster - revisit with a 2 MiB bound like WalkDirOnDisk. Write paths
-// that decide from a walk (name absent, directory empty) use WalkDirOnDisk.
+// that decide from a walk (name absent, directory empty, the system-reserved
+// gate's tree walk in fat32_reserved.cpp) use WalkDirOnDisk.
 bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ctx);
 
 // Directory-slot generations (DirEntry::slot_pos / slot_gen).

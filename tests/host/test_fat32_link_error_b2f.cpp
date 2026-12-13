@@ -20,10 +20,19 @@
 // "fail-then-succeed" mode disarms on the first write into the FAT region
 // (the fresh-cluster EOC mark), so the link write that follows reads the
 // sector fine - exactly the orphaning sequence.
+//
+// rg: the same device drives the system-reserved gate (fat32_reserved.cpp):
+// a reserved directory record past the 64th cluster of /BOOT or of the root
+// must still be found (the gate walks with WalkDirOnDisk, not the 64-cluster
+// WalkDirChain), and an unreadable or cyclic reserved chain fails closed.
+// Plus fault coverage for Fat32ReleaseChain / FreeClusterChain (leak, never
+// free past an unreadable link), RecordInRootDir ("maybe" refills the root
+// snapshot), Fat32WriteInPlace and Fat32ReadFileStream.
 
 #include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
+#include "fs/fat32_write_internal.h"
 #include "host_test_helper.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
@@ -50,6 +59,7 @@ std::map<duetos::u64, std::vector<duetos::u8>> g_sectors;
 bool g_fail_armed = false;
 duetos::u64 g_fail_lba = ~duetos::u64{0};
 bool g_disarm_on_fat_write = false;
+bool g_fail_once = false; // disarm after the first failed read (a transient error)
 duetos::u64 g_fat_lo = 0;
 duetos::u64 g_fat_hi = 0;
 duetos::u32 g_failed_reads = 0;
@@ -102,6 +112,8 @@ i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
     if (g_fail_armed && g_fail_lba >= lba && g_fail_lba - lba < count)
     {
         ++g_failed_reads;
+        if (g_fail_once)
+            g_fail_armed = false;
         return -1;
     }
     for (u32 i = 0; i < count; ++i)
@@ -208,6 +220,24 @@ constexpr u32 kFileF = 8200;  // 2-cluster file (read)
 constexpr u32 kFileT = 9599;  // 3-cluster file; FAT[9599] / FAT[9600] in sectors 74 / 75
 constexpr u32 kFileI = 10000; // 1-cluster file whose link is overwritten (invalid links)
 constexpr u32 kDirJ = 11000;  // full 1-cluster directory whose link is overwritten
+
+// rg: reserved-gate and fault-coverage fixtures, planted only by the tests
+// that use them (BuildAndMountWith). FAT sector of cluster c = c / 128.
+constexpr u32 kLongDirClusters = 66; // WalkDirChain stops after its 64th cluster
+constexpr u32 kBoot = 12000;         // /BOOT (FAT sector 93; 66 clusters in the deep-tree fixture)
+constexpr u32 kGrub = 12288;         // /BOOT/GRUB2, its record in /BOOT's 66th cluster
+constexpr u32 kGrubCfg = 12416;      // /BOOT/GRUB2/GRUB.CFG data
+constexpr u32 kPub = 12544;          // /PUB (non-reserved directory)
+constexpr u32 kPubData = 12672;      // /PUB/DATA.BIN data
+constexpr u32 kRootExt = 13000;      // root grown to 66 clusters: 13000 .. 13064
+constexpr u32 kBootB = 13312;        // /BOOT whose record is in the root's 66th cluster
+constexpr u32 kBootBCfg = 13440;     // its GRUB.CFG data
+constexpr u32 kFreeB = 13568;        // FREE.BIN data (root's 66th cluster)
+constexpr u32 kGuardB = 13696;       // GUARD.DAT data (root's 66th cluster)
+constexpr u32 kRollback = 15359;     // unpublished 3-cluster chain; FAT[15359] sector 119, FAT[15360] sector 120
+constexpr u32 kRootR2 = 16000;       // the root's second cluster (RecordInRootDir fixture)
+constexpr u32 kFileR = 16512;        // R.BIN data, its record in the root's second cluster
+constexpr u32 kFixtureTop = 16600;
 
 u32 Le(const u8* p, u32 n)
 {
@@ -357,6 +387,7 @@ void ResetFaults()
     g_fail_armed = false;
     g_fail_lba = ~u64{0};
     g_disarm_on_fat_write = false;
+    g_fail_once = false;
     g_failed_reads = 0;
 }
 
@@ -370,16 +401,27 @@ void Arm(u64 lba, bool then_succeed)
     g_fail_armed = true;
 }
 
+// Fail the next read covering `lba` only: a transient error, so a later
+// read-modify-write of the same sector succeeds and any code that went on
+// past the failed link would visibly change the FAT.
+void ArmOnce(u64 lba)
+{
+    Arm(lba, /*then_succeed=*/false);
+    g_fail_once = true;
+}
+
 void Disarm()
 {
     g_fail_armed = false;
     g_disarm_on_fat_write = false;
+    g_fail_once = false;
 }
 
-// Format, plant every fixture object raw, mark the volume clean (no mount
-// scan: it would warm the FAT sector cache), mount, and dirty it once with
-// a root create so the operation under test starts with the dirty mark done.
-const Volume* BuildAndMount(u32 bad_link_i = 0, bool set_bad_i = false, u32 bad_link_j = 0, bool set_bad_j = false)
+// Format, plant every fixture object raw (plus `extra`'s objects), mark the
+// volume clean (no mount scan: it would warm the FAT sector cache), mount, and
+// dirty it once with a root create so the operation under test starts with the
+// dirty mark done.
+const Volume* BuildAndMountCore(u32 bad_link_i, bool set_bad_i, u32 bad_link_j, bool set_bad_j, void (*extra)())
 {
     (void)Fat32Shutdown();
     g_sectors.clear();
@@ -389,7 +431,7 @@ const Volume* BuildAndMount(u32 bad_link_i = 0, bool set_bad_i = false, u32 bad_
     g_geo = ReadGeo();
     g_fat_lo = g_geo.reserved;
     g_fat_hi = g_geo.data_start;
-    if (g_geo.cluster_bytes == 0 || g_geo.clusters < kDirJ + 16u)
+    if (g_geo.cluster_bytes == 0 || g_geo.clusters < kFixtureTop)
         return nullptr;
     g_root_slot = FirstFreeRootSlot();
 
@@ -442,6 +484,8 @@ const Volume* BuildAndMount(u32 bad_link_i = 0, bool set_bad_i = false, u32 bad_
         SetFat(kFileI, bad_link_i);
     if (set_bad_j)
         SetFat(kDirJ, bad_link_j);
+    if (extra != nullptr)
+        extra();
 
     SetCleanBit(true);
     u32 idx = 99u;
@@ -451,6 +495,16 @@ const Volume* BuildAndMount(u32 bad_link_i = 0, bool set_bad_i = false, u32 bad_
     if (v == nullptr || Fat32CreateAtPath(v, "/PRIME.TXT", "p", 1) != 1)
         return nullptr;
     return v;
+}
+
+const Volume* BuildAndMount(u32 bad_link_i = 0, bool set_bad_i = false, u32 bad_link_j = 0, bool set_bad_j = false)
+{
+    return BuildAndMountCore(bad_link_i, set_bad_i, bad_link_j, set_bad_j, nullptr);
+}
+
+const Volume* BuildAndMountWith(void (*extra)())
+{
+    return BuildAndMountCore(0, false, 0, false, extra);
 }
 
 bool ChainIntact(u32 first, u32 n)
@@ -602,6 +656,350 @@ void TestInvalidLinksAreErrorsNotTails()
     }
 }
 
+// ---- rg: system-reserved gate past the WalkDirChain cap + fault coverage ----
+
+u8 ByteAt(u64 lba, u32 index = 0)
+{
+    const auto it = g_sectors.find(lba);
+    return it == g_sectors.end() ? u8{0} : it->second[index];
+}
+
+bool CleanBitSet()
+{
+    const auto it = g_sectors.find(g_geo.reserved);
+    return it != g_sectors.end() && (Le(it->second.data() + 4, 4) & 0x08000000u) != 0;
+}
+
+// Every slot of directory cluster `cluster` from `from_slot` on is a deleted
+// record: the walkers step over it without stopping (0x00 would end them).
+void FillDeleted(u32 cluster, u32 from_slot)
+{
+    for (u32 s = from_slot; s < SlotsPerCluster(); ++s)
+        PlantRecord(cluster, s,
+                    "\xE5"
+                    "DEL    BIN",
+                    0x20, 0, 0);
+}
+
+void PlantDirHead(u32 dir, u32 parent)
+{
+    PlantChain(dir, 1);
+    PlantRecord(dir, 0, ".          ", 0x10, dir, 0);
+    PlantRecord(dir, 1, "..         ", 0x10, parent, 0);
+}
+
+void PlantOneClusterFile(u32 first, u8 pattern)
+{
+    PlantChain(first, 1);
+    FillFileClusters(first, 1, pattern);
+}
+
+// Grow the root by `n` clusters (ext .. ext + n - 1). Every slot before the
+// last of them is a deleted record, so a walk meets the last cluster's
+// records only after crossing every earlier cluster. Returns that cluster.
+u32 ExtendRoot(u32 ext, u32 n)
+{
+    FillDeleted(g_geo.root_cluster, g_root_slot);
+    SetFat(g_geo.root_cluster, ext);
+    PlantChain(ext, n);
+    for (u32 i = 0; i + 1 < n; ++i)
+        FillDeleted(ext + i, 0);
+    return ext + n - 1;
+}
+
+// /BOOT is 66 clusters long and its subdirectory GRUB2 is recorded in the
+// 66th; /ALIAS is a cross-linked record over GRUB2's cluster, so GRUB.CFG is
+// reachable (and identified) without naming a reserved path.
+void PlantDeepReservedTree()
+{
+    PlantRootRecord("BOOT       ", 0x10, kBoot, 0);
+    PlantRootRecord("ALIAS      ", 0x10, kGrub, 0);
+    PlantChain(kBoot, kLongDirClusters);
+    PlantRecord(kBoot, 0, ".          ", 0x10, kBoot, 0);
+    PlantRecord(kBoot, 1, "..         ", 0x10, 0, 0);
+    FillDeleted(kBoot, 2);
+    for (u32 i = 1; i + 1 < kLongDirClusters; ++i)
+        FillDeleted(kBoot + i, 0);
+    PlantRecord(kBoot + kLongDirClusters - 1, 0, "GRUB2      ", 0x10, kGrub, 0);
+    PlantDirHead(kGrub, kBoot);
+    PlantRecord(kGrub, 2, "GRUB    CFG", 0x20, kGrubCfg, 16);
+    PlantOneClusterFile(kGrubCfg, 0x30);
+}
+
+// The root is 66 clusters long and /BOOT, FREE.BIN and GUARD.DAT are
+// recorded in its 66th. /ALIAS2 is a cross-link over /BOOT's cluster and
+// /ALIASR over the root's 66th cluster.
+void PlantReservedPastRootCap()
+{
+    const u32 tail_cluster = kRootExt + kLongDirClusters - 2;
+    PlantRootRecord("ALIAS2     ", 0x10, kBootB, 0);
+    PlantRootRecord("ALIASR     ", 0x10, tail_cluster, 0);
+    const u32 tail = ExtendRoot(kRootExt, kLongDirClusters - 1);
+    PlantRecord(tail, 0, "BOOT       ", 0x10, kBootB, 0);
+    PlantRecord(tail, 1, "FREE    BIN", 0x20, kFreeB, 16);
+    PlantRecord(tail, 2, "GUARD   DAT", 0x20, kGuardB, 16);
+    PlantDirHead(kBootB, 0);
+    PlantRecord(kBootB, 2, "GRUB    CFG", 0x20, kBootBCfg, 16);
+    PlantOneClusterFile(kBootBCfg, 0x31);
+    PlantOneClusterFile(kFreeB, 0x32);
+    PlantOneClusterFile(kGuardB, 0x33);
+}
+
+// /BOOT (one cluster, empty) and /PUB/DATA.BIN, a file outside every reserved
+// tree.
+void PlantBootAndPublicDir()
+{
+    PlantRootRecord("BOOT       ", 0x10, kBoot, 0);
+    PlantDirHead(kBoot, 0);
+    PlantRootRecord("PUB        ", 0x10, kPub, 0);
+    PlantDirHead(kPub, 0);
+    PlantRecord(kPub, 2, "DATA    BIN", 0x20, kPubData, 16);
+    PlantOneClusterFile(kPubData, 0x34);
+}
+
+// The same, with /BOOT's chain a one-cluster cycle.
+void PlantCyclicBoot()
+{
+    PlantBootAndPublicDir();
+    SetFat(kBoot, kBoot);
+}
+
+void PlantRollbackChain()
+{
+    PlantChain(kRollback, 3);
+}
+
+// A two-cluster root with R.BIN recorded in the second cluster.
+void PlantSecondRootClusterFile()
+{
+    const u32 tail = ExtendRoot(kRootR2, 1);
+    PlantRecord(tail, 0, "R       BIN", 0x20, kFileR, 100);
+    PlantOneClusterFile(kFileR, 0x35);
+}
+
+// A reserved subdirectory recorded past the 64th cluster of /BOOT is still
+// part of the reserved tree: a write by identity into it is refused. Before
+// the gate walked with WalkDirOnDisk, WalkDirChain stopped at cluster 64,
+// reported the walk complete, never queued GRUB2, and the write landed.
+void TestReservedGateSeesSubdirPastWalkCap()
+{
+    const Volume* v = BuildAndMountWith(&PlantDeepReservedTree);
+    REQUIRE(v != nullptr);
+    DirEntry e{};
+    REQUIRE(Fat32LookupPath(v, "/ALIAS/GRUB.CFG", &e));
+    REQUIRE(e.slot_pos != 0);
+    const u8 x = 0xEE;
+    EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, &x, 1), -1);
+    EXPECT_EQ(ByteAt(ClusterLba(kGrubCfg)), 0x30u);
+}
+
+// The root pass, the same way: /BOOT recorded in the root's 66th cluster
+// still roots a reserved tree, GUARD.DAT there is still a reserved root file,
+// and FREE.BIN there is an ordinary file (WalkDirChain never found its name,
+// so the identity write failed closed as Unknown).
+void TestReservedGateSeesRootRecordsPastWalkCap()
+{
+    const Volume* v = BuildAndMountWith(&PlantReservedPastRootCap);
+    REQUIRE(v != nullptr);
+    const u8 x = 0xEE;
+    DirEntry cfg{};
+    REQUIRE(Fat32LookupPath(v, "/ALIAS2/GRUB.CFG", &cfg));
+    EXPECT_EQ(Fat32WriteInPlace(v, &cfg, 0, &x, 1), -1);
+    EXPECT_EQ(ByteAt(ClusterLba(kBootBCfg)), 0x31u);
+    DirEntry guard{};
+    REQUIRE(Fat32LookupPath(v, "/ALIASR/GUARD.DAT", &guard));
+    EXPECT_EQ(Fat32WriteInPlace(v, &guard, 0, &x, 1), -1);
+    EXPECT_EQ(ByteAt(ClusterLba(kGuardB)), 0x33u);
+    DirEntry free_file{};
+    REQUIRE(Fat32LookupPath(v, "/ALIASR/FREE.BIN", &free_file));
+    EXPECT_EQ(Fat32WriteInPlace(v, &free_file, 0, &x, 1), 1);
+    EXPECT_EQ(ByteAt(ClusterLba(kFreeB)), 0xEEu);
+}
+
+// ChainHolds answers Unknown when a reserved directory's link cannot be read
+// (or its chain is a cycle): a write to a file OUTSIDE every reserved tree is
+// refused rather than allowed from a truncated membership test.
+void TestReservedGateFailsClosedOnUnknownChain()
+{
+    const u8 x = 0xEE;
+    {
+        const Volume* v = BuildAndMountWith(&PlantBootAndPublicDir);
+        REQUIRE(v != nullptr);
+        DirEntry e{};
+        REQUIRE(Fat32LookupPath(v, "/PUB/DATA.BIN", &e));
+        Arm(FatSector(kBoot), /*then_succeed=*/false);
+        const i64 rc = Fat32WriteInPlace(v, &e, 0, &x, 1);
+        Disarm();
+        EXPECT_TRUE(g_failed_reads > 0);
+        EXPECT_EQ(rc, -1);
+        EXPECT_EQ(ByteAt(ClusterLba(kPubData)), 0x34u);
+        // Healthy device: the file is outside the tree and the write lands
+        // (the Unknown verdict was not cached).
+        EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, &x, 1), 1);
+        EXPECT_EQ(ByteAt(ClusterLba(kPubData)), 0xEEu);
+    }
+    {
+        const Volume* v = BuildAndMountWith(&PlantCyclicBoot);
+        REQUIRE(v != nullptr);
+        DirEntry e{};
+        REQUIRE(Fat32LookupPath(v, "/PUB/DATA.BIN", &e));
+        EXPECT_EQ(Fat32WriteInPlace(v, &e, 0, &x, 1), -1);
+        EXPECT_EQ(ByteAt(ClusterLba(kPubData)), 0x34u);
+    }
+}
+
+// Fat32ReleaseChain (delete): a link that cannot be read stops the release;
+// the clusters behind it leak (stay allocated) and the volume stays dirty.
+void TestReleaseChainLeaksPastAFailedLink()
+{
+    // Control: a clean unmount sets the clean bit, so its absence below is
+    // the leak keeping the volume dirty.
+    REQUIRE(BuildAndMount() != nullptr);
+    (void)Fat32Shutdown();
+    EXPECT_TRUE(CleanBitSet());
+
+    const Volume* v = BuildAndMount();
+    REQUIRE(v != nullptr);
+    ArmOnce(FatSector(kFileT + 1)); // FAT[9600]; FAT[9599] (sector 74) reads fine
+    const bool deleted = Fat32DeleteAtPath(v, "/T.BIN");
+    Disarm();
+    EXPECT_EQ(g_failed_reads, 1u);
+    EXPECT_TRUE(deleted);
+    EXPECT_EQ(GetFat(kFileT), 0u);
+    EXPECT_EQ(GetFat(kFileT + 1), kFileT + 2);
+    EXPECT_EQ(GetFat(kFileT + 2), 0x0FFFFFFFu);
+    DirEntry e{};
+    EXPECT_FALSE(Fat32LookupPath(v, "/T.BIN", &e));
+    (void)Fat32Shutdown();
+    EXPECT_FALSE(CleanBitSet());
+}
+
+// FreeClusterChain (rollback free): the same - leak from the unreadable link
+// on, report failure, keep the volume dirty.
+void TestRollbackFreeLeaksPastAFailedLink()
+{
+    const Volume* v = BuildAndMountWith(&PlantRollbackChain);
+    REQUIRE(v != nullptr);
+    ArmOnce(FatSector(kRollback + 1));
+    bool freed = true;
+    {
+        internal::Fat32VolumeGuard guard(v);
+        freed = internal_write::FreeClusterChain(*v, kRollback);
+    }
+    Disarm();
+    EXPECT_EQ(g_failed_reads, 1u);
+    EXPECT_FALSE(freed);
+    EXPECT_EQ(GetFat(kRollback), 0u);
+    EXPECT_EQ(GetFat(kRollback + 1), kRollback + 2);
+    EXPECT_EQ(GetFat(kRollback + 2), 0x0FFFFFFFu);
+    (void)Fat32Shutdown();
+    EXPECT_FALSE(CleanBitSet());
+}
+
+// Fat32AppendAtSlot inside a system-write scope, emulated exactly as
+// fs::SystemFileWriteScope does it (lock the volume, mark its slot), so the
+// reserved gate - which reads the root's link before RecordInRootDir does -
+// stands aside. Every mounted volume carries the ownership marker (Fat32Probe
+// does not adopt a foreign one), so the gate always applies otherwise.
+i64 AppendAtSlotInScope(const Volume* v, const DirEntry& e, const void* buf, u64 len)
+{
+    bool owns = false;
+    const u32 slot = internal::Fat32ScopeLockVolume(v, &owns);
+    internal::Fat32SystemWriteEnter(slot);
+    const i64 rc = Fat32AppendAtSlot(v, e.slot_pos, e.slot_gen, buf, len);
+    internal::Fat32SystemWriteLeave(slot);
+    if (owns)
+        internal::Fat32ScopeUnlockVolume(slot);
+    return rc;
+}
+
+// RecordInRootDir: when the root's link cannot be read it answers "maybe"
+// (true), so the root snapshot is refilled instead of keeping a stale size.
+void TestRecordInRootDirUnknownRefillsSnapshot()
+{
+    const Volume* v = BuildAndMountWith(&PlantSecondRootClusterFile);
+    REQUIRE(v != nullptr);
+    const DirEntry* snap = Fat32FindInRoot(v, "R.BIN");
+    REQUIRE(snap != nullptr);
+    EXPECT_EQ(snap->size_bytes, 100u);
+    DirEntry e{};
+    REQUIRE(Fat32LookupPath(v, "/R.BIN", &e));
+    const u8 data[4] = {1, 2, 3, 4};
+    Arm(FatSector(g_geo.root_cluster), /*then_succeed=*/false);
+    const i64 rc = AppendAtSlotInScope(v, e, data, sizeof(data));
+    Disarm();
+    EXPECT_TRUE(g_failed_reads > 0);
+    EXPECT_EQ(rc, static_cast<i64>(sizeof(data)));
+    // The refill was cut short by the same fault: R.BIN is absent from the
+    // snapshot, never present with the stale size 100.
+    const DirEntry* after = Fat32FindInRoot(v, "R.BIN");
+    EXPECT_TRUE(after == nullptr || after->size_bytes == 104u);
+    // Healthy device: the next append refills it completely.
+    EXPECT_EQ(AppendAtSlotInScope(v, e, data, sizeof(data)), static_cast<i64>(sizeof(data)));
+    after = Fat32FindInRoot(v, "R.BIN");
+    EXPECT_TRUE(after != nullptr && after->size_bytes == 108u);
+}
+
+// Fat32WriteInPlace: a link on the way to the target cluster that cannot be
+// read fails the write before anything is written.
+void TestWriteInPlaceFailsOnAFailedLink()
+{
+    const Volume* v = BuildAndMount();
+    REQUIRE(v != nullptr);
+    DirEntry e{};
+    REQUIRE(Fat32LookupPath(v, "/T.BIN", &e));
+    const u64 offset = 2u * g_geo.cluster_bytes + 5u; // third cluster: needs FAT[9599] and FAT[9600]
+    const u8 x = 0xEE;
+    Arm(FatSector(kFileT + 1), /*then_succeed=*/false);
+    const i64 rc = Fat32WriteInPlace(v, &e, offset, &x, 1);
+    Disarm();
+    EXPECT_TRUE(g_failed_reads > 0);
+    EXPECT_EQ(rc, -1);
+    EXPECT_EQ(ByteAt(ClusterLba(kFileT + 2), 5), 0x62u);
+    EXPECT_EQ(Fat32WriteInPlace(v, &e, offset, &x, 1), 1);
+    EXPECT_EQ(ByteAt(ClusterLba(kFileT + 2), 5), 0xEEu);
+}
+
+struct StreamCount
+{
+    u64 bytes;
+    u32 chunks;
+};
+
+bool CountChunk(const u8*, u64 len, void* ctx)
+{
+    auto* c = static_cast<StreamCount*>(ctx);
+    c->bytes += len;
+    ++c->chunks;
+    return true;
+}
+
+// Fat32ReadFileStream: a failed link or a failed data read is an error, never
+// a clean (short) end of the stream.
+void TestReadFileStreamFailsInsteadOfTruncating()
+{
+    const Volume* v = BuildAndMount();
+    REQUIRE(v != nullptr);
+    DirEntry e{};
+    REQUIRE(Fat32LookupPath(v, "/F.BIN", &e));
+    StreamCount c{};
+    Arm(FatSector(kFileF), /*then_succeed=*/false);
+    bool ok = Fat32ReadFileStream(v, &e, &CountChunk, &c);
+    Disarm();
+    EXPECT_TRUE(g_failed_reads > 0);
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(c.chunks, 1u); // the first cluster was delivered before its link
+    c = StreamCount{};
+    Arm(ClusterLba(kFileF + 1), /*then_succeed=*/false);
+    ok = Fat32ReadFileStream(v, &e, &CountChunk, &c);
+    Disarm();
+    EXPECT_TRUE(g_failed_reads > 0);
+    EXPECT_FALSE(ok);
+    c = StreamCount{};
+    EXPECT_TRUE(Fat32ReadFileStream(v, &e, &CountChunk, &c));
+    EXPECT_EQ(c.bytes, 2u * g_geo.cluster_bytes);
+}
+
 } // namespace
 
 int main()
@@ -612,6 +1010,14 @@ int main()
     TestReadFailsInsteadOfTruncating();
     TestTruncateWritesNothingAfterAFailedRead();
     TestInvalidLinksAreErrorsNotTails();
+    TestReservedGateSeesSubdirPastWalkCap();
+    TestReservedGateSeesRootRecordsPastWalkCap();
+    TestReservedGateFailsClosedOnUnknownChain();
+    TestReleaseChainLeaksPastAFailedLink();
+    TestRollbackFreeLeaksPastAFailedLink();
+    TestRecordInRootDirUnknownRefillsSnapshot();
+    TestWriteInPlaceFailsOnAFailedLink();
+    TestReadFileStreamFailsInsteadOfTruncating();
     (void)Fat32Shutdown();
     return duetos_host_test::finish_main("fat32_link_error_b2f");
 }

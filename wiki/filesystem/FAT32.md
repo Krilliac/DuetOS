@@ -187,6 +187,18 @@ slot identity fails closed outside a scope; every lookup and walk fills
 syscalls, the native and Win32 `/disk/<idx>/` routes, the kernel shell and
 in-kernel apps all reach the same gate.
 
+Every directory walk the identity gate decides from (the root pass that
+finds `/boot` and `/EFI`, the breadth-first walk of their subdirectories,
+and the root-record name lookup) uses `WalkDirOnDisk`: the whole chain up
+to the 2 MiB FAT32 directory maximum, failing (and so refusing) past it or
+on any read or link error. `WalkDirChain` is not used there because it
+stops after 64 clusters and reports the walk complete; until 2026-12 a
+reserved directory recorded past that point (a `/boot` subdirectory, or
+`/boot` itself in a long root) was never queued, and a write by identity
+into its tree was allowed. A chain-membership test (`ChainHolds`) that
+cannot read a link, or runs into a cycle, answers `Unknown`, which refuses
+and is never cached.
+
 The only way through is `fs::SystemFileWriteScope(vol)`, an RAII object that
 holds the volume lock and marks the volume for its lifetime. The volume lock
 is exclusive, so only FAT32 calls made by the scope's own task see the mark.
@@ -251,7 +263,7 @@ chain walk now aborts on `Error`:
 | `Fat32ReleaseChain` / rollback `FreeClusterChain` | stop before freeing the cluster, leak the rest (volume stays dirty, fsck probe) |
 | `WalkDirOnDisk`, `WalkDirChain` | return false (lookups fail rather than miss) |
 | `Fat32ReadFile` / `ReadAt` / `ReadFileStream` | -1 / false, never a short file |
-| reserved-path gate (`ChainHolds`) | `Unknown`, which refuses (fail closed) |
+| reserved-path gate (`ChainHolds`, and its tree walks via `WalkDirOnDisk`) | `Unknown`, which refuses (fail closed) |
 | `RecordInRootDir` | "maybe": the root snapshot is refilled |
 
 The raw `internal::ReadFatEntry` (error reads as 0x0FFFFFFF) is left only
@@ -259,9 +271,14 @@ for `Fat32Trim`, which discards free (0) entries only, so an error is the
 safe "not free". GAPs: `Fat32ListDirByCluster` returns the entries read so
 far on an I/O error, because its count API has no error channel. No
 mutator decides from that listing. `WalkDirChain` still reports a chain
-longer than 64 clusters as complete. Host test: `test_fat32_link_error_b2f`
-uses a fault device that fails chosen FAT-sector reads, including
-fail-then-succeed, plus planted free, reserved, bad and out-of-range links.
+longer than 64 clusters as complete; no write decision uses it (name probes,
+the rmdir emptiness test and the reserved-path gate all walk with
+`WalkDirOnDisk`). Host test: `test_fat32_link_error_b2f` uses a fault device
+that fails chosen sector reads (persistent, fail-then-succeed, or one-shot),
+plus planted free, reserved, bad and out-of-range links. It has a case for
+each row above (the run-reservation row through create only, not mkdir or
+rename), and for the reserved gate with `/boot` records planted past the
+64th cluster of `/boot` and of the root.
 
 ## Geometry Validation & Foreign-FAT Read-Only Interop Mount
 

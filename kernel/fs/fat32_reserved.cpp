@@ -215,7 +215,7 @@ struct RootNameCtx
     char name[sizeof(DirEntry::name)];
 };
 
-bool RootNameVisitor(const DirEntry& e, void* cx)
+bool RootNameVisitor(u64, u32, const u8*, const DirEntry& e, void* cx)
 {
     auto* c = static_cast<RootNameCtx*>(cx);
     if (e.slot_pos != c->want_pos)
@@ -237,7 +237,7 @@ struct SubdirCtx
     bool root_pass;
 };
 
-bool SubdirVisitor(const DirEntry& e, void* cx)
+bool SubdirVisitor(u64, u32, const u8*, const DirEntry& e, void* cx)
 {
     auto* c = static_cast<SubdirCtx*>(cx);
     if ((e.attributes & kAttrDirectory) == 0 || (e.attributes & kAttrVolumeId) != 0 || e.first_cluster < 2)
@@ -255,15 +255,19 @@ bool SubdirVisitor(const DirEntry& e, void* cx)
 
 // Is cluster `target` part of a reserved top directory (/boot, /EFI) or any
 // directory below one? Breadth-first over directory chains only (files are
-// never read). Children are collected by one complete WalkDirChain before the
+// never read). Children are collected by one complete WalkDirOnDisk before the
 // next walk starts, so the shared volume scratch is never reused mid-walk.
+// Every walk here is WalkDirOnDisk, never WalkDirChain: WalkDirChain stops at
+// its 64th cluster and reports the walk complete, so a reserved directory
+// record past that point would be missed and its tree answered Free.
+// WalkDirOnDisk walks the whole chain (2 MiB FAT32 bound) and fails past it.
 Verdict ClusterInReservedTree(const Volume& v, u32 target)
 {
     u32 queue[kMaxReservedDirs];
     u32 head = 0;
     u32 tail = 0;
     SubdirCtx roots{queue, &tail, false, true};
-    if (!WalkDirChain(v, v.root_cluster, &SubdirVisitor, &roots) || roots.overflow)
+    if (!WalkDirOnDisk(v, v.root_cluster, &SubdirVisitor, &roots) || roots.overflow)
         return Verdict::Unknown;
     while (head < tail)
     {
@@ -272,7 +276,7 @@ Verdict ClusterInReservedTree(const Volume& v, u32 target)
         if (held != Verdict::Free)
             return held; // Reserved, or Unknown (fail closed)
         SubdirCtx ctx{queue, &tail, false, false};
-        if (!WalkDirChain(v, dir, &SubdirVisitor, &ctx) || ctx.overflow)
+        if (!WalkDirOnDisk(v, dir, &SubdirVisitor, &ctx) || ctx.overflow)
             return Verdict::Unknown; // also a directory cycle: fail closed
     }
     return Verdict::Free;
@@ -298,7 +302,7 @@ Verdict ComputeSlotVerdict(const Volume& v, const RecordLoc& loc)
         // themselves are the reserved directory records.
         RootNameCtx ctx{};
         ctx.want_pos = Fat32SlotPosition(v, loc.lba, loc.off);
-        if (!WalkDirChain(v, v.root_cluster, &RootNameVisitor, &ctx) || !ctx.found)
+        if (!WalkDirOnDisk(v, v.root_cluster, &RootNameVisitor, &ctx) || !ctx.found)
             return Verdict::Unknown;
         return PathIsSystemReservedShape(ctx.name) ? Verdict::Reserved : Verdict::Free;
     }
