@@ -221,6 +221,17 @@ constexpr u32 kSidecarNameMax = 64;
 constexpr u32 kSidecarDataMax = 256;
 constexpr u32 kDynKeyCap = 64;
 constexpr u32 kDynPathMax = 128;
+// Per-process share of the dynamic key pool. The pool is global and its
+// contents persist in REGISTRY.HIV, so without a share one process holding
+// kCapFsWrite could claim all kDynKeyCap slots and every other process would
+// get STATUS_INSUFFICIENT_RESOURCES from NtCreateKey. A quarter of the pool
+// leaves room for at least three other writers. Auto-created parent keys
+// count against the creating process too; keys restored from the hive at
+// boot have no owner (owner_pid 0) and count against nobody.
+// GAP: the share is per process and per boot (restored keys carry no owner),
+// so a writer re-run every boot can still fill the pool over four boots —
+// revisit with a durable per-user owner persisted in the hive's k| record.
+constexpr u32 kDynKeysPerProcess = kDynKeyCap / 4;
 constexpr u32 kMaxRegWatches = 32;
 constexpr u32 kMaxRegWatchesPerProcess = 8;
 
@@ -259,6 +270,7 @@ struct DynRegKey
     bool in_use;
     u8 _pad[3];
     u32 generation;
+    u64 owner_pid; // pid that created the key this boot; 0 = restored from the hive
     char path_buf[kDynPathMax];
     RegKey key;
 };
@@ -662,9 +674,11 @@ bool IsPredefinedRoot(u64 root)
            root == kHkeyCurrentConfig;
 }
 
-// Claim a free dynamic slot for (root, path[0..len)). Caller has checked
-// that a slot is free and len < kDynPathMax; holds g_sidecar_lock.
-const RegKey* ClaimDynSlotLocked(u64 root, const char* path, u32 len)
+// Claim a free dynamic slot for (root, path[0..len)) on behalf of
+// `owner_pid`. Returns the slot index, or kDynKeyCap when none is free.
+// Caller has checked that a slot is free and len < kDynPathMax; holds
+// g_sidecar_lock.
+u32 ClaimDynSlotLocked(u64 root, const char* path, u32 len, u64 owner_pid)
 {
     for (u32 s = 0; s < kDynKeyCap; ++s)
     {
@@ -674,13 +688,57 @@ const RegKey* ClaimDynSlotLocked(u64 root, const char* path, u32 len)
             g_dyn_keys[s].path_buf[j] = path[j];
         g_dyn_keys[s].path_buf[len] = '\0';
         g_dyn_keys[s].in_use = true;
+        g_dyn_keys[s].owner_pid = owner_pid;
         g_dyn_keys[s].key.root = root;
         g_dyn_keys[s].key.path = g_dyn_keys[s].path_buf;
         g_dyn_keys[s].key.values = nullptr;
         g_dyn_keys[s].key.value_count = 0;
-        return &g_dyn_keys[s].key;
+        return s;
     }
-    return nullptr;
+    return kDynKeyCap;
+}
+
+// Free dynamic slot `i` and every sidecar value attached to its key. The
+// generation bump makes every open handle on the key fail with
+// STATUS_KEY_DELETED. Caller holds g_sidecar_lock.
+void FreeDynSlotLocked(u32 i)
+{
+    const RegKey* key = &g_dyn_keys[i].key;
+    for (u32 s = 0; s < kSidecarValueCap; ++s)
+    {
+        if (g_sidecar[s].in_use && g_sidecar[s].key == key)
+        {
+            g_sidecar[s].in_use = false;
+            g_sidecar[s].tombstone = false;
+            g_sidecar[s].key = nullptr;
+            ZeroRegBytes(g_sidecar[s].name, kSidecarNameMax);
+            g_sidecar[s].type = 0;
+            g_sidecar[s].size = 0;
+            ZeroRegBytes(g_sidecar[s].data, kSidecarDataMax);
+        }
+    }
+    g_dyn_keys[i].in_use = false;
+    ++g_dyn_keys[i].generation;
+    g_dyn_keys[i].owner_pid = 0;
+    ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
+    g_dyn_keys[i].key.root = 0;
+    g_dyn_keys[i].key.path = "";
+    g_key_meta[kRegKeyCount + i] = RegKeyMeta{};
+}
+
+// True iff `path` has no empty component: no leading or trailing '\\' and
+// no "\\\\". Every stored dynamic key path is canonical, which is what lets
+// IsDirectChild find all of a key's children by one-component prefix match.
+bool IsCanonicalRegPath(const char* path, u32 len)
+{
+    if (len == 0 || path[0] == '\\' || path[len - 1] == '\\')
+        return false;
+    for (u32 i = 1; i < len; ++i)
+    {
+        if (path[i] == '\\' && path[i - 1] == '\\')
+            return false;
+    }
+    return true;
 }
 
 // True iff the first `len` chars of `path` name an existing key.
@@ -694,27 +752,65 @@ bool PrefixKeyExistsLocked(u64 root, const char* path, u32 len)
     return LookupStaticKey(root, prefix) != nullptr || LookupDynKeyLocked(root, prefix) != nullptr;
 }
 
-// Find or create (root, path), creating missing intermediate parents so
-// EnumerateKey walks cleanly. All-or-nothing: the path length and the
-// number of free slots are checked before any slot is claimed, so a full
-// pool or an oversized path never leaves orphan parent keys behind.
-const RegKey* CreateDynKeyLocked(u64 root, const char* path, bool* created_new)
+enum class DynCreateStatus : u8
 {
-    if (created_new)
-        *created_new = false;
+    Ok,        // key found or created
+    BadPath,   // empty, non-canonical (empty component) or longer than kDynPathMax
+    PoolFull,  // not enough free slots for the key and its missing parents
+    OverQuota, // the creating process would exceed kDynKeysPerProcess
+};
+
+// Outcome of CreateDynKeyLocked. `slots[0..count)` are the slots this call
+// claimed, shallowest parent first and the requested key last, each with
+// the generation it was claimed at; RollbackCreatedKeysLocked uses them to
+// undo a create whose handle could not be handed out.
+struct DynCreateResult
+{
+    const RegKey* key;
+    DynCreateStatus status;
+    u32 count;
+    u8 slots[kDynKeyCap];
+    u32 gens[kDynKeyCap];
+};
+static_assert(kDynKeyCap <= 255, "DynCreateResult::slots stores slot indices as u8");
+
+// Find or create (root, path), creating missing intermediate parents so
+// EnumerateKey walks cleanly. All-or-nothing: the path, the number of free
+// slots and the owner's quota are checked before any slot is claimed, so a
+// refused create never leaves orphan parent keys behind. `owner_pid` is the
+// creating process (its kDynKeysPerProcess share is enforced) or 0 for a
+// hive restore (no quota). Caller holds g_sidecar_lock; `out` must not be
+// null.
+void CreateDynKeyLocked(u64 root, const char* path, u64 owner_pid, DynCreateResult* out)
+{
+    out->key = nullptr;
+    out->status = DynCreateStatus::Ok;
+    out->count = 0;
     if (const RegKey* sk = LookupStaticKey(root, path); sk != nullptr)
-        return sk;
+    {
+        out->key = sk;
+        return;
+    }
     if (const RegKey* dk = LookupDynKeyLocked(root, path); dk != nullptr)
-        return dk;
+    {
+        out->key = dk;
+        return;
+    }
     u32 len = 0;
     while (path[len] != '\0')
     {
         if (len + 1 >= kDynPathMax)
-            return nullptr; // path exceeds kDynPathMax
+        {
+            out->status = DynCreateStatus::BadPath; // path exceeds kDynPathMax
+            return;
+        }
         ++len;
     }
-    if (len == 0)
-        return nullptr;
+    if (!IsCanonicalRegPath(path, len))
+    {
+        out->status = DynCreateStatus::BadPath;
+        return;
+    }
     u32 needed = 1;
     for (u32 i = 1; i < len; ++i)
     {
@@ -722,22 +818,35 @@ const RegKey* CreateDynKeyLocked(u64 root, const char* path, bool* created_new)
             ++needed;
     }
     u32 free_slots = 0;
+    u32 owned = 0;
     for (u32 s = 0; s < kDynKeyCap; ++s)
     {
         if (!g_dyn_keys[s].in_use)
             ++free_slots;
+        else if (owner_pid != 0 && g_dyn_keys[s].owner_pid == owner_pid)
+            ++owned;
     }
     if (free_slots < needed)
-        return nullptr;
-    for (u32 i = 1; i < len; ++i)
     {
-        if (path[i] == '\\' && !PrefixKeyExistsLocked(root, path, i))
-            (void)ClaimDynSlotLocked(root, path, i);
+        out->status = DynCreateStatus::PoolFull;
+        return;
     }
-    const RegKey* key = ClaimDynSlotLocked(root, path, len);
-    if (created_new)
-        *created_new = key != nullptr;
-    return key;
+    if (owner_pid != 0 && owned + needed > kDynKeysPerProcess)
+    {
+        out->status = DynCreateStatus::OverQuota;
+        return;
+    }
+    for (u32 i = 1; i <= len; ++i)
+    {
+        if (i < len && (path[i] != '\\' || PrefixKeyExistsLocked(root, path, i)))
+            continue;
+        const u32 s = ClaimDynSlotLocked(root, path, i, owner_pid);
+        out->slots[out->count] = static_cast<u8>(s);
+        out->gens[out->count] = g_dyn_keys[s].generation;
+        ++out->count;
+        if (i == len)
+            out->key = &g_dyn_keys[s].key;
+    }
 }
 
 // Copy a NUL-terminated ASCII string out of user space into a
@@ -884,59 +993,47 @@ SidecarValue* SidecarAlloc()
 
 // ---- Op handlers ----
 
-// Concatenate a parent key's path with a subkey path into `out`.
-// Real Windows is forgiving about leading / trailing backslashes;
-// match that. Returns false on overflow (caller treats as
-// ObjectNameNotFound — a path that overflows can't possibly
-// resolve in our small static tree).
+// Concatenate a parent key's path with a subkey path into `out`, in
+// canonical form: no leading or trailing backslash and no run of
+// backslashes (an empty path component). Real Windows is forgiving about
+// stray separators; match that, and keep every key path that reaches the
+// pool canonical so "A\\\\B" cannot create keys "A\\" and "A\\\\B" that
+// IsDirectChild never counts as children of "A". Returns false on
+// overflow (caller treats as ObjectNameNotFound — a path that overflows
+// can't possibly resolve in our small tree).
 bool ConcatRegPath(const char* parent_path, const char* sub, char* out, u64 cap)
 {
+    if (cap == 0)
+        return false;
     u64 i = 0;
-    if (parent_path != nullptr)
+    const char* const parts[2] = {parent_path, sub};
+    for (u32 p = 0; p < 2; ++p)
     {
-        while (parent_path[i] != '\0')
+        const char* part = parts[p];
+        if (part == nullptr)
+            continue;
+        for (; *part != '\0'; ++part)
+        {
+            const char c = *part;
+            // A separator is kept only between two non-empty components:
+            // never first, never after another separator. A trailing one is
+            // dropped below.
+            if (c == '\\' && (i == 0 || out[i - 1] == '\\'))
+                continue;
+            if (i + 1 >= cap)
+                return false;
+            out[i++] = c;
+        }
+        // Component boundary between the parent and the subkey.
+        if (p == 0 && i > 0 && out[i - 1] != '\\')
         {
             if (i + 1 >= cap)
                 return false;
-            out[i] = parent_path[i];
-            ++i;
+            out[i++] = '\\';
         }
     }
-    // Trim a single trailing backslash on the parent so we don't
-    // produce "Software\\\\Microsoft" if the parent string happened
-    // to carry one. None of our static paths do, but defence in
-    // depth.
     if (i > 0 && out[i - 1] == '\\')
         --i;
-
-    // Skip a single leading backslash on `sub` so callers passing
-    // "\\Microsoft" don't end up with a doubled separator.
-    if (sub != nullptr && sub[0] == '\\')
-        ++sub;
-
-    // Empty sub means "open the parent again" — leave the result
-    // as just the parent path. Caller resolves it back to the same
-    // key (or fails cleanly if the parent path isn't in the tree
-    // anymore for some reason).
-    if (sub == nullptr || sub[0] == '\0')
-    {
-        out[i] = '\0';
-        return true;
-    }
-
-    // Insert separator iff the parent contributed any characters.
-    if (i > 0)
-    {
-        if (i + 1 >= cap)
-            return false;
-        out[i++] = '\\';
-    }
-    while (*sub != '\0')
-    {
-        if (i + 1 >= cap)
-            return false;
-        out[i++] = *sub++;
-    }
     out[i] = '\0';
     return true;
 }
@@ -981,9 +1078,13 @@ i64 DoOpen(arch::TrapFrame* frame)
     // would wrongly accept it as a valid predefined root.
     if (IsPredefinedRoot(parent))
     {
-        // Predefined HKEY: the subkey path is the lookup path
-        // verbatim, root is the sentinel.
+        // Predefined HKEY: the subkey path (canonicalised the same way
+        // DoCreateKey canonicalises it) is the lookup path, root is the
+        // sentinel.
         root_sentinel = parent;
+        if (!ConcatRegPath("", path_buf, concat_buf, sizeof(concat_buf)))
+            return kNtStatusObjectNameNotFound;
+        parent_path = concat_buf;
     }
     else if (parent >= core::Process::kWin32RegistryBase &&
              parent < core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
@@ -1359,7 +1460,11 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
 // NtFlushKey / RegFlushKey: rsi = open registry handle or predefined
 // HKEY. Every mutation already saves the hive, so a flush re-runs the
 // (throttled) save and reports whether the disk copy now matches the live
-// registry; a save that failed earlier is retried here.
+// registry; a save that failed earlier is retried here. The save writes
+// REGISTRY.HIV / REGISTRY.TMP on the root volume, so it carries the same
+// kCapFsWrite gate as every other path into RegistryHiveSave (subsystem
+// isolation rule 1); the handle is validated first so a bad handle reports
+// STATUS_INVALID_HANDLE / STATUS_KEY_DELETED whatever the caller's caps.
 i64 DoFlushKey(arch::TrapFrame* frame)
 {
     core::Process* proc = core::CurrentProcess();
@@ -1371,6 +1476,11 @@ i64 DoFlushKey(arch::TrapFrame* frame)
         i64 slot_status = kNtStatusInvalidHandle;
         if (SlotForHandle(proc, key_arg, &slot_status) == nullptr)
             return slot_status;
+    }
+    if (!core::ProcessHasCap(proc, core::kCapFsWrite))
+    {
+        core::RecordSandboxDenial(core::kCapFsWrite);
+        return kNtStatusAccessDenied;
     }
     switch (RegistryHiveSave())
     {
@@ -1976,6 +2086,37 @@ i64 DoEnumerateKey(arch::TrapFrame* frame)
     return kNtStatusSuccess;
 }
 
+// Undo the slots a CreateDynKeyLocked call claimed, deepest first, after
+// its handle could not be handed out. The lock was dropped in between
+// (OpAllocateSlot takes RegHandleLock, which never nests with
+// g_sidecar_lock), so another thread may have touched the new keys: a slot
+// already freed or reused (generation moved on) is skipped, and a key that
+// gained a subkey or a value is kept, because it is now someone else's
+// data. Returns true iff any claimed key was kept, in which case the
+// caller still owes the save and the change notification. Caller holds
+// g_sidecar_lock.
+bool RollbackCreatedKeysLocked(const DynCreateResult& created)
+{
+    bool kept = false;
+    for (u32 k = created.count; k-- > 0;)
+    {
+        const u32 s = created.slots[k];
+        if (!g_dyn_keys[s].in_use || g_dyn_keys[s].generation != created.gens[k])
+            continue;
+        const RegKey* key = &g_dyn_keys[s].key;
+        bool has_values = false;
+        for (u32 v = 0; v < kSidecarValueCap && !has_values; ++v)
+            has_values = g_sidecar[v].in_use && g_sidecar[v].key == key;
+        if (has_values || CountSubkeysLocked(key) != 0)
+        {
+            kept = true;
+            continue;
+        }
+        FreeDynSlotLocked(s);
+    }
+    return kept;
+}
+
 // Create-or-open a mutable key in the kernel registry.
 //   rsi = parent HKEY (predefined sentinel or open kernel reg handle)
 //   rdx = user VA of NUL-terminated ASCII subkey path
@@ -2035,27 +2176,59 @@ i64 DoCreateKey(arch::TrapFrame* frame)
     if (full_path[0] == '\0')
         return kNtStatusInvalidParameter;
 
-    bool created_new = false;
-    const RegKey* key = nullptr;
+    DynCreateResult created{};
     u32 key_gen = 0;
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
         // A parent deleted since SlotForHandle must not get a child.
         if (parent_key != nullptr && !KeyHandleLiveLocked(parent_key, parent_gen))
             return kNtStatusKeyDeleted;
-        key = CreateDynKeyLocked(root_sentinel, full_path, &created_new);
-        key_gen = KeyGenerationLocked(key);
+        CreateDynKeyLocked(root_sentinel, full_path, proc->pid, &created);
+        key_gen = KeyGenerationLocked(created.key);
     }
+    const RegKey* key = created.key;
     if (key == nullptr)
+    {
+        // ConcatRegPath already produced a canonical, non-empty path, so
+        // BadPath here means "longer than kDynPathMax"; it, a full pool and
+        // an exhausted quota all report STATUS_INSUFFICIENT_RESOURCES
+        // (advapi32 maps it to ERROR_NOT_ENOUGH_MEMORY).
+        if (created.status == DynCreateStatus::OverQuota)
+            KLOG_ONCE_WARN("subsystems/win32/registry", "per-process dynamic key quota reached");
         return kNtStatusInsufficientResources;
+    }
+    const bool created_new = created.count != 0;
 
+    // From here a failure must not leave the keys this call claimed in the
+    // pool: they would hold global (and, after the next save, persisted)
+    // slots for a create that reported failure.
+    i64 fail_status = kNtStatusSuccess;
     const i64 handle = OpAllocateSlot(proc, key, key_gen);
     if (handle < 0)
-        return kNtStatusInsufficientResources;
-    if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(out_va), &handle, sizeof(handle)))
+    {
+        fail_status = kNtStatusInsufficientResources;
+    }
+    else if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(out_va), &handle, sizeof(handle)))
     {
         ReleaseAllocatedSlot(proc, handle, key);
-        return kNtStatusInvalidParameter;
+        fail_status = kNtStatusInvalidParameter;
+    }
+    if (fail_status != kNtStatusSuccess)
+    {
+        bool kept = false;
+        if (created_new)
+        {
+            sync::SpinLockGuard guard(g_sidecar_lock);
+            kept = RollbackCreatedKeysLocked(created);
+        }
+        if (kept)
+        {
+            // Another thread built on a key this call created; it stays,
+            // so persist it and tell the watchers like any other create.
+            (void)RegistryHiveSave();
+            NotifyWatchesForKeyTreeMutation(root_sentinel, full_path);
+        }
+        return fail_status;
     }
     if (disp_va != 0)
     {
@@ -2093,6 +2266,8 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
 
     const RegKey* target_key = nullptr;
     u32 target_gen = 0;
+    const RegKey* parent_key = nullptr; // set only for the parent-handle + subkey form
+    u32 parent_gen = 0;
     u64 target_root = 0;
     char full_buf[256] = {};
     if (sub_va == 0)
@@ -2117,7 +2292,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
                  parent < core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
         {
             i64 slot_status = kNtStatusInvalidHandle;
-            const RegKey* parent_key = SlotForHandle(proc, parent, &slot_status);
+            parent_key = SlotForHandle(proc, parent, &slot_status, &parent_gen);
             if (parent_key == nullptr)
                 return slot_status;
             char parent_snapshot[kDynPathMax];
@@ -2139,6 +2314,12 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
     char del_path[kDynPathMax] = {};
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
+        // The subkey path was built from the parent's path snapshot: if the
+        // parent was deleted (and perhaps re-created) since SlotForHandle,
+        // that path names a key under a different parent. Same re-check as
+        // DoCreateKey / DoSetValue.
+        if (parent_key != nullptr && !KeyHandleLiveLocked(parent_key, parent_gen))
+            return kNtStatusKeyDeleted;
         if (target_key == nullptr)
         {
             if (LookupStaticKey(target_root, full_buf) != nullptr)
@@ -2166,23 +2347,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
                 {
                     del_root = g_dyn_keys[i].key.root;
                     CopyRegPathCapped(del_path, sizeof(del_path), g_dyn_keys[i].path_buf);
-                    for (u32 s = 0; s < kSidecarValueCap; ++s)
-                    {
-                        if (g_sidecar[s].in_use && g_sidecar[s].key == target_key)
-                        {
-                            g_sidecar[s].in_use = false;
-                            g_sidecar[s].tombstone = false;
-                            g_sidecar[s].key = nullptr;
-                            ZeroRegBytes(g_sidecar[s].name, kSidecarNameMax);
-                            ZeroRegBytes(g_sidecar[s].data, kSidecarDataMax);
-                        }
-                    }
-                    g_dyn_keys[i].in_use = false;
-                    ++g_dyn_keys[i].generation; // open handles on it now fail
-                    ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
-                    g_dyn_keys[i].key.root = 0;
-                    g_dyn_keys[i].key.path = "";
-                    g_key_meta[kRegKeyCount + i] = RegKeyMeta{};
+                    FreeDynSlotLocked(i); // open handles on it now fail
                     deleted = true;
                     break;
                 }
@@ -2831,7 +2996,9 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
         {
             return false;
         }
-        key = CreateDynKeyLocked(in->root, in->path, nullptr);
+        DynCreateResult created{};
+        CreateDynKeyLocked(in->root, in->path, 0, &created);
+        key = created.key;
         if (key == nullptr)
         {
             return false;
@@ -2900,8 +3067,10 @@ bool DynKeyRestore(const HiveKeySnapshot* in)
     {
         return false;
     }
+    DynCreateResult created{};
     sync::SpinLockGuard guard(g_sidecar_lock);
-    return CreateDynKeyLocked(in->root, in->path, nullptr) != nullptr;
+    CreateDynKeyLocked(in->root, in->path, 0, &created);
+    return created.key != nullptr;
 }
 
 void DynKeysReset()
@@ -2909,30 +3078,10 @@ void DynKeysReset()
     sync::SpinLockGuard guard(g_sidecar_lock);
     for (u32 i = 0; i < kDynKeyCap; ++i)
     {
-        if (!g_dyn_keys[i].in_use)
+        if (g_dyn_keys[i].in_use)
         {
-            continue;
+            FreeDynSlotLocked(i);
         }
-        const RegKey* key = &g_dyn_keys[i].key;
-        for (u32 s = 0; s < kSidecarValueCap; ++s)
-        {
-            if (g_sidecar[s].in_use && g_sidecar[s].key == key)
-            {
-                g_sidecar[s].in_use = false;
-                g_sidecar[s].tombstone = false;
-                g_sidecar[s].key = nullptr;
-                ZeroRegBytes(g_sidecar[s].name, kSidecarNameMax);
-                g_sidecar[s].type = 0;
-                g_sidecar[s].size = 0;
-                ZeroRegBytes(g_sidecar[s].data, kSidecarDataMax);
-            }
-        }
-        g_dyn_keys[i].in_use = false;
-        ++g_dyn_keys[i].generation;
-        ZeroRegBytes(g_dyn_keys[i].path_buf, kDynPathMax);
-        g_dyn_keys[i].key.root = 0;
-        g_dyn_keys[i].key.path = "";
-        g_key_meta[kRegKeyCount + i] = RegKeyMeta{};
     }
 }
 

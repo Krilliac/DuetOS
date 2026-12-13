@@ -6632,3 +6632,14 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_network.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_storage.cmake")
 # dp20-fix: DP-20 review fixes. test_iommu_hw_wave23 now runs a threaded IrEnableGuard contention test (acceptance A8).
 target_link_libraries(test_iommu_hw_wave23 PRIVATE Threads::Threads)
+# fu-reg: Win32 registry security follow-up ([w3b-g]): FlushKey kCapFsWrite gate, CreateKey rollback when the handle cannot be handed out, DeleteKey parent-generation re-check, canonical key paths (create, open and hive load), per-process dynamic key quota, and a threaded create/delete/set stress over the real registry locks.
+add_host_test(fureg_registry_security)
+target_compile_definitions(test_fureg_registry_security PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_fureg_registry_security
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_fureg_registry_security PRIVATE Threads::Threads)

@@ -126,8 +126,24 @@ built-in value once, with the override's type and size.
 ## App-Created Keys
 
 `RegCreateKeyEx` adds a dynamic key (64 slots, 128-byte paths) and any
-missing parents, all or nothing: a full pool or an oversized path leaves
-no orphan parent keys behind. Rules for the key set:
+missing parents, all or nothing: a full pool, an exhausted quota or an
+oversized path leaves no orphan parent keys behind, and a create whose
+handle cannot be handed out (the 8-entry per-process handle table is
+full, or the out pointer faults) rolls back the keys it claimed. A key
+another thread gave a subkey or a value in that window is kept (it is
+now someone else's data) and saved. Rules for the key set:
+
+- **Per-process quota.** One process may hold at most 16 of the 64
+  slots (a quarter; auto-created parents count against it), so one
+  writer cannot fill the persisted pool for everyone else; past it
+  `NtCreateKey` returns `STATUS_INSUFFICIENT_RESOURCES`
+  (`ERROR_NOT_ENOUGH_MEMORY`). Deleting a key returns its slot to its
+  creator's share, whoever deletes it.
+- **Paths are canonical.** Create, open and delete collapse runs of
+  backslashes and drop leading / trailing ones (`A\\B\` names
+  `A\B`), and the pool refuses any other spelling, hive records
+  included, so every key is a direct child of its parent and delete's
+  subkey check sees all of them.
 
 - **Delete refuses a key with subkeys** (`STATUS_CANNOT_DELETE`, which
   advapi32 maps to `ERROR_ACCESS_DENIED`, the Windows answer), so a
@@ -138,7 +154,8 @@ no orphan parent keys behind. Rules for the key set:
   opened at, so an operation through a handle whose key was deleted
   fails with `STATUS_KEY_DELETED` (`ERROR_KEY_DELETED`) instead of
   reaching a later key that reuses the slot. Mutators re-check the
-  generation under the lock that applies the change.
+  generation under the lock that applies the change, including the
+  parent handle of a create or a delete by subkey path.
 - Keys are persisted (next section), empty ones included. The Win32
   class string and last-write time stay boot-session only.
 
@@ -187,9 +204,13 @@ value set / delete, key create and key delete, so each mutation reaches
 the disk before the syscall returns. It returns a `HiveSaveResult`
 (`Saved`, `Unchanged`, `NoVolume`, `Blocked`, `Failed`). Mutations
 ignore it (the in-RAM change stands, as on Windows); `NtFlushKey` /
-`RegFlushKey` (op 6) validate the handle (open key or predefined root),
-re-run the save — which retries one that failed earlier — and return
-`STATUS_REGISTRY_IO_FAILED` for `Blocked` / `Failed`. Two rules keep the
+`RegFlushKey` (op 6, the real export in both advapi32.dll and
+advapi32_32.dll) validate the handle (open key or predefined root),
+then — only for a caller holding `kCapFsWrite`, like every other path
+into the save — re-run the save, which retries one that failed earlier,
+and return `STATUS_REGISTRY_IO_FAILED` for `Blocked` / `Failed`. Without
+the cap a valid handle gets `STATUS_ACCESS_DENIED` and nothing is
+written. Two rules keep the
 save cheap and safe:
 
 - **Throttle.** The pool is serialised into a candidate buffer and
@@ -229,14 +250,21 @@ saves after `RecoveryStaged`, save result codes) and
 `registry_hive.cpp` through `DoRegistry`: delete refuses a key with
 subkeys, stale handle after delete and slot reuse, overridden value
 enumerated once, all-or-nothing create, app-created keys and empty keys
-surviving a reload, `FlushKey` handle check and I/O-failure status).
+surviving a reload, `FlushKey` handle check and I/O-failure status),
+and `tests/host/test_fureg_registry_security.cpp` (`FlushKey` cap gate,
+create rollback on a full handle table and a faulting out pointer, the
+keep-what-others-built rule, parent-generation re-check on delete by
+subkey, canonical paths at create / open / hive load, the per-process
+quota, and a threaded create / set / delete stress over the real lock
+discipline).
 
 ## Capability Gates
 
-Registry read paths are open to any process. Write paths
-(`RegSetValueExW`, `RegDeleteValueW`) are gated by the surrounding NT
-syscall handler on `kCapRegistryWrite` (proposed) or, in v0,
-`kCapFsWrite` since the hive ultimately reaches the disk. See
+Registry read paths are open to any process. Every path that mutates
+the registry or writes the hive — set / delete value, create / delete
+key, and `FlushKey` — is gated in the kernel handler on `kCapFsWrite`,
+since the hive ultimately reaches the disk (`kCapRegistryWrite` is
+proposed, not implemented). See
 [Capabilities](../security/Capabilities.md). The settings app
 elevates through the broker on first write.
 
@@ -297,6 +325,11 @@ issue this syscall.
 - **Hive size cap** — 32 sidecar slots; refusal once full. Increases
   belong in a Roadmap entry.
 - **Path length cap** — 128 chars. Names — 64. Payload — 256 bytes.
+- **Key quota is per process and per boot.** Keys restored from the
+  hive have no owner, so a process that is re-run on every boot can add
+  16 more keys each boot; four boots can still fill the pool. Closing
+  that needs a durable owner (per-user, persisted in the `k|` record) —
+  a hive-format change (`// GAP:` at `kDynKeysPerProcess`).
 - **No persistence schema migration.** Format changes need a manual
   hive rewrite tool.
 - **No FAT32 root volume** — the registry is boot-volatile and

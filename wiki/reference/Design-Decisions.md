@@ -16641,3 +16641,6 @@ Rejected:
 - Enabling the AMD command buffer before IommuEn: QEMU's amd-iommu does not process commands then, so the first invalidation times out and translation stays off.
 - Loosening the AMD smoke to ignore the probe: the unchanged check still has to pass.
 - Skipping the AMD smoke entirely.
+
+### Registry key paths are canonical; the dynamic key pool has a per-process share (fu-reg, 2026-12-13)
+Every dynamic key path is stored in one canonical spelling: no leading or trailing backslash and no empty component. ConcatRegPath collapses stray separators on create / open / delete, and CreateDynKeyLocked refuses any other spelling, including hive `k|`/`v|` records. Rejected alternative: tolerating non-canonical paths and teaching IsDirectChild / CountSubkeysLocked to normalise on every comparison. That keeps two spellings of one key alive and re-opens the B42 orphan case. The 64-slot pool gives each process at most kDynKeysPerProcess = 16 slots, auto-created parents included. Restored keys have no owner. Rejected for now: a durable per-user owner, which needs a hive-format change (owner field in `k|`). A create that cannot hand out its handle rolls back the keys it claimed, but keeps any another thread built on in the window. Rejected alternative: reserving the handle slot before the create, which needs a reservation token to survive a racing Close.

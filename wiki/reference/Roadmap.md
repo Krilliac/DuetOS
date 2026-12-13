@@ -1184,8 +1184,9 @@ not done.
 - **Status:** deliberately small v0; no MSI at all.
 - **Today:** runtime writes land in a **32-slot** sidecar pool; paths are
   capped at 128 chars, names at 64, payload at 256 bytes; a full pool fails the write
-  with `STATUS_INSUFFICIENT_RESOURCES` (`SidecarAlloc` returns null,
-  `registry.cpp:1112-1117`)
+  with `STATUS_INSUFFICIENT_RESOURCES` (`SidecarAlloc` returns null); app-created
+  keys share a 64-slot pool with a 16-key per-process, per-boot share
+  (`kDynKeysPerProcess`)
   ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
   `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
   `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
@@ -1195,7 +1196,8 @@ not done.
   quota) with a full store still failing the write
   (never losing a value); raise
   the 256-byte payload cap (installers write long `REG_MULTI_SZ` / blobs);
-  keep the persisted hive format versioned; (2) `msi.dll` +
+  keep the persisted hive format versioned; the quota owner should be durable
+  (per user, persisted in the `k|` record) so it survives reboots; (2) `msi.dll` +
   `msiexec.exe` implementing the installer-visible `MsiOpenDatabase`,
   `MsiInstallProduct`, `MsiEnumProducts` family over a table/cabinet reader,
   with file writes going through `SYS_FILE_WRITE` (cap-gated, per the

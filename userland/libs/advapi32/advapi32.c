@@ -377,6 +377,18 @@ __declspec(dllexport) LSTATUS RegCloseKey(HANDLE hKey)
     return ERROR_SUCCESS;
 }
 
+__declspec(dllexport) LSTATUS RegFlushKey(HANDLE hKey)
+{
+    /* The kernel saves REGISTRY.HIV on every mutation; the flush op
+     * validates the key (open handle or predefined root), retries a save
+     * that failed, and reports ERROR_REGISTRY_IO_FAILED if the disk copy
+     * still does not match. It writes the root volume, so a process
+     * without kCapFsWrite gets ERROR_ACCESS_DENIED. */
+    const unsigned long long norm = adv_norm_hkey(hKey);
+    const long long st = adv_sys_reg3(6 /* kOpFlushKey */, (long long)norm, 0, 0);
+    return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
+}
+
 static LSTATUS reg_query_value_sys(HANDLE hKey, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
 {
     if (hKey == (HANDLE)0)

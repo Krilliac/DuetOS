@@ -8,10 +8,11 @@
 // contract against canonical Win32 inputs.
 //
 // Contract notes (cribbed from the kernel TU's comments):
-//   - Real Windows is forgiving about leading / trailing
-//     backslashes on subkey concatenation; the kernel routine
-//     trims one trailing '\\' from the parent and one leading
-//     '\\' from the sub.
+//   - Real Windows is forgiving about stray backslashes on subkey
+//     concatenation; the kernel routine produces a canonical path:
+//     no leading or trailing '\\' and no run of '\\' (an empty
+//     component), so every key path that reaches the dynamic pool
+//     is canonical.
 //   - Empty subkey reopens the parent (result == parent path).
 //   - PathEqualCi is ASCII-only case-fold (registry paths are
 //     ASCII in v0); both NUL-termination and length-equality
@@ -54,38 +55,33 @@ static bool PathEqualCi(const char* a, const char* b)
 // Mirror of kernel/subsystems/win32/registry.cpp::ConcatRegPath.
 static bool ConcatRegPath(const char* parent_path, const char* sub, char* out, u64 cap)
 {
+    if (cap == 0)
+        return false;
     u64 i = 0;
-    if (parent_path != nullptr)
+    const char* const parts[2] = {parent_path, sub};
+    for (int p = 0; p < 2; ++p)
     {
-        while (parent_path[i] != '\0')
+        const char* part = parts[p];
+        if (part == nullptr)
+            continue;
+        for (; *part != '\0'; ++part)
+        {
+            const char c = *part;
+            if (c == '\\' && (i == 0 || out[i - 1] == '\\'))
+                continue;
+            if (i + 1 >= cap)
+                return false;
+            out[i++] = c;
+        }
+        if (p == 0 && i > 0 && out[i - 1] != '\\')
         {
             if (i + 1 >= cap)
                 return false;
-            out[i] = parent_path[i];
-            ++i;
+            out[i++] = '\\';
         }
     }
     if (i > 0 && out[i - 1] == '\\')
         --i;
-    if (sub != nullptr && sub[0] == '\\')
-        ++sub;
-    if (sub == nullptr || sub[0] == '\0')
-    {
-        out[i] = '\0';
-        return true;
-    }
-    if (i > 0)
-    {
-        if (i + 1 >= cap)
-            return false;
-        out[i++] = '\\';
-    }
-    while (*sub != '\0')
-    {
-        if (i + 1 >= cap)
-            return false;
-        out[i++] = *sub++;
-    }
     out[i] = '\0';
     return true;
 }
@@ -153,6 +149,16 @@ int main()
     // 9. Trailing-backslash parent with empty sub: trim still happens.
     EXPECT_TRUE(ConcatRegPath("Software\\", "", buf, sizeof(buf)));
     EXPECT_STREQ(buf, "Software");
+
+    // 10. Runs of separators collapse and a trailing one is dropped
+    //     (fu-reg: "A\\\\B" used to create keys "A\\" and "A\\\\B" that
+    //     are not children of "A").
+    EXPECT_TRUE(ConcatRegPath("", "A\\\\B\\", buf, sizeof(buf)));
+    EXPECT_STREQ(buf, "A\\B");
+    EXPECT_TRUE(ConcatRegPath("Software\\\\", "\\\\Microsoft\\\\Windows\\\\", buf, sizeof(buf)));
+    EXPECT_STREQ(buf, "Software\\Microsoft\\Windows");
+    EXPECT_TRUE(ConcatRegPath("", "\\\\", buf, sizeof(buf)));
+    EXPECT_STREQ(buf, "");
 
     // ============================================================
     // ConcatRegPath — overflow rejection

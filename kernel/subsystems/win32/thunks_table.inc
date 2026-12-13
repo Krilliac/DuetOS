@@ -1550,7 +1550,6 @@
     {"advapi32.dll", "OpenServiceA", kOffPinReturn0},
     {"advapi32.dll", "GetSecurityInfo", kOffPinReturn0}, // ERROR_SUCCESS
     {"advapi32.dll", "SetSecurityInfo", kOffPinReturn0},
-    {"advapi32.dll", "RegFlushKey", kOffPinReturn0}, // ERROR_SUCCESS
     {"advapi32.dll", "SaferComputeTokenFromLevel", kOffPinReturn0},
     {"advapi32.dll", "SaferCreateLevel", kOffPinReturn0}, {"advapi32.dll", "SaferCloseLevel", kOffPinReturn1},
     {"advapi32.dll", "EventRegister", kOffPinReturn0}, // ERROR_SUCCESS

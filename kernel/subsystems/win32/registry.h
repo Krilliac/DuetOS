@@ -228,8 +228,10 @@ bool DynKeySnapshotAt(u32 idx, HiveKeySnapshot* out);
 
 /// Re-create one dynamic key (and any missing parents) from a hive
 /// record. Returns true when the key exists afterwards (a static key
-/// of the same path counts); false on a non-predefined root, an empty
-/// or oversized path, or a full key pool.
+/// of the same path counts); false on a non-predefined root, an empty,
+/// oversized or non-canonical path (a leading / trailing backslash or an
+/// empty component such as "A\\\\B"), or a full key pool. Restored keys
+/// have no owning process, so they count against no per-process quota.
 bool DynKeyRestore(const HiveKeySnapshot* in);
 
 /// Drop every dynamic key and every sidecar value attached to one.
