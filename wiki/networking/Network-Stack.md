@@ -167,15 +167,26 @@ surfaced to the caller.
 `kernel/net/cookies.cpp` is the per-host cookie jar consumed by the HTTP
 client and browser. It parses `Set-Cookie`, honours expiry / `Max-Age` /
 `Path` / domain matching, and persists to a FAT32 volume when one is
-mounted (`cookies.cpp:730`).
+mounted.
 
-GAPs:
+Domain= scoping and the schemeful same-site test use the full Mozilla Public
+Suffix List (ICANN + PRIVATE sections, wildcard and exception rules, IDN
+labels as punycode), generated into `kernel/net/psl_data.inc` by
+`tools/build/gen-psl.py` (D-S6; MPL-2.0 data, header kept). A Domain=
+attribute must lie inside the request host's registrable domain (same
+eTLD+1, as Chrome and Firefox require), so `Domain=blogspot.com` from
+`x.blogspot.com` and `Domain=amazonaws.com` from `x.s3.amazonaws.com` are
+both refused. At send time a domain cookie only reaches hosts with its
+Domain's registrable domain, which also covers jar-file entries. Tenants of
+a shared suffix are cross-site. Under an exception rule such as
+`!city.kobe.jp`, the exception name is the registrable domain. `__Secure-` /
+`__Host-` prefixes and SameSite are enforced: a plain-HTTP response cannot
+create or overwrite a Secure cookie (D-S4), and the browser passes each
+request's initiator site and top-level-navigation flag (D-S8).
 
-- `cookies.cpp:26` + `cookies.h:14` — no public-suffix list, so eTLD+1
-  enforcement is absent (a site cannot be stopped from setting a cookie
-  for a too-broad domain like `.com` by the PSL, only by the basic
-  domain-match rule).
-- No `__Secure-` / `__Host-` cookie-prefix handling.
+GAP: the PSL is a build-time snapshot (version line in `psl_data.inc`).
+Regenerate with `tools/build/gen-psl.py <public_suffix_list.dat> -o
+kernel/net/psl_data.inc` when it ages.
 
 ## TLS Client
 
@@ -284,10 +295,9 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   transaction, so a later answer can never satisfy an older caller. It also
   carries the owner (a PID, or `kDnsOwnerKernel`), and a superseded receipt
   reads back `superseded = true` so its caller stops waiting at once.
-  Known gap: `kernel/apps/browser.cpp` `ResolveHost` is the last caller of
-  the receipt-less `NetDnsQueryA` / `NetDnsResultRead()` pair, which can
-  observe another kernel caller's answer; once it moves to the receipt
-  API, both receipt-less overloads are deleted.
+  Every caller, including the browser's `ResolveHost` (which re-issues a
+  superseded query at most 3 times inside its 5 s budget), uses the receipt
+  API.
   (Security audit ML-03, CWE-290.)
 - **NTP** places a random cookie in the client transmit timestamp and
   accepts a response only when the server echoes it as the originate
