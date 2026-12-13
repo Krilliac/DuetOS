@@ -187,7 +187,15 @@ hand the device. The loader exists to enforce three things:
   `DUETOS_FW_TRUST_ROOT_HEADER` production root, or nothing, otherwise).
   Signatures are **required** unless `DUETOS_FW_REQUIRE_SIGNATURE=0` (the
   Debug default; a non-Debug configure with it OFF prints a CMake warning,
-  and a TU built without the define requires them). A raw (non-package)
+  and a TU built without the define requires them). `FwBlob::verified`
+  means provenance: it is true only for a package whose signature
+  verified against a trust root. An unsigned package that a
+  `DUETOS_FW_REQUIRE_SIGNATURE=0` build lets load comes back with
+  `verified = false` and the hit line reads `(duetfw package, UNSIGNED:
+  DUETOS_FW_REQUIRE_SIGNATURE=0)`; a signed one reads `(duetfw package,
+  signature verified)`. The SHA-256 digest alone proves only that the
+  envelope is self-consistent, so it never sets the flag
+  (`tests/host/test_fw_blob_provenance_w3s8.cpp`). A raw (non-package)
   blob is **trusted by the image**: the loader refuses any runtime-created
   (mutable) ramfs node, so a raw blob can only be image-baked; it is
   returned with `verified = false` and logged as `(raw, trusted by image)`.

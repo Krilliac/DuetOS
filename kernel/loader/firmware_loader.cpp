@@ -168,7 +168,12 @@ void WarnPackageRefused(const FwLoadRequest& req, const FwPackageParsed& pkg)
         FwBlob blob{};
         blob.data = pkg.payload;
         blob.size = pkg.payload_size;
-        blob.verified = true;
+        // Provenance, not just integrity: the SHA-256 digest only proves
+        // the envelope is self-consistent (anyone can compute it). An
+        // unsigned package reaches here only when this build lets it
+        // (DUETOS_FW_REQUIRE_SIGNATURE=0, the Debug default) and is
+        // reported as unverified.
+        blob.verified = pkg.signature_verified;
         blob.handle = reinterpret_cast<u64>(n);
         blob.packaged = true;
         blob.source_rebuildable = FwPackageHasFlag(pkg, kFwPackageFlagSourceRebuildable);
@@ -262,8 +267,10 @@ void FwLoaderInit()
             KLOG_INFO_S("core/fw-loader", "firmware HIT", "path", path);
             arch::SerialWrite("[fw-loader] hit ");
             arch::SerialWrite(path);
-            if (r.value().packaged)
-                arch::SerialWrite(" (duetfw package)");
+            if (r.value().packaged && r.value().verified)
+                arch::SerialWrite(" (duetfw package, signature verified)");
+            else if (r.value().packaged)
+                arch::SerialWrite(" (duetfw package, UNSIGNED: DUETOS_FW_REQUIRE_SIGNATURE=0)");
             else
                 arch::SerialWrite(" (raw, trusted by image)");
             arch::SerialWrite("\n");

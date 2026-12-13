@@ -6974,3 +6974,16 @@ host_kernel_function(w3s_e3_desktop_authz apps/browser.cpp "void OnSetCookie" w3
 # w3s-e6: netd serve policy (half-closed wire-TCP peer still gets its echo within a send budget that cannot block; idle timeout; 4-slot cap); header included verbatim.
 add_host_test(netd_serve_policy_w3s_e6)
 target_include_directories(test_netd_serve_policy_w3s_e6 PRIVATE "${CMAKE_SOURCE_DIR}/../../userland/native-apps/netd")
+# w3s-a8: FwBlob::verified is provenance (trust-root signature), not just the SHA-256 digest; real PrepareFirmwareBlob over the real package parser / RSA verifier, built signatures-optional (Debug default) and signatures-required.
+add_host_test(fw_blob_provenance_w3s8)
+add_executable(test_fw_blob_provenance_required_w3s8 test_fw_blob_provenance_w3s8.cpp)
+add_test(NAME fw_blob_provenance_required_w3s8 COMMAND test_fw_blob_provenance_required_w3s8)
+host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "bool BlobSizeAccepted" w3s8_blob_size_accepted)
+host_kernel_function(fw_blob_provenance_w3s8 loader/firmware_loader.cpp "::duetos::core::Result<FwBlob> PrepareFirmwareBlob" w3s8_prepare_firmware_blob)
+foreach(_w3s8_t test_fw_blob_provenance_w3s8 test_fw_blob_provenance_required_w3s8)
+    target_link_libraries(${_w3s8_t} PRIVATE host_test_helper)
+    target_include_directories(${_w3s8_t} BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim" "${CMAKE_CURRENT_BINARY_DIR}")
+    target_sources(${_w3s8_t} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/firmware_package.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp")
+endforeach()
+target_compile_definitions(test_fw_blob_provenance_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=0)
+target_compile_definitions(test_fw_blob_provenance_required_w3s8 PRIVATE DUETOS_BUILD_FLAVOR=1 DUETOS_FW_REQUIRE_SIGNATURE=1)
