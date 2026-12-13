@@ -19,7 +19,6 @@ constexpr u16 kRegLineControl = 3;  // LCR
 constexpr u16 kRegModemControl = 4; // MCR
 constexpr u16 kRegLineStatus = 5;   // LSR
 
-constexpr u8 kLsrDataReady = 1u << 0;
 constexpr u8 kLsrTransmitEmpty = 1u << 5;
 constexpr u8 kLcrDlab = 1u << 7;
 constexpr u8 kLcr8N1 = 0b00000011;
@@ -351,11 +350,14 @@ void SerialInit()
 
 i32 SerialReadByteNonblocking()
 {
-    // Read-side path — no spinlock. Only the serial-input pump
-    // task calls this (see kernel/core/serial_input.cpp), so
-    // there's no concurrent reader to race the LSR + RBR sequence.
-    // Two INBs total per byte; one INB per empty poll.
-    if ((Inb(kCom1Port + kRegLineStatus) & kLsrDataReady) == 0)
+    // Read-side path — no spinlock. One reader at a time: the
+    // serial-input pump task (kernel/core/serial_input.cpp), or a
+    // boot security prompt polling in kboot before the pump runs,
+    // so nothing races the LSR + RBR sequence. Two INBs total per
+    // byte; one INB per empty poll. With no UART the LSR reads 0xFF
+    // and this returns -1, so the pump's drain loop reaches its sleep
+    // instead of spinning on phantom 0xFF bytes.
+    if (!SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus)))
     {
         return -1;
     }
@@ -591,7 +593,9 @@ void SerialCom2WriteByte(u8 byte)
 
 u8 SerialCom2ReadByteBlocking()
 {
-    while ((Inb(kCom2Port + kRegLineStatus) & kLsrDataReady) == 0)
+    // SerialLsrRxReady, as on COM1: with no COM2 the LSR floats to 0xFF,
+    // and a bare data-ready test would hand the GDB stub 0xFF junk bytes.
+    while (!SerialLsrRxReady(Inb(kCom2Port + kRegLineStatus)))
     {
         // spin
     }
@@ -600,7 +604,7 @@ u8 SerialCom2ReadByteBlocking()
 
 duetos::i32 SerialCom2ReadByteNonblocking()
 {
-    if ((Inb(kCom2Port + kRegLineStatus) & kLsrDataReady) == 0)
+    if (!SerialLsrRxReady(Inb(kCom2Port + kRegLineStatus)))
     {
         return -1;
     }

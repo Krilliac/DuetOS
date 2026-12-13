@@ -913,9 +913,8 @@ void SubcmdCheckpointList()
 
 void SubcmdCheckpointSave(u32 argc, char** argv)
 {
-    if (!duetos::core::AuthIsAdmin())
+    if (!RequireAdmin("CHECKPOINT"))
     {
-        (void)RequireAdmin("CHECKPOINT");
         return;
     }
     if (argc < 4u)
@@ -1073,9 +1072,8 @@ void SubcmdCheckpointVerify(u32 argc, char** argv)
 
 void SubcmdCheckpointRemove(u32 argc, char** argv)
 {
-    if (!duetos::core::AuthIsAdmin())
+    if (!RequireAdmin("CHECKPOINT"))
     {
-        (void)RequireAdmin("CHECKPOINT");
         return;
     }
     if (argc < 3u)
@@ -1171,9 +1169,8 @@ void SubcmdLivepatchStatus()
 
 void SubcmdLivepatchSelftest()
 {
-    if (!duetos::core::AuthIsAdmin())
+    if (!RequireAdmin("LIVEPATCH"))
     {
-        (void)RequireAdmin("LIVEPATCH");
         return;
     }
     ConsoleWriteln("[livepatch] running livepatch-elf + chkpt-livepatch-sys self-tests...");

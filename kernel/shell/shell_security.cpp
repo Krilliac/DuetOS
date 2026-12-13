@@ -93,27 +93,154 @@ inline void EnsureShellProcInitialized()
                                                  duetos::core::kTickBudgetTrusted, &g_shell_proc.authorization);
 }
 
+// Owner of the leases g_shell_proc holds: the line channel and the session
+// generation (security/auth.h AuthSessionSnapshot) of the `elevate` that took
+// them. g_shell_proc is one pseudo-process for every console, so without this
+// stamp a lease taken on the keyboard would also pass RequireCap for COM1 and
+// drsh lines. Packed into one word, so a reader can never pair one elevation's
+// channel with another's generation:
+//   (generation << 3) | (channel << 1) | 1   (0: no owner, nothing honoured).
+// generation < 2^61 for any real boot (one increment per session write).
+// Written with release / read with acquire from any shell task.
+constinit u64 g_shell_elevation_owner = 0;
+
+// 1 while an `elevate` (and its broker password prompt) runs on some console.
+// Shell lines run on kernel tasks, which SchedKillByPid refuses (Protected),
+// and the broker's prompt wait is not cancellable, so the destructor is the
+// normal release. While held, g_shell_elevate_node also sits on the holding
+// task's abandonable-ownership ledger (sched.h): if a holder ever dies with
+// the slot held, the reaper frees it instead of wedging `elevate` on every
+// console. drsh lines never reach the slot (CmdElevate refuses Remote first).
+// Only the holder touches the node.
+constinit u32 g_shell_elevate_in_flight = 0;
+constinit duetos::sched::AbandonableOwnershipNode g_shell_elevate_node{};
+
+void ReleaseAbandonedElevateSlot(duetos::sched::AbandonableOwnershipNode*)
+{
+    __atomic_store_n(&g_shell_elevate_in_flight, 0u, __ATOMIC_RELEASE);
+}
+
+// RAII holder of the one `elevate` slot (task context; not copyable).
+// Claim + ledger registration, and untrack + release, each run with task
+// cancellation deferred, so the slot is never held off the ledger.
+class ElevateSlot
+{
+  public:
+    ElevateSlot()
+    {
+        duetos::sched::ScopedTaskCancellationDeferral no_cancel;
+        if (__atomic_exchange_n(&g_shell_elevate_in_flight, 1u, __ATOMIC_ACQ_REL) != 0u)
+            return;
+        g_shell_elevate_node =
+            duetos::sched::AbandonableOwnershipNode{nullptr, nullptr, nullptr, &ReleaseAbandonedElevateSlot};
+        if (!duetos::sched::SchedTrackCurrentAbandonableOwnership(&g_shell_elevate_node))
+        {
+            __atomic_store_n(&g_shell_elevate_in_flight, 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        m_held = true;
+    }
+
+    ~ElevateSlot()
+    {
+        if (!m_held)
+            return;
+        duetos::sched::ScopedTaskCancellationDeferral no_cancel;
+        // Untrack fails only if this task no longer owns the node; then the
+        // reaper (or nobody) owns the release, not us. With cancellation
+        // deferred that should not happen for a live holder: say so loudly,
+        // because the slot then stays set until the reaper runs.
+        if (duetos::sched::SchedUntrackCurrentAbandonableOwnership(&g_shell_elevate_node))
+            __atomic_store_n(&g_shell_elevate_in_flight, 0u, __ATOMIC_RELEASE);
+        else
+            KLOG_WARN("shell", "elevate slot: holder no longer owns its ledger node; slot left to the reaper");
+    }
+
+    ElevateSlot(const ElevateSlot&) = delete;
+    ElevateSlot& operator=(const ElevateSlot&) = delete;
+
+    bool Held() const { return m_held; }
+
+  private:
+    bool m_held = false;
+};
+
+constexpr u64 PackShellElevationOwner(duetos::core::AuthChannel channel, u64 generation)
+{
+    return (generation << 3) | (static_cast<u64>(channel) << 1) | 1u;
+}
+
 inline void ClearShellElevation()
 {
     EnsureShellProcInitialized();
+    __atomic_store_n(&g_shell_elevation_owner, u64{0}, __ATOMIC_RELEASE);
     duetos::security::GraceCacheExpirePid(kShellPseudoPid);
     duetos::core::ProcessCapsDisableMask(&g_shell_proc, duetos::core::CapSetTrusted().bits);
 }
 
 } // namespace
 
+// True when the calling line may spend the shell elevation leases: it is the
+// line that elevated, under the same session in the same state. A logout, a
+// new login on any console, the COM1 re-mark or a role change all move the
+// session generation, so a stale lease is never honoured even before the
+// shell's own ClearShellElevation calls run (GUI logout, AuthSetRole).
+// Callers check ProcessHasCap FIRST and this SECOND: `elevate` stamps the new
+// owner before the broker publishes the lease (under the process cap lock),
+// so a reader that saw the new lease also sees the new owner.
+bool ShellElevationOwnedByLine()
+{
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();
+    if (!session.active)
+        return false;
+    return __atomic_load_n(&g_shell_elevation_owner, __ATOMIC_ACQUIRE) ==
+           PackShellElevationOwner(ShellLineChannel(), session.generation);
+}
+
+namespace
+{
+
+// Before `elevate` asks the broker, and only once CmdElevate has checked that
+// `line` owns the session whose `generation` it captured: if the held leases
+// belong to another line or an older session state, drop them, so the broker
+// cannot re-publish them on this line without a password (its live-lease fast
+// path), and stamp this line as the owner. The stamp precedes any new lease
+// (see ShellElevationOwnedByLine).
+void ClaimShellElevationForLine(duetos::core::AuthChannel line, u64 generation)
+{
+    const u64 owner = PackShellElevationOwner(line, generation);
+    if (__atomic_load_n(&g_shell_elevation_owner, __ATOMIC_ACQUIRE) == owner)
+        return;
+    ClearShellElevation();
+    __atomic_store_n(&g_shell_elevation_owner, owner, __ATOMIC_RELEASE);
+}
+
+} // namespace
+
+// The admin rule for a shell line (security/auth.h AuthSnapshotAdminOnLine):
+// role and session console from one auth snapshot, compared with the
+// console this line arrived on. A command typed on COM1 or a drsh line while
+// a keyboard admin is logged in is not an admin command; a drsh line passes
+// only for a session opened by `login` on drsh itself.
+bool ShellLineIsAdmin()
+{
+    return duetos::core::AuthSnapshotAdminOnLine(duetos::core::AuthCurrentSession(), ShellLineChannel());
+}
+
 bool RequireCap(::duetos::core::Cap cap, const char* cmd)
 {
     using namespace duetos::core;
     using namespace duetos::security;
 
-    if (AuthIsAdmin())
+    if (ShellLineIsAdmin())
         return true;
 
     // Process authority owns the deadline. Grace-cache rows are only
     // prompt-suppression metadata and may be evicted independently.
+    // The lease must also belong to this line and session state; the
+    // lease is read before its owner (ShellElevationOwnedByLine).
     EnsureShellProcInitialized();
-    if (ProcessHasCap(&g_shell_proc, cap))
+    if (ProcessHasCap(&g_shell_proc, cap) && ShellElevationOwnedByLine())
         return true;
 
     ShellSetExit(1);
@@ -125,10 +252,14 @@ bool RequireCap(::duetos::core::Cap cap, const char* cmd)
     // Hint path: if the active user's roles WOULD grant this cap,
     // tell them which elevate command to run. Without this hint
     // an unhelpful user just sees "denied" and never discovers the
-    // broker UX.
+    // broker UX. Only for a line `elevate` would serve (CmdElevate's
+    // rule): it owns the session and is not a drsh line. The user name
+    // is a second read, but it only picks the hint text.
+    const duetos::core::AuthChannel line = ShellLineChannel();
+    const bool line_may_elevate = AuthSnapshotOwnedByLine(AuthCurrentSession(), line) && line != AuthChannel::Remote;
     const char* user = AuthCurrentUserName();
     RoleId resolved = kRbacRoleInvalid;
-    if (user != nullptr && RbacResolveElevation(user, cap, &resolved, nullptr))
+    if (line_may_elevate && user != nullptr && RbacResolveElevation(user, cap, &resolved, nullptr))
     {
         ConsoleWrite("  (your roles allow this — run `elevate ");
         // CapName returns "kCapFsWrite" etc. The elevate command
@@ -153,7 +284,10 @@ bool RequireAdmin(const char* cmd)
     // Explicit administrator-role gate. Must NOT delegate to kCapFsWrite:
     // non-admin roles such as developer may elevate kCapFsWrite for builds
     // without acquiring hardware/kernel/exec/account privileges.
-    if (AuthIsAdmin())
+    // The role is the calling line's, not the console-global one: one auth
+    // snapshot plus this line's channel (ShellLineIsAdmin's rule). The
+    // denial does not say whether an admin session is open elsewhere.
+    if (ShellLineIsAdmin())
         return true;
 
     ShellSetExit(1);
@@ -213,7 +347,7 @@ void CmdUsers()
 
 void CmdUnlock(u32 argc, char** argv)
 {
-    if (!AuthIsAdmin())
+    if (!ShellLineIsAdmin())
     {
         ConsoleWriteln("UNLOCK: PERMISSION DENIED (ADMIN ONLY)");
         return;
@@ -279,7 +413,7 @@ void CmdUnlock(u32 argc, char** argv)
 
 void CmdUseradd(u32 argc, char** argv)
 {
-    if (!AuthIsAdmin())
+    if (!ShellLineIsAdmin())
     {
         ConsoleWriteln("USERADD: PERMISSION DENIED (ADMIN ONLY)");
         return;
@@ -305,7 +439,7 @@ void CmdUseradd(u32 argc, char** argv)
 
 void CmdUserdel(u32 argc, char** argv)
 {
-    if (!AuthIsAdmin())
+    if (!ShellLineIsAdmin())
     {
         ConsoleWriteln("USERDEL: PERMISSION DENIED (ADMIN ONLY)");
         return;
@@ -347,7 +481,7 @@ void CmdPasswd(u32 argc, char** argv)
     }
     if (argc == 4)
     {
-        if (!AuthIsAdmin())
+        if (!ShellLineIsAdmin())
         {
             ConsoleWriteln("PASSWD: PERMISSION DENIED (ADMIN ONLY FOR FORCE RESET)");
             return;
@@ -374,12 +508,25 @@ void CmdPasswd(u32 argc, char** argv)
 
 void CmdLogout()
 {
-    ClearShellElevation();
-    if (!AuthIsAuthenticated())
+    // Only the line that owns the session ends it (CmdElevate's rule): one
+    // snapshot gives the session's console. A COM1 or drsh line typed while
+    // a keyboard session is open is refused here and changes nothing: the
+    // owner's session, leases and owner stamp all stay. With no session there
+    // is nothing to end and no lease is honoured (ShellElevationOwnedByLine),
+    // so that path changes nothing either.
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();
+    if (!session.active)
     {
         ConsoleWriteln("LOGOUT: NO ACTIVE SESSION");
         return;
     }
+    if (!duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel()))
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("LOGOUT: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
+        return;
+    }
+    ClearShellElevation();
     ConsoleWrite("LOGOUT: GOODBYE, ");
     ConsoleWriteln(AuthCurrentUserName());
     // Snapshot theme + window positions before the gate goes
@@ -851,16 +998,78 @@ void PrintCapBundle(u64 mask)
         ConsoleWrite("(empty)");
 }
 
-} // namespace
-
-bool ShellIsElevatedNow()
+// What `elevate` was asked for. Parsed and validated before CmdElevate
+// claims the slot or drops any lease, so a bad argument changes nothing.
+struct ElevateTarget
 {
-    EnsureShellProcInitialized();
-    // Cache metadata and Process authority expire independently; the
-    // Process snapshot is authoritative for the shell operation.
-    duetos::security::GraceCacheReap();
-    return duetos::core::ProcessCapsSnapshot(&g_shell_proc).bits != 0;
+    bool is_role;                // `elevate role <name>`: every cap in `role`
+    duetos::security::Role role; // valid when is_role
+    duetos::core::Cap cap;       // the one cap otherwise
+};
+
+// Fills `out` from argv; prints the reason and returns false on an unknown
+// role or cap.
+bool ParseElevateTarget(u32 argc, char** argv, ElevateTarget* out)
+{
+    if ((StrEq(argv[1], "role") || StrEq(argv[1], "ROLE")) && argc >= 3)
+    {
+        const duetos::security::RoleId rid = duetos::security::RbacFindRole(argv[2]);
+        if (rid == duetos::security::kRbacRoleInvalid)
+        {
+            ConsoleWrite("ELEVATE: UNKNOWN ROLE '");
+            ConsoleWrite(argv[2]);
+            ConsoleWriteln("' — run ROLES to list");
+            return false;
+        }
+        if (!duetos::security::RbacGetRole(rid, &out->role))
+        {
+            ConsoleWriteln("ELEVATE: failed to read role");
+            return false;
+        }
+        out->is_role = true;
+        return true;
+    }
+    out->cap = ParseCapArg(argv[1]);
+    if (out->cap == duetos::core::kCapNone)
+    {
+        ConsoleWrite("ELEVATE: UNKNOWN CAP '");
+        ConsoleWrite(argv[1]);
+        ConsoleWriteln("' — run ROLES to see available caps");
+        return false;
+    }
+    out->is_role = false;
+    return true;
 }
+
+// One broker request for the shell pseudo-process. The prompt names the
+// console that asked, so whoever answers at the local keyboard knows a COM1
+// request from their own.
+duetos::security::BrokerOutcome RequestShellLease(duetos::core::Cap cap, const char* reason,
+                                                  duetos::core::AuthChannel line)
+{
+    duetos::security::BrokerRequest req{};
+    req.proc = &g_shell_proc;
+    req.cap = cap;
+    req.reason = reason;
+    req.origin = line == duetos::core::AuthChannel::Serial ? "COM1 SERIAL CONSOLE" : "LOCAL KEYBOARD";
+    return duetos::security::BrokerRequestElevation(req);
+}
+
+// After the broker returns: the session the leases were asked for must still
+// be the open one in the same state (equal generation). Otherwise the owner
+// stamp is already stale, so nothing would be honoured; drop the leases as
+// well and say so.
+bool ElevationSessionUnchanged(const duetos::core::AuthSessionSnapshot& asked)
+{
+    if (duetos::core::AuthCurrentSession().generation == asked.generation)
+        return true;
+    ClearShellElevation();
+    ShellSetExit(1);
+    ConsoleWriteln("ELEVATE: SESSION CHANGED DURING THE PROMPT; ELEVATION DROPPED");
+    return false;
+}
+
+} // namespace
 
 void CmdElevate(u32 argc, char** argv)
 {
@@ -874,44 +1083,60 @@ void CmdElevate(u32 argc, char** argv)
         ConsoleWriteln("  (CAP example: FsWrite, NetAdmin, Debug — see ROLES)");
         return;
     }
+    // Only the line that owns the session acts on its elevation: one snapshot
+    // gives the session's console and generation together. A COM1 or drsh
+    // line typed while a keyboard session is open is refused here, before it
+    // can drop the owner's leases or raise a prompt on the owner's keyboard.
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();
+    const duetos::core::AuthChannel line = ShellLineChannel();
+    if (!duetos::core::AuthSnapshotOwnedByLine(session, line))
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("ELEVATE: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)");
+        return;
+    }
     if (StrEq(argv[1], "off") || StrEq(argv[1], "OFF"))
     {
-        duetos::security::GraceCacheExpirePid(kShellPseudoPid);
-        duetos::core::ProcessCapsDisableMask(&g_shell_proc, duetos::core::CapSetTrusted().bits);
+        ClearShellElevation();
         ConsoleWriteln("ELEVATE: cleared shell elevation state");
         return;
     }
-    if ((StrEq(argv[1], "role") || StrEq(argv[1], "ROLE")) && argc >= 3)
+    // The broker's password prompt reads only the local keyboard: a drsh
+    // session cannot answer it, and the local keyboard must not answer for it.
+    if (line == duetos::core::AuthChannel::Remote)
     {
-        const duetos::security::RoleId rid = duetos::security::RbacFindRole(argv[2]);
-        if (rid == duetos::security::kRbacRoleInvalid)
-        {
-            ConsoleWrite("ELEVATE: UNKNOWN ROLE '");
-            ConsoleWrite(argv[2]);
-            ConsoleWriteln("' — run ROLES to list");
-            return;
-        }
-        duetos::security::Role r{};
-        if (!duetos::security::RbacGetRole(rid, &r))
-        {
-            ConsoleWriteln("ELEVATE: failed to read role");
-            return;
-        }
-        // Walk every cap in the role's bundle. Leases and prompt-
-        // suppression metadata are per-cap, so each missing cap may
-        // prompt independently and is denied if the active user's
+        ShellSetExit(1);
+        ConsoleWriteln("ELEVATE: NOT AVAILABLE OVER DRSH (THE PROMPT READS THE LOCAL KEYBOARD)");
+        return;
+    }
+    ElevateTarget target{};
+    if (!ParseElevateTarget(argc, argv, &target))
+        return;
+    // One `elevate` at a time across every console. The owner stamp is set
+    // before the broker prompts; a second console's concurrent prompt could
+    // otherwise publish its lease under the first console's stamp.
+    const ElevateSlot slot;
+    if (!slot.Held())
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("ELEVATE: ANOTHER CONSOLE IS ELEVATING; TRY AGAIN");
+        return;
+    }
+    // Leases held for another line or an older session state are dropped
+    // here, so this line must authenticate for its own.
+    ClaimShellElevationForLine(line, session.generation);
+    if (target.is_role)
+    {
+        // Leases and prompt-suppression metadata are per-cap, so each missing
+        // cap may prompt independently and is denied if the active user's
         // roles do not also grant it.
         bool any_granted = false;
         bool any_denied = false;
         for (u32 c = 1; c < static_cast<u32>(duetos::core::kCapCount); ++c)
         {
-            if ((r.policy.cap_mask & (1ULL << c)) == 0)
+            if ((target.role.policy.cap_mask & (1ULL << c)) == 0)
                 continue;
-            duetos::security::BrokerRequest req{};
-            req.proc = &g_shell_proc;
-            req.cap = static_cast<duetos::core::Cap>(c);
-            req.reason = r.name;
-            const auto o = duetos::security::BrokerRequestElevation(req);
+            const auto o = RequestShellLease(static_cast<duetos::core::Cap>(c), target.role.name, line);
             if (o == duetos::security::BrokerOutcome::Granted)
                 any_granted = true;
             else
@@ -922,8 +1147,10 @@ void CmdElevate(u32 argc, char** argv)
                 o == duetos::security::BrokerOutcome::NoSession)
                 break;
         }
+        if (!ElevationSessionUnchanged(session))
+            return;
         ConsoleWrite("ELEVATE ROLE ");
-        ConsoleWrite(r.name);
+        ConsoleWrite(target.role.name);
         ConsoleWrite(": ");
         if (any_granted && !any_denied)
             ConsoleWriteln("full bundle granted");
@@ -933,25 +1160,15 @@ void CmdElevate(u32 argc, char** argv)
             ConsoleWriteln("denied");
         return;
     }
-    const duetos::core::Cap cap = ParseCapArg(argv[1]);
-    if (cap == duetos::core::kCapNone)
-    {
-        ConsoleWrite("ELEVATE: UNKNOWN CAP '");
-        ConsoleWrite(argv[1]);
-        ConsoleWriteln("' — run ROLES to see available caps");
+    const auto outcome = RequestShellLease(target.cap, argv[1], line);
+    if (!ElevationSessionUnchanged(session))
         return;
-    }
-    duetos::security::BrokerRequest req{};
-    req.proc = &g_shell_proc;
-    req.cap = cap;
-    req.reason = argv[1];
-    const auto outcome = duetos::security::BrokerRequestElevation(req);
     ConsoleWrite("ELEVATE: ");
     ConsoleWrite(duetos::security::BrokerOutcomeName(outcome));
     if (outcome == duetos::security::BrokerOutcome::Granted)
     {
         ConsoleWrite(" — cap ");
-        ConsoleWrite(duetos::core::CapName(cap));
+        ConsoleWrite(duetos::core::CapName(target.cap));
         ConsoleWriteln(" held for grace window");
     }
     else

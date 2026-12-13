@@ -122,7 +122,7 @@ bool DbgFeedChar(char c)
         duetos::drivers::video::WindowCycleActive();
         return true;
     }
-    if (!duetos::core::AuthIsAdmin())
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
         return false;
 
     // Cross-tab keys.
@@ -227,7 +227,7 @@ bool DbgOnWidgetEvent(u32 id)
 {
     if (id < kIdBase || id >= kIdBase + kIdCount)
         return false;
-    if (!duetos::core::AuthIsAdmin())
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
         return false;
     // Tab-bar widgets occupy ids kIdBase..kIdBase+(Tab::Count-1).
     const u32 rel = id - kIdBase;
@@ -243,7 +243,7 @@ bool DbgMouseInput(u32 sx, u32 sy, bool pressed)
 {
     if (!pressed || !g_state.inited || g_state.window == duetos::drivers::video::kWindowInvalid)
         return false;
-    if (!duetos::core::AuthIsAdmin())
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
         return false;
 
     u32 cx = 0, cy = 0, cw = 0, ch = 0;

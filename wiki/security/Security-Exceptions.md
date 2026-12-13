@@ -84,9 +84,10 @@ no session, a non-admin session, or the login gate or lock screen up,
 the guard logs `prompt suppressed ... no admin session at the console -
 default-deny` and refuses without prompting. Only the console that owns
 the admin session may answer (`GuardPromptAcceptsChannel`): a session
-opened at the COM1 login gate answers on COM1 only, any other session on
-the local keyboard only, so a serial line (IPMI SOL, a BMC) cannot
-approve for a local admin. A gate login counts as a COM1 session only if
+opened at the COM1 login gate answers on COM1 only, any other console
+session on the local keyboard only, so a serial line (IPMI SOL, a BMC)
+cannot approve for a local admin. A drsh (network) admin session gets no
+prompt and a default-deny, since neither console belongs to it. A gate login counts as a COM1 session only if
 every key typed into the gate since it came up came from COM1; mixed
 input is a local session. The owning console is checked again at the
 moment of decision. Known limit: the prompt reads the raw PS/2 ring, so a
@@ -99,6 +100,20 @@ disarms and restarts the quiet second. `n` denies at once. Authority is
 checked again at the moment of decision. All of this is pinned by
 `tests/host/test_w2g_guard_policy.cpp`, including typed streams such as
 `ls -la`, `today`, `say` and `a` early and late.
+
+COM1 is read through `arch::SerialReadByteNonblocking`, the same read the
+serial-input pump and the sealing console use: a line status of 0xFF
+means no UART decodes 0x3F8 (the floating bus; `SerialLsrRxReady` in
+`kernel/arch/x86_64/serial.h`), so it reports no byte and the receive
+register is never read. A machine without COM1 therefore never feeds the
+prompt a phantom serial byte, and the pump's drain loop still reaches its
+sleep there. Every pass takes one byte from COM1 and one from the PS/2
+ring, so a busy serial line never starves the keyboard, and the console
+that does not own the session is drained and ignored. The pre-prompt
+flush runs until the PS/2 ring is empty (`Ps2KeyboardRawPending`), so a
+key release in the queue does not end it early. The real `PromptUser`
+and `FlushPromptInput`, compiled over faked ports, are pinned by
+`tests/host/test_guard_prompt_gp.cpp`.
 
 ```
 [guard]  Wait 1s, then: Allow once [y, Enter] / Always - add exception [a, Enter] / Deny [n] - 10s default-deny. >

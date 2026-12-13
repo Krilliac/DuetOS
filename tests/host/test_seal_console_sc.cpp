@@ -3,18 +3,22 @@
 // Local-only re-provision gate), compiled verbatim over faked port I/O.
 //
 // Covers kernel TU: kernel/security/seal_console.cpp (FlushInput,
-// Com1TryRead, ReadSecretLine through SealPromptUnlock,
-// SealPromptNewPassphrase and SealConfirmReprovision). The CMake block
-// generates a shim arch/x86_64/cpu.h that declares Inb out of line, so the
-// test owns every port read: a 16550 at 0x3F8 with a receive queue, or no
-// UART at all (every COM1 port reads 0xFF, the floating ISA bus). The
-// PS/2 keyboard is a faked Ps2KeyboardTryReadChar ring; TimerTicks advances
+// ReadSecretLine through SealPromptUnlock, SealPromptNewPassphrase and
+// SealConfirmReprovision) and the COM1 read it calls,
+// kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking (extracted by the
+// gp CMake block). The CMake block generates a shim arch/x86_64/cpu.h that
+// declares Inb out of line, so the test owns every port read: a 16550 at
+// 0x3F8 with a receive queue, or no UART at all (every COM1 port reads 0xFF,
+// the floating ISA bus). The PS/2 keyboard is a faked scan-code ring behind
+// Ps2KeyboardTryReadChar / Ps2KeyboardRawPending, where a '\0' entry stands
+// for a release or modifier byte (consumed, returns 0); TimerTicks advances
 // one tick per call and releases scripted keystrokes at their tick.
 //
 //   1. A line typed entirely on PS/2 confirms the re-provision as Local.
 //   2. Any COM1 byte in the line (all of it, the Enter alone, one byte in
 //      the middle, a NUL) makes it Serial; COM1 bytes queued before the
-//      prompt are flushed and do not.
+//      prompt are flushed and do not. PS/2 keys queued before the prompt
+//      are flushed too, even behind a release byte.
 //   3. With no UART (LSR reads 0xFF) the PS/2 keyboard still answers the
 //      passphrase prompt and confirms as Local.
 //   4. A line that never ends times out after 60 s and leaves the buffer
@@ -142,6 +146,15 @@ u64 TimerTicks()
     Release();
     return now;
 }
+
+namespace
+{
+// serial.cpp's register offsets, which SerialReadByteNonblocking uses.
+constexpr u16 kRegData = 0;
+constexpr u16 kRegLineStatus = 5;
+} // namespace
+
+#include "sc_serial_read_byte.inc"
 } // namespace duetos::arch
 
 namespace duetos::drivers::input
@@ -150,9 +163,13 @@ char Ps2KeyboardTryReadChar()
 {
     if (g_ps2.empty())
         return 0;
-    const char c = g_ps2.front();
+    const char c = g_ps2.front(); // '\0' = a release / modifier byte
     g_ps2.pop_front();
     return c;
+}
+bool Ps2KeyboardRawPending()
+{
+    return !g_ps2.empty();
 }
 } // namespace duetos::drivers::input
 
@@ -303,6 +320,20 @@ void TestNoUartStillReadsPs2()
     EXPECT_EQ(len, 13u);
     EXPECT_STREQ(out, "correct horse");
     EXPECT_TRUE(g_serial_out.find("correct horse") == std::string::npos); // never echoed
+
+    // Keys typed before the prompt never leak into the passphrase, even
+    // when a release byte sits between them (the flush runs to an empty
+    // ring, not to the first 0 from Ps2KeyboardTryReadChar).
+    Reset();
+    g_com1_present = false;
+    g_ps2.push_back('x');
+    g_ps2.push_back('\0'); // the release of `x`
+    g_ps2.push_back('y');
+    Type(kPs2, "correct horse\r", 3);
+    std::memset(out, 0x55, sizeof(out));
+    EXPECT_TRUE(SealPromptUnlock(nullptr, 1, out, sizeof(out), &len));
+    EXPECT_STREQ(out, "correct horse");
+    EXPECT_EQ(len, 13u);
 }
 
 void TestTimeoutAndAbortWipe()

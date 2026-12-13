@@ -2339,7 +2339,7 @@ void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/,
         duetos::drivers::video::CompositorUnlock();
         return;
     }
-    if (!duetos::core::AuthIsAdmin())
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
     {
         duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("taskman: ending a process requires admin");
@@ -2365,7 +2365,7 @@ void OpenKillDialogForSelected()
         return;
     }
     // Same admin gate as OnKillConfirm; refuse before arming the dialog.
-    if (!duetos::core::AuthIsAdmin())
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
     {
         duetos::drivers::video::NotifyShow("taskman: ending a process requires admin");
         return;

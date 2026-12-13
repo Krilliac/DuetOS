@@ -662,17 +662,15 @@ namespace
 // that owns the session (a serial line cannot act for a local admin, nor the
 // reverse; the same rule as the guard prompt, security/auth.h AuthChannel).
 // The grant this check guards is itself bound to the calling task (block.cpp),
-// so only this line's own writes can spend it.
-// GAP: role and session channel come from two auth calls (two g_auth_lock
-// acquisitions), not one snapshot, so a logout/login between them can mix two
-// sessions — revisit when security/auth.h exposes a single-snapshot accessor.
+// so only this line's own writes can spend it. Role and console both
+// come from ONE auth snapshot (one g_auth_lock hold), so the decision names a
+// single session: a logout/login racing the check cannot pair one session's
+// admin role with another session's console.
 bool CallerMaySpendInstallGrant()
 {
-    if (!core::AuthIsAdmin())
-        return false;
-    const core::AuthChannel session = core::AuthSessionChannel();
+    const core::AuthSessionSnapshot session = core::AuthCurrentSession();
     const core::AuthChannel line = core::AuthTaskChannelOr(sched::CurrentTaskId(), core::AuthChannel::Local);
-    return session != core::AuthChannel::Remote && line == session;
+    return core::AuthSnapshotAdminOnLine(session, line) && session.channel != core::AuthChannel::Remote;
 }
 
 } // namespace

@@ -545,7 +545,7 @@ void Paint(u32 x, u32 y, u32 w, u32 h, void* cookie)
 
     // Defense-in-depth RBAC gate: never render KASLR bases, kernel .symtab,
     // process/thread tables, or memory contents for a non-admin GUI session.
-    if (!duetos::core::AuthIsAdmin())
+    if (!duetos::core::AuthLocalConsoleIsAdmin())
     {
         duetos::drivers::video::FramebufferDrawString(x + 8, y + 16, "ACCESS DENIED", kFgWarn, kBgClient);
         duetos::drivers::video::FramebufferDrawString(

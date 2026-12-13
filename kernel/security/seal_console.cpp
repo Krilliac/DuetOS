@@ -1,6 +1,5 @@
 #include "security/seal_console.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "crypto/wipe.h"
@@ -27,34 +26,24 @@ using seal::kPassphraseMinChars;
 constexpr u64 kPromptTimeoutTicks = 60 * time::kTickHz;
 constexpr u32 kNewPassphraseTries = 3;
 
-constexpr u16 kCom1LineStatus = arch::kCom1Port + 5;
-constexpr u8 kLsrDataReady = 0x01;
-// No UART decodes 0x3F8: the floating ISA bus reads all ones, so "data
-// ready" would look set forever. A real 16550 never reports every LSR bit
-// at once outside a sustained line error, whose byte is junk anyway.
-constexpr u8 kLsrNoUart = 0xFF;
-
-// One received COM1 byte (0..255), or -1 when there is none or no UART.
-// Checked on every read, so a machine without COM1 never feeds 0xFF bytes
-// into a line and never marks one serial.
-i32 Com1TryRead()
-{
-    const u8 lsr = arch::Inb(kCom1LineStatus);
-    if (lsr == kLsrNoUart || (lsr & kLsrDataReady) == 0)
-        return -1;
-    return arch::Inb(arch::kCom1Port);
-}
-
 // Drain both input channels so nothing typed before the prompt counts.
+// COM1 through SerialReadByteNonblocking, which reports no byte when no UART
+// answers (LSR reads 0xFF). The PS/2 half asks the ring whether a byte is left
+// rather than trusting Ps2KeyboardTryReadChar's 0, which a release or
+// modifier byte also returns: stopping there would leave keys typed after it
+// queued, to leak into the passphrase line.
 void FlushInput()
 {
     for (u32 i = 0; i < 512; ++i)
     {
         bool any = false;
-        if (Com1TryRead() >= 0)
+        if (arch::SerialReadByteNonblocking() >= 0)
             any = true;
-        if (drivers::input::Ps2KeyboardTryReadChar() != 0)
+        if (drivers::input::Ps2KeyboardRawPending())
+        {
+            (void)drivers::input::Ps2KeyboardTryReadChar();
             any = true;
+        }
         if (!any)
             return;
     }
@@ -120,7 +109,7 @@ bool ReadSecretLine(char* out, u32 cap, u32* out_len, bool* from_serial = nullpt
     for (;;)
     {
         LineStep step = LineStep::More;
-        const i32 serial = Com1TryRead();
+        const i32 serial = arch::SerialReadByteNonblocking();
         if (serial >= 0)
         {
             line.serial_byte = true;

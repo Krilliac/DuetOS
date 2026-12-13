@@ -55,11 +55,17 @@ constexpr u32 kPwBufSize = 64;
 // the inline prompt functions, but RunPrompt selects between the two
 // paths.
 extern u64 g_kbd_reader_tid;
-bool RunPromptDeferred(const char* reason, char* out_pw, u32 buf_size);
+bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size);
 
-bool DefaultPromptCli(const char* reason, char* out_pw, u32 out_pw_cap)
+bool DefaultPromptCli(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap)
 {
     using namespace duetos::drivers::video;
+    if (origin != nullptr && origin[0] != '\0')
+    {
+        ConsoleWrite("[elevate] requested from ");
+        ConsoleWrite(origin);
+        ConsoleWrite("\n");
+    }
     ConsoleWrite("[elevate] password required for ");
     ConsoleWrite(reason != nullptr ? reason : "(unknown)");
     ConsoleWrite(" (esc to cancel): ");
@@ -99,7 +105,7 @@ bool DefaultPromptCli(const char* reason, char* out_pw, u32 out_pw_cap)
     }
 }
 
-bool DefaultPromptGui(const char* reason, char* out_pw, u32 out_pw_cap)
+bool DefaultPromptGui(const char* reason, const char* origin, char* out_pw, u32 out_pw_cap)
 {
     using namespace duetos::drivers::video;
 
@@ -133,6 +139,12 @@ bool DefaultPromptGui(const char* reason, char* out_pw, u32 out_pw_cap)
         FramebufferDrawString(px + 8, py + 4, "ELEVATE PRIVILEGES", kAccent, kTitleBg);
         FramebufferDrawString(px + 12, py + 32, "PASSWORD FOR:", kText, kPanelBg);
         FramebufferDrawString(px + 12, py + 44, reason != nullptr ? reason : "(unknown)", kAccent, kPanelBg);
+        // Which console asked: the answer typed here grants that console.
+        if (origin != nullptr && origin[0] != '\0')
+        {
+            FramebufferDrawString(px + 12, py + 56, "FROM:", kText, kPanelBg);
+            FramebufferDrawString(px + 60, py + 56, origin, kAccent, kPanelBg);
+        }
         FramebufferFillRect(px + 12, py + 70, panel_w - 24, 20, kFieldBg);
         FramebufferDrawString(px + 16, py + 75, mask_text, kText, kFieldBg);
         FramebufferDrawString(px + 12, py + 100, "[ENTER] OK    [ESC] CANCEL", kText, kPanelBg);
@@ -190,7 +202,7 @@ bool DefaultPromptGui(const char* reason, char* out_pw, u32 out_pw_cap)
     }
 }
 
-bool RunPrompt(const char* reason, char* out_pw, u32 cap)
+bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)
 {
     if (g_prompt_hook != nullptr)
         return g_prompt_hook(reason, out_pw, cap);
@@ -200,10 +212,10 @@ bool RunPrompt(const char* reason, char* out_pw, u32 cap)
     //   * Anywhere else: post to the deferred slot and block.
     const u64 kbd_tid = g_kbd_reader_tid;
     if (kbd_tid != 0 && duetos::sched::CurrentTaskId() != kbd_tid)
-        return RunPromptDeferred(reason, out_pw, cap);
+        return RunPromptDeferred(reason, origin, out_pw, cap);
     if (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty)
-        return DefaultPromptCli(reason, out_pw, cap);
-    return DefaultPromptGui(reason, out_pw, cap);
+        return DefaultPromptCli(reason, origin, out_pw, cap);
+    return DefaultPromptGui(reason, origin, out_pw, cap);
 }
 
 void ZeroBuf(char* buf, u32 n)
@@ -229,6 +241,7 @@ void StrCopyBounded(char* dst, const char* src, u32 cap)
 // --------------------------------------------------------------------
 
 constexpr u32 kDeferredReasonMax = 48;
+constexpr u32 kDeferredOriginMax = 32;
 constexpr u32 kDeferredPasswordMax = kPwBufSize;
 
 struct DeferredSlot
@@ -237,6 +250,7 @@ struct DeferredSlot
     bool completed;
     bool result_ok;
     char reason[kDeferredReasonMax];
+    char origin[kDeferredOriginMax]; // "" when the request named no origin
     char password[kDeferredPasswordMax];
 };
 
@@ -246,7 +260,7 @@ DeferredSlot g_deferred{};
 duetos::sched::WaitQueue g_deferred_waiters{};
 u64 g_kbd_reader_tid = 0;
 
-bool RunPromptDeferred(const char* reason, char* out_pw, u32 buf_size)
+bool RunPromptDeferred(const char* reason, const char* origin, char* out_pw, u32 buf_size)
 {
     if (out_pw == nullptr || buf_size == 0)
         return false;
@@ -260,6 +274,7 @@ bool RunPromptDeferred(const char* reason, char* out_pw, u32 buf_size)
         g_deferred.completed = false;
         g_deferred.result_ok = false;
         StrCopyBounded(g_deferred.reason, reason, sizeof(g_deferred.reason));
+        StrCopyBounded(g_deferred.origin, origin, sizeof(g_deferred.origin));
         ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
         __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
     }
@@ -310,17 +325,19 @@ void BrokerSetKbdReaderTid(u64 tid)
 bool BrokerKbdReaderPumpDeferred()
 {
     char reason_local[kDeferredReasonMax] = {};
+    char origin_local[kDeferredOriginMax] = {};
     {
         duetos::sync::SpinLockGuard guard(g_deferred_lock);
         if (!g_deferred.busy || g_deferred.completed)
             return false;
-        // Snapshot the reason so we can release g_deferred_lock across the prompt UI.
+        // Snapshot reason + origin so we can release g_deferred_lock across the prompt UI.
         StrCopyBounded(reason_local, g_deferred.reason, sizeof(reason_local));
+        StrCopyBounded(origin_local, g_deferred.origin, sizeof(origin_local));
     }
 
     // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer.
     char pw_local[kPwBufSize] = {};
-    const bool ok = RunPrompt(reason_local, pw_local, sizeof(pw_local));
+    const bool ok = RunPrompt(reason_local, origin_local, pw_local, sizeof(pw_local));
 
     // Hand the result back to the waiter.
     {
@@ -418,7 +435,7 @@ BrokerOutcome BrokerRequestElevation(const BrokerRequest& req)
     for (u32 attempt = 0; attempt < kBrokerMaxAttempts; ++attempt)
     {
         ZeroBuf(pw, sizeof(pw));
-        const bool got = RunPrompt(req.reason != nullptr ? req.reason : CapName(req.cap), pw, sizeof(pw));
+        const bool got = RunPrompt(req.reason != nullptr ? req.reason : CapName(req.cap), req.origin, pw, sizeof(pw));
         if (!got)
         {
             ZeroBuf(pw, sizeof(pw));

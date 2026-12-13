@@ -273,6 +273,86 @@ login:
   `ScopedTaskCancellationDeferral`, so a slot is never claimed while off
   the ledger.
 
+### Admin authority is per line
+
+There is one session slot, but admin authority belongs to the line a
+command was typed on, not to "whoever is logged in somewhere". Every
+admin-only shell gate (`RequireAdmin`, the admin bypass of `RequireCap`,
+`useradd` / `userdel` / `unlock` / `passwd --force`, `checkpoint` /
+`livepatch`, mutating `pkg` / `rdp`) asks `ShellLineIsAdmin`:
+
+- `AuthCurrentSession()` returns role, console and a session generation
+  from one `g_auth_lock` hold, so a logout / login racing the gate cannot
+  pair one session's role with another session's console.
+- `AuthSnapshotAdminOnLine(snapshot, line)` passes only for an active
+  Admin session whose console equals the line's channel (its task
+  binding, above).
+- So a COM1 line never acts for a keyboard admin and a keyboard line never
+  acts for a COM1 admin. A drsh line passes only for a session opened by
+  `login` on drsh itself: the password was re-entered over the
+  authenticated drsh channel, so that session is Remote and its own drsh
+  lines are admin. A keyboard or COM1 admin session never makes a drsh
+  line admin.
+- The disk installer's grant check (`CallerMaySpendInstallGrant`) uses the
+  same snapshot and also refuses every Remote session, as does destroying
+  the kept auth store.
+
+The same rule covers the other places that act on admin authority:
+
+- **Shell elevation leases.** `elevate` acts on the session's own
+  authority (it may prompt for the session user's password), so it serves
+  only the line that owns the session: one snapshot, then
+  `AuthSnapshotOwnedByLine(snapshot, line)` (an active session opened on
+  this line's console). A COM1 or drsh line typed while a keyboard session
+  is open gets `ELEVATE: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)`
+  for every argument, `off` included, and touches nothing: no prompt on
+  the owner's keyboard, no lease dropped. A drsh session's own line is
+  refused too, because the broker's prompt reads only the local keyboard;
+  `elevate off` still works there. On the owning line the cap or role is
+  parsed first, then the one-at-a-time slot is taken, then the lease is
+  claimed: `elevate` grants to one shell pseudo-process shared by every
+  console, so the lease is stamped with the line's channel and the
+  generation captured in that snapshot, and held leases stamped for another
+  line or an older session state are dropped first (the broker cannot hand
+  them over without a password). `RequireCap` honours a lease only for that
+  line in that session state (`ShellElevationOwnedByLine`). The generation
+  is checked again when the broker returns; if the session changed during
+  the prompt the elevation is dropped. A logout, a new login, the COM1
+  re-mark or a role change retires the lease even where no shell-side clear
+  runs (GUI logout, `AuthSetRole`). The broker prompt names the console
+  that asked (`FROM: COM1 SERIAL CONSOLE` or `LOCAL KEYBOARD`), so whoever
+  answers at the keyboard knows which console the lease is for. The
+  `RequireCap` denial hint ("run `elevate ...`") is shown only on a line
+  `elevate` would serve.
+- **Desktop gates.** The debugger app and its launchers, Task Manager's
+  End task, Device Manager eject and the Control Center guard toggle are
+  driven by the local keyboard and mouse, so they require a Local admin
+  session (`AuthLocalConsoleIsAdmin`). A COM1 or drsh admin session gives
+  nobody admin rights at the local desktop.
+- **Guard prompt.** It reads one snapshot. It answers only on the session's
+  own console (PS/2 for Local, COM1 for Serial), shows no prompt for a drsh
+  session (default-deny: the prompt cannot read the network), and at
+  decision time requires an unchanged session generation.
+
+`AuthIsAdmin()` (the role on whichever console) remains only for display
+and the GUI pentest's precondition banners; there is no separate session
+channel getter to pair with it.
+
+The generation changes on every write to the session slot (login,
+logout, a forced end, the COM1 gate re-marking the console, a live role
+change), so two snapshots with equal generations describe the same
+session in the same state. Pinned by `tests/host/test_auth_snapshot_as.cpp`
+(the real `auth.cpp`, the real gate and lease-owner bodies, and the real
+`CmdElevate` + `RequireCap` against a recording broker stand-in) and
+`tools/test/test-auth-channel-binding-contract.py`.
+
+Known limit: text a COM1 line leaves behind for a keyboard admin to run
+later (an alias body, a script file) has no origin, so it runs with the
+keyboard line's authority when the keyboard admin runs it. Recalled
+history is different: a COM1-typed entry recalled with the arrows, `!!` or
+`!N` runs as Serial again (above). For aliases and scripts, the local
+admin choosing to run the text is the authorisation.
+
 `AuthChangePassword` enforces its own rules for every caller: the new
 password must differ from the old one, and a wrong old password counts
 toward the lockout (a locked account refuses even the right one).

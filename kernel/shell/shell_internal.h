@@ -576,23 +576,40 @@ void CmdMetrics();
 void CmdFaultInject(u32 argc, char** argv);
 
 // ---------------------------------------------------------------
-// Admin gate. Returns true if the current user has the admin role,
-// otherwise prints a denial line, klogs a warning, and returns false.
-// Used by the dispatcher's gate switch + the small handful of
-// commands that do per-subcommand admin checks (e.g. `guard`).
-// Definition lives in shell.cpp.
+// Admin gate. Returns true if the running line may act as admin
+// (ShellLineIsAdmin), otherwise prints a denial line, klogs a
+// warning, and returns false. Used by the dispatcher's gate switch
+// + the small handful of commands that do per-subcommand admin
+// checks (e.g. `guard`). Definition lives in shell_security.cpp.
 // ---------------------------------------------------------------
 bool RequireAdmin(const char* cmd);
 
+/// Silent admin predicate for the running shell line: one auth
+/// snapshot (security/auth.h AuthCurrentSession) holds an Admin
+/// session AND the line's input channel (its task binding: Serial
+/// pump, drsh Remote, else Local) equals the session's console
+/// (AuthSnapshotAdminOnLine). A Serial or drsh line never borrows a
+/// keyboard admin's session. Kernel task context.
+bool ShellLineIsAdmin();
+
 /// Cap-aware gate. Passes when:
-///   (1) the active session is `AuthRole::Admin` (legacy admin
-///       semantics — admin holds every cap implicitly), OR
-///   (2) the shell's pseudo-process holds `cap` via a live grace-
-///       cache grant (i.e. the user ran `elevate <cap>` recently).
+///   (1) ShellLineIsAdmin() (admin holds every cap implicitly, on
+///       the session's own console only), OR
+///   (2) the shell's pseudo-process holds `cap` via a live broker
+///       lease (the user ran `elevate <cap>` recently) AND that
+///       lease was taken on this line under the current session
+///       state (ShellElevationOwnedByLine). A lease taken on the
+///       keyboard does not cover a COM1 or drsh line, nor survive a
+///       logout / new login / role change.
 /// On denial: prints DENIED + the missing cap name and, if the
 /// active user's roles would grant this cap, hints at the elevate
 /// command to use.
 bool RequireCap(::duetos::core::Cap cap, const char* cmd);
+
+/// True when the shell elevation leases were taken by an `elevate`
+/// on the running line's channel under the current session
+/// generation (one auth snapshot). Kernel task context.
+bool ShellElevationOwnedByLine();
 
 // ---------------------------------------------------------------
 // Executable + low-level read commands (shell_exec.cpp). Loaders
@@ -704,12 +721,6 @@ void CmdRoles(u32 argc, char** argv);
 void CmdRoleAdd(u32 argc, char** argv);
 void CmdRoleDel(u32 argc, char** argv);
 void CmdElevations();
-
-// True iff the kernel shell currently has a live broker-granted
-// elevation. Consulted by `RequireAdmin` so a non-admin who ran
-// `elevate <cap>` can pass admin-gated commands for the grace
-// window. Lazily expires the underlying broker grant.
-bool ShellIsElevatedNow();
 
 // ---------------------------------------------------------------
 // Storage / mount / device-list commands (shell_storage.cpp).

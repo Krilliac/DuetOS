@@ -26,10 +26,32 @@ WHY
         the reaper releases the slot of a task killed mid-line, and claim /
         release run under a cancellation deferral (no leak window),
       - unlock --auth-store's final authority check and the account-table
-        snapshot it writes happen under one g_auth_lock hold.
+        snapshot it writes happen under one g_auth_lock hold,
+      - every shell admin gate is line-bound: role and session console come
+        from one auth snapshot (AuthCurrentSession, one g_auth_lock hold) and
+        must match the line's channel (AuthSnapshotAdminOnLine), so a COM1 or
+        drsh line never borrows a keyboard admin's session; the installer's
+        grant check uses the same snapshot and also refuses Remote sessions,
+      - shell elevation leases are line-bound: RequireCap's lease path also
+        needs the owner stamp `elevate` set for this line and session
+        generation, and `elevate` drops another line's leases first,
+      - `elevate` serves only the line that owns the session: one snapshot
+        (AuthSnapshotOwnedByLine) is checked before `off`, the argument
+        parse, the slot, the claim and any broker call; drsh lines never
+        reach the broker (its prompt reads the local keyboard); the claim
+        runs only after the cap / role parsed; the generation captured
+        before the prompt is re-checked after the broker returns; the
+        broker prompt names the console that asked; the RequireCap hint is
+        shown only to a line `elevate` would serve,
+      - desktop (GUI) admin gates and the guard prompt never read the
+        console-global role: GUI gates require a Local admin session, the
+        guard prompt reads one snapshot and re-checks its generation,
+      - there is no separate session-channel getter to pair with AuthIsAdmin,
+      - the session generation moves on every write to the session slot.
 
 Behaviour of the binding table and of every session/request channel pairing:
-tests/host/test_auth_persist_wave22.cpp.
+tests/host/test_auth_persist_wave22.cpp; the snapshot, the generation and the
+gate decisions: tests/host/test_auth_snapshot_as.cpp.
 """
 
 from __future__ import annotations
@@ -46,6 +68,11 @@ SHELL = (ROOT / "kernel/shell/shell.cpp").read_text(encoding="utf-8")
 SHELL_DISPATCH = (ROOT / "kernel/shell/shell_dispatch.cpp").read_text(encoding="utf-8")
 SHELL_STATE = (ROOT / "kernel/shell/shell_state.cpp").read_text(encoding="utf-8")
 AUTH = (ROOT / "kernel/security/auth.cpp").read_text(encoding="utf-8")
+AUTH_H = (ROOT / "kernel/security/auth.h").read_text(encoding="utf-8")
+INSTALLER = (ROOT / "kernel/fs/installer.cpp").read_text(encoding="utf-8")
+GUARD = (ROOT / "kernel/security/guard.cpp").read_text(encoding="utf-8")
+SHELL_DIR = ROOT / "kernel/shell"
+KERNEL_DIR = ROOT / "kernel"
 
 
 def body(src: str, signature: str) -> str:
@@ -198,6 +225,225 @@ class AuthChannelBindingContract(unittest.TestCase):
         # scope closes only after the encode.
         self.assertNotIn("\n    }\n", fn[lock:encode].replace("        }\n", ""))
         self.assertNotIn("AuthExportSnapshot(", fn)
+
+    def test_session_snapshot_is_one_lock_hold(self) -> None:
+        fn = body(AUTH, "AuthSessionSnapshot AuthCurrentSession()")
+        self.assertEqual(fn.count("SpinLockGuard guard(g_auth_lock)"), 1)
+        self.assertIn("snapshot.generation = g_session_generation;", fn)
+        for call in ("AuthIsAdmin()", "AuthCurrentRole()"):
+            self.assertNotIn(call, fn)
+        owned = body(AUTH_H, "constexpr bool AuthSnapshotOwnedByLine(")
+        self.assertIn("snapshot.active && snapshot.channel == line", owned)
+        rule = body(AUTH_H, "constexpr bool AuthSnapshotAdminOnLine(")
+        self.assertIn("AuthSnapshotOwnedByLine(snapshot, line)", rule)
+        self.assertIn("snapshot.role == AuthRole::Admin", rule)
+        # The two-read pattern (role from one call, console from another)
+        # has no API to be rebuilt from.
+        for gone in ("AuthSessionChannel", "AuthSessionOnSerial"):
+            self.assertNotIn(gone, AUTH_H)
+            self.assertNotIn(gone, AUTH)
+        local = body(AUTH, "bool AuthLocalConsoleIsAdmin()")
+        self.assertIn("AuthSnapshotAdminOnLine(AuthCurrentSession(), AuthChannel::Local)", local)
+
+    @staticmethod
+    def _innermost_block_end(src: str, at: int) -> int:
+        # Index of the brace closing the innermost block that contains `at`.
+        depth = 0
+        for i in range(at, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                if depth == 0:
+                    return i
+                depth -= 1
+        raise AssertionError("unbalanced braces after offset %d" % at)
+
+    def test_generation_bumped_on_every_session_write(self) -> None:
+        # Every statement that can write g_session (its address taken, a whole
+        # or member assignment, a copy into a member) is followed by the bump
+        # inside the same innermost block.
+        writes = [m.start() for m in re.finditer(
+            r"&g_session\b"
+            r"|(?<!Session )\bg_session\s*=(?!=)"  # not the constinit definition
+            r"|\bg_session\.\w+(?:\[[^\]]*\])?\s*=(?!=)"
+            r"|\b(?:StrCopy|MemCopy|MemSet|memcpy|memset)\(\s*&?g_session\.", AUTH)]
+        self.assertGreaterEqual(len(writes), 12)
+        for at in writes:
+            close = self._innermost_block_end(AUTH, at)
+            self.assertTrue("SessionChangedLocked();" in AUTH[at:close], AUTH[at:at + 80])
+        # The counter is written only by the bump helper.
+        bump = body(AUTH, "void SessionChangedLocked()")
+        counter_writes = [m.start() for m in re.finditer(
+            r"\+\+g_session_generation|g_session_generation\s*(?:[+\-]=|=(?!=))|g_session_generation\+\+", AUTH)]
+        self.assertEqual(len(counter_writes), 2)  # constinit definition + the bump
+        self.assertIn("++g_session_generation;", bump)
+
+    def test_shell_admin_gates_are_line_bound(self) -> None:
+        # No kernel gate reads the console-global role. The only callers left
+        # are the GUI pentest's banners / its "is the probe session really a
+        # non-admin" precondition, which describe the session, not a line.
+        allowed = {"security/auth.cpp", "security/pentest_gui.cpp"}
+        for path in sorted(KERNEL_DIR.rglob("*.cpp")):
+            rel = path.relative_to(KERNEL_DIR).as_posix()
+            if rel in allowed:
+                continue
+            src = path.read_text(encoding="utf-8", errors="replace")
+            self.assertIsNone(re.search(r"\bAuthIsAdmin\(\)", src), rel)
+        line_admin = body(SHELL_SEC, "bool ShellLineIsAdmin()")
+        self.assertIn("AuthSnapshotAdminOnLine(duetos::core::AuthCurrentSession(), ShellLineChannel())", line_admin)
+        # RequireAdmin uses the one rule, and its denial does not reveal an
+        # admin session on another console.
+        require = body(SHELL_SEC, "bool RequireAdmin(const char* cmd)")
+        self.assertIn("if (ShellLineIsAdmin())", require)
+        self.assertNotIn("AuthSnapshotAdminOnLine", require)
+        self.assertNotIn("OTHER CONSOLE", require.upper().replace("THE CONSOLE THAT OWNS", "OTHER CONSOLE"))
+        require_cap = body(SHELL_SEC, "bool RequireCap(")
+        self.assertIn("if (ShellLineIsAdmin())", require_cap)
+        whoami = SHELL_DIR / "shell_extra.cpp"
+        self.assertIn('ShellLineIsAdmin() ? "  (admin)" : ""', whoami.read_text(encoding="utf-8"))
+
+    def test_shell_elevation_leases_are_line_bound(self) -> None:
+        require_cap = body(SHELL_SEC, "bool RequireCap(")
+        # Lease first, owner second (the owner is stamped before the lease).
+        self.assertIn("ProcessHasCap(&g_shell_proc, cap) && ShellElevationOwnedByLine()", require_cap)
+        self.assertEqual(require_cap.count("ProcessHasCap("), 1)
+        owned = body(SHELL_SEC, "bool ShellElevationOwnedByLine()")
+        self.assertEqual(owned.count("AuthCurrentSession()"), 1)
+        self.assertIn("PackShellElevationOwner(ShellLineChannel(), session.generation)", owned)
+        self.assertIn("if (!session.active)", owned)
+        claim = body(SHELL_SEC, "void ClaimShellElevationForLine(duetos::core::AuthChannel line, u64 generation)")
+        self.assertIn("PackShellElevationOwner(line, generation)", claim)
+        self.assertNotIn("AuthCurrentSession", claim)  # the caller's snapshot, not a second read
+        self.assertLess(claim.index("ClearShellElevation();"),
+                        claim.index("__atomic_store_n(&g_shell_elevation_owner, owner"))
+        clear = body(SHELL_SEC, "inline void ClearShellElevation()")
+        self.assertIn("__atomic_store_n(&g_shell_elevation_owner, u64{0}", clear)
+        # Every broker call in `elevate` runs after the claim, inside the
+        # one-elevate-at-a-time guard.
+        elevate = body(SHELL_SEC, "void CmdElevate(u32 argc, char** argv)")
+        claim_at = elevate.index("ClaimShellElevationForLine(line, session.generation);")
+        busy_at = elevate.index("if (!slot.Held())")
+        self.assertLess(busy_at, claim_at)
+        # The slot is on the holder's reaper ledger, claimed and released
+        # with cancellation deferred, so a killed shell task cannot wedge it.
+        slot = SHELL_SEC[SHELL_SEC.index("class ElevateSlot"):SHELL_SEC.index("void ClaimShellElevationForLine(")]
+        ctor = slot[slot.index("    ElevateSlot()"):slot.index("    ~ElevateSlot()")]
+        self.assertLess(ctor.index("ScopedTaskCancellationDeferral no_cancel;"), ctor.index("__atomic_exchange_n("))
+        self.assertLess(ctor.index("__atomic_exchange_n("), ctor.index("SchedTrackCurrentAbandonableOwnership("))
+        dtor = slot[slot.index("    ~ElevateSlot()"):]
+        self.assertLess(dtor.index("ScopedTaskCancellationDeferral no_cancel;"),
+                        dtor.index("SchedUntrackCurrentAbandonableOwnership("))
+        release = body(SHELL_SEC, "void ReleaseAbandonedElevateSlot(")
+        self.assertIn("__atomic_store_n(&g_shell_elevate_in_flight, 0u", release)
+        self.assertNotIn("BrokerRequestElevation(", elevate)  # only through RequestShellLease
+        calls = [m.start() for m in re.finditer(r"RequestShellLease\(", elevate)]
+        self.assertEqual(len(calls), 2)  # role bundle loop + single cap
+        for at in calls:
+            self.assertLess(claim_at, at)
+        self.assertNotIn("ShellIsElevatedNow", SHELL_SEC)
+
+    def test_elevate_serves_only_the_session_owner(self) -> None:
+        elevate = body(SHELL_SEC, "void CmdElevate(u32 argc, char** argv)")
+        self.assertEqual(elevate.count("duetos::core::AuthCurrentSession()"), 1)
+        snapshot = elevate.index("const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();")
+        owned = elevate.index("if (!duetos::core::AuthSnapshotOwnedByLine(session, line))")
+        refused = elevate.index("ELEVATE: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)", owned)
+        off = elevate.index('StrEq(argv[1], "off")')
+        remote = elevate.index("if (line == duetos::core::AuthChannel::Remote)")
+        parse = elevate.index("if (!ParseElevateTarget(argc, argv, &target))")
+        slot = elevate.index("const ElevateSlot slot;")
+        claim = elevate.index("ClaimShellElevationForLine(line, session.generation);")
+        first_lease = elevate.index("RequestShellLease(")
+        # snapshot -> owner check (refusal returns) -> off -> drsh refusal ->
+        # parse -> slot -> claim -> broker.
+        order = [snapshot, owned, refused, off, remote, parse, slot, claim, first_lease]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("return;", elevate[refused:off])
+        self.assertIn("return;", elevate[remote:parse])
+        self.assertNotIn("ClearShellElevation", elevate[:off])
+        self.assertNotIn("ParseCapArg", elevate)  # parsed only in ParseElevateTarget
+        # Every lease result is checked against the captured generation
+        # before it is reported.
+        for at in [m.start() for m in re.finditer(r"RequestShellLease\(", elevate)]:
+            check = elevate.index("if (!ElevationSessionUnchanged(session))", at)
+            self.assertLess(check, elevate.index("ConsoleWrite", check))
+        unchanged = body(SHELL_SEC, "bool ElevationSessionUnchanged(")
+        self.assertIn("duetos::core::AuthCurrentSession().generation == asked.generation", unchanged)
+        self.assertLess(unchanged.index("return true;"), unchanged.index("ClearShellElevation();"))
+        lease = body(SHELL_SEC, "duetos::security::BrokerOutcome RequestShellLease(")
+        self.assertIn("req.origin = line == duetos::core::AuthChannel::Serial", lease)
+        self.assertIn("BrokerRequestElevation(req)", lease)
+        # The RequireCap hint follows the same rule.
+        require_cap = body(SHELL_SEC, "bool RequireCap(")
+        self.assertIn("AuthSnapshotOwnedByLine(AuthCurrentSession(), line) && line != AuthChannel::Remote",
+                      require_cap)
+        self.assertIn("if (line_may_elevate && user != nullptr", require_cap)
+
+    def test_logout_serves_only_the_session_owner(self) -> None:
+        logout = body(SHELL_SEC, "void CmdLogout()")
+        self.assertEqual(logout.count("duetos::core::AuthCurrentSession()"), 1)
+        self.assertNotIn("AuthIsAuthenticated", logout)
+        snapshot = logout.index("const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();")
+        inactive = logout.index("if (!session.active)")
+        owned = logout.index("if (!duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel()))")
+        refused = logout.index("LOGOUT: DENIED (THIS CONSOLE DOES NOT OWN THE SESSION)", owned)
+        clear = logout.index("ClearShellElevation();")
+        reopen = logout.index("LoginReopen();")
+        # snapshot -> no-session return -> owner check (refusal returns) ->
+        # drop the leases -> end the session. Nothing is dropped before the
+        # owner check.
+        order = [snapshot, inactive, owned, refused, clear, reopen]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("return;", logout[inactive:owned])
+        self.assertIn("return;", logout[refused:clear])
+        self.assertEqual(logout.count("ClearShellElevation"), 1)
+
+    def test_broker_prompt_names_the_requesting_console(self) -> None:
+        broker_h = (KERNEL_DIR / "security/broker.h").read_text(encoding="utf-8")
+        self.assertIn("const char* origin;", broker_h[broker_h.index("struct BrokerRequest"):])
+        broker = (KERNEL_DIR / "security/broker.cpp").read_text(encoding="utf-8")
+        run = body(broker, "bool RunPrompt(const char* reason, const char* origin, char* out_pw, u32 cap)")
+        for path in ("RunPromptDeferred(reason, origin, out_pw, cap)", "DefaultPromptCli(reason, origin, out_pw, cap)",
+                     "DefaultPromptGui(reason, origin, out_pw, cap)"):
+            self.assertIn(path, run)
+        self.assertIn("req.origin, pw, sizeof(pw))", body(broker, "BrokerOutcome BrokerRequestElevation("))
+        self.assertIn("StrCopyBounded(g_deferred.origin, origin", broker)
+        self.assertIn("RunPrompt(reason_local, origin_local,", body(broker, "bool BrokerKbdReaderPumpDeferred()"))
+        self.assertIn('"FROM:"', body(broker, "bool DefaultPromptGui("))
+        self.assertIn('"[elevate] requested from "', body(broker, "bool DefaultPromptCli("))
+
+    def test_guard_prompt_reads_one_snapshot(self) -> None:
+        fn = body(GUARD, "PromptChoice PromptUser(")
+        self.assertNotIn("AuthIsAdmin", fn)
+        self.assertNotIn("AuthIsAuthenticated", fn)
+        self.assertEqual(fn.count("const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();"),
+                         1)
+        self.assertIn("session.channel != duetos::core::AuthChannel::Remote", fn)
+        self.assertIn("session_on_serial = session.channel == duetos::core::AuthChannel::Serial", fn)
+        self.assertIn("duetos::core::AuthCurrentSession().generation != session.generation", fn)
+
+    def test_desktop_gates_require_a_local_admin(self) -> None:
+        sites = {
+            "apps/dbg.cpp": 3,
+            "apps/dbg_render.cpp": 1,
+            "apps/taskman.cpp": 2,
+            "apps/devicemgr.cpp": 1,
+            "core/boot_tasks.cpp": 1,
+            "core/menu_dispatch.cpp": 1,
+            "drivers/video/desktop_icons.cpp": 1,
+        }
+        for rel, count in sites.items():
+            src = (KERNEL_DIR / rel).read_text(encoding="utf-8")
+            self.assertEqual(src.count("duetos::core::AuthLocalConsoleIsAdmin()"), count, rel)
+
+    def test_installer_grant_check_is_one_snapshot(self) -> None:
+        fn = body(INSTALLER, "bool CallerMaySpendInstallGrant()")
+        self.assertEqual(fn.count("core::AuthCurrentSession()"), 1)
+        self.assertNotIn("AuthIsAdmin", fn)
+        self.assertIn("AuthSnapshotAdminOnLine(session, line)", fn)
+        self.assertIn("session.channel != core::AuthChannel::Remote", fn)
+        self.assertNotIn("GAP:", INSTALLER[INSTALLER.index("// The install authority"):INSTALLER.index(
+            "bool CallerMaySpendInstallGrant()")])
 
 
 if __name__ == "__main__":

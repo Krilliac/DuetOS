@@ -1062,8 +1062,10 @@ void ExecuteControlCenterAction(const duetos::drivers::video::ControlCenterActio
         // Same authority as the shell `guard advisory|enforce` path
         // (RequireCap kCapDebug, satisfied by an admin session): the
         // Control Center must not let a non-admin or session-less
-        // desktop turn image-load enforcement off.
-        if (!duetos::core::AuthIsAdmin())
+        // desktop turn image-load enforcement off. The Control Center is
+        // driven from the local desktop, so only a Local admin session
+        // counts (a COM1 / drsh admin session does not).
+        if (!duetos::core::AuthLocalConsoleIsAdmin())
         {
             recompose("guard: admin required");
             SerialWrite("[ui] cc toggle guard refused (not admin)\n");

@@ -159,7 +159,9 @@ class-of-bug that caused the incident) into enforced properties:
    installer's `BlockInstallGrant` (kernel-owned, RAII, held across the GPT
    write only, bound to one whole 512-byte-sector disk, the slot generation
    the install validated and the task that took it; taken only inside
-   `installer::Install` after an admin-session check on the calling line).
+   `installer::Install` after an admin-session check on the calling line:
+   one `AuthCurrentSession` snapshot holds an admin session that is not
+   Remote, and the line's channel is that session's console).
    Only that task's writes are exempted: a write to the same disk from any
    other task during the window (a `mkfs <target> ERASE` typed on another
    console, a RAID member write) is refused under Deny and never marked. It
@@ -172,9 +174,11 @@ class-of-bug that caused the incident) into enforced properties:
    write alike: a read-back equal to the mark moves the baseline, a different
    one reports `BootSectorModified`, a failed read-back sets the baseline to
    the mark. Releasing the grant clears every record, so a reinstall that
-   rewrites an identical PMBR cannot launder a later tamper. Known limit: the
-   admin check reads the session role and channel in two auth calls, not one
-   snapshot (auth has no single-snapshot accessor yet).
+   rewrites an identical PMBR cannot launder a later tamper. The same
+   line-bound admin rule gates every admin-only shell command that can reach
+   a disk (`mkfs <target> ERASE`, `install`, `bootslot`): a command typed on
+   COM1 or a drsh line while a keyboard admin is logged in is refused
+   ([Auth-and-Login](Auth-and-Login.md), "Admin authority is per line").
 2. **Default-inert capability.** Every physical-state mutator (voltage /
    RAPL / thermal, fan PWM, TX power, out-of-EDID timings, TRIM / erase,
    any firmware / NVRAM write) compiles behind a kernel capability that is

@@ -85,6 +85,17 @@ struct Session
 
 constinit Session g_session = {};
 
+// Session generation (AuthSessionSnapshot::generation): bumped under
+// g_auth_lock by every write to g_session, so a snapshot names one session in
+// one state. Kept outside Session because the session writes SecureZero it.
+constinit u64 g_session_generation = 0;
+
+// Caller holds g_auth_lock and has just written g_session.
+void SessionChangedLocked()
+{
+    ++g_session_generation;
+}
+
 // Per-task input channels (AuthTaskChannelBind): drsh session tasks bind
 // Remote around each shell line. Protected by g_auth_lock.
 // Kernel build: a binding is also registered on the bound task's
@@ -930,6 +941,7 @@ void AuthInit()
             SecureZero(&g_accounts[i], sizeof(Account));
         }
         SecureZero(&g_session, sizeof(Session));
+        SessionChangedLocked();
         g_accounts[0] = default_admin;
         g_accounts[0].password_gen = NextPasswordGenLocked();
         g_accounts[1] = default_guest;
@@ -1058,6 +1070,7 @@ void AuthEndBootSelfTestWindow()
         {
             SecureZero(&g_session, sizeof(Session));
             g_session.role = AuthRole::Guest;
+            SessionChangedLocked();
             dropped_session = true;
         }
     }
@@ -1354,19 +1367,24 @@ void AuthMarkSessionSerialConsole()
     if (g_session.active)
     {
         g_session.channel = AuthChannel::Serial;
+        SessionChangedLocked();
     }
 }
 
-bool AuthSessionOnSerial()
+AuthSessionSnapshot AuthCurrentSession()
 {
     duetos::sync::SpinLockGuard guard(g_auth_lock);
-    return g_session.active && g_session.channel == AuthChannel::Serial;
+    AuthSessionSnapshot snapshot{};
+    snapshot.active = g_session.active;
+    snapshot.role = g_session.active ? g_session.role : AuthRole::Guest;
+    snapshot.channel = g_session.active ? g_session.channel : AuthChannel::Local;
+    snapshot.generation = g_session_generation;
+    return snapshot;
 }
 
-AuthChannel AuthSessionChannel()
+bool AuthLocalConsoleIsAdmin()
 {
-    duetos::sync::SpinLockGuard guard(g_auth_lock);
-    return g_session.active ? g_session.channel : AuthChannel::Local;
+    return AuthSnapshotAdminOnLine(AuthCurrentSession(), AuthChannel::Local);
 }
 
 #if !defined(DUETOS_HOST_TEST)
@@ -1525,6 +1543,7 @@ bool AuthLoginOn(const char* username, const char* password, AuthChannel channel
             g_session.role = a->role;
             g_session.channel = channel; // the COM1 login gate marks Serial afterwards
             StrCopy(g_session.name, a->name, kAuthNameMax);
+            SessionChangedLocked();
             ok = true;
         }
     }
@@ -1546,6 +1565,7 @@ void AuthLogout()
         {
             SecureZero(&g_session, sizeof(Session));
             g_session.role = AuthRole::Guest;
+            SessionChangedLocked();
         }
     }
     if (was_active)
@@ -1791,6 +1811,7 @@ bool AuthSetRole(const char* username, AuthRole role)
         if (g_session.active && StrEqual(g_session.name, a->name))
         {
             g_session.role = role;
+            SessionChangedLocked();
         }
         should_persist = changed && g_initialized && !g_persist_suspended;
     }
@@ -2493,6 +2514,7 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
             }
         }
         SecureZero(&g_session, sizeof(Session));
+        SessionChangedLocked();
     }
     return true;
 }

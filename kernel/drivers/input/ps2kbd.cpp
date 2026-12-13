@@ -916,6 +916,11 @@ char Ps2KeyboardTryReadChar()
     return resolved;
 }
 
+bool Ps2KeyboardRawPending()
+{
+    return g_ring_head != g_ring_tail;
+}
+
 namespace
 {
 

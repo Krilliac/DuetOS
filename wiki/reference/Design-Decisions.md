@@ -16454,3 +16454,34 @@ The FAT32 system-reserved gate (fat32_reserved.cpp) decides only from WalkDirOnD
   (`tools/test/linux-dyn-smoke.sh`), not a `profile-boot-smoke.sh`
   profile.** It needs a host musl package and a full-disk `elfexec=` boot,
   which the CI runners do not carry. It joins CI when a runner stages musl.
+
+### Auth: admin authority and shell elevation are per line, from one session snapshot (lane as, 2026-12-13)
+There is one session slot, but authority belongs to the line a request arrived on. `AuthCurrentSession()` returns role, console and a session generation from a single `g_auth_lock` hold. It is the only way to read the session's console: `AuthSessionChannel()` / `AuthSessionOnSerial()` were removed so the two-read pattern cannot come back. `AuthSnapshotOwnedByLine(snapshot, line)` (an active session opened on this line's console) is the ownership rule. `AuthSnapshotAdminOnLine` is that rule plus the Admin role.
+- **Shell admin gates** (`RequireAdmin`, the admin bypass of `RequireCap`, account commands, checkpoint/livepatch, mutating pkg/rdp) and the installer grant check pass only when `AuthSnapshotAdminOnLine(snapshot, line)` holds. The installer and the kept-auth-store replacement also refuse every Remote session.
+- **Desktop gates** (debugger app and its launchers, Task Manager End task, Device Manager eject, Control Center guard toggle) use `AuthLocalConsoleIsAdmin()`, because their input is the local keyboard and mouse.
+- **`elevate` serves only the session owner.**
+  - It takes one snapshot and refuses any line that does not own the session, whatever the argument, `off` included. The refusal comes before it can drop a lease or raise a prompt.
+  - It refuses drsh even for a drsh session, because the broker prompt reads only the local keyboard.
+  - On the owning line it validates the cap or role, takes the one-at-a-time slot, then claims: it drops leases stamped for another line or an older generation, and stamps (line, captured generation) before the broker publishes.
+  - It re-checks the generation when the broker returns and drops the elevation if the session changed during the prompt.
+  - The broker prompt names the console that asked (`BrokerRequest::origin`).
+  - `RequireCap` honours a lease only for its stamp (`ShellElevationOwnedByLine`). Its hint is shown only on a line `elevate` would serve.
+- **`logout` follows `elevate`'s owner rule.** It takes one snapshot and refuses a line that does not own the session (`LOGOUT: DENIED`), so a COM1 or drsh line typed while a keyboard session is open cannot end that session or drop its leases and owner stamp. With no session open there is nothing to end.
+- **The guard prompt** reads one snapshot, gives a Remote session no prompt, and at decision time requires an unchanged generation.
+
+Rejected:
+- Reading the role and the console in two calls: a logout/login between them pairs one session's role with another's console.
+- The console-global role (`AuthIsAdmin()`) as a gate, shell or GUI. A COM1 or drsh line typed while a keyboard admin is logged in passed every admin gate (`mkfs <target> ERASE`), and a COM1 or drsh admin session gave the local desktop admin rights.
+- One shell elevation shared by all consoles: a keyboard `elevate` let COM1 and drsh lines pass `RequireCap`.
+- Letting any line run `elevate`, with the lease merely stamped for that line. The broker authorises against the console-global session and prompts on the local keyboard, so a COM1 or drsh line could raise a password prompt that the keyboard user answers, taking a lease for itself. It could also drop the owner's leases with no password (`elevate anything`, `elevate off`).
+- Letting any line run `logout`: a COM1 or drsh line could end the keyboard owner's session and leases with no password.
+
+`AuthIsAdmin()` remains only for display and pentest banners.
+
+### Boot security prompts and the serial-input pump share one COM1 read that treats LSR 0xFF as no UART; prompt flushes drain the PS/2 ring until it is empty (2026-12-13, lane gp)
+The image guard prompt, the sealing console and the serial-input pump all read COM1 through `arch::SerialReadByteNonblocking`, whose `SerialLsrRxReady` (`kernel/arch/x86_64/serial.h`) treats an LSR of 0xFF (no UART decodes 0x3F8, the floating ISA bus) as no byte, so the receive register is not read. The COM2 reads the GDB stub uses (`SerialCom2ReadByteBlocking`, `SerialCom2ReadByteNonblocking`) apply the same `SerialLsrRxReady` test, so a machine without COM2 never hands the stub 0xFF junk bytes; no bare data-ready test is left in `serial.cpp`. Each prompt pass takes one byte from COM1 and one from the PS/2 ring. Pre-prompt flushes run while `Ps2KeyboardRawPending()` is true. This keeps the per-read rule of the sealing console entry above, now in one read shared by every caller instead of a private copy in `seal_console.cpp`.
+
+Rejected:
+- A per-caller `LSR & 1` check, which reads a phantom 0xFF byte on every poll on machines without COM1: it fed a COM1-owned guard session's key machine, marked seal lines Serial, and left the pump's drain loop spinning without ever sleeping.
+- "COM1 first, PS/2 only if no serial byte", which lets a busy line starve the keyboard.
+- A flush that stops at the first 0 from `Ps2KeyboardTryReadChar`, because a key release also returns 0, so keys typed after it stay queued: a stray 'n' denies the guard prompt, and pre-typed text leaks into a passphrase.

@@ -967,7 +967,7 @@ void TestStoreMigrationUnreadableAndChangeRules()
     const u32 writes_gate = store.write_calls;
     const std::vector<u8> kept = store.blob;
     EXPECT_TRUE(AuthLogin("admin", kRecoveredPw)); // AuthLogin = a Local session
-    EXPECT_TRUE(AuthSessionChannel() == kL);
+    EXPECT_TRUE(AuthCurrentSession().channel == kL);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kS, kRecoveredPw) == AuthReplaceResult::WrongChannel);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kR, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kL, "not-the-password") == AuthReplaceResult::BadPassword);
@@ -975,16 +975,16 @@ void TestStoreMigrationUnreadableAndChangeRules()
     EXPECT_TRUE(AuthReplaceUnreadableStore(kL, "") == AuthReplaceResult::BadPassword);
     // A Serial session (shell login typed on COM1, or the COM1 gate's mark).
     EXPECT_TRUE(AuthLoginOn("admin", kRecoveredPw, kS));
-    EXPECT_TRUE(AuthSessionChannel() == kS && AuthSessionOnSerial());
+    EXPECT_TRUE(AuthCurrentSession().channel == kS);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::WrongChannel);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kR, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
     EXPECT_TRUE(AuthLogin("admin", kRecoveredPw));
     AuthMarkSessionSerialConsole();
-    EXPECT_TRUE(AuthSessionChannel() == kS);
+    EXPECT_TRUE(AuthCurrentSession().channel == kS);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::WrongChannel);
     // A Remote (drsh) session: refused from every channel, its own included.
     EXPECT_TRUE(AuthLoginOn("admin", kRecoveredPw, kR));
-    EXPECT_TRUE(AuthSessionChannel() == kR && !AuthSessionOnSerial());
+    EXPECT_TRUE(AuthCurrentSession().channel == kR);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kL, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kS, kRecoveredPw) == AuthReplaceResult::RemoteRefused);
     EXPECT_TRUE(AuthReplaceUnreadableStore(kR, kRecoveredPw) == AuthReplaceResult::RemoteRefused);

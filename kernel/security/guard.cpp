@@ -553,21 +553,6 @@ void LogReport(const ImageDescriptor& desc, const Report& r)
     }
 }
 
-// ---------------------------------------------------------------
-// Terminal (serial) prompt.
-// ---------------------------------------------------------------
-
-// Non-blocking "is a char ready on COM1?".
-bool SerialRxReady()
-{
-    return (arch::Inb(arch::kCom1Port + 5) & 0x01) != 0;
-}
-
-u8 SerialRxChar()
-{
-    return arch::Inb(arch::kCom1Port);
-}
-
 // HpetTicksToMs lived here until the VBox/HPET-absent compat fix
 // moved the guard-prompt timeout off HPET onto TimerTicks. The
 // commented-out reference in the call site (search "HpetTicksToMs")
@@ -974,18 +959,21 @@ struct GateOptions
 constexpr u64 kPromptIdleTicks = 100;
 
 // Drain both prompt channels. Bounded so a stuck RX line cannot wedge us.
+// The PS/2 half asks the ring whether a byte is left rather than trusting
+// Ps2KeyboardTryReadChar's 0, which a release or modifier byte also returns:
+// stopping there would leave a key typed after it queued for the prompt.
 void FlushPromptInput()
 {
     for (u32 i = 0; i < 512; ++i)
     {
         bool any = false;
-        if (SerialRxReady())
+        if (arch::SerialReadByteNonblocking() >= 0)
         {
-            (void)SerialRxChar();
             any = true;
         }
-        if (duetos::drivers::input::Ps2KeyboardTryReadChar() != 0)
+        if (duetos::drivers::input::Ps2KeyboardRawPending())
         {
+            (void)duetos::drivers::input::Ps2KeyboardTryReadChar();
             any = true;
         }
         if (!any)
@@ -998,8 +986,8 @@ void FlushPromptInput()
 PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
     // Unified prompt: draws the modal dialog (if framebuffer is
-    // live) AND emits the serial text. Answer accepted from
-    // whichever channel responds first. 10s default-deny.
+    // live) AND emits the serial text. Only the console that owns
+    // the admin session may answer (see below). 10s default-deny.
     using arch::SerialWrite;
 
     // Only an authenticated admin with the login gate / lock screen down
@@ -1007,8 +995,14 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // login gate, early boot) gets a default-deny without a prompt: the
     // prompt reads raw PS/2 + COM1, so otherwise anyone at the console,
     // or a process timing a spawn while the user types, could approve.
-    if (!GuardPromptAuthorized(duetos::core::AuthIsAuthenticated(), duetos::core::AuthIsAdmin(),
-                               duetos::core::LoginIsActive()))
+    // Role and console come from ONE auth snapshot, so they name one
+    // session. The prompt reads only PS/2 and COM1, so a drsh (Remote)
+    // session cannot answer it and gets no prompt: otherwise a network
+    // admin session would let whoever is at the local keyboard approve.
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSession();
+    const bool session_admin_at_console =
+        session.role == duetos::core::AuthRole::Admin && session.channel != duetos::core::AuthChannel::Remote;
+    if (!GuardPromptAuthorized(session.active, session_admin_at_console, duetos::core::LoginIsActive()))
     {
         SerialWrite("[guard] prompt suppressed for ");
         SerialWrite(desc.name);
@@ -1070,46 +1064,46 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeou
     // Only the console that owns the admin session may answer (a COM1 gate
     // login answers on COM1, everything else on the local keyboard). The
     // other channel is drained and ignored.
-    const bool session_on_serial = duetos::core::AuthSessionOnSerial();
+    const bool session_on_serial = session.channel == duetos::core::AuthChannel::Serial;
     for (;;)
     {
         // Both channels feed the same decision table. `channel` only
         // colours the log line; the mapping from key to choice is
-        // identical either way.
+        // identical either way. Every pass takes one byte from each
+        // source, so a busy COM1 never starves the keyboard and the
+        // other console's input is drained rather than left queued.
+        // SerialReadByteNonblocking reports no byte when no UART answers
+        // at 0x3F8 (LSR reads 0xFF), so a machine without COM1 never
+        // yields a phantom serial key.
+        const i32 serial = arch::SerialReadByteNonblocking();
+        // GAP: reads the raw PS/2 ring only, so a USB (HID) keyboard cannot answer and the prompt
+        // times out to default-deny on USB-only machines (fail-safe) - revisit when HID keys reach a
+        // kernel-owned console input queue the prompt can read.
+        const char keyboard = duetos::drivers::input::Ps2KeyboardTryReadChar();
         char key = 0;
         const char* channel = "";
-        if (SerialRxReady())
+        // GuardPromptAcceptsChannel admits exactly one channel per
+        // session, so at most one of these two takes the pass's key.
+        if (serial >= 0 && GuardPromptAcceptsChannel(session_on_serial, true))
         {
-            const char c = static_cast<char>(SerialRxChar());
-            if (GuardPromptAcceptsChannel(session_on_serial, true))
-            {
-                key = c;
-                channel = " (serial)\n";
-            }
+            key = static_cast<char>(serial);
+            channel = " (serial)\n";
         }
-        if (key == 0)
+        else if (keyboard != 0 && GuardPromptAcceptsChannel(session_on_serial, false))
         {
-            // GAP: reads the raw PS/2 ring only, so a USB (HID) keyboard cannot answer and the prompt
-            // times out to default-deny on USB-only machines (fail-safe) - revisit when HID keys reach a
-            // kernel-owned console input queue the prompt can read.
-            const char c = duetos::drivers::input::Ps2KeyboardTryReadChar();
-            if (c != 0 && GuardPromptAcceptsChannel(session_on_serial, false))
-            {
-                key = c;
-                channel = " (keyboard)\n";
-            }
+            key = keyboard;
+            channel = " (keyboard)\n";
         }
 
         const PromptKeyResult step = keys.Feed(key, arch::TimerTicks());
         if (step == PromptKeyResult::AllowOnce || step == PromptKeyResult::AllowAlways)
         {
             // Re-check authority at decision time: the session may have
-            // ended or been locked while the prompt was up.
-            // The owning console must not have changed either (a new
-            // session opened from the other channel meanwhile).
-            if (!GuardPromptAuthorized(duetos::core::AuthIsAuthenticated(), duetos::core::AuthIsAdmin(),
-                                       duetos::core::LoginIsActive()) ||
-                duetos::core::AuthSessionOnSerial() != session_on_serial)
+            // ended or been locked while the prompt was up. The answering
+            // session must be the one the prompt was shown for, in the same
+            // state: an unchanged session generation rules out a logout, a
+            // new login on either console, a COM1 re-mark and a role change.
+            if (duetos::core::AuthCurrentSession().generation != session.generation || duetos::core::LoginIsActive())
             {
                 SerialWrite("\n[guard] admin session gone during prompt: default-deny\n");
                 DrawModalDecision("*** DENIED: NO ADMIN SESSION ***", 0xEE6666);

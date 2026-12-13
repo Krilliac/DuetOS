@@ -370,7 +370,7 @@ void DesktopIconActivate(int index)
     // Enforce admin RBAC on the kernel debugger ("Inspect") launcher so a
     // non-admin guest GUI session cannot open live kernel memory/symbols.
     const WindowHandle dbg_win = duetos::apps::dbg::DbgWindow();
-    if (dbg_win != kWindowInvalid && target == dbg_win && !duetos::core::AuthIsAdmin())
+    if (dbg_win != kWindowInvalid && target == dbg_win && !duetos::core::AuthLocalConsoleIsAdmin())
     {
         NotifyShowKind("debugger requires admin", NotifyKind::Warning);
         return;

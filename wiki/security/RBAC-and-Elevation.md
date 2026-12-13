@@ -114,7 +114,7 @@ must use an explicit trusted elevation surface first.
 | `roles` / `roles me`       | REAL — list all roles / list the active user's memberships     |
 | `roleadd` / `roledel`      | REAL — admin-gated membership management                       |
 | `elevations`               | REAL — dump live grace-cache rows                              |
-| `RequireAdmin` integration | REAL — composes on top of `RequireCap(kCapFsWrite)`            |
+| `RequireAdmin` integration | REAL — explicit admin-role gate, line-bound; never `kCapFsWrite` |
 | `RequireCap(cap, cmd)` per-cap gating | REAL — fine-grained gate at shell sites               |
 | Win32 `NtAdjustPrivilegesToken` routing | REAL — enable-but-not-held routes to broker via deferred prompt |
 | Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot (foundation for Argon2id) |
@@ -131,19 +131,41 @@ must use an explicit trusted elevation surface first.
 `RequireCap(cap, cmd_name)` is the fine-grained admin gate. It passes
 when:
 
-1. The active session is `AuthRole::Admin` (admin holds every cap
-   implicitly), OR
+1. The running line is an admin line (`ShellLineIsAdmin`: an
+   `AuthRole::Admin` session whose console is the one the line was typed
+   on, see [Auth-and-Login](Auth-and-Login.md); admin holds every cap
+   implicitly there), OR
 2. The shell pseudo-process holds the specific `cap` in its effective
    Process snapshot — i.e. the user ran `elevate <cap>` and its
-   positive-duration lease has not expired.
+   positive-duration lease has not expired — AND that `elevate` ran on
+   this line under the current session state. The shell pseudo-process
+   is shared by every console, so `elevate` stamps its leases with the
+   line's channel and the session generation (`ShellElevationOwnedByLine`):
+   a lease taken on the keyboard does not cover a COM1 or drsh line, and a
+   logout, new login, COM1 re-mark or role change retires it.
+
+`elevate` itself serves only the line that owns the session
+(`AuthSnapshotOwnedByLine`: an active session opened on this line's
+console, read in one snapshot). Any other line is refused before it can
+drop a lease or raise a prompt, whatever it asked for; a drsh line is
+refused even for its own session, because the broker prompt reads only the
+local keyboard. On the owning line the cap or role is validated first;
+then, holding the one-at-a-time slot, `elevate` drops leases stamped for
+another line or an older session state (the broker's live-lease fast path
+would otherwise re-grant them without a password), stamps its own, asks the
+broker, and re-checks the session generation when the broker returns
+(a session change during the prompt drops the elevation). The prompt shows
+which console asked (`FROM: ...`).
 
 A non-admin `netop` who runs `elevate NetAdmin` can now run
 `firewall` and `fwpolicy` (gated on `kCapNetAdmin`) without being
 root. The same netop running `elevate FsWrite` does NOT unlock
 firewall — the cap they elevated for is different from the cap the
-command requires. Each command picks the most appropriate cap; the
-default `RequireAdmin` composes on top of `RequireCap(kCapFsWrite)`
-for sites that don't yet have a more specific mapping.
+command requires. Each command picks the most appropriate cap; sites
+without a more specific mapping use `RequireAdmin`, an explicit
+admin-role gate that never delegates to `kCapFsWrite` (a `developer`
+who elevated `FsWrite` for builds gains no hardware, kernel, exec or
+account authority).
 
 On denial, `RequireCap` consults the role table for the active
 user and, if their roles WOULD grant the missing cap, prints a
@@ -153,7 +175,7 @@ non-discoverable UX trapped users in "denied" loops.
 Migrated sites:
   - `firewall` / `fwpolicy` → `kCapNetAdmin`
   - `guard mode advisory|enforce|off` → `kCapDebug`
-  - Everything else still goes through `RequireAdmin` → `kCapFsWrite`.
+  - Everything else still goes through `RequireAdmin` (admin role only).
   Sites can migrate one at a time as their natural cap becomes
   clear.
 

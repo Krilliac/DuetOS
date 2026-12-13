@@ -281,7 +281,9 @@ void CmdId()
     ConsoleWrite(name);
     ConsoleWrite("  role=");
     ConsoleWrite(RoleNameStr(role));
-    ConsoleWriteln(AuthIsAdmin() ? "  (admin)" : "");
+    // "(admin)" means admin on THIS line (ShellLineIsAdmin), the same rule
+    // the admin gates apply; role= above is the session's account role.
+    ConsoleWriteln(ShellLineIsAdmin() ? "  (admin)" : "");
 }
 
 void CmdGroups()

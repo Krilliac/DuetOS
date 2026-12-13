@@ -555,7 +555,7 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
              // app's own-registered window via its handle accessor.
              // Admin-gated to prevent non-admin KASLR / kernel-memory leaks.
     {
-        if (!duetos::core::AuthIsAdmin())
+        if (!duetos::core::AuthLocalConsoleIsAdmin())
         {
             duetos::drivers::video::NotifyShowKind("debugger requires admin",
                                                    duetos::drivers::video::NotifyKind::Warning);

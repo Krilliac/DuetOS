@@ -1391,7 +1391,7 @@ void ClickEject()
     target.class_code = d.class_code;
     target.subclass = d.subclass;
     target.prog_if = d.prog_if;
-    target.caller_is_admin = duetos::core::AuthIsAdmin();
+    target.caller_is_admin = duetos::core::AuthLocalConsoleIsAdmin();
     target.already_detached = IsDeviceDetached(d.addr);
     target.driver_supports_detach = detail::VirtioSupportsDetach(d.vendor_id, d.device_id, d.class_code, d.subclass);
 

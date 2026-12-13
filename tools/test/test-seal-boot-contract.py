@@ -53,6 +53,8 @@ SEAL_BOOT = (KERNEL / "security/seal_boot.cpp").read_text(encoding="utf-8") + (
     KERNEL / "security/seal_console.cpp"
 ).read_text(encoding="utf-8")
 CONSOLE = (KERNEL / "security/seal_console.cpp").read_text(encoding="utf-8")
+SERIAL_CPP = (KERNEL / "arch/x86_64/serial.cpp").read_text(encoding="utf-8")
+SERIAL_H = (KERNEL / "arch/x86_64/serial.h").read_text(encoding="utf-8")
 SYSVOL = (KERNEL / "fs/system_volume.cpp").read_text(encoding="utf-8")
 SEAL_KEY = (KERNEL / "security/seal_key.cpp").read_text(encoding="utf-8")
 SEAL_STORE = (KERNEL / "security/seal_store.cpp").read_text(encoding="utf-8")
@@ -226,13 +228,24 @@ class SealBootContract(unittest.TestCase):
     def test_console_polls_both_sources_and_ignores_absent_uart(self) -> None:
         # Mythos (sealing slice 4): a missing UART reads LSR 0xFF, which looked
         # like data forever and starved the PS/2 keyboard.
-        com1 = body(CONSOLE, "i32 Com1TryRead(")
-        self.assertIn("constexpr u8 kLsrNoUart = 0xFF;", CONSOLE)
-        self.assertIn("lsr == kLsrNoUart", com1)
-        outside = CONSOLE.replace(com1, "")
-        self.assertNotIn("arch::Inb(", outside, "a COM1 port read bypasses Com1TryRead's no-UART check")
+        # The console reads COM1 only through the serial driver's read, whose
+        # line-status test treats 0xFF as no UART.
+        self.assertNotIn("arch::Inb(", CONSOLE, "a COM1 port read bypasses SerialReadByteNonblocking's no-UART check")
+        read_byte = body(SERIAL_CPP, "i32 SerialReadByteNonblocking(")
+        self.assertIn("SerialLsrRxReady(Inb(kCom1Port + kRegLineStatus))", read_byte)
+        self.assertIn("return lsr != 0xFF && (lsr & 0x01) != 0;", SERIAL_H)
+        # COM2 (the GDB stub's port) uses the same readiness test: with no
+        # COM2 a bare data-ready bit fed the stub 0xFF junk.
+        for com2_read in ("u8 SerialCom2ReadByteBlocking(", "duetos::i32 SerialCom2ReadByteNonblocking("):
+            self.assertIn("SerialLsrRxReady(Inb(kCom2Port + kRegLineStatus))", body(SERIAL_CPP, com2_read))
+        self.assertNotIn("kLsrDataReady", SERIAL_CPP, "a receive-ready test bypasses SerialLsrRxReady")
         read_line = body(CONSOLE, "bool ReadSecretLine(")
-        self.assertIn("Com1TryRead()", read_line)
+        self.assertIn("arch::SerialReadByteNonblocking()", read_line)
+        # The flush drains until the PS/2 ring is empty: TryReadChar's 0 also
+        # means "consumed a release", so stopping there leaves keys queued.
+        flush = body(CONSOLE, "void FlushInput(")
+        self.assertIn("Ps2KeyboardRawPending()", flush)
+        self.assertNotIn("Ps2KeyboardTryReadChar() != 0", flush)
         self.assertIn("line.serial_byte = true;", read_line)
         self.assertIn("Ps2KeyboardTryReadChar()", read_line)
         self.assertNotRegex(read_line, r"else\s*\{[^}]*Ps2KeyboardTryReadChar", "PS/2 only polled when COM1 is idle")

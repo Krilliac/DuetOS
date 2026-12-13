@@ -83,6 +83,14 @@ char Ps2KeyboardReadChar();
 /// byte and return 0 (the release is still swallowed).
 char Ps2KeyboardTryReadChar();
 
+/// Non-destructive: true when the raw scan-code ring holds at least one
+/// unread byte. Lets a prompt drain the ring before it starts: a 0 from
+/// Ps2KeyboardTryReadChar does not mean "empty" (a release or modifier
+/// byte also returns 0), so a flush that stopped at the first 0 would
+/// leave later keys queued. Same unsynchronised head/tail read as
+/// Ps2KeyboardTryReadChar; the IRQ only ever adds bytes.
+bool Ps2KeyboardRawPending();
+
 // ---------------------------------------------------------------
 // Higher-level KeyEvent API.
 //

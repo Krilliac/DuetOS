@@ -183,9 +183,11 @@ enum class PromptKeyResult : u8
 };
 
 /// Which console may answer: the one that owns the admin session. A session
-/// opened at the COM1 login gate answers on COM1 only; every other session
-/// (PS/2 gate, shell `login`, drsh) answers on the local keyboard only, so
+/// opened at the COM1 login gate answers on COM1 only; every other console
+/// session (PS/2 gate, shell `login`) answers on the local keyboard only, so
 /// nobody on a serial line (IPMI SOL, a BMC) can approve for a local admin.
+/// A drsh (Remote) session never reaches this: PromptUser suppresses the
+/// prompt for it, since neither console belongs to the network admin.
 [[nodiscard]] constexpr bool GuardPromptAcceptsChannel(bool session_on_serial, bool key_from_serial) noexcept
 {
     return session_on_serial == key_from_serial;

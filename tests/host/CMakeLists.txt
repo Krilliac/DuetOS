@@ -6319,3 +6319,96 @@ if(NOT MSVC)
     target_include_directories(test_seal_console_sc BEFORE PRIVATE "${_sc_shim}")
     target_sources(test_seal_console_sc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/seal_console.cpp")
 endif()
+# as (auth snapshot): AuthCurrentSession + the session generation driven through the real auth.cpp, and the
+# line-bound admin gates (shell_security.cpp RequireAdmin / ShellLineIsAdmin, installer.cpp
+# CallerMaySpendInstallGrant) extracted from their TUs: a Local admin never makes a Serial / drsh line admin.
+# Also the shell elevation lease owner stamp: a lease counts only on the line and session generation that took it,
+# and `elevate` itself serves only the line that owns the session.
+add_host_test(auth_snapshot_as)
+target_compile_definitions(test_auth_snapshot_as PRIVATE DUETOS_HOST_TEST=1 DUETOS_FIX_JOURNAL_OFF=1 DUETOS_W2G_AUTH_WINDOW_TEST=1)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "duetos::core::AuthChannel ShellLineChannel" as_shell_line_channel)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool ShellLineIsAdmin" as_shell_line_is_admin)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireAdmin" as_require_admin)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "constexpr u64 PackShellElevationOwner" as_pack_elevation_owner)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool ShellElevationOwnedByLine" as_elevation_owned_by_line)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void ClaimShellElevationForLine" as_claim_elevation)
+host_kernel_function(auth_snapshot_as fs/installer.cpp "bool CallerMaySpendInstallGrant" as_caller_may_spend)
+# The full `elevate` / RequireCap gate: the real CmdElevate and RequireCap bodies against a recording broker stub.
+host_kernel_function(auth_snapshot_as proc/process.cpp "const char* CapName" as_cap_name)
+host_kernel_function(auth_snapshot_as security/broker.cpp "const char* BrokerOutcomeName" as_broker_outcome_name)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "duetos::core::Cap ParseCapArg" as_parse_cap_arg)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireCap" as_require_cap)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdElevate" as_cmd_elevate)
+# `logout` follows `elevate`'s owner rule: the real CmdLogout, a non-owning line must not end the session.
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdLogout" as_cmd_logout)
+# CmdElevate's helpers are optional so a RED build against the pre-fix TU (which has none) still configures; the
+# fixed CmdElevate does not compile without them, so a missing helper still fails the build.
+host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "bool ParseElevateTarget" as_parse_elevate_target)
+host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "duetos::security::BrokerOutcome RequestShellLease" as_request_shell_lease)
+host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "bool ElevationSessionUnchanged" as_elevation_session_unchanged)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/shell/shell_security.cpp" _as_shell_security)
+string(FIND "${_as_shell_security}" "\nstruct ElevateTarget\n{" _as_target_at)
+set(_as_target_body "")
+if(NOT _as_target_at LESS 0)
+    string(SUBSTRING "${_as_shell_security}" ${_as_target_at} -1 _as_target_tail)
+    string(FIND "${_as_target_tail}" "\n};" _as_target_end)
+    math(EXPR _as_target_end "${_as_target_end} + 3")
+    string(SUBSTRING "${_as_target_tail}" 0 ${_as_target_end} _as_target_body)
+endif()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/as_elevate_target.inc" CONTENT "${_as_target_body}\n")
+target_sources(
+    test_auth_snapshot_as
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_auth_snapshot_as PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_auth_snapshot_as PRIVATE Threads::Threads)
+
+# gp (guard prompt): kernel/security/guard.cpp FlushPromptInput + PromptUser and
+# kernel/arch/x86_64/serial.cpp SerialReadByteNonblocking extracted from their TUs and
+# compiled over faked port I/O (a generated arch/x86_64/cpu.h declares Inb out of line)
+# and a faked PS/2 scan-code ring: with no UART (LSR reads 0xFF) a local admin answers
+# from the keyboard and COM1's data register is never read; channel attribution, the
+# flush (also past a release byte), quiet period and admin-session rules hold. The
+# sealing console test (sc) gets the same extracted COM1 read. Configure fails if the
+# test's copies of guard.cpp's prompt constants go stale. GNU inline asm (`pause`)
+# keeps both off MSVC.
+if(NOT MSVC)
+    set(_gp_shim "${CMAKE_CURRENT_BINARY_DIR}/guard_prompt_gp_shim")
+    file(
+        CONFIGURE
+        OUTPUT "${_gp_shim}/arch/x86_64/cpu.h"
+        CONTENT "#pragma once\n#include \"util/types.h\"\nnamespace duetos::arch\n{\nu8 Inb(u16 port);\n}\n"
+        @ONLY
+    )
+    add_host_test(guard_prompt_gp)
+    target_compile_definitions(test_guard_prompt_gp PRIVATE DUETOS_HOST_TEST=1)
+    target_include_directories(test_guard_prompt_gp BEFORE PRIVATE "${_gp_shim}")
+    host_kernel_function(guard_prompt_gp security/guard.cpp "void FlushPromptInput" gp_flush_prompt_input)
+    host_kernel_function(guard_prompt_gp security/guard.cpp "PromptChoice PromptUser" gp_prompt_user)
+    host_kernel_function(guard_prompt_gp arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" gp_serial_read_byte)
+    host_kernel_function(seal_console_sc arch/x86_64/serial.cpp "i32 SerialReadByteNonblocking" sc_serial_read_byte)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/security/guard.cpp" _gp_guard_src)
+    foreach(_gp_mirror
+            "constexpr u64 kPromptTimeoutSecs = 10;"
+            "constexpr u64 kPromptIdleTicks = 100;"
+            "enum class PromptChoice : u8\n{\n    Deny,\n    AllowOnce,\n    AllowAlways,\n};")
+        string(FIND "${_gp_guard_src}" "${_gp_mirror}" _gp_at)
+        if(_gp_at LESS 0)
+            message(FATAL_ERROR "guard.cpp no longer has `${_gp_mirror}`: update test_guard_prompt_gp.cpp")
+        endif()
+    endforeach()
+endif()

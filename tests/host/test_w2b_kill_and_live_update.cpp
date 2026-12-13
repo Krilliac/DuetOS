@@ -127,11 +127,12 @@ void ConsoleWriteChar(char) {}
 } // namespace duetos::drivers::video
 
 // Auth model (lane w2g): Task Manager's End task needs an admin session,
-// the same rule as the shell's RequireAdmin-gated `kill`.
+// the same rule as the shell's RequireAdmin-gated `kill`; it is a desktop
+// action, so the session must be a Local one (AuthLocalConsoleIsAdmin).
 namespace duetos::core
 {
 bool g_auth_is_admin = true;
-bool AuthIsAdmin()
+bool AuthLocalConsoleIsAdmin()
 {
     return g_auth_is_admin;
 }

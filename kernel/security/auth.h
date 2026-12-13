@@ -57,7 +57,8 @@
  *     Accounts added/mutated at runtime auto-persist; `AuthInit` seeds
  *     built-in defaults first and adopts any valid persisted snapshot.
  *   - No per-user home dirs, no UID/GID mapping into the VFS.
- *     Capability-gated commands use `AuthIsAdmin()` only.
+ *     Admin-gated shell commands use `AuthCurrentSession()` +
+ *     `AuthSnapshotAdminOnLine()` with the line's channel.
  *   - Lockout policy is global; no per-account override.
  *
  * Init ordering: `AuthInit` calls `PasswordHashCreate` while
@@ -183,9 +184,61 @@ enum class AuthChannel : u8
 /// arrived on COM1 (the serial-input pump): the session's channel becomes
 /// Serial. Shell `login` / `su` pass the line's channel to AuthLoginOn.
 void AuthMarkSessionSerialConsole();
-bool AuthSessionOnSerial(); // active session on Serial
-/// Channel of the active session (Local when none is active).
-AuthChannel AuthSessionChannel();
+
+/// One consistent view of the session slot. Every field comes from the same
+/// g_auth_lock hold, so a logout / login racing the caller can never mix the
+/// role of one session with the console of another. This is the only way to
+/// read the session's console: there is deliberately no separate channel
+/// getter to pair with AuthIsAdmin().
+/// `generation` changes on every write to the session slot (login, logout,
+/// any forced session end, the COM1 gate re-marking the console, a live role
+/// change): two snapshots with equal generations describe the same session
+/// in the same state. Consumers: the guard prompt (the session that answers
+/// is the one it was shown for) and shell elevation leases (honoured only
+/// for the session and line that elevated). Monotonic for the life of the
+/// boot (u64, never wraps in practice); 0 only before AuthInit runs.
+struct AuthSessionSnapshot
+{
+    bool active;         // a session is open
+    AuthRole role;       // Guest when !active
+    AuthChannel channel; // Local when !active
+    u64 generation;
+};
+
+/// Snapshot of the session slot under a single acquisition of the auth lock.
+/// Any context except IRQ; no allocation, no logging. Value type, no
+/// ownership.
+AuthSessionSnapshot AuthCurrentSession();
+
+/// The line owns the session: one is open AND it was opened on the console
+/// this line arrived on. Commands that act on the session's own authority
+/// (shell `elevate`, which may prompt for the session user's password and
+/// drops the shell elevation leases) require it, so a COM1 or drsh line
+/// typed while a keyboard session is open cannot act for that session.
+constexpr bool AuthSnapshotOwnedByLine(const AuthSessionSnapshot& snapshot, AuthChannel line)
+{
+    return snapshot.active && snapshot.channel == line;
+}
+
+/// The admin rule for a command line (kernel shell gates, the installer):
+/// the line owns the session (AuthSnapshotOwnedByLine) AND its role is Admin.
+/// A Serial line never acts for a Local admin, a keyboard line never
+/// acts for a Serial admin, and a Remote (drsh) line acts only for a session
+/// that was itself opened over drsh (`login` typed on that drsh line, which
+/// re-entered the password over the authenticated channel). Callers that
+/// must refuse every network shell (the disk installer, destroying the kept
+/// auth store) additionally require `snapshot.channel != Remote`.
+constexpr bool AuthSnapshotAdminOnLine(const AuthSessionSnapshot& snapshot, AuthChannel line)
+{
+    return AuthSnapshotOwnedByLine(snapshot, line) && snapshot.role == AuthRole::Admin;
+}
+
+/// Admin gate for desktop actions (GUI apps, menus, the Control Center,
+/// desktop icons): the input came from the machine's own keyboard and mouse,
+/// so it is a Local line. A COM1 or drsh admin session does not give whoever
+/// sits at the local desktop admin rights. One snapshot, same contract as
+/// AuthCurrentSession.
+bool AuthLocalConsoleIsAdmin();
 
 /// Per-task input channel. A kernel task that runs shell lines for a
 /// non-local input (a drsh session task: Remote, the serial pump or a line
@@ -233,7 +286,9 @@ const char* AuthCurrentUserName();
 /// Role of the active session. Returns Guest if no session.
 AuthRole AuthCurrentRole();
 
-/// Convenience: role of the active session is Admin.
+/// Convenience: role of the active session is Admin, on whichever console.
+/// Display and diagnostics only: an authority gate must name the line the
+/// request came from (AuthSnapshotAdminOnLine / AuthLocalConsoleIsAdmin).
 bool AuthIsAdmin();
 
 /// Verify credentials against the table without mutating session.

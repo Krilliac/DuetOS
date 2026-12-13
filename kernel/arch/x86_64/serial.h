@@ -71,11 +71,14 @@ void SerialCom2WriteByte(u8 byte);
 
 /// Block until a byte arrives on COM2's RBR, then return it.
 /// Used by the GDB stub's stop loop to pump bytes from the
-/// remote debugger.
+/// remote debugger. Readiness is SerialLsrRxReady, so with no
+/// COM2 (LSR reads 0xFF) this keeps waiting instead of
+/// returning 0xFF junk.
 u8 SerialCom2ReadByteBlocking();
 
 /// Non-blocking COM2 read. Returns the byte in the low 8 bits,
-/// or -1 if the RBR is empty. Lets the stub poll for "is there
+/// or -1 if the RBR is empty or no UART answers (see
+/// SerialLsrRxReady). Lets the stub poll for "is there
 /// a control packet waiting?" without committing to a blocking
 /// wait.
 duetos::i32 SerialCom2ReadByteNonblocking();
@@ -112,11 +115,26 @@ u64 SerialBytesWritten();
 /// condition was hit and safely absorbed (byte dropped, kernel survived).
 u64 SerialBytesDropped();
 
+/// True when a 16550 line-status (LSR) value (COM1 or COM2) says a
+/// received byte is waiting. An LSR of 0xFF means no UART decodes the
+/// port: the floating
+/// ISA bus reads all ones, so "data ready" would look set forever and
+/// every read would return a phantom 0xFF byte. A real 16550 reports
+/// all ones only during a sustained line error, and loses nothing by
+/// being skipped: reading the LSR clears the error bits, so the byte is
+/// taken on the next poll.
+[[nodiscard]] constexpr bool SerialLsrRxReady(duetos::u8 lsr) noexcept
+{
+    return lsr != 0xFF && (lsr & 0x01) != 0;
+}
+
 /// Non-blocking read of one byte from COM1. Returns the received byte
-/// in the low 8 bits, or -1 if the receive buffer is empty. The serial
-/// receive path is intentionally lock-free: only the per-CPU input
-/// pump task calls this, so contention is impossible. Costs one INB on
-/// the LSR + (when ready) one INB on the RBR.
+/// in the low 8 bits, or -1 if the receive buffer is empty or no UART
+/// answers (see SerialLsrRxReady). Lock-free, and the LSR + RBR pair is
+/// not atomic, so there must be one reader at a time: the serial-input
+/// pump task, or a boot security prompt (image guard, sealing console)
+/// polling in kboot before the pump exists. Costs one INB on the LSR +
+/// (when ready) one INB on the RBR.
 duetos::i32 SerialReadByteNonblocking();
 
 /// Bypass the serial spinlock from this point on. Called by core::Panic
