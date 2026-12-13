@@ -456,7 +456,9 @@ u64 BlockWriteGuardDenyCount();
 class BlockInstallGrant
 {
   public:
-    explicit BlockInstallGrant(u32 handle);
+    /// `expected_generation` is `BlockDeviceGeneration(handle)` sampled when the
+    /// caller validated the device; a slot reused since then is refused.
+    BlockInstallGrant(u32 handle, u32 expected_generation);
     ~BlockInstallGrant();
     BlockInstallGrant(const BlockInstallGrant&) = delete;
     BlockInstallGrant& operator=(const BlockInstallGrant&) = delete;
@@ -468,11 +470,12 @@ class BlockInstallGrant
     bool m_held = false;
 };
 
-/// True (once) when an install-grant write changed guarded LBA `lba` (0 or
-/// 1) of whole-disk `handle` since the last call. The disk-health checker
-/// uses it to re-baseline the installer's own write instead of reporting a
-/// bootkit.
-bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba);
+/// True (once) when a SUCCESSFUL install-grant write put exactly the sector
+/// with FNV-1a hash `now_hash` at guarded LBA `lba` (0 or 1) of whole-disk
+/// `handle`, and that is what is on disk now. A sector that differs, a mark
+/// from a grant that has since ended, or a write that failed all yield false,
+/// so the disk-health checker re-baselines only the installer's own write.
+bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba, u64 now_hash);
 
 /// Overflow-safe interval overlap check for [a_start, a_start + a_len) and
 /// [b_start, b_start + b_len). Returns false if either range is empty; clamps

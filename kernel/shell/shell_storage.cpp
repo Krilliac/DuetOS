@@ -482,9 +482,9 @@ void CmdInstall(u32 argc, char** argv)
         ConsoleWriteln("  --duetfs  format the system partition as DuetFS (journalled, CRC,");
         ConsoleWriteln("            encryption-capable). Default: FAT32 (interoperable).");
         ConsoleWriteln("");
-        ConsoleWriteln("layout (~100 MiB minimum):");
+        ConsoleWriteln("layout (~550 MiB minimum):");
         ConsoleWriteln("  LBA 0..33       — PMBR + primary GPT");
-        ConsoleWriteln("  LBA 34..        — ESP (FAT32, 64 MiB)");
+        ConsoleWriteln("  LBA 34..        — ESP (FAT32, 512 MiB)");
         ConsoleWriteln("  LBA esp_end+1.. — System (FAT32 or DuetFS, takes remaining space)");
         ConsoleWriteln("  last 4 MiB      — Crash-dump (kDuetCrashDumpTypeGuid)");
         ConsoleWriteln("  trailing 33 LBA — Backup GPT");
@@ -542,6 +542,12 @@ void CmdInstall(u32 argc, char** argv)
     {
         ConsoleWrite("install: failed — ");
         ConsoleWriteln(inst::StatusName(st));
+        if (st == inst::Status::DiskTooSmall)
+        {
+            ConsoleWrite("install: the disk is too small; at least ");
+            WriteHexCol(inst::kMinInstallSectors, 0);
+            ConsoleWriteln(" sectors are needed (512 MiB ESP + 34 MiB system + crash dump)");
+        }
         return;
     }
     ConsoleWriteln("install: complete");

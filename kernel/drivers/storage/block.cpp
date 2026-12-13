@@ -634,6 +634,26 @@ const WriteRule* FindMatchingRule(u32 handle, u64 lba, u32 count)
     return nullptr;
 }
 
+// True iff at least one rule covers [lba, lba+count) on `handle` and EVERY
+// covering rule is a boot-sector rule (LBA 0 / 1 only). An install grant
+// exempts only such writes: a rule anywhere else is never waived.
+bool OnlyBootSectorRulesMatch(u32 handle, u64 lba, u32 count)
+{
+    bool any = false;
+    for (u64 i = 0; i < g_write_rule_count; ++i)
+    {
+        const WriteRule& r = g_write_rules[i];
+        if (!r.valid || (r.handle != kBlockHandleInvalid && r.handle != handle))
+            continue;
+        if (!BlockRangesOverlap(lba, static_cast<u64>(count), r.first_lba, r.count))
+            continue;
+        if (r.first_lba >= kInstallGrantGuardedLbas || r.count > kInstallGrantGuardedLbas - r.first_lba)
+            return false;
+        any = true;
+    }
+    return any;
+}
+
 } // namespace
 
 WriteGuardMode BlockWriteGuardMode()
@@ -694,7 +714,7 @@ u64 BlockWriteGuardDenyCount()
     return g_write_guard_deny_count;
 }
 
-BlockInstallGrant::BlockInstallGrant(u32 handle)
+BlockInstallGrant::BlockInstallGrant(u32 handle, u32 expected_generation)
 {
     bool is_view = false;
     {
@@ -705,7 +725,7 @@ BlockInstallGrant::BlockInstallGrant(u32 handle)
             // grant is for the whole disk the installer repartitions.
             is_view = g_slots.entries[handle].desc.ops == &kPartitionBlockOps ||
                       g_slots.entries[handle].desc.ops == &kPartitionBlockOpsRO;
-            if (!is_view && g_install_grant.Acquire(handle, g_slots.entries[handle].generation))
+            if (!is_view && g_install_grant.Acquire(handle, expected_generation, g_slots.entries[handle].generation))
             {
                 m_handle = handle;
                 m_generation = g_slots.entries[handle].generation;
@@ -731,10 +751,10 @@ BlockInstallGrant::~BlockInstallGrant()
     arch::SerialWrite("[blockguard] install grant released\n");
 }
 
-bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba)
+bool BlockInstallAuthorizedWriteTake(u32 handle, u32 lba, u64 now_hash)
 {
     sync::SpinLockGuard guard(g_slots_lock);
-    return g_install_grant.TakeAuthorized(handle, lba);
+    return g_install_grant.TakeAuthorized(handle, lba, now_hash);
 }
 
 // ---- Owned-region write chokepoint (allow-list) ----
@@ -934,6 +954,7 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     bool matched_rule = false;
     bool wg_denied = false;
     bool grant_authorized = false;
+    u32 grant_generation = 0;
     const char* matched_tag = "(untagged)";
     OwnedWriteVerdict owned_verdict = OwnedWriteVerdict::Allowed;
     {
@@ -946,13 +967,14 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             {
                 matched_rule = true;
                 matched_tag = (r->tag != nullptr) ? r->tag : "(untagged)";
-                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation))
+                if (g_install_grant.Covers(handle, g_slots.entries[handle].generation) &&
+                    OnlyBootSectorRulesMatch(handle, lba, count))
                 {
-                    // The admin-authorized installer's own write to its one
-                    // bound target: allowed, and remembered so the health
-                    // checker does not read it as a bootkit.
+                    // The admin-authorized installer's own boot-sector / GPT
+                    // write to its one bound target. The hash of what lands
+                    // is recorded below, only once the write has succeeded.
                     grant_authorized = true;
-                    g_install_grant.NoteAuthorizedWrite(handle, lba, count);
+                    grant_generation = g_slots.entries[handle].generation;
                 }
                 else if (wg_mode == WriteGuardMode::Deny)
                 {
@@ -996,9 +1018,24 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
             return -1;
     }
 
-    if (BlockDescNeedsDmaBounce(d, buf, count))
-        return BouncedWrite(d, lba, count, buf);
-    return d.ops->write(d.cookie, lba, count, buf);
+    const i32 rc = BlockDescNeedsDmaBounce(d, buf, count) ? BouncedWrite(d, lba, count, buf)
+                                                          : d.ops->write(d.cookie, lba, count, buf);
+    if (rc >= 0 && grant_authorized && d.sector_size == 512u)
+    {
+        // Remember the exact sector now on disk at each guarded LBA this
+        // write covered, so the health checker can tell it from a later
+        // out-of-band change. A failed write leaves no mark.
+        const u8* bytes = static_cast<const u8*>(buf);
+        for (u32 g = 0; g < kInstallGrantGuardedLbas; ++g)
+        {
+            if (lba > g || g - lba >= count)
+                continue;
+            const u64 sector_hash = InstallGrantHashSector(bytes + (g - lba) * 512u);
+            sync::SpinLockGuard guard(g_slots_lock);
+            g_install_grant.NoteAuthorizedHash(handle, grant_generation, g, sector_hash);
+        }
+    }
+    return rc;
 }
 
 namespace

@@ -29,7 +29,7 @@
 #
 # Usage:   tools/test/installer-uefi-boot-smoke.sh [BUILD_DIR]
 # Env:     DUETOS_BOOT_TIMEOUT  seconds per boot phase (default 420)
-#          DUETOS_INSTALL_TIMEOUT  seconds for the install itself (default 1500)
+#          DUETOS_INSTALL_TIMEOUT  seconds for the install itself (default 3600)
 #          DUETOS_KEEP_WORK=1   keep the work dir (disk image, logs)
 # Needs:   qemu-system-x86_64, OVMF, grub-mkrescue + xorriso, sgdisk, mtools.
 # Exit:    0 PASS, 1 FAIL, 2 missing tool / wrong build.
@@ -163,7 +163,7 @@ esp_offset()
     [[ -n "${first}" ]] && echo $(( first * 512 ))
 }
 installed=0
-left="${DUETOS_INSTALL_TIMEOUT:-1500}" # the install writes ~100 MB; slow under TCG
+left="${DUETOS_INSTALL_TIMEOUT:-3600}" # stages the ~84 MB debug kernel on /system and the ESP; slow under TCG
 while (( left > 0 )); do
     off="$(esp_offset)"
     if [[ -n "${off}" ]] && mdir -i "${DISK}@@${off}" ::/SYSVOL.DAT >/dev/null 2>&1; then

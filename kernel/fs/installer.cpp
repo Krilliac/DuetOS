@@ -32,7 +32,9 @@
 #include "fs/ramfs.h"
 #include "fs/system_reserved.h"
 #include "fs/system_volume.h"
+#include "diag/runtime_checker.h"
 #include "log/klog.h"
+#include "sched/sched.h"
 #include "security/auth.h"
 #include "util/random.h"
 
@@ -142,6 +144,11 @@ bool WriteFileReplacing(const fat32::Volume* vol, const char* path, const void* 
     const fat32::Fat32ReplaceStatus st = fat32::Fat32ReplaceAtPathPreservingOld(vol, path, staging, buf, len);
     if (st == fat32::Fat32ReplaceStatus::Committed || st == fat32::Fat32ReplaceStatus::CommittedStagingRetained)
         return true;
+
+    // Keep the failing status: a large kernel image fails here for reasons
+    // (no free clusters, readback mismatch) the callers only report as "false".
+    core::LogWithValue(core::LogLevel::Warn, "fs/installer", "WriteFileReplacing failed, Fat32ReplaceStatus",
+                       static_cast<u64>(st));
 
     if (st == fat32::Fat32ReplaceStatus::OldPreserved)
     {
@@ -278,18 +285,35 @@ bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* byt
         return false;
     fat32::DirEntry entry{};
     if (!fat32::Fat32LookupPath(vol, path, &entry) || static_cast<u64>(entry.size_bytes) != len)
+    {
+        core::LogWithValue(core::LogLevel::Warn, "fs/installer", "StageFileVerified: size/lookup mismatch, len", len);
         return false;
+    }
     u8 chunk[4096];
     u64 off = 0;
     while (off < len)
     {
         const u64 want = (len - off < sizeof(chunk)) ? (len - off) : sizeof(chunk);
         if (fat32::Fat32ReadAt(vol, &entry, off, chunk, want) != static_cast<i64>(want))
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/installer", "StageFileVerified: read-back short at offset",
+                               off);
             return false;
+        }
         for (u64 i = 0; i < want; ++i)
         {
             if (chunk[i] != bytes[off + i])
+            {
+                // Re-read the same byte with a short read: separates a source
+                // buffer that changed in RAM from a bad large-chunk read.
+                u8 again[8] = {};
+                const bool reread_ok = fat32::Fat32ReadAt(vol, &entry, off + i, again, 1) == 1;
+                core::LogWith2Values(core::LogLevel::Warn, "fs/installer", "StageFileVerified: read-back differs",
+                                     "offset", off + i, "expected", bytes[off + i]);
+                core::LogWith2Values(core::LogLevel::Warn, "fs/installer", "StageFileVerified: observed", "chunk_byte",
+                                     chunk[i], "reread_byte", reread_ok ? again[0] : 0x1FFull);
                 return false;
+            }
         }
         off += want;
     }
@@ -629,6 +653,25 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
     return InstallWithArtifacts(block_handle, use_duetfs_system, nullptr, out_report);
 }
 
+namespace
+{
+
+// The install authority is the CALLING shell line's session, not "somebody
+// is logged in at some console": an admin session must be active, it must not
+// be a Remote (drsh) session, and the line must have arrived on the console
+// that owns the session (a serial line cannot act for a local admin, nor the
+// reverse; the same rule as the guard prompt, security/auth.h AuthChannel).
+bool CallerMaySpendInstallGrant()
+{
+    if (!core::AuthIsAdmin())
+        return false;
+    const core::AuthChannel session = core::AuthSessionChannel();
+    const core::AuthChannel line = core::AuthTaskChannelOr(sched::CurrentTaskId(), core::AuthChannel::Local);
+    return session != core::AuthChannel::Remote && line == session;
+}
+
+} // namespace
+
 Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
                             Report* out_report)
 {
@@ -640,6 +683,9 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Warn, "fs/installer", "Install: block handle out of range");
         return Status::InvalidHandle;
     }
+    // The generation the device is validated at; the install grant refuses a
+    // slot that was detached and reused between here and its acquisition.
+    const u32 validated_generation = storage::BlockDeviceGeneration(block_handle);
     if (!storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/installer", "Install: block handle not writable");
@@ -717,25 +763,32 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     };
     OwnedRegionRollbackGuard owned_guard{storage::BlockOwnedRegionSnapshot(), true};
 
-    // Scoped, kernel-owned install grant: lets the block write guard pass the
-    // PMBR / GPT writes to THIS disk only, and tells the health checker they
-    // are authorized. It requires the admin role here (the shell checks it
-    // too, but the authority is the kernel's) and ends on every return below.
-    if (!core::AuthIsAdmin())
-    {
-        core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, the admin role is required");
-        return Status::NotWritable;
-    }
-    storage::BlockInstallGrant install_grant(block_handle);
-    if (!install_grant.Held())
-    {
-        core::Log(core::LogLevel::Error, "fs/installer", "Install: install grant refused for this device");
-        return Status::NotWritable;
-    }
-
     storage::BlockOwnedRegionAdd(block_handle, 0, disk_sectors, "installer-target");
 
-    if (!gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3))
+    // Scoped, kernel-owned install grant, held across the GPT write ONLY (the
+    // PMBR + GPT header are the writes the Production guard refuses). It is
+    // bound to this disk and the generation validated above; the admin
+    // authority is re-checked right before it is taken. The health scan inside
+    // the scope re-baselines the sectors the grant wrote (it matches their
+    // recorded hashes) before the scope ends and drops every mark.
+    bool gpt_written = false;
+    {
+        if (!CallerMaySpendInstallGrant())
+        {
+            core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, the calling session is not an admin");
+            return Status::NotWritable;
+        }
+        storage::BlockInstallGrant install_grant(block_handle, validated_generation);
+        if (!install_grant.Held())
+        {
+            core::Log(core::LogLevel::Error, "fs/installer", "Install: install grant refused for this device");
+            return Status::NotWritable;
+        }
+        gpt_written = gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3);
+        if (gpt_written)
+            (void)core::RuntimeCheckerScan();
+    }
+    if (!gpt_written)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: GptInitDisk failed");
         return Status::GptInitFailed;
@@ -936,7 +989,7 @@ Status PlanLayout(u64 disk_sectors, Report* out_report)
     //   Backup entries + header       : (disk_end - 33)..(disk_end - 1)
     //
     // System partition takes "everything else" so the user gets
-    // every spare sector. On a 100 MiB disk the system gets ~32
+    // every spare sector. On a minimum-size disk the system gets ~34
     // MiB; on a 1 TB disk the system gets ~999.9 GB.
     const u64 first_usable = 34;
     const u64 last_usable = disk_sectors - 34; // inclusive — UEFI 5.3.2
@@ -1002,7 +1055,7 @@ void InstallerSelfTest()
         Report r{};
         const Status s = PlanLayout(kMinInstallSectors, &r);
         AssertOrPanic(s == Status::Ok, "selftest: kMinInstallSectors should succeed");
-        AssertOrPanic(LayoutOk(r), "selftest: 100 MiB layout malformed");
+        AssertOrPanic(LayoutOk(r), "selftest: minimum-size layout malformed");
         AssertOrPanic(r.esp_last_lba - r.esp_first_lba + 1 == kEspSectors, "selftest: ESP did not match kEspSectors");
         AssertOrPanic(r.crashdump_last_lba - r.crashdump_first_lba + 1 == kCrashDumpSectors,
                       "selftest: crash-dump did not match kCrashDumpSectors");
@@ -1045,7 +1098,7 @@ void InstallerSelfTest()
         AssertOrPanic(!MakeStagingPath("/boot/", stg, sizeof(stg)), "selftest: trailing slash must refuse");
         AssertOrPanic(!MakeStagingPath("/boot/grub/grub.cfg", stg, 10), "selftest: tiny buffer must refuse");
     }
-    arch::SerialWrite("[fs/installer] self-test OK (PlanLayout: 100 MiB / 1 GiB / 1 TiB / undersized refused + "
+    arch::SerialWrite("[fs/installer] self-test OK (PlanLayout: minimum / 1 GiB / 1 TiB / undersized refused + "
                       "stage-first path verified)\n");
 }
 

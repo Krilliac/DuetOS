@@ -37,7 +37,7 @@
  *
  * Pre-conditions enforced by `Install`:
  *   - block handle is registered + writable
- *   - disk_sector_count >= kMinInstallSectors (~100 MiB at 512B —
+ *   - disk_sector_count >= kMinInstallSectors (~550 MiB at 512B —
  *     ESP + min-system + crash-dump + GPT overhead)
  *   - caller already passed the user-typed "INSTALL" confirmation
  *
@@ -68,13 +68,17 @@ struct State;
 namespace duetos::fs::installer
 {
 
-inline constexpr u64 kEspSectors = 131072;     // 64 MiB ESP (ample for kernel + grub.cfg + multiple kernels)
+// 512 MiB ESP: two debug-build kernel slots (2 x ~80 MiB) plus GRUB, grubenv and
+// growth, and the common distro default. Fat32Format gives it 8-sector clusters.
+inline constexpr u64 kEspSectors = 1048576;
 inline constexpr u64 kCrashDumpSectors = 8192; // 4 MiB crash-dump tail
 
-// Smallest system-partition span we accept. FAT32 spec floor is
-// 65525 clusters; Fat32Format itself rejects partitions under
-// 65536 sectors (32 MiB at 512B sectors).
-inline constexpr u64 kMinSystemSectors = 65536;
+// Smallest system-partition span we accept. FAT32 spec floor is 65525
+// clusters; at 1 sector per cluster (partitions up to 260 MiB) the volume
+// needs 65525 data sectors plus 32 reserved plus two ~540-sector FATs, so a
+// 65536-sector span would pass the planner and then fail Fat32Format.
+// 69632 sectors (34 MiB) leaves 68520 clusters.
+inline constexpr u64 kMinSystemSectors = 69632;
 
 // GPT overhead: 1 PMBR + 1 primary header + 32 primary entries +
 // 1 backup header + 32 backup entries = 67 reserved sectors.

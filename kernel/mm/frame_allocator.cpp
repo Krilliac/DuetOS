@@ -425,6 +425,17 @@ u64 FindBitmapHome(uptr info_phys, u64 info_size, u64 bitmap_bytes, const FrameA
     const u64 kernel_end_phys = reinterpret_cast<u64>(_kernel_end_phys);
     const u64 info_end_phys = info_phys + info_size;
     u64 floor = kernel_end_phys;
+    // The installer kernel-ELF blob (DUETOS_INSTALLER_KERNEL_EMBED) sits right
+    // after .bss, so in a build whose .bss already exceeds 32 MiB
+    // (KASAN/UBSAN) `_kernel_end_phys` IS the blob start. A bitmap homed there
+    // overwrote the blob's first pages and the installer then staged a corrupt
+    // kernel image. Keep the bitmap above the blob on every boot path.
+    const u64 blob_start_phys = reinterpret_cast<u64>(_kernel_blob_start_phys);
+    const u64 blob_end_phys = reinterpret_cast<u64>(_kernel_blob_end_phys);
+    if (blob_end_phys > blob_start_phys && blob_end_phys > floor)
+    {
+        floor = blob_end_phys;
+    }
     if (layout == nullptr)
     {
         if (info_end_phys > floor)

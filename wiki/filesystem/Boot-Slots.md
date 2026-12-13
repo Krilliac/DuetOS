@@ -353,18 +353,18 @@ state stays `Default()` so GRUB never defaults to an empty slot.
 **The install grant.** The Production block write guard refuses writes to
 the protective MBR and GPT primary header of every whole disk, and the disk
 health checker reads any change there as a bootkit. `installer::Install` does
-not lower the policy: after the admin check it holds a `BlockInstallGrant`
-(drivers/storage/install_grant.h) bound to the target block handle and its
-slot generation. While held, only the target disk's boot-sector / GPT writes
-pass the guard (every other disk, and discards, stay refused), and the
-checker re-baselines LBA 0 / 1 of the target instead of reporting. The grant
-is RAII: it ends on every return from `Install` or when the device detaches.
-`Fat32Format` sizes each FAT per Microsoft fatgen103 for FAT32 (the
-`TmpVal2 / 2` step, `fat32::ComputeFat32SizeSectors`), so mtools accepts
-the ESP. GAP: the embedded kernel of a `DUETOS_INSTALLER_KERNEL_EMBED` debug
-build (about 80 MiB) does not fit the 64 MiB ESP (`kEspSectors`), so
-`installer-uefi-boot-smoke.sh` still fails at the slot-kernel staging until
-the ESP or the embedded image changes.
+not lower the policy: it holds a `BlockInstallGrant`
+(drivers/storage/install_grant.h) across `GptInitDisk` only, bound to the
+target block handle and the slot generation the install validated, after
+re-checking that the calling shell line is an admin session on the console
+that owns it (not Remote). While held, only that disk's LBA 0 / 1 writes pass
+the guard; every other disk, every non-boot-sector rule and discards stay
+refused. A write that succeeds under the grant records the hash of the exact
+sector; a health scan inside the grant scope re-baselines a sector only when
+the on-disk hash equals that record, and releasing the grant drops every
+record, so a later out-of-band change is reported. `Fat32Format` sizes each
+FAT per Microsoft fatgen103 for FAT32 (the `TmpVal2 / 2` step,
+`fat32::ComputeFat32SizeSectors`), so mtools accepts the ESP.
 
 **The ESP boot file is GRUB.** `/EFI/BOOT/BOOTX64.EFI` (the firmware's
 removable-media path) is a GRUB x86_64-efi image the kernel build makes
@@ -420,10 +420,9 @@ case to the self-test.
   `Fat32Format` sizes the FAT without the FAT32 halving step of the
   Microsoft derivation, so the FAT covers about half the clusters and
   mtools rejects the volume.
-- **Slot kernels must fit the 64 MiB ESP.** A debug kernel (~80 MB, ~58
-  MB stripped) does not fit twice, so a debug install boots the legacy
-  system-partition entry (the GRUB fallback chain's last resort);
-  release kernels fit.
+- **The ESP is 512 MiB.** Two debug-build slot kernels (~80 MiB each) plus
+  GRUB fit with room to grow; the installer refuses disks under
+  `kMinInstallSectors` (~550 MiB: ESP + 34 MiB system + 4 MiB crash dump).
 - **Root hints default to `(hd0,gpt1)` / `(hd0,gpt2)`.** `PersistSlotState`
   emits them with a `search --no-floppy --file` sentinel fallback
   (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a

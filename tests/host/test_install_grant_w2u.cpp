@@ -10,8 +10,13 @@
 //  - The grant ends with its scope (RAII): the same write is refused again.
 //  - One grant system-wide; a partition view cannot hold one; a detached or
 //    reused slot cannot inherit one (generation bound).
-//  - The health checker's hook (BlockInstallAuthorizedWriteTake) sees only
-//    grant-authorized writes, once, per LBA.
+//  - The health checker's hook (BlockInstallAuthorizedWriteTake) accepts
+//    only the exact sector a SUCCESSFUL grant write left on disk: a failed
+//    write leaves no mark, a mark dies with the grant, a reinstall that
+//    rewrites an identical PMBR cannot launder a later tamper, and a sector
+//    that differs from the authorized one is reported.
+//  - The grant refuses a slot whose generation moved since validation, and
+//    never waives a non-boot-sector rule.
 //  - A discard of a guarded LBA is never exempted by the grant.
 
 #include "host_test_helper.h"
@@ -106,6 +111,7 @@ struct FakeDisk
     std::vector<u8> media;
     u32 writes = 0;
     u32 discards = 0;
+    bool fail_writes = false;
 };
 
 i32 FakeRead(void* c, u64 lba, u32 count, void* buf)
@@ -119,6 +125,8 @@ i32 FakeWrite(void* c, u64 lba, u32 count, const void* buf)
 {
     auto* d = static_cast<FakeDisk*>(c);
     ++d->writes;
+    if (d->fail_writes)
+        return -1;
     std::memcpy(d->media.data() + lba * 512, buf, u64(count) * 512);
     return 0;
 }
@@ -147,10 +155,42 @@ u32 RegisterFake(FakeDisk& d, const char* name)
 
 u8 g_sector[512];
 
+i32 WriteLbaPattern(u32 h, u64 lba, u8 pattern)
+{
+    std::memset(g_sector, pattern, sizeof(g_sector));
+    return BlockDeviceWrite(h, lba, 1, g_sector);
+}
+
 i32 WriteLba(u32 h, u64 lba)
 {
-    std::memset(g_sector, 0xA5, sizeof(g_sector));
-    return BlockDeviceWrite(h, lba, 1, g_sector);
+    return WriteLbaPattern(h, lba, 0xA5);
+}
+
+u64 DiskHash(FakeDisk& d, u32 lba)
+{
+    return InstallGrantHashSector(d.media.data() + u64(lba) * 512);
+}
+
+// The disk-health checker's decision for one baselined LBA: unchanged is
+// fine; changed is fine only when the install grant authorized exactly that
+// sector (then the baseline moves); anything else is a bootkit report.
+bool CheckerReports(FakeDisk& d, u32 h, u32 lba, u64& baseline)
+{
+    const u64 now = DiskHash(d, lba);
+    if (now == baseline)
+        return false;
+    if (BlockInstallAuthorizedWriteTake(h, lba, now))
+    {
+        baseline = now;
+        return false;
+    }
+    return true;
+}
+
+void ArmGuard(u32 h)
+{
+    BlockWriteGuardAddRule(h, 0, 1, "MBR / protective MBR");
+    BlockWriteGuardAddRule(h, 1, 1, "GPT primary header");
 }
 
 void TestGrantScopesTheGuard()
@@ -159,12 +199,8 @@ void TestGrantScopesTheGuard()
     const u32 a = RegisterFake(da, "nvme0n1");
     const u32 b = RegisterFake(db, "nvme1n1");
     EXPECT_TRUE(a != kBlockHandleInvalid && b != kBlockHandleInvalid && a != b);
-
-    // Production-style arming, exactly what the health checker does per disk.
-    BlockWriteGuardAddRule(a, 0, 1, "MBR / protective MBR");
-    BlockWriteGuardAddRule(a, 1, 1, "GPT primary header");
-    BlockWriteGuardAddRule(b, 0, 1, "MBR / protective MBR");
-    BlockWriteGuardAddRule(b, 1, 1, "GPT primary header");
+    ArmGuard(a);
+    ArmGuard(b);
     BlockWriteGuardSetMode(WriteGuardMode::Deny);
 
     // No grant: the boot sector of every disk is refused.
@@ -172,17 +208,18 @@ void TestGrantScopesTheGuard()
     EXPECT_TRUE(WriteLba(a, 1) < 0);
     EXPECT_TRUE(WriteLba(b, 0) < 0);
     EXPECT_EQ(da.writes, 0u);
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0));
+    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0, DiskHash(da, 0)));
 
     const u64 denies_before = BlockWriteGuardDenyCount();
+    u64 hash0 = 0;
     {
-        BlockInstallGrant grant(a);
+        BlockInstallGrant grant(a, BlockDeviceGeneration(a));
         EXPECT_TRUE(grant.Held());
-        // Allowed on the bound device only.
         EXPECT_TRUE(WriteLba(a, 0) == 0);
         EXPECT_TRUE(WriteLba(a, 1) == 0);
         EXPECT_TRUE(WriteLba(a, 100) == 0); // not a guarded LBA anyway
         EXPECT_EQ(da.writes, 3u);
+        hash0 = DiskHash(da, 0);
         // The other disk keeps its protection while the grant is live.
         EXPECT_TRUE(WriteLba(b, 0) < 0);
         EXPECT_TRUE(WriteLba(b, 1) < 0);
@@ -191,30 +228,26 @@ void TestGrantScopesTheGuard()
         EXPECT_TRUE(BlockDeviceDiscard(a, 0, 1) < 0);
         EXPECT_EQ(da.discards, 0u);
         // A second grant cannot be taken while one is live.
-        BlockInstallGrant second(b);
+        BlockInstallGrant second(b, BlockDeviceGeneration(b));
         EXPECT_FALSE(second.Held());
         EXPECT_TRUE(WriteLba(b, 0) < 0);
+        // Inside the scope the checker accepts exactly the authorized sectors.
+        EXPECT_TRUE(BlockInstallAuthorizedWriteTake(a, 0, hash0));
+        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0, hash0)); // consumed
+        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(b, 0, hash0));
+        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 2, hash0));
     }
-    // Grant-authorized writes never counted as denials; the 3 refusals on b
-    // and the refused discard did.
+    // 3 refusals on b (2 + 1 under `second`) and the refused discard.
     EXPECT_EQ(BlockWriteGuardDenyCount() - denies_before, 4u);
-
-    // Health-checker hook: LBA 0 and 1 were rewritten under the grant, once.
-    EXPECT_TRUE(BlockInstallAuthorizedWriteTake(a, 0));
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0));
-    EXPECT_TRUE(BlockInstallAuthorizedWriteTake(a, 1));
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(b, 0));
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 2));
 
     // Grant gone with its scope: the very same writes are refused again.
     EXPECT_TRUE(WriteLba(a, 0) < 0);
     EXPECT_TRUE(WriteLba(a, 1) < 0);
-    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(a, 0)); // refused write is not authorized
     EXPECT_EQ(da.writes, 3u);
 
-    // The grant is reusable for a NEW install only by constructing a new one.
+    // A new grant needs a new object; it works for b, not for a.
     {
-        BlockInstallGrant again(b);
+        BlockInstallGrant again(b, BlockDeviceGeneration(b));
         EXPECT_TRUE(again.Held());
         EXPECT_TRUE(WriteLba(b, 0) == 0);
         EXPECT_TRUE(WriteLba(a, 0) < 0);
@@ -222,29 +255,129 @@ void TestGrantScopesTheGuard()
     EXPECT_TRUE(WriteLba(b, 0) < 0);
 }
 
+// Review BLOCKING: the authorized mark must not launder a later tamper.
+void TestMarkCannotLaunderTamper()
+{
+    FakeDisk d;
+    const u32 h = RegisterFake(d, "nvme3n1");
+    ArmGuard(h);
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+
+    // First install: PMBR pattern P lands; the checker baselines it.
+    u64 baseline = DiskHash(d, 0);
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_TRUE(g.Held());
+        EXPECT_TRUE(WriteLbaPattern(h, 0, 0x55) == 0);
+        EXPECT_FALSE(CheckerReports(d, h, 0, baseline)); // authorized, re-baselined
+    }
+    EXPECT_EQ(baseline, DiskHash(d, 0));
+
+    // Reinstall: the very same PMBR is written again (hash unchanged, so the
+    // checker never consumes the mark inside the scope). The mark must die
+    // with the grant.
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_TRUE(g.Held());
+        EXPECT_TRUE(WriteLbaPattern(h, 0, 0x55) == 0);
+        EXPECT_FALSE(CheckerReports(d, h, 0, baseline)); // unchanged
+    }
+    // Out-of-band tamper of LBA 0 after the install: REPORTED, not laundered.
+    std::memset(d.media.data(), 0xEE, 512);
+    EXPECT_TRUE(CheckerReports(d, h, 0, baseline));
+    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, DiskHash(d, 0)));
+}
+
+void TestFailedWriteLeavesNoMark()
+{
+    FakeDisk d;
+    const u32 h = RegisterFake(d, "nvme4n1");
+    ArmGuard(h);
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_TRUE(g.Held());
+        d.fail_writes = true;
+        EXPECT_TRUE(WriteLba(h, 0) < 0);
+        d.fail_writes = false;
+        // Whatever hash the sector had (the failed write's buffer included),
+        // no mark exists.
+        std::memset(g_sector, 0xA5, sizeof(g_sector));
+        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, InstallGrantHashSector(g_sector)));
+        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, DiskHash(d, 0)));
+    }
+}
+
+void TestMarkDiesWithGrantAndHashMustMatch()
+{
+    FakeDisk d;
+    const u32 h = RegisterFake(d, "nvme5n1");
+    ArmGuard(h);
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+    u64 authorized = 0;
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_TRUE(WriteLbaPattern(h, 1, 0x11) == 0);
+        authorized = DiskHash(d, 1);
+        // Someone rewrites LBA 1 out of band before the checker looks: the
+        // changed sector does not match what the grant authorized.
+        std::memset(d.media.data() + 512, 0x99, 512);
+        EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 1, DiskHash(d, 1)));
+    }
+    {
+        BlockInstallGrant g(h, BlockDeviceGeneration(h));
+        EXPECT_TRUE(WriteLbaPattern(h, 0, 0x22) == 0);
+    } // released without a scan: the mark must be gone
+    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 0, DiskHash(d, 0)));
+    EXPECT_FALSE(BlockInstallAuthorizedWriteTake(h, 1, authorized));
+}
+
+void TestGenerationAndRuleScope()
+{
+    FakeDisk d;
+    const u32 h = RegisterFake(d, "nvme6n1");
+    ArmGuard(h);
+    BlockWriteGuardAddRule(h, 5, 1, "not a boot sector");
+    BlockWriteGuardSetMode(WriteGuardMode::Deny);
+
+    // IMPORTANT 1: the generation validated by the caller is what binds.
+    const u32 gen = BlockDeviceGeneration(h);
+    {
+        BlockInstallGrant stale(h, gen + 1u);
+        EXPECT_FALSE(stale.Held());
+        BlockInstallGrant fresh(h, gen);
+        EXPECT_TRUE(fresh.Held());
+        // NIT: a write that also covers a non-boot-sector rule is not waived,
+        // but one confined to LBA 0/1 is.
+        u8 buf[512 * 6];
+        std::memset(buf, 0x33, sizeof(buf));
+        EXPECT_TRUE(BlockDeviceWrite(h, 0, 6, buf) < 0);
+        EXPECT_TRUE(BlockDeviceWrite(h, 0, 2, buf) == 0);
+    }
+}
+
 void TestGrantRefusals()
 {
     FakeDisk da;
     const u32 a = RegisterFake(da, "nvme2n1");
-    BlockInstallGrant bad(0xFFFFu);
+    BlockInstallGrant bad(0xFFFFu, 1);
     EXPECT_FALSE(bad.Held());
-    BlockInstallGrant bad2(kBlockHandleInvalid);
+    BlockInstallGrant bad2(kBlockHandleInvalid, 1);
     EXPECT_FALSE(bad2.Held());
 
     const u32 view = PartitionBlockDeviceCreate("part", a, 64, 2047);
     EXPECT_TRUE(view != kBlockHandleInvalid);
-    BlockInstallGrant on_view(view);
+    BlockInstallGrant on_view(view, BlockDeviceGeneration(view));
     EXPECT_FALSE(on_view.Held());
 
     // A detached slot's grant dies with it and a re-registered device in the
     // same slot does not inherit it (generation bound).
-    u32 reused = kBlockHandleInvalid;
     {
-        BlockInstallGrant g(a);
+        BlockInstallGrant g(a, BlockDeviceGeneration(a));
         EXPECT_TRUE(g.Held());
         EXPECT_TRUE(BlockDeviceUnregister(a));
         FakeDisk dn;
-        reused = BlockDeviceReattach(a, BlockDesc{"nvme2n1b", &kFakeOps, &dn, 512, kSectors});
+        const u32 reused = BlockDeviceReattach(a, BlockDesc{"nvme2n1b", &kFakeOps, &dn, 512, kSectors});
         dn.media.assign(kSectors * 512, 0);
         BlockWriteGuardAddRule(reused, 0, 1, "MBR / protective MBR");
         BlockWriteGuardSetMode(WriteGuardMode::Deny);
@@ -258,26 +391,36 @@ void TestStateMachine()
 {
     InstallGrantState s;
     EXPECT_FALSE(s.Covers(1, 1));
-    EXPECT_FALSE(s.Acquire(1, 0));  // generation 0 = never registered
-    EXPECT_FALSE(s.Acquire(64, 1)); // out of table
-    EXPECT_TRUE(s.Acquire(1, 7));
-    EXPECT_FALSE(s.Acquire(2, 1));
+    EXPECT_FALSE(s.Acquire(1, 0, 0));  // generation 0 = never registered
+    EXPECT_FALSE(s.Acquire(64, 1, 1)); // out of table
+    EXPECT_FALSE(s.Acquire(1, 6, 7));  // validated generation moved
+    EXPECT_TRUE(s.Acquire(1, 7, 7));
+    EXPECT_FALSE(s.Acquire(2, 1, 1));
     EXPECT_TRUE(s.Covers(1, 7));
     EXPECT_FALSE(s.Covers(1, 8));
     EXPECT_FALSE(s.Covers(2, 7));
-    s.NoteAuthorizedWrite(1, 0, 34); // PMBR + header + entries span
-    EXPECT_TRUE(s.TakeAuthorized(1, 0));
-    EXPECT_TRUE(s.TakeAuthorized(1, 1));
-    s.NoteAuthorizedWrite(1, 2, 32); // entries only: neither guarded LBA
-    EXPECT_FALSE(s.TakeAuthorized(1, 0));
-    EXPECT_FALSE(s.TakeAuthorized(1, 1));
-    s.NoteAuthorizedWrite(1, ~0ull - 1, 100); // end-of-range overflow must not wrap onto LBA 0
-    EXPECT_FALSE(s.TakeAuthorized(1, 0));
-    s.Release();
+    s.NoteAuthorizedHash(1, 8, 0, 42); // wrong generation: ignored
+    EXPECT_FALSE(s.TakeAuthorized(1, 0, 42));
+    s.NoteAuthorizedHash(1, 7, 0, 42);
+    s.NoteAuthorizedHash(1, 7, 2, 42);        // not a guarded LBA: ignored
+    EXPECT_FALSE(s.TakeAuthorized(1, 0, 43)); // mismatch, and consumed
+    EXPECT_FALSE(s.TakeAuthorized(1, 0, 42));
+    s.NoteAuthorizedHash(1, 7, 1, 7);
+    EXPECT_TRUE(s.TakeAuthorized(1, 1, 7));
+    s.NoteAuthorizedHash(1, 7, 1, 7);
+    s.Release(); // marks die with the grant
     EXPECT_FALSE(s.Covers(1, 7));
-    EXPECT_TRUE(s.Acquire(3, 2));
+    EXPECT_FALSE(s.TakeAuthorized(1, 1, 7));
+    s.NoteAuthorizedHash(1, 7, 1, 7); // no covering grant: ignored
+    EXPECT_FALSE(s.TakeAuthorized(1, 1, 7));
+    EXPECT_TRUE(s.Acquire(3, 2, 2));
     EXPECT_TRUE(s.InvalidateHandle(3));
     EXPECT_FALSE(s.Covers(3, 2));
+    // FNV-1a sanity: one flipped byte changes the hash.
+    u8 z[512] = {};
+    const u64 h0 = InstallGrantHashSector(z);
+    z[511] = 1;
+    EXPECT_TRUE(InstallGrantHashSector(z) != h0);
 }
 
 } // namespace
@@ -286,6 +429,10 @@ int main()
 {
     TestStateMachine();
     TestGrantScopesTheGuard();
+    TestMarkCannotLaunderTamper();
+    TestFailedWriteLeavesNoMark();
+    TestMarkDiesWithGrantAndHashMustMatch();
+    TestGenerationAndRuleScope();
     TestGrantRefusals();
     return ::duetos_host_test::finish_main("install_grant_w2u");
 }

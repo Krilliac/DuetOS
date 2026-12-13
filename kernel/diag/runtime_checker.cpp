@@ -40,6 +40,7 @@
 #include "time/tick.h"
 #include "arch/x86_64/traps.h"
 #include "drivers/storage/block.h"
+#include "drivers/storage/install_grant.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -745,15 +746,9 @@ bool CheckSyscallMsrs()
 // the IDT/GDT/.text checkers so operators can cross-reference.
 u64 HashSector(const u8* p)
 {
-    constexpr u64 kFnvOffset = 0xcbf29ce484222325ULL;
-    constexpr u64 kFnvPrime = 0x100000001b3ULL;
-    u64 h = kFnvOffset;
-    for (u64 i = 0; i < 512; ++i)
-    {
-        h ^= p[i];
-        h *= kFnvPrime;
-    }
-    return h;
+    // One definition shared with the install grant, which records the hash of
+    // the sector it authorized with the same function.
+    return drivers::storage::InstallGrantHashSector(p);
 }
 
 // Populate missing per-device boot-sector hashes AND arm the
@@ -858,7 +853,7 @@ bool CheckBootSectors()
                 // PMBR / GPT header of its one target on purpose: a write the
                 // block layer recorded under the grant is re-baselined, not a
                 // bootkit. Any other change still reports and escalates.
-                if (drivers::storage::BlockInstallAuthorizedWriteTake(i, lba))
+                if (drivers::storage::BlockInstallAuthorizedWriteTake(i, lba, now))
                 {
                     g_baseline_disk_hash[i][lba] = now;
                     arch::SerialWrite("[health] boot sector rewritten by the install grant: dev=");
