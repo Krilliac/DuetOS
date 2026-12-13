@@ -36,6 +36,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "security/auth.h"
 #include "security/canary.h"
 #include "sched/sched.h"
 
@@ -1238,6 +1239,34 @@ void RefreshFat32OutsideLock(const char* notify_msg)
     duetos::drivers::video::CompositorUnlock();
 }
 
+// Authority for a FAT32 mutation from Files (create, rename, trash,
+// restore, delete forever, empty trash). Files names any path on the
+// volume, so it follows the shell's rule for its FAT mutators (fatnew,
+// fatrm, fatmkdir, ... are RequireAdmin); FAT32 carries no per-file owner,
+// so there is no same-owner case. Desktop input is a Local line:
+// AuthLocalConsoleIsAdmin. Checked at the commit point of every mutation,
+// not when a dialog opens, because the session can change while it is up.
+// `locked` says whether the caller already holds the compositor lock
+// (key and menu handlers) or not (dialog and drop callbacks). The refusal
+// buzz plays only when unlocked: SoundCueError blocks for 150 ms and must
+// not run under the compositor lock (sound_cue.h), so a locked caller's
+// refusal is the warning toast alone.
+bool FatMutationAllowed(bool locked)
+{
+    if (duetos::core::AuthLocalConsoleIsAdmin())
+        return true;
+    if (!locked)
+        duetos::drivers::video::CompositorLock();
+    duetos::drivers::video::NotifyShowKind("files: changing the disk requires admin",
+                                           duetos::drivers::video::NotifyKind::Warning);
+    if (!locked)
+    {
+        duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::SoundCueError();
+    }
+    return false;
+}
+
 void CreateFat32EntryFromDialog(duetos::drivers::video::DialogResult r, const char* text, bool is_dir)
 {
     if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
@@ -1247,6 +1276,8 @@ void CreateFat32EntryFromDialog(duetos::drivers::video::DialogResult r, const ch
         duetos::drivers::video::CompositorUnlock();
         return;
     }
+    if (!FatMutationAllowed(false))
+        return;
     namespace fat = duetos::fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
@@ -3355,6 +3386,9 @@ void TrashJobWorker(void* /*arg*/)
 // True when the job was handed to a worker.
 bool KickTrashJob(TrashJobKind kind, const char* path, const fs::fat32::DirEntry* expect)
 {
+    // Every caller (key, menu, drop) holds the compositor lock here.
+    if (!FatMutationAllowed(true))
+        return false;
     TrashJob job{};
     u32 i = 0;
     for (; path[i] != '\0'; ++i)
@@ -3465,6 +3499,8 @@ bool PermDeleteSelectedTrash()
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
+    if (!FatMutationAllowed(true))
+        return true;
     // A name that fills the decoder buffer may be cut and name a sibling.
     if (fpath::NameMayBeTruncated(g_state.trash_entries[raw_idx].name, sizeof(g_state.trash_entries[raw_idx].name)))
     {
@@ -3497,6 +3533,8 @@ void EmptyTrashAll()
         duetos::drivers::video::NotifyShow("no FAT32 volume");
         return;
     }
+    if (!FatMutationAllowed(true))
+        return;
     const u32 deleted = duetos::apps::trash::TrashEmpty(v);
     if (deleted > 0)
     {
@@ -3903,6 +3941,12 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
             duetos::drivers::video::CompositorUnlock();
             return;
         }
+        if (!FatMutationAllowed(true))
+        {
+            g_rename_old_name[0] = '\0';
+            duetos::drivers::video::CompositorUnlock();
+            return;
+        }
 
         const ux::RenameRejectReason syn = ux::ValidateNewFilename(text, ux::kFilesNameMaxLen);
         if (syn != ux::RenameRejectReason::Ok)
@@ -4007,6 +4051,10 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
         return;
     }
 
+    // The admin check above ran under the lock, before it was dropped for
+    // the FAT32 work: re-check at the mutation itself.
+    if (!FatMutationAllowed(false))
+        return;
     const bool ok = fat::Fat32RenameAtPath(v, src, dst);
     fat::DirEntry staged[fat::kMaxDirEntries];
     u32 staged_n = 0;

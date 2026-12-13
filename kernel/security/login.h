@@ -56,6 +56,18 @@ void LoginStart(LoginMode mode);
 /// authenticated yet OR explicitly reactivated by `logout`).
 bool LoginIsActive();
 
+/// Per-user desktop state follows the Local session (E-S7). When the auth
+/// session slot was written since the desktop state (Notes document, undo
+/// ring, find query, browser cookie jar) was bound to a session (a shell
+/// `su` / `login` in the desktop Terminal, a logout, a role change), drop
+/// that state and bind it to the current session. Returns true when it
+/// dropped the state: the caller must not act on what it held. No-op
+/// (false) while the gate is up; the first call with no gate admission
+/// since boot (boot self-tests, an autologin=1 boot) binds without
+/// dropping. Must be called with the compositor lock held; may do FAT32
+/// I/O (the cookie jar rewrite).
+bool LoginDesktopFollowSession();
+
 /// Which UI flavour is currently active. Meaningless when
 /// !LoginIsActive().
 LoginMode LoginCurrentMode();

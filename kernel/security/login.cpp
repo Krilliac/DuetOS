@@ -24,6 +24,7 @@
 
 #include "security/login.h"
 
+#include "apps/notes.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -36,6 +37,7 @@
 #include "drivers/video/wallpaper.h"
 #include "drivers/video/widget.h"
 #include "log/klog.h"
+#include "net/cookies.h"
 #include "sched/sched.h"
 #include "security/auth.h"
 #include "security/guard_boot_policy.h"
@@ -120,6 +122,23 @@ struct State
     // answer its guard prompts). Fed from the kbd-reader and the serial
     // pump, both under the compositor lock.
     u8 input_channels;
+
+    // Owner of the per-user desktop state (Notes document, undo ring and
+    // find query; the browser cookie jar): ONE session, the auth session
+    // slot at generation `desktop_generation`, whose account was
+    // `desktop_owner`. Every write to the slot (logout, a shell `su` /
+    // `login`, a role change, a forced session end) moves the generation,
+    // so ownership follows the session, not the account name alone.
+    // `desktop_bound` is false after boot, when that state (the cookie jar
+    // loaded from disk) has no known owner. Written only by
+    // BindDesktopToSession / LoginFeedKeyFromSerial, under the compositor
+    // lock.
+    char desktop_owner[kUsernameFieldMax];
+    u64 desktop_generation;
+    bool desktop_bound;
+    // Session generation when the gate last came up (LoginStart). With
+    // `locked`, it names the session the screen lock interrupted.
+    u64 gate_generation;
 };
 
 constexpr u8 kChannelKeyboard = 0x01u;
@@ -272,6 +291,68 @@ void CopyName(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
+// Per-user desktop state (E-S7). The state belongs to one session (see
+// State::desktop_generation). It is dropped, and rebound to the current
+// session, at two points, both under the compositor lock:
+//   - HandDesktopTo, on every gate admission;
+//   - LoginDesktopFollowSession, on desktop use (Notes input, save and
+//     load; a browser navigation) when the session slot was written since
+//     the state was bound: a shell `su` / `login` in the desktop Terminal
+//     replaces the Local session without the gate.
+// Only one case keeps the state across the gate: it was raised by the
+// screen lock on the very session that owns it, and the same account
+// unlocks. A logout and a login, even by the same account, starts empty.
+// GAP: the browser's tabs, history, bookmarks (FAT root) and live page,
+// and the desktop clipboard, still pass to the next user; the cookie jar
+// file is one shared file, so clearing it also ends cookie persistence
+// across boots and across logout - revisit with per-user browser profiles
+// and a per-user cookie jar path in net/cookies.cpp. CookieJarSave
+// returns nothing, so a save that could not run (no FAT volume, no
+// memory) leaves the previous jar on disk unreported - revisit when
+// net/cookies.cpp reports the save.
+void ScrubDesktopState()
+{
+    duetos::net::CookieJarClear();
+    duetos::net::CookieJarSave();
+    duetos::apps::notes::NotesResetForLogout();
+}
+
+void BindDesktopToSession(u64 generation, const char* user)
+{
+    CopyName(g_login.desktop_owner, user, kUsernameFieldMax);
+    g_login.desktop_generation = generation;
+    g_login.desktop_bound = true;
+}
+
+// The gate admitted `user` and the session is open (generation moved by
+// that login). Caller holds the compositor lock (the kbd reader, the
+// serial pump and the sign-in click all take it around LoginFeedKey*).
+void HandDesktopTo(const char* user)
+{
+    const AuthSessionSnapshot session = AuthCurrentSession();
+    const bool unlocked_same_session = g_login.locked && g_login.desktop_bound &&
+                                       g_login.gate_generation == g_login.desktop_generation &&
+                                       StrEqual(g_login.desktop_owner, user);
+    if (!unlocked_same_session)
+    {
+        ScrubDesktopState();
+        KLOG_INFO("login", "desktop handed to a new session: cookie jar cleared, notes buffer empty");
+    }
+    BindDesktopToSession(session.generation, user);
+}
+
+// The gate's submit: credentials (or the forced change), then, once a
+// session is open, the desktop handover to the admitted account.
+SubmitOutcome SubmitAndHandOver()
+{
+    const SubmitOutcome outcome = SubmitCredentialsOrChange();
+    if (outcome == SubmitOutcome::Opened)
+    {
+        HandDesktopTo(g_login.username);
+    }
+    return outcome;
+}
+
 void FieldAppend(char* buf, u32* len, u32 cap, char c)
 {
     if (*len + 1 >= cap)
@@ -400,7 +481,7 @@ bool TtySubmit()
         KLOG_WARN("login", "tty unlock attempted for different user");
         return true;
     }
-    const SubmitOutcome outcome = SubmitCredentialsOrChange();
+    const SubmitOutcome outcome = SubmitAndHandOver();
     if (outcome == SubmitOutcome::NeedNewPassword || outcome == SubmitOutcome::NewPasswordWeak)
     {
         ConsoleWriteln(outcome == SubmitOutcome::NeedNewPassword
@@ -865,7 +946,7 @@ bool GuiTrySubmit()
         GuiRepaint();
         return true;
     }
-    const SubmitOutcome outcome = SubmitCredentialsOrChange();
+    const SubmitOutcome outcome = SubmitAndHandOver();
     if (outcome == SubmitOutcome::NeedNewPassword || outcome == SubmitOutcome::NewPasswordWeak)
     {
         g_login.focus = Field::Password;
@@ -969,6 +1050,7 @@ void LoginStart(LoginMode mode)
     AuthEndBootSelfTestWindow();
     EndChangeStage();
     g_login.input_channels = 0u;
+    g_login.gate_generation = AuthCurrentSession().generation;
     LoginActiveStore(true);
     g_login.mode = mode;
     g_login.focus = Field::Username;
@@ -991,6 +1073,49 @@ void LoginStart(LoginMode mode)
 bool LoginIsActive()
 {
     return LoginActiveLoad();
+}
+
+bool LoginDesktopFollowSession()
+{
+    if (LoginActiveLoad())
+    {
+        // The gate is up: its admission (HandDesktopTo) decides.
+        return false;
+    }
+    const AuthSessionSnapshot session = AuthCurrentSession();
+    if (g_login.desktop_bound && session.generation == g_login.desktop_generation)
+    {
+        return false;
+    }
+    // Never bound: no gate admission since boot (the boot self-tests, or an
+    // autologin=1 boot, which skips the gate). Nothing was handed to anyone
+    // yet, so the first use binds without dropping. With the gate, which
+    // holds back all desktop input until it admits a session, the
+    // admission is the first binding and drops the jar loaded from disk.
+    const bool drop = g_login.desktop_bound;
+    if (drop)
+    {
+        ScrubDesktopState();
+    }
+    // The account name is read outside the snapshot; a write landing in
+    // between leaves the owner unnamed, which only means a later screen
+    // lock of this session cannot keep the state.
+    char user[kUsernameFieldMax] = {};
+    if (session.active)
+    {
+        const char* name = AuthCurrentUserName();
+        CopyName(user, (name != nullptr) ? name : "", kUsernameFieldMax);
+        if (AuthCurrentSession().generation != session.generation)
+        {
+            user[0] = '\0';
+        }
+    }
+    BindDesktopToSession(session.generation, user);
+    if (drop)
+    {
+        KLOG_INFO("login", "desktop session changed outside the gate: cookie jar cleared, notes buffer empty");
+    }
+    return drop;
 }
 
 LoginMode LoginCurrentMode()
@@ -1059,7 +1184,14 @@ bool LoginFeedKeyFromSerial(u16 code)
     {
         // This keystroke opened the session and every key of it (and of
         // any earlier attempt since the gate came up) came from COM1.
+        const u64 admitted_generation = AuthCurrentSession().generation;
         AuthMarkSessionSerialConsole();
+        // Re-marking the console writes the session slot; it is still the
+        // session just handed the desktop, so the binding moves with it.
+        if (g_login.desktop_bound && g_login.desktop_generation == admitted_generation)
+        {
+            g_login.desktop_generation = AuthCurrentSession().generation;
+        }
     }
     return still_active;
 }

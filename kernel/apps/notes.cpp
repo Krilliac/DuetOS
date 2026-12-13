@@ -119,6 +119,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
+#include "security/login.h"
 
 namespace duetos::apps::notes
 {
@@ -1416,6 +1417,10 @@ void NotesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
 bool NotesFeedChar(char c)
 {
+    // A shell `su` / `login` may have replaced the session since the
+    // document was bound to it: then the document is dropped, not edited.
+    if (duetos::core::LoginDesktopFollowSession())
+        return true;
     if (g_find_bar_open && g_find_bar_focused)
     {
         const u8 uc = static_cast<u8>(c);
@@ -1489,6 +1494,10 @@ bool NotesFeedChar(char c)
 
 bool NotesFeedKey(u16 keycode, u8 modifiers)
 {
+    // Same session check as NotesFeedChar: a key never acts on the
+    // previous session's document.
+    if (duetos::core::LoginDesktopFollowSession())
+        return true;
     using namespace duetos::drivers::input;
     const bool shift = (modifiers & kKeyModShift) != 0;
     const bool ctrl = (modifiers & kKeyModCtrl) != 0;
@@ -1611,6 +1620,45 @@ bool NotesNew()
     AutoScrollIntoView();
     duetos::drivers::video::NotifyShow("notes: new document");
     return true;
+}
+
+void NotesResetForLogout()
+{
+    // Not NotesNew: that one pushes the document onto the undo ring so
+    // Ctrl+Z brings it back. Here the document, every undo frame and the
+    // find query are scrubbed (volatile stores, so the compiler cannot drop
+    // them as dead), and nothing is left that could restore them.
+    volatile char* doc = g_buf;
+    for (u32 i = 0; i < kBufCap; ++i)
+    {
+        doc[i] = '\0';
+    }
+    for (u32 f = 0; f < kUndoCap; ++f)
+    {
+        volatile char* frame = g_undo[f].buf;
+        for (u32 i = 0; i < kBufCap; ++i)
+        {
+            frame[i] = '\0';
+        }
+        g_undo[f].len = 0;
+        g_undo[f].cursor = 0;
+        g_undo[f].sel_anchor = kNoSelection;
+        g_undo[f].tick = 0;
+    }
+    volatile char* query = g_find_query;
+    for (u32 i = 0; i < sizeof(g_find_query); ++i)
+    {
+        query[i] = '\0';
+    }
+    g_undo_count = 0;
+    g_find_query_len = 0;
+    g_find_bar_open = false;
+    g_find_bar_focused = false;
+    g_len = 0;
+    g_cursor = 0;
+    g_sel_anchor = kNoSelection;
+    g_dirty = false;
+    g_view_top = 0;
 }
 
 bool NotesIsDirty()

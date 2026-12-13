@@ -196,18 +196,41 @@ void DoTzUp()
     duetos::core::KernelReboot();
 }
 
+// Power actions follow the shell's rule for `reboot` / `shutdown`
+// (RequireAdmin): only an administrator session may end the machine.
+// Desktop input is a Local line, so the gate is AuthLocalConsoleIsAdmin:
+// a COM1 / drsh admin session does not give the person at the desktop
+// power rights. The refusal is an expected outcome, shown to the user.
+bool PowerActionAllowed()
+{
+    if (duetos::core::AuthLocalConsoleIsAdmin())
+    {
+        return true;
+    }
+    duetos::drivers::video::NotifyShowKind("settings: reboot / shut down requires admin",
+                                           duetos::drivers::video::NotifyKind::Warning);
+    return false;
+}
+
 // Settings actions are nullary; the [[noreturn]] shutdown / reboot
 // helpers don't fit that signature. Wrap them in tiny shims so the
-// dispatch table can hold a uniform `void()` pointer. The shim is
-// itself [[noreturn]] but the table entry doesn't need to advertise
-// that — callers just invoke and never come back.
+// dispatch table can hold a uniform `void()` pointer. A refused shim
+// returns; an allowed one never comes back.
 void DoShutdownShim()
 {
+    if (!PowerActionAllowed())
+    {
+        return;
+    }
     DoShutdown();
 }
 
 void DoRebootShim()
 {
+    if (!PowerActionAllowed())
+    {
+        return;
+    }
     DoReboot();
 }
 

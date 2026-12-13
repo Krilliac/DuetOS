@@ -11,6 +11,7 @@
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
 #include "net/stack.h"
+#include "security/auth.h"
 #include "sched/sched.h"
 #include "time/timezone.h"
 
@@ -332,9 +333,37 @@ bool ParseDateTime(const char* text, duetos::arch::RtcTime* out)
     return true;
 }
 
+// Setting the hardware clock (by hand or from NTP) changes the time every
+// session and every certificate / token expiry check sees, so it is an
+// administrator action, like the shell's other machine-wide settings.
+// Desktop input is a Local line: AuthLocalConsoleIsAdmin. Checked when the
+// dialog opens and again when it commits, because the session can change
+// (logout, lock, switch user) while the dialog is up. The caller holds no
+// compositor lock (dialog callback) or holds it (panel key handler); the
+// refusal toast follows the caller's convention via `locked`. As in Files
+// (FatMutationAllowed), the refusal buzz plays only when unlocked: it
+// blocks for 150 ms and must not run under the compositor lock.
+bool RtcChangeAllowed(bool locked)
+{
+    if (duetos::core::AuthLocalConsoleIsAdmin())
+        return true;
+    if (!locked)
+        duetos::drivers::video::CompositorLock();
+    duetos::drivers::video::NotifyShowKind("settings: changing the clock requires admin",
+                                           duetos::drivers::video::NotifyKind::Warning);
+    if (!locked)
+    {
+        duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::SoundCueError();
+    }
+    return false;
+}
+
 void OnRtcSetResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
 {
     if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr)
+        return;
+    if (!RtcChangeAllowed(false))
         return;
     duetos::arch::RtcTime t{};
     if (!ParseDateTime(text, &t))
@@ -395,6 +424,9 @@ bool Key(char c)
     }
     if (c == 's' || c == 'S')
     {
+        // The panel key handler runs under the compositor lock.
+        if (!RtcChangeAllowed(true))
+            return true;
         // Pre-fill the InputBox with the current RTC reading
         // so the user can edit one field without retyping the
         // whole stamp. ISO-8601 form, space-separated.
@@ -431,7 +463,10 @@ bool Key(char c)
         // Toggle NTP auto-sync. When toggled ON, fire one NTP query
         // against the well-known Google time server and apply the
         // result to the RTC. When toggled OFF the flag is cleared
-        // and persisted; no sync fires.
+        // and persisted; no sync fires. Either way it is a clock
+        // setting (the ON leg writes the RTC): admin only.
+        if (!RtcChangeAllowed(true))
+            return true;
         g_ntp_enabled = !g_ntp_enabled;
         if (g_ntp_enabled)
         {

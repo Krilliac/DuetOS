@@ -342,6 +342,12 @@ disarmed fail-closed, ISO-8601 shape, volume-absent no-op),
 - **SPKI pins** come only from the signed origin policy (none compiled in); whether the
   live page reports a verified leaf SPKI and redirect history is up to the browser fetch
   path (`page_has_spki` / `page_redirected`); no leaf SPKI => never privileged.
+  The fetch path reads the pin back from a record its own task's handshake wrote
+  (`BrowserCertVerify` stamps `sched::CurrentTaskId`, `TakeVerifiedSpki` checks it):
+  the main fetch, image worker and favicon fetch share the process-wide verifier, and
+  a record another task overwrote reads as "no pin", never as that connection's pin.
+  Reset and Take touch the record only when the calling task wrote it, so the losing
+  task never destroys the winner's record.
 - **No persistent anti-rollback counter** for the policy version (only the compiled-in
   floor); see "Signed origin policy".
 - **`kernel.installHandler`** is specified (§13.6) but withheld from v1.

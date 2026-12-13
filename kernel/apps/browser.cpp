@@ -40,6 +40,8 @@
 #include "crypto/asn1.h"
 #include "crypto/sha256.h"
 #include "crypto/wipe.h"
+#include "security/auth.h"
+#include "security/login.h"
 #include "security/privilege/arm_state.h"
 #include "security/privilege/config.h"
 #include "security/privilege/scope.h"
@@ -1929,8 +1931,18 @@ bool ExtractLeafSpkiPin(const u8* leaf_der, u32 leaf_len, priv::SpkiPin* out)
     return true;
 }
 
+// The leaf SPKI pin of the last chain BrowserCertVerify accepted, for
+// OpenTransport to read back once TlsSocketConnect returns (the verifier
+// hook is process-wide; TlsSocketSetVerifier carries one global ctx). The
+// main fetch, the image worker and the favicon fetch handshake on
+// different tasks, so the record carries the task that ran the verify:
+// the verifier runs synchronously inside the caller's TlsSocketConnect,
+// and a reader takes the pin only when its own task wrote it (E-S18). A
+// record overwritten by another task's handshake reads as "no pin", which
+// fails closed (no privileged origin), never as the other connection's pin.
 duetos::sync::SpinLock g_tls_verify_lock;
 bool g_last_verified_spki_valid = false;
+u64 g_last_verified_task = 0;
 char g_last_verified_host[256] = {};
 priv::SpkiPin g_last_verified_spki{};
 
@@ -1942,13 +1954,46 @@ bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_
         return false;
     priv::SpkiPin pin{};
     const bool has_pin = ExtractLeafSpkiPin(leaf_der, leaf_len, &pin);
+    const u64 task = sched::CurrentTaskId();
     {
         duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
         g_last_verified_spki_valid = has_pin;
+        g_last_verified_task = task;
         g_last_verified_spki = pin;
         StrCopyCap(g_last_verified_host, sizeof(g_last_verified_host), (hostname != nullptr) ? hostname : "");
     }
     return true;
+}
+
+// Forget this task's record before its handshake starts. A record another
+// task wrote is left alone: that task's Take is the only reader of it.
+void ResetVerifiedSpki()
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+    if (g_last_verified_task != task)
+        return;
+    g_last_verified_spki_valid = false;
+    g_last_verified_task = 0;
+    g_last_verified_host[0] = '\0';
+}
+
+// After this task's TlsSocketConnect succeeded: take the pin its own
+// verify recorded for `host`. False (nothing written) when another task's
+// handshake overwrote the record, or the leaf had no extractable SPKI.
+// Consumes the record only when this task wrote it, so a reader that lost
+// the race never destroys the winner's record.
+bool TakeVerifiedSpki(const char* host, priv::SpkiPin* out)
+{
+    const u64 task = sched::CurrentTaskId();
+    duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+    if (g_last_verified_task != task)
+        return false;
+    const bool mine = g_last_verified_spki_valid && StrEqI(g_last_verified_host, host);
+    if (mine)
+        *out = g_last_verified_spki;
+    g_last_verified_spki_valid = false;
+    return mine;
 }
 
 void InstallTlsVerifierOnce()
@@ -2093,11 +2138,7 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         if (st == nullptr)
             return FetchStatus::Oom;
         *st = TlsState{};
-        {
-            duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
-            g_last_verified_spki_valid = false;
-            g_last_verified_host[0] = '\0';
-        }
+        ResetVerifiedSpki();
         const i32 sock = net::tls::TlsSocketConnect(&st->tls, host, ip_be, port);
         // st->tls.revocation is valid on both outcomes (a revoked leaf is a
         // handshake failure); read it before st is freed.
@@ -2111,15 +2152,9 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
             // cert one, but distinguish a clearly-unreachable host.
             return FetchStatus::TlsHandshakeFailed;
         }
-        if (out_spki != nullptr && out_has_spki != nullptr)
+        if (out_spki != nullptr && out_has_spki != nullptr && TakeVerifiedSpki(host, out_spki))
         {
-            duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
-            if (g_last_verified_spki_valid && StrEqI(g_last_verified_host, host))
-            {
-                *out_spki = g_last_verified_spki;
-                *out_has_spki = true;
-            }
-            g_last_verified_spki_valid = false;
+            *out_has_spki = true;
         }
         st->sock = sock;
         out->read = TlsTransportRead;
@@ -2214,11 +2249,22 @@ struct CookieCtx
     bool https;         // response arrived over TLS
     bool same_site;     // initiator is same-site with the target
     bool top_level_nav; // top-level GET navigation
+    // Auth session generation when the fetch started (E-S7).
+    u64 session_generation;
 };
 
 void OnSetCookie(const char* header_value, void* ctx)
 {
     CookieCtx* cc = static_cast<CookieCtx*>(ctx);
+    // A fetch the previous session started can finish after the desktop
+    // changed hands (gate admission or a shell `su` cleared the jar): its
+    // Set-Cookie belongs to that session, so it never reaches the jar the
+    // next session uses and FetchUrl persists.
+    // GAP: the check and the jar insert are not one step; a session change
+    // landing between them still keeps that one cookie - revisit with a
+    // per-session cookie jar in net/cookies.cpp.
+    if (core::AuthCurrentSession().generation != cc->session_generation)
+        return;
     net::CookieSetFromHeader(cc->host, cc->path, header_value, cc->now, cc->https, cc->same_site, cc->top_level_nav);
 }
 
@@ -2286,6 +2332,7 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
         return FetchStatus::BadUrl;
 
     const i64 now = NowUnix();
+    const u64 session_generation = core::AuthCurrentSession().generation;
 
     // Open the primary transport (unless the caller injected one).
     net::http::HttpTransport transport{};
@@ -2313,7 +2360,7 @@ FetchStatus FetchUrl(const char* url, const FetchSite& site, u8* raw_buf, u32 ra
     const u32 cookie_n = net::CookieBuildHeader(p.host, p.path, p.scheme_https, now, same_site, site.top_level_nav,
                                                 cookie_hdr, sizeof(cookie_hdr));
 
-    CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav};
+    CookieCtx cookie_ctx{p.host, p.path, now, p.scheme_https, same_site, site.top_level_nav, session_generation};
     RedirectTracker redirects{};
 
     net::http::HttpRequestSpec spec{};
@@ -5657,6 +5704,9 @@ void StartFetch(const char* url)
     g_nav_initiator_pending = nullptr;
     if (g_state.fetch_in_flight)
         return;
+    // A shell `su` / `login` since the cookie jar was bound to the session:
+    // drop the previous session's cookies before this request reads them.
+    (void)core::LoginDesktopFollowSession();
     StrCopyCap(g_state.fetch_initiator, kUrlCap, (initiator_url != nullptr) ? initiator_url : "");
     // Per-navigation privilege lifetime (spec §13.10): EVERY navigation
     // funnels through here (URL submit, link click, back/forward, reload,
@@ -6616,9 +6666,10 @@ void BrowserInit(WindowHandle handle)
     g_state.list_selection = 0;
     g_state.fetch_in_flight = false;
     StatusSet("Press U for URL bar.  HTTP + HTTPS supported.");
-    // Load any persisted cookie jar from the FAT32 root so cookies
-    // survive across boots; the verifier is installed lazily on the
-    // first HTTPS fetch (InstallTlsVerifierOnce).
+    // Load any persisted cookie jar from the FAT32 root. The login gate's
+    // admission clears it (its owner is unknown after boot, E-S7), so with
+    // the gate cookies last one session; the verifier is installed lazily
+    // on the first HTTPS fetch (InstallTlsVerifierOnce).
     net::CookieJarLoad();
     BindBrowserOnce();
     WindowSetContentDraw(handle, DrawFn, nullptr);

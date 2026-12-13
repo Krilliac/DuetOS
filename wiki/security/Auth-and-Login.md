@@ -97,6 +97,27 @@ idle auto-lock) raises the gate in the mode of the display (GUI on the
 desktop, TTY on the full-screen console) for the same reason, and so
 does shell `logout` (`LoginReopenGate`).
 
+**Desktop state follows the session (E-S7).** The per-user desktop state
+(Notes document, undo ring and find query; the browser cookie jar)
+belongs to one auth session: the session-slot generation it was bound
+to. Each gate admission (`SubmitAndHandOver` -> `HandDesktopTo`, GUI and
+TTY) clears it (`CookieJarClear` + `CookieJarSave`,
+`NotesResetForLogout`) and binds it to the new session. The one
+exception is the screen lock: when the gate was raised by `LoginLock` on
+the very session that owns the state and the same account unlocks, the
+state is kept. A logout followed by a login, even by the same account,
+starts empty. Shell `su` / `login` in the desktop Terminal replace the
+Local session without the gate, so desktop use (Notes input, save and
+load; a browser navigation) calls `LoginDesktopFollowSession`, which
+clears and rebinds when the slot was written since binding. A Notes save
+after such a change is refused. A Set-Cookie from a fetch that started
+under the previous session is dropped (`OnSetCookie` compares the
+session generation). The first use after an autologin=1 boot binds
+without clearing. GAP: browser tabs, history, bookmarks and the
+clipboard still pass to the next session. The one shared cookie file
+means cookies last one session. A failed `CookieJarSave` is not
+reported.
+
 Known limit: the kernel input queues do not record where an event came
 from. The desktop's keyboard and mouse queues are fed by PS/2, USB and
 Bluetooth HID, the hypervisor's virtio-input and the drsh desktop
