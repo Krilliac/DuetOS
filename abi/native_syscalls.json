@@ -7068,7 +7068,7 @@
         }
       ],
       "returns": "the current (post-op) priority class on success, 0 on bad op",
-      "summary": "SYS_PRIORITY_CLASS — get/set the calling process's Win32 priority class. Field stored on Process; the scheduler does not yet honour it (single-band runqueue), so the value is recorded for fidelity to GetPriorityClass + SetPriorityClass contracts. A future MLFQ rebuild reads it on enqueue. rdi = u64 op                   // 0 = get, 1 = set rsi = u32 new_class            // ignored when op == 0 Retu"
+      "summary": "SYS_PRIORITY_CLASS — get/set the calling process's Win32 priority class. Stored on Process; the MLFQ scheduler derives each task's base band from it (SchedBandForProcess: REALTIME/HIGH -> High, ABOVE_NORMAL -> AboveNormal, BELOW_NORMAL/IDLE -> Low, else Normal) and re-bands on change. rdi = u64 op // 0 = get, 1 = set; rsi = u32 new_class // ignored when op == 0"
     },
     {
       "number": 190,

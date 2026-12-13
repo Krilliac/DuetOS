@@ -470,19 +470,22 @@ message(STATUS "  KASLR                : ${DUETOS_KASLR}")
 message(STATUS "  KASAN diagnostics    : ${DUETOS_KASAN}")
 message(STATUS "  LTO                  : ${DUETOS_LTO}")
 
-# Experimental direct UEFI loader (boot/uefi/) — Phase A toolchain proof
-# plus Phase B.1 ELF-header validation. Builds a PE32+ EFI Application
-# ("BOOTX64.EFI") that prints its markers and halts without loading kernel
-# segments or handing off. It is wired separately because UEFI requires a
-# different target triple (x86_64-unknown-windows) and a Windows-
-# flavor linker (lld-link); the directory's CMakeLists drives
-# clang/lld-link directly via add_custom_command rather than fight
-# the kernel's freestanding-ELF toolchain file. Phase B replaces
-# efi_main with a real ELF loader + multiboot2-shim handoff.
+# Experimental direct UEFI loader (boot/uefi/) — Phases A, B.1, B.2 and
+# B.3. Builds a PE32+ EFI Application ("BOOTX64.EFI") that loads the
+# kernel's PT_LOAD segments at a 2 MiB-aligned KASLR slide, builds a
+# versioned DuetosBootInfo + synthesized Multiboot2 snapshot, exits Boot
+# Services and jumps to entry_uefi (wiki/kernel/UEFI-Loader.md). It is wired
+# separately because UEFI requires a different target triple
+# (x86_64-unknown-windows) and a Windows-flavor linker (lld-link); the
+# directory's CMakeLists drives clang/lld-link directly via
+# add_custom_command rather than fight the kernel's freestanding-ELF
+# toolchain file.
 #
 # The disk installer does NOT embed this loader: it stages a GRUB
 # x86_64-efi image as the ESP's BOOTX64.EFI (kernel/CMakeLists.txt,
-# DUETOS_GRUB_EFI), because this one halts after validating the kernel.
+# DUETOS_GRUB_EFI), because GRUB + Multiboot2 is the supported release
+# contract and this loader's smoke (duetos-uefi-smoke) is not yet a required
+# CI gate.
 #
 # aarch64 bring-up tier: everything above (flavor defines, git build
 # info, klog floors) is arch-neutral and shared; everything below is the
@@ -541,9 +544,9 @@ set_tests_properties(duetos-boot-smoke PROPERTIES
 )
 
 # Experimental direct-UEFI loader smoke — runs BOOTX64.EFI under
-# qemu+OVMF and verifies the Phase A banner reaches COM1. Sister
-# of duetos-boot-smoke (which exercises the GRUB+Multiboot2 path);
-# this one exercises only the bounded boot/uefi/ Phase A/B.1 path. The driver
+# qemu+OVMF and verifies the Phase A..B.3 markers and the kernel's
+# entry_uefi handoff marker reach COM1. Sister of duetos-boot-smoke (which
+# exercises the GRUB+Multiboot2 path). The driver
 # exits 2 if qemu / OVMF / BOOTX64.EFI is missing. This experimental test is
 # deliberately optional on developer hosts; it is not the required release
 # boot gate. CTEST's

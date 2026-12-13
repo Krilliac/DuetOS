@@ -238,7 +238,9 @@ class VmmManager
     /// Configure or delete (`memory_size == 0` on an active slot) a guest
     /// physical memory slot. Validates 4 KiB alignment, canonical GPA bounds,
     /// non-overlap, and W^X permissions, then maps 4 KiB pages through
-    /// `EptNptMapper`.
+    /// `EptNptMapper`. Reconfiguring an active built-in RAM slot keeps its
+    /// first min(old, new) bytes and zeroes only a grown tail; a new slot
+    /// carved from built-in RAM starts zeroed.
     VmmStatus SetUserMemoryRegion(u32 vm_handle, const VmmMemoryRegion& slot);
 
     /// Read or update general-purpose registers (`RAX..R15`, `RIP`, `RSP`, `RFLAGS`).

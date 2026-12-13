@@ -32,16 +32,18 @@ hardware) from a single image. `boot/grub/grub.cfg` selects the kernel with
 it does not mean the kernel was loaded by DuetOS's direct UEFI loader.
 
 The native `boot/uefi/BOOTX64.EFI` is an **experimental** path that exists
-today through Phase B.1.
+today through Phase B.3.
 Phase A locked the toolchain (the firmware accepts the image and
-`efi_main` prints a banner via `ConOut` + COM1); **Phase B.1** then
-added the file-system probe and ELF header validation — it walks
-`LoadedImage → SimpleFileSystem → \duetos-kernel.elf`, reads and
-validates the `Elf64_Ehdr` (magic / class / `EM_X86_64` / `e_phnum`),
-logs `e_entry`, and halts. It does **not** yet load the `PT_LOAD` segments,
-call `ExitBootServices`, construct a versioned `BootInfo`, or hand off to the
-kernel. Until all four steps and their required CI gate land, GRUB +
-Multiboot2 remains the supported release contract. See
+`efi_main` prints a banner via `ConOut` + COM1); **Phase B.1** added the
+file-system probe and ELF header validation (`LoadedImage →
+SimpleFileSystem → \duetos-kernel.elf`, `Elf64_Ehdr` checks); **Phase
+B.2** loads the `PT_LOAD` segments at a random 2 MiB-aligned KASLR slide
+and builds a versioned `DuetosBootInfo` plus a synthesized Multiboot2
+snapshot; **Phase B.3** runs a retry-safe `ExitBootServices`, switches CR3
+and jumps to `entry_uefi` in `boot.S`. `tools/test/uefi-smoke.sh` checks
+every phase marker and the kernel's handoff marker under OVMF, but that
+smoke is optional (`SKIP` without qemu/OVMF) and not a required CI gate,
+so GRUB + Multiboot2 remains the supported release contract. See
 [`UEFI-Loader.md`](UEFI-Loader.md) for the full phase breakdown.
 
 ## Kernel execution order at boot

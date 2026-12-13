@@ -578,9 +578,10 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_WINKILL_HEADER}")
 # Multiboot2 framebuffer request.
 #
 # boot/uefi's BOOTX64.EFI (DUETOS_UEFI_EFI) is the EXPERIMENTAL direct
-# loader: it validates the kernel ELF header and halts, so it must never be
-# the firmware's boot file on an installed disk. It keeps its own
-# experimental smoke target.
+# loader: it loads the kernel ELF straight from the ESP and hands off to
+# entry_uefi, bypassing GRUB, grub.cfg and the grubenv slot selection, and
+# its smoke is not a required CI gate. So it must never be the firmware's
+# boot file on an installed disk. It keeps its own experimental smoke target.
 #
 # Without grub-mkimage / the x86_64-efi modules the blob is empty and the
 # installer stages no boot loader (it WARNs), the same graceful degrade as

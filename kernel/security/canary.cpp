@@ -342,8 +342,33 @@ constexpr const char* kPersistencePaths[] = {
 
 constexpr u32 kPersistencePathCount = sizeof(kPersistencePaths) / sizeof(kPersistencePaths[0]);
 
-constinit PersistenceMode g_persistence_mode = PersistenceMode::Advisory;
+// Written by PersistenceSetMode (policy profile apply / restore, attack-sim
+// and purple-team save/restore) on one CPU while file-write paths on other
+// CPUs read it in PersistenceNote. Every access goes through the relaxed
+// atomic helpers below: the mode is a standalone flag, publishes no other
+// data, so no ordering beyond atomicity is needed.
+// Stored as the enum's u8 underlying type because the GCC/Clang __atomic
+// builtins accept only integer and pointer operands, not scoped enums.
+constinit u8 g_persistence_mode = static_cast<u8>(PersistenceMode::Advisory);
 constinit PersistenceStats g_persistence_stats = {};
+
+PersistenceMode LoadPersistenceModeRelaxed()
+{
+#if defined(_MSC_VER)
+    return static_cast<PersistenceMode>(std::atomic_ref<u8>(g_persistence_mode).load(std::memory_order_relaxed));
+#else
+    return static_cast<PersistenceMode>(__atomic_load_n(&g_persistence_mode, __ATOMIC_RELAXED));
+#endif
+}
+
+void StorePersistenceModeRelaxed(PersistenceMode m)
+{
+#if defined(_MSC_VER)
+    std::atomic_ref<u8>(g_persistence_mode).store(static_cast<u8>(m), std::memory_order_relaxed);
+#else
+    __atomic_store_n(&g_persistence_mode, static_cast<u8>(m), __ATOMIC_RELAXED);
+#endif
+}
 
 } // namespace
 
@@ -516,8 +541,11 @@ bool PersistenceMatchesPath(const char* path)
 bool PersistenceNote(const char* path, const char* op)
 {
     AtomicIncRelaxed(&g_persistence_stats.notes_total);
+    // One snapshot drives the log line, the event payload and the verdict, so
+    // a concurrent mode flip cannot log DENY and then let the write through.
+    const bool deny = LoadPersistenceModeRelaxed() == PersistenceMode::Deny;
     arch::SerialWrite("[persistence] ");
-    arch::SerialWrite(g_persistence_mode == PersistenceMode::Deny ? "DENY" : "ADVISORY");
+    arch::SerialWrite(deny ? "DENY" : "ADVISORY");
     arch::SerialWrite(" op=");
     arch::SerialWrite(op != nullptr ? op : "?");
     arch::SerialWrite(" path=\"");
@@ -526,11 +554,10 @@ bool PersistenceNote(const char* path, const char* op)
     ::duetos::core::RuntimeCheckerNotePersistenceDrop();
     ::duetos::core::Process* p = ::duetos::core::CurrentProcess();
     const u32 pid = (p != nullptr) ? static_cast<u32>(p->pid) : 0u;
-    EventRingPublishKind(EventKind::PersistenceDrop, pid,
-                         static_cast<u64>(g_persistence_mode == PersistenceMode::Deny ? 1u : 0u), 0,
+    EventRingPublishKind(EventKind::PersistenceDrop, pid, static_cast<u64>(deny ? 1u : 0u), 0,
                          op != nullptr ? op : "?");
     IrRunbookEmit(EventKind::PersistenceDrop, pid);
-    if (g_persistence_mode == PersistenceMode::Deny)
+    if (deny)
     {
         AtomicIncRelaxed(&g_persistence_stats.notes_denied);
         sched::FlagCurrentForKill(sched::KillReason::PersistenceDrop);
@@ -549,17 +576,17 @@ bool PersistenceCheck(const char* path, const char* op)
 
 PersistenceMode PersistenceModeRead()
 {
-    return g_persistence_mode;
+    return LoadPersistenceModeRelaxed();
 }
 
 void PersistenceSetMode(PersistenceMode m)
 {
-    if (g_persistence_mode == m)
+    if (LoadPersistenceModeRelaxed() == m)
         return;
     arch::SerialWrite("[persistence] mode -> ");
     arch::SerialWrite(m == PersistenceMode::Deny ? "Deny" : "Advisory");
     arch::SerialWrite("\n");
-    g_persistence_mode = m;
+    StorePersistenceModeRelaxed(m);
 }
 
 const PersistenceStats& PersistenceStatsRead()

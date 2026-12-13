@@ -375,8 +375,11 @@ modules the generated cfg needs are built in (part_gpt, fat, normal,
 configfile, loadenv, test, echo, search*, multiboot2, boot, all_video,
 gfxterm), so GRUB needs no module directory on the ESP. Until 2026-12-12
 the build embedded `boot/uefi/BOOTX64.EFI`, the experimental direct
-loader, which validates the kernel ELF header and halts: a UEFI-installed
-disk never reached GRUB or the kernel. `tools/test/bootslot-grubenv-smoke.sh`
+loader. Before 2026-12-05 it validated the kernel ELF header and halted;
+from then on it loads `\boot\duetos-kernel.elf` straight from the ESP and
+hands off to the kernel without reading `grub.cfg` or `grubenv`. Either
+way a UEFI-installed disk never reached GRUB or honoured the slot
+selection. `tools/test/bootslot-grubenv-smoke.sh`
 boots that same image under OVMF from an NVMe ESP with the generated
 grub.cfg. `tools/test/installer-uefi-boot-smoke.sh` drives the whole flow
 (install from a GRUB ISO onto a blank NVMe disk, remove the ISO, boot the

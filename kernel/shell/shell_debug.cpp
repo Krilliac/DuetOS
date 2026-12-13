@@ -190,7 +190,7 @@ const char* ProbeArmName(duetos::debug::ProbeArm a)
     case duetos::debug::ProbeArm::ArmedLog:
         return "ARMED-LOG";
     case duetos::debug::ProbeArm::ArmedSuspend:
-        return "ARMED-SUSPEND";
+        return "RESERVED"; // ProbeSetArm refuses this state; kept for -Wswitch
     default:
         return "?";
     }
@@ -2130,7 +2130,7 @@ void CmdProbe(u32 argc, char** argv)
     {
         ConsoleWriteln("PROBE: USAGE:");
         ConsoleWriteln("    PROBE LIST                         LIST + COUNTS + ARM STATE");
-        ConsoleWriteln("    PROBE ARM <NAME> [--SUSPEND]       ARM ONE PROBE");
+        ConsoleWriteln("    PROBE ARM <NAME>                   ARM-LOG ONE PROBE");
         ConsoleWriteln("    PROBE DISARM <NAME>                DISARM ONE PROBE");
         ConsoleWriteln("    PROBE ARM-ALL                      ARM-LOG EVERY PROBE (NOISY)");
         ConsoleWriteln("    PROBE DISARM-ALL                   DISARM EVERYTHING");
@@ -2193,7 +2193,13 @@ void CmdProbe(u32 argc, char** argv)
             if (argc >= 4 && (StrEq(argv[3], "--suspend") || StrEq(argv[3], "-s")))
                 arm = duetos::debug::ProbeArm::ArmedSuspend;
         }
-        duetos::debug::ProbeSetArm(id, arm);
+        if (!duetos::debug::ProbeSetArm(id, arm))
+        {
+            // Only ArmedSuspend reaches here (the id was validated above).
+            ConsoleWriteln("PROBE: --SUSPEND NOT SUPPORTED FOR STATIC PROBES; STATE UNCHANGED");
+            ConsoleWriteln("       (USE `PROBE ARM <NAME>` + GDB `b duetos::debug::ProbeFire`)");
+            return;
+        }
         ConsoleWrite("PROBE ");
         ConsoleWrite(argv[2]);
         ConsoleWrite(": ");

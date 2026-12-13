@@ -1,10 +1,10 @@
 /*
  * DuetOS — PMU sample profiler, v0 (plan D3).
  *
- * See `perf_profile.h` for the contract. The sampling source
- * (PMU NMI overflow) is NOT wired in this slice — landing the
- * ring + dump first lets the future wiring be a one-line call
- * to `PerfRecord(frame->rip)` from inside the NMI handler.
+ * See `perf_profile.h` for the contract. The sampling source is
+ * the NMI watchdog's PMU counter-0 overflow handler
+ * (`arch/x86_64/nmi_watchdog.cpp`), which calls
+ * `PerfRecord(interrupted_rip)` on every overflow it owns.
  */
 
 #include "diag/perf_profile.h"

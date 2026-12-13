@@ -3,7 +3,7 @@
 #include "util/types.h"
 
 /*
- * DuetOS — PMU sample profiler, v0 scaffolding (plan D3).
+ * DuetOS — PMU sample profiler, v0 (plan D3).
  *
  * WHAT
  *   A "perf-record-equivalent" sample profiler. The PMU
@@ -18,16 +18,13 @@
  * SCOPE FOR v0
  *   - Sample storage + dump-walker. Single global ring,
  *     per-CPU upgrade lands with B2 SMP.
- *   - The actual NMI-driven sampling is NOT wired in this
- *     slice — that requires changing the NMI watchdog's
- *     overflow-handling to optionally feed samples instead
- *     of (or in addition to) the pet-counter check, plus a
- *     way to reload the counter from inside the NMI without
- *     racing the watchdog's threshold. Tracked as
- *     D3-followup.
- *   - The shell-side `perf dump` command lands when D3 itself
- *     is wired live; the API + storage exist now so the day a
- *     sample lands the dump path already works.
+ *   - Sampling source: the NMI watchdog's counter-0 overflow
+ *     handler (`arch/x86_64/nmi_watchdog.cpp`) records the
+ *     interrupted RIP via `PerfRecord` before its pet-counter
+ *     check (D3-followup, f71c68bc). The sample period is the
+ *     watchdog's period; there is no separate profiling rate.
+ *   - Shell `perf dump` (`kernel/shell/shell_debug.cpp`)
+ *     walks the ring and symbolises each RIP.
  *
  * THE RING
  *   Records are 16-byte (rip + tick). 4096 entries × 16 B =

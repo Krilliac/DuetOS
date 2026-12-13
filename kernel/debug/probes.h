@@ -429,8 +429,8 @@ enum class ProbeArm : u8
 {
     Disarmed = 0,    // macro-site expands to near-nothing; no log
     ArmedLog = 1,    // log a `[probe] tag rip=...` line on fire
-    ArmedSuspend = 2 // log + suspend current task (user-mode only,
-                     // same safety rail as breakpoints)
+    ArmedSuspend = 2 // reserved: suspend-on-hit is not supported for
+                     // static probes, so ProbeSetArm refuses it (see there)
 };
 
 struct ProbeInfo
@@ -449,8 +449,10 @@ struct ProbeInfo
 /// each site decides) or 0 if none.
 void ProbeFire(ProbeId id, u64 caller_rip, u64 value);
 
-/// Set a probe's arm state. Returns false if `id` is out of
-/// range. Safe from any context. Named `ProbeSetArm` (rather
+/// Set a probe's arm state. Returns false (and changes nothing) if
+/// `id` is out of range or `arm` is not Disarmed / ArmedLog:
+/// ArmedSuspend is refused because a static probe has no trap
+/// frame to park the task from. Safe from any context. Named `ProbeSetArm` (rather
 /// than the shorter `ProbeArm`) to avoid a name clash with the
 /// `ProbeArm` enum class in the same namespace.
 bool ProbeSetArm(ProbeId id, ProbeArm arm);

@@ -93,20 +93,23 @@ Multiboot2.
 ```
 boot/uefi/
 ├── CMakeLists.txt   — clang+lld-link custom commands, MS x64 + PE32+
-├── efi_types.h      — minimal hand-rolled UEFI type surface (200 LOC)
-└── main.cpp         — efi_main entry, ConOut banner, halt (~80 LOC)
+├── boot_info.h      — versioned DuetosBootInfo handed to entry_uefi
+├── efi_types.h      — minimal hand-rolled UEFI type surface
+├── elf_types.h      — Elf64 header / program-header types for B.1–B.2
+└── main.cpp         — efi_main: banner, ELF load + KASLR, page tables,
+                       ExitBootServices retry loop, CR3 switch + handoff
 ```
 
 `efi_types.h` is hand-rolled rather than vendoring EDK2 / gnu-efi
 headers — the freestanding project owns its include tree, and the
 slice of UEFI surface needed by Phase A is small enough that
 hand-rolling each protocol is cheaper than maintaining a
-vendored header. Phase B will append: `EFI_LOADED_IMAGE_PROTOCOL`,
+vendored header. Phase B appended `EFI_LOADED_IMAGE_PROTOCOL`,
 `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`, `EFI_FILE_PROTOCOL`, `EFI_GRAPHICS_OUTPUT_PROTOCOL`,
-the `GetMemoryMap` / `AllocatePages` / `ExitBootServices` boot service
+and the `GetMemoryMap` / `AllocatePages` / `ExitBootServices` boot service
 prototypes.
 
-## Phase B plan
+## Phase B handoff choice
 
 The kernel's existing entry — `kernel/arch/x86_64/boot.S:_start` —
 expects a 32-bit Multiboot2 handoff (`eax = 0x36d76289`,
@@ -126,9 +129,10 @@ long mode, so the loader has two viable strategies:
    the firmware's identity map. Cons: requires a small kernel-side
    change (one new entry + boot-info structure shape).
 
-Phase B will pick option 2 — the kernel change is small and the
-result is the right architecture for a UEFI-first OS. See
-`wiki/reference/Roadmap.md` for the slice scoping when it lands.
+Phase B took option 2: `entry_uefi` in `boot.S` receives the
+`DuetosBootInfo` physical address in 64-bit long mode. The loader still
+synthesizes a Multiboot2 snapshot alongside it so the kernel's existing
+Multiboot2 consumers keep working unchanged.
 
 ## Related
 

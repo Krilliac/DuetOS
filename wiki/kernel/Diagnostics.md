@@ -95,8 +95,13 @@ moment of interest. Defined in [`probes.h`](../../kernel/debug/probes.h) +
 
 - An ID (`ProbeId::kFoo`) chosen so a `git grep kFoo` finds the firing site
 - A name (`"diag.foo"`) the shell uses
-- A default `ProbeArm` — `Disarmed`, `ArmedLog` (writes a one-liner +
-  bumps a counter), or `ArmedSuspend` (stops the world for GDB)
+- A default `ProbeArm` — `Disarmed` or `ArmedLog` (writes a one-liner +
+  bumps a counter). `ArmedSuspend` is a reserved enum value only:
+  `ProbeSetArm` refuses it (a static probe is a plain call site with no
+  trap frame to park the task from), the shell's `probe arm <name>
+  --suspend` reports it unsupported and leaves the state unchanged, and a
+  `static_assert` keeps it out of the default table. To stop on a probe
+  hit, arm it and set `b duetos::debug::ProbeFire` in GDB.
 
 **ArmedLog by default** (high-signal, low-rate):
 
@@ -196,7 +201,8 @@ its self-test belongs in the appropriate block.
 - **Debug primitives** (breakpoints, watchpoints) modify global state
   (the IDT and DR registers); they take a spinlock with IRQs masked.
 - **GDB server** runs from process context. It enters a busy-wait stop
-  loop when a probe fires `ArmedSuspend` so the rest of the CPU is
+  loop when the attached debugger halts the kernel (for example on a
+  `b duetos::debug::ProbeFire` breakpoint) so the rest of the CPU is
   quiescent while a remote operator pokes registers.
 - **Hot-patch** modifies executable text. It quiesces with stop-the-world
   before applying the JMP overlay.

@@ -60,7 +60,7 @@ bool FpuHasXsave();
 
 /// Touch the assembly-entry anchor table so `--gc-sections` keeps
 /// every .S symbol this slice introduces. Logs a one-line boot
-/// summary `[asm] entry stubs registered: <n> symbols`. Implemented
+/// summary `[asm] entry stubs retained: <n, hex> symbols`. Implemented
 /// in arch/x86_64/asm_entry_table.cpp.
 void AsmEntryAnchorReport();
 

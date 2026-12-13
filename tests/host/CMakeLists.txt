@@ -6519,3 +6519,23 @@ add_host_test(usbnet_w3c4)
 target_compile_definitions(test_usbnet_w3c4 PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_usbnet_w3c4 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/cdc_ecm.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/rndis.cpp")
 add_test(NAME usbnet_w3c4_rndis_small_max COMMAND test_usbnet_w3c4 rndis-small-max)
+# w3a-h14: VMM C7 imm width under REX.W + REX-before-0x66 (B36), built-in slot reconfigure keeps RAM (B37), persistence mode atomics (B39, race proof under TSan), probe ArmedSuspend refused (U29).
+add_host_test(vmm_h14_decode_reslot)
+target_compile_definitions(test_vmm_h14_decode_reslot PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_vmm_h14_decode_reslot
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmm_device.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/vmx_svm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/virt/ept_npt.cpp"
+)
+add_host_test(canary_persistence_mode_h14)
+target_compile_definitions(test_canary_persistence_mode_h14 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_canary_persistence_mode_h14 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp")
+target_link_libraries(test_canary_persistence_mode_h14 PRIVATE Threads::Threads)
+# probes.cpp uses the GCC/Clang __atomic builtins unguarded, so its test is not built under MSVC.
+if(NOT MSVC)
+    add_host_test(probes_arm_h14)
+    target_compile_definitions(test_probes_arm_h14 PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_probes_arm_h14 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/debug/probes.cpp")
+endif()

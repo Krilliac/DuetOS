@@ -15903,8 +15903,10 @@ treating the boot as a dev boot. A selected but read-only ESP is "done"
 The installer stages GRUB, not `boot/uefi/BOOTX64.EFI`, as the ESP's
 `/EFI/BOOT/BOOTX64.EFI`: the kernel build runs `grub-mkimage -O
 x86_64-efi -p /boot/grub` with the modules the generated cfg needs built in
-and embeds the result. The experimental loader halts after validating the
-kernel ELF header, so before this a UEFI-installed disk never reached GRUB.
+and embeds the result. The experimental loader loads `\boot\duetos-kernel.elf` straight from the ESP
+(before 2026-12-05 it only validated the ELF header and halted) and never reads
+grub.cfg or grubenv, so before this a UEFI-installed disk never reached GRUB or
+honoured the slot selection.
 
 Ruled out:
 - (A) Charging when the heartbeat starts, the original behaviour. Every
@@ -16587,3 +16589,15 @@ Rejected:
 - Keeping unclaimed completions with no purge on reuse: a late completion of a timed-out command satisfied the command that reused its slot 255 commands later.
 - Starting the event task only when HID was bound at boot: USB-Ethernet-only controllers saw bulk completions only while some control transfer happened to drain the ring.
 - Evicting a fixed slot when the cache is full: it could drop the newest live completion.
+
+### A reconfigured built-in VMM RAM slot keeps its guest RAM (2026-12-13, lane w3a-h14)
+`VmmManager::SetUserMemoryRegion` on an active built-in slot (new perms, GPA or size) moves the first min(old, new) bytes to the new allocation (overlap-safe, since the old pages are free for reuse) and zeroes only a grown tail. This is DuetOS's own semantics; KVM does not allow resizing an existing memslot at all. Delete-then-create still yields a zeroed slot.
+
+Rejected:
+- Treating every reconfigure as a fresh zeroed slot, which silently wiped guest code and data on a permission-only change.
+
+### Static probes refuse `ArmedSuspend` instead of half-implementing it (2026-12-13, lane w3a-h14)
+`ProbeSetArm` accepts only Disarmed / ArmedLog; the enum value 2 stays reserved. A probe is a plain call site with no TrapFrame*, so it cannot park the task the way a breakpoint does; stop-on-hit is `b duetos::debug::ProbeFire` in GDB.
+
+Rejected:
+- Accepting the state and logging 'not implemented' on every fire, which told the operator a suspend was armed when it never was.
