@@ -156,6 +156,22 @@ calls have backing.
   destination byte limit and optionally report the output byte count.
 - `__chkstk` (REAL — page-by-page probe in `userland/libs/ntdll/chkstk.S`; mirrors the kernel-side bytecode thunk `kOffChkStk`).
   The x64 ntdll build exports this spelling only.
+- `NtAccessCheck`, `NtCheckTokenMembership`, `NtPrivilegeCheck` evaluate
+  against the shared security engine (`userland/libs/common/duet_security_acl.h`),
+  the same token advapi32 `AccessCheck` / `CheckTokenMembership` use:
+  a non-elevated user in Everyone / Users / Authenticated Users /
+  Interactive holding SeChangeNotify, SeBackup and SeRestore. The DACL
+  walk is canonical (explicit deny wins, empty DACL denies, NULL DACL
+  grants); `AccessStatus` is an NTSTATUS (`STATUS_ACCESS_DENIED` on
+  denial); `NtPrivilegeCheck` honours `PRIVILEGE_SET_ALL_NECESSARY` and
+  marks held entries `SE_PRIVILEGE_USED_FOR_ACCESS`. They used to grant
+  everything (E-S17). GAP: that token is a fixed default, not the
+  process's live CapSet, because no side-effect-free kernel token query
+  exists; `ClientToken` is ignored (one token). The kernel CapSet still
+  gates every real object access. `NtSetInformationToken` and
+  `NtAdjustGroupsToken` fail with `STATUS_NOT_IMPLEMENTED` (STUB) instead
+  of reporting a token reduction they never made
+  (`tests/host/test_w3s_e1_ntdll_access_check.c`).
 
 **Export routing:** The build script still aliases some NT entry points to
 `NtReturnNotImpl`. For create, open, read, write, device control, query
@@ -1185,8 +1201,13 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 **STUB / GAP:**
 - LSA: `LsaOpenPolicy`, `LsaQueryInformationPolicy`,
   `LsaLookupSids`, `LsaLookupNames` — all STUB
-- Security: `AccessCheck`, `PrivilegeCheck` always return
-  ALLOWED — STUB (kCap* gating in the kernel is the real check)
+- Security: the DLL's `AccessCheck` walks the DACL with the shared
+  engine (`duet_security_acl.h`) against a fixed non-elevated token
+  (GAP: not the live CapSet); the DLL exports no `PrivilegeCheck`. The
+  kernel thunk-table entries for `AccessCheck` and
+  `CheckTokenMembership` (`kOffPinReturn1`, table below) still return
+  TRUE without writing the out-parameters — STUB. kCap* gating in the
+  kernel stays the real check.
 - Crypto containers: CryptoAPI keys and signing (`CryptGetUserKey`,
   `CryptSignHashW`, `CryptSetHashParam`; i386 also `CryptDecrypt`,
   `CryptExportKey`, `CryptEnumProvidersW`, `CryptGetProvParam`) — STUB,
@@ -3555,8 +3576,10 @@ above and are deliberately absent from this list.
   configured limits, kill-on-close, nesting, and a verdict-bearing
   multi-process QEMU profile are still GAP.
 - **Token impersonation / RestrictedSids** — STUB.
-- **DACL / SACL enforcement** — `AccessCheck` always returns
-  ALLOWED; the kCap* kernel gate is the real ACL.
+- **DACL / SACL enforcement** — advapi32 `AccessCheck` and ntdll
+  `NtAccessCheck` evaluate a caller-supplied DACL against a fixed
+  userland token, but no kernel object carries a security descriptor:
+  the kCap* kernel gate is the real ACL.
 - **Async I/O** — `OVERLAPPED`, `IOCompletionPort`, the
   Wait-for-overlapped family — STUB.
 - **APC delivery** — `QueueUserAPC` / `WaitForSingleObjectEx`
