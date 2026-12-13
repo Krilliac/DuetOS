@@ -5,8 +5,8 @@
 #include "core/panic.h"
 #include "drivers/virtio/virtio.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/frame_allocator.h"
-#include "mm/page.h"
 #include "sync/spinlock.h"
 
 namespace duetos::drivers::virtio
@@ -169,14 +169,17 @@ bool VirtioVsockProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    auto rx_r = mm::AllocateFrame();
-    auto tx_r = mm::AllocateFrame();
-    if (!rx_r || !tx_r)
+    // Zeroed pages mapped in the function's DMA domain (VirtioPciProbe
+    // attached it). On failure the fabric parks the layout, which destroys
+    // the domain after these frees have unmapped everything.
+    u64 rx_phys = mm::kNullFrame;
+    u64 tx_phys = mm::kNullFrame;
+    void* rx_virt = nullptr;
+    void* tx_virt = nullptr;
+    if (!VirtioDmaAllocPage(&layout, &rx_phys, &rx_virt) || !VirtioDmaAllocPage(&layout, &tx_phys, &tx_virt))
     {
-        if (rx_r)
-            mm::FreeFrame(rx_r.value());
-        if (tx_r)
-            mm::FreeFrame(tx_r.value());
+        VirtioDmaFreePage(&layout, rx_phys);
+        VirtioDmaFreePage(&layout, tx_phys);
         VirtioQueueTeardown(&g_vsock.eventq);
         VirtioQueueTeardown(&g_vsock.txq);
         VirtioQueueTeardown(&g_vsock.rxq);
@@ -184,15 +187,10 @@ bool VirtioVsockProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    g_vsock.rx_buf_phys = rx_r.value();
-    g_vsock.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_vsock.rx_buf_phys));
-    g_vsock.tx_buf_phys = tx_r.value();
-    g_vsock.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_vsock.tx_buf_phys));
-    for (u32 i = 0u; i < mm::kPageSize; ++i)
-    {
-        g_vsock.rx_buf_virt[i] = 0u;
-        g_vsock.tx_buf_virt[i] = 0u;
-    }
+    g_vsock.rx_buf_phys = rx_phys;
+    g_vsock.rx_buf_virt = static_cast<u8*>(rx_virt);
+    g_vsock.tx_buf_phys = tx_phys;
+    g_vsock.tx_buf_virt = static_cast<u8*>(tx_virt);
 
     VirtioQueue* const queues[3] = {&g_vsock.rxq, &g_vsock.txq, &g_vsock.eventq};
     g_vsock.irq_vector = VirtioBindQueuesMsix(&layout, queues, 3u, VirtioVsockIrqHandler);
@@ -231,29 +229,36 @@ void VirtioVsockQuiesce()
         sync::SpinLockRelease(g_vsock.vq_lock, flags);
     }
 
+    // Park the function (BME off + reset) but keep its DMA identity: the
+    // parking helper would destroy the domain while the rings and buffers are
+    // still mapped. They are unmapped first, then the domain goes.
+    mm::DmaDevice* const dma_device = g_vsock.layout.dma_device;
+    g_vsock.layout.dma_device = nullptr;
     VirtioPciParkUnclaimed(&g_vsock.layout);
+    g_vsock.layout.dma_device = dma_device;
     if (g_vsock.irq_vector != 0u)
     {
         duetos::arch::IrqFreeVector(g_vsock.irq_vector);
         g_vsock.irq_vector = 0u;
     }
 
-    auto flags = sync::SpinLockAcquire(g_vsock.vq_lock);
+    // DMA teardown runs without vq_lock: each unmap waits for the IOTLB flush
+    // (process context). `up` is false and the vector is gone, so neither the
+    // IRQ handler nor Send/PollRx (both re-check `up` under the lock) can
+    // touch the queues or buffers any more.
     VirtioQueueTeardown(&g_vsock.eventq);
     VirtioQueueTeardown(&g_vsock.txq);
     VirtioQueueTeardown(&g_vsock.rxq);
-    if (g_vsock.rx_buf_phys != mm::kNullFrame)
-    {
-        mm::FreeFrame(g_vsock.rx_buf_phys);
-        g_vsock.rx_buf_phys = mm::kNullFrame;
-        g_vsock.rx_buf_virt = nullptr;
-    }
-    if (g_vsock.tx_buf_phys != mm::kNullFrame)
-    {
-        mm::FreeFrame(g_vsock.tx_buf_phys);
-        g_vsock.tx_buf_phys = mm::kNullFrame;
-        g_vsock.tx_buf_virt = nullptr;
-    }
+    VirtioDmaFreePage(&g_vsock.layout, g_vsock.rx_buf_phys);
+    VirtioDmaFreePage(&g_vsock.layout, g_vsock.tx_buf_phys);
+    if (dma_device != nullptr)
+        mm::DmaDeviceDetach(dma_device);
+
+    auto flags = sync::SpinLockAcquire(g_vsock.vq_lock);
+    g_vsock.rx_buf_phys = mm::kNullFrame;
+    g_vsock.rx_buf_virt = nullptr;
+    g_vsock.tx_buf_phys = mm::kNullFrame;
+    g_vsock.tx_buf_virt = nullptr;
     contract::ResetAllStreams(&g_vsock.streams);
     g_vsock.guest_cid = 0u;
     g_vsock.tx_done = 0u;

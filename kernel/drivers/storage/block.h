@@ -3,6 +3,11 @@
 #include "util/result.h"
 #include "util/types.h"
 
+namespace duetos::mm
+{
+struct DmaDevice;
+} // namespace duetos::mm
+
 /*
  * DuetOS block device layer — v0.
  *
@@ -44,6 +49,16 @@
  *     arrays (which re-enter the layer per member) leave the
  *     flag clear and take any kernel VA. Flagged backends still
  *     refuse, never panic on, a non-direct-map buffer.
+ *   - Per-device DMA domains (DP-20): a flagged backend that also sets
+ *     `BlockDesc::dma_device` to an IOMMU-isolated mm::DmaDevice can only
+ *     reach buffers registered in its domain. The layer then also bounces
+ *     every direct-map buffer that `mm::DmaRangeIsMapped` does not cover,
+ *     through one 64 KiB per-device bounce buffer allocated with
+ *     `mm::AllocDmaCoherent(dev, ...)` (so it is in the domain). Cost: in
+ *     Strict mode AHCI and virtio-blk copy every transfer, because callers
+ *     pass arbitrary direct-map buffers; nothing is mapped per I/O. The
+ *     bounce buffer is taken with a try-lock; a second concurrent I/O on the
+ *     same device falls back to a per-call domain buffer (map + unmap).
  *   - Kernel buffers only: no syscall hands a user pointer to
  *     BlockDeviceRead/Write; the bounce copy is a plain kernel
  *     memcpy, not a user-copy.
@@ -85,6 +100,11 @@ struct BlockDesc
     /// device (AHCI, virtio-blk). The layer then bounces every buffer that
     /// fails `BlockBufferIsDmaDirect`. See the header comment.
     bool requires_direct_map_buffer = false;
+    /// DMA identity of the backend's PCI function (non-owning; outlives the
+    /// registration). Consulted only with `requires_direct_map_buffer`: when
+    /// the device is IOMMU-isolated, unregistered buffers are bounced through
+    /// its per-device bounce buffer. nullptr keeps the KMalloc bounce path.
+    mm::DmaDevice* dma_device = nullptr;
 };
 
 /// Back-end implementation vtable. Each driver provides one
@@ -510,8 +530,9 @@ constexpr bool BlockRangesOverlap(u64 a_start, u64 a_len, u64 b_start, u64 b_len
 bool BlockBufferIsDmaDirect(const void* buf, u64 bytes);
 
 /// The bounce decision BlockDeviceRead/Write make for `count` sectors of
-/// device `d` at `buf`: true iff `d.requires_direct_map_buffer` and the
-/// buffer fails `BlockBufferIsDmaDirect`.
+/// device `d` at `buf`: true iff `d.requires_direct_map_buffer` and either the
+/// buffer fails `BlockBufferIsDmaDirect`, or `d.dma_device` is IOMMU-isolated
+/// and `mm::DmaRangeIsMapped` does not cover the buffer's physical range.
 bool BlockDescNeedsDmaBounce(const BlockDesc& d, const void* buf, u32 count);
 
 /// Overflow-safe total byte-count calculation for `sector_count` sectors of

@@ -114,6 +114,7 @@ struct VirtioPciLayout
     u32 device_features_hi;
     u8 device_status_after_reset;
     bool present;
+    const void* dma_device; // DP-20 DMA identity (only compared and cleared here)
 };
 
 struct VirtioQueue
@@ -213,6 +214,15 @@ bool VirtioPciParkUnclaimed(VirtioPciLayout*)
 {
     ++g_tp.parks;
     return g_tp.park_ok;
+}
+
+// DP-20: QuiesceDevice parks through ParkKeepingDmaDomain (the parked copy
+// carries no DMA identity, so the domain survives for TryReinit).
+bool ParkKeepingDmaDomain(const VirtioPciLayout& layout)
+{
+    VirtioPciLayout parked = layout;
+    parked.dma_device = nullptr;
+    return VirtioPciParkUnclaimed(&parked);
 }
 
 #include "vbd_claim_slot.inc"

@@ -27,6 +27,11 @@
  *                            activation (VT-d IRTA/SIRTP/IRE or AMD-Vi
  *                            per-device IRT/DTE) when IOMMU translation is
  *                            active; orthogonal to `iommu=off|passthrough|strict`.
+ *   - `iommu-fault-probe=1`: DMA isolation proof for the QEMU IOMMU smoke. The
+ *                            AHCI driver issues one IDENTIFY into an
+ *                            unregistered frame and reports whether the IOMMU
+ *                            blocked it (`[dma-fault-probe] PASS|FAIL|NOFAULT|SKIP`).
+ *                            Never set on a production command line.
  *
  * Precedence:
  *   - Exact whitespace-delimited, case-sensitive token matching (no
@@ -58,6 +63,7 @@ struct BootSafetyPolicy
     BootIommuMode iommu_mode = BootIommuMode::Default;
     bool iommu_explicit = false;
     bool iommu_intremap = false;
+    bool iommu_fault_probe = false;
 };
 
 namespace detail
@@ -169,6 +175,10 @@ constexpr BootSafetyPolicy BootSafetyPolicyParse(const char* cmdline)
         {
             policy.iommu_intremap = true;
         }
+        else if (detail::SafetySpanEquals(tok_start, tok_end, "iommu-fault-probe=1"))
+        {
+            policy.iommu_fault_probe = true;
+        }
     }
 
     // Apply hw-safe=1 conservative IOMMU default only if the operator did not
@@ -237,6 +247,13 @@ inline BootIommuMode BootIommuPolicy()
 inline bool BootIommuIntremapRequested()
 {
     return detail::g_boot_safety_policy.iommu_intremap;
+}
+
+/// True iff `iommu-fault-probe=1` was on the boot command line (QEMU smoke
+/// only: the AHCI driver then runs the out-of-domain DMA probe).
+inline bool BootIommuFaultProbeRequested()
+{
+    return detail::g_boot_safety_policy.iommu_fault_probe;
 }
 
 } // namespace duetos::core

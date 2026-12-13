@@ -2,7 +2,7 @@
 
 > **Audience:** Driver authors, kernel hackers, security / threat modellers
 >
-> **Execution context:** Kernel — boot bring-up (process context, before SMP); no IRQ path in v0
+> **Execution context:** Kernel — boot bring-up (process context, before SMP); per-device domain map/unmap from driver init/teardown (process context); VT-d fault IRQ (vector `0x58`) feeds a lock-free fault ring drained at heartbeat cadence
 >
 > **Maturity:** v0 — Intel VT-d discovery → decode → identity page tables → enable is complete and **ON by default** (`DUETOS_IOMMU_ENABLE=ON`; identity map + GCMD.TE when a DMAR is present); Wave 23 adds runtime `iommu=off|passthrough|strict` (`IommuPolicyMode` / `IommuSetPolicyMode`) and `IommuRegisterCriticalUnityRegion` (protecting the UEFI GOP framebuffer across boot handoff); AMD-Vi identity/command/event paths and DMAR fault-IRQ (`0x58`) remain unverified on real AMD/Intel bare-metal silicon
 
@@ -30,11 +30,11 @@ the per-vendor translation units.
 | Vendor | Parse | Reg-decode | Paging | Enable |
 |--------|-------|-----------|--------|--------|
 | Intel  | `DmarInit` | `VtdInit` | `VtdPagingInit` | `VtdProgramAndEnable` |
-| AMD    | `IvrsInit` | *deferred* | *deferred* | *deferred* |
+| AMD    | `IvrsInit` | `AmdViInit` | `AmdViPagingInit` | `AmdViProgramAndEnable` |
 
-AMD-Vi register decode, page tables, and enable are deferred until an AMD test
-machine is available; today only the IVRS parser runs and `IommuEnableAtBoot`
-returns `Unsupported` on AMD platforms.
+Both vendors build page tables, enable translation and support per-device
+domains and interrupt remapping; neither has been validated on bare-metal
+silicon (QEMU `intel-iommu` / `amd-iommu` only).
 
 ## When to Use / When to Read
 
@@ -138,13 +138,25 @@ AMD's analogue of RMRR).
 
 ## Threading & Locking Model
 
-All IOMMU code runs **once, single-threaded, during boot bring-up**, before
-SMP AP start and before the scheduler is online — so it takes no locks. The
-cached parser/decoder state (`Dmar*`, `Vtd*`, `Ivrs*` getters) is read-only
-after init; there is no IRQ handler and no runtime mutation path in v0. When
-per-device contexts and runtime (un)mapping land, they will need a lock around
-the context table and IOTLB invalidation — that lock does not exist yet because
-no runtime mutator exists yet.
+Parsing, register decode, table build and enable run once during boot
+bring-up. The cached parser/decoder state (`Dmar*`, `Vtd*`, `Ivrs*` getters) is
+read-only after init. Runtime mutators and their locks:
+
+- `g_vtd_paging_lock` (vtd_paging.cpp) / AMD `g_domain_lock` (amdvi.cpp):
+  every context-entry / DTE / page-table mutation of a domain. Page-table frames
+  are pre-allocated outside the lock (the frame allocator is not IRQ-safe), so
+  domain map/unmap is **process context only**.
+- `g_ir_lock` (iommu.cpp): the unified IRTE allocator. The VT-d IOAPIC RTE hook
+  takes `g_vtd_ioapic_lock` first, then `g_ir_lock` (never the reverse).
+- VT-d interrupt-remap enable is serialised by an atomic busy flag (a second
+  concurrent enable gets `Busy`); `g_vtd_ir_active` is published with a release
+  store and read with acquire loads. AMD's live IRT table count is read
+  atomically.
+- `g_dma_registry_lock` (mm/dma.cpp): per-device registry slots; never held
+  across a `DmaIommuOps` call. `DmaRangeIsMapped` is lock-free (sequence count).
+- The DMA fault ring (iommu.cpp) is lock-free and IRQ-safe on the producer
+  side (VT-d fault IRQ, AMD event drain); `IommuFaultPoll` consumes it in
+  process context from the heartbeat.
 
 ## Capability / Privilege Surface
 
@@ -163,25 +175,124 @@ via DMA. See [Driver and Fault Domains](../security/Driver-Domains.md).
   the steady-state DMA overhead is negligible. Per-device contexts (a later
   slice) trade some of that for isolation.
 
+## DP-20: per-device DMA domains in Strict
+
+With policy `Strict` and translation active there are three domain kinds:
+
+1. **Default (DID 1): unity only.** RMRR / IVMD / critical unity regions and
+   nothing else (`[iommu] strict: default domain unity-only`). A device no
+   driver claimed (driverless, hot-plugged) reaches only its firmware regions.
+2. **Isolated per-device domain (DID 3..):** created by `mm::DmaDeviceAttach`
+   when a driver binds; maps the device's scoped unity regions plus exactly the
+   buffers it registered (`AllocDmaCoherent(dev, ...)`, `DmaMapRange`). One
+   `[iommu] domain bdf=.. driver=.. id=..` line per attach.
+3. **Legacy identity (DID 2): transition only.** The old 512 GiB identity tree,
+   assigned at boot to functions an unconverted DuetOS driver can bind
+   (`IommuLegacyIdentityCandidate`: xHCI 0C/03/30 and USB4 0C/03/40; display
+   03/xx from Intel, AMD, NVIDIA, VMware SVGA, virtio-gpu; Wi-Fi 02/80 from
+   Intel, Realtek, MediaTek, Broadcom), each with an
+   `[iommu] legacy-identity bdf=.. class=..` WARN line. Driverless functions
+   of those classes (UHCI/OHCI/EHCI, unknown vendors) stay unity-only. DP-20
+   closes when that table is empty (xHCI and the GPU/display drivers remain).
+   The decision still rests on the IDs the device reports, not on a driver
+   having bound it (GAP in `iommu.h`).
+
+Passthrough and Off are unchanged; with no IOMMU or translation inactive every
+`mm/dma` per-device call is pure bookkeeping.
+
+- **Identity IOVA.** IOVA == physical address; `DmaBuffer::phys` stays the
+  device-visible address and there is no IOVA allocator. Isolation comes from
+  which pages are mapped, not from address translation.
+- **Map at allocation, never per I/O.** Map/unmap happens at buffer
+  allocation/free (driver init/teardown, process context), so the I/O path
+  issues no IOTLB flushes. `FreeDmaCoherent` unmaps and waits for the flush
+  before releasing frames; if that fails the frames are leaked (WARN) so a
+  device can never write into reused memory. Both vendors report a failed
+  IOTLB flush on map and unmap. A map error is rolled back with an unmap
+  before the memory is released (the PTEs may already be live); a failed
+  rollback keeps the range registered as stuck and the frames leaked.
+  `DmaUnmapRange` answers `Busy` (never the "safe to free" `NotFound`) for a
+  range another thread is mapping or unmapping, and `DmaDeviceAttach` answers
+  `Busy` while a detach of the same BDF is in flight. `DmaRangeIsMapped` is
+  bounded (fails closed after ~4M retries) so a panic-time caller cannot hang
+  on a writer frozen inside its sequence window.
+- **Block bounce.** A `BlockDesc` with `dma_device` set bounces any buffer the
+  device cannot reach through a per-device 64 KiB `AllocDmaCoherent` buffer
+  (AHCI / virtio-blk copy every transfer in Strict; NVMe already stages
+  through its own I/O buffer). The slot is found and leased in one
+  `g_bounce_lock` section; a slot whose device unregisters while an I/O holds
+  it is retired (hidden from lookups, freed when the lease ends) so it never
+  serves the next device that reuses the registry slot.
+- **virtio.** `VirtioPciProbe` attaches the function, the rings come from its
+  domain, and `VIRTIO_F_ACCESS_PLATFORM` (bit 33) is accepted whenever offered.
+  A device that does not offer it would bypass the IOMMU, so under Strict
+  isolation `VirtioNegotiate` refuses the bind (logged as `did not offer
+  ACCESS_PLATFORM ... bind refused`) and the function is parked. QEMU needs
+  `iommu_platform=on`. A probe that bails out after attaching (device vanished)
+  releases the registry slot itself.
+- **Domain ids.** Round robin below the CAP.ND limit (VT-d) / 16-bit space
+  (AMD), 64 isolated domains per vendor, and an id whose destroy flush failed
+  is quarantined (never reused).
+- **DMAR device scopes.** DRHD and RMRR device scopes are decoded
+  (`dmar_rust`). An RMRR whose scopes all resolve to PCI endpoints reaches only
+  those devices' isolated domains; an unscoped / incomplete / sub-hierarchy
+  RMRR stays segment-wide. The IOAPIC source-id for VT-d IRTEs comes from the
+  DRHD IOAPIC scope.
+- **Interrupt remapping of IOAPIC pins.** Both vendors install an
+  `arch::IoApicSetRteRemapHook`: VT-d programs one IRTE per routed pin with the
+  IOAPIC's DRHD source-id (`[vtd] intremap ioapic id=N sid=..`); AMD routes
+  through the IVRS special-device IRT.
+- **AMD DTE updates** keep the interrupt-remapping qwords, go through a blocked
+  intermediate entry (IR=IW=0) and end with qword 0, followed by
+  `INVALIDATE_DEVTAB_ENTRY` + completion wait.
+- **DMA faults.** VT-d fault records and the AMD event log feed one lock-free
+  ring; `IommuFaultPoll` (heartbeat; single consumer enforced by a try-lock, a
+  concurrent caller returns 0) prints a rate-limited
+  `[iommu] DMA fault vendor= sid= driver= addr= reason= rw=` line (4 per
+  source, 8 per poll across all sources), fires `ProbeId::kIommuDmaFault`, and
+  after `kDmaFaultStormThreshold` faults from one device (the larger of the
+  per-source count and the attached device's registry count) sets VT-d FPD /
+  AMD SuppressFault once (the device stays blocked). The 32-entry source table
+  evicts the least recently faulting unsuppressed source; suppressed sources
+  are pinned. `IommuLastFaultFor` backs the `iommu-fault-probe=1` smoke probe,
+  which polls with the AHCI port lock dropped.
+- **Smoke:** `IOMMU_STRICT=1 [IOMMU_INTREMAP=1] [IOMMU_FAULT_PROBE=1]
+  IOMMU_VENDOR=intel|amd|none tools/test/iommu-smoke.sh`, plus the
+  `IOMMU_MODE=passthrough` and `IOMMU_VIRTIO_PLATFORM=0` negative controls.
+
 ## Known Limits / GAPs / STUBs
 
-These are design-deferred slices, not `// STUB:` / `// GAP:` markers — the v0
-code is clean (no markers in `kernel/drivers/iommu/`), but the following are
-explicitly out of scope for v0:
-
-- **AMD-Vi enable is unimplemented.** Only IVRS parsing runs; register decode,
-  page tables, and the enable flip are deferred (slices 28b/c/d, mirroring VT-d
-  27b/c/d). `IommuEnableAtBoot()` returns `Unsupported` on AMD.
-- **Identity passthrough only.** Every device shares one context that maps any
-  IOVA to the same physical address. Per-device contexts (the real isolation
-  win) are a later slice.
-- **3-level (39-bit) AGAW only** for Intel. A 4-level fallback for IOMMUs that
-  don't advertise 39-bit is future work.
-- **No runtime (un)map / interrupt remapping.** v0 builds the tables once at
-  boot and enables translation; there is no API to map/unmap an IOVA at runtime
-  and interrupt remapping is decoded but not programmed.
-- **Enable is OFF by default** (`DUETOS_IOMMU_ENABLE`), so on a default build the
-  IOMMU is discovered, decoded, and self-tested but translation is not turned on.
+- **PCI segment 0 only** (`pci::DeviceAddress` has no segment).
+- **Requester-ID aliasing is not modelled:** a device behind a PCIe-to-PCI
+  bridge is blocked rather than aliased to the bridge's id.
+- **AMD event-log interrupt is not wired:** AMD faults surface at heartbeat
+  cadence.
+- **AMD fault events are not observable under QEMU before 10.2.0.** QEMU's
+  amd-iommu up to v10.1 (`hw/i386/amd_iommu.c`, `amdvi_page_walk`) returns
+  without calling `amdvi_page_fault` when the walk reads an all-zero PTE, so a
+  DMA to a page outside the device's domain is dropped with no IO_PAGE_FAULT
+  event; v10.2.0's `fetch_pte` walk logs it. The dev host runs QEMU 8.2.2:
+  with `IOMMU_VENDOR=amd IOMMU_STRICT=1 IOMMU_FAULT_PROBE=1` translation is on,
+  every converted driver gets its own domain and the probe prints
+  `[dma-fault-probe] BLOCKED ... isolated=1 fault=0 unchanged=1 issued=1
+  followup=1` (the write was stopped, no event). `iommu-smoke.sh` accepts
+  BLOCKED only for AMD on QEMU < 10.2.0 and prints a `GAP` line; Intel and newer
+  QEMUs still require PASS with the matching `[iommu] DMA fault` line. The AMD
+  fault path (event drain -> `IommuFaultPoll`) is covered by host tests only
+  until CI runs QEMU 10.2.0 or newer.
+- **Strict refuses a default domain that is not unity-only.** If the
+  vendor paging state does not confirm the default domain is unity-only after
+  enable, the boot logs `[iommu] strict: default domain NOT unity-only ...
+  strict isolation REFUSED` and `IommuStrictIsolationActive()` answers false:
+  no per-device domains, mm/dma stays bookkeeping, as in passthrough.
+- **VT-d keeps Compatibility Format Interrupts allowed** (GCMD.CFI) until
+  MSI / MSI-X are routed through the IRT (`PciMsixRouteSimple` does not call
+  `IommuAllocIntrRemapEntry` yet). "Interrupt remapping live" therefore covers
+  IOAPIC pins only: a device can still inject an arbitrary interrupt with a
+  compatibility-format MSI write.
+- **Legacy identity rows remain** for xHCI and GPU/display (drivers owned by
+  other work); see DP-20 in the deep-pass ledger.
+- **No bare-metal validation** of either vendor's enable path.
 
 ## Wave 24 Per-Device DMA Isolation Domains & Interrupt Remapping (`intremap`)
 

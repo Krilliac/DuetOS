@@ -38,7 +38,10 @@ struct DmaBuffer
     PhysAddr phys;
     duetos::u64 size;
 };
-inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(duetos::u64, Zone)
+// Incomplete registry slot type: the host allocator always refuses, so no
+// DmaDevice is ever dereferenced.
+using DmaDevice = ::duetos::mm::DmaDevice;
+inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice&, duetos::u64, Zone)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
 }
@@ -238,17 +241,11 @@ const drivers::audio::AudioControllerInfo* FindHdaController()
 #if defined(DUETOS_HOST_TEST)
     return nullptr;
 #else
-    using drivers::audio::AudioController;
-    using drivers::audio::AudioControllerCount;
-    using drivers::audio::AudioKind;
-    const u64 n = AudioControllerCount();
-    for (u64 i = 0; i < n; ++i)
-    {
-        const auto& a = AudioController(i);
-        if (a.kind == AudioKind::Hda && a.mmio_virt != nullptr)
-            return &a;
-    }
-    return nullptr;
+    // The controller hda::BringUp actually brought up (it may prefer the
+    // onboard PCH/FCH controller over an earlier GPU HDMI one). The stream
+    // descriptors programmed below, and the DMA identity the buffers are
+    // mapped for, both belong to this one controller.
+    return drivers::audio::hda::ActiveController();
 #endif
 }
 
@@ -321,8 +318,18 @@ void LogPhase(const char* msg)
         return Err{ErrorCode::Busy};
     }
 
+    // The controller DMAs the BDL and the ring: both are mapped in its IOMMU
+    // domain (DP-20).
+    mm::DmaDevice* const dma_dev = drivers::audio::hda::ControllerDmaDevice();
+    if (dma_dev == nullptr)
+    {
+        drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
+        LogPhase("HDA controller has no DMA identity - skipping init");
+        return Err{ErrorCode::NotReady};
+    }
+
     // Allocate BDL (one page — covers up to 256 entries; we use 4).
-    auto bdl_r = mm::AllocDmaCoherent(4096, mm::Zone::Dma32);
+    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, 4096, mm::Zone::Dma32);
     if (!bdl_r.has_value())
     {
         drivers::audio::hda::HdaReleaseRoute(kOut, kMe);
@@ -332,7 +339,7 @@ void LogPhase(const char* msg)
     g.bdl = bdl_r.value();
 
     // Allocate the audio ring.
-    auto pcm_r = mm::AllocDmaCoherent(kBufferBytes, mm::Zone::Dma32);
+    auto pcm_r = mm::AllocDmaCoherent(*dma_dev, kBufferBytes, mm::Zone::Dma32);
     if (!pcm_r.has_value())
     {
         mm::FreeDmaCoherent(g.bdl);
@@ -966,7 +973,14 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     if (!drivers::audio::hda::HdaClaimRoute(kIn, kMe))
         return Err{ErrorCode::Busy};
 
-    auto bdl_r = mm::AllocDmaCoherent(4096, mm::Zone::Dma32);
+    // Capture BDL + ring: mapped in the controller's IOMMU domain (DP-20).
+    mm::DmaDevice* const dma_dev = drivers::audio::hda::ControllerDmaDevice();
+    if (dma_dev == nullptr)
+    {
+        drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
+        return Err{ErrorCode::NotReady};
+    }
+    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, 4096, mm::Zone::Dma32);
     if (!bdl_r.has_value())
     {
         drivers::audio::hda::HdaReleaseRoute(kIn, kMe);
@@ -974,7 +988,7 @@ duetos::u32 ReleaseProducersForOwner(duetos::u64 owner_pid)
     }
     g_cap.bdl = bdl_r.value();
 
-    auto pcm_r = mm::AllocDmaCoherent(kCaptureBufferBytes, mm::Zone::Dma32);
+    auto pcm_r = mm::AllocDmaCoherent(*dma_dev, kCaptureBufferBytes, mm::Zone::Dma32);
     if (!pcm_r.has_value())
     {
         FreeCaptureDma();

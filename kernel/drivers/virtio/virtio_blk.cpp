@@ -13,6 +13,7 @@
 #include "arch/x86_64/traps.h"
 #include "debug/probes.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "sched/sched.h"
@@ -589,9 +590,22 @@ void ReleaseSlot(DeviceState* dev, u32 slot)
     duetos::sched::WaitQueueWakeOne(&dev->slot_free_wait);
 }
 
+// Clear bus mastering and reset the function like VirtioPciParkUnclaimed, but
+// keep its DMA identity (DP-20): the parked copy carries no DmaDevice, so the
+// domain, with the ring pages, the slot scratch page and the block layer's
+// bounce buffer still mapped in it, survives for VirtioBlkTryReinit, whose
+// re-probe re-attaches the same slot (mm::DmaDeviceAttach is idempotent per
+// BDF). Only VirtioBlkDetach releases the identity. Returns the reset ack.
+bool ParkKeepingDmaDomain(const VirtioPciLayout& layout)
+{
+    VirtioPciLayout parked = layout;
+    parked.dma_device = nullptr;
+    return VirtioPciParkUnclaimed(&parked);
+}
+
 // Stop the device from touching memory before a failed request hands its
 // buffer back: clear PCI bus mastering, reset the function
-// (VirtioPciParkUnclaimed), mark the device down, and wake every waiter.
+// (ParkKeepingDmaDomain), mark the device down, and wake every waiter.
 // The first caller does the work. A later caller that is about to release
 // a request buffer passes `wait_for_quiesced` and blocks until `quiesced`
 // is published, because returning earlier would hand back a buffer the
@@ -605,7 +619,7 @@ void QuiesceDevice(DeviceState* dev, bool wait_for_quiesced)
         __atomic_store_n(&dev->up, false, __ATOMIC_RELEASE);
         // An unconfirmed reset means the device may still own a descriptor:
         // never re-initialise it (the policy gives up at max attempts).
-        if (!VirtioPciParkUnclaimed(&dev->layout))
+        if (!ParkKeepingDmaDomain(dev->layout))
             __atomic_store_n(&dev->reset_unconfirmed, true, __ATOMIC_RELEASE);
         __atomic_store_n(&dev->quiesce_tick, duetos::arch::TimerTicks(), __ATOMIC_RELEASE);
         __atomic_store_n(&dev->quiesced, true, __ATOMIC_RELEASE);
@@ -924,9 +938,12 @@ bool VirtioBlkTryReinit(DeviceState* dev)
         // entry, QuiesceDevice), so the re-init never rewrites it: the
         // re-probe must land on the same register mappings (MapCapRegion
         // caches them per BAR), and a function whose BARs moved stays down.
+        // It must also land on the same DMA identity (DP-20): the rings and
+        // scratch pages are mapped only in that domain.
         const bool same_mapping = layout.common_cfg == dev->layout.common_cfg && layout.notify == dev->layout.notify &&
                                   layout.isr == dev->layout.isr && layout.device_cfg == dev->layout.device_cfg &&
-                                  layout.notify_off_multiplier == dev->layout.notify_off_multiplier;
+                                  layout.notify_off_multiplier == dev->layout.notify_off_multiplier &&
+                                  layout.dma_device == dev->layout.dma_device;
         const bool features_offered =
             layout.present && same_mapping &&
             (((static_cast<u64>(layout.device_features_hi) << 32) | static_cast<u64>(layout.device_features_lo)) &
@@ -986,7 +1003,7 @@ bool VirtioBlkTryReinit(DeviceState* dev)
             // restart the cool-down. The policy gives up at max attempts.
             // An unconfirmed park is final here as in QuiesceDevice: the
             // queue may have been reprogrammed at these ring pages.
-            if (layout.present && !VirtioPciParkUnclaimed(&layout))
+            if (layout.present && !ParkKeepingDmaDomain(layout))
                 __atomic_store_n(&dev->reset_unconfirmed, true, __ATOMIC_RELEASE);
             __atomic_store_n(&dev->quiesce_tick, duetos::arch::TimerTicks(), __ATOMIC_RELEASE);
             KLOG_WARN_V("drivers/virtio/blk", "re-init failed; device stays down, attempt",
@@ -1019,6 +1036,14 @@ i32 VirtioBlkBlockRequest(DeviceState* dev, u64 lba, u32 count, void* buf, bool 
         !mm::TryVirtToPhys(reinterpret_cast<uptr>(buf), &data_phys) || data_phys == 0)
     {
         KLOG_WARN("drivers/virtio/blk", "data buffer outside the kernel direct map; request refused");
+        return -1;
+    }
+    // DP-20: the block layer bounces buffers outside the device's domain
+    // (BlockDesc::dma_device); refuse one that still is not reachable.
+    mm::DmaDevice* const dma = __atomic_load_n(&dev->layout.dma_device, __ATOMIC_ACQUIRE);
+    if (dma != nullptr && !mm::DmaRangeIsMapped(*dma, data_phys, byte_len))
+    {
+        KLOG_WARN("drivers/virtio/blk", "data buffer not registered in the device's DMA domain; request refused");
         return -1;
     }
 
@@ -1152,17 +1177,30 @@ bool VirtioBlkDetach(pci::DeviceAddress addr)
                 break;
             }
         }
-        if (!any_in_use)
-        {
-            VirtioQueueTeardown(&g_blk.q);
-            if (g_blk.hdr_phys != mm::kNullFrame)
-            {
-                mm::FreeFrame(g_blk.hdr_phys);
-                g_blk.hdr_phys = mm::kNullFrame;
-                g_blk.hdr_virt = nullptr;
-            }
-            g_blk.layout = {};
-        }
+        sync::SpinLockRelease(g_blk.vq_lock, flags);
+    }
+    // The frees run outside vq_lock: each one unmaps from the DMA domain and
+    // waits for the IOTLB flush (process context only, dma.h). Nothing can
+    // claim a slot meanwhile: `up` is false and this task holds reinit_busy.
+    if (!any_in_use)
+    {
+        VirtioQueueTeardown(&g_blk.q);
+        VirtioDmaFreePage(&g_blk.layout, g_blk.hdr_phys);
+        g_blk.hdr_phys = mm::kNullFrame;
+        g_blk.hdr_virt = nullptr;
+    }
+    // Release the DMA identity (QuiesceDevice kept it). The domain is
+    // destroyed fail-closed, so pages retained for an unwinding waiter are
+    // unreachable from here on.
+    if (g_blk.layout.dma_device != nullptr)
+    {
+        mm::DmaDeviceDetach(g_blk.layout.dma_device);
+        __atomic_store_n(&g_blk.layout.dma_device, static_cast<mm::DmaDevice*>(nullptr), __ATOMIC_RELEASE);
+    }
+    if (!any_in_use)
+    {
+        auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
+        g_blk.layout = {};
         sync::SpinLockRelease(g_blk.vq_lock, flags);
     }
     __atomic_store_n(&g_blk.reinit_busy, 0u, __ATOMIC_RELEASE);
@@ -1273,17 +1311,16 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     // One shared scratch page, carved into kBlkSlots 64-byte
     // per-slot regions (header / status / discard payload — see
     // the slot-geometry constants).
-    auto hdr_phys_r = mm::AllocateFrame();
-    if (!hdr_phys_r)
+    // Mapped in the device's DMA domain (DP-20); zeroed by the allocator.
+    u64 hdr_phys = 0;
+    void* hdr_virt = nullptr;
+    if (!VirtioDmaAllocPage(&layout, &hdr_phys, &hdr_virt))
     {
         KLOG_WARN("drivers/virtio/blk", "header page alloc failed");
         return false;
     }
-    const mm::PhysAddr hdr_phys = hdr_phys_r.value();
     g_blk.hdr_phys = hdr_phys;
-    g_blk.hdr_virt = static_cast<u8*>(mm::PhysToVirt(hdr_phys));
-    for (u64 i = 0; i < 4096; ++i)
-        g_blk.hdr_virt[i] = 0;
+    g_blk.hdr_virt = static_cast<u8*>(hdr_virt);
 
     g_blk.layout = layout;
     g_blk.sector_size = sector_size;
@@ -1313,6 +1350,7 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     desc.sector_size = sector_size;
     desc.sector_count = capacity;
     desc.requires_direct_map_buffer = true; // one data descriptor from VirtToPhys(buf)
+    desc.dma_device = layout.dma_device;    // bounce buffers outside the device's domain
     const u32 h = duetos::drivers::storage::BlockDeviceRegister(desc);
     if (h == duetos::drivers::storage::kBlockHandleInvalid)
     {
@@ -1393,20 +1431,24 @@ void StFail(u64 code)
 void VirtioBlkSelfTestWorker(void* arg)
 {
     auto* ctx = static_cast<StWorkerCtx*>(arg);
-    auto wbuf_r = mm::AllocateFrame();
-    auto rbuf_r = mm::AllocateFrame();
-    if (!wbuf_r || !rbuf_r)
+    // Registered in the device's DMA domain (DP-20), so the block layer
+    // passes them straight through instead of bouncing.
+    u64 wbuf_phys = 0;
+    u64 rbuf_phys = 0;
+    void* wbuf_virt = nullptr;
+    void* rbuf_virt = nullptr;
+    const bool w_ok = VirtioDmaAllocPage(&g_blk.layout, &wbuf_phys, &wbuf_virt);
+    const bool r_ok = VirtioDmaAllocPage(&g_blk.layout, &rbuf_phys, &rbuf_virt);
+    if (!w_ok || !r_ok)
     {
-        if (wbuf_r)
-            mm::FreeFrame(wbuf_r.value());
-        if (rbuf_r)
-            mm::FreeFrame(rbuf_r.value());
+        VirtioDmaFreePage(&g_blk.layout, wbuf_phys);
+        VirtioDmaFreePage(&g_blk.layout, rbuf_phys);
         g_st_fail[ctx->lane] = 2;
         g_st_done[ctx->lane] = 1;
         return;
     }
-    u8* wbuf = static_cast<u8*>(mm::PhysToVirt(wbuf_r.value()));
-    u8* rbuf = static_cast<u8*>(mm::PhysToVirt(rbuf_r.value()));
+    u8* wbuf = static_cast<u8*>(wbuf_virt);
+    u8* rbuf = static_cast<u8*>(rbuf_virt);
     const u32 n = ctx->verify_bytes;
 
     using duetos::drivers::storage::BlockDeviceRead;
@@ -1460,8 +1502,8 @@ void VirtioBlkSelfTestWorker(void* arg)
         duetos::sched::SchedYield();
     }
 
-    mm::FreeFrame(wbuf_r.value());
-    mm::FreeFrame(rbuf_r.value());
+    VirtioDmaFreePage(&g_blk.layout, wbuf_phys);
+    VirtioDmaFreePage(&g_blk.layout, rbuf_phys);
     g_st_done[ctx->lane] = 1;
 }
 
@@ -1491,22 +1533,23 @@ void VirtioBlkSelfTest()
     // scratch image is raw zeros, so write-mode runs there. The
     // probe read also covers the "device readable at all" gate.
     {
-        auto sig_r = mm::AllocateFrame();
-        if (!sig_r)
+        u64 sig_phys = 0;
+        void* sig_virt = nullptr;
+        if (!VirtioDmaAllocPage(&g_blk.layout, &sig_phys, &sig_virt))
         {
             KLOG_WARN("drivers/virtio/blk", "selftest skipped — frame alloc failed");
             return;
         }
-        u8* sig = static_cast<u8*>(mm::PhysToVirt(sig_r.value()));
+        u8* sig = static_cast<u8*>(sig_virt);
         if (BlockDeviceRead(handle, 0, 1, sig) != 0)
         {
-            mm::FreeFrame(sig_r.value());
+            VirtioDmaFreePage(&g_blk.layout, sig_phys);
             StFail(1);
             return;
         }
         if (g_blk.sector_size >= 512 && sig[510] == 0x55 && sig[511] == 0xAA)
             write_mode = false;
-        mm::FreeFrame(sig_r.value());
+        VirtioDmaFreePage(&g_blk.layout, sig_phys);
     }
 
     if (write_mode)

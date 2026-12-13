@@ -67,6 +67,11 @@
  *     lock when calling StreamArm.
  */
 
+namespace duetos::mm
+{
+struct DmaDevice;
+} // namespace duetos::mm
+
 namespace duetos::drivers::audio::hda
 {
 
@@ -183,6 +188,13 @@ bool IsPosBufEnabled();
 /// index 0 when onboard analog PCH/FCH HDA was preferred over a discrete GPU
 /// HDMI/DP controller), or nullptr before BringUp / after Teardown.
 const AudioControllerInfo* ActiveController();
+/// DMA identity of the active controller (DP-20), attached by BringUp before
+/// bus mastering is enabled and detached by a complete Teardown. Every buffer
+/// whose address is programmed into this controller (CORB/RIRB, BDLs, PCM
+/// rings) must come from `mm::AllocDmaCoherent(*ControllerDmaDevice(), ...)`
+/// so it is mapped in the controller's IOMMU domain. Non-owning; nullptr
+/// before BringUp / after Teardown.
+::duetos::mm::DmaDevice* ControllerDmaDevice();
 u32 CodecVendorId(u8 slot);
 u32 CodecDacCount(u8 slot);
 u32 CodecAdcCount(u8 slot);

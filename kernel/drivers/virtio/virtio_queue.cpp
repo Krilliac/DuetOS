@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/traps.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 
@@ -46,11 +47,20 @@ u16 Read16(volatile u8* base, u64 off)
     return *reinterpret_cast<volatile u16*>(base + off);
 }
 
-// Allocate one zero-filled 4 KiB frame and hand back its phys + a
-// kernel-virt pointer (via the kernel direct map). Returns false
-// on OOM.
-bool AllocZeroPage(u64* phys_out, void** virt_out)
+// Allocate one zero-filled 4 KiB device-visible page: through the device's
+// DMA domain when it has a DmaDevice (mapped read/write there), otherwise a
+// plain frame exactly as before DP-20. Returns false on OOM / map failure.
+bool AllocZeroPage(mm::DmaDevice* dev, u64* phys_out, void** virt_out)
 {
+    if (dev != nullptr)
+    {
+        auto b = mm::AllocDmaCoherent(*dev, mm::kPageSize, mm::Zone::Normal); // zeroed
+        if (!b.has_value())
+            return false;
+        *phys_out = b.value().phys;
+        *virt_out = b.value().virt;
+        return true;
+    }
     auto f_r = mm::AllocateFrame();
     if (!f_r)
         return false;
@@ -64,7 +74,35 @@ bool AllocZeroPage(u64* phys_out, void** virt_out)
     return true;
 }
 
+// Release a page from AllocZeroPage with the same `dev`.
+void FreeZeroPage(mm::DmaDevice* dev, u64 phys)
+{
+    if (phys == mm::kNullFrame)
+        return;
+    if (dev != nullptr)
+    {
+        mm::DmaBuffer b{phys, mm::PhysToVirt(phys), mm::kPageSize, mm::Zone::Normal, dev};
+        mm::FreeDmaCoherent(b); // unmaps first; leaks on unmap failure
+        return;
+    }
+    mm::FreeFrame(phys);
+}
+
 } // namespace
+
+bool VirtioDmaAllocPage(const VirtioPciLayout* L, u64* phys_out, void** virt_out)
+{
+    if (L == nullptr || phys_out == nullptr || virt_out == nullptr)
+        return false;
+    return AllocZeroPage(L->dma_device, phys_out, virt_out);
+}
+
+void VirtioDmaFreePage(const VirtioPciLayout* L, u64 phys)
+{
+    if (L == nullptr)
+        return;
+    FreeZeroPage(L->dma_device, phys);
+}
 
 bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 want_size)
 {
@@ -96,17 +134,18 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
     void* desc_v = nullptr;
     void* avail_v = nullptr;
     void* used_v = nullptr;
-    if (!AllocZeroPage(&desc_phys, &desc_v))
+    mm::DmaDevice* const dev = L->dma_device;
+    if (!AllocZeroPage(dev, &desc_phys, &desc_v))
         return false;
-    if (!AllocZeroPage(&avail_phys, &avail_v))
+    if (!AllocZeroPage(dev, &avail_phys, &avail_v))
     {
-        mm::FreeFrame(desc_phys);
+        FreeZeroPage(dev, desc_phys);
         return false;
     }
-    if (!AllocZeroPage(&used_phys, &used_v))
+    if (!AllocZeroPage(dev, &used_phys, &used_v))
     {
-        mm::FreeFrame(avail_phys);
-        mm::FreeFrame(desc_phys);
+        FreeZeroPage(dev, avail_phys);
+        FreeZeroPage(dev, desc_phys);
         return false;
     }
 
@@ -116,12 +155,13 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
     {
         KLOG_WARN_2V("drivers/virtio/queue", "notify offset exceeds notify cap bounds", "notify_off",
                      static_cast<u64>(notify_off), "notify_len", static_cast<u64>(L->notify_length));
-        mm::FreeFrame(used_phys);
-        mm::FreeFrame(avail_phys);
-        mm::FreeFrame(desc_phys);
+        FreeZeroPage(dev, used_phys);
+        FreeZeroPage(dev, avail_phys);
+        FreeZeroPage(dev, desc_phys);
         return false;
     }
 
+    q->dma_device = dev;
     q->desc_phys = desc_phys;
     q->avail_phys = avail_phys;
     q->used_phys = used_phys;
@@ -387,12 +427,9 @@ void VirtioQueueTeardown(VirtioQueue* q)
 {
     if (q == nullptr)
         return;
-    if (q->desc_phys != mm::kNullFrame)
-        mm::FreeFrame(q->desc_phys);
-    if (q->avail_phys != mm::kNullFrame)
-        mm::FreeFrame(q->avail_phys);
-    if (q->used_phys != mm::kNullFrame)
-        mm::FreeFrame(q->used_phys);
+    FreeZeroPage(q->dma_device, q->desc_phys);
+    FreeZeroPage(q->dma_device, q->avail_phys);
+    FreeZeroPage(q->dma_device, q->used_phys);
     *q = {};
 }
 

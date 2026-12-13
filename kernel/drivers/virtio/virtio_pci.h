@@ -3,6 +3,11 @@
 #include "drivers/pci/pci.h"
 #include "util/types.h"
 
+namespace duetos::mm
+{
+struct DmaDevice;
+} // namespace duetos::mm
+
 /*
  * DuetOS — shared VirtIO 1.0 PCI transport.
  *
@@ -73,6 +78,12 @@ inline constexpr u8 kStatusFailed = 0x80;
 // Common-config feature bits shared by every device (virtio 1.0
 // §6). Per-device feature bits sit below 32.
 inline constexpr u64 kFeatureVersion1 = 1ULL << 32;
+// VIRTIO_F_ACCESS_PLATFORM (virtio 1.1 §6, feature bit 33): the device's
+// DMA goes through the platform IOMMU. Without it a (virtual) device
+// bypasses the IOMMU, so a per-device domain would not enforce anything.
+// VirtioNegotiate accepts it whenever the device offers it and refuses an
+// isolated (Strict) device that does not.
+inline constexpr u64 kFeatureAccessPlatform = 1ULL << 33;
 
 // PCIe / MMIO all-ones surprise-removal sentinels. A hot-unplugged or
 // link-dropped VirtIO PCI function decodes reads as all-ones at every
@@ -142,6 +153,15 @@ struct VirtioPciLayout
     // and the class has to be inferred elsewhere — they aren't
     // supported by this v0 transport.
     VirtioClass cls;
+
+    // DP-20: the function's DMA identity, attached by VirtioPciProbe before
+    // bus mastering is enabled (nullptr for virtio-gpu, whose driver is not
+    // converted and keeps the legacy identity domain). Non-owning; released
+    // by VirtioPciParkUnclaimed. Every device-visible page must come from
+    // VirtioDmaAllocPage / VirtioQueueSetup so it is mapped in the domain.
+    mm::DmaDevice* dma_device;
+    // VIRTIO_F_ACCESS_PLATFORM was offered and accepted (VirtioNegotiate).
+    bool access_platform;
 };
 
 constexpr bool VirtioCapRangeValid(u64 bar_size, u32 offset, u32 length)
@@ -172,7 +192,10 @@ VirtioPciLayout VirtioPciProbe(pci::DeviceAddress addr);
 /// calls `VirtioMarkDriverOk` (spec §3.1.1 step 7 before step 8).
 /// Caller must include `kFeatureVersion1` to stay on the modern
 /// path. Returns false if the device clears FEATURES_OK (i.e. it
-/// doesn't accept the offered subset).
+/// doesn't accept the offered subset), or — DP-20 — when the layout's
+/// DMA device is IOMMU-isolated (Strict) but the device does not offer
+/// VIRTIO_F_ACCESS_PLATFORM: its DMA would bypass the IOMMU, so the bind
+/// is refused instead of running unisolated.
 bool VirtioNegotiate(VirtioPciLayout* L, u64 driver_features);
 
 /// Map a virtio class enum to the modern PCI device-id (virtio
@@ -265,6 +288,10 @@ struct VirtioQueue
     volatile u16* avail_ring;
     volatile VirtqUsedHdr* used_hdr;
     volatile VirtqUsedElem* used_ring;
+
+    // Domain the three ring pages are mapped in (copied from the layout at
+    // setup; VirtioQueueTeardown unmaps through it). Non-owning.
+    mm::DmaDevice* dma_device;
 };
 
 /// Allocate + register one split virtqueue against the device.
@@ -370,7 +397,19 @@ bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len);
 /// Release the three physical frames (desc, avail, used) allocated by
 /// `VirtioQueueSetup` and reset `*q` to an unconfigured state. Caller must
 /// have quiesced the device (reset + BME off) before freeing DMA rings.
+/// Pages mapped in a per-device domain are unmapped first (and leaked if
+/// the unmap fails; see mm::FreeDmaCoherent).
 void VirtioQueueTeardown(VirtioQueue* q);
+
+/// One zeroed 4 KiB device-visible page for a class driver's buffers (event
+/// rings, request headers, RX buffers), mapped read/write in `L`'s DMA domain
+/// when it has one. The drop-in replacement for mm::AllocateFrame +
+/// PhysToVirt. Process context. False on OOM or a failed IOMMU map.
+bool VirtioDmaAllocPage(const VirtioPciLayout* L, u64* phys_out, void** virt_out);
+
+/// Release a page from VirtioDmaAllocPage (unmap first, leak on unmap
+/// failure). `phys == 0` is a no-op.
+void VirtioDmaFreePage(const VirtioPciLayout* L, u64 phys);
 
 namespace virtio_irq_contract
 {

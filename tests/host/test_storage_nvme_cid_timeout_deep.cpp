@@ -564,6 +564,17 @@ enum class CqeWait : u8
 #include "nvc_quiesce_controller.inc"
 #include "nvc_recover_timed_out.inc"
 #include "nvc_submit_and_wait.inc"
+// DP-20: production DSM takes its range page from the controller's DMA domain
+// (NvmeDmaAlloc / NvmeDmaFree). No IOMMU here: they reduce to the page fakes.
+mm::PhysAddr NvmeDmaAlloc(Controller&, u64 pages)
+{
+    return pages == 1u ? AllocZeroedPage() : 0;
+}
+void NvmeDmaFree(Controller&, mm::PhysAddr phys, u64)
+{
+    if (phys != 0)
+        mm::FreeFrame(phys);
+}
 #include "nvc_dsm_trim.inc"
 #include "nvc_build_prp.inc"
 #include "nvc_do_io_bounded.inc"

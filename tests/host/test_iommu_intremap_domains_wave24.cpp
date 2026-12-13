@@ -403,11 +403,12 @@ void TestUnifiedAmdViDeviceDomainsLifecycle()
     ASSERT_TRUE(IommuCreateDeviceDomain(0u, 0u, 2u, 0u, &dom_id).has_value());
     EXPECT_EQ(dom_id, 2u);
 
-    // Verify INVALIDATE_DEVTAB_ENTRY(0x0010) + INVALIDATE_IOMMU_PAGES(dom=2) + COMPLETION_WAIT.
+    // Verify INVALIDATE_DEVTAB_ENTRY(0x0010) + INVALIDATE_IOMMU_PAGES(hardware DID) + COMPLETION_WAIT.
+    // DP-20: hardware DID 2 is the legacy-identity domain, isolated DIDs start at 3.
     EXPECT_EQ(CommandOpcode(cmd_ring.entries[0]), static_cast<u8>(AmdViCmdOpcode::InvalidateDevtabEntry));
     EXPECT_EQ(cmd_ring.entries[0].qword[0] & 0xFFFFULL, 0x0010ULL);
     EXPECT_EQ(CommandOpcode(cmd_ring.entries[1]), static_cast<u8>(AmdViCmdOpcode::InvalidateIommuPages));
-    EXPECT_EQ((cmd_ring.entries[1].qword[0] >> 32u) & 0xFFFFULL, 2ULL);
+    EXPECT_EQ((cmd_ring.entries[1].qword[0] >> 32u) & 0xFFFFULL, static_cast<u64>(kAmdViFirstIsolatedDomainId));
     EXPECT_EQ(CommandOpcode(cmd_ring.entries[2]), static_cast<u8>(AmdViCmdOpcode::CompletionWait));
 
     // Own IVMD + global >512 GiB GOP are pinned; other device's IVMD and unmapped RAM are blocked.
@@ -426,11 +427,28 @@ void TestUnifiedAmdViDeviceDomainsLifecycle()
     ASSERT_TRUE(IommuUnmapDeviceRange(dom_id, 0x00400000ULL, 0x2000ULL).has_value());
     EXPECT_FALSE(AmdViWalkWithOps(pool.PhysOnlyOps(), dte_tab.data(), 128u, 0x0010u, 0x00400000ULL, false).has_value());
 
-    // Teardown FailClosed -> DTE cleared (V=0), frames freed, DevTab + IOTLB flushed.
+    // DP-20: a failed IOTLB invalidation is the caller's error on both map and
+    // unmap (the AMD path used to drop it and report success, so DmaUnmapRange
+    // -> FreeDmaCoherent returned frames the IOTLB could still reach). Break
+    // the command ring so AmdViCompletePaging fails.
+    ASSERT_TRUE(IommuMapDeviceRange(dom_id, 0x00500000ULL, 0x03100000ULL, 0x1000ULL, kIommuPermReadWrite).has_value());
+    ainfo.cmd_buf_virt = nullptr;
+    EXPECT_FALSE(IommuUnmapDeviceRange(dom_id, 0x00500000ULL, 0x1000ULL).has_value());
+    EXPECT_FALSE(IommuMapDeviceRange(dom_id, 0x00600000ULL, 0x03200000ULL, 0x1000ULL, kIommuPermReadWrite).has_value());
+    ainfo.cmd_buf_virt = &cmd_ring;
+    // The failed map's PTE stays until an unmap with a working flush removes it.
+    EXPECT_TRUE(IommuUnmapDeviceRange(dom_id, 0x00600000ULL, 0x1000ULL).has_value());
+
+    // Teardown FailClosed -> blocked DTE (V=1, TV=1, Mode=0, IR=IW=0: a V=0 DTE
+    // would not translate, DP-20), frames freed, DevTab + IOTLB flushed.
     const u32 frees_before = pool.free_count;
     ASSERT_TRUE(IommuDestroyDeviceDomain(dom_id, IommuDetachMode::FailClosed).has_value());
     EXPECT_TRUE(pool.free_count > frees_before);
-    EXPECT_FALSE(DecodeDte(dte_tab[0x0010u]).valid);
+    const AmdViDteConfig blocked = DecodeDte(dte_tab[0x0010u]);
+    EXPECT_TRUE(blocked.valid && blocked.tv);
+    EXPECT_EQ(blocked.mode, 0u);
+    EXPECT_FALSE(blocked.ir);
+    EXPECT_FALSE(blocked.iw);
     EXPECT_FALSE(AmdViWalkWithOps(pool.PhysOnlyOps(), dte_tab.data(), 128u, 0x0010u, 0x000C0000ULL, false).has_value());
 
     // Reuse freed slot for devid 0x0020 (0:4.0) with a monotonic unified domain_id
@@ -447,6 +465,54 @@ void TestUnifiedAmdViDeviceDomainsLifecycle()
     auto w_rest = AmdViWalkWithOps(pool.PhysOnlyOps(), dte_tab.data(), 128u, 0x0020u, 0x00600000ULL, true);
     EXPECT_TRUE(w_rest.has_value() && w_rest.value() == 0x00600000ULL);
 
+    ResetAllHostState();
+}
+
+// DP-20: the unified domain-id cursor wraps at 0xFFFE back to the first
+// unified id, never handing out 0xFFFF, 0 or the passthrough id 1, and skips
+// ids still live after the wrap.
+void TestUnifiedDomainIdWrapAt0xFFFE()
+{
+    using namespace duetos::drivers::iommu::vtd;
+    using namespace duetos::drivers::iommu::vtd_paging;
+
+    ResetAllHostState();
+    static FakeFramePool pool;
+    pool.Reset();
+    const PageTableMemOps ops = pool.Ops();
+    VtdPagingBuildConfig bcfg{};
+    bcfg.policy = IommuPolicyMode::Strict;
+    bcfg.hw_supports_39bit = true;
+    bcfg.hw_supports_48bit = true;
+    auto st_r = VtdPagingBuildWithOps(ops, bcfg);
+    ASSERT_TRUE(st_r.has_value());
+    static VtdPagingState st;
+    st = st_r.value();
+    alignas(8) static std::array<u8, 0x1000> fake_mmio{};
+    WriteU32(fake_mmio.data(), kRegGsts, kGstsTes | kGstsRtps);
+    VtdIommuInfo vinfo{};
+    vinfo.register_base_phys = 0xFED90000ULL;
+    vinfo.register_mmio = fake_mmio.data();
+    vinfo.cap_raw = kCapDrd | kCapDwd;
+    vinfo.iotlb_register_offset = 0x800u;
+    ASSERT_TRUE(VtdRegisterFakeIommuForHostTest(vinfo));
+    IommuAttachVtdHostBackend(ops, &st);
+    IommuSetPolicyMode(IommuPolicyMode::Strict);
+
+    IommuSetNextUnifiedDomainIdForHostTest(0xFFFEu);
+    u16 a = 0u;
+    ASSERT_TRUE(IommuCreateDeviceDomain(0u, 1u, 1u, 0u, &a).has_value());
+    EXPECT_EQ(a, 0xFFFEu);
+    u16 b = 0u;
+    ASSERT_TRUE(IommuCreateDeviceDomain(0u, 1u, 2u, 0u, &b).has_value());
+    EXPECT_EQ(b, 2u); // wrapped past 0xFFFF, 0 and the passthrough id 1
+    IommuSetNextUnifiedDomainIdForHostTest(0xFFFEu);
+    u16 c = 0u;
+    ASSERT_TRUE(IommuCreateDeviceDomain(0u, 1u, 3u, 0u, &c).has_value());
+    EXPECT_EQ(c, 3u); // 0xFFFE and 2 are still live: skipped
+    EXPECT_TRUE(IommuDestroyDeviceDomain(a).has_value());
+    EXPECT_TRUE(IommuDestroyDeviceDomain(b).has_value());
+    EXPECT_TRUE(IommuDestroyDeviceDomain(c).has_value());
     ResetAllHostState();
 }
 
@@ -887,6 +953,7 @@ int main()
 {
     TestUnifiedVtdDeviceDomainsLifecycle();
     TestUnifiedAmdViDeviceDomainsLifecycle();
+    TestUnifiedDomainIdWrapAt0xFFFE();
     TestVtdIntrRemapTableAndEncoders();
     TestAmdViIntrRemapTableAndCommands();
     TestUnifiedIntrRemapFacadeAndBootProbe();

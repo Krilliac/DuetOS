@@ -6,6 +6,7 @@
 #include "debug/probes.h"
 #include "drivers/virtio/virtio.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "sync/spinlock.h"
@@ -170,14 +171,19 @@ bool VirtioScsiProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    auto scratch_r = mm::AllocateFrame();
-    auto data_r = mm::AllocateFrame();
-    if (!scratch_r || !data_r)
+    // DP-20: both pages are mapped in the device's DMA domain (zeroed by the
+    // allocator); every descriptor address the driver posts lies in one of
+    // them or in a ring page from VirtioQueueSetup.
+    u64 scratch_phys = 0;
+    u64 data_phys = 0;
+    void* scratch_virt = nullptr;
+    void* data_virt = nullptr;
+    const bool scratch_ok = VirtioDmaAllocPage(&layout, &scratch_phys, &scratch_virt);
+    const bool data_ok = VirtioDmaAllocPage(&layout, &data_phys, &data_virt);
+    if (!scratch_ok || !data_ok)
     {
-        if (scratch_r)
-            mm::FreeFrame(scratch_r.value());
-        if (data_r)
-            mm::FreeFrame(data_r.value());
+        VirtioDmaFreePage(&layout, scratch_phys);
+        VirtioDmaFreePage(&layout, data_phys);
         VirtioQueueTeardown(&g_scsi.reqq);
         VirtioQueueTeardown(&g_scsi.eventq);
         VirtioQueueTeardown(&g_scsi.ctrlq);
@@ -185,15 +191,10 @@ bool VirtioScsiProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    g_scsi.scratch_phys = scratch_r.value();
-    g_scsi.scratch_virt = static_cast<u8*>(mm::PhysToVirt(g_scsi.scratch_phys));
-    g_scsi.data_phys = data_r.value();
-    g_scsi.data_virt = static_cast<u8*>(mm::PhysToVirt(g_scsi.data_phys));
-    for (u32 i = 0u; i < mm::kPageSize; ++i)
-    {
-        g_scsi.scratch_virt[i] = 0u;
-        g_scsi.data_virt[i] = 0u;
-    }
+    g_scsi.scratch_phys = scratch_phys;
+    g_scsi.scratch_virt = static_cast<u8*>(scratch_virt);
+    g_scsi.data_phys = data_phys;
+    g_scsi.data_virt = static_cast<u8*>(data_virt);
 
     VirtioQueue* const queues[3] = {&g_scsi.ctrlq, &g_scsi.eventq, &g_scsi.reqq};
     g_scsi.irq_vector = VirtioBindQueuesMsix(&layout, queues, 3u, VirtioScsiIrqHandler);
@@ -235,29 +236,39 @@ void VirtioScsiQuiesce()
         sync::SpinLockRelease(g_scsi.vq_lock, flags);
     }
 
-    VirtioPciParkUnclaimed(&g_scsi.layout);
+    // Park (BME off, reset) a copy without the DMA identity: the domain must
+    // outlive the frees below so each page is unmapped (IOTLB flush waited
+    // for) before it is recycled. The identity is released after them.
+    {
+        VirtioPciLayout parked = g_scsi.layout;
+        parked.dma_device = nullptr;
+        (void)VirtioPciParkUnclaimed(&parked);
+    }
     if (g_scsi.irq_vector != 0u)
     {
         duetos::arch::IrqFreeVector(g_scsi.irq_vector);
         g_scsi.irq_vector = 0u;
     }
 
-    auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
+    // The frees run outside vq_lock: a free may unmap from the DMA domain and
+    // wait for the IOTLB flush (process context only, dma.h). `up` is false
+    // and the vector is gone, so nothing else touches the queues or pages.
     VirtioQueueTeardown(&g_scsi.reqq);
     VirtioQueueTeardown(&g_scsi.eventq);
     VirtioQueueTeardown(&g_scsi.ctrlq);
-    if (g_scsi.scratch_phys != mm::kNullFrame)
+    VirtioDmaFreePage(&g_scsi.layout, g_scsi.scratch_phys);
+    VirtioDmaFreePage(&g_scsi.layout, g_scsi.data_phys);
+    if (g_scsi.layout.dma_device != nullptr)
     {
-        mm::FreeFrame(g_scsi.scratch_phys);
-        g_scsi.scratch_phys = mm::kNullFrame;
-        g_scsi.scratch_virt = nullptr;
+        mm::DmaDeviceDetach(g_scsi.layout.dma_device); // domain destroyed fail-closed
+        g_scsi.layout.dma_device = nullptr;
     }
-    if (g_scsi.data_phys != mm::kNullFrame)
-    {
-        mm::FreeFrame(g_scsi.data_phys);
-        g_scsi.data_phys = mm::kNullFrame;
-        g_scsi.data_virt = nullptr;
-    }
+
+    auto flags = sync::SpinLockAcquire(g_scsi.vq_lock);
+    g_scsi.scratch_phys = mm::kNullFrame;
+    g_scsi.scratch_virt = nullptr;
+    g_scsi.data_phys = mm::kNullFrame;
+    g_scsi.data_virt = nullptr;
     g_scsi.config = {};
     g_scsi.layout = {};
     g_scsi.req_done = 0u;

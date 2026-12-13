@@ -28,6 +28,11 @@
  * xHCI BIOS handoff buffers) may be registered before IommuInit().
  */
 
+namespace duetos::mm
+{
+struct DmaIommuOps;
+} // namespace duetos::mm
+
 namespace duetos::drivers::iommu
 {
 
@@ -479,6 +484,155 @@ bool IommuDetachAmdViIntrRemapTable(u16 device_id);
 /// attached hardware invalidation.
 ::duetos::core::Result<void> IommuFreeIntrRemapEntry(const IommuIntrRemapHandle& entry);
 
+/// Maximum IOAPIC pins the VT-d RTE hook tracks (one IRTE each).
+inline constexpr u32 kVtdMaxRemappedIoapicPins = 192u;
+
+/// arch::IoApicRteRemapHook for VT-d interrupt remapping (installed by
+/// VtdEnableIntrRemapAll (vtd.cpp) when every MADT IOAPIC has a DRHD device scope).
+/// Decodes the compatibility RTE (vector, delivery mode, destination mode,
+/// trigger, polarity, mask, xAPIC destination), programs one IRTE through
+/// IommuAllocIntrRemapEntry with the IOAPIC's DRHD source-id (SVT = verify
+/// all 16 bits), waits for its IEC invalidation, and returns the remappable
+/// RTE (VT-d 5.1.5.1: format bit 48, handle[14:0] at 63:49, handle[15] at
+/// bit 11). A pin routed again gets a fresh IRTE and its old one is freed.
+/// Refuses (false, pin stays masked) for an IOAPIC no DRHD scope names, when
+/// the pin table is full, or when IRTE programming / invalidation fails.
+/// Lives here (not vtd.cpp) because it is built on the unified IRTE
+/// allocator. Process context; lock order: g_vtd_ioapic_lock -> g_ir_lock.
+bool VtdIoapicRteRemapHook(u8 ioapic_id, u32 pin, u64 compat_rte, u64* out_rte);
+
+/// IRTE handle the hook bound to `(ioapic_id, pin)`; false when none.
+bool VtdIoapicPinHandle(u8 ioapic_id, u32 pin, u16* handle_out);
+
+#if defined(DUETOS_HOST_TEST)
+void VtdIoapicHookResetForHostTest();
+#endif
+
+// ---------------------------------------------------------------------------
+// DP-20: per-device DMA domains for drivers (through mm/dma), legacy identity
+// for unconverted device classes, and DMA fault reporting.
+// ---------------------------------------------------------------------------
+
+/// The mm::DmaIommuOps table backed by IommuCreateDeviceDomain /
+/// IommuMapDeviceRange (identity IOVA) / IommuUnmapDeviceRange /
+/// IommuDestroyDeviceDomain(FailClosed), or nullptr unless
+/// IommuStrictIsolationActive(): Passthrough, Off, no IOMMU and a failed
+/// enable all leave mm/dma pure bookkeeping. boot_bringup hands the result
+/// to mm::DmaSetIommuOps after IommuEnableAtBoot.
+const ::duetos::mm::DmaIommuOps* IommuDmaOps();
+
+/// True iff policy is Strict AND IommuEnableAtBoot turned translation on AND
+/// the default domain was confirmed unity-only: per-device domains then
+/// isolate for real. A Strict boot whose default domain still maps more than
+/// the unity regions logs `strict isolation REFUSED` and answers false here.
+bool IommuStrictIsolationActive();
+
+/// DP-20 transition allow-list: PCI functions whose drivers are not yet
+/// converted to per-device DMA domains and so are assigned the legacy 512 GiB
+/// identity domain at boot. Owned here (not by the driver) because those
+/// driver files belong to other work; each row is deleted when its driver
+/// converts. Only functions a DuetOS driver can actually bind are listed, so a
+/// device cannot earn all of memory just by reporting one of these classes:
+///   0C/03/30  xHCI (drivers/usb/xhci*)   0C/03/40  USB4 NHI (usb4_pci)
+///             (UHCI/OHCI/EHCI have no driver: they stay unity-only, where
+///             firmware legacy-USB RMRRs still reach them)
+///   03/xx/xx  display, vendors drivers/gpu binds: Intel 8086, AMD 1002,
+///             NVIDIA 10DE, VMware SVGA 15AD, virtio-gpu 1AF4 (QEMU std-VGA
+///             1234 is not a DMA master)
+///   02/80/xx  Wi-Fi, vendors drivers/net binds: Intel 8086 (iwlwifi),
+///             Realtek 10EC (rtl88xx/rtw89), MediaTek 14C3 (mt76),
+///             Broadcom 14E4 (bcm43xx)
+/// GAP: keyed on the IDs the device itself reports, not on a driver having
+/// bound it; a hostile device presenting an allow-listed vendor/class pair
+/// still gets the identity domain — revisit when the xHCI / GPU / Wi-Fi
+/// drivers attach through mm::DmaDeviceAttach and this table is deleted.
+[[nodiscard]] inline constexpr bool IommuLegacyIdentityCandidate(u16 vendor_id, u8 class_code, u8 subclass,
+                                                                 u8 prog_if) noexcept
+{
+    if (class_code == 0x0Cu && subclass == 0x03u)
+        return prog_if == 0x30u || prog_if == 0x40u;
+    if (class_code == 0x03u)
+    {
+        return vendor_id == 0x8086u || vendor_id == 0x1002u || vendor_id == 0x10DEu || vendor_id == 0x15ADu ||
+               vendor_id == 0x1AF4u;
+    }
+    if (class_code == 0x02u && subclass == 0x80u)
+        return vendor_id == 0x8086u || vendor_id == 0x10ECu || vendor_id == 0x14C3u || vendor_id == 0x14E4u;
+    return false;
+}
+
+/// Strict + translation active only: walk PCI config space (bus 0..255; legacy
+/// port I/O, valid before PciEnumerate) and move every function that
+/// IommuLegacyIdentityCandidate accepts into the legacy identity domain, logging
+/// one `[iommu] legacy-identity bdf=.. class=..` WARN line each. Returns the
+/// number of functions assigned. No-op (0) otherwise.
+u32 IommuAssignLegacyIdentityDevices();
+
+/// One recorded DMA fault.
+struct IommuFaultInfo
+{
+    IommuVendor vendor = IommuVendor::None;
+    u16 segment = 0;
+    u16 sid = 0;   ///< Requester id bus:dev.func
+    u64 addr = 0;  ///< Faulting (page) address
+    u8 reason = 0; ///< VT-d fault reason; AMD event flags low byte
+    bool write = false;
+    u64 count = 0; ///< Faults recorded from this sid so far
+};
+
+/// Lock-free, IRQ-safe producer for the fault ring (fixed 64 slots; overrun
+/// drops the oldest unread record and is counted). The VT-d fault IRQ and the
+/// AMD event drain call this through their sinks.
+void IommuFaultRecord(IommuVendor vendor, u16 segment, u16 sid, u64 addr, u8 reason, bool write);
+
+/// Install IommuFaultRecord as the VT-d and AMD-Vi fault sink. Called by
+/// IommuEnableAtBoot; exposed for host tests.
+void IommuInstallFaultSinks();
+
+/// Resolver from a requester id to the attached driver's tag; boot_bringup
+/// installs mm::DmaDeviceNoteFault. nullptr = no tags.
+using IommuFaultTagResolver = const char* (*)(u16 segment, u16 bdf, u64* count_out);
+void IommuSetFaultTagResolver(IommuFaultTagResolver resolver);
+
+/// Process context (heartbeat): drain VT-d fault records and the AMD-Vi event
+/// log into the ring, then for each record: resolve the driver tag, count it
+/// per source, emit one rate-limited `[iommu] DMA fault vendor= sid= driver=
+/// addr= reason= rw=` line + KLOG_WARN, fire ProbeId::kIommuDmaFault, and at
+/// kDmaFaultStormThreshold faults from one source switch its fault reporting
+/// off (VT-d context FPD / AMD DTE SuppressFault) once. Returns the number of
+/// records consumed.
+u32 IommuFaultPoll();
+
+/// Most recent fault recorded from requester `bdf` (any vendor, segment 0).
+bool IommuLastFaultFor(u16 bdf, IommuFaultInfo* out);
+
+/// Ring records lost to overrun since boot.
+u64 IommuFaultDropCount();
+
+/// Writer serialisation for a vendor interrupt-remap enable path (VT-d and
+/// AMD-Vi each own one flag). The enable sequence polls hardware completions,
+/// so it does not run under a spinlock: a second concurrent enable sees
+/// Owned() == false and returns Busy instead of racing the first on the shared
+/// table state. Readers never take it; they read the published state with
+/// acquire loads. Non-copyable; scope-bound; any thread.
+class IrEnableGuard
+{
+  public:
+    explicit IrEnableGuard(bool* flag) : m_flag(flag), m_owned(!__atomic_exchange_n(flag, true, __ATOMIC_ACQUIRE)) {}
+    ~IrEnableGuard()
+    {
+        if (m_owned)
+            __atomic_store_n(m_flag, false, __ATOMIC_RELEASE);
+    }
+    IrEnableGuard(const IrEnableGuard&) = delete;
+    IrEnableGuard& operator=(const IrEnableGuard&) = delete;
+    bool Owned() const { return m_owned; }
+
+  private:
+    bool* m_flag;
+    bool m_owned;
+};
+
 #if defined(DUETOS_HOST_TEST)
 void IommuResetForHostTest();
 void IommuSetDetectedVendorForHostTest(IommuVendor vendor);
@@ -486,6 +640,8 @@ void IommuSetDetectedVendorForHostTest(IommuVendor vendor);
 /// IommuEnableAtBoot sees (true = Ok, false = IoError). Unset = Unsupported.
 void IommuSetEnableResultForHostTest(bool ok);
 void IommuSetIntrRemapWaitHwForHostTest(bool wait_hw_ready);
+/// Position the monotonic unified domain-id cursor (wrap tests at 0xFFFE).
+void IommuSetNextUnifiedDomainIdForHostTest(u16 next);
 u64 IommuHostBackendDestroyCountForTest();
 void IommuAttachVtdHostBackend(const PageTableMemOps& ops, vtd_paging::VtdPagingState* state,
                                const UnityRange* extra_unity = nullptr, u32 extra_unity_count = 0u);

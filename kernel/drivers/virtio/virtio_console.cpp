@@ -71,6 +71,10 @@ struct ConsoleState
     u8* tx_buf_virt;
     mm::PhysAddr rx_buf_phys; // ports[0..7] RX + ctrl RX slots
     u8* rx_buf_virt;
+    // DMA identity both buffer pages are mapped in (captured at allocation:
+    // VirtioPciParkUnclaimed clears layout.dma_device before they are
+    // freed). Non-owning.
+    mm::DmaDevice* buf_dma;
     u64 irq_notifications;
 };
 
@@ -380,28 +384,27 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
         }
     }
 
-    auto tx_phys_r = mm::AllocateFrame();
-    auto rx_phys_r = mm::AllocateFrame();
-    if (!tx_phys_r || !rx_phys_r)
+    // TX / RX buffer pages: zeroed and mapped in the device's DMA domain.
+    u64 tx_phys = 0u;
+    u64 rx_phys = 0u;
+    void* tx_virt = nullptr;
+    void* rx_virt = nullptr;
+    const bool tx_ok = VirtioDmaAllocPage(&layout, &tx_phys, &tx_virt);
+    const bool rx_ok = tx_ok && VirtioDmaAllocPage(&layout, &rx_phys, &rx_virt);
+    if (!tx_ok || !rx_ok)
     {
-        if (tx_phys_r)
-            mm::FreeFrame(tx_phys_r.value());
-        if (rx_phys_r)
-            mm::FreeFrame(rx_phys_r.value());
+        if (tx_ok)
+            VirtioDmaFreePage(&layout, tx_phys);
         TeardownAllQueuesLocked();
         KLOG_WARN("drivers/virtio/console", "TX/RX DMA buffer alloc failed");
         return false;
     }
 
-    g_console.tx_buf_phys = tx_phys_r.value();
-    g_console.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_console.tx_buf_phys));
-    g_console.rx_buf_phys = rx_phys_r.value();
-    g_console.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(g_console.rx_buf_phys));
-    for (u32 i = 0u; i < mm::kPageSize; ++i)
-    {
-        g_console.tx_buf_virt[i] = 0u;
-        g_console.rx_buf_virt[i] = 0u;
-    }
+    g_console.tx_buf_phys = tx_phys;
+    g_console.tx_buf_virt = static_cast<u8*>(tx_virt);
+    g_console.rx_buf_phys = rx_phys;
+    g_console.rx_buf_virt = static_cast<u8*>(rx_virt);
+    g_console.buf_dma = layout.dma_device;
 
     VirtioQueue* irq_queues[2u * contract::kMaxPorts + 2u] = {};
     u32 irq_qcount = 0u;
@@ -529,18 +532,22 @@ void VirtioConsoleQuiesce()
 
     auto flags = sync::SpinLockAcquire(g_console.vq_lock);
     TeardownAllQueuesLocked();
+    // Unmapped from the domain first (leaked if the unmap fails).
+    VirtioPciLayout buf_owner = {};
+    buf_owner.dma_device = g_console.buf_dma;
     if (g_console.tx_buf_phys != mm::kNullFrame)
     {
-        mm::FreeFrame(g_console.tx_buf_phys);
+        VirtioDmaFreePage(&buf_owner, g_console.tx_buf_phys);
         g_console.tx_buf_phys = mm::kNullFrame;
         g_console.tx_buf_virt = nullptr;
     }
     if (g_console.rx_buf_phys != mm::kNullFrame)
     {
-        mm::FreeFrame(g_console.rx_buf_phys);
+        VirtioDmaFreePage(&buf_owner, g_console.rx_buf_phys);
         g_console.rx_buf_phys = mm::kNullFrame;
         g_console.rx_buf_virt = nullptr;
     }
+    g_console.buf_dma = nullptr;
     g_console.multiport = false;
     g_console.ctrl_tx_done = 0u;
     g_console.port_table = {};

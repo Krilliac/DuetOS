@@ -167,6 +167,10 @@ struct InputState
     driver_lifetime::DriverWorkerLease poll_worker;
     mm::PhysAddr evt_buf_phys;
     u8* evt_buf_virt;
+    // DMA identity the event/status page is mapped in (captured at
+    // allocation: VirtioPciParkUnclaimed clears layout.dma_device before the
+    // page is freed). Non-owning.
+    mm::DmaDevice* evt_buf_dma;
     u32 stsq_inflight;
     u64 events_seen;
     u64 status_sent;
@@ -524,6 +528,21 @@ void TranslateRecord(const virtio_input_event& e, InputState& dev = g_inputs[0])
     EmitEvent(ev);
 }
 
+// Release the event/status page: unmapped from the DMA domain it was
+// allocated in first (leaked if that unmap fails). Device must be quiesced.
+void FreeEvtBuf(InputState& dev)
+{
+    if (dev.evt_buf_phys != mm::kNullFrame)
+    {
+        VirtioPciLayout owner = {};
+        owner.dma_device = dev.evt_buf_dma;
+        VirtioDmaFreePage(&owner, dev.evt_buf_phys);
+    }
+    dev.evt_buf_phys = mm::kNullFrame;
+    dev.evt_buf_virt = nullptr;
+    dev.evt_buf_dma = nullptr;
+}
+
 void EvtPostDescLocked(InputState& dev, u16 idx)
 {
     VirtqDesc* d = const_cast<VirtqDesc*>(dev.evtq.desc);
@@ -777,8 +796,11 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
         dev.stsq_up = (dev.stsq.queue_size >= 4);
     }
 
-    auto phys_r = mm::AllocateFrame();
-    if (!phys_r)
+    // Event records (device-written) + status buffers (device-read) share
+    // one zeroed page, mapped read/write in the device's DMA domain.
+    u64 phys = 0;
+    void* virt = nullptr;
+    if (!VirtioDmaAllocPage(&layout, &phys, &virt))
     {
         VirtioQueueTeardown(&dev.evtq);
         VirtioQueueTeardown(&dev.stsq);
@@ -786,11 +808,9 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
         KLOG_WARN("drivers/virtio/input", "event buffer alloc failed");
         return false;
     }
-    const mm::PhysAddr phys = phys_r.value();
     dev.evt_buf_phys = phys;
-    dev.evt_buf_virt = static_cast<u8*>(mm::PhysToVirt(phys));
-    for (u32 i = 0; i < mm::kPageSize; ++i)
-        dev.evt_buf_virt[i] = 0;
+    dev.evt_buf_virt = static_cast<u8*>(virt);
+    dev.evt_buf_dma = layout.dma_device;
 
     // Optional: pull the device name for a grep-able boot sentinel
     // (select=ID_NAME, subsel=0; size at off 2, string at off 8).
@@ -813,9 +833,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     {
         VirtioQueueTeardown(&dev.evtq);
         VirtioQueueTeardown(&dev.stsq);
-        mm::FreeFrame(dev.evt_buf_phys);
-        dev.evt_buf_phys = mm::kNullFrame;
-        dev.evt_buf_virt = nullptr;
+        FreeEvtBuf(dev);
         dev.stsq_up = false;
         KLOG_WARN("drivers/virtio/input", "worker lease prepare failed");
         return false;
@@ -886,9 +904,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
         }
         VirtioQueueTeardown(&dev.evtq);
         VirtioQueueTeardown(&dev.stsq);
-        mm::FreeFrame(dev.evt_buf_phys);
-        dev.evt_buf_phys = mm::kNullFrame;
-        dev.evt_buf_virt = nullptr;
+        FreeEvtBuf(dev);
         dev.layout = {};
         KLOG_WARN("drivers/virtio/input", "poll worker creation failed");
         return false;
@@ -955,12 +971,7 @@ void VirtioInputQuiesceSlot(u32 s)
     auto flags = sync::SpinLockAcquire(dev.vq_lock);
     VirtioQueueTeardown(&dev.evtq);
     VirtioQueueTeardown(&dev.stsq);
-    if (dev.evt_buf_phys != mm::kNullFrame)
-    {
-        mm::FreeFrame(dev.evt_buf_phys);
-        dev.evt_buf_phys = mm::kNullFrame;
-        dev.evt_buf_virt = nullptr;
-    }
+    FreeEvtBuf(dev);
     dev.led_mask = 0;
     dev.shift = dev.ctrl = dev.alt = dev.meta = false;
     dev.caps_lock = dev.num_lock = dev.scroll_lock = false;

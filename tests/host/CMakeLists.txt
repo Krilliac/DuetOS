@@ -6589,3 +6589,46 @@ if(NOT MSVC)
     target_compile_options(test_auth_gui_logout_gl PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 target_link_libraries(test_auth_gui_logout_gl PRIVATE Threads::Threads)
+
+# dp20-core: DP-20 per-device IOMMU DMA domains. kernel/mm/dma.cpp per-device
+# registry (attach/map/unmap/detach, unmap-before-free, quarantine, fault
+# attribution, lock-free DmaRangeIsMapped under a concurrent writer) against a
+# recording fake IOMMU; the block-layer per-device bounce lives in
+# test_block_dma_bounce_irq_pool. block.cpp now calls the mm per-device DMA
+# API, so the two older block.cpp targets get the never-isolated link stub.
+if(NOT MSVC)
+    add_host_test(dma_device_domains)
+    target_compile_definitions(test_dma_device_domains PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(test_dma_device_domains PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/mm/dma.cpp")
+    target_link_libraries(test_dma_device_domains PRIVATE Threads::Threads)
+endif()
+add_host_test(amdvi_dte_atomic)
+target_compile_definitions(test_amdvi_dte_atomic PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_amdvi_dte_atomic PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp")
+foreach(_dp20_iommu_test dmar_device_scope vtd_ioapic_remap iommu_domain_id_wrap)
+    add_host_test(${_dp20_iommu_test})
+    target_compile_definitions(test_${_dp20_iommu_test} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_${_dp20_iommu_test}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/iommu.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd_paging.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/amdvi.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/dmar.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/ivrs.cpp"
+    )
+endforeach()
+foreach(_dp20_block_target test_storage_acpi_usb_hardening test_install_grant_w2u)
+    if(TARGET ${_dp20_block_target})
+        target_sources(${_dp20_block_target} PRIVATE host_stub_dma_device.cpp)
+    endif()
+endforeach()
+# dp20-audio-other: DP-20 per-device DMA domains for HDA, audio_backend and the virtio rng/balloon/console/input drivers (test_dma_strict_audio_other).
+include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_audio_other.cmake")
+# dp20-network: DP-20 per-device DMA domains for e1000, Intel wired, RTL8125, PCnet and virtio-net/vsock (test_dma_strict_network).
+include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_network.cmake")
+# dp20-storage: DP-20 per-device DMA domains for NVMe, AHCI, virtio-blk and virtio-scsi (test_dma_strict_storage).
+include("${CMAKE_CURRENT_SOURCE_DIR}/dma_strict_storage.cmake")
+# dp20-fix: DP-20 review fixes. test_iommu_hw_wave23 now runs a threaded IrEnableGuard contention test (acceptance A8).
+target_link_libraries(test_iommu_hw_wave23 PRIVATE Threads::Threads)

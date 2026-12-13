@@ -47,6 +47,10 @@ struct Context
     pci::DeviceAddress address{};
     volatile u8* mmio = nullptr;
     bool mmio_access_ready = false;
+    // DP-20 DMA identity, attached by AllocateDmaStorage while BME is off;
+    // the four buffers below are mapped in its domain. Non-owning registry
+    // slot, released by ReleaseDmaStorage after the buffers are unmapped.
+    mm::DmaDevice* dma_device = nullptr;
     mm::DmaBuffer rx_ring_dma{};
     mm::DmaBuffer tx_ring_dma{};
     mm::DmaBuffer rx_buf_dma{};
@@ -123,22 +127,91 @@ bool LiveIdentityMatches(const pci::DeviceAddress& address, const NicInfo& nic)
                                      nic.subsystem_vendor_id, nic.subsystem_device_id, nic.subsystem_known);
 }
 
-void FreeDma(Context& c)
+// Unmap + free every DMA buffer, then destroy the domain (the device is
+// blocked fail-closed afterwards). A buffer whose unmap fails is leaked by
+// FreeDmaCoherent rather than returned to the allocator.
+void ReleaseDmaStorage(Context& c)
 {
     mm::FreeDmaCoherent(c.rx_buf_dma);
     mm::FreeDmaCoherent(c.tx_buf_dma);
     mm::FreeDmaCoherent(c.rx_ring_dma);
     mm::FreeDmaCoherent(c.tx_ring_dma);
-    c.mmio = nullptr;
+    if (c.dma_device != nullptr)
+    {
+        mm::DmaDeviceDetach(c.dma_device);
+        c.dma_device = nullptr;
+    }
     c.rx_ring_dma = {};
     c.tx_ring_dma = {};
     c.rx_buf_dma = {};
     c.tx_buf_dma = {};
-    c.mmio_access_ready = false;
     c.rx_ring = nullptr;
     c.tx_ring = nullptr;
     c.rx_buffers = nullptr;
     c.tx_buffers = nullptr;
+}
+
+// Claims the function's DMA identity (BME is off: RunPciPreflight returned
+// ReadyForMmio, and BME is set only after the datapath is staged) and
+// allocates the rings and packet buffers mapped in it, then points every RX
+// descriptor at its buffer. A failed attach refuses the bind. On any failure
+// the caller's rollback (AbortPreactivation -> FreeDma) unmaps what was mapped
+// and detaches.
+bool AllocateDmaStorage(Context& c)
+{
+    auto dma_device = mm::DmaDeviceAttach(0, c.address.bus, c.address.device, c.address.function, "rtl8125");
+    if (!dma_device)
+    {
+        KLOG_WARN_V("drivers/net/rtl8125", "DMA domain attach failed; controller not bound",
+                    static_cast<u64>(dma_device.error()));
+        return false;
+    }
+    c.dma_device = dma_device.value();
+
+    auto rx_ring = mm::AllocDmaCoherent(*c.dma_device, kRingSlots * sizeof(Descriptor), mm::Zone::Dma32);
+    if (!rx_ring)
+        return false;
+    c.rx_ring_dma = rx_ring.value();
+    auto tx_ring = mm::AllocDmaCoherent(*c.dma_device, kRingSlots * sizeof(Descriptor), mm::Zone::Dma32);
+    if (!tx_ring)
+        return false;
+    c.tx_ring_dma = tx_ring.value();
+    auto rx_buf = mm::AllocDmaCoherent(*c.dma_device, u64(kRingSlots) * kBufferStrideBytes, mm::Zone::Dma32);
+    if (!rx_buf)
+        return false;
+    c.rx_buf_dma = rx_buf.value();
+    auto tx_buf = mm::AllocDmaCoherent(*c.dma_device, u64(kRingSlots) * kBufferStrideBytes, mm::Zone::Dma32);
+    if (!tx_buf)
+        return false;
+    c.tx_buf_dma = tx_buf.value();
+    c.rx_ring = static_cast<Descriptor*>(c.rx_ring_dma.virt);
+    c.tx_ring = static_cast<Descriptor*>(c.tx_ring_dma.virt);
+    c.rx_buffers = static_cast<u8*>(c.rx_buf_dma.virt);
+    c.tx_buffers = static_cast<u8*>(c.tx_buf_dma.virt);
+    if (!RingBaseValid(c.rx_ring_dma.phys, kRingSlots * sizeof(Descriptor)) ||
+        !RingBaseValid(c.tx_ring_dma.phys, kRingSlots * sizeof(Descriptor)) ||
+        !DescriptorAddressValid(c.rx_buf_dma.phys, u64(kRingSlots) * kBufferStrideBytes) ||
+        !DescriptorAddressValid(c.tx_buf_dma.phys, u64(kRingSlots) * kBufferStrideBytes))
+        return false;
+    for (u32 i = 0; i < kRingSlots; ++i)
+    {
+        c.rx_ring[i].address = c.rx_buf_dma.phys + u64(i) * kBufferStrideBytes;
+        c.rx_ring[i].options2 = 0; // Checksum offload & VLAN tagging disabled.
+        if (!DescriptorAddressValid(c.rx_ring[i].address, kBufferBytes))
+            return false;
+        c.rx_ring[i].options1 = EncodeRx(c.rx_ring[i].address, kBufferBytes, i == kRingSlots - 1);
+        c.tx_ring[i] = {};
+    }
+    mm::DmaSyncForDevice(c.rx_ring_dma, 0, c.rx_ring_dma.bytes);
+    mm::DmaSyncForDevice(c.tx_ring_dma, 0, c.tx_ring_dma.bytes);
+    return true;
+}
+
+void FreeDma(Context& c)
+{
+    ReleaseDmaStorage(c);
+    c.mmio = nullptr;
+    c.mmio_access_ready = false;
     c.bound = false;
     c.dma_armed = false;
     c.pci_command_saved = false;
@@ -433,53 +506,11 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     g_context.pci_command_original = original_command;
     g_context.pci_command_saved = true;
 
-    auto rx_ring = mm::AllocDmaCoherent(kRingSlots * sizeof(Descriptor), mm::Zone::Dma32);
-    auto tx_ring = mm::AllocDmaCoherent(kRingSlots * sizeof(Descriptor), mm::Zone::Dma32);
-    auto rx_buf = mm::AllocDmaCoherent(u64(kRingSlots) * kBufferStrideBytes, mm::Zone::Dma32);
-    auto tx_buf = mm::AllocDmaCoherent(u64(kRingSlots) * kBufferStrideBytes, mm::Zone::Dma32);
-    if (!rx_ring || !tx_ring || !rx_buf || !tx_buf)
-    {
-        if (rx_ring)
-            mm::FreeDmaCoherent(rx_ring.value());
-        if (tx_ring)
-            mm::FreeDmaCoherent(tx_ring.value());
-        if (rx_buf)
-            mm::FreeDmaCoherent(rx_buf.value());
-        if (tx_buf)
-            mm::FreeDmaCoherent(tx_buf.value());
-        (void)AbortPreactivation(g_context);
-        return false;
-    }
-    g_context.rx_ring_dma = rx_ring.value();
-    g_context.tx_ring_dma = tx_ring.value();
-    g_context.rx_buf_dma = rx_buf.value();
-    g_context.tx_buf_dma = tx_buf.value();
-    g_context.rx_ring = static_cast<Descriptor*>(g_context.rx_ring_dma.virt);
-    g_context.tx_ring = static_cast<Descriptor*>(g_context.tx_ring_dma.virt);
-    g_context.rx_buffers = static_cast<u8*>(g_context.rx_buf_dma.virt);
-    g_context.tx_buffers = static_cast<u8*>(g_context.tx_buf_dma.virt);
-    if (!RingBaseValid(g_context.rx_ring_dma.phys, kRingSlots * sizeof(Descriptor)) ||
-        !RingBaseValid(g_context.tx_ring_dma.phys, kRingSlots * sizeof(Descriptor)) ||
-        !DescriptorAddressValid(g_context.rx_buf_dma.phys, u64(kRingSlots) * kBufferStrideBytes) ||
-        !DescriptorAddressValid(g_context.tx_buf_dma.phys, u64(kRingSlots) * kBufferStrideBytes))
+    if (!AllocateDmaStorage(g_context))
     {
         (void)AbortPreactivation(g_context);
         return false;
     }
-    for (u32 i = 0; i < kRingSlots; ++i)
-    {
-        g_context.rx_ring[i].address = g_context.rx_buf_dma.phys + u64(i) * kBufferStrideBytes;
-        g_context.rx_ring[i].options2 = 0; // Checksum offload & VLAN tagging disabled.
-        if (!DescriptorAddressValid(g_context.rx_ring[i].address, kBufferBytes))
-        {
-            (void)AbortPreactivation(g_context);
-            return false;
-        }
-        g_context.rx_ring[i].options1 = EncodeRx(g_context.rx_ring[i].address, kBufferBytes, i == kRingSlots - 1);
-        g_context.tx_ring[i] = {};
-    }
-    mm::DmaSyncForDevice(g_context.rx_ring_dma, 0, g_context.rx_ring_dma.bytes);
-    mm::DmaSyncForDevice(g_context.tx_ring_dma, 0, g_context.tx_ring_dma.bytes);
 
     // Mask IMR0_8125 and clear stale ISR0_8125 before chip reset.
     Write32(g_context, kRegImr0_8125, 0u);

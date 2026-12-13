@@ -1761,6 +1761,16 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
             SerialWrite("[boot] IOMMU enable returned error — translation remains off\n");
         }
     }
+    // DP-20: fault lines name the driver that attached the faulting device,
+    // and only a Strict boot with translation on hands drivers isolated
+    // per-device domains (every other configuration keeps mm/dma pure
+    // bookkeeping, identical to the pre-IOMMU allocator).
+    duetos::drivers::iommu::IommuSetFaultTagResolver(&duetos::mm::DmaDeviceNoteFault);
+    if (const auto* dma_ops = duetos::drivers::iommu::IommuDmaOps(); dma_ops != nullptr)
+    {
+        duetos::mm::DmaSetIommuOps(dma_ops);
+        SerialWrite("[boot] DMA layer: per-device IOMMU domains active (strict)\n");
+    }
 
     SerialWrite("[boot] Disabling 8259 PIC.\n");
     PicDisable();

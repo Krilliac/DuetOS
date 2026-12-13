@@ -16612,3 +16612,32 @@ Rejected:
 - Re-opening the gate in the stored mode: after an autologin boot it raised the TTY gate on the desktop, and the windows behind it kept taking mouse clicks.
 - Forcing GUI mode for switch-user: on a `boot=tty` machine it would paint the GUI panel over the TTY console.
 - Applying the desktop rule to Ctrl+Alt+K as well: it would remove the only keyboard path that reclaims an unlocked desktop from a remote session.
+
+### DP-20 per-device DMA domains: identity IOVA and a unity-only default domain in IOMMU Strict (2026-12-13, lane dp20-core)
+In Strict mode with translation active, the IOVA equals the physical address. `DmaBuffer::phys` stays the device-visible address and there is no IOVA allocator. Isolation comes from which pages are mapped into each per-device domain (`mm::DmaDeviceAttach`, `AllocDmaCoherent(dev, ...)`, `DmaMapRange` / `DmaUnmapRange`, reaching the IOMMU through the `DmaSetIommuOps` table installed in `boot_bringup.cpp`). The shared default domain (DID 1) maps only RMRR/IVMD/critical unity regions. Unconverted PCI classes (USB 0C/03, display 03/xx, Wi-Fi 02/80) get the legacy 512 GiB identity domain (DID 2) from one predicate in `iommu.h` (`IommuLegacyIdentityCandidate`), each with a WARN line. Map and unmap happen only when buffers are allocated or freed, never per I/O. A buffer whose unmap or flush fails is leaked, never freed. An RMRR reaches only the devices its DMAR device scope lists; an RMRR with no scope or an unresolvable scope stays segment-wide.
+- Storage (dp20-storage): virtio-blk quiesce parks the function but keeps its DMA identity (`ParkKeepingDmaDomain`), because `VirtioPciParkUnclaimed`'s detach would unmap the rings, header page and bounce buffer `VirtioBlkTryReinit` reuses; only `VirtioBlkDetach` releases it. AHCI maps `g_panic_bounce` read-only in every HBA domain, so the panic path never calls into the IOMMU.
+- Network (dp20-network): NIC drivers attach inside their DMA-staging function (attach, allocate and descriptor fill as one unit, bus mastering still off), so attach failure, partial allocation and rollback share one tested path. The virtio-net transport fingerprint covers only the capability types the driver maps (common/notify/ISR/device).
+
+Rejected:
+- A separate IOVA allocator, which `dma.h` anticipated before DP-20. It risks collisions with pinned unity ranges, changes every driver's address handling, and isolates no better.
+- Mapping per I/O, which puts an IOTLB flush on the I/O path and requires IRQ-safe page-table allocation.
+- Keeping the 512 GiB identity in the default domain, which leaves driverless or hot-plugged devices able to reach all memory.
+- Giving every isolated domain every RMRR in the segment, which weakens isolation.
+
+### DP-20 per-device DMA domains: failure rules (2026-12-13, lanes dp20-fix and dp20-fix2)
+Amends the dp20-core DP-20 entry above.
+- A failed IOTLB flush is the caller's error on map, unmap and assign, on both vendors. Nothing that reached a domain is freed until a flush has completed.
+- If a map fails after its page-table write may have landed, the code unmaps and flushes. If that also fails, the range stays registered as Stuck and its frames are leaked; they are never freed.
+- `DmaUnmapRange` answers `Busy`, never `NotFound`, for a range another thread is mapping or unmapping. `DmaDeviceAttach` answers `Busy` while a detach of the same BDF is in flight. `DmaRangeIsMapped` is bounded and fails closed.
+- Under Strict, a virtio device that does not offer `VIRTIO_F_ACCESS_PLATFORM` is refused, not bound with a warning.
+- AMD-Vi turns on CmdBufEn, EventLogEn and IommuEn in one control write.
+- The DMA fault probe has a BLOCKED verdict (isolated, frame unchanged, no fault event). `iommu-smoke.sh` accepts it only for AMD on QEMU < 10.2.0, because those versions return from `amdvi_page_walk` on an all-zero PTE without `amdvi_page_fault` (hw/i386/amd_iommu.c; v10.2.0's `fetch_pte` walk logs the event). NOFAULT (the passthrough control) requires that the frame was written.
+- A Strict boot whose default domain is not confirmed unity-only refuses strict isolation (`IommuStrictIsolationActive()` false, no per-device domains) instead of running as Strict.
+- `DmaUnmapRange` / `DmaDeviceDetach` on an isolated device with no ops table fail closed (Stuck / quarantine).
+
+Rejected:
+- Treating a map error as "nothing reached the domain": the PTEs can already be live.
+- Binding a non-ACCESS_PLATFORM virtio device under Strict: its DMA bypasses the IOMMU, so the domain enforces nothing.
+- Enabling the AMD command buffer before IommuEn: QEMU's amd-iommu does not process commands then, so the first invalidation times out and translation stays off.
+- Loosening the AMD smoke to ignore the probe: the unchanged check still has to pass.
+- Skipping the AMD smoke entirely.

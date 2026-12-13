@@ -33,6 +33,10 @@ struct RngState
     sync::SpinLock vq_lock;
     mm::PhysAddr buf_phys;
     void* buf_virt;
+    // DMA identity the entropy page is mapped in (captured at allocation:
+    // VirtioPciParkUnclaimed clears layout.dma_device before the page is
+    // freed). Non-owning.
+    mm::DmaDevice* buf_dma;
     bool req_in_flight;
     u8 irq_vector;
     volatile u8 req_done;
@@ -90,14 +94,17 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
 
     if (g_rng.buf_phys == 0)
     {
-        auto buf_phys_r = mm::AllocateFrame();
-        if (!buf_phys_r)
+        // Device-writable page: registered in the device's DMA domain.
+        u64 phys = 0;
+        void* virt = nullptr;
+        if (!VirtioDmaAllocPage(L, &phys, &virt))
         {
             KLOG_WARN("drivers/virtio/rng", "entropy buffer alloc failed");
             return false;
         }
-        g_rng.buf_phys = buf_phys_r.value();
-        g_rng.buf_virt = mm::PhysToVirt(g_rng.buf_phys);
+        g_rng.buf_phys = phys;
+        g_rng.buf_virt = virt;
+        g_rng.buf_dma = L->dma_device;
     }
 
     u8* buf = static_cast<u8*>(g_rng.buf_virt);
@@ -202,20 +209,35 @@ void VirtioRngQuiesce()
         duetos::arch::IrqFreeVector(g_rng.irq_vector);
         g_rng.irq_vector = 0;
     }
+    // Unpublish under the lock, release the pages after it: freeing a page
+    // mapped in a per-device domain unmaps it and waits for the IOTLB flush,
+    // which must not run with interrupts off under a spinlock.
+    VirtioQueue dead_q = {};
+    u64 dead_buf_phys = 0;
+    mm::DmaDevice* dead_buf_dma = nullptr;
     auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
-    VirtioQueueTeardown(&g_rng.q);
-    if (g_rng.buf_phys != 0)
-    {
-        mm::FreeFrame(g_rng.buf_phys);
-        g_rng.buf_phys = 0;
-        g_rng.buf_virt = nullptr;
-    }
+    dead_q = g_rng.q;
+    g_rng.q = {};
+    dead_buf_phys = g_rng.buf_phys;
+    dead_buf_dma = g_rng.buf_dma;
+    g_rng.buf_phys = 0;
+    g_rng.buf_virt = nullptr;
+    g_rng.buf_dma = nullptr;
     g_rng.req_in_flight = false;
     g_rng.layout = {};
     g_rng.req_done = 0;
     g_rng.completed_len = 0;
     g_rng.entropy_pulled = false;
     sync::SpinLockRelease(g_rng.vq_lock, flags);
+
+    VirtioQueueTeardown(&dead_q);
+    if (dead_buf_phys != 0)
+    {
+        // Unmapped from the domain first (leaked if the unmap fails).
+        VirtioPciLayout owner = {};
+        owner.dma_device = dead_buf_dma;
+        VirtioDmaFreePage(&owner, dead_buf_phys);
+    }
 }
 
 bool VirtioRngDetach(pci::DeviceAddress addr)

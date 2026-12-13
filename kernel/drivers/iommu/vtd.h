@@ -495,7 +495,16 @@ struct VtdFaultRecord
     u8 reason;  // Fault Reason code
     u16 sid;    // Source ID (bus/dev/func) of the faulting device
     u64 addr;   // Faulting address (page-aligned)
+    bool write; // FRCD T bit (bit 126) clear: the faulting request was a write
 };
+
+/// Receiver for every decoded valid fault record. Must be IRQ-safe
+/// (no allocation, no sleeping lock): it runs inside VtdHandleFaultIrq.
+using VtdFaultSink = void (*)(u16 sid, u64 addr, u8 reason, bool write);
+
+/// Register (or clear with nullptr) the fault sink. drivers/iommu/iommu.cpp
+/// installs its fault ring here; vtd.cpp keeps no link dependency on it.
+void VtdSetFaultSink(VtdFaultSink sink);
 
 /// Diagnostic snapshot of VT-d fault interrupt delivery and record draining.
 struct VtdFaultStats

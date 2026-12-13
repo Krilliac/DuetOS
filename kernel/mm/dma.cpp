@@ -15,6 +15,12 @@
 #include "mm/page.h"
 #include "mm/zone.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include <mutex>
+#else
+#include "sync/spinlock.h"
+#endif
+
 #if defined(__aarch64__)
 #include "arch/aarch64/cache.h"
 #endif
@@ -24,6 +30,120 @@ namespace duetos::mm
 
 namespace
 {
+
+// ---- Per-device registry (DP-20) -----------------------------------------
+//
+// Slot lifecycle under g_dma_registry_lock: free -> in_use (attach) ->
+// free (detach OK) | quarantined (detach failed; never reused).
+// Range-entry lifecycle: free -> pending (map in flight, invisible) ->
+// live (visible to DmaRangeIsMapped) -> unmapping (invisible) -> free |
+// stuck (unmap failed; invisible to readers but kept so a later free of the
+// same range is refused). Every visible change happens inside the device's
+// sequence-count window so lock-free readers retry instead of tearing.
+
+enum : u8
+{
+    kRangeFree = 0,
+    kRangePending = 1,
+    kRangeLive = 2,
+    kRangeUnmapping = 3,
+    kRangeStuck = 4,
+};
+
+constinit DmaDevice g_dma_devices[kDmaMaxDevices]{};
+constinit const DmaIommuOps* g_dma_iommu_ops = nullptr;
+
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_dma_registry_lock;
+#define DMA_REGISTRY_GUARD() std::lock_guard<std::mutex> dma_guard_(g_dma_registry_lock)
+#else
+constinit sync::SpinLock g_dma_registry_lock{};
+#define DMA_REGISTRY_GUARD() sync::SpinLockGuard dma_guard_(g_dma_registry_lock)
+#endif
+
+const DmaIommuOps* LoadOps()
+{
+    return __atomic_load_n(&g_dma_iommu_ops, __ATOMIC_ACQUIRE);
+}
+
+u16 EncodeBdf(u8 bus, u8 dev, u8 func)
+{
+    return static_cast<u16>((static_cast<u16>(bus) << 8u) | (static_cast<u16>(dev & 0x1Fu) << 3u) |
+                            static_cast<u16>(func & 0x7u));
+}
+
+// Round [phys, phys+bytes) out to whole pages. False on zero length or overflow.
+bool PageSpan(PhysAddr phys, u64 bytes, u64* start, u64* end)
+{
+    if (bytes == 0 || phys > (~0ULL - bytes))
+        return false;
+    const u64 raw_end = phys + bytes;
+    if (raw_end > (~0ULL - (kPageSize - 1)))
+        return false;
+    *start = phys & ~(kPageSize - 1);
+    *end = (raw_end + kPageSize - 1) & ~(kPageSize - 1);
+    return true;
+}
+
+// Writer half of the per-device sequence count. Caller holds the registry lock.
+void SeqWriteBegin(DmaDevice& d)
+{
+    __atomic_store_n(&d.seq, d.seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void SeqWriteEnd(DmaDevice& d)
+{
+    __atomic_store_n(&d.seq, d.seq + 1u, __ATOMIC_RELEASE);
+}
+
+void SetEntry(DmaRangeEntry& e, u64 start, u64 end, u8 state)
+{
+    __atomic_store_n(&e.start, start, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.end, end, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.state, state, __ATOMIC_RELAXED);
+}
+
+// Readers: is `cur` inside a live entry? Returns that entry's end or 0.
+u64 LiveEntryCovering(const DmaDevice& d, u64 cur)
+{
+    for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+    {
+        const DmaRangeEntry& e = d.ranges[i];
+        if (__atomic_load_n(&e.state, __ATOMIC_RELAXED) != kRangeLive)
+            continue;
+        const u64 s = __atomic_load_n(&e.start, __ATOMIC_RELAXED);
+        const u64 en = __atomic_load_n(&e.end, __ATOMIC_RELAXED);
+        if (cur >= s && cur < en)
+            return en;
+    }
+    return 0;
+}
+
+// DmaRangeIsMapped retry bound. ~4M pause-spins is tens of milliseconds:
+// far longer than any registry-lock hold (and than a host-test writer's
+// preemption), short enough not to stall a panic dump noticeably.
+constexpr u32 kSeqReadMaxAttempts = 1u << 22;
+
+void CpuRelax()
+{
+#if defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+// Integer compare: relational comparison of a pointer that may not point into
+// g_dma_devices is unspecified in C++, the uptr compare is well defined.
+bool SlotOwnedBy(const DmaDevice& d)
+{
+    const uptr p = reinterpret_cast<uptr>(&d);
+    const uptr base = reinterpret_cast<uptr>(&g_dma_devices[0]);
+    return p >= base && p < base + sizeof(g_dma_devices) && ((p - base) % sizeof(DmaDevice)) == 0;
+}
 
 // Per-zone physical-address ceiling. Mirrors the table in
 // `mm::AllocateZoneFrame` so DMA-coherent allocations honour the
@@ -104,17 +224,435 @@ void ZeroBuffer(void* virt, u64 bytes)
     ZeroBuffer(virt, rounded);
 
     KLOG_TRACE_V("mm/dma", "AllocDmaCoherent: granted phys", phys);
-    return DmaBuffer{phys, virt, rounded, zone};
+    return DmaBuffer{phys, virt, rounded, zone, nullptr};
 }
 
 void FreeDmaCoherent(const DmaBuffer& buf)
 {
     if (buf.phys == kNullFrame || buf.bytes == 0)
         return;
+    if (buf.owner != nullptr)
+    {
+        // Unmap (and wait for the IOTLB flush) before the frames can be
+        // handed to anyone else. NotFound means no domain of this device maps
+        // the range any more (detached cleanly, never mapped, or a failed map
+        // whose rollback succeeded): safe. Busy (another thread is mid-unmap)
+        // and every IOMMU error mean the device may still reach it: leak.
+        auto r = DmaUnmapRange(*buf.owner, buf.phys, buf.bytes);
+        if (!r.has_value() && r.error() != ::duetos::core::ErrorCode::NotFound)
+        {
+            KLOG_WARN_V("mm/dma",
+                        "FreeDmaCoherent: unmap failed; frames leaked so the device cannot reach reused memory",
+                        buf.phys);
+            return;
+        }
+    }
     const u64 pages = PagesForBytes(buf.bytes);
     FreeContiguousFrames(buf.phys, pages);
     KLOG_TRACE_V("mm/dma", "FreeDmaCoherent: returned phys", buf.phys);
 }
+
+void DmaSetIommuOps(const DmaIommuOps* ops)
+{
+    __atomic_store_n(&g_dma_iommu_ops, ops, __ATOMIC_RELEASE);
+}
+
+::duetos::core::Result<DmaDevice*> DmaDeviceAttach(u16 segment, u8 bus, u8 dev, u8 func, const char* tag,
+                                                   bool* created_out)
+{
+    if (created_out != nullptr)
+        *created_out = false;
+    if (dev >= 32u || func >= 8u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    const u16 bdf = EncodeBdf(bus, dev, func);
+    const DmaIommuOps* ops = LoadOps();
+
+    DmaDevice* slot = nullptr;
+    {
+        DMA_REGISTRY_GUARD();
+        DmaDevice* free_slot = nullptr;
+        for (u32 i = 0; i < kDmaMaxDevices; ++i)
+        {
+            DmaDevice& d = g_dma_devices[i];
+            if (d.in_use && d.segment == segment && d.bdf == bdf)
+            {
+                if (d.quarantined)
+                    return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+                // A detach in flight releases this slot when it finishes; handing
+                // it out now would let the caller's maps land in whatever device
+                // claims the slot next.
+                if (d.attaching || d.detaching)
+                    return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+                return &d; // idempotent: driver restart re-attaches the same slot
+            }
+            if (!d.in_use && free_slot == nullptr)
+                free_slot = &d;
+        }
+        if (free_slot == nullptr)
+        {
+            KLOG_WARN_V("mm/dma", "DmaDeviceAttach: registry full; driver must not bind", bdf);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        }
+        // Claim the slot now (not yet isolated) so a concurrent attach of the
+        // same BDF returns it instead of taking a second slot.
+        // Identity fields are read lock-free by DmaDeviceNoteFault: store them
+        // atomically and publish in_use last.
+        __atomic_store_n(&free_slot->isolated, false, __ATOMIC_RELAXED);
+        free_slot->quarantined = false;
+        free_slot->detaching = false;
+        free_slot->attaching = (ops != nullptr);
+        __atomic_store_n(&free_slot->segment, segment, __ATOMIC_RELAXED);
+        __atomic_store_n(&free_slot->bdf, bdf, __ATOMIC_RELAXED);
+        __atomic_store_n(&free_slot->tag, tag, __ATOMIC_RELAXED);
+        free_slot->domain_id = 0;
+        __atomic_store_n(&free_slot->fault_count, 0ULL, __ATOMIC_RELAXED);
+        for (u32 r = 0; r < kDmaDeviceMaxRanges; ++r)
+            SetEntry(free_slot->ranges[r], 0, 0, kRangeFree);
+        __atomic_store_n(&free_slot->in_use, true, __ATOMIC_RELEASE);
+        slot = free_slot;
+    }
+
+    if (ops == nullptr)
+    {
+        if (created_out != nullptr)
+            *created_out = true;
+        return slot; // no isolating IOMMU: bookkeeping only
+    }
+
+    auto dom = ops->attach(segment, bus, dev, func, tag);
+    if (!dom.has_value())
+    {
+        DMA_REGISTRY_GUARD();
+        slot->attaching = false;
+        __atomic_store_n(&slot->in_use, false, __ATOMIC_RELEASE);
+        return ::duetos::core::Err{dom.error()};
+    }
+    {
+        DMA_REGISTRY_GUARD();
+        slot->attaching = false;
+        slot->domain_id = dom.value();
+        // Publish isolation last: from here on DmaRangeIsMapped consults the
+        // range table instead of answering "reachable".
+        __atomic_store_n(&slot->isolated, true, __ATOMIC_RELEASE);
+    }
+    if (created_out != nullptr)
+        *created_out = true;
+    return slot;
+}
+
+void DmaDeviceDetach(DmaDevice* dev)
+{
+    if (dev == nullptr || !SlotOwnedBy(*dev))
+        return;
+    const DmaIommuOps* ops = LoadOps();
+
+    // Snapshot and hide every live range; mark them unmapping.
+    u64 starts[kDmaDeviceMaxRanges];
+    u64 ends[kDmaDeviceMaxRanges];
+    u32 idx[kDmaDeviceMaxRanges];
+    u32 n = 0;
+    bool isolated = false;
+    u16 domain = 0;
+    {
+        DMA_REGISTRY_GUARD();
+        if (!dev->in_use || dev->quarantined || dev->attaching || dev->detaching)
+            return;
+        // Held until the slot is released or quarantined below: attach of this
+        // BDF answers Busy and new maps are refused meanwhile.
+        dev->detaching = true;
+        isolated = dev->isolated;
+        domain = dev->domain_id;
+        SeqWriteBegin(*dev);
+        for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+        {
+            DmaRangeEntry& e = dev->ranges[i];
+            if (e.state != kRangeLive)
+                continue;
+            starts[n] = e.start;
+            ends[n] = e.end;
+            idx[n] = i;
+            ++n;
+            __atomic_store_n(&e.state, kRangeUnmapping, __ATOMIC_RELAXED);
+        }
+        SeqWriteEnd(*dev);
+    }
+
+    // Isolated with no ops table: nothing can tear the domain down, so treat
+    // it as a failed teardown (quarantine) rather than free into it.
+    bool failed = isolated && ops == nullptr;
+    if (isolated && ops != nullptr)
+    {
+        for (u32 k = 0; k < n; ++k)
+        {
+            auto r = ops->unmap(domain, starts[k], ends[k] - starts[k]);
+            DMA_REGISTRY_GUARD();
+            if (r.has_value())
+            {
+                SetEntry(dev->ranges[idx[k]], 0, 0, kRangeFree);
+            }
+            else
+            {
+                __atomic_store_n(&dev->ranges[idx[k]].state, kRangeStuck, __ATOMIC_RELAXED);
+                failed = true;
+            }
+        }
+        if (!failed)
+        {
+            auto r = ops->detach(domain);
+            failed = !r.has_value();
+        }
+    }
+
+    DMA_REGISTRY_GUARD();
+    if (failed)
+    {
+        // The device may still reach memory through its domain: keep the
+        // slot (and its stuck ranges) forever so nothing is freed into it.
+        dev->quarantined = true;
+        dev->detaching = false;
+        KLOG_WARN_V("mm/dma", "DmaDeviceDetach: IOMMU teardown failed; device quarantined", dev->bdf);
+        return;
+    }
+    for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+        SetEntry(dev->ranges[i], 0, 0, kRangeFree);
+    __atomic_store_n(&dev->isolated, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev->in_use, false, __ATOMIC_RELEASE);
+    dev->domain_id = 0;
+    dev->detaching = false;
+}
+
+::duetos::core::Result<void> DmaMapRange(DmaDevice& dev, PhysAddr phys, u64 bytes, bool write)
+{
+    u64 start = 0;
+    u64 end = 0;
+    if (!SlotOwnedBy(dev) || !PageSpan(phys, bytes, &start, &end))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u32 slot_idx = kDmaDeviceMaxRanges;
+    bool isolated = false;
+    u16 domain = 0;
+    {
+        DMA_REGISTRY_GUARD();
+        if (!dev.in_use || dev.quarantined || dev.attaching || dev.detaching)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+        for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+        {
+            if (dev.ranges[i].state == kRangeFree)
+            {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == kDmaDeviceMaxRanges)
+        {
+            KLOG_WARN_V("mm/dma", "DmaMapRange: per-device range table full; map refused", dev.bdf);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        }
+        // Reserve invisibly: readers ignore pending entries.
+        SetEntry(dev.ranges[slot_idx], start, end, kRangePending);
+        isolated = dev.isolated;
+        domain = dev.domain_id;
+    }
+
+    const DmaIommuOps* ops = LoadOps();
+    if (isolated && ops != nullptr)
+    {
+        auto r = ops->map(domain, start, end - start, write);
+        if (!r.has_value())
+        {
+            // The error may come after the leaf entries were written (a failed
+            // IOTLB flush, a partial multi-page map), so the device may already
+            // reach part of the range. Roll it back; only a successful unmap
+            // frees the entry. A failed rollback leaves it stuck, so the
+            // caller's DmaUnmapRange / FreeDmaCoherent retries the unmap and
+            // leaks the memory instead of freeing it into the device's reach.
+            auto rollback = ops->unmap(domain, start, end - start);
+            DMA_REGISTRY_GUARD();
+            if (rollback.has_value())
+            {
+                SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+            }
+            else
+            {
+                __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+                KLOG_WARN_V("mm/dma", "DmaMapRange: map failed and rollback unmap failed; range kept stuck", start);
+            }
+            return ::duetos::core::Err{r.error()};
+        }
+    }
+
+    DMA_REGISTRY_GUARD();
+    SeqWriteBegin(dev);
+    __atomic_store_n(&dev.ranges[slot_idx].state, kRangeLive, __ATOMIC_RELAXED);
+    SeqWriteEnd(dev);
+    return {};
+}
+
+::duetos::core::Result<void> DmaUnmapRange(DmaDevice& dev, PhysAddr phys, u64 bytes)
+{
+    u64 start = 0;
+    u64 end = 0;
+    if (!SlotOwnedBy(dev) || !PageSpan(phys, bytes, &start, &end))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    u32 slot_idx = kDmaDeviceMaxRanges;
+    bool isolated = false;
+    u16 domain = 0;
+    {
+        DMA_REGISTRY_GUARD();
+        if (!dev.in_use)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+        bool in_flight = false;
+        for (u32 i = 0; i < kDmaDeviceMaxRanges; ++i)
+        {
+            const DmaRangeEntry& e = dev.ranges[i];
+            if (e.start != start || e.end != end)
+                continue;
+            if (e.state == kRangeLive || e.state == kRangeStuck)
+            {
+                slot_idx = i;
+                break;
+            }
+            if (e.state == kRangePending || e.state == kRangeUnmapping)
+                in_flight = true;
+        }
+        if (slot_idx == kDmaDeviceMaxRanges)
+        {
+            // A map or unmap of this exact range is running on another thread
+            // (DmaDeviceDetach marks every live range unmapping before it
+            // starts): the hardware state is unsettled, so never report the
+            // NotFound that callers read as "safe to free".
+            return ::duetos::core::Err{in_flight ? ::duetos::core::ErrorCode::Busy
+                                                 : ::duetos::core::ErrorCode::NotFound};
+        }
+        // Hide from readers before the hardware unmap starts.
+        SeqWriteBegin(dev);
+        __atomic_store_n(&dev.ranges[slot_idx].state, kRangeUnmapping, __ATOMIC_RELAXED);
+        SeqWriteEnd(dev);
+        isolated = dev.isolated;
+        domain = dev.domain_id;
+    }
+
+    const DmaIommuOps* ops = LoadOps();
+    if (isolated)
+    {
+        // An isolated device whose ops table is gone may still have this range
+        // in its page tables: without a hardware unmap the frames must not be
+        // handed back, so the range stays stuck exactly as on a failed unmap.
+        auto r = ops != nullptr
+                     ? ops->unmap(domain, start, end - start)
+                     : ::duetos::core::Result<void>{::duetos::core::Err{::duetos::core::ErrorCode::BadState}};
+        if (!r.has_value())
+        {
+            DMA_REGISTRY_GUARD();
+            __atomic_store_n(&dev.ranges[slot_idx].state, kRangeStuck, __ATOMIC_RELAXED);
+            return ::duetos::core::Err{r.error()};
+        }
+    }
+
+    DMA_REGISTRY_GUARD();
+    SetEntry(dev.ranges[slot_idx], 0, 0, kRangeFree);
+    return {};
+}
+
+::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice& dev, u64 bytes, Zone zone)
+{
+    if (!SlotOwnedBy(dev))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    auto r = AllocDmaCoherent(bytes, zone);
+    if (!r.has_value())
+        return r;
+    DmaBuffer buf = r.value();
+    buf.owner = &dev;
+    auto m = DmaMapRange(dev, buf.phys, buf.bytes, /*write=*/true);
+    if (!m.has_value())
+    {
+        // Free through the owner: the registry answers NotFound (frames
+        // returned) when DmaMapRange's rollback proved nothing is reachable,
+        // and keeps the range stuck (frames leaked) when it could not.
+        FreeDmaCoherent(buf);
+        return ::duetos::core::Err{m.error()};
+    }
+    return buf;
+}
+
+bool DmaRangeIsMapped(const DmaDevice& dev, PhysAddr phys, u64 bytes)
+{
+    if (!SlotOwnedBy(dev) || bytes == 0 || phys > (~0ULL - bytes))
+        return false;
+    if (!__atomic_load_n(&dev.isolated, __ATOMIC_ACQUIRE))
+        return true;
+    const u64 end = phys + bytes;
+    // Bounded: a writer holds the registry lock only briefly, but in panic
+    // context the CPU inside the window may be frozen forever. Failing closed
+    // ("not mapped") makes the caller bounce or refuse instead of hanging.
+    for (u32 attempt = 0; attempt < kSeqReadMaxAttempts; ++attempt)
+    {
+        const u32 seq0 = __atomic_load_n(&dev.seq, __ATOMIC_ACQUIRE);
+        if ((seq0 & 1u) != 0u)
+        {
+            CpuRelax();
+            continue;
+        }
+        bool covered = true;
+        u64 cur = phys;
+        // Each step lands on a distinct entry's end, so at most
+        // kDmaDeviceMaxRanges steps can make progress.
+        for (u32 step = 0; step <= kDmaDeviceMaxRanges && cur < end; ++step)
+        {
+            const u64 next = LiveEntryCovering(dev, cur);
+            if (next == 0)
+            {
+                covered = false;
+                break;
+            }
+            cur = next;
+        }
+        if (cur < end)
+            covered = false;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&dev.seq, __ATOMIC_RELAXED) == seq0)
+            return covered;
+    }
+    return false;
+}
+
+bool DmaDeviceIsolated(const DmaDevice& dev)
+{
+    return SlotOwnedBy(dev) && __atomic_load_n(&dev.isolated, __ATOMIC_ACQUIRE);
+}
+
+const char* DmaDeviceNoteFault(u16 segment, u16 bdf, u64* count_out)
+{
+    if (count_out != nullptr)
+        *count_out = 0;
+    // Lock-free scan: slot identity fields only change under the registry
+    // lock while the slot is not yet (or no longer) published as in_use.
+    for (u32 i = 0; i < kDmaMaxDevices; ++i)
+    {
+        DmaDevice& d = g_dma_devices[i];
+        if (!__atomic_load_n(&d.in_use, __ATOMIC_ACQUIRE))
+            continue;
+        if (__atomic_load_n(&d.segment, __ATOMIC_RELAXED) != segment ||
+            __atomic_load_n(&d.bdf, __ATOMIC_RELAXED) != bdf)
+            continue;
+        const u64 n = __atomic_add_fetch(&d.fault_count, 1ULL, __ATOMIC_RELAXED);
+        if (count_out != nullptr)
+            *count_out = n;
+        return __atomic_load_n(&d.tag, __ATOMIC_RELAXED);
+    }
+    return nullptr;
+}
+
+#if defined(DUETOS_HOST_TEST)
+void DmaResetForHostTest()
+{
+    DMA_REGISTRY_GUARD();
+    for (u32 i = 0; i < kDmaMaxDevices; ++i)
+        g_dma_devices[i] = DmaDevice{};
+    __atomic_store_n(&g_dma_iommu_ops, static_cast<const DmaIommuOps*>(nullptr), __ATOMIC_RELEASE);
+}
+#endif
 
 #if defined(__aarch64__)
 

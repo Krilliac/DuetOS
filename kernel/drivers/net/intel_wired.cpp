@@ -30,6 +30,10 @@ struct IntelWiredCtx
     Generation generation = Generation::None;
     volatile u8* mmio = nullptr;
     u64 mmio_bytes = 0;
+    // DP-20 DMA identity, attached by AllocateDmaStorage while BME is off;
+    // the four buffers below are mapped in its domain. Non-owning registry
+    // slot, released by ReleaseDmaStorage after the buffers are unmapped.
+    mm::DmaDevice* dma_device = nullptr;
     mm::DmaBuffer rx_ring_dma{};
     mm::DmaBuffer tx_ring_dma{};
     mm::DmaBuffer rx_buf_dma{};
@@ -148,18 +152,31 @@ void MaskDeviceInterrupts(IntelWiredCtx& ctx)
     }
 }
 
-void FreeDmaAndClear(IntelWiredCtx& ctx)
+// Unmap + free every DMA buffer, then destroy the domain (the device is
+// blocked fail-closed afterwards). A buffer whose unmap fails is leaked by
+// FreeDmaCoherent rather than returned to the allocator.
+void ReleaseDmaStorage(IntelWiredCtx& ctx)
 {
     mm::FreeDmaCoherent(ctx.rx_buf_dma);
     mm::FreeDmaCoherent(ctx.tx_buf_dma);
     mm::FreeDmaCoherent(ctx.rx_ring_dma);
     mm::FreeDmaCoherent(ctx.tx_ring_dma);
+    if (ctx.dma_device != nullptr)
+    {
+        mm::DmaDeviceDetach(ctx.dma_device);
+        ctx.dma_device = nullptr;
+    }
     ctx.rx_ring_dma = {};
     ctx.tx_ring_dma = {};
     ctx.rx_buf_dma = {};
     ctx.tx_buf_dma = {};
     ctx.rx_ring = nullptr;
     ctx.tx_ring = nullptr;
+}
+
+void FreeDmaAndClear(IntelWiredCtx& ctx)
+{
+    ReleaseDmaStorage(ctx);
     ctx.address = {};
     ctx.generation = Generation::None;
     ctx.mmio = nullptr;
@@ -221,32 +238,42 @@ constexpr arch::IrqHandler kSlotIrqHandlers[kMaxIntelWired] = {
     IntelWiredIrq3,
 };
 
-bool StageDescriptorRings(IntelWiredCtx& ctx)
+// Claims the function's DMA identity (BME is off: IntelWiredBringUp cleared
+// it before the first MMIO read and this scaffold never sets it) and
+// allocates the rings and packet buffers mapped in it, then points every RX
+// descriptor at its buffer. A failed attach refuses the bind. On any failure
+// the caller's rollback (AbortBringUp -> ReleaseDmaStorage) unmaps what was
+// mapped and detaches.
+bool AllocateDmaStorage(IntelWiredCtx& ctx)
 {
     const u64 rx_ring_bytes = static_cast<u64>(kRingSlots) * sizeof(AdvRxDesc);
     const u64 tx_ring_bytes = static_cast<u64>(kRingSlots) * sizeof(AdvTxDesc);
     const u64 buf_bytes = static_cast<u64>(kRingSlots) * kBufferBytes;
 
-    auto rx_ring = mm::AllocDmaCoherent(rx_ring_bytes, mm::Zone::Dma32);
-    auto tx_ring = mm::AllocDmaCoherent(tx_ring_bytes, mm::Zone::Dma32);
-    auto rx_buf = mm::AllocDmaCoherent(buf_bytes, mm::Zone::Dma32);
-    auto tx_buf = mm::AllocDmaCoherent(buf_bytes, mm::Zone::Dma32);
-    if (!rx_ring || !tx_ring || !rx_buf || !tx_buf)
+    auto dma_device = mm::DmaDeviceAttach(0, ctx.address.bus, ctx.address.device, ctx.address.function, "intel-wired");
+    if (!dma_device)
     {
-        if (rx_ring)
-            mm::FreeDmaCoherent(rx_ring.value());
-        if (tx_ring)
-            mm::FreeDmaCoherent(tx_ring.value());
-        if (rx_buf)
-            mm::FreeDmaCoherent(rx_buf.value());
-        if (tx_buf)
-            mm::FreeDmaCoherent(tx_buf.value());
+        KLOG_WARN_V("drivers/net/intel_wired", "DMA domain attach failed; controller not bound",
+                    static_cast<u64>(dma_device.error()));
         return false;
     }
+    ctx.dma_device = dma_device.value();
 
+    auto rx_ring = mm::AllocDmaCoherent(*ctx.dma_device, rx_ring_bytes, mm::Zone::Dma32);
+    if (!rx_ring)
+        return false;
     ctx.rx_ring_dma = rx_ring.value();
+    auto tx_ring = mm::AllocDmaCoherent(*ctx.dma_device, tx_ring_bytes, mm::Zone::Dma32);
+    if (!tx_ring)
+        return false;
     ctx.tx_ring_dma = tx_ring.value();
+    auto rx_buf = mm::AllocDmaCoherent(*ctx.dma_device, buf_bytes, mm::Zone::Dma32);
+    if (!rx_buf)
+        return false;
     ctx.rx_buf_dma = rx_buf.value();
+    auto tx_buf = mm::AllocDmaCoherent(*ctx.dma_device, buf_bytes, mm::Zone::Dma32);
+    if (!tx_buf)
+        return false;
     ctx.tx_buf_dma = tx_buf.value();
     ctx.rx_ring = static_cast<AdvRxDesc*>(ctx.rx_ring_dma.virt);
     ctx.tx_ring = static_cast<AdvTxDesc*>(ctx.tx_ring_dma.virt);
@@ -262,6 +289,15 @@ bool StageDescriptorRings(IntelWiredCtx& ctx)
     }
     mm::DmaSyncForDevice(ctx.rx_ring_dma, 0, rx_ring_bytes);
     mm::DmaSyncForDevice(ctx.tx_ring_dma, 0, tx_ring_bytes);
+    return true;
+}
+
+bool StageDescriptorRings(IntelWiredCtx& ctx)
+{
+    if (!AllocateDmaStorage(ctx))
+        return false;
+    const u64 rx_ring_bytes = static_cast<u64>(kRingSlots) * sizeof(AdvRxDesc);
+    const u64 tx_ring_bytes = static_cast<u64>(kRingSlots) * sizeof(AdvTxDesc);
 
     // Program ring registers while RCTL=0, TCTL=0, and PCI BME=0 so hardware
     // cannot initiate DMA before a verified datapath activates the queues.

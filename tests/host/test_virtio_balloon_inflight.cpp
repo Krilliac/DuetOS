@@ -229,6 +229,24 @@ bool VirtioPciDeviceGone(const VirtioPciLayout*)
 {
     return false;
 }
+
+// virtio_queue.cpp's device-visible page helpers over the fake frame pool
+// (MakeLayout has no DMA identity, so the real ones would do the same).
+bool VirtioDmaAllocPage(const VirtioPciLayout*, u64* phys_out, void** virt_out)
+{
+    auto r = mm::AllocateFrame();
+    if (!r)
+        return false;
+    *phys_out = r.value();
+    *virt_out = mm::PhysToVirt(*phys_out);
+    return true;
+}
+
+void VirtioDmaFreePage(const VirtioPciLayout*, u64 phys)
+{
+    if (phys != 0)
+        mm::FreeFrame(phys);
+}
 } // namespace duetos::drivers::virtio
 
 namespace

@@ -41,10 +41,14 @@
 #include "drivers/iommu/vtd.h"
 #include "drivers/iommu/vtd_paging.h"
 #include "drivers/iommu/vtd_regs.h"
+#include "mm/dma.h"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace duetos::core
@@ -1106,9 +1110,239 @@ void TestTranslationActiveTracksEnableOutcome()
     IommuResetForHostTest();
 }
 
+// DP-20 fault path: records reach IommuFaultPoll, resolve to the attached
+// driver's tag, IommuLastFaultFor returns sid / address / direction, and the
+// storm threshold switches the source's VT-d context entry to FPD exactly at
+// the threshold (the translation itself is untouched).
+namespace dp20_fault
+{
+using namespace duetos;
+using namespace duetos::drivers::iommu;
+
+u64 g_resolver_calls = 0u;
+const char* FakeResolver(u16 segment, u16 bdf, u64* count_out)
+{
+    ++g_resolver_calls;
+    if (segment == 0u && bdf == 0x00F8u)
+    {
+        *count_out = g_resolver_calls;
+        return "ahci";
+    }
+    if (segment == 0u && bdf == 0x0030u)
+    {
+        // An attached device whose registry count already reached the storm
+        // threshold (its fault-source entry was evicted and recreated).
+        *count_out = duetos::mm::kDmaFaultStormThreshold;
+        return "nic";
+    }
+    *count_out = 0u;
+    return nullptr;
+}
+
+struct Pool
+{
+    static constexpr u32 kFrames = 256u;
+    static constexpr u64 kBase = 0x0000000010000000ULL;
+    std::vector<std::array<u8, 4096>> frames = std::vector<std::array<u8, 4096>>(kFrames);
+    std::vector<bool> used = std::vector<bool>(kFrames, false);
+    static u64 Alloc(void* ctx)
+    {
+        auto* self = static_cast<Pool*>(ctx);
+        for (u32 i = 0; i < kFrames; ++i)
+        {
+            if (!self->used[i])
+            {
+                self->used[i] = true;
+                self->frames[i].fill(0u);
+                return kBase + static_cast<u64>(i) * 4096ULL;
+            }
+        }
+        return 0ULL;
+    }
+    static void Free(void* ctx, u64 phys) { static_cast<Pool*>(ctx)->used[(phys - kBase) / 4096ULL] = false; }
+    static void* PhysToVirt(void* ctx, u64 phys)
+    {
+        auto* self = static_cast<Pool*>(ctx);
+        return self->frames[(phys - kBase) / 4096ULL].data() + (phys & 0xFFFULL);
+    }
+};
+
+u64 ContextLow(const PageTableMemOps& ops, const vtd_paging::VtdPagingState& st, u8 bus, u8 devfn)
+{
+    const auto* root = static_cast<const u64*>(ops.phys_to_virt(ops.ctx, st.root_table_phys));
+    const u64 ctx_phys = root[2u * bus] & ~0xFFFULL;
+    const auto* ctx = static_cast<const u64*>(ops.phys_to_virt(ops.ctx, ctx_phys));
+    return ctx[2u * devfn];
+}
+} // namespace dp20_fault
+
+// ASSERT_TRUE in this file returns from the enclosing function; this test
+// stops the binary instead.
+#define DP20_REQUIRE(cond)                                                                                             \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            std::fprintf(stderr, "%s:%d: FATAL: DP20_REQUIRE(%s)\n", __FILE__, __LINE__, #cond);                       \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+void TestDmaFaultRingTagAndStorm()
+{
+    using namespace dp20_fault;
+    IommuResetForHostTest();
+    IommuSetFaultTagResolver(&FakeResolver);
+    g_resolver_calls = 0u;
+
+    IommuFaultRecord(IommuVendor::Intel, 0u, 0x00F8u, 0x12345000ULL, 6u, true);
+    IommuFaultRecord(IommuVendor::Amd, 0u, 0x0010u, 0x00ABC000ULL, 0x20u, false);
+    EXPECT_EQ(IommuFaultPoll(), 2u);
+    EXPECT_EQ(IommuFaultPoll(), 0u); // drained
+    IommuFaultInfo info{};
+    DP20_REQUIRE(IommuLastFaultFor(0x00F8u, &info));
+    EXPECT_TRUE(info.vendor == IommuVendor::Intel);
+    EXPECT_EQ(info.sid, 0x00F8u);
+    EXPECT_EQ(info.addr, 0x12345000ULL);
+    EXPECT_EQ(info.reason, 6u);
+    EXPECT_TRUE(info.write);
+    DP20_REQUIRE(IommuLastFaultFor(0x0010u, &info));
+    EXPECT_TRUE(info.vendor == IommuVendor::Amd);
+    EXPECT_FALSE(info.write);
+    EXPECT_FALSE(IommuLastFaultFor(0x0011u, &info));
+    EXPECT_EQ(g_resolver_calls, 2u);
+
+    // Storm: VT-d host backend, source 00:05.0 sits in the default domain.
+    static Pool pool;
+    PageTableMemOps ops{&Pool::Alloc, &Pool::Free, &Pool::PhysToVirt, &pool};
+    vtd_paging::VtdPagingBuildConfig cfg{};
+    cfg.policy = IommuPolicyMode::Strict;
+    cfg.hw_supports_48bit = true;
+    cfg.strict_unity_only = true;
+    auto st_r = vtd_paging::VtdPagingBuildWithOps(ops, cfg);
+    DP20_REQUIRE(st_r.has_value());
+    static vtd_paging::VtdPagingState st;
+    st = st_r.value();
+    alignas(8) static std::array<u8, 0x1000> mmio{};
+    const u32 gsts = vtd::kGstsTes | vtd::kGstsRtps;
+    std::memcpy(mmio.data() + vtd::kRegGsts, &gsts, sizeof(gsts));
+    VtdIommuInfo vinfo{};
+    vinfo.register_base_phys = 0xFED90000ULL;
+    vinfo.register_mmio = mmio.data();
+    vinfo.cap_raw = vtd::kCapDrd | vtd::kCapDwd;
+    vinfo.iotlb_register_offset = 0x800u;
+    DP20_REQUIRE(VtdRegisterFakeIommuForHostTest(vinfo));
+    IommuAttachVtdHostBackend(ops, &st);
+
+    constexpr u16 kSid = 0x0028u; // 00:05.0
+    const u64 before = ContextLow(ops, st, 0u, 0x28u);
+    EXPECT_EQ(before & vtd_paging::kCteLowFpd, 0ULL);
+    for (u64 i = 1u; i < duetos::mm::kDmaFaultStormThreshold; ++i)
+        IommuFaultRecord(IommuVendor::Intel, 0u, kSid, 0x40000000ULL + i * 0x1000ULL, 6u, true);
+    (void)IommuFaultPoll();
+    EXPECT_EQ(ContextLow(ops, st, 0u, 0x28u) & vtd_paging::kCteLowFpd, 0ULL); // threshold - 1: still reporting
+    IommuFaultRecord(IommuVendor::Intel, 0u, kSid, 0x50000000ULL, 6u, true);
+    (void)IommuFaultPoll();
+    const u64 after = ContextLow(ops, st, 0u, 0x28u);
+    EXPECT_NE(after & vtd_paging::kCteLowFpd, 0ULL);
+    EXPECT_EQ(after & ~vtd_paging::kCteLowFpd, before & ~vtd_paging::kCteLowFpd); // translation unchanged
+    DP20_REQUIRE(IommuLastFaultFor(kSid, &info));
+    EXPECT_EQ(info.count, duetos::mm::kDmaFaultStormThreshold);
+
+    // Storm evasion: faults spread over more requester ids than the source
+    // table holds must not evict the suppressed source (it would re-earn its
+    // log burst and a second suppression with its count reset).
+    for (u16 i = 0u; i < 40u; ++i)
+    {
+        IommuFaultRecord(IommuVendor::Intel, 0u, static_cast<u16>(0x0100u + i), 0x60000000ULL, 6u, false);
+        (void)IommuFaultPoll();
+    }
+    DP20_REQUIRE(IommuLastFaultFor(kSid, &info));
+    EXPECT_EQ(info.count, duetos::mm::kDmaFaultStormThreshold);
+    IommuFaultRecord(IommuVendor::Intel, 0u, kSid, 0x70000000ULL, 6u, true);
+    (void)IommuFaultPoll();
+    DP20_REQUIRE(IommuLastFaultFor(kSid, &info));
+    EXPECT_EQ(info.count, duetos::mm::kDmaFaultStormThreshold + 1u); // kept counting, not reset
+
+    // An attached device whose registry count is at the threshold is
+    // suppressed on its first fault in the (fresh) source entry.
+    EXPECT_EQ(ContextLow(ops, st, 0u, 0x30u) & vtd_paging::kCteLowFpd, 0ULL);
+    IommuFaultRecord(IommuVendor::Intel, 0u, 0x0030u, 0x71000000ULL, 6u, true);
+    EXPECT_EQ(IommuFaultPoll(), 1u);
+    EXPECT_NE(ContextLow(ops, st, 0u, 0x30u) & vtd_paging::kCteLowFpd, 0ULL);
+    IommuSetFaultTagResolver(nullptr);
+    IommuResetForHostTest();
+}
+
+// DP-20 interrupt-remap enable serialisation (acceptance A8): IrEnableGuard
+// (iommu.h) is the writer lock both vendor enable paths take. Under heavy
+// contention exactly one holder at a time may own it, every owner releases it
+// on scope exit, and a non-owner never clears the owner's flag.
+void TestIrEnableGuardSerialises()
+{
+    using duetos::drivers::iommu::IrEnableGuard;
+    static bool flag = false;
+    std::atomic<int> inside{0};
+    std::atomic<int> max_inside{0};
+    std::atomic<int> owned{0};
+    std::atomic<int> busy{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t)
+    {
+        threads.emplace_back(
+            [&]
+            {
+                for (int i = 0; i < 20000; ++i)
+                {
+                    IrEnableGuard g(&flag);
+                    if (!g.Owned())
+                    {
+                        busy.fetch_add(1);
+                        continue;
+                    }
+                    owned.fetch_add(1);
+                    const int now = inside.fetch_add(1) + 1;
+                    int prev = max_inside.load();
+                    while (now > prev && !max_inside.compare_exchange_weak(prev, now))
+                    {
+                    }
+                    inside.fetch_sub(1);
+                }
+            });
+    }
+    for (auto& th : threads)
+        th.join();
+    EXPECT_EQ(max_inside.load(), 1);
+    EXPECT_TRUE(owned.load() > 0);
+    EXPECT_EQ(owned.load() + busy.load(), 8 * 20000);
+    EXPECT_FALSE(__atomic_load_n(&flag, __ATOMIC_ACQUIRE)); // released by the last owner
+}
+
+// DP-20 legacy identity allow-list: only functions a DuetOS driver binds get
+// the 512 GiB identity domain; a class code alone is not enough.
+void TestLegacyIdentityAllowList()
+{
+    using duetos::drivers::iommu::IommuLegacyIdentityCandidate;
+    EXPECT_TRUE(IommuLegacyIdentityCandidate(0x1B36u, 0x0Cu, 0x03u, 0x30u));  // QEMU xHCI
+    EXPECT_TRUE(IommuLegacyIdentityCandidate(0x8086u, 0x0Cu, 0x03u, 0x40u));  // USB4 NHI
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x0Cu, 0x03u, 0x20u)); // EHCI: no driver
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x0Cu, 0x03u, 0x00u)); // UHCI: no driver
+    EXPECT_TRUE(IommuLegacyIdentityCandidate(0x10DEu, 0x03u, 0x00u, 0x00u));  // NVIDIA VGA
+    EXPECT_TRUE(IommuLegacyIdentityCandidate(0x1AF4u, 0x03u, 0x80u, 0x00u));  // virtio-gpu
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x1234u, 0x03u, 0x00u, 0x00u)); // QEMU std-VGA
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0xDEADu, 0x03u, 0x00u, 0x00u)); // unknown display vendor
+    EXPECT_TRUE(IommuLegacyIdentityCandidate(0x8086u, 0x02u, 0x80u, 0x00u));  // iwlwifi
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0xDEADu, 0x02u, 0x80u, 0x00u)); // unknown Wi-Fi vendor
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x02u, 0x00u, 0x00u)); // wired NIC: converted
+    EXPECT_FALSE(IommuLegacyIdentityCandidate(0x8086u, 0x01u, 0x06u, 0x01u)); // AHCI: converted
+}
+
 int main()
 {
     TestTranslationActiveTracksEnableOutcome();
+    TestLegacyIdentityAllowList();
+    TestIrEnableGuardSerialises();
+    TestDmaFaultRingTagAndStorm();
     TestPolicyModesAndUnityRegistry();
     TestRmrrBuilderAndHighUnityMapping();
     TestPerDeviceIsolationDomains();

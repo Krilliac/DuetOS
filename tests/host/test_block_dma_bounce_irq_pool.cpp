@@ -15,6 +15,13 @@
 // remapped / missing pages). Host heap and stack pointers fall outside the
 // direct-map window, so the block layer bounces them; the fake backend checks it
 // only ever receives a live KMalloc chunk, never the caller's buffer.
+//
+// DP-20 (per-device IOMMU domains): the mm per-device DMA API is faked here
+// (one controllable domain: isolated flag + registered phys ranges + live
+// domain allocations) so TestPerDeviceDomainBounce can prove an isolated
+// backend only ever receives a buffer its domain maps: the per-device bounce
+// buffer, a per-call domain buffer when that is busy, or a caller buffer the
+// domain already covers.
 
 #include "host_test_helper.h"
 
@@ -28,6 +35,7 @@
 #include "drivers/storage/block.h"
 #include "fs/gpt.h"
 #include "log/klog.h"
+#include "mm/dma.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "sync/spinlock.h"
@@ -114,6 +122,79 @@ bool TryVirtToPhys(uptr virt, PhysAddr* out_phys)
 }
 } // namespace duetos::mm
 
+// Fake per-device DMA domain (DP-20). Domain buffers are host heap blocks
+// given a synthetic "phys" so FreeDmaCoherent can find them again.
+struct FakeDomainState
+{
+    bool isolated = false;
+    std::vector<std::pair<duetos::u64, duetos::u64>> mapped; // [phys, phys+len) the domain covers
+    std::map<const void*, duetos::u64> live;                 // domain allocations: virt -> bytes
+    std::map<duetos::u64, void*> by_phys;
+    duetos::u64 next_phys = 0x9000000000ULL;
+    duetos::u32 allocs = 0;
+    duetos::u32 frees = 0;
+};
+FakeDomainState g_domain;
+constinit duetos::mm::DmaDevice g_fake_dma_dev{};
+
+bool IsLiveDomainBuffer(const void* p, duetos::u64 bytes)
+{
+    std::lock_guard<std::mutex> lk(g_alloc_mu);
+    auto it = g_domain.live.find(p);
+    return it != g_domain.live.end() && it->second >= bytes;
+}
+
+namespace duetos::mm
+{
+bool DmaDeviceIsolated(const DmaDevice& dev)
+{
+    return &dev == &g_fake_dma_dev && g_domain.isolated;
+}
+bool DmaRangeIsMapped(const DmaDevice& dev, PhysAddr phys, u64 bytes)
+{
+    if (!DmaDeviceIsolated(dev))
+        return true;
+    for (const auto& r : g_domain.mapped)
+    {
+        if (phys >= r.first && phys + bytes <= r.second)
+            return true;
+    }
+    return false;
+}
+core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice& dev, u64 bytes, Zone zone)
+{
+    const u64 rounded = (bytes + kPageSize - 1) & ~(kPageSize - 1);
+    void* p = std::aligned_alloc(static_cast<std::size_t>(kPageSize), static_cast<std::size_t>(rounded));
+    if (p == nullptr)
+        return core::Err{core::ErrorCode::OutOfMemory};
+    std::memset(p, 0, static_cast<std::size_t>(rounded));
+    std::lock_guard<std::mutex> lk(g_alloc_mu);
+    const u64 phys = g_domain.next_phys;
+    g_domain.next_phys += rounded;
+    g_domain.live[p] = rounded;
+    g_domain.by_phys[phys] = p;
+    ++g_domain.allocs;
+    return DmaBuffer{phys, p, rounded, zone, &dev};
+}
+void FreeDmaCoherent(const DmaBuffer& buf)
+{
+    if (buf.phys == 0 || buf.bytes == 0)
+        return;
+    void* p = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_alloc_mu);
+        auto it = g_domain.by_phys.find(buf.phys);
+        if (it == g_domain.by_phys.end() || it->second != buf.virt)
+            std::abort(); // freeing something this domain never handed out
+        p = it->second;
+        g_domain.by_phys.erase(it);
+        g_domain.live.erase(p);
+        ++g_domain.frees;
+    }
+    std::free(p);
+}
+} // namespace duetos::mm
+
 namespace duetos::util
 {
 void SatLogClamp(const char*, u64, u64, void*) {}
@@ -191,7 +272,9 @@ struct FakeDisk
     u32 writes = 0;
     u32 max_count = 0;
     u32 bad_buffers = 0;
+    u32 domain_buffers = 0; // ops that received a fake-domain buffer
     bool fail_reads = false;
+    u32 (*on_write)(FakeDisk*) = nullptr; // test hook: runs inside the backend write
     const void* last_buf = nullptr;
     i32 flush_rc = 0;
     u32 flushes = 0;
@@ -199,7 +282,10 @@ struct FakeDisk
 
 void NoteOp(FakeDisk* d, const void* buf, u32 count)
 {
-    if (!IsLiveKmallocChunk(buf, u64(count) * d->sector_size))
+    const u64 bytes = u64(count) * d->sector_size;
+    if (IsLiveDomainBuffer(buf, bytes))
+        ++d->domain_buffers;
+    else if (!IsLiveKmallocChunk(buf, bytes))
         ++d->bad_buffers;
     if (count > d->max_count)
         d->max_count = count;
@@ -226,6 +312,8 @@ i32 FakeWrite(void* c, u64 lba, u32 count, const void* buf)
     NoteOp(d, buf, count);
     ++d->writes;
     d->last_buf = buf;
+    if (d->on_write != nullptr)
+        (void)d->on_write(d);
     if (reinterpret_cast<uptr>(buf) >= mm::kKernelVirtualBase)
         return 0; // fake kernel VA from the page-map scenarios: record only
     std::memcpy(d->media.data() + lba * d->sector_size, buf, u64(count) * d->sector_size);
@@ -241,7 +329,8 @@ i32 FakeFlush(void* c)
 
 constinit const BlockOps kFakeOps = {&FakeRead, &FakeWrite, &FakeFlush, nullptr};
 
-u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors, bool direct_map_dma = true)
+u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors, bool direct_map_dma = true,
+                 mm::DmaDevice* dma_device = nullptr)
 {
     d.sector_size = sector_size;
     d.media.assign(static_cast<std::size_t>(sector_size * sectors), 0);
@@ -252,6 +341,7 @@ u32 RegisterFake(FakeDisk& d, const char* name, u32 sector_size, u64 sectors, bo
     desc.sector_size = sector_size;
     desc.sector_count = sectors;
     desc.requires_direct_map_buffer = direct_map_dma;
+    desc.dma_device = dma_device;
     return BlockDeviceRegister(desc);
 }
 
@@ -815,6 +905,142 @@ void TestIrqAllocFreeStress()
 
 } // namespace
 
+// Re-entrant write from inside the backend: the per-device bounce buffer is
+// held by the outer call, so the nested one must use its own domain buffer.
+u32 g_nested_handle = 0;
+const void* g_nested_outer_buf = nullptr;
+const void* g_nested_inner_buf = nullptr;
+u32 NestedWrite(FakeDisk* d)
+{
+    d->on_write = nullptr;
+    g_nested_outer_buf = d->last_buf;
+    u8 sector[512];
+    std::memset(sector, 0x6C, sizeof(sector));
+    const i32 rc = BlockDeviceWrite(g_nested_handle, 9, 1, sector);
+    g_nested_inner_buf = d->last_buf;
+    return rc == 0 ? 1u : 0u;
+}
+
+void TestPerDeviceDomainBounce()
+{
+    // DP-20: an IOMMU-isolated backend reaches only its domain.
+    g_domain.isolated = true;
+    static FakeDisk disk;
+    const u32 h = RegisterFake(disk, "fakeiso0", 512, 128, true, &g_fake_dma_dev);
+    EXPECT_NE(h, kBlockHandleInvalid);
+    const u64 kmalloc_before = g_kmalloc_calls;
+
+    // A stack buffer goes through the per-device bounce buffer, not KMalloc.
+    u8 sector[512];
+    for (u32 i = 0; i < 512; ++i)
+        sector[i] = static_cast<u8>(i * 3 + 5);
+    EXPECT_EQ(BlockDeviceWrite(h, 2, 1, sector), 0);
+    EXPECT_EQ(std::memcmp(disk.media.data() + 2 * 512, sector, 512), 0);
+    u8 back[512] = {};
+    EXPECT_EQ(BlockDeviceRead(h, 2, 1, back), 0);
+    EXPECT_EQ(std::memcmp(back, sector, 512), 0);
+    EXPECT_EQ(disk.bad_buffers, 0u);
+    EXPECT_EQ(disk.domain_buffers, 2u);
+    EXPECT_EQ(g_kmalloc_calls, kmalloc_before);
+    EXPECT_EQ(g_domain.allocs, 1u); // one per-device buffer, reused
+    const void* per_device = disk.last_buf;
+
+    // A direct-map buffer the domain covers goes straight to the device...
+    const u64 va = mm::kKernelVirtualBase + 0x00300000ULL;
+    g_domain.mapped.push_back({0x00300000ULL, 0x00302000ULL});
+    EXPECT_EQ(BlockDeviceWrite(h, 4, 1, reinterpret_cast<const void*>(va)), 0);
+    EXPECT_TRUE(disk.last_buf == reinterpret_cast<const void*>(va));
+    // NoteOp counts it as "not a bounce chunk": correct here, the domain maps it.
+    EXPECT_EQ(disk.bad_buffers, 1u);
+    disk.bad_buffers = 0;
+    // ...one the domain does not cover must be bounced (the fix: before DP-20 a
+    // direct-map buffer was always handed over, and an isolated device would
+    // DMA-fault on it). The fake VA is not dereferenceable on the host, so only
+    // the decision is checked here; the stack-buffer case above ran the copy.
+    const u64 va_unmapped = mm::kKernelVirtualBase + 0x00400000ULL;
+    BlockDesc iso_desc{};
+    iso_desc.name = "x";
+    iso_desc.ops = &kFakeOps;
+    iso_desc.cookie = &disk;
+    iso_desc.sector_size = 512;
+    iso_desc.sector_count = 128;
+    iso_desc.requires_direct_map_buffer = true;
+    iso_desc.dma_device = &g_fake_dma_dev;
+    EXPECT_TRUE(BlockDescNeedsDmaBounce(iso_desc, reinterpret_cast<const void*>(va_unmapped), 1));
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(iso_desc, reinterpret_cast<const void*>(va), 1));
+    // Partly covered (crosses the end of the registered range) still bounces.
+    EXPECT_TRUE(BlockDescNeedsDmaBounce(iso_desc, reinterpret_cast<const void*>(va + 0x1000), 16));
+
+    // Contention: a nested write while the per-device buffer is held uses a
+    // separate domain buffer, freed again when the nested call returns.
+    g_nested_handle = h;
+    disk.on_write = &NestedWrite;
+    const u32 frees_before = g_domain.frees;
+    EXPECT_EQ(BlockDeviceWrite(h, 8, 1, sector), 0);
+    EXPECT_TRUE(g_nested_outer_buf == per_device);
+    EXPECT_TRUE(g_nested_inner_buf != per_device);
+    EXPECT_EQ(g_domain.frees, frees_before + 1u);
+    EXPECT_EQ(disk.media[9 * 512], 0x6C);
+    EXPECT_EQ(disk.bad_buffers, 0u);
+
+    // Not isolated (no Strict IOMMU): the KMalloc bounce path is unchanged.
+    g_domain.isolated = false;
+    EXPECT_FALSE(BlockDescNeedsDmaBounce(iso_desc, reinterpret_cast<const void*>(va_unmapped), 1));
+    EXPECT_EQ(BlockDeviceWrite(h, 6, 1, sector), 0);
+    EXPECT_EQ(g_kmalloc_calls, kmalloc_before + 1u);
+    g_domain.isolated = true;
+
+    // Unregistering the last handle naming the device frees its bounce buffer.
+    EXPECT_TRUE(BlockDeviceUnregister(h));
+    EXPECT_TRUE(g_domain.live.empty());
+    g_domain.isolated = false;
+    g_domain.mapped.clear();
+}
+
+// The last handle naming the device unregisters while an I/O holds the
+// per-device bounce buffer: the buffer must stay live until that I/O releases
+// it (then be freed), and must never serve the next registration of the same
+// DmaDevice (its mapping belongs to the departed device's domain).
+u32 g_retire_handle = 0;
+bool g_retire_unreg_ok = false;
+bool g_retire_buf_live_after_unreg = false;
+u32 UnregisterDuringWrite(FakeDisk* d)
+{
+    d->on_write = nullptr;
+    g_retire_unreg_ok = BlockDeviceUnregister(g_retire_handle);
+    g_retire_buf_live_after_unreg = IsLiveDomainBuffer(d->last_buf, 512);
+    return 1u;
+}
+
+void TestBounceSlotRetiresWhileBusy()
+{
+    g_domain.isolated = true;
+    static FakeDisk disk;
+    const u32 h = RegisterFake(disk, "fakeret0", 512, 64, true, &g_fake_dma_dev);
+    EXPECT_NE(h, kBlockHandleInvalid);
+    const u32 allocs_before = g_domain.allocs;
+    g_retire_handle = h;
+    disk.on_write = &UnregisterDuringWrite;
+    u8 sector[512];
+    std::memset(sector, 0x5A, sizeof(sector));
+    EXPECT_EQ(BlockDeviceWrite(h, 1, 1, sector), 0);
+    EXPECT_TRUE(g_retire_unreg_ok);
+    EXPECT_TRUE(g_retire_buf_live_after_unreg); // not freed under the I/O
+    EXPECT_TRUE(g_domain.live.empty());         // freed when the I/O let go
+    EXPECT_EQ(g_domain.allocs, allocs_before + 1u);
+
+    // A new registration on the same DmaDevice gets a fresh buffer.
+    static FakeDisk disk2;
+    const u32 h2 = RegisterFake(disk2, "fakeret1", 512, 64, true, &g_fake_dma_dev);
+    EXPECT_NE(h2, kBlockHandleInvalid);
+    EXPECT_EQ(BlockDeviceWrite(h2, 1, 1, sector), 0);
+    EXPECT_EQ(g_domain.allocs, allocs_before + 2u);
+    EXPECT_EQ(disk2.bad_buffers, 0u);
+    EXPECT_TRUE(BlockDeviceUnregister(h2));
+    EXPECT_TRUE(g_domain.live.empty());
+    g_domain.isolated = false;
+}
+
 int main()
 {
     TestDmaDirectPredicate();
@@ -823,6 +1049,8 @@ int main()
     TestUnflaggedBackendSeesCallerBuffer();
     TestBounceStackAndHeapBuffers();
     TestGptInstallUsesDmaSafeBuffers();
+    TestPerDeviceDomainBounce();
+    TestBounceSlotRetiresWhileBusy();
     TestIrqVectorPool();
     TestIrqTrapsFunctions();
     TestVirtioBlkFlushPolicy();

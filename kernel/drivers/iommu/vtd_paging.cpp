@@ -320,6 +320,81 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
 }
 #endif
 
+// Ensure Root[bus] points at a context table owned by `bus` alone, cloning
+// the shared table on the first split. `root_changed` reports whether the
+// root entry was rewritten (the caller's flush must then be global).
+::duetos::core::Result<u64> SplitBusContextTable(const PageTableMemOps& ops, const VtdPagingState& state, u8 bus,
+                                                 bool* root_changed)
+{
+    *root_changed = false;
+    auto* root = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, state.root_table_phys));
+    const u64 rte_lo = root[static_cast<u32>(bus) * 2u + 0u];
+    const u64 bus_ctx_phys = rte_lo & kPhysAddrMask;
+    if ((rte_lo & kRteLowPresent) != 0ULL && bus_ctx_phys != 0ULL && bus_ctx_phys != state.context_table_phys)
+        return bus_ctx_phys;
+    if (ops.alloc_frame == nullptr)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    const u64 new_ctx_phys = ops.alloc_frame(ops.ctx);
+    if (new_ctx_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    const auto* shared_ctx = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.context_table_phys));
+    auto* new_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, new_ctx_phys));
+    for (u32 i = 0u; i < kContextTableEntries * 2u; ++i)
+        new_ctx[i] = shared_ctx[i];
+
+    root[static_cast<u32>(bus) * 2u + 0u] = kRteLowPresent | (new_ctx_phys & kPhysAddrMask);
+    root[static_cast<u32>(bus) * 2u + 1u] = 0ULL;
+    *root_changed = true;
+    return new_ctx_phys;
+}
+
+bool DomainIdQuarantined(const VtdPagingState& state, u16 did)
+{
+    const u32 n =
+        (state.quarantined_count < kMaxQuarantinedDomainIds) ? state.quarantined_count : kMaxQuarantinedDomainIds;
+    for (u32 i = 0u; i < n; ++i)
+    {
+        if (state.quarantined_dids[i] == did)
+            return true;
+    }
+    return false;
+}
+
+// Round-robin isolated domain id below the CAP.ND limit: an id freed by a
+// destroy is reused only after every other id in the space was offered, and
+// quarantined ids never are. 0 = exhausted.
+u16 AllocIsolatedDomainId(VtdPagingState& state, const VtdDeviceDomain* domains, u32 max_domains)
+{
+    const u32 limit = (state.did_limit == 0u || state.did_limit > kDomainIdSpace) ? kDomainIdSpace : state.did_limit;
+    if (limit <= kFirstIsolatedDomainId || state.quarantined_count > kMaxQuarantinedDomainIds)
+        return 0u;
+    const u32 span = limit - kFirstIsolatedDomainId;
+    u32 cand =
+        (state.next_did >= kFirstIsolatedDomainId && state.next_did < limit) ? state.next_did : kFirstIsolatedDomainId;
+    for (u32 probe = 0u; probe < span; ++probe)
+    {
+        const u16 did = static_cast<u16>(cand);
+        cand = (cand + 1u >= limit) ? kFirstIsolatedDomainId : cand + 1u;
+        if (DomainIdQuarantined(state, did))
+            continue;
+        bool in_use = false;
+        for (u32 i = 0u; i < max_domains; ++i)
+        {
+            if (domains[i].active && domains[i].domain_id == did)
+            {
+                in_use = true;
+                break;
+            }
+        }
+        if (in_use)
+            continue;
+        state.next_did = static_cast<u16>(cand);
+        return did;
+    }
+    return 0u;
+}
+
 } // namespace
 
 ::duetos::core::Result<void> VtdMapIdentityRangeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 agaw_levels,
@@ -470,8 +545,35 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
     const bool use_hw_pt = (cfg.policy == IommuPolicyMode::Passthrough) && cfg.hw_supports_pt;
     const bool pt_fallback = (cfg.policy == IommuPolicyMode::Passthrough) && !cfg.hw_supports_pt;
 
+    // Strict unity-only default (DP-20): the identity tree built above
+    // becomes the legacy-identity domain, and the default domain gets a
+    // fresh root holding only the merged unity regions.
+    const bool unity_only = cfg.strict_unity_only && cfg.policy == IommuPolicyMode::Strict;
+    const u64 identity_root = default_slpt_root;
+    u64 active_default_root = identity_root;
+    if (unity_only)
+    {
+        const u64 unity_root = ops.alloc_frame(ops.ctx);
+        if (unity_root == 0ULL)
+            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+        ZeroPage(ops, unity_root);
+        const u64 limit = AgawLimit(agaw_levels);
+        for (u32 i = 0u; i < merged_count; ++i)
+        {
+            if (merged[i].phys_start >= limit)
+                continue;
+            const u64 end = (merged[i].phys_end < limit) ? merged[i].phys_end : limit;
+            auto map_r =
+                VtdMapIdentityRangeWithOps(ops, unity_root, agaw_levels, merged[i].phys_start, end, merged[i].read,
+                                           merged[i].write, cfg.hw_supports_1g, cfg.hw_supports_2m);
+            if (!map_r.has_value())
+                return ::duetos::core::Err{map_r.error()};
+        }
+        active_default_root = unity_root;
+    }
+
     const u64 cte_tt = use_hw_pt ? kCteLowTtPassThrough : kCteLowTtUntranslatedSlpt;
-    const u64 cte_slpt = use_hw_pt ? 0ULL : (default_slpt_root & kPhysAddrMask);
+    const u64 cte_slpt = use_hw_pt ? 0ULL : (active_default_root & kPhysAddrMask);
     const u64 cte_lo = kCteLowPresent | cte_tt | cte_slpt;
     const u64 cte_hi = AgawCteField(agaw_levels) | (static_cast<u64>(kDefaultSharedDomainId) << kCteHighDomainShift);
 
@@ -495,56 +597,27 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
     st.pdpt_phys = pdpt_phys;
     st.agaw_levels = agaw_levels;
     st.pml4_phys = pml4_phys;
-    st.default_slpt_root = default_slpt_root;
+    st.default_slpt_root = active_default_root;
     st.passthrough_hw = use_hw_pt;
     st.passthrough_fallback_identity = pt_fallback;
     st.unity_region_count = merged_count;
     st.high_unity_region_count = high_mapped;
+    st.default_unity_only = unity_only;
+    st.legacy_slpt_root = unity_only ? identity_root : 0ULL;
+    st.did_limit =
+        (cfg.domain_id_limit == 0u || cfg.domain_id_limit > kDomainIdSpace) ? kDomainIdSpace : cfg.domain_id_limit;
+    st.next_did = kFirstIsolatedDomainId;
+    st.quarantined_count = 0u;
     return st;
 }
 
-::duetos::core::Result<u64> VtdWalkWithOps(const PageTableMemOps& ops, const VtdPagingState& state, u8 bus, u8 dev,
-                                           u8 func, u64 iova, bool require_write)
+::duetos::core::Result<u64> VtdWalkRootWithOps(const PageTableMemOps& ops, u64 slpt_phys, u32 levels, u64 iova,
+                                               bool require_write)
 {
-    if (!PhysOpsValid(ops) || state.root_table_phys == 0ULL)
+    if (!PhysOpsValid(ops) || slpt_phys == 0ULL || (levels != 3u && levels != 4u))
         return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
-    if (dev >= 32u || func >= 8u)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-
-    // 1. Root[bus] -> Context table.
-    const auto* root = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.root_table_phys));
-    const u64 rte_lo = root[static_cast<u32>(bus) * 2u + 0u];
-    if ((rte_lo & kRteLowPresent) == 0ULL)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
-    const u64 ctx_phys = rte_lo & kPhysAddrMask;
-
-    // 2. Context[(dev<<3)|func] -> TT, AW, SLPT root.
-    const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
-    const auto* ctx = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, ctx_phys));
-    const u64 cte_lo = ctx[ctx_idx * 2u + 0u];
-    const u64 cte_hi = ctx[ctx_idx * 2u + 1u];
-    if ((cte_lo & kCteLowPresent) == 0ULL)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
-
-    // Hardware pass-through CTE (TT = 0b10) bypasses SLPT walk.
-    if ((cte_lo & kCteLowTtMask) == kCteLowTtPassThrough)
-        return iova;
-
-    const u64 aw = cte_hi & 0x7ULL;
-    u32 levels = 0u;
-    if (aw == kCteHighAw3Level)
-        levels = 3u;
-    else if (aw == kCteHighAw4Level)
-        levels = 4u;
-    else
-        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
-
     if (iova >= AgawLimit(levels))
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
-
-    const u64 slpt_phys = cte_lo & kPhysAddrMask;
-    if (slpt_phys == 0ULL)
-        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
 
     // 3. Optional level-4 PML4 walk.
     u64 pdpt_phys = slpt_phys;
@@ -600,6 +673,52 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
         return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
 
     return (pte & kPhysAddrMask) + (iova & (kPageBytes - 1ULL));
+}
+
+::duetos::core::Result<u64> VtdWalkWithOps(const PageTableMemOps& ops, const VtdPagingState& state, u8 bus, u8 dev,
+                                           u8 func, u64 iova, bool require_write)
+{
+    if (!PhysOpsValid(ops) || state.root_table_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    if (dev >= 32u || func >= 8u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    // 1. Root[bus] -> Context table.
+    const auto* root = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.root_table_phys));
+    const u64 rte_lo = root[static_cast<u32>(bus) * 2u + 0u];
+    if ((rte_lo & kRteLowPresent) == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    const u64 ctx_phys = rte_lo & kPhysAddrMask;
+
+    // 2. Context[(dev<<3)|func] -> TT, AW, SLPT root.
+    const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
+    const auto* ctx = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, ctx_phys));
+    const u64 cte_lo = ctx[ctx_idx * 2u + 0u];
+    const u64 cte_hi = ctx[ctx_idx * 2u + 1u];
+    if ((cte_lo & kCteLowPresent) == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    // Hardware pass-through CTE (TT = 0b10) bypasses SLPT walk.
+    if ((cte_lo & kCteLowTtMask) == kCteLowTtPassThrough)
+        return iova;
+
+    const u64 aw = cte_hi & 0x7ULL;
+    u32 levels = 0u;
+    if (aw == kCteHighAw3Level)
+        levels = 3u;
+    else if (aw == kCteHighAw4Level)
+        levels = 4u;
+    else
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+
+    if (iova >= AgawLimit(levels))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    const u64 slpt_phys = cte_lo & kPhysAddrMask;
+    if (slpt_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+
+    return VtdWalkRootWithOps(ops, slpt_phys, levels, iova, require_write);
 }
 
 ::duetos::core::Result<u16> VtdAssignDeviceDomainWithOps(const PageTableMemOps& ops, VtdPagingState& state,
@@ -669,32 +788,25 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
         }
     }
 
-    // Ensure Root[bus] points to a dedicated per-bus context table (clone shared CTEs on first split).
-    auto* root = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, state.root_table_phys));
-    const u64 rte_lo = root[static_cast<u32>(bus) * 2u + 0u];
-    u64 bus_ctx_phys = rte_lo & kPhysAddrMask;
-    bool root_entry_changed = false;
-    if ((rte_lo & kRteLowPresent) == 0ULL || bus_ctx_phys == state.context_table_phys)
+    // Pick the domain id before touching any table so exhaustion of the
+    // CAP.ND space (or a full quarantine) leaves everything unchanged.
+    const u16 dom_id = AllocIsolatedDomainId(state, domains, max_domains);
+    if (dom_id == 0u)
     {
-        const u64 new_ctx_phys = ops.alloc_frame(ops.ctx);
-        if (new_ctx_phys == 0ULL)
-        {
-            VtdFreeSlptTreeWithOps(ops, iso_root_phys, state.agaw_levels);
-            return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
-        }
-
-        const auto* shared_ctx = static_cast<const volatile u64*>(ops.phys_to_virt(ops.ctx, state.context_table_phys));
-        auto* new_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, new_ctx_phys));
-        for (u32 i = 0u; i < kContextTableEntries * 2u; ++i)
-            new_ctx[i] = shared_ctx[i];
-
-        root[static_cast<u32>(bus) * 2u + 0u] = kRteLowPresent | (new_ctx_phys & kPhysAddrMask);
-        root[static_cast<u32>(bus) * 2u + 1u] = 0ULL;
-        bus_ctx_phys = new_ctx_phys;
-        root_entry_changed = true;
+        VtdFreeSlptTreeWithOps(ops, iso_root_phys, state.agaw_levels);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
     }
 
-    const u16 dom_id = static_cast<u16>(kFirstIsolatedDomainId + free_slot);
+    // Ensure Root[bus] points to a dedicated per-bus context table (clone shared CTEs on first split).
+    bool root_entry_changed = false;
+    auto split_r = SplitBusContextTable(ops, state, bus, &root_entry_changed);
+    if (!split_r.has_value())
+    {
+        VtdFreeSlptTreeWithOps(ops, iso_root_phys, state.agaw_levels);
+        return ::duetos::core::Err{split_r.error()};
+    }
+    const u64 bus_ctx_phys = split_r.value();
+
     const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
     auto* bus_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, bus_ctx_phys));
 
@@ -736,6 +848,91 @@ u32 CollectKernelUnityRegions(UnityRange* out, u32 capacity)
         *change_out = change;
 
     return dom_id;
+}
+
+::duetos::core::Result<void> VtdAssignLegacyIdentityWithOps(const PageTableMemOps& ops, VtdPagingState& state, u8 bus,
+                                                            u8 dev, u8 func, VtdContextChange* change_out)
+{
+    if (!OpsValid(ops) || state.root_table_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (dev >= 32u || func >= 8u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (!state.default_unity_only || state.legacy_slpt_root == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+
+    bool root_entry_changed = false;
+    auto split_r = SplitBusContextTable(ops, state, bus, &root_entry_changed);
+    if (!split_r.has_value())
+        return ::duetos::core::Err{split_r.error()};
+    auto* bus_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, split_r.value()));
+    const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
+
+    const u64 old_cte_lo = bus_ctx[ctx_idx * 2u + 0u];
+    const u64 old_cte_hi = bus_ctx[ctx_idx * 2u + 1u];
+    VtdContextChange change{};
+    change.source_id = EncodeBdf(bus, dev, func);
+    change.old_present = (old_cte_lo & kCteLowPresent) != 0ULL;
+    change.old_domain_id = static_cast<u16>((old_cte_hi >> kCteHighDomainShift) & 0xFFFFULL);
+    change.new_domain_id = kLegacyIdentityDomainId;
+    change.root_entry_changed = root_entry_changed;
+
+    // Same not-present transition as the isolated assign (Sec. 6.2.2.1).
+    bus_ctx[ctx_idx * 2u + 0u] = 0ULL;
+    bus_ctx[ctx_idx * 2u + 1u] =
+        AgawCteField(state.agaw_levels) | (static_cast<u64>(kLegacyIdentityDomainId) << kCteHighDomainShift);
+    bus_ctx[ctx_idx * 2u + 0u] = kCteLowPresent | kCteLowTtUntranslatedSlpt | (state.legacy_slpt_root & kPhysAddrMask);
+    if (change_out != nullptr)
+        *change_out = change;
+    return {};
+}
+
+::duetos::core::Result<void> VtdSetContextFpdWithOps(const PageTableMemOps& ops, VtdPagingState& state, u8 bus, u8 dev,
+                                                     u8 func, VtdContextChange* change_out)
+{
+    if (!OpsValid(ops) || state.root_table_phys == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+    if (dev >= 32u || func >= 8u)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    bool root_entry_changed = false;
+    auto split_r = SplitBusContextTable(ops, state, bus, &root_entry_changed);
+    if (!split_r.has_value())
+        return ::duetos::core::Err{split_r.error()};
+    auto* bus_ctx = static_cast<volatile u64*>(ops.phys_to_virt(ops.ctx, split_r.value()));
+    const u32 ctx_idx = (static_cast<u32>(dev) << 3u) | static_cast<u32>(func);
+    const u64 lo = bus_ctx[ctx_idx * 2u + 0u];
+    if ((lo & kCteLowPresent) == 0ULL)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotFound};
+    const u16 did = static_cast<u16>((bus_ctx[ctx_idx * 2u + 1u] >> kCteHighDomainShift) & 0xFFFFULL);
+
+    // A single 8-byte store of the low qword: translation fields unchanged,
+    // only FPD flips, so no intermediate state is inconsistent.
+    bus_ctx[ctx_idx * 2u + 0u] = lo | kCteLowFpd;
+
+    VtdContextChange change{};
+    change.source_id = EncodeBdf(bus, dev, func);
+    change.old_present = true;
+    change.old_domain_id = did;
+    change.new_domain_id = did;
+    change.root_entry_changed = root_entry_changed;
+    if (change_out != nullptr)
+        *change_out = change;
+    return {};
+}
+
+bool VtdQuarantineDomainId(VtdPagingState& state, u16 domain_id)
+{
+    if (DomainIdQuarantined(state, domain_id))
+        return true;
+    if (state.quarantined_count >= kMaxQuarantinedDomainIds)
+    {
+        // Cannot remember another poisoned id: refuse every future
+        // allocation rather than risk reusing it (AllocIsolatedDomainId).
+        state.quarantined_count = kMaxQuarantinedDomainIds + 1u;
+        return false;
+    }
+    state.quarantined_dids[state.quarantined_count++] = domain_id;
+    return true;
 }
 
 ::duetos::core::Result<void> VtdMapDevicePagesWithOps(const PageTableMemOps& ops, VtdDeviceDomain& domain, u64 iova,
@@ -969,6 +1166,20 @@ void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 
     }
     cfg.unity_regions = raw_unity;
     cfg.unity_region_count = raw_unity_count;
+    // DP-20: a Strict kernel boot never identity-maps 512 GiB for devices no
+    // driver claimed; unconverted drivers get the legacy identity domain.
+    cfg.strict_unity_only = true;
+    u32 did_limit = kDomainIdSpace;
+    for (u32 i = 0u; i < VtdIommuCount(); ++i)
+    {
+        if (const VtdIommuInfo* info = VtdGetIommu(i); info != nullptr)
+        {
+            const u32 unit_limit = VtdDomainIdLimitFromCap(info->cap_raw);
+            if (unit_limit < did_limit)
+                did_limit = unit_limit;
+        }
+    }
+    cfg.domain_id_limit = did_limit;
 
     auto built = VtdPagingBuildWithOps(KernelMemOps(), cfg);
     if (!built.has_value())
@@ -1159,6 +1370,65 @@ void VtdFreeSlptTreeWithOps(const PageTableMemOps& ops, u64 slpt_root_phys, u32 
 #endif
 }
 
+::duetos::core::Result<void> VtdAssignLegacyIdentity(u8 bus, u8 dev, u8 func)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    PreallocFramePool pool{};
+    if (!pool.Reserve(1u)) // possible per-bus context-table split
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    ::duetos::core::Result<void> r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    VtdContextChange change{};
+    {
+        sync::SpinLockGuard guard(g_vtd_paging_lock);
+        const u16 bdf = EncodeBdf(bus, dev, func);
+        bool isolated = false;
+        for (u32 i = 0u; i < kMaxIsolatedDomains; ++i)
+            isolated = isolated || (g_domains[i].active && g_domains[i].bdf == bdf);
+        if (isolated)
+            r = ::duetos::core::Err{::duetos::core::ErrorCode::Busy}; // a driver already isolated it
+        else
+            r = VtdAssignLegacyIdentityWithOps(pool.Ops(), g_state, bus, dev, func, &change);
+    }
+    pool.ReleaseUnused();
+    if (!r.has_value())
+        return r;
+    return VtdFlushContextChangeAllIommus(change);
+#else
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
+::duetos::core::Result<void> VtdSuppressDeviceFaults(u8 bus, u8 dev, u8 func)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (!g_initialized)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    PreallocFramePool pool{};
+    if (!pool.Reserve(1u))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::OutOfMemory};
+    ::duetos::core::Result<void> r = ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    VtdContextChange change{};
+    {
+        sync::SpinLockGuard guard(g_vtd_paging_lock);
+        r = VtdSetContextFpdWithOps(pool.Ops(), g_state, bus, dev, func, &change);
+    }
+    pool.ReleaseUnused();
+    if (!r.has_value())
+        return r;
+    return VtdFlushContextChangeAllIommus(change);
+#else
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+#endif
+}
+
 const VtdDeviceDomain* VtdLookupDeviceDomain(u8 bus, u8 dev, u8 func)
 {
 #if !defined(DUETOS_HOST_TEST)
@@ -1309,7 +1579,9 @@ const VtdDeviceDomain* VtdLookupDeviceDomainById(u16 domain_id)
     auto flush_r = VtdFlushAllIommusDomain(domain_id, /*inv_context=*/true);
     if (!flush_r.has_value())
     {
-        arch::SerialWrite("[vtd] destroy domain flush FAILED -- quarantining detached SLPT\n");
+        arch::SerialWrite("[vtd] destroy domain flush FAILED -- quarantining detached SLPT and domain id\n");
+        sync::SpinLockGuard guard(g_vtd_paging_lock);
+        (void)VtdQuarantineDomainId(g_state, domain_id);
         return flush_r;
     }
     if (detached_root != 0ULL)
@@ -1335,25 +1607,36 @@ void VtdPagingSelfTest()
     KASSERT(state.context_table_phys != 0ULL, "drivers/iommu/vtd_paging", "context table phys is zero");
     KASSERT(state.pdpt_phys != 0ULL, "drivers/iommu/vtd_paging", "PDPT phys is zero");
 
-    auto walk0 = VtdWalk(0, 0, 0, 0x0ULL);
-    KASSERT(walk0.has_value() && walk0.value() == 0x0ULL, "drivers/iommu/vtd_paging",
-            "walk(0,0,0, 0x0) should be identity");
-
-    auto walk1 = VtdWalk(0, 0, 0, 0x123456ULL);
-    KASSERT(walk1.has_value() && walk1.value() == 0x123456ULL, "drivers/iommu/vtd_paging",
-            "walk identity broke at offset within first GiB");
-
-    auto walk2 = VtdWalk(0, 0, 0, 0x40000000ULL);
-    KASSERT(walk2.has_value() && walk2.value() == 0x40000000ULL, "drivers/iommu/vtd_paging",
-            "walk identity broke at 1 GiB boundary");
-
-    auto walk3 = VtdWalk(0, 0, 0, (511ULL << 30u) | 0xDEADULL);
-    KASSERT(walk3.has_value() && walk3.value() == ((511ULL << 30u) | 0xDEADULL), "drivers/iommu/vtd_paging",
-            "walk identity broke at last PDPT entry");
-
-    auto walk4 = VtdWalk(1, 5, 3, 0xABCDEFULL);
-    KASSERT(walk4.has_value() && walk4.value() == 0xABCDEFULL, "drivers/iommu/vtd_paging",
-            "walk identity broke for non-zero source-id");
+    // Identity probes. In a Strict unity-only build the 512 GiB identity
+    // tree is the legacy domain's: walk it directly, and require the
+    // default domain (every unclaimed device) to translate a probe address
+    // only when a unity region covers it.
+    const u64 kProbes[] = {0x0ULL, 0x123456ULL, 0x40000000ULL, (511ULL << 30u) | 0xDEADULL};
+    UnityRange unity[kMaxMergeUnityInputs]{};
+    const u32 unity_count = CollectKernelUnityRegions(unity, kMaxMergeUnityInputs);
+    for (const u64 probe : kProbes)
+    {
+        const u64 identity_root = state.default_unity_only ? state.legacy_slpt_root : state.default_slpt_root;
+        if (!state.passthrough_hw)
+        {
+            auto id_walk = VtdWalkRootWithOps(KernelMemOps(), identity_root, state.agaw_levels, probe);
+            KASSERT(id_walk.has_value() && id_walk.value() == probe, "drivers/iommu/vtd_paging",
+                    "identity tree does not translate a probe address 1:1");
+        }
+        auto dev_walk = VtdWalk(1, 5, 3, probe);
+        const bool covered =
+            UnityRegionsOverlapSpan(unity, unity_count, probe & ~0xFFFULL, (probe & ~0xFFFULL) + 4096u);
+        if (state.default_unity_only && !covered)
+        {
+            KASSERT(!dev_walk.has_value(), "drivers/iommu/vtd_paging",
+                    "Strict default domain reaches an address no unity region covers");
+        }
+        else
+        {
+            KASSERT(dev_walk.has_value() && dev_walk.value() == probe, "drivers/iommu/vtd_paging",
+                    "default domain does not translate a mapped probe address 1:1");
+        }
+    }
 
     if (!state.passthrough_hw)
     {

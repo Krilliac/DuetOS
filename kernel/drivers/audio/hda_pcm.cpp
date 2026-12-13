@@ -3,7 +3,8 @@
  *
  * See hda_pcm.h for the contract. Ownership and threading:
  *   - g_streams[] is a fixed table (one playback, one capture slot). Each
- *     open stream owns two DMA-coherent DMA32 allocations (BDL page + ring)
+ *     open stream owns two DMA-coherent DMA32 allocations (BDL page + ring),
+ *     both mapped in the controller's DMA domain (hda::ControllerDmaDevice),
  *     and one armed stream descriptor; HdaPcmClose returns all three.
  *   - Open / Start / Stop / Close issue codec verbs and MMIO and run in task
  *     context; they are not re-entrant with each other for the same slot
@@ -150,10 +151,15 @@ u32 SampleDmaPos(const PcmStream& s)
         pin = p.value().pin_node;
     }
 
-    auto bdl_r = mm::AllocDmaCoherent(kHdaBdlBytes, mm::Zone::Dma32);
+    // The controller DMAs the BDL and the ring: both are mapped in its
+    // IOMMU domain (DP-20). No DMA identity means the controller went away.
+    mm::DmaDevice* const dma_dev = ControllerDmaDevice();
+    if (dma_dev == nullptr)
+        return fail(::duetos::core::ErrorCode::NotReady);
+    auto bdl_r = mm::AllocDmaCoherent(*dma_dev, kHdaBdlBytes, mm::Zone::Dma32);
     if (!bdl_r.has_value())
         return fail(bdl_r.error());
-    auto ring_r = mm::AllocDmaCoherent(ring_bytes, mm::Zone::Dma32);
+    auto ring_r = mm::AllocDmaCoherent(*dma_dev, ring_bytes, mm::Zone::Dma32);
     if (!ring_r.has_value())
     {
         mm::FreeDmaCoherent(bdl_r.value());

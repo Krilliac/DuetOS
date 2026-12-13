@@ -73,7 +73,15 @@ struct DmaBuffer
     PhysAddr phys;
     u64 size;
 };
-inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(u64, Zone)
+// The real registry slot type stays incomplete here: the host attach always
+// refuses, so no DmaDevice is ever dereferenced.
+using DmaDevice = ::duetos::mm::DmaDevice;
+inline ::duetos::core::Result<DmaDevice*> DmaDeviceAttach(u16, u8, u8, u8, const char*)
+{
+    return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
+}
+inline void DmaDeviceDetach(DmaDevice*) {}
+inline ::duetos::core::Result<DmaBuffer> AllocDmaCoherent(DmaDevice&, u64, Zone)
 {
     return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
 }
@@ -628,6 +636,9 @@ struct HdaState
 {
     AudioControllerInfo controller;
     mm::DmaBuffer dma;
+    // DMA identity of `controller` (DP-20). Attached in BringUp before bus
+    // mastering, detached by a complete Teardown. Non-owning registry slot.
+    mm::DmaDevice* dma_device;
     bool live;
     bool use_ici; // sticky: CORB/RIRB stalled, use Immediate Command IF
     u16 corb_wp;
@@ -1535,6 +1546,18 @@ void TeardownMsi(const AudioControllerInfo& a)
     if (target.mmio_virt == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 
+    // DP-20: claim the controller's DMA identity BEFORE bus mastering, so an
+    // isolated domain (Strict IOMMU) is in place before the controller can
+    // issue its first DMA. Idempotent per BDF (a re-BringUp after a Teardown
+    // that kept its buffers gets the same slot). A failed attach (domain pool
+    // exhausted, IOMMU flush failure) means the driver must not bind.
+    auto dma_dev = mm::DmaDeviceAttach(0, target.bus, target.device, target.function, "hda");
+    if (!dma_dev.has_value())
+    {
+        KLOG_WARN("drivers/audio/hda", "DMA domain attach failed; controller not brought up");
+        return ::duetos::core::Err{dma_dev.error()};
+    }
+
     // Ensure memory-space decode + PCI Bus Master Enable are set (Teardown clears BME).
     const pci::DeviceAddress pci_addr{target.bus, target.device, target.function, 0};
     const u16 pci_cmd = pci::PciConfigRead16(pci_addr, 0x04);
@@ -1571,10 +1594,16 @@ void TeardownMsi(const AudioControllerInfo& a)
     }
     Mmio16Write(target, kHdaRegStatests, statests);
 
-    auto r = mm::AllocDmaCoherent(kHdaScratchBytes, mm::Zone::Dma32);
+    // CORB / RIRB / DMA position buffer: mapped in the controller's domain.
+    auto r = mm::AllocDmaCoherent(*dma_dev.value(), kHdaScratchBytes, mm::Zone::Dma32);
     if (!r.has_value())
+    {
+        // Nothing of ours is in the domain: tear it down (device blocked).
+        mm::DmaDeviceDetach(dma_dev.value());
         return ::duetos::core::Err{r.error()};
+    }
     g.dma = r.value();
+    g.dma_device = dma_dev.value();
     g.live = true;
     JackInvReset();
 
@@ -1892,7 +1921,12 @@ void Teardown()
         return;
     }
 
+    // Unmapped from the domain before the frames are released (leaked if the
+    // unmap fails). Then the domain itself goes: the controller is blocked,
+    // and any BDL / PCM ring a stream layer still holds is unmapped with it
+    // (its later FreeDmaCoherent finds no mapping and just frees).
     mm::FreeDmaCoherent(g.dma);
+    mm::DmaDeviceDetach(g.dma_device);
     g = {};
 }
 
@@ -1909,6 +1943,11 @@ bool IsPosBufEnabled()
 const AudioControllerInfo* ActiveController()
 {
     return g.brought_up ? &g.controller : nullptr;
+}
+
+::duetos::mm::DmaDevice* ControllerDmaDevice()
+{
+    return g.brought_up ? g.dma_device : nullptr;
 }
 
 u32 CodecVendorId(u8 slot)

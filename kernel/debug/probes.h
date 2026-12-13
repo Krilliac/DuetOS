@@ -422,6 +422,11 @@ enum class ProbeId : u8
     // value = 1.
     kBootSlotEspUnselected,
 
+    // The IOMMU recorded a DMA fault: a device touched an address outside
+    // its domain (drivers/iommu/iommu.cpp IommuFaultPoll). ArmedLog;
+    // value = (source-id << 48) | faulting page address.
+    kIommuDmaFault,
+
     kCount, // sentinel
 };
 

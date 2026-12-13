@@ -70,6 +70,10 @@ struct PcnetCtx
     bool gone;
     bool s3_suspended;
 
+    // DP-20 DMA identity, attached in AllocateDmaStorage before BME is ever
+    // set; every buffer below is mapped in its domain. Non-owning registry
+    // slot, released by FreeDmaStorage after the buffers are unmapped.
+    mm::DmaDevice* dma_device;
     mm::DmaBuffer init_dma;
     mm::DmaBuffer rx_ring_dma;
     mm::DmaBuffer tx_ring_dma;
@@ -170,6 +174,7 @@ void ClearRuntimeFields(PcnetCtx& ctx)
     __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
     __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.s3_suspended = false;
+    KASSERT(ctx.dma_device == nullptr, "drivers/net/pcnet", "clear with DMA identity attached");
     ctx.init_dma = {};
     ctx.rx_ring_dma = {};
     ctx.tx_ring_dma = {};
@@ -355,6 +360,13 @@ void FreeDmaStorage(PcnetCtx& ctx)
     mm::FreeDmaCoherent(ctx.tx_ring_dma);
     mm::FreeDmaCoherent(ctx.rx_buf_dma);
     mm::FreeDmaCoherent(ctx.tx_buf_dma);
+    // Destroy the domain only after every buffer was unmapped (or leaked on
+    // unmap failure); the device is blocked fail-closed afterwards.
+    if (ctx.dma_device != nullptr)
+    {
+        mm::DmaDeviceDetach(ctx.dma_device);
+        ctx.dma_device = nullptr;
+    }
     ctx.init_dma = {};
     ctx.rx_ring_dma = {};
     ctx.tx_ring_dma = {};
@@ -367,27 +379,46 @@ void FreeDmaStorage(PcnetCtx& ctx)
     ctx.tx_buffers = nullptr;
 }
 
+// Claims the function's DMA identity (BME is still off: SaveAndDisarmPci ran
+// first and only InitializeAndStart sets it) and allocates every buffer the
+// controller can reach through it. A failed attach (IOMMU domain pool
+// exhausted, flush failure) refuses the bind. On any failure the caller's
+// rollback runs FreeDmaStorage, which unmaps what was mapped and detaches.
 bool AllocateDmaStorage(PcnetCtx& ctx, const NicInfo& nic)
 {
-    auto init = mm::AllocDmaCoherent(sizeof(contract::PcnetInitBlock), mm::Zone::Dma32);
+    auto dma_device =
+        mm::DmaDeviceAttach(0, ctx.pci_address.bus, ctx.pci_address.device, ctx.pci_address.function, "pcnet");
+    if (!dma_device)
+    {
+        KLOG_WARN_V("drivers/net/pcnet", "DMA domain attach failed; controller not bound",
+                    static_cast<u64>(dma_device.error()));
+        return false;
+    }
+    ctx.dma_device = dma_device.value();
+
+    auto init = mm::AllocDmaCoherent(*ctx.dma_device, sizeof(contract::PcnetInitBlock), mm::Zone::Dma32);
     if (!init)
         return false;
     ctx.init_dma = init.value();
 
-    auto rx_ring = mm::AllocDmaCoherent(contract::kRxRingSlots * sizeof(contract::PcnetDescriptor), mm::Zone::Dma32);
+    auto rx_ring = mm::AllocDmaCoherent(*ctx.dma_device, contract::kRxRingSlots * sizeof(contract::PcnetDescriptor),
+                                        mm::Zone::Dma32);
     if (!rx_ring)
         return false;
     ctx.rx_ring_dma = rx_ring.value();
-    auto tx_ring = mm::AllocDmaCoherent(contract::kTxRingSlots * sizeof(contract::PcnetDescriptor), mm::Zone::Dma32);
+    auto tx_ring = mm::AllocDmaCoherent(*ctx.dma_device, contract::kTxRingSlots * sizeof(contract::PcnetDescriptor),
+                                        mm::Zone::Dma32);
     if (!tx_ring)
         return false;
     ctx.tx_ring_dma = tx_ring.value();
 
-    auto rx_buffers = mm::AllocDmaCoherent(u64(contract::kRxRingSlots) * contract::kBufferBytes, mm::Zone::Dma32);
+    auto rx_buffers =
+        mm::AllocDmaCoherent(*ctx.dma_device, u64(contract::kRxRingSlots) * contract::kBufferBytes, mm::Zone::Dma32);
     if (!rx_buffers)
         return false;
     ctx.rx_buf_dma = rx_buffers.value();
-    auto tx_buffers = mm::AllocDmaCoherent(u64(contract::kTxRingSlots) * contract::kBufferBytes, mm::Zone::Dma32);
+    auto tx_buffers =
+        mm::AllocDmaCoherent(*ctx.dma_device, u64(contract::kTxRingSlots) * contract::kBufferBytes, mm::Zone::Dma32);
     if (!tx_buffers)
         return false;
     ctx.tx_buf_dma = tx_buffers.value();

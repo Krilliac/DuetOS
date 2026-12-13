@@ -2,7 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
-#include "drivers/iommu/vtd.h"
+#include "drivers/iommu/iommu.h"
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/usb/xhci.h"
@@ -565,10 +565,11 @@ void RegisterHeartbeatKstats()
         FaultDomainTick();
         LogWithValue(LogLevel::Info, "kheartbeat", "fault_domains_count", FaultDomainCount());
 
-        // Poll the IOMMU for DMA faults a rogue/buggy device raised since
-        // the last beat. Silent when clean; no-op when VT-d isn't enabled.
-        // Bridges the gap until a fault MSI/IRQ handler lands.
-        ::duetos::drivers::iommu::VtdFaultPoll();
+        // Drain IOMMU DMA faults (VT-d fault records the IRQ left plus the
+        // AMD-Vi event log, which has no interrupt yet) into the fault ring
+        // and report them per device. Silent when clean; no-op without an
+        // IOMMU.
+        (void)::duetos::drivers::iommu::IommuFaultPoll();
 
         // Sweep the storage controllers for surprise-removal: a SATA
         // drive or NVMe controller unplugged while idle never raises an

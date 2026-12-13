@@ -19,23 +19,19 @@
  * An optional statsq (queue 2) carries host-pollable guest
  * memory statistics.
  *
- * v0 (this file): probe + feature negotiate + read num_pages /
- * actual from device_cfg + log them. No queue setup, no
- * inflate/deflate dispatch yet. The point of v0 is twofold:
+ * This file: probe + feature negotiate, inflateq + deflateq, and
+ * VirtioBalloonReconcile, which reads the host's num_pages target,
+ * allocates (inflate) or returns (deflate) pages in bounded steps
+ * (virtio_irq_contract::ComputeBalloonStep), posts their PFNs on the
+ * matching queue, and reports acknowledged pages through `actual`. No
+ * statsq. Policy ("when does the kernel agree to give up memory?") stays
+ * the step planner's.
  *
- *   - Make balloon devices SHOW UP in the boot log + the
- *     fabric's `VirtioStats` instead of being silently ignored.
- *   - Lay the device_cfg-layout groundwork so the next slice
- *     just adds the queues + the inflate handler.
- *
- * Once the queues land, the inflate handler reads the current
- * num_pages, computes the delta against `actual`, allocates
- * pages via `mm::AllocateFrame`, writes their PFNs to the
- * inflateq, and bumps `actual`. The deflate handler runs the
- * reverse path on host-issued shrink. Both are spec-pure; the
- * complexity is policy ("when does the kernel agree to give up
- * memory?" / "how do we avoid OOM-induced thrash?") — that
- * lands with a real hypervisor workload, not as a bare driver.
+ * DMA (DP-20): the device reads exactly one guest buffer, the PFN array
+ * page, so only that page (and the queue rings) is mapped in the device's
+ * DMA domain. Ballooned frames are handed over by PFN: the device never
+ * DMAs into them, so they are deliberately NOT mapped — a buggy or hostile
+ * device cannot reach guest memory through the balloon.
  */
 
 namespace duetos::drivers::virtio
@@ -63,6 +59,10 @@ struct BalloonState
     sync::SpinLock vq_lock;
     mm::PhysAddr pfn_buf_phys;
     u32* pfn_buf_virt;
+    // DMA identity the PFN page is mapped in (captured at allocation:
+    // VirtioPciParkUnclaimed clears layout.dma_device before the page is
+    // freed). Non-owning.
+    mm::DmaDevice* pfn_buf_dma;
     u32 held_count;
     // Pages the device has acknowledged as inflated: what `actual` reports.
     // held_count additionally includes an inflate batch still in flight.
@@ -192,6 +192,8 @@ u32 VirtioBalloonReconcile()
         for (u32 i = 0; i < plan.step_pages && g_balloon.held_count < virtio_irq_contract::kBalloonMaxInflatedFrames;
              ++i)
         {
+            // Plain frame, never mapped in the device's DMA domain: the host
+            // takes it by PFN, the device does not DMA into it.
             auto frame_r = mm::AllocateFrame();
             if (!frame_r)
                 break;
@@ -293,18 +295,20 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    auto pfn_phys_r = mm::AllocateFrame();
-    if (!pfn_phys_r)
+    // The PFN array is the one buffer the device reads: zeroed and mapped in
+    // the device's DMA domain.
+    u64 pfn_phys = 0;
+    void* pfn_virt = nullptr;
+    if (!VirtioDmaAllocPage(&layout, &pfn_phys, &pfn_virt))
     {
         VirtioQueueTeardown(&g_balloon.deflateq);
         VirtioQueueTeardown(&g_balloon.inflateq);
         KLOG_WARN("drivers/virtio/balloon", "PFN scratch page alloc failed");
         return false;
     }
-    g_balloon.pfn_buf_phys = pfn_phys_r.value();
-    g_balloon.pfn_buf_virt = static_cast<u32*>(mm::PhysToVirt(g_balloon.pfn_buf_phys));
-    for (u32 i = 0; i < 1024; ++i)
-        g_balloon.pfn_buf_virt[i] = 0;
+    g_balloon.pfn_buf_phys = pfn_phys;
+    g_balloon.pfn_buf_virt = static_cast<u32*>(pfn_virt);
+    g_balloon.pfn_buf_dma = layout.dma_device;
 
     VirtioQueue* const queues[2] = {&g_balloon.inflateq, &g_balloon.deflateq};
     g_balloon.irq_vector = VirtioBindQueuesMsix(&layout, queues, 2, VirtioBalloonIrqHandler);
@@ -375,6 +379,7 @@ void VirtioBalloonQuiesce()
         g_balloon.deflateq = {};
         g_balloon.pfn_buf_phys = mm::kNullFrame;
         g_balloon.pfn_buf_virt = nullptr;
+        g_balloon.pfn_buf_dma = nullptr;
         g_balloon.layout = {};
         g_balloon.q_done = 0;
         sync::SpinLockRelease(g_balloon.vq_lock, flags);
@@ -392,9 +397,13 @@ void VirtioBalloonQuiesce()
     VirtioQueueTeardown(&g_balloon.deflateq);
     if (g_balloon.pfn_buf_phys != mm::kNullFrame)
     {
-        mm::FreeFrame(g_balloon.pfn_buf_phys);
+        // Unmapped from the domain first (leaked if the unmap fails).
+        VirtioPciLayout owner = {};
+        owner.dma_device = g_balloon.pfn_buf_dma;
+        VirtioDmaFreePage(&owner, g_balloon.pfn_buf_phys);
         g_balloon.pfn_buf_phys = mm::kNullFrame;
         g_balloon.pfn_buf_virt = nullptr;
+        g_balloon.pfn_buf_dma = nullptr;
     }
     g_balloon.layout = {};
     g_balloon.q_done = 0;

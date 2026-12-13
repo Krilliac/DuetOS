@@ -2,6 +2,8 @@
 
 #include "drivers/iommu/vtd_regs.h"
 #if !defined(DUETOS_HOST_TEST)
+#include "acpi/acpi.h"
+#include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
@@ -14,6 +16,8 @@
 #include "mm/paging.h"
 #include "sync/spinlock.h"
 #else
+#include "drivers/iommu/iommu.h" // IrEnableGuard
+
 #include <atomic>
 #include <mutex>
 #endif
@@ -50,7 +54,13 @@ struct VtdQiRingState
 
 constinit VtdIntrRemapTable g_live_vtd_ir_table{};
 constinit VtdQiRingState g_vtd_qi_rings[kMaxIommus]{};
+// Published with a release store once the live IRT is fully programmed;
+// read with acquire (VtdIntrRemapActive / VtdLiveIntrRemapTable).
 constinit bool g_vtd_ir_active = false;
+// Held (IrEnableGuard) for the whole of VtdEnableIntrRemapAll.
+constinit bool g_vtd_ir_enable_busy = false;
+// Writer serialisation for the interrupt-remap enable path: IrEnableGuard
+// (iommu.h).
 
 // Per-unit lock serialising every invalidation submission (QI ring tail,
 // CCMD / IOTLB registers) and the GCMD sequences of interrupt-remapping
@@ -94,6 +104,10 @@ constinit bool g_fault_irq_armed = false;
 constexpr u64 kMaxIrqSerialFaultLogs = 8;
 
 // IRQ-safe snapshot synchronization for g_last_fault_record (zero logging while held).
+// Fault sink (iommu.cpp's lock-free ring). Read with an acquire load from
+// the IRQ path; written once at enable time.
+constinit VtdFaultSink g_vtd_fault_sink = nullptr;
+
 void StoreLastFaultRecord(const VtdFaultRecord& rec)
 {
 #if defined(DUETOS_HOST_TEST)
@@ -1484,10 +1498,53 @@ void RollbackIntrRemapUnitLocked(u32 unit, const VtdIrUnitSnapshot& snap, bool w
 
 } // namespace
 
+#if !defined(DUETOS_HOST_TEST)
+namespace
+{
+
+// Route every IOAPIC pin through the IRT (VtdIoapicRteRemapHook) when each
+// MADT IOAPIC has a DRHD device scope naming its source-id; otherwise keep
+// the compatibility format for all of them (a pin of an unscoped IOAPIC would
+// otherwise stay masked forever) and say so.
+// GAP: Compatibility Format Interrupts stay allowed (GCMD.CFI) because MSI /
+// MSI-X are not routed through the IRT yet (PciMsixRouteSimple does not call
+// IommuAllocIntrRemapEntry) — revisit when the PCI MSI path is converted.
+void InstallVtdIoapicRemap()
+{
+    const u64 n = acpi::IoApicCount();
+    for (u64 i = 0u; i < n; ++i)
+    {
+        u16 sid = 0u;
+        const u8 id = acpi::IoApic(i).id;
+        if (!DmarIoapicSourceId(id, &sid))
+        {
+            arch::SerialWrite("[vtd] intremap ioapic id=");
+            SerialWriteDec(id);
+            arch::SerialWrite(" has no DRHD scope: IOAPIC pins stay in compatibility format\n");
+            return;
+        }
+        arch::SerialWrite("[vtd] intremap ioapic id=");
+        SerialWriteDec(id);
+        arch::SerialWrite(" sid=");
+        SerialWriteHex64(sid);
+        arch::SerialWrite("\n");
+    }
+    if (n == 0u)
+        return;
+    if (!arch::IoApicSetRteRemapHook(&VtdIoapicRteRemapHook))
+        arch::SerialWrite("[vtd] intremap: IOAPIC RTE hook refused an already-routed pin; RTEs restored\n");
+}
+
+} // namespace
+#endif
+
 ::duetos::core::Result<void> VtdEnableIntrRemapAll(bool wait_hw_ready)
 {
     if (!VtdAvailable())
         return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+    IrEnableGuard enable_guard(&g_vtd_ir_enable_busy);
+    if (!enable_guard.Owned())
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
 
 #if !defined(DUETOS_HOST_TEST)
     const u8 dmar_flags = DmarPresent() ? DmarHeaderFlags() : 0u;
@@ -1607,7 +1664,7 @@ void RollbackIntrRemapUnitLocked(u32 unit, const VtdIrUnitSnapshot& snap, bool w
                 VtdUnitLockGuard guard(g_vtd_unit_locks[u]);
                 RollbackIntrRemapUnitLocked(u, snaps[u], wait_hw_ready);
             }
-            g_vtd_ir_active = false;
+            __atomic_store_n(&g_vtd_ir_active, false, __ATOMIC_RELEASE);
 #if !defined(DUETOS_HOST_TEST)
             arch::SerialWrite("[vtd] iommu[");
             SerialWriteDec(i);
@@ -1625,7 +1682,7 @@ void RollbackIntrRemapUnitLocked(u32 unit, const VtdIrUnitSnapshot& snap, bool w
             all_cfi_acked = false;
     }
 
-    g_vtd_ir_active = true;
+    __atomic_store_n(&g_vtd_ir_active, true, __ATOMIC_RELEASE);
 #if !defined(DUETOS_HOST_TEST)
     IommuAttachVtdIntrRemapTable(&g_live_vtd_ir_table);
     arch::SerialWrite("[vtd] intremap enabled irta=");
@@ -1636,6 +1693,7 @@ void RollbackIntrRemapUnitLocked(u32 unit, const VtdIrUnitSnapshot& snap, bool w
     SerialWriteDec(g_iommu_count);
     arch::SerialWrite(" cfi=");
     arch::SerialWrite(all_cfi_acked ? "acked\n" : "unacked\n");
+    InstallVtdIoapicRemap();
 #else
     (void)all_cfi_acked;
 #endif
@@ -1644,12 +1702,14 @@ void RollbackIntrRemapUnitLocked(u32 unit, const VtdIrUnitSnapshot& snap, bool w
 
 bool VtdIntrRemapActive()
 {
-    return g_vtd_ir_active;
+    return __atomic_load_n(&g_vtd_ir_active, __ATOMIC_ACQUIRE);
 }
 
 VtdIntrRemapTable* VtdLiveIntrRemapTable()
 {
-    return (g_vtd_ir_active && g_live_vtd_ir_table.Initialized()) ? &g_live_vtd_ir_table : nullptr;
+    return (__atomic_load_n(&g_vtd_ir_active, __ATOMIC_ACQUIRE) && g_live_vtd_ir_table.Initialized())
+               ? &g_live_vtd_ir_table
+               : nullptr;
 }
 
 u32 VtdEncodeRemappableMsiAddress(u16 handle, bool shv)
@@ -2099,6 +2159,8 @@ u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, boo
         // RW1C the F bit (bit 63 of high word) to release the hardware slot.
         WriteReg64(mmio, off + 8u, kFrcdFaultBit);
         ++drained;
+        if (const VtdFaultSink sink = __atomic_load_n(&g_vtd_fault_sink, __ATOMIC_ACQUIRE); sink != nullptr)
+            sink(rec.sid, rec.addr, rec.reason, rec.write);
         if (last_out != nullptr)
         {
             *last_out = rec;
@@ -2239,7 +2301,14 @@ VtdFaultRecord VtdDecodeFault(u64 low, u64 high)
     r.reason = static_cast<u8>((high >> 32) & 0xFFULL);
     r.sid = static_cast<u16>(high & 0xFFFFULL);
     r.addr = low & ~0xFFFULL; // page-aligned faulting address
+    // T (FRCD bit 126 = high bit 62): 0 = write request, 1 = read request.
+    r.write = ((high >> 62) & 1ULL) == 0;
     return r;
+}
+
+void VtdSetFaultSink(VtdFaultSink sink)
+{
+    __atomic_store_n(&g_vtd_fault_sink, sink, __ATOMIC_RELEASE);
 }
 
 void VtdFaultPoll()
@@ -2385,7 +2454,8 @@ void VtdResetForHostTest()
     }
     for (u32 i = 0u; i < kVtdDefaultIrteEntries; ++i)
         g_host_vtd_irt_storage[i] = VtdIrte{};
-    g_vtd_ir_active = false;
+    __atomic_store_n(&g_vtd_ir_active, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vtd_ir_enable_busy, false, __ATOMIC_RELEASE);
     g_host_mmio_write_hook = nullptr;
 }
 
