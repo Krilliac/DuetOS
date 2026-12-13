@@ -43,13 +43,13 @@ RGBA canvas, then blits to the window.
 
 | Area | Files | What's REAL |
 |------|-------|-------------|
-| HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery. Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
+| HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery, raw-text elements (`script`/`style`/`title`/`textarea`) that close only on `</tag` followed by whitespace, `/` or `>` (so `</scripture>` inside a script stays text). Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
 | CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases, `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode`, `contains`), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
 | JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
-| Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
+| Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS (full 16-bit compare at depth 16), **APNG**. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
 
 ## Native-stack safety (important)
 
@@ -108,6 +108,7 @@ stack is not an arena slot) and every one of those walkers uses it:
 | `ContainsBlockDescendant`, `LayoutBlock` ⇄ `LayoutBlockInInline` ⇄ `LayoutFlexContainer` | `layout.cpp`, `layout_flex.cpp` | no boxes for the subtree (plus bounded `kMaxFlexMeasureOps` / `kMaxFlexRelayoutOps` work budgets) |
 | `CollectInlineRuns` | `layout_inline.cpp` | text not collected into runs |
 | `FindById`, `CollectByTag`, `CollectByClass`, `QueryFindFirst`, `QueryCollect`, `SerializeChildren` | `js_dom.cpp` | iterative pre-order walk via intrusive DOM links (`NextInSubtree`, O(1) stack) |
+| `GatherStyles`, `RunScripts`, `ExtractHtmlTitle` | `apps/browser.cpp` | iterative document-order walk via intrusive DOM links (O(1) stack, bounded by `Arena::kMaxNodes`) |
 
 Every bail is a **visual degradation, never a fault**.
 
@@ -273,8 +274,27 @@ live path.
   (`grid-template-columns`/`rows`, `fr`/`px`/`repeat`/`gap`), HTML tables,
   block-in-inline decoration splitting, per-edge borders, `<template>` inert
   fragments, and HTML5 table foster-parenting (`tests/host/test_web_layout_wave12.cpp`).
-- **CSS:** compound/complex `:not(...)` and `:has(...)`, `:empty`,
-  multi-class compounds, `!important` cascade ordering, 1/2/3/4-value
+- **Layout (scrolling):** layout places every display item at its
+  `scrollY = 0` position and stamps a `ScrollAnchor` (`display_list.h`) on
+  `position: fixed` and `position: sticky` subtrees; the painter and the
+  browser hit-tester add `ScrollAnchorDy(anchor, scrollY)` at the live scroll
+  offset, so a fixed header stays in view and a sticky box sticks at its
+  `top`/`bottom` inset until its containing block runs out
+  (`tests/host/test_web_render_h8.cpp`). `LayoutDocument` takes the viewport
+  height (the browser passes its live body band and re-lays the page out from
+  `BrowserTick` when the window size changes); the width-only overload keeps
+  a 600 px default for headless callers. Fixed items add no scrollable page
+  height. GAP: a sticky box inside an `overflow` clip stays in flow (nested
+  scrollports never scroll), horizontal stickiness is resolved at
+  `scrollX = 0` only (there is no horizontal page scroll), and nested sticky
+  boxes follow only the outermost sticky ancestor.
+- **CSS:** every rule that matches an element takes part in its cascade
+  (the matched-rule scratch is sized to the sheet's rule count and heap
+  sorted, O(n log n)); the sort key gives origin, specificity and the full
+  32-bit source order separate bit ranges, so a sheet past 65535 rules
+  cannot let source order outrank specificity. Compound/complex `:not(...)`
+  and `:has(...)`, `:empty`, multi-class compounds, `!important` cascade
+  ordering, 1/2/3/4-value
   `margin`/`padding` shorthands, `#rgba`/`#rrggbbaa` hex colours, and
   `em`/`rem` length units are supported. Still out of scope: `:nth-col` /
   column combinator (`||`) and dynamic/state pseudo-classes
@@ -301,8 +321,12 @@ live path.
   doesn't hoist the ancestor's border box); the block-in-inline split
   doesn't re-draw the inline element's own borders/padding; monospace
   metrics only.
-- **PNG:** no APNG, gamma/ICC colour management, or ancillary chunks
-  beyond tRNS.
+- **PNG:** APNG (`PngIsApng` / `PngDecodeApng`: acTL/fcTL/fdAT, dispose +
+  blend ops) is supported, and a frame's IDAT/fdAT data may follow ancillary
+  chunks after its fcTL. 16-bit gray/RGB tRNS compares all 16 bits of a
+  sample (8-bit and sub-byte depths use the sample's low byte). No
+  gamma/ICC colour management; ancillary chunks other than tRNS are walked
+  past, not interpreted.
 - **TLS trust:** HTTPS verifies the server's full chain against x509's
   embedded **real** roots (incl. ISRG Root X1) — see
   `apps/browser.cpp::BrowserCertVerify`. Any certificate acting as an

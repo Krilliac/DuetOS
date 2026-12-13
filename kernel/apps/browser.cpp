@@ -155,6 +155,15 @@ struct State
     duetos::web::DisplayList* render_dl;
     i32 render_total_h;
     u32 render_viewport_w;
+    // Live body-band height (device px), recorded by DrawBody and the
+    // reflow check; the next layout resolves `position: fixed` / `sticky`
+    // and the root containing block against it. 0 = not known yet (the
+    // layout engine's 600 px default).
+    u32 render_viewport_h;
+    // Viewport the CURRENT render_dl was laid out at. The reflow check
+    // re-lays the page out when the live body band no longer matches.
+    u32 render_layout_w;
+    u32 render_layout_h;
     volatile bool render_ready;
 
     // True when the most recent fetch ENDED IN FAILURE (bad URL, DNS,
@@ -174,6 +183,9 @@ struct State
     struct LinkRect
     {
         duetos::web::Rect rect;
+        // How the rect moves with the scroll offset (a link inside a fixed
+        // header stays put); copied from the display items it covers.
+        duetos::web::ScrollAnchor scroll;
         char href[kUrlCap];
     };
     LinkRect link_rects[kLinkRectCap];
@@ -394,6 +406,8 @@ struct TabRuntime
     duetos::web::DisplayList* render_dl = nullptr;
     i32 render_total_h = 0;
     u32 render_viewport_w = 0;
+    u32 render_layout_w = 0;
+    u32 render_layout_h = 0;
     bool render_ready = false;
     bool last_fetch_failed = false;
 
@@ -433,6 +447,8 @@ struct TabRuntime
         render_dl = nullptr;
         render_total_h = 0;
         render_viewport_w = 0;
+        render_layout_w = 0;
+        render_layout_h = 0;
         render_ready = false;
         last_fetch_failed = false;
         page_ctx = nullptr;
@@ -555,6 +571,8 @@ void SaveActiveTabRuntime(u32 tab_id)
     tr->render_dl = g_state.render_dl;
     tr->render_total_h = g_state.render_total_h;
     tr->render_viewport_w = g_state.render_viewport_w;
+    tr->render_layout_w = g_state.render_layout_w;
+    tr->render_layout_h = g_state.render_layout_h;
     tr->render_ready = g_state.render_ready;
     tr->last_fetch_failed = g_state.last_fetch_failed;
     tr->page_ctx = g_state.page_ctx;
@@ -593,6 +611,8 @@ bool RestoreTabRuntime(u32 tab_id)
     g_state.render_dl = tr->render_dl;
     g_state.render_total_h = tr->render_total_h;
     g_state.render_viewport_w = tr->render_viewport_w;
+    g_state.render_layout_w = tr->render_layout_w;
+    g_state.render_layout_h = tr->render_layout_h;
     g_state.render_ready = tr->render_ready;
     g_state.last_fetch_failed = tr->last_fetch_failed;
     g_state.page_ctx = tr->page_ctx;
@@ -609,7 +629,8 @@ bool RestoreTabRuntime(u32 tab_id)
     return tr->render_ready && tr->render_dl != nullptr;
 }
 
-void MaybeReflowForDockChange();
+bool MaybeReflowForDockChange();
+u32 ContentViewHeight();
 void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 html_len);
 bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 respCap, u32* respLen, u32* httpStatus,
                                void* ctx);
@@ -2948,16 +2969,26 @@ void KickImageFetch()
     }
 }
 
-// Concatenate every <style> element's text into `out` (recursive walk),
-// NUL-terminated, truncated to cap-1.
-u32 GatherStyles(const duetos::web::Node* node, char* out, u32 cap, u32 len)
+// Concatenate every <style> element's text under `root` into `out`,
+// NUL-terminated, truncated to cap-1. Iterative pre-order walk over the
+// parent / firstChild / nextSibling links: a JS-built DOM chain can be
+// Arena::kMaxNodes (4096) deep, and one native frame per level would
+// overrun the 128 KiB kernel stack (the relayout runs on the compositor
+// and fetch threads).
+u32 GatherStyles(const duetos::web::Node* root, char* out, u32 cap)
 {
     using duetos::web::NodeKind;
-    for (const duetos::web::Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+    if (out == nullptr || cap == 0)
+        return 0;
+    u32 len = 0;
+    const duetos::web::Node* cur = (root != nullptr) ? root->firstChild : nullptr;
+    u32 visited = 0;
+    while (cur != nullptr && visited < duetos::web::Arena::kMaxNodes)
     {
-        if (c->kind == NodeKind::Element && c->tag != nullptr && StrEqI(c->tag, "style"))
+        ++visited;
+        if (cur->kind == NodeKind::Element && cur->tag != nullptr && StrEqI(cur->tag, "style"))
         {
-            for (const duetos::web::Node* t = c->firstChild; t != nullptr; t = t->nextSibling)
+            for (const duetos::web::Node* t = cur->firstChild; t != nullptr; t = t->nextSibling)
             {
                 if (t->kind == NodeKind::Text && t->text != nullptr)
                 {
@@ -2966,9 +2997,17 @@ u32 GatherStyles(const duetos::web::Node* node, char* out, u32 cap, u32 len)
                 }
             }
         }
-        len = GatherStyles(c, out, cap, len);
+        if (cur->firstChild != nullptr)
+        {
+            cur = cur->firstChild;
+            continue;
+        }
+        // Climb to the next pre-order node without leaving root's subtree.
+        while (cur != nullptr && cur != root && cur->nextSibling == nullptr)
+            cur = cur->parent;
+        cur = (cur == nullptr || cur == root) ? nullptr : cur->nextSibling;
     }
-    out[(len < cap) ? len : cap - 1] = '\0';
+    out[len] = '\0';
     return len;
 }
 
@@ -2979,14 +3018,38 @@ u32 GatherStyles(const duetos::web::Node* node, char* out, u32 cap, u32 len)
 // defined in one <script> sees globals from another. Each RunScript call
 // is bounded by the JS engine's step budget, so a runaway page script
 // returns an error rather than hanging the browser.
-void RunScripts(duetos::web::JsDomContext* ctx, duetos::web::Node* node)
+//
+// Iterative document-order walk (no native frame per DOM level: a script
+// can append an Arena::kMaxNodes-deep chain that this walk then visits).
+// `parent` is the node whose children are being walked, held in a local
+// the way the recursive walk held it in its frame, so a script that
+// detaches itself still lets the walk resume after its parent. Script
+// elements are not descended into (their children are the source text).
+// Total visits are capped at twice the node cap so a script that keeps
+// moving nodes ahead of the walk cannot spin it forever.
+void RunScripts(duetos::web::JsDomContext* ctx, duetos::web::Node* root)
 {
     using duetos::web::NodeKind;
-    for (duetos::web::Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+    if (root == nullptr)
+        return;
+    duetos::web::Node* parent = root;
+    duetos::web::Node* cur = root->firstChild;
+    u32 visits = 0;
+    while (visits < 2u * duetos::web::Arena::kMaxNodes)
     {
-        if (c->kind == NodeKind::Element && c->tag != nullptr && StrEqI(c->tag, "script"))
+        if (cur == nullptr)
         {
-            for (duetos::web::Node* t = c->firstChild; t != nullptr; t = t->nextSibling)
+            // This level is done: resume after `parent` in its own parent.
+            if (parent == root || parent == nullptr)
+                break;
+            cur = parent->nextSibling;
+            parent = parent->parent;
+            continue;
+        }
+        ++visits;
+        if (cur->kind == NodeKind::Element && cur->tag != nullptr && StrEqI(cur->tag, "script"))
+        {
+            for (duetos::web::Node* t = cur->firstChild; t != nullptr; t = t->nextSibling)
             {
                 if (t->kind == NodeKind::Text && t->text != nullptr && t->text[0] != '\0')
                 {
@@ -2994,9 +3057,6 @@ void RunScripts(duetos::web::JsDomContext* ctx, duetos::web::Node* node)
                     // web condition (and an engine-coverage gap surfacer) —
                     // log it gated rather than failing the render. Listeners
                     // a failed script would have registered simply don't.
-                    // A page <script> that fails to parse/run is a normal
-                    // web condition — log it gated rather than failing the
-                    // render; listeners it would have registered just don't.
                     const duetos::core::Result<void> sr =
                         duetos::web::JsDomContextRunScript(ctx, t->text, StrLen(t->text));
                     if (!sr)
@@ -3005,18 +3065,32 @@ void RunScripts(duetos::web::JsDomContext* ctx, duetos::web::Node* node)
                     }
                 }
             }
+            cur = cur->nextSibling;
+            continue;
         }
-        RunScripts(ctx, c);
+        if (cur->firstChild != nullptr)
+        {
+            parent = cur;
+            cur = cur->firstChild;
+        }
+        else
+        {
+            cur = cur->nextSibling;
+        }
     }
 }
 
 // Compute the laid-out page's total height in device px (max bottom of
 // any display item) so the scrollbar / scroll clamp have a real extent.
+// `position: fixed` items sit in the viewport, not the page, so they add
+// no scrollable extent.
 i32 DisplayListHeight(const duetos::web::DisplayList& dl)
 {
     i32 maxY = 0;
     for (u32 i = 0; i < dl.count; ++i)
     {
+        if (dl.items[i].scroll.pin == duetos::web::ScrollPin::Fixed)
+            continue;
         const i32 bottom = dl.items[i].rect.y + dl.items[i].rect.h;
         if (bottom > maxY)
             maxY = bottom;
@@ -3071,7 +3145,11 @@ void BuildLinkRects(const char* page_url)
             State::LinkRect& lr = g_state.link_rects[j];
             char abs_i[kUrlCap];
             ResolveUrl(page_url, it.href, abs_i, sizeof(abs_i));
-            const bool same_href = StrEqI(lr.href, abs_i);
+            // Items of different scroll pins (a fixed header link and the
+            // same URL in the page body) never merge into one rect.
+            const bool same_pin = lr.scroll.pin == it.scroll.pin && lr.scroll.bias == it.scroll.bias &&
+                                  lr.scroll.minDy == it.scroll.minDy && lr.scroll.maxDy == it.scroll.maxDy;
+            const bool same_href = same_pin && StrEqI(lr.href, abs_i);
             const i32 lr_bottom = lr.rect.y + lr.rect.h;
             const i32 it_bottom = it.rect.y + it.rect.h;
             const bool adjacent = (it.rect.y <= lr_bottom + 4) && (it_bottom + 4 >= lr.rect.y);
@@ -3101,6 +3179,7 @@ void BuildLinkRects(const char* page_url)
         }
         State::LinkRect& lr = g_state.link_rects[g_state.link_count];
         lr.rect = it.rect;
+        lr.scroll = it.scroll;
         ResolveUrl(page_url, it.href, lr.href, sizeof(lr.href));
         if (lr.href[0] == '\0')
         {
@@ -3169,7 +3248,7 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     // Author CSS from <style> elements (inline style="" is folded in by
     // ComputeStyles directly off each element's attribute).
     static char css_buf[16 * 1024];
-    GatherStyles(doc, css_buf, sizeof(css_buf), 0);
+    GatherStyles(doc, css_buf, sizeof(css_buf));
 
     duetos::web::StyleSheet sheet;
     duetos::web::AppendUserAgentStyles(sheet, la);
@@ -3184,7 +3263,11 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     tm.glyphH = 16;
     tm.baseFontPx = 16;
 
-    duetos::web::DisplayList* dl = duetos::web::LayoutDocument(doc, styles, viewport_w, tm, la);
+    // Height: the live body band (0 before the first paint = the layout
+    // engine's default), so `position: fixed; bottom: 0` lands on the
+    // window's real bottom edge.
+    const u32 viewport_h = g_state.render_viewport_h;
+    duetos::web::DisplayList* dl = duetos::web::LayoutDocument(doc, styles, viewport_w, viewport_h, tm, la);
     if (dl == nullptr)
         return false;
 
@@ -3219,6 +3302,8 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     g_state.render_dl = dl;
     g_state.render_total_h = DisplayListHeight(*dl);
     g_state.render_viewport_w = viewport_w;
+    g_state.render_layout_w = viewport_w;
+    g_state.render_layout_h = viewport_h;
     g_state.render_ready = true;
 
     // Rebuild the link hit-test table from the laid-out display list
@@ -3227,6 +3312,8 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w, ImagePrewarm images
     tr->render_dl = g_state.render_dl;
     tr->render_total_h = g_state.render_total_h;
     tr->render_viewport_w = g_state.render_viewport_w;
+    tr->render_layout_w = g_state.render_layout_w;
+    tr->render_layout_h = g_state.render_layout_h;
     tr->render_ready = true;
     tr->link_count = g_state.link_count;
     for (u32 i = 0u; i < g_state.link_count && i < kLinkRectCap; ++i)
@@ -3726,10 +3813,12 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
     const u32 sbw = duetos::drivers::video::kScrollbarWidth;
     const u32 view_w = (cw > sbw + 4u) ? cw - sbw : cw;
 
-    // Record the live viewport width so the NEXT fetch / reload lays the
-    // page out to the current window size. Dock/undock/resize triggers an
-    // explicit RelayoutFromDoc outside DrawBody via MaybeReflowForDockChange().
+    // Record the live viewport size so the NEXT fetch / reload lays the
+    // page out to the current window size. Dock/undock triggers an explicit
+    // RelayoutFromDoc outside DrawBody via MaybeReflowForDockChange(), and
+    // BrowserTick runs the same check so a window resize re-lays out too.
     g_state.render_viewport_w = view_w;
+    g_state.render_viewport_h = view_h;
 
     if (!g_state.render_ready || g_state.render_dl == nullptr)
     {
@@ -3787,9 +3876,11 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
     if (g_state.focus_link != kNoLink && g_state.focus_link < g_state.link_count)
     {
         const u32 body_top = cy + top_reserved;
-        const duetos::web::Rect& lr = g_state.link_rects[g_state.focus_link].rect;
+        const State::LinkRect& focused = g_state.link_rects[g_state.focus_link];
+        const duetos::web::Rect& lr = focused.rect;
         const i32 sx = static_cast<i32>(cx) + lr.x;
-        const i32 sy = static_cast<i32>(body_top) + lr.y - g_state.scroll_y;
+        const i32 sy = static_cast<i32>(body_top) + lr.y +
+                       duetos::web::ScrollAnchorDy(focused.scroll, g_state.scroll_y) - g_state.scroll_y;
         const i32 band_top = static_cast<i32>(body_top);
         const i32 band_bot = band_top + static_cast<i32>(view_h);
         constexpr u32 kOutline = 0x00FF8000U; // orange focus ring
@@ -5456,23 +5547,32 @@ void ShowBlankTab()
     SaveActiveTabRuntime(ActiveTabHandleId());
 }
 
-void MaybeReflowForDockChange()
+// Re-lay the page out when the live body band (window size minus chrome and
+// docked panels) no longer matches the viewport the current display list was
+// laid out at. Called after every dock change and from BrowserTick, so a
+// window resize reaches layout too. Returns true when it re-laid the page.
+bool MaybeReflowForDockChange()
 {
     if (g_state.fetch_in_flight || !g_state.render_ready || g_state.page_doc == nullptr)
-        return;
+        return false;
     u32 cx = 0, cy = 0, cw = 0, ch = 0;
     if (!BrowserClientRect(&cx, &cy, &cw, &ch))
-        return;
+        return false;
     const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
     const Rect body{cx, cy + top_band, cw, (ch > top_band) ? (ch - top_band) : 0U};
     const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
     const u32 sbw = duetos::drivers::video::kScrollbarWidth;
     const u32 view_w = (contentRect.w > sbw + 4u) ? (contentRect.w - sbw) : contentRect.w;
-    if (view_w > 0u && view_w != g_state.render_viewport_w)
-    {
-        (void)RelayoutFromDoc(g_state.page_doc, view_w);
-        SaveActiveTabRuntime(ActiveTabHandleId());
-    }
+    const u32 view_h = ContentViewHeight();
+    const bool width_changed = view_w != g_state.render_layout_w;
+    const bool height_changed = view_h != 0u && view_h != g_state.render_layout_h;
+    if (view_w == 0u || (!width_changed && !height_changed))
+        return false;
+    if (view_h != 0u)
+        g_state.render_viewport_h = view_h;
+    (void)RelayoutFromDoc(g_state.page_doc, view_w);
+    SaveActiveTabRuntime(ActiveTabHandleId());
+    return true;
 }
 
 void ActivateTab(u32 idx, bool save_outgoing_scroll)
@@ -5669,6 +5769,10 @@ void ScrollLinkIntoView(u32 idx)
     const u32 view_h = ContentViewHeight();
     if (view_h == 0)
         return;
+    // A link in a fixed / sticky subtree stays on screen whatever the
+    // scroll offset; scrolling the page to it would only move the page.
+    if (g_state.link_rects[idx].scroll.pin != duetos::web::ScrollPin::Document)
+        return;
     // If the link sits above the viewport, scroll up to its top; if below,
     // scroll down so its bottom is just visible.
     if (r.y < g_state.scroll_y)
@@ -5742,7 +5846,9 @@ u32 HitTestLink(u32 screen_cx, u32 screen_cy)
     for (u32 i = 0; i < g_state.link_count; ++i)
     {
         const duetos::web::Rect& r = g_state.link_rects[i].rect;
-        if (doc_x >= r.x && doc_x < r.x + r.w && doc_y >= r.y && doc_y < r.y + r.h)
+        // Fixed / sticky links sit at rect.y + their scroll offset.
+        const i32 top = r.y + duetos::web::ScrollAnchorDy(g_state.link_rects[i].scroll, g_state.scroll_y);
+        if (doc_x >= r.x && doc_x < r.x + r.w && doc_y >= top && doc_y < top + r.h)
             return i;
     }
     return kNoLink;
@@ -5771,7 +5877,9 @@ const duetos::web::Node* BrowserHitTestNode(i32 doc_x, i32 doc_y, const char** o
             continue;
         if (it.rect.w <= 0 || it.rect.h <= 0)
             continue;
-        if (doc_x >= it.rect.x && doc_x < it.rect.x + it.rect.w && doc_y >= it.rect.y && doc_y < it.rect.y + it.rect.h)
+        // Fixed / sticky items sit at rect.y + their scroll offset.
+        const i32 top = it.rect.y + duetos::web::ScrollAnchorDy(it.scroll, g_state.scroll_y);
+        if (doc_x >= it.rect.x && doc_x < it.rect.x + it.rect.w && doc_y >= top && doc_y < top + it.rect.h)
         {
             // Keep the last (top-most) match.
             hit = it.node;
@@ -6483,6 +6591,9 @@ void BrowserInit(WindowHandle handle)
     g_state.render_dl = nullptr;
     g_state.render_total_h = 0;
     g_state.render_viewport_w = 0;
+    g_state.render_viewport_h = 0;
+    g_state.render_layout_w = 0;
+    g_state.render_layout_h = 0;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
     g_state.history_count = 0;
@@ -8673,6 +8784,10 @@ bool BrowserTick(duetos::u64 now_ms)
     // Images the browser-img worker published since the last tick: repaint.
     bool repaint = g_img_arrived;
     g_img_arrived = false;
+    // The window was resized since the last layout: re-lay out to the new
+    // body band so fixed / sticky boxes and wrapping track the real size.
+    if (MaybeReflowForDockChange())
+        repaint = true;
     if (g_state.page_ctx != nullptr && g_state.page_doc != nullptr &&
         duetos::web::JsDomContextRunTimers(g_state.page_ctx, now_ms) != 0 &&
         duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))

@@ -16541,3 +16541,12 @@ A mode reset whose detach was ACKed but whose `RESOURCE_UNREF` failed re-binds t
 Rejected:
 - Keeping `ready` true after the failed UNREF: modeset rebound the framebuffer and reported "recovered" while the host scanout was detached.
 - Freeing the old backing when the UNREF fails: the host resource may still reference it and the CPU framebuffer still maps it.
+
+### Web layout: fixed/sticky boxes are scroll-anchored display items, not re-laid out per scroll (lane w3d-h8, 2026-12-13)
+Layout places every DisplayItem at its scrollY = 0 position. `position: fixed` and `position: sticky` subtrees carry a `ScrollAnchor` (`display_list.h`): Fixed cancels the scroll, Sticky adds `clamp(scrollY + bias, minDy, maxDy)` rebased to 0 at scrollY 0. The painter and every browser hit-test (link rects, `BrowserHitTestNode`, focus ring) apply `ScrollAnchorDy` per item. `ShiftItemRange` moves a sticky item's bias with the subtree, so flex/grid placement shifts turn a local threshold into a page one. An `overflow` clip over a sticky item turns it back into a normal in-flow item, because its scroll box is that ancestor. `LayoutDocument` takes the viewport height; the browser passes its live body band and lays the page out again from `BrowserTick` when the window size changes.
+
+Rejected:
+- Laying the page out again on every scroll step: layout of a full page under CompositorLock per wheel tick, and the scroll position would leak into layout (page height, link table).
+- Baking the sticky offset at layout time against scrollY 0 (the old behaviour): fixed headers scroll away, sticky boxes never stick.
+- A paint-only special case that skips the scroll offset for fixed items: hit-testing and link rects would disagree with what is drawn.
+- A hard-wired 600 px viewport: `position: fixed; bottom: 0` and bottom-sticky boxes landed at the wrong edge on any other window size.

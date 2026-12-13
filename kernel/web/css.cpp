@@ -834,15 +834,69 @@ ComputedStyle InheritFrom(const ComputedStyle& parent)
 }
 
 // --- cascade: pick + apply all matching rules in priority order -----
-// We do an insertion-sort-free approach: for each rule we compute a
-// 64-bit sort key (origin<<48 | specificity<<16 | order) and apply rules
-// in ascending key order so later (higher-priority) wins. With a small
-// matched set we just scan repeatedly for the next-lowest key.
+// For each matching rule we compute a 64-bit sort key and apply rules in
+// ascending key order so the later (higher-priority) one wins. Key layout:
+//   bit 56     origin (0 = UA, 1 = author)
+//   bits 32-55 packed specificity (a<<16 | b<<8 | c, 24 bits)
+//   bits 0-31  source order (Rule::order, the full u32)
+// Every field has its own bit range, so a sheet with more than 65535 rules
+// can never let source order bleed into specificity.
 struct MatchEntry
 {
     const Rule* rule;
     u64 key;
 };
+
+// Restore the max-heap property for the subtree rooted at `root` within
+// scratch[0, n). Keys are unique (source order is unique per rule), so the
+// unstable heap sort below still yields one deterministic order.
+void SiftDownByKey(MatchEntry* scratch, u32 root, u32 n)
+{
+    for (;;)
+    {
+        const u32 left = root * 2u + 1u;
+        if (left >= n)
+        {
+            return;
+        }
+        u32 largest = left;
+        const u32 right = left + 1u;
+        if (right < n && scratch[right].key > scratch[left].key)
+        {
+            largest = right;
+        }
+        if (scratch[largest].key <= scratch[root].key)
+        {
+            return;
+        }
+        const MatchEntry tmp = scratch[root];
+        scratch[root] = scratch[largest];
+        scratch[largest] = tmp;
+        root = largest;
+    }
+}
+
+// In-place heap sort, ascending by key. O(n log n) with no extra memory: the
+// matched set is bounded only by the sheet's rule count, so a quadratic sort
+// would let a hostile sheet of thousands of `* {}` rules cost n^2 per element.
+void SortMatchesByKey(MatchEntry* scratch, u32 n)
+{
+    if (n < 2u)
+    {
+        return;
+    }
+    for (u32 i = n / 2u; i > 0; --i)
+    {
+        SiftDownByKey(scratch, i - 1u, n);
+    }
+    for (u32 end = n - 1u; end > 0; --end)
+    {
+        const MatchEntry tmp = scratch[0];
+        scratch[0] = scratch[end];
+        scratch[end] = tmp;
+        SiftDownByKey(scratch, 0, end);
+    }
+}
 
 void CascadeInto(ComputedStyle& cs, const ComputedStyle& parent, const StyleSheet& sheet, const Node* el,
                  const Declaration* inlineDecls, MatchEntry* scratch, u32 scratchCap)
@@ -854,30 +908,22 @@ void CascadeInto(ComputedStyle& cs, const ComputedStyle& parent, const StyleShee
         {
             continue;
         }
+        // scratchCap is the sheet's rule count (ComputeStyles sizes it so),
+        // so every matching rule fits; the bound only guards a caller that
+        // passes a smaller buffer from writing past it.
         if (nMatched >= scratchCap)
         {
-            break; // pathological selector count; apply what we have
+            break;
         }
-        u64 origin = r->userAgent ? 0u : 1u; // author beats UA
-        u64 key = (origin << 48) | (static_cast<u64>(r->specificity) << 16) | r->order;
+        const u64 origin = r->userAgent ? 0u : 1u; // author beats UA
+        const u64 key = (origin << 56) | (static_cast<u64>(r->specificity & 0xFFFFFFu) << 32) | r->order;
         scratch[nMatched].rule = r;
         scratch[nMatched].key = key;
         ++nMatched;
     }
 
-    // Sort scratch in ascending key order (low priority first, high last).
-    for (u32 i = 0; i < nMatched; ++i)
-    {
-        for (u32 j = i + 1; j < nMatched; ++j)
-        {
-            if (scratch[j].key < scratch[i].key)
-            {
-                MatchEntry tmp = scratch[i];
-                scratch[i] = scratch[j];
-                scratch[j] = tmp;
-            }
-        }
-    }
+    // Ascending key order: low priority first, high priority last.
+    SortMatchesByKey(scratch, nMatched);
 
     // Pass 1: normal declarations (UA -> Author -> Inline).
     for (u32 i = 0; i < nMatched; ++i)
@@ -1050,10 +1096,12 @@ StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena)
     map.cap = nEls;
     map.count = 0;
 
-    // Per-element matched-rule scratch (bounded). 64 simultaneous
-    // matches is comfortably more than any sane element accumulates.
-    static constexpr u32 kScratchCap = 64;
-    MatchEntry* scratch = ArenaArray<MatchEntry>(arena, kScratchCap);
+    // Per-element matched-rule scratch, sized to the sheet's rule count so
+    // an element can match every rule without the cascade dropping the
+    // later, higher-priority ones. 16 bytes per rule, small next to the
+    // arena space the parsed rules themselves occupy.
+    const u32 scratchCap = (sheet.ruleCount > 0u) ? sheet.ruleCount : 1u;
+    MatchEntry* scratch = ArenaArray<MatchEntry>(arena, scratchCap);
     if (scratch == nullptr)
     {
         map.cap = 0;
@@ -1064,7 +1112,7 @@ StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena)
     // html/body UA rules will set the real document defaults as they
     // match.
     ComputedStyle rootInitial{};
-    StyleSubtree(doc, rootInitial, sheet, map, arena, scratch, kScratchCap);
+    StyleSubtree(doc, rootInitial, sheet, map, arena, scratch, scratchCap);
     return map;
 }
 

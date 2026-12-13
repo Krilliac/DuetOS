@@ -29,7 +29,9 @@
  *               placeholder box when no image is available.
  *
  * All drawing is clipped to the canvas and offset by `scrollY` (a
- * positive scrollY moves content UP, i.e. reveals lower content).
+ * positive scrollY moves content UP, i.e. reveals lower content), less
+ * each item's ScrollAnchorDy: `position: fixed` items stay put in the
+ * canvas and `position: sticky` items stick within their limits.
  *
  * Memory discipline (kernel rules): the painter writes only into the
  * caller-supplied canvas / framebuffer. It allocates nothing. Pixel

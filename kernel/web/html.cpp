@@ -1253,8 +1253,8 @@ u32 ParseAttributes(Builder& b, Node* el, const char* p, u32 len, bool* selfClos
 }
 
 // Find the close tag for a raw-text element starting at p[0..len),
-// i.e. the next "</tag" (case-insensitive). Returns the offset of the
-// '<', or `len` if not found.
+// i.e. the next "</tag" (case-insensitive) followed by whitespace, '/'
+// or '>'. Returns the offset of the '<', or `len` if not found.
 u32 FindRawClose(const char* p, u32 len, const char* tag)
 {
     u32 tagLen = static_cast<u32>(duetos::core::StrLen(tag));
@@ -1271,9 +1271,17 @@ u32 FindRawClose(const char* p, u32 len, const char* tag)
             ++k;
             ++m;
         }
-        if (m == tagLen)
+        // An appropriate end tag (HTML Living Standard, script/RAWTEXT end
+        // tag name state) ends the name with whitespace, '/' or '>'. Any
+        // other byte means a longer name (`</scripture>` inside a script)
+        // and stays raw text; so does a bare `</script` at EOF.
+        if (m == tagLen && k < len)
         {
-            return i;
+            const char d = p[k];
+            if (d == ' ' || d == '\t' || d == '\n' || d == '\f' || d == '\r' || d == '/' || d == '>')
+            {
+                return i;
+            }
         }
     }
     return len;

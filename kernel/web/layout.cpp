@@ -292,12 +292,16 @@ i32 LayoutImage(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, i32 x,
 }
 
 // Compute the (dx, dy) visual offset for `position: relative` or `position: sticky`.
+// For a vertically sticky box `dyOut` is its offset at scrollY = 0 and
+// `stickyOut` carries the scroll-dependent rest (see ScrollAnchor); every
+// other case leaves `stickyOut` as ScrollPin::Document.
 void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s, i32 borderX, i32 borderY,
                                    i32 borderBoxW, i32 borderBoxH, i32 cbX, i32 cbY, i32 cbWidth, i32 cbHeight,
-                                   i32& dxOut, i32& dyOut)
+                                   i32& dxOut, i32& dyOut, ScrollAnchor& stickyOut)
 {
     dxOut = 0;
     dyOut = 0;
+    stickyOut = ScrollAnchor{};
     if (s.position == Position::Relative)
     {
         if (!s.left.IsAuto())
@@ -320,39 +324,52 @@ void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s,
     else if (s.position == Position::Sticky)
     {
         i32 targetX = borderX;
-        i32 targetY = borderY;
         const i32 vpW = ctx.viewportW;
         const i32 vpH = ctx.viewportH;
         const i32 cbRight = SatAdd(cbX, cbWidth);
 
+        // Vertical stickiness depends on the live scroll offset S, so it is
+        // expressed as dy(S) = clamp(S + bias, lo, hi) relative to the static
+        // border-box top B. top: the box's viewport top S + inset never goes
+        // above B, nor its bottom past the containing block's bottom (hi).
+        // bottom: its viewport bottom S + vpH - inset never goes below B + H,
+        // nor its top above the containing block's top (lo).
+        bool stickyY = false;
+        i64 bias = 0;
+        i64 lo = 0;
+        i64 hi = 0;
         if (!s.top.IsAuto())
         {
-            const i32 minY = ResolveLength(s.top, vpH, 0);
-            if (targetY < minY)
-            {
-                targetY = minY;
-            }
+            bias = static_cast<i64>(ResolveLength(s.top, vpH, 0)) - borderY;
+            lo = 0;
+            hi = kMaxLayoutPx;
             if (cbHeight >= 0)
             {
-                const i32 cbBottom = SatAdd(cbY, cbHeight);
-                const i32 maxY = SatSub(cbBottom, borderBoxH);
-                if (targetY > maxY)
-                {
-                    targetY = (maxY >= borderY) ? maxY : borderY;
-                }
+                const i64 room = static_cast<i64>(cbY) + cbHeight - borderBoxH - borderY;
+                hi = (room > 0) ? room : 0;
             }
+            stickyY = true;
         }
         else if (!s.bottom.IsAuto())
         {
-            const i32 maxY = SatSub(SatSub(vpH, ResolveLength(s.bottom, vpH, 0)), borderBoxH);
-            if (targetY > maxY)
+            bias = static_cast<i64>(vpH) - ResolveLength(s.bottom, vpH, 0) - borderBoxH - borderY;
+            lo = -static_cast<i64>(kMaxLayoutPx);
+            hi = 0;
+            if (cbHeight >= 0)
             {
-                targetY = maxY;
+                const i64 room = static_cast<i64>(cbY) - borderY;
+                lo = (room < 0) ? room : 0;
             }
-            if (cbHeight >= 0 && targetY < cbY)
-            {
-                targetY = (cbY <= borderY) ? cbY : borderY;
-            }
+            stickyY = true;
+        }
+        if (stickyY)
+        {
+            const i64 d0 = (bias < lo) ? lo : ((bias > hi) ? hi : bias);
+            dyOut = ClampLayoutPx(d0);
+            stickyOut.pin = ScrollPin::Sticky;
+            stickyOut.bias = ClampLayoutPx(bias - d0);
+            stickyOut.minDy = ClampLayoutPx(lo - d0);
+            stickyOut.maxDy = ClampLayoutPx(hi - d0);
         }
 
         if (!s.left.IsAuto())
@@ -382,7 +399,24 @@ void ComputeRelativeOrStickyOffset(const LayoutCtx& ctx, const ComputedStyle& s,
         }
 
         dxOut = SatSub(targetX, borderX);
-        dyOut = SatSub(targetY, borderY);
+    }
+}
+
+// Apply `position: relative` / `sticky` to the items [startIdx, count) just
+// emitted for a box: shift them by the scrollY = 0 offset and, for a vertically
+// sticky box, pin them so paint / hit-test add the scroll-dependent rest.
+void ApplyRelativeOrSticky(LayoutCtx& ctx, const ComputedStyle& s, i32 borderX, i32 borderY, i32 borderBoxW,
+                           i32 borderBoxH, i32 cbX, i32 cbY, i32 cbWidth, i32 cbHeight, u32 startIdx)
+{
+    i32 dx = 0;
+    i32 dy = 0;
+    ScrollAnchor sticky{};
+    ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, cbX, cbY, cbWidth, cbHeight, dx, dy,
+                                  sticky);
+    ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+    if (sticky.pin == ScrollPin::Sticky)
+    {
+        PinItemRange(ctx, startIdx, ctx.out->count, sticky);
     }
 }
 
@@ -861,6 +895,15 @@ void DrainPositionedFor(LayoutCtx& ctx, u32 ownerToken, const Rect& cbRect)
                     ShiftItemRange(ctx, startItem, ctx.out->count, 0, dy);
                 }
             }
+
+            // A `position: fixed` subtree is placed against the viewport and
+            // must stay there as the page scrolls: pin every item it emitted.
+            if (e.isFixed)
+            {
+                ScrollAnchor fixedAnchor{};
+                fixedAnchor.pin = ScrollPin::Fixed;
+                PinItemRange(ctx, startItem, ctx.out->count, fixedAnchor);
+            }
         }
     }
 }
@@ -972,10 +1015,7 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
         if (s.position == Position::Relative || s.position == Position::Sticky)
         {
             const i32 boxH = ClampNonNegPx(SatSub(boxEndY, boxStartY));
-            i32 dx = 0;
-            i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, cbX, boxStartY, cbWidth, boxH, cbX, cbY, cbWidth, cbHeight, dx, dy);
-            ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+            ApplyRelativeOrSticky(ctx, s, cbX, boxStartY, cbWidth, boxH, cbX, cbY, cbWidth, cbHeight, startIdx);
         }
     };
 
@@ -1033,11 +1073,7 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
         const i32 h = LayoutImage(ctx, node, s, SatAdd(cbX, mLeft), cbWidth, cbHeight, imgY, selfHref);
         if (imgPositioned)
         {
-            i32 dx = 0;
-            i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, SatAdd(cbX, mLeft), imgY, imgW, h, cbX, cbY, cbWidth, cbHeight, dx,
-                                          dy);
-            ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+            ApplyRelativeOrSticky(ctx, s, SatAdd(cbX, mLeft), imgY, imgW, h, cbX, cbY, cbWidth, cbHeight, startIdx);
             if (s.hasZIndex)
             {
                 FinalizeStackingContext(ctx, startIdx, startIdx, ctx.out->count, s.zIndex);
@@ -1374,11 +1410,7 @@ i32 LayoutBlockWithCb(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbY, i32 cb
     // affecting normal-flow layout geometry.
     if (s.position == Position::Relative || s.position == Position::Sticky)
     {
-        i32 relDx = 0;
-        i32 relDy = 0;
-        ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, cbX, cbY, cbWidth, cbHeight,
-                                      relDx, relDy);
-        ShiftItemRange(ctx, elemStart, ctx.out->count, relDx, relDy);
+        ApplyRelativeOrSticky(ctx, s, borderX, borderY, borderBoxW, borderBoxH, cbX, cbY, cbWidth, cbHeight, elemStart);
     }
 
     // Finalize stacking context if this positioned element has an explicit z-index.
@@ -1424,11 +1456,8 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                               cbHeight, linkHref);
         if (s.position == Position::Relative || s.position == Position::Sticky)
         {
-            i32 dx = 0;
-            i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, fr.contentW, fr.contentH, 0, 0, cbWidth, cbHeight,
-                                          dx, dy);
-            ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+            ApplyRelativeOrSticky(ctx, s, borderX, borderY, fr.contentW, fr.contentH, 0, 0, cbWidth, cbHeight,
+                                  startIdx);
         }
         return fr;
     }
@@ -1439,11 +1468,8 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                               cbHeight, linkHref);
         if (s.position == Position::Relative || s.position == Position::Sticky)
         {
-            i32 dx = 0;
-            i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, gr.contentW, gr.contentH, 0, 0, cbWidth, cbHeight,
-                                          dx, dy);
-            ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+            ApplyRelativeOrSticky(ctx, s, borderX, borderY, gr.contentW, gr.contentH, 0, 0, cbWidth, cbHeight,
+                                  startIdx);
         }
         return gr;
     }
@@ -1454,11 +1480,8 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                                cbHeight, linkHref);
         if (s.position == Position::Relative || s.position == Position::Sticky)
         {
-            i32 dx = 0;
-            i32 dy = 0;
-            ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, tr.contentW, tr.contentH, 0, 0, cbWidth, cbHeight,
-                                          dx, dy);
-            ShiftItemRange(ctx, startIdx, ctx.out->count, dx, dy);
+            ApplyRelativeOrSticky(ctx, s, borderX, borderY, tr.contentW, tr.contentH, 0, 0, cbWidth, cbHeight,
+                                  startIdx);
         }
         return tr;
     }
@@ -1646,11 +1669,7 @@ BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
 
     if (s.position == Position::Relative || s.position == Position::Sticky)
     {
-        i32 relDx = 0;
-        i32 relDy = 0;
-        ComputeRelativeOrStickyOffset(ctx, s, borderX, borderY, borderBoxW, borderBoxH, 0, 0, cbWidth, cbHeight, relDx,
-                                      relDy);
-        ShiftItemRange(ctx, elemStart, ctx.out->count, relDx, relDy);
+        ApplyRelativeOrSticky(ctx, s, borderX, borderY, borderBoxW, borderBoxH, 0, 0, cbWidth, cbHeight, elemStart);
     }
 
     if (isPositioned && s.hasZIndex)
@@ -3970,6 +3989,12 @@ i32 LayoutTableContainer(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth,
 DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewportW, const TextMetrics& metrics,
                             Arena& arena)
 {
+    return LayoutDocument(doc, styles, viewportW, 0u, metrics, arena);
+}
+
+DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewportW, u32 viewportH,
+                            const TextMetrics& metrics, Arena& arena)
+{
     DisplayList* list = ArenaNew<DisplayList>(arena);
     if (list == nullptr)
     {
@@ -4016,7 +4041,8 @@ DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewpor
     const i32 clampedViewportW = layout_detail::ClampNonNegPx(static_cast<i64>(viewportW));
     layout_detail::LayoutCtx ctx{styles, metrics, list, arena};
     ctx.viewportW = clampedViewportW;
-    ctx.viewportH = layout_detail::kDefaultViewportH;
+    ctx.viewportH = (viewportH != 0u) ? layout_detail::ClampNonNegPx(static_cast<i64>(viewportH))
+                                      : layout_detail::kDefaultViewportH;
 
     // Transient layout side tables (z-index sort keys, BFC floats, deferred
     // positioned queue): allocated above a rewind mark so they do not bloat

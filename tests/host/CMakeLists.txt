@@ -6451,3 +6451,10 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/display_power.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/gpu/dpms.cpp"
 )
+# w3d-h8: web rendering/parsing - cascade keeps every matching rule + wide order key (BS40), raw-text close needs a delimiter (BS52), PNG 16-bit tRNS (BS54), APNG ancillary chunk after fcTL (BS55), fixed/sticky scroll anchors (US7), viewport height into layout (US8), iterative browser DOM walks (BS39 source contract).
+add_host_test(web_render_h8)
+target_compile_definitions(test_web_render_h8 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_sources(test_web_render_h8 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/web/png.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp" "${CMAKE_SOURCE_DIR}/../../kernel/util/deflate.cpp")
+if(NOT MSVC)
+    target_compile_options(test_web_render_h8 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()

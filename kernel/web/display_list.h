@@ -10,7 +10,9 @@
  * framebuffer — a DisplayItem is a description of a draw, not a draw.
  *
  * Coordinates are device pixels with the origin at the top-left of the
- * viewport; +x is right, +y is down. Rects carry w/h as extents.
+ * viewport at scrollY = 0 (document space); +x is right, +y is down.
+ * Rects carry w/h as extents. Each item's ScrollAnchor says how it moves
+ * as the viewport scrolls (fixed / sticky subtrees).
  *
  * Memory discipline (kernel rules: no naked new/delete, no libc): the
  * command array and the DisplayList itself are carved from the caller's
@@ -29,6 +31,7 @@ namespace duetos::web
 {
 
 using duetos::i32;
+using duetos::i64;
 using duetos::u32;
 using duetos::u8;
 
@@ -46,6 +49,54 @@ struct Rect
     i32 w = 0;
     i32 h = 0;
 };
+
+/// How a DisplayItem moves when the viewport scrolls. Layout places every
+/// item at its scrollY = 0 position; the painter and the hit-tester add
+/// ScrollAnchorDy() to that position at the live scroll offset.
+enum class ScrollPin : u8
+{
+    Document, // scrolls with the page (dy = 0)
+    Fixed,    // `position: fixed` subtree: stays put in the viewport (dy = scrollY)
+    Sticky,   // `position: sticky` subtree: dy = clamp(scrollY + bias, minDy, maxDy)
+};
+
+/// Scroll behaviour of one DisplayItem. For Sticky, the parameters are
+/// rebased so dy is 0 at scrollY = 0 (the item's rect already holds its
+/// scrollY = 0 sticky offset). `bias` is (sticky inset - static top) less
+/// that baked offset; [minDy, maxDy] is the travel the containing block
+/// allows, also rebased. Unbounded travel uses the layout pixel cap.
+struct ScrollAnchor
+{
+    ScrollPin pin = ScrollPin::Document;
+    i32 bias = 0;
+    i32 minDy = 0;
+    i32 maxDy = 0;
+};
+
+/// Extra vertical offset (device px, +down) for an item with anchor `a`
+/// when the viewport is scrolled by `scrollY`. Its on-screen top is
+/// `rect.y + ScrollAnchorDy(a, scrollY) - scrollY`. Pure; 64-bit math.
+inline i32 ScrollAnchorDy(const ScrollAnchor& a, i32 scrollY)
+{
+    if (a.pin == ScrollPin::Fixed)
+    {
+        return scrollY;
+    }
+    if (a.pin != ScrollPin::Sticky)
+    {
+        return 0;
+    }
+    i64 dy = static_cast<i64>(scrollY) + static_cast<i64>(a.bias);
+    if (dy < static_cast<i64>(a.minDy))
+    {
+        dy = a.minDy;
+    }
+    if (dy > static_cast<i64>(a.maxDy))
+    {
+        dy = a.maxDy;
+    }
+    return static_cast<i32>(dy);
+}
 
 /// Which kind of draw a DisplayItem describes. The painter switches on
 /// this to pick the right blit.
@@ -132,6 +183,10 @@ struct DisplayItem
     // Effective stacking z-index used to sort positioned/stacked display items
     // into back-to-front paint order.
     i32 zIndex = 0;
+
+    // Scroll behaviour (fixed / sticky subtrees). Applies to `rect` and, for
+    // clips stamped inside the pinned subtree, to `clipRect` as well.
+    ScrollAnchor scroll{};
 };
 
 /// A display list: a bump-grown array of DisplayItems in paint order
