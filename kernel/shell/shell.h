@@ -250,10 +250,19 @@ inline void ShellMuxLoadLive(duetos::drivers::video::ConsoleSessionId sid, const
 /// Resolve the active session id; if `*view.active_session` was closed externally,
 /// fall back to `kConsoleSessionDefault` AND restore session 0's saved edit buffer
 /// and history ring into `view` so live buffers never carry stale closed-session state.
-inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const ShellSessionLiveView& view) noexcept
+/// `*fell_back` (optional) reports whether this call took that fallback: the
+/// one open-check that decided it, so callers keyed to the ring swap (the
+/// shell's origin marks) never re-check and race a concurrent close.
+inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const ShellSessionLiveView& view,
+                                                                      bool* fell_back = nullptr) noexcept
 {
     using namespace duetos::drivers::video;
-    if (!ConsoleMuxIsSessionOpen(*view.active_session))
+    const bool closed = !ConsoleMuxIsSessionOpen(*view.active_session);
+    if (fell_back != nullptr)
+    {
+        *fell_back = closed;
+    }
+    if (closed)
     {
         *view.active_session = kConsoleSessionDefault;
         (void)ConsoleMuxSetActiveSession(kConsoleSessionDefault);
@@ -267,15 +276,22 @@ inline duetos::drivers::video::ConsoleSessionId ShellMuxResolveActive(const Shel
 }
 
 /// Switch `*view.active_session` to `sid`, saving the outgoing session if still open
-/// and loading `sid`'s saved edit buffer + history ring.
-inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view) noexcept
+/// and loading `sid`'s saved edit buffer + history ring. `*fell_back` (optional)
+/// as for ShellMuxResolveActive: set when the outgoing session had been closed
+/// and session 0 was restored first (false if `sid` itself is not open).
+inline bool ShellMuxSwitchLive(duetos::drivers::video::ConsoleSessionId sid, const ShellSessionLiveView& view,
+                               bool* fell_back = nullptr) noexcept
 {
     using namespace duetos::drivers::video;
+    if (fell_back != nullptr)
+    {
+        *fell_back = false;
+    }
     if (!ConsoleMuxIsSessionOpen(sid))
     {
         return false;
     }
-    const ConsoleSessionId cur = ShellMuxResolveActive(view);
+    const ConsoleSessionId cur = ShellMuxResolveActive(view, fell_back);
     if (sid == cur)
     {
         (void)ConsoleMuxSetActiveSession(sid);

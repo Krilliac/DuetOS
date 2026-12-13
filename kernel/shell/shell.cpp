@@ -499,24 +499,47 @@ bool ShellInterruptRequested()
     return false;
 }
 
+// The active session was closed externally and the mux fell back to session
+// 0, reloading its line and history ring: reload session 0's origin marks
+// too (the closed session's history bits are dropped, never parked as session
+// 0's). The live line mark is only ever raised, never stored false: a COM1
+// edit marking it concurrently is kept, and a mark left by the closed session
+// only over-marks session 0's line (fails safe), as in ShellSwitchSession.
+namespace
+{
+void LoadFallbackOrigin()
+{
+    if (HistoryOriginFallback())
+        __atomic_store_n(&g_line_from_serial, true, __ATOMIC_SEQ_CST);
+}
+} // namespace
+
 duetos::drivers::video::ConsoleSessionId ShellActiveSession()
 {
-    // The active session was closed externally: ShellMuxResolveActive falls
-    // back to session 0 and reloads its line and history ring, so reload
-    // session 0's origin marks too (the closed session's are dropped, never
-    // parked as session 0's).
-    const bool closed = !duetos::drivers::video::ConsoleMuxIsSessionOpen(g_shell_session);
-    const auto sid = ShellMuxResolveActive(LiveSessionView());
-    if (closed)
-        __atomic_store_n(&g_line_from_serial, HistoryOriginFallback(), __ATOMIC_SEQ_CST);
+    // `fell_back` is the resolve's own open-check: a second check here
+    // could miss a close landing between the two (pty / devpts / terminal
+    // close from other tasks).
+    bool fell_back = false;
+    const auto sid = ShellMuxResolveActive(LiveSessionView(), &fell_back);
+    if (fell_back)
+        LoadFallbackOrigin();
     (void)duetos::drivers::video::ConsoleSetActiveSession(sid);
     return sid;
 }
 
 bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
 {
-    const duetos::drivers::video::ConsoleSessionId prev_sid = ShellActiveSession();
-    if (!ShellMuxSwitchLive(sid, LiveSessionView()))
+    duetos::drivers::video::ConsoleSessionId prev_sid = ShellActiveSession();
+    // A close between ShellActiveSession and the switch makes the switch
+    // fall back to session 0 first; then session 0 is the outgoing session.
+    bool fell_back = false;
+    const bool switched = ShellMuxSwitchLive(sid, LiveSessionView(), &fell_back);
+    if (fell_back)
+    {
+        LoadFallbackOrigin();
+        prev_sid = duetos::drivers::video::kConsoleSessionDefault;
+    }
+    if (!switched)
     {
         return false;
     }
