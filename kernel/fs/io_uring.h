@@ -31,10 +31,11 @@
  *     `g_io_uring_lock`.
  *
  * Portability:
- *   - All UAPI structs, constants, ring-sizing helpers, probe population, and
- *     the core `IoUringEngine` state machine live in this header in freestanding
- *     C++23 so both the x86_64 kernel and dual-compiler host tests (Clang-18
- *     ASan+UBSan and MSVC /W4 /WX) exercise the exact same logic.
+ *   - All UAPI structs, constants, ring-sizing helpers, and probe population
+ *     live in this header; the core `IoUringEngine` state machine lives in
+ *     `fs/io_uring_engine.h`. Both are freestanding C++23 so the x86_64 kernel
+ *     and the host tests (CI: Clang ASan+UBSan and TSan lanes; the tests
+ *     also build under MSVC /W4 /WX) exercise the exact same logic.
  */
 
 #include "util/types.h"
@@ -270,6 +271,18 @@ struct IoUringTimespec
 };
 static_assert(sizeof(IoUringTimespec) == 16, "IoUringTimespec must match Linux 16-byte __kernel_timespec");
 
+// struct io_uring_getevents_arg (IORING_ENTER_EXT_ARG). `pad` is
+// min_wait_usec on Linux 6.12+; DuetOS does not advertise
+// IORING_FEAT_MIN_TIMEOUT, so a non-zero value is rejected with -EINVAL.
+struct IoUringGeteventsArg
+{
+    u64 sigmask;
+    u32 sigmask_sz;
+    u32 pad;
+    u64 ts;
+};
+static_assert(sizeof(IoUringGeteventsArg) == 24, "IoUringGeteventsArg must match Linux 24-byte ABI");
+
 // Shared ring header at byte offset 0 of page 0 of `ring_frames`.
 // `sq_array[sq_entries]` begins at byte offset 64 of page 0.
 // `cqes[cq_entries]` begins at byte offset 4096 (page 1).
@@ -444,8 +457,18 @@ inline constexpr u32 IoUringSqePageCount(u32 sq_entries)
     return (sq_entries + kIoUringSqesPerPage - 1u) / kIoUringSqesPerPage;
 }
 
+/// Identity token of a live Linux descriptor slot, captured when a file is
+/// registered with IORING_REGISTER_FILES and re-checked on every
+/// IOSQE_FIXED_FILE use. The slot generation advances on every publish and
+/// detach (never 0 while published), so close+reopen or dup2 over the same fd
+/// number yields a different token. 0 means "no live descriptor".
+inline constexpr u64 IoUringFdIdentityToken(u32 slot_generation, u8 state)
+{
+    return (slot_generation == 0) ? 0ULL : ((static_cast<u64>(slot_generation) << 8) | state);
+}
+
 // =========================================================================
-// Backend ops callback table & portable freestanding IoUringEngine
+// Backend ops callback table (consumed by IoUringEngine, fs/io_uring_engine.h)
 // =========================================================================
 
 struct IoUringBackendOps
@@ -462,726 +485,12 @@ struct IoUringBackendOps
     i64 (*poll_probe)(void* ctx, i32 fd, u32 interest_mask) = nullptr;
     bool (*copy_timespec)(void* ctx, u64 addr, IoUringTimespec* out) = nullptr;
     u64 (*now_ticks)(void* ctx) = nullptr;
-};
-
-struct IoUringMemoryView
-{
-    u8* ring_pages[kIoUringMaxRingPages] = {};
-    u32 ring_page_count = 0;
-    u8* sqe_pages[kIoUringMaxSqePages] = {};
-    u32 sqe_page_count = 0;
-};
-
-struct IoUringPollReq
-{
-    bool active = false;
-    u8 _pad[3] = {};
-    i32 fd = -1;
-    u32 events = 0;
-    u32 _pad2 = 0;
-    u64 user_data = 0;
-};
-
-struct IoUringTimeoutReq
-{
-    bool active = false;
-    u8 _pad[7] = {};
-    u64 deadline_tick = 0;
-    u64 target_cqe_total = 0; // 0 = pure timer; >0 = also complete once cqe_posted >= target
-    u64 user_data = 0;
-};
-
-/// Portable freestanding io_uring ring engine. Operates on a caller-provided
-/// `IoUringMemoryView` (page-sized backing slices) and dispatches I/O through
-/// `IoUringBackendOps`. Used directly by both the kernel and host unit tests.
-class IoUringEngine
-{
-  public:
-    bool Init(u32 sq_entries, u32 cq_entries, const IoUringMemoryView& mem)
-    {
-        if (sq_entries < kIoUringMinEntries || sq_entries > kIoUringMaxEntries ||
-            (sq_entries & (sq_entries - 1u)) != 0 || cq_entries < sq_entries || cq_entries > kIoUringMaxCqEntries ||
-            (cq_entries & (cq_entries - 1u)) != 0)
-        {
-            return false;
-        }
-        const u32 need_ring = IoUringRingPageCount(cq_entries);
-        const u32 need_sqe = IoUringSqePageCount(sq_entries);
-        if (mem.ring_page_count < need_ring || mem.sqe_page_count < need_sqe || need_ring > kIoUringMaxRingPages ||
-            need_sqe > kIoUringMaxSqePages)
-        {
-            return false;
-        }
-        for (u32 i = 0; i < need_ring; ++i)
-        {
-            if (mem.ring_pages[i] == nullptr)
-            {
-                return false;
-            }
-        }
-        for (u32 i = 0; i < need_sqe; ++i)
-        {
-            if (mem.sqe_pages[i] == nullptr)
-            {
-                return false;
-            }
-        }
-
-        m_mem = mem;
-        m_sq_entries = sq_entries;
-        m_cq_entries = cq_entries;
-        m_reg_buffer_count = 0;
-        m_reg_file_count = 0;
-        m_cqe_posted_total = 0;
-        for (u32 i = 0; i < kIoUringMaxRegBuffers; ++i)
-        {
-            m_reg_buffers[i] = IoUringIovec{};
-        }
-        for (u32 i = 0; i < kIoUringMaxRegFiles; ++i)
-        {
-            m_reg_files[i] = -1;
-        }
-        for (u32 i = 0; i < kIoUringMaxPendingPolls; ++i)
-        {
-            m_polls[i] = IoUringPollReq{};
-        }
-        for (u32 i = 0; i < kIoUringMaxPendingTimeouts; ++i)
-        {
-            m_timeouts[i] = IoUringTimeoutReq{};
-        }
-
-        IoUringRingHeader* hdr = Header();
-        *hdr = IoUringRingHeader{};
-        hdr->sq_ring_mask = sq_entries - 1u;
-        hdr->sq_ring_entries = sq_entries;
-        hdr->cq_ring_mask = cq_entries - 1u;
-        hdr->cq_ring_entries = cq_entries;
-        return true;
-    }
-
-    void PopulateParams(IoUringParams* p, u32 flags) const
-    {
-        if (p == nullptr)
-        {
-            return;
-        }
-        p->sq_entries = m_sq_entries;
-        p->cq_entries = m_cq_entries;
-        p->flags = flags;
-        p->features = kIoUringFeatures;
-        p->sq_off = IoSqringOffsets{};
-        p->sq_off.head = 0;
-        p->sq_off.tail = 4;
-        p->sq_off.ring_mask = 8;
-        p->sq_off.ring_entries = 12;
-        p->sq_off.flags = 16;
-        p->sq_off.dropped = 20;
-        p->sq_off.array = kIoUringSqArrayOffset;
-        p->cq_off = IoCqringOffsets{};
-        p->cq_off.head = 24;
-        p->cq_off.tail = 28;
-        p->cq_off.ring_mask = 32;
-        p->cq_off.ring_entries = 36;
-        p->cq_off.overflow = 40;
-        p->cq_off.cqes = kIoUringCqesOffset;
-        p->cq_off.flags = 44;
-    }
-
-    IoUringRingHeader* Header() { return reinterpret_cast<IoUringRingHeader*>(m_mem.ring_pages[0]); }
-    const IoUringRingHeader* Header() const { return reinterpret_cast<const IoUringRingHeader*>(m_mem.ring_pages[0]); }
-
-    u32* SqArray() { return reinterpret_cast<u32*>(m_mem.ring_pages[0] + kIoUringSqArrayOffset); }
-    const u32* SqArray() const { return reinterpret_cast<const u32*>(m_mem.ring_pages[0] + kIoUringSqArrayOffset); }
-
-    IoUringSqe* SqeAt(u32 idx)
-    {
-        if (idx >= m_sq_entries)
-        {
-            return nullptr;
-        }
-        const u32 pg = idx / kIoUringSqesPerPage;
-        const u32 off = (idx % kIoUringSqesPerPage) * static_cast<u32>(sizeof(IoUringSqe));
-        return reinterpret_cast<IoUringSqe*>(m_mem.sqe_pages[pg] + off);
-    }
-
-    IoUringCqe* CqeAt(u32 idx)
-    {
-        if (idx >= m_cq_entries)
-        {
-            return nullptr;
-        }
-        const u32 pg = 1u + (idx / kIoUringCqesPerPage);
-        const u32 off = (idx % kIoUringCqesPerPage) * static_cast<u32>(sizeof(IoUringCqe));
-        return reinterpret_cast<IoUringCqe*>(m_mem.ring_pages[pg] + off);
-    }
-
-    u32 SqEntries() const { return m_sq_entries; }
-    u32 CqEntries() const { return m_cq_entries; }
-    u32 CqReadyCount() const
-    {
-        const IoUringRingHeader* hdr = Header();
-        return hdr->cq_tail - hdr->cq_head;
-    }
-    u32 RegBufferCount() const { return m_reg_buffer_count; }
-    u32 RegFileCount() const { return m_reg_file_count; }
-
-    i32 RegisterBuffers(const IoUringIovec* iovs, u32 nr_args)
-    {
-        if (m_reg_buffer_count != 0)
-        {
-            return kIoUringErrBusy;
-        }
-        if (iovs == nullptr || nr_args == 0 || nr_args > kIoUringMaxRegBuffers)
-        {
-            return kIoUringErrInval;
-        }
-        for (u32 i = 0; i < nr_args; ++i)
-        {
-            if (iovs[i].base == 0 || iovs[i].len == 0 || iovs[i].len > kIoUringMaxRegBufBytes ||
-                iovs[i].base > (~u64{0} - iovs[i].len))
-            {
-                return kIoUringErrFault;
-            }
-        }
-        for (u32 i = 0; i < nr_args; ++i)
-        {
-            m_reg_buffers[i] = iovs[i];
-        }
-        m_reg_buffer_count = nr_args;
-        return 0;
-    }
-
-    i32 UnregisterBuffers()
-    {
-        if (m_reg_buffer_count == 0)
-        {
-            return kIoUringErrNxio;
-        }
-        for (u32 i = 0; i < kIoUringMaxRegBuffers; ++i)
-        {
-            m_reg_buffers[i] = IoUringIovec{};
-        }
-        m_reg_buffer_count = 0;
-        return 0;
-    }
-
-    i32 RegisterFiles(const i32* fds, u32 nr_args)
-    {
-        if (m_reg_file_count != 0)
-        {
-            return kIoUringErrBusy;
-        }
-        if (fds == nullptr || nr_args == 0 || nr_args > kIoUringMaxRegFiles)
-        {
-            return kIoUringErrInval;
-        }
-        for (u32 i = 0; i < nr_args; ++i)
-        {
-            m_reg_files[i] = fds[i];
-        }
-        m_reg_file_count = nr_args;
-        return 0;
-    }
-
-    i32 UnregisterFiles()
-    {
-        if (m_reg_file_count == 0)
-        {
-            return kIoUringErrNxio;
-        }
-        for (u32 i = 0; i < kIoUringMaxRegFiles; ++i)
-        {
-            m_reg_files[i] = -1;
-        }
-        m_reg_file_count = 0;
-        return 0;
-    }
-
-    bool PushCqe(u64 user_data, i32 res, u32 flags = 0)
-    {
-        IoUringRingHeader* hdr = Header();
-        const u32 used = hdr->cq_tail - hdr->cq_head;
-        if (used >= m_cq_entries)
-        {
-            ++hdr->cq_overflow;
-            hdr->sq_flags |= kIoUringSqCqOverflow;
-            return false;
-        }
-        const u32 idx = hdr->cq_tail & (m_cq_entries - 1u);
-        IoUringCqe* slot = CqeAt(idx);
-        slot->user_data = user_data;
-        slot->res = res;
-        slot->flags = flags;
-        hdr->cq_tail = hdr->cq_tail + 1u;
-        ++m_cqe_posted_total;
-        return true;
-    }
-
-    bool HasPendingAsync() const
-    {
-        for (u32 i = 0; i < kIoUringMaxPendingPolls; ++i)
-        {
-            if (m_polls[i].active)
-            {
-                return true;
-            }
-        }
-        for (u32 i = 0; i < kIoUringMaxPendingTimeouts; ++i)
-        {
-            if (m_timeouts[i].active)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool HasPendingPolls() const
-    {
-        for (u32 i = 0; i < kIoUringMaxPendingPolls; ++i)
-        {
-            if (m_polls[i].active)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool EarliestTimeoutDeadline(u64* out_tick) const
-    {
-        bool found = false;
-        u64 best = ~u64{0};
-        for (u32 i = 0; i < kIoUringMaxPendingTimeouts; ++i)
-        {
-            if (m_timeouts[i].active)
-            {
-                if (!found || m_timeouts[i].deadline_tick < best)
-                {
-                    best = m_timeouts[i].deadline_tick;
-                    found = true;
-                }
-            }
-        }
-        if (found && out_tick != nullptr)
-        {
-            *out_tick = best;
-        }
-        return found;
-    }
-
-    /// Evaluate armed POLL_ADD and TIMEOUT requests, posting CQEs for any
-    /// ready or expired entries. Returns count of newly posted CQEs.
-    u32 PollPending(const IoUringBackendOps& ops)
-    {
-        u32 completed = 0;
-        for (u32 i = 0; i < kIoUringMaxPendingPolls; ++i)
-        {
-            if (!m_polls[i].active)
-            {
-                continue;
-            }
-            if (ops.poll_probe == nullptr)
-            {
-                continue;
-            }
-            const i64 revents = ops.poll_probe(ops.ctx, m_polls[i].fd, m_polls[i].events);
-            if (revents != 0)
-            {
-                const u64 ud = m_polls[i].user_data;
-                m_polls[i] = IoUringPollReq{};
-                (void)PushCqe(ud, static_cast<i32>(revents), 0);
-                ++completed;
-            }
-        }
-        const u64 now = (ops.now_ticks != nullptr) ? ops.now_ticks(ops.ctx) : 0ULL;
-        for (u32 i = 0; i < kIoUringMaxPendingTimeouts; ++i)
-        {
-            if (!m_timeouts[i].active)
-            {
-                continue;
-            }
-            const bool count_met =
-                (m_timeouts[i].target_cqe_total != 0 && m_cqe_posted_total >= m_timeouts[i].target_cqe_total);
-            const bool expired = (now >= m_timeouts[i].deadline_tick);
-            if (count_met || expired)
-            {
-                const u64 ud = m_timeouts[i].user_data;
-                m_timeouts[i] = IoUringTimeoutReq{};
-                (void)PushCqe(ud, count_met ? 0 : kIoUringErrTime, 0);
-                ++completed;
-            }
-        }
-        return completed;
-    }
-
-    /// Drain up to `to_submit` SQEs in ring order and execute each via `ops`.
-    /// Honours `IOSQE_IO_LINK` (short-circuiting subsequent linked SQEs with
-    /// `-ECANCELED` after an error), `IOSQE_IO_HARDLINK`, `IOSQE_IO_DRAIN`,
-    /// and `IOSQE_FIXED_FILE`.
-    u32 DrainAndExecute(u32 to_submit, const IoUringBackendOps& ops)
-    {
-        IoUringRingHeader* hdr = Header();
-        const u32 available = hdr->sq_tail - hdr->sq_head;
-        u32 limit = (to_submit < available) ? to_submit : available;
-        if (limit > m_sq_entries)
-        {
-            limit = m_sq_entries;
-        }
-
-        u32 submitted = 0;
-        bool link_failed = false;
-
-        for (u32 step = 0; step < limit; ++step)
-        {
-            const u32 ring_idx = hdr->sq_head & (m_sq_entries - 1u);
-            const u32 sqe_idx = SqArray()[ring_idx];
-            hdr->sq_head = hdr->sq_head + 1u;
-            if (sqe_idx >= m_sq_entries)
-            {
-                ++hdr->sq_dropped;
-                continue;
-            }
-            const IoUringSqe sqe = *SqeAt(sqe_idx);
-            ++submitted;
-
-            const bool has_link = (sqe.flags & kIoSqeIoLink) != 0;
-            const bool has_hardlink = (sqe.flags & kIoSqeIoHardlink) != 0;
-            const bool continues_chain = has_link || has_hardlink;
-
-            if (link_failed)
-            {
-                (void)PushCqe(sqe.user_data, kIoUringErrCanceled, 0);
-                if (!continues_chain)
-                {
-                    link_failed = false;
-                }
-                continue;
-            }
-
-            if ((sqe.flags & kIoSqeIoDrain) != 0)
-            {
-                // Flush any already-ready poll/timeout completions before
-                // executing this drain-ordered SQE.
-                (void)PollPending(ops);
-            }
-
-            bool deferred = false;
-            const i32 res = ExecuteOneSqe(sqe, ops, &deferred);
-            if (!deferred)
-            {
-                (void)PushCqe(sqe.user_data, res, 0);
-                if (has_link && res < 0)
-                {
-                    link_failed = true;
-                }
-                else if (!continues_chain)
-                {
-                    link_failed = false;
-                }
-            }
-            else if (!continues_chain)
-            {
-                link_failed = false;
-            }
-        }
-        return submitted;
-    }
-
-  private:
-    i32 ResolveFd(const IoUringSqe& sqe, i32* out_fd) const
-    {
-        if ((sqe.flags & kIoSqeFixedFile) != 0)
-        {
-            if (sqe.fd < 0 || static_cast<u32>(sqe.fd) >= m_reg_file_count)
-            {
-                return kIoUringErrBadf;
-            }
-            const i32 mapped = m_reg_files[static_cast<u32>(sqe.fd)];
-            if (mapped < 0)
-            {
-                return kIoUringErrBadf;
-            }
-            *out_fd = mapped;
-            return 0;
-        }
-        *out_fd = sqe.fd;
-        return 0;
-    }
-
-    i32 ExecuteOneSqe(const IoUringSqe& sqe, const IoUringBackendOps& ops, bool* deferred_out)
-    {
-        *deferred_out = false;
-        if ((sqe.flags & ~kIoSqeSupportedMask) != 0)
-        {
-            return kIoUringErrInval;
-        }
-        switch (sqe.opcode)
-        {
-        case kIoUringOpNop:
-            return 0;
-
-        case kIoUringOpRead:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (ops.read == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.read(ops.ctx, fd, sqe.addr, sqe.len, sqe.off));
-        }
-
-        case kIoUringOpWrite:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (ops.write == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.write(ops.ctx, fd, sqe.addr, sqe.len, sqe.off));
-        }
-
-        case kIoUringOpReadv:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (ops.readv == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.readv(ops.ctx, fd, sqe.addr, sqe.len, sqe.off));
-        }
-
-        case kIoUringOpWritev:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (ops.writev == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.writev(ops.ctx, fd, sqe.addr, sqe.len, sqe.off));
-        }
-
-        case kIoUringOpReadFixed:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (sqe.buf_index >= m_reg_buffer_count ||
-                !IoUringValidateFixedBufferRange(m_reg_buffers[sqe.buf_index], sqe.addr, sqe.len))
-            {
-                return kIoUringErrFault;
-            }
-            if (ops.read == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.read(ops.ctx, fd, sqe.addr, sqe.len, sqe.off));
-        }
-
-        case kIoUringOpWriteFixed:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (sqe.buf_index >= m_reg_buffer_count ||
-                !IoUringValidateFixedBufferRange(m_reg_buffers[sqe.buf_index], sqe.addr, sqe.len))
-            {
-                return kIoUringErrFault;
-            }
-            if (ops.write == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.write(ops.ctx, fd, sqe.addr, sqe.len, sqe.off));
-        }
-
-        case kIoUringOpFsync:
-        {
-            if ((sqe.op_flags & ~kIoUringFsyncDatasync) != 0)
-            {
-                return kIoUringErrInval;
-            }
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (ops.fsync == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.fsync(ops.ctx, fd, sqe.op_flags));
-        }
-
-        case kIoUringOpPollAdd:
-        {
-            i32 fd = -1;
-            const i32 rrc = ResolveFd(sqe, &fd);
-            if (rrc < 0)
-            {
-                return rrc;
-            }
-            if (ops.poll_probe == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            const u32 mask = sqe.op_flags;
-            const i64 revents = ops.poll_probe(ops.ctx, fd, mask);
-            if (revents != 0)
-            {
-                return static_cast<i32>(revents);
-            }
-            for (u32 i = 0; i < kIoUringMaxPendingPolls; ++i)
-            {
-                if (!m_polls[i].active)
-                {
-                    m_polls[i].active = true;
-                    m_polls[i].fd = fd;
-                    m_polls[i].events = mask;
-                    m_polls[i].user_data = sqe.user_data;
-                    *deferred_out = true;
-                    return 0;
-                }
-            }
-            return kIoUringErrNomem;
-        }
-
-        case kIoUringOpPollRemove:
-        {
-            const u64 target = sqe.addr;
-            for (u32 i = 0; i < kIoUringMaxPendingPolls; ++i)
-            {
-                if (m_polls[i].active && m_polls[i].user_data == target)
-                {
-                    m_polls[i] = IoUringPollReq{};
-                    (void)PushCqe(target, kIoUringErrCanceled, 0);
-                    return 0;
-                }
-            }
-            return kIoUringErrNoent;
-        }
-
-        case kIoUringOpTimeout:
-        {
-            if ((sqe.op_flags & ~kIoUringTimeoutAbs) != 0 || sqe.len != 1 || sqe.addr == 0)
-            {
-                return kIoUringErrInval;
-            }
-            if (ops.copy_timespec == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            IoUringTimespec ts{};
-            if (!ops.copy_timespec(ops.ctx, sqe.addr, &ts))
-            {
-                return kIoUringErrFault;
-            }
-            const u64 now = (ops.now_ticks != nullptr) ? ops.now_ticks(ops.ctx) : 0ULL;
-            u64 deadline = 0;
-            if (!IoUringTimespecToTicks(ts, now, (sqe.op_flags & kIoUringTimeoutAbs) != 0, &deadline))
-            {
-                return kIoUringErrInval;
-            }
-            if (deadline <= now && sqe.off == 0)
-            {
-                return kIoUringErrTime;
-            }
-            for (u32 i = 0; i < kIoUringMaxPendingTimeouts; ++i)
-            {
-                if (!m_timeouts[i].active)
-                {
-                    m_timeouts[i].active = true;
-                    m_timeouts[i].deadline_tick = deadline;
-                    m_timeouts[i].target_cqe_total = (sqe.off > 0) ? (m_cqe_posted_total + sqe.off) : 0ULL;
-                    m_timeouts[i].user_data = sqe.user_data;
-                    *deferred_out = true;
-                    return 0;
-                }
-            }
-            return kIoUringErrNomem;
-        }
-
-        case kIoUringOpOpenat:
-        {
-            if ((sqe.flags & kIoSqeFixedFile) != 0)
-            {
-                return kIoUringErrInval;
-            }
-            if (ops.openat == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.openat(ops.ctx, sqe.fd, sqe.addr, sqe.op_flags, sqe.len));
-        }
-
-        case kIoUringOpClose:
-        {
-            if ((sqe.flags & kIoSqeFixedFile) != 0)
-            {
-                return kIoUringErrInval;
-            }
-            if (ops.close_fd == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.close_fd(ops.ctx, sqe.fd));
-        }
-
-        case kIoUringOpStatx:
-        {
-            if ((sqe.flags & kIoSqeFixedFile) != 0)
-            {
-                return kIoUringErrInval;
-            }
-            if (ops.statx == nullptr)
-            {
-                return kIoUringErrOpNotSupp;
-            }
-            return static_cast<i32>(ops.statx(ops.ctx, sqe.fd, sqe.addr, sqe.op_flags, sqe.len, sqe.off));
-        }
-
-        default:
-            return kIoUringErrInval;
-        }
-    }
-
-    IoUringMemoryView m_mem{};
-    u32 m_sq_entries = 0;
-    u32 m_cq_entries = 0;
-    IoUringIovec m_reg_buffers[kIoUringMaxRegBuffers]{};
-    u32 m_reg_buffer_count = 0;
-    i32 m_reg_files[kIoUringMaxRegFiles]{};
-    u32 m_reg_file_count = 0;
-    IoUringPollReq m_polls[kIoUringMaxPendingPolls]{};
-    IoUringTimeoutReq m_timeouts[kIoUringMaxPendingTimeouts]{};
-    u64 m_cqe_posted_total = 0;
+    // Current IoUringFdIdentityToken of `fd`, or 0 if `fd` is not open.
+    // nullptr = registered-file identity is not checked (kernel self-test).
+    u64 (*fd_identity)(void* ctx, i32 fd) = nullptr;
+    // True when a pending, deliverable signal must end a GETEVENTS wait
+    // with -EINTR. nullptr = the wait is only ended by CQEs, timeout, close.
+    bool (*interrupted)(void* ctx) = nullptr;
 };
 
 // =========================================================================
@@ -1203,10 +512,17 @@ void IoUringCloseFd(u32 slot_idx);
 /// and reclaims drained slots.
 void IoUringDetachProcess(u64 pid);
 
-/// Drain up to `to_submit` SQEs and optionally wait boundedly for `min_complete`
-/// CQEs when `IORING_ENTER_GETEVENTS` is set.
-i64 IoUringEnterRing(core::Process* caller, u32 slot_idx, u32 to_submit, u32 min_complete, u32 flags, u64 user_sig,
-                     u64 sigsz, const IoUringBackendOps& ops);
+/// Drain up to `to_submit` SQEs; with `IORING_ENTER_GETEVENTS` wait until at
+/// least `min_complete` (capped at cq_entries) CQEs are ready, `wait_ts`
+/// (relative; nullptr = no timeout) expires (-ETIME), a signal is pending
+/// (`ops.interrupted`, -EINTR) or the ring closes. The ring's exclusive-enter
+/// ownership is dropped while sleeping so other submitters make progress.
+/// Returns the number of SQEs consumed (at most `to_submit`) when non-zero,
+/// otherwise the wait's error; -EBUSY when nothing could be submitted because
+/// the CQ has no free credit (IORING_FEAT_NODROP backpressure). Linux ABI
+/// parsing (io_uring_getevents_arg, the sigmask) belongs to the caller.
+i64 IoUringEnterRing(core::Process* caller, u32 slot_idx, u32 to_submit, u32 min_complete, u32 flags,
+                     const IoUringTimespec* wait_ts, const IoUringBackendOps& ops);
 
 /// Execute `io_uring_register` opcodes (`REGISTER/UNREGISTER_BUFFERS`,
 /// `REGISTER/UNREGISTER_FILES`, `REGISTER_PROBE`) with full user-pointer checks.

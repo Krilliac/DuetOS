@@ -132,7 +132,8 @@ syscall table:
 | keyrings | [`keyrings.cpp`](../../kernel/subsystems/linux/keyrings.cpp) | `add_key` / `request_key` / `keyctl` key-management calls. |
 | SysV IPC | [`sysv_ipc.cpp`](../../kernel/subsystems/linux/sysv_ipc.cpp) | `shmget`/`shmat`, `semget`/`semop`, `msgget`/`msgsnd` System V IPC. |
 | POSIX mqueues | [`msg_queues.cpp`](../../kernel/subsystems/linux/msg_queues.cpp) | `mq_open` / `mq_timedsend` / `mq_timedreceive` message queues. |
-| async I/O | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `io_setup` / `io_submit` and the `io_uring_*` setup/enter surface. |
+| async I/O | [`syscall_async_io.cpp`](../../kernel/subsystems/linux/syscall_async_io.cpp) | `io_setup` / `io_submit` (Linux AIO). |
+| io_uring | [`extra_syscalls.cpp`](../../kernel/subsystems/linux/extra_syscalls.cpp) → [`fs/io_uring.cpp`](../../kernel/fs/io_uring.cpp), engine in [`fs/io_uring_engine.h`](../../kernel/fs/io_uring_engine.h) | `io_uring_setup` / `io_uring_enter` / `io_uring_register` (425-427); contract below. |
 | pidfd / splice | [`pidfd_splice.cpp`](../../kernel/subsystems/linux/pidfd_splice.cpp) | `pidfd_open` / `pidfd_send_signal` / `pidfd_getfd` plus `splice` / `tee` / `vmsplice`. |
 
 **A pidfd is a weak, pid-keyed reference.** The fd carries nothing but
@@ -168,6 +169,49 @@ another process's private segment. **Keyed** segments stay shareable to any
 process that `shmget`s the same key (correct POSIX). `shmat` also now honors
 `SHM_RDONLY` (a read-only attach no longer gets a writable mapping).
 (Security audit ML-01, CWE-281, 2026-06-07.)
+
+**io_uring contract.** The Linux thunk parses the ABI (the
+`io_uring_getevents_arg` of `IORING_ENTER_EXT_ARG`, the sigset) and the
+portable `IoUringEngine` runs the ring:
+
+- *IORING_FEAT_NODROP is real.* An SQE is admitted only while the CQ has a
+  free slot and the deferred-completion backlog is empty. A full CQ stops
+  submission (`-EBUSY` when nothing could be consumed, a short count
+  otherwise) instead of dropping CQEs, and the unconsumed SQEs stay offered
+  and are re-driven by the next enter, even one with `to_submit = 0`. Armed
+  `POLL_ADD` / `TIMEOUT` requests and parked link successors reserve no CQ
+  slot, so an empty CQ never returns `-EBUSY` and a `POLL_REMOVE` can always
+  cancel. A completion that meets a full CQ waits in a bounded per-ring FIFO
+  backlog (41 CQEs: one per request that can be armed or parked at once, plus
+  one synchronous CQE) with `IORING_SQ_CQ_OVERFLOW` set, and is flushed in
+  order as the CQ drains. `cq_overflow` would count only CQEs lost past that
+  bound, which the admission rule rules out.
+- *Links and drain wait for deferred requests.* `IOSQE_IO_LINK` /
+  `IOSQE_IO_HARDLINK` successors of a request that defers are consumed into a
+  16-entry park and start only when it posts; a failed `IO_LINK` predecessor
+  (including a `TIMEOUT` that expires with `-ETIME` and a poll canceled by
+  `POLL_REMOVE`) cancels them with `-ECANCELED`. Independent SQEs submitted
+  meanwhile are not held. `IOSQE_IO_DRAIN` waits, unconsumed in the SQ ring,
+  until nothing is in flight, and holds everything after it while it is
+  itself in flight.
+- *Fixed files check descriptor identity.* `IORING_REGISTER_FILES` records
+  each descriptor's slot generation; a fixed-file SQE fails with `-EBADF` once
+  the fd number names a different descriptor (close+reopen, `dup2`).
+- *GETEVENTS honours its arguments.* It waits until `min_complete` CQEs
+  (capped at `cq_entries`) are ready, the ext-arg timeout expires (`-ETIME`),
+  a handled signal is pending (`-EINTR`) or the ring closes; an idle ring keeps
+  waiting. The ring's exclusive-enter ownership is dropped while sleeping so
+  other submitters run. The caller's sigmask is installed for the call through
+  the `rt_sigsuspend` saved-mask slot (restored by the handler frame or at
+  syscall exit).
+- *NO_MMAP publication order.* `IORING_SETUP_NO_MMAP` copies the CQE array
+  first, then only kernel-owned header fields, with `cq_tail` last; user-owned
+  `sq_tail`, `cq_head` and `cq_flags` are never overwritten.
+
+Host coverage: `tests/host/test_iouring_nodrop_link_w3be.cpp` and
+`test_iouring_b2_wave16.cpp`; boot coverage: `[io-uring-selftest] PASS`
+(deferred link, GETEVENTS `-ETIME`, `-EINTR`, and a wait that outlives the
+entry sweep).
 
 ## vDSO
 
@@ -225,6 +269,17 @@ kernel honours `PT_INTERP` and maps the interpreter (see
 | `exit` / `exit_group` | `exit` ends only the calling thread; `exit_group` ends the whole process through the native process-wide kill (`sched::SchedKillByProcess`). The group exit status is write-once: the first group termination fixes it. |
 
 ## Known Limits / GAPs / STUBs
+
+- **io_uring limits** (`GAP:` markers in `kernel/fs/io_uring_engine.h`; the
+  saved-mask one is in `kernel/subsystems/linux/extra_syscalls.cpp`):
+  a registered file is identity-checked, not retained, so it does not
+  outlive `close()` of its fd (Linux keeps it open) and the backend still
+  re-resolves the fd number for the I/O; a deferred request whose link chain
+  tail exceeds the 16-entry park fails with `-ENOMEM`; `IOSQE_IO_DRAIN` on a
+  parked chain member is not re-applied when the chain resumes; signal
+  publication does not wake a GETEVENTS wait, which re-checks every 10 ticks
+  (100 ms); a masked GETEVENTS wait reports `-EINTR` before submitting when a
+  sibling thread already holds the process's saved-mask slot.
 
 - **Mount-aware file routing** — `syscall_file.cpp:104` carries a
   `GAP:` marker: regular file opens still default to FAT32 volume 0,

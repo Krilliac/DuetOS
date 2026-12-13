@@ -6440,3 +6440,5 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/registry_hive.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
 )
+# w3b-e: io_uring NODROP admission + deferred-CQE backlog, deferred IO_LINK/IO_DRAIN ordering, fixed-file identity, NO_MMAP publication order, GETEVENTS wait plan, io_uring_enter arg decoding.
+add_host_test(iouring_nodrop_link_w3be)

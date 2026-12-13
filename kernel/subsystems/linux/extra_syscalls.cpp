@@ -33,6 +33,8 @@
  *   mount_setattr     — modern mount API; static topology
  */
 
+#include "subsystems/linux/io_uring_enter_args.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
@@ -1684,9 +1686,35 @@ bool UringOpCopyTimespec(void*, u64 addr, fs::IoUringTimespec* out)
     return mm::CopyFromUser(out, reinterpret_cast<const void*>(addr), sizeof(*out));
 }
 
+bool UringCopyFromUser(void*, void* dst, u64 user_src, u64 len)
+{
+    return mm::CopyFromUser(dst, reinterpret_cast<const void*>(user_src), len);
+}
+
 u64 UringOpNowTicks(void*)
 {
     return sched::SchedNowTicks();
+}
+
+// Identity token of the descriptor currently at `fd` (0 = not open); fixed
+// files compare it with the token captured at IORING_REGISTER_FILES.
+u64 UringOpFdIdentity(void* ctx, i32 fd)
+{
+    auto* p = static_cast<core::Process*>(ctx);
+    if (p == nullptr || fd < 0 || fd >= 16)
+        return 0;
+    const u32 masked = static_cast<u32>(util::MaskedIndex(static_cast<u64>(fd), 16));
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, masked, 0, &acquired))
+        return 0;
+    const u64 token = fs::IoUringFdIdentityToken(acquired.snapshot.generation, acquired.snapshot.state);
+    core::LinuxFdAcquiredRelease(&acquired);
+    return token;
+}
+
+bool UringOpInterrupted(void* ctx)
+{
+    return LinuxWaitInterrupted(static_cast<core::Process*>(ctx));
 }
 
 } // namespace
@@ -1753,10 +1781,29 @@ i64 DoIoUringEnter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 user_
     if (to_submit > 0xFFFFFFFFULL || min_complete > 0xFFFFFFFFULL || flags > 0xFFFFFFFFULL)
         return kEINVAL;
 
+    // IORING_ENTER_EXT_ARG / sigset decoding (pure; tests/host covers it).
+    IoUringEnterArgs args{};
+    const i64 arg_rc = IoUringDecodeEnterArgs(flags, min_complete, user_sig, sigsz, &UringCopyFromUser, nullptr, &args);
+    if (arg_rc != 0)
+        return arg_rc;
+
     const u32 masked_fd = static_cast<u32>(util::MaskedIndex(fd, 16));
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, masked_fd, fs::kLinuxFdStateIoUring, &acquired))
         return kEBADF;
+
+    // The caller's sigmask applies for the duration of the call: a handler
+    // frame delivered meanwhile records the original mask (sigreturn restores
+    // it), otherwise the syscall-exit path puts it back.
+    // GAP: the process-wide mask has one saved-original slot, so a concurrent
+    // rt_sigsuspend / masked wait in a sibling thread makes this call report
+    // -EINTR before it submits anything (the libc retry loop runs again) —
+    // revisit when the Linux layer keeps a per-thread saved sigmask.
+    if (args.have_mask && !LinuxSigsuspendBegin(p, sched::CurrentTaskId(), args.wait_mask))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEINTR;
+    }
 
     const u32 slot_idx = acquired.snapshot.first_cluster;
 
@@ -1773,9 +1820,11 @@ i64 DoIoUringEnter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 user_
     ops.poll_probe = &UringOpPollProbe;
     ops.copy_timespec = &UringOpCopyTimespec;
     ops.now_ticks = &UringOpNowTicks;
+    ops.fd_identity = &UringOpFdIdentity;
+    ops.interrupted = &UringOpInterrupted;
 
     const i64 rc = fs::IoUringEnterRing(p, slot_idx, static_cast<u32>(to_submit), static_cast<u32>(min_complete),
-                                        static_cast<u32>(flags), user_sig, sigsz, ops);
+                                        static_cast<u32>(flags), args.have_ts ? &args.wait_ts : nullptr, ops);
     core::LinuxFdAcquiredRelease(&acquired);
     return rc;
 }

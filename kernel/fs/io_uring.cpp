@@ -13,7 +13,9 @@
  *   - Borrowed shared-page `mmap(2)` / `munmap(2)` for `IORING_OFF_SQ_RING`,
  *     `IORING_OFF_CQ_RING`, and `IORING_OFF_SQES`, plus `IORING_SETUP_NO_MMAP`
  *     user-copy fallback (`CopyFromUser` / `CopyToUser`).
- *   - Bounded `IORING_ENTER_GETEVENTS` waiting via `sched::WaitQueue`.
+ *   - `IORING_ENTER_GETEVENTS` waiting via `sched::WaitQueue` (min_complete,
+ *     ext-arg timeout, signal interruption; exclusive-enter ownership is
+ *     dropped while sleeping).
  *   - `IoUringSelfTest()` boot self-test.
  *
  * Lock-order invariants:
@@ -24,6 +26,7 @@
  */
 
 #include "fs/io_uring.h"
+#include "fs/io_uring_engine.h"
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
@@ -51,10 +54,6 @@ constexpr u64 kMapFixedNoreplace = 0x100000;
 
 constexpr u64 kProtWrite = 0x2;
 constexpr u64 kProtExec = 0x4;
-
-// Bounded fallback wait cap when GETEVENTS is requested with no armed timeout
-// or poll sources (50 ticks = 500 ms at 100 Hz).
-constexpr u64 kIoUringMaxIdleWaitTicks = 50ULL;
 
 struct ReclaimFrames
 {
@@ -199,7 +198,7 @@ void ClaimReclaimableLocked(IoUringSlot& slot, ReclaimFrames* out)
     slot.sqe_page_count = 0;
     slot.user_ring_addr = 0;
     slot.user_sqes_addr = 0;
-    slot.engine = IoUringEngine{};
+    slot.engine.Reset();
 }
 
 void IoUringReapExitedOwners()
@@ -304,10 +303,14 @@ struct IoUringPin
     IoUringPin& operator=(const IoUringPin&) = delete;
 };
 
+// Exclusive ownership of one ring's engine (one enter / register at a time).
+// Task context only; never held across a sleep by IoUringEnterRing's wait.
 struct IoUringExclusiveGuard
 {
     IoUringSlot* slot = nullptr;
     bool owned = false;
+    u64 posted_at_acquire = 0;
+    u64 consumed_at_acquire = 0;
 
     explicit IoUringExclusiveGuard(IoUringSlot* s, bool wait_if_busy) : slot(s)
     {
@@ -329,6 +332,8 @@ struct IoUringExclusiveGuard
                 {
                     slot->enter_in_progress = true;
                     owned = true;
+                    posted_at_acquire = slot->engine.CqePostedTotal();
+                    consumed_at_acquire = slot->engine.SqesConsumed();
                     return;
                 }
                 if (!wait_if_busy)
@@ -351,18 +356,41 @@ struct IoUringExclusiveGuard
         }
     }
 
-    ~IoUringExclusiveGuard()
+    ~IoUringExclusiveGuard() { (void)Release(); }
+
+    /// Drop ownership now and return the CQ sequence right after the release
+    /// (a GETEVENTS waiter blocks on that value, so a CQE posted by any later
+    /// owner wakes it). Waiters are woken only when this hold posted a CQE or
+    /// consumed an SQE: idle waiters that re-take the guard just to sweep must
+    /// not wake each other in a loop. Contending owners poll every tick.
+    u64 Release()
     {
-        if (!owned || slot == nullptr)
+        if (slot == nullptr)
         {
-            return;
+            return 0;
         }
+        if (!owned)
+        {
+            return __atomic_load_n(&slot->cqe_seq, __ATOMIC_ACQUIRE);
+        }
+        const bool changed =
+            slot->engine.CqePostedTotal() != posted_at_acquire || slot->engine.SqesConsumed() != consumed_at_acquire;
+        u64 seq = 0;
         {
             sync::SpinLockGuard guard(g_io_uring_lock);
             slot->enter_in_progress = false;
-            AdvanceCqeSequenceLocked(*slot);
+            if (changed)
+            {
+                AdvanceCqeSequenceLocked(*slot);
+            }
+            seq = __atomic_load_n(&slot->cqe_seq, __ATOMIC_ACQUIRE);
         }
-        sched::WaitQueueWakeAll(&slot->cqe_wq);
+        owned = false;
+        if (changed)
+        {
+            sched::WaitQueueWakeAll(&slot->cqe_wq);
+        }
+        return seq;
     }
 
     explicit operator bool() const { return owned; }
@@ -413,34 +441,21 @@ bool SyncNoMmapIn(IoUringSlot& slot)
     return true;
 }
 
-bool SyncNoMmapOut(IoUringSlot& slot)
+bool CopyOutToUserRing(void* ctx, u64 ring_offset, const void* src, u64 len)
+{
+    const auto* slot = static_cast<const IoUringSlot*>(ctx);
+    return mm::CopyToUser(reinterpret_cast<void*>(slot->user_ring_addr + ring_offset), src, len);
+}
+
+// CQEs first, then kernel-owned header fields, cq_tail last (see
+// IoUringEngine::PublishToUser). `full_header` only at setup.
+bool SyncNoMmapOut(IoUringSlot& slot, bool full_header = false)
 {
     if (!slot.no_mmap)
     {
         return true;
     }
-    const IoUringRingHeader* khdr = slot.engine.Header();
-    if (!mm::CopyToUser(reinterpret_cast<void*>(slot.user_ring_addr), khdr, sizeof(*khdr)))
-    {
-        return false;
-    }
-    const u64 total_cqe_bytes = static_cast<u64>(slot.cq_entries) * sizeof(IoUringCqe);
-    u64 copied = 0;
-    for (u32 pg = 1; pg < slot.ring_page_count && copied < total_cqe_bytes; ++pg)
-    {
-        u64 chunk = total_cqe_bytes - copied;
-        if (chunk > kIoUringPageBytes)
-        {
-            chunk = kIoUringPageBytes;
-        }
-        const void* src = mm::PhysToVirt(slot.ring_frames[pg]);
-        if (!mm::CopyToUser(reinterpret_cast<void*>(slot.user_ring_addr + kIoUringCqesOffset + copied), src, chunk))
-        {
-            return false;
-        }
-        copied += chunk;
-    }
-    return true;
+    return slot.engine.PublishToUser(&CopyOutToUserRing, &slot, full_header);
 }
 
 } // namespace
@@ -616,7 +631,7 @@ i64 IoUringCreateRing(core::Process* owner, u32 entries, IoUringParams* params, 
     {
         const u32 idx = static_cast<u32>(chosen);
         IoUringPin pin(idx, owner->pid);
-        if (!pin || !SyncNoMmapOut(*pin.slot))
+        if (!pin || !SyncNoMmapOut(*pin.slot, /*full_header=*/true))
         {
             pin.Release();
             IoUringCloseFd(idx);
@@ -779,14 +794,10 @@ void IoUringDetachProcess(u64 pid)
     }
 }
 
-i64 IoUringEnterRing(core::Process* caller, u32 slot_idx, u32 to_submit, u32 min_complete, u32 flags, u64 user_sig,
-                     u64 sigsz, const IoUringBackendOps& ops)
+i64 IoUringEnterRing(core::Process* caller, u32 slot_idx, u32 to_submit, u32 min_complete, u32 flags,
+                     const IoUringTimespec* wait_ts, const IoUringBackendOps& ops)
 {
     if ((flags & ~kIoUringEnterSupportedMask) != 0)
-    {
-        return kIoUringErrInval;
-    }
-    if ((flags & kIoUringEnterExtArg) != 0 && user_sig != 0 && sigsz != 24)
     {
         return kIoUringErrInval;
     }
@@ -797,99 +808,120 @@ i64 IoUringEnterRing(core::Process* caller, u32 slot_idx, u32 to_submit, u32 min
     {
         return kIoUringErrBadf;
     }
-
-    IoUringExclusiveGuard excl(pin.slot, /*wait_if_busy=*/true);
-    if (!excl)
-    {
-        return kIoUringErrIntr;
-    }
-
     IoUringSlot& slot = *pin.slot;
-    if (slot.no_mmap && !SyncNoMmapIn(slot))
+    const auto now_ticks = [&ops]() -> u64
+    { return (ops.now_ticks != nullptr) ? ops.now_ticks(ops.ctx) : sched::SchedNowTicks(); };
+
+    u64 consumed = 0;
+    bool blocked = false;
     {
-        return kIoUringErrFault;
-    }
-
-    u32 submitted = 0;
-    if (to_submit > 0)
-    {
-        submitted = slot.engine.DrainAndExecute(to_submit, ops);
-    }
-
-    // Always sweep pending poll/timeout entries once so already-ready items
-    // complete without entering a sleep loop.
-    (void)slot.engine.PollPending(ops);
-
-    if ((flags & kIoUringEnterGetEvents) != 0 && min_complete > 0)
-    {
-        const u64 start_tick = (ops.now_ticks != nullptr) ? ops.now_ticks(ops.ctx) : sched::SchedNowTicks();
-        u64 wait_cap_tick = start_tick + kIoUringMaxIdleWaitTicks;
-
-        while (slot.engine.CqReadyCount() < min_complete)
+        IoUringExclusiveGuard excl(&slot, /*wait_if_busy=*/true);
+        if (!excl)
         {
-            bool is_closing = false;
-            u64 observed = 0;
-            {
-                sync::SpinLockGuard guard(g_io_uring_lock);
-                is_closing = slot.closing;
-                observed = __atomic_load_n(&slot.cqe_seq, __ATOMIC_ACQUIRE);
-            }
-            if (is_closing)
-            {
-                break;
-            }
-
-            (void)slot.engine.PollPending(ops);
-            if (slot.engine.CqReadyCount() >= min_complete)
-            {
-                break;
-            }
-
-            const u64 now = (ops.now_ticks != nullptr) ? ops.now_ticks(ops.ctx) : sched::SchedNowTicks();
-            u64 step = 1ULL;
-            u64 earliest_timeout = 0;
-            if (slot.engine.EarliestTimeoutDeadline(&earliest_timeout))
-            {
-                if (now >= earliest_timeout)
-                {
-                    continue;
-                }
-                const u64 rem = earliest_timeout - now;
-                step = slot.engine.HasPendingPolls() ? 1ULL : ((rem < 10ULL) ? rem : 10ULL);
-            }
-            else if (slot.engine.HasPendingPolls())
-            {
-                if (now >= wait_cap_tick)
-                {
-                    break;
-                }
-                step = 1ULL;
-            }
-            else
-            {
-                // No pending async polls or timeouts can produce further CQEs.
-                break;
-            }
-
-            const auto wr =
-                sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&slot.cqe_wq, &slot.cqe_seq, observed, step);
-            if (wr == sched::WaitQueueBlockResult::Cancelled)
-            {
-                if (slot.no_mmap)
-                {
-                    (void)SyncNoMmapOut(slot);
-                }
-                return (submitted > 0) ? static_cast<i64>(submitted) : kIoUringErrIntr;
-            }
+            return kIoUringErrIntr;
+        }
+        if (!SyncNoMmapIn(slot))
+        {
+            return kIoUringErrFault;
+        }
+        const u64 consumed_before = slot.engine.SqesConsumed();
+        if (to_submit > 0)
+        {
+            (void)slot.engine.DrainAndExecute(to_submit, ops);
+            blocked = slot.engine.LastSubmitBlocked();
+        }
+        // Sweep once so already-ready poll/timeout requests complete (and
+        // SQEs held by a drain are re-driven) without entering the wait.
+        (void)slot.engine.PollPending(ops);
+        consumed = slot.engine.SqesConsumed() - consumed_before;
+        if (!SyncNoMmapOut(slot))
+        {
+            return kIoUringErrFault;
         }
     }
 
-    if (slot.no_mmap && !SyncNoMmapOut(slot))
+    // SQEs re-driven on behalf of an earlier call are not reported here: the
+    // caller sees consumption through sq_head (liburing recomputes to_submit
+    // from it), and reporting more than to_submit would underflow its count.
+    const u32 reported = (consumed < to_submit) ? static_cast<u32>(consumed) : to_submit;
+    if (to_submit > 0 && reported == 0 && blocked)
     {
-        return kIoUringErrFault;
+        return kIoUringErrBusy; // IORING_FEAT_NODROP backpressure: reap CQEs, then retry
+    }
+    if ((flags & kIoUringEnterGetEvents) == 0 || min_complete == 0)
+    {
+        return static_cast<i64>(reported);
+    }
+    const auto finish = [reported](i64 err) -> i64 { return (reported > 0) ? static_cast<i64>(reported) : err; };
+
+    const u32 want = (min_complete < slot.cq_entries) ? min_complete : slot.cq_entries;
+    IoUringWaitInputs in{};
+    in.min_complete = want;
+    if (wait_ts != nullptr)
+    {
+        if (!IoUringTimespecToTicks(*wait_ts, now_ticks(), /*abs_time=*/false, &in.deadline))
+        {
+            return finish(kIoUringErrInval);
+        }
+        in.has_deadline = true;
     }
 
-    return static_cast<i64>(submitted);
+    bool resweep_once = false;
+    for (;;)
+    {
+        u64 observed = 0;
+        {
+            IoUringExclusiveGuard excl(&slot, /*wait_if_busy=*/true);
+            if (!excl)
+            {
+                return finish(kIoUringErrIntr); // ring closing or task cancelled
+            }
+            if (!SyncNoMmapIn(slot))
+            {
+                return finish(kIoUringErrFault);
+            }
+            (void)slot.engine.PollPending(ops);
+            in.ready = slot.engine.CqReadyCount();
+            in.has_polls = slot.engine.HasPendingPolls();
+            in.has_timeout = slot.engine.EarliestTimeoutDeadline(&in.earliest_timeout);
+            if (!SyncNoMmapOut(slot))
+            {
+                return finish(kIoUringErrFault);
+            }
+            // Drop ownership before sleeping so other submitters progress.
+            observed = excl.Release();
+        }
+        in.interrupted = (in.ready < want) && ops.interrupted != nullptr && ops.interrupted(ops.ctx);
+        in.now = now_ticks();
+        const IoUringWaitPlan plan = IoUringPlanWait(in);
+        if (plan.action == IoUringWaitAction::Done)
+        {
+            return static_cast<i64>(reported);
+        }
+        if (plan.action == IoUringWaitAction::Interrupted)
+        {
+            return finish(kIoUringErrIntr);
+        }
+        if (plan.action == IoUringWaitAction::TimedOut)
+        {
+            return finish(kIoUringErrTime);
+        }
+        if (plan.ticks == 0 && !resweep_once)
+        {
+            resweep_once = true; // an armed TIMEOUT fell due after the sweep: sweep again now
+            continue;
+        }
+        // The clock moved past an armed TIMEOUT again between the re-sweep
+        // and the plan: wait one tick instead of spinning.
+        const u64 ticks = (plan.ticks == 0) ? 1ULL : plan.ticks;
+        resweep_once = false;
+        const auto wr =
+            sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&slot.cqe_wq, &slot.cqe_seq, observed, ticks);
+        if (wr == sched::WaitQueueBlockResult::Cancelled)
+        {
+            return finish(kIoUringErrIntr);
+        }
+    }
 }
 
 i64 IoUringRegisterRing(core::Process* caller, u32 slot_idx, u32 opcode, u64 user_arg, u32 nr_args)
@@ -958,6 +990,9 @@ i64 IoUringRegisterRing(core::Process* caller, u32 slot_idx, u32 opcode, u64 use
             return kIoUringErrInval;
         }
         i32 fds[kIoUringMaxRegFiles]{};
+        // Descriptor identity per slot: a later close+reopen (or dup2) at the
+        // same fd number must not redirect fixed-file I/O to the new file.
+        u64 identities[kIoUringMaxRegFiles]{};
         if (caller != nullptr)
         {
             if (!mm::CopyFromUser(fds, reinterpret_cast<const void*>(user_arg),
@@ -982,6 +1017,7 @@ i64 IoUringRegisterRing(core::Process* caller, u32 slot_idx, u32 opcode, u64 use
                     return kIoUringErrBadf;
                 }
                 const bool is_uring = (acquired.snapshot.state == kLinuxFdStateIoUring);
+                identities[i] = IoUringFdIdentityToken(acquired.snapshot.generation, acquired.snapshot.state);
                 core::LinuxFdAcquiredRelease(&acquired);
                 if (is_uring)
                 {
@@ -997,7 +1033,7 @@ i64 IoUringRegisterRing(core::Process* caller, u32 slot_idx, u32 opcode, u64 use
                 fds[i] = src[i];
             }
         }
-        return slot.engine.RegisterFiles(fds, nr_args);
+        return slot.engine.RegisterFiles(fds, nr_args, identities);
     }
 
     case kIoUringUnregisterFiles:
@@ -1316,6 +1352,9 @@ struct SelfTestBackend
     u32 file_len = 0;
     u32 poll_revents = 0;
     u64 tick = 100;
+    bool report_interrupt = false;    // StInterrupted: a signal is pending
+    bool ready_on_wait_check = false; // StInterrupted: the poll fd becomes ready
+    u32 interrupt_checks = 0;
 };
 
 i64 StRead(void* ctx, i32 fd, u64 addr, u32 len, u64 off)
@@ -1392,6 +1431,19 @@ u64 StNowTicks(void* ctx)
     return static_cast<SelfTestBackend*>(ctx)->tick;
 }
 
+// Called by the GETEVENTS loop only while fewer than min_complete CQEs are
+// ready, i.e. after a sweep that left the caller short.
+bool StInterrupted(void* ctx)
+{
+    auto* st = static_cast<SelfTestBackend*>(ctx);
+    ++st->interrupt_checks;
+    if (st->ready_on_wait_check)
+    {
+        st->poll_revents = 0x1;
+    }
+    return st->report_interrupt;
+}
+
 } // namespace
 
 void IoUringSelfTest()
@@ -1415,6 +1467,7 @@ void IoUringSelfTest()
     ops.poll_probe = &StPollProbe;
     ops.copy_timespec = &StCopyTimespec;
     ops.now_ticks = &StNowTicks;
+    ops.interrupted = &StInterrupted;
 
     // Helper to enqueue one SQE directly into the kernel self-test ring.
     IoUringEngine& eng = g_rings[slot_idx].engine;
@@ -1468,7 +1521,7 @@ void IoUringSelfTest()
     s4.user_data = 0x105;
     push_sqe(s4);
 
-    if (IoUringEnterRing(nullptr, slot_idx, 5, 5, kIoUringEnterGetEvents, 0, 0, ops) != 5)
+    if (IoUringEnterRing(nullptr, slot_idx, 5, 5, kIoUringEnterGetEvents, nullptr, ops) != 5)
     {
         PanicUring("enter(5) did not submit 5 SQEs");
     }
@@ -1544,7 +1597,7 @@ void IoUringSelfTest()
     oob.user_data = 0x203;
     push_sqe(oob);
 
-    if (IoUringEnterRing(nullptr, slot_idx, 3, 3, kIoUringEnterGetEvents, 0, 0, ops) != 3)
+    if (IoUringEnterRing(nullptr, slot_idx, 3, 3, kIoUringEnterGetEvents, nullptr, ops) != 3)
     {
         PanicUring("fixed buf/file enter failed");
     }
@@ -1591,7 +1644,7 @@ void IoUringSelfTest()
     to.user_data = 0x303;
     push_sqe(to);
 
-    if (IoUringEnterRing(nullptr, slot_idx, 3, 3, kIoUringEnterGetEvents, 0, 0, ops) != 3)
+    if (IoUringEnterRing(nullptr, slot_idx, 3, 3, kIoUringEnterGetEvents, nullptr, ops) != 3)
     {
         PanicUring("poll/timeout enter failed");
     }
@@ -1628,7 +1681,85 @@ void IoUringSelfTest()
         PanicUring("REGISTER_PROBE bitmap mismatch");
     }
 
-    // (5) Unregister + teardown + verify slot reclaimed.
+    // (5) IOSQE_IO_LINK behind a deferred POLL_ADD: the WRITE is parked and
+    //     must not run until the poll completes.
+    st.poll_revents = 0;
+    const u32 len_before_link = st.file_len;
+    const u8 link_payload[4] = {'L', 'N', 'K', '!'};
+    IoUringSqe lp{};
+    lp.opcode = kIoUringOpPollAdd;
+    lp.flags = kIoSqeIoLink;
+    lp.fd = 7;
+    lp.op_flags = 0x1; // POLLIN
+    lp.user_data = 0x501;
+    push_sqe(lp);
+    IoUringSqe lw{};
+    lw.opcode = kIoUringOpWrite;
+    lw.fd = 7;
+    lw.addr = reinterpret_cast<u64>(link_payload);
+    lw.len = sizeof(link_payload);
+    lw.off = 32;
+    lw.user_data = 0x502;
+    push_sqe(lw);
+    if (IoUringEnterRing(nullptr, slot_idx, 2, 0, 0, nullptr, ops) != 2 || eng.CqReadyCount() != 0 ||
+        st.file_len != len_before_link || eng.ParkedCount() != 1)
+    {
+        PanicUring("IO_LINK successor ran before its deferred POLL_ADD completed");
+    }
+    st.poll_revents = 0x1;
+    if (IoUringEnterRing(nullptr, slot_idx, 0, 2, kIoUringEnterGetEvents, nullptr, ops) != 0)
+    {
+        PanicUring("GETEVENTS after poll readiness failed");
+    }
+    if (!pop_cqe(&c) || c.user_data != 0x501 || c.res != 1 || !pop_cqe(&c) || c.user_data != 0x502 ||
+        c.res != static_cast<i32>(sizeof(link_payload)) || st.file_len != 36)
+    {
+        PanicUring("parked IO_LINK successor did not run after its POLL_ADD");
+    }
+
+    // (6) GETEVENTS with an ext-arg timeout and nothing in flight waits for
+    //     the timeout and reports -ETIME (real scheduler ticks: 30 ms).
+    IoUringBackendOps real_clock_ops = ops;
+    real_clock_ops.now_ticks = nullptr;
+    const IoUringTimespec wait_ts{0, 30000000};
+    const u64 wait_start = sched::SchedNowTicks();
+    if (IoUringEnterRing(nullptr, slot_idx, 0, 1, kIoUringEnterGetEvents, &wait_ts, real_clock_ops) !=
+            kIoUringErrTime ||
+        sched::SchedNowTicks() - wait_start < 3)
+    {
+        PanicUring("GETEVENTS ext-arg timeout did not wait for -ETIME");
+    }
+
+    // (6b) A pending signal ends an idle GETEVENTS wait with -EINTR.
+    st.poll_revents = 0;
+    st.report_interrupt = true;
+    st.interrupt_checks = 0;
+    if (IoUringEnterRing(nullptr, slot_idx, 0, 1, kIoUringEnterGetEvents, nullptr, ops) != kIoUringErrIntr ||
+        st.interrupt_checks != 1)
+    {
+        PanicUring("GETEVENTS did not return -EINTR for a pending signal");
+    }
+    st.report_interrupt = false;
+
+    // (6c) min_complete is still short after the entry sweep: the wait sleeps
+    //      with the poll armed and returns once a later sweep posts its CQE.
+    IoUringSqe wp{};
+    wp.opcode = kIoUringOpPollAdd;
+    wp.fd = 7;
+    wp.op_flags = 0x1; // POLLIN
+    wp.user_data = 0x601;
+    push_sqe(wp);
+    st.interrupt_checks = 0;
+    st.ready_on_wait_check = true; // readiness arrives while the caller waits
+    if (IoUringEnterRing(nullptr, slot_idx, 1, 1, kIoUringEnterGetEvents, nullptr, ops) != 1 ||
+        st.interrupt_checks == 0 || !pop_cqe(&c) || c.user_data != 0x601 || c.res != 1)
+    {
+        PanicUring("GETEVENTS did not wait for a poll that became ready after the sweep");
+    }
+    st.ready_on_wait_check = false;
+    st.poll_revents = 0;
+
+    // (7) Unregister + teardown + verify slot reclaimed.
     if (IoUringRegisterRing(nullptr, slot_idx, kIoUringUnregisterBuffers, 0, 0) != 0 ||
         IoUringRegisterRing(nullptr, slot_idx, kIoUringUnregisterFiles, 0, 0) != 0)
     {
@@ -1641,7 +1772,7 @@ void IoUringSelfTest()
     }
 
     arch::SerialWrite("[io-uring-selftest] PASS (setup, sqe/cqe, io_link cancel, io_drain, fixed buf/file, "
-                      "poll/timeout, probe, teardown)\n");
+                      "poll/timeout, probe, deferred io_link, getevents timeout/eintr/wait, teardown)\n");
 }
 
 } // namespace duetos::fs

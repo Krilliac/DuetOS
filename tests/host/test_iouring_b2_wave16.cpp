@@ -4,7 +4,7 @@
 //   1. Kernel io_uring (`kernel/fs/io_uring.h` / `kernel/fs/io_uring.cpp`)
 //      - ABI struct layout & mmap offset constants
 //      - Ring setup, power-of-two rounding, clamping, bounds & invalid-input checks
-//      - SQE -> CQE ring ordering, wrap-around, sq_dropped, and cq_overflow
+//      - SQE -> CQE ring ordering, wrap-around, sq_dropped, and NODROP CQ backpressure
 //      - IOSQE_IO_LINK failure cancellation (-ECANCELED) & IOSQE_IO_HARDLINK
 //      - IOSQE_IO_DRAIN ordering barrier across deferred poll/timeout completions
 //      - IORING_REGISTER_BUFFERS / UNREGISTER_BUFFERS & READ_FIXED / WRITE_FIXED bounds
@@ -27,6 +27,7 @@
 #include "cpu/percpu.h"
 #include "diag/soft_lockup.h"
 #include "fs/io_uring.h"
+#include "fs/io_uring_engine.h"
 #include "sync/lockdep.h"
 
 #include <array>
@@ -432,7 +433,7 @@ void TestIoUringSetupRoundingAndBounds()
 }
 
 // =========================================================================
-// 2. SQE -> CQE ordering, wrap-around, sq_dropped, and cq_overflow
+// 2. SQE -> CQE ordering, wrap-around, sq_dropped, and NODROP CQ backpressure
 // =========================================================================
 
 void TestIoUringSqeCqeOrderingAndOverflow()
@@ -492,9 +493,21 @@ void TestIoUringSqeCqeOrderingAndOverflow()
         sqe.user_data = 900u + i;
         rf.PushSqe(sqe);
     }
-    EXPECT_EQ(rf.engine.DrainAndExecute(2, ops), 2u);
-    EXPECT_EQ(rf.engine.Header()->cq_overflow, 2u);
-    EXPECT_TRUE((rf.engine.Header()->sq_flags & kIoUringSqCqOverflow) != 0);
+    // IORING_FEAT_NODROP: a full CQ stops submission instead of dropping CQEs.
+    EXPECT_EQ(rf.engine.DrainAndExecute(2, ops), 0u);
+    EXPECT_TRUE(rf.engine.LastSubmitBlocked());
+    EXPECT_EQ(rf.engine.OfferedCount(), 2u);
+    EXPECT_EQ(rf.engine.Header()->cq_overflow, 0u);
+    EXPECT_TRUE((rf.engine.Header()->sq_flags & kIoUringSqCqOverflow) == 0);
+
+    // Reaping two CQEs lets the offered SQEs run without another submit.
+    IoUringCqe reaped{};
+    EXPECT_TRUE(rf.PopCqe(&reaped));
+    EXPECT_TRUE(rf.PopCqe(&reaped));
+    EXPECT_EQ(rf.engine.PollPending(ops), 0u);
+    EXPECT_EQ(rf.engine.OfferedCount(), 0u);
+    EXPECT_EQ(rf.engine.CqReadyCount(), 8u);
+    EXPECT_EQ(rf.engine.Header()->cq_overflow, 0u);
 }
 
 // =========================================================================
