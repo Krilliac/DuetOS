@@ -54,8 +54,16 @@ void ShellBackspace();
 
 /// Handle the Enter key — terminate the buffer, dispatch to the
 /// command table, print output, reset the buffer, show a fresh
-/// prompt.
+/// prompt. A line that COM1 edited (ShellNoteSerialInput) runs bound
+/// as Serial input whoever presses Enter (security/auth.h AuthChannel).
 void ShellSubmit();
+
+/// The serial-input pump calls this before every edit it makes to the
+/// shared line buffer (character, backspace, tab, history recall). The
+/// keyboard and COM1 share one buffer, so a line any COM1 byte touched is
+/// treated as Serial (the lower trust) even when a local Enter submits it.
+/// Cleared when the line is submitted or discarded. Any task context.
+void ShellNoteSerialInput();
 
 /// Recall the previous history entry into the edit buffer,
 /// rewriting the visible line to match. No-op at the oldest

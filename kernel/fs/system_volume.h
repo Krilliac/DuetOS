@@ -16,9 +16,16 @@
  *     whose recorded identity matches the volume itself;
  *   - ESP: the matching candidate with the Esp role and the same install id.
  * Removable / fixed and probe order play no part (DuetOS may run from USB).
- * It runs after every FAT32 probe-all pass and after a single probe adopts
- * a new owned volume, so a device that enumerates late (USB, hotplug) is
- * still considered.
+ * When it runs: a selection (record or legacy) is only ever MADE at the end
+ * of a probe-all pass, which sees every registered block device; a single
+ * Fat32Probe that adopts a new owned volume re-runs the decision too, but
+ * there it can only revoke an existing selection, fill in a missing ESP,
+ * or defer to the next probe-all pass. Boot runs probe-all once storage is
+ * up and again at the end of device bring-up (late-registered devices).
+ * GAP: no hot-plug notification exists (no block-registration callback;
+ * AHCI / NVMe / SD reattach and future USB storage never call Fat32Probe),
+ * so a device registered after boot is only considered when something
+ * (shell `mount`, the installer) probes it.
  * Any other marker-carrying volume is never the system volume or ESP: it
  * stays mountable and writable for ordinary files, its reserved paths stay
  * gated (fs/system_reserved.h), and nothing is ever read from them.
@@ -45,9 +52,12 @@
  *     self-consistent record must not win over a real install that predates
  *     records, in either probe order;
  *   - records exist but none matches: nothing is selected, loud WARN;
+ *   - one matching System candidate otherwise: selected, at the end of a
+ *     probe-all pass. Trust window: a self-consistent stick present while
+ *     the real install's disk has not registered yet is selected until that
+ *     disk is probed (then contradiction revokes it, below);
  *   - no record on any candidate (installs that predate this rule): legacy
- *     adoption, only from a probe-all pass (never from one device probing
- *     alone). Evidence-holding volumes must all sit on one disk (else
+ *     adoption, likewise only from a probe-all pass. Evidence-holding volumes must all sit on one disk (else
  *     nothing is selected); the system volume is the first candidate on
  *     that disk (the first candidate overall when no volume holds
  *     evidence), the ESP the first one there holding /boot/duetos-slot.cfg.
@@ -62,7 +72,8 @@
  * second matching record, legacy evidence) or the selected volume vanishes
  * (forgotten, or its block device replaced: the device generation is part
  * of the selection), it is revoked: nothing is selected for the rest of the
- * registry generation. A missing ESP may still be filled in later.
+ * registry generation. A selected ESP is held the same way (vanishing or
+ * being contradicted revokes); a missing ESP may be filled in later.
  *
  * Context: kernel, task context (FAT32 I/O). Not for userland.
  */
@@ -140,5 +151,24 @@ enum class SystemVolumeSelectResult : u8
 /// registers at boot; host tests call it directly. Serialised by fat32.cpp
 /// (one run at a time). Task context only (FAT32 I/O).
 SystemVolumeSelectResult SystemVolumeSelect(bool full_pass = true);
+
+/// True when DuetOS volumes exist but no system volume can be trusted this
+/// boot: the latest decision was Ambiguous or NoMatch, or a selection was
+/// revoked / its volume vanished. Consumers of the system files must then
+/// report "unavailable, possible tampering", never "no store" (a crafted
+/// stick could otherwise turn a detection into a silent first boot).
+/// False when a system volume is selected or no DuetOS volume exists.
+/// Lock-free; any context that may read FAT32 registry state.
+bool SystemVolumeUnavailable();
+
+/// Late storage pass (boot, after device bring-up and in the deferred
+/// volume waits): GPT-probe whole disks registered since the last probe-all
+/// pass, FAT32-probe every new non-RAM block device
+/// (fat32::Fat32ProbeNewBlockDevices), then one full selection pass, so a
+/// disk that registered after the first probe-all is seen (and contradicts
+/// or completes the selection). Quiet when nothing is new. Kernel only;
+/// task context; not concurrently with another GPT probe (GptProbe uses
+/// static scratch).
+void SystemVolumeLateStoragePass();
 
 } // namespace duetos::fs

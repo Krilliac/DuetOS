@@ -16139,9 +16139,66 @@ amend the two w2r sections above.
   session task Remote around each line. Store replacement requires an exact
   match and refuses Remote either way. Ruled out: inferring the channel from
   the task name alone. drsh ran as "local", and a COM1 `login` opened a
-  Local session. The serial pump is still recognised by its kernel task name
-  until it binds explicitly.
+  Local session. The serial-input pump now binds Serial explicitly too, so
+  the binding is the shell's only source.
 - **The replacement's final session check runs inside the save, under the
   persist mutex.** The account table that gets written does not depend on
   the session, so a change after that point cannot alter what the admin
   authorised.
+
+### System-volume legacy adoption: remaining trust-on-first-use window, accepted as a GAP (w2r, 2026-12-12)
+
+- **The window.** The machine's install has no `SYSVOL.DAT` anywhere, and
+  its real disk enumerates only after the first FAT32 probe-all pass (a
+  late-attaching AHCI, NVMe or SD device). An attacker with physical access
+  plugs in a FAT32 stick that carries the public DuetOS marker and a crafted
+  `GUARD.DAT` / `TPMBASE.DAT`.
+- **What the attacker gains.** The stick is adopted as Provisional. Until
+  the real disk appears and revokes the selection, guard reads the
+  attacker's exception allowlist and the TPM baseline comes from the stick.
+  The stick also gains a record, so later boots with both present select
+  nothing (denial). If the real disk is present at that pass, evidence on
+  two disks selects nothing. If it never appears, GRUB loaded the kernel
+  from the stick, so the attacker controlled the boot anyway.
+- **Ruled out: a general "storage settled" signal, or matching the volume
+  GRUB booted from.** The kernel learns nothing that names its boot volume.
+  GRUB finds it by fs-uuid or by a sentinel file, and every DuetOS volume
+  shares both. The Multiboot2 boot-device tag is BIOS-only.
+- **The close.** The installer passes the ESP partition GUID on the kernel
+  cmdline (installer/boot_slot work), or sealing slice 4 binds the identity
+  into the sealed key blob. Marked `// GAP:` in
+  `kernel/fs/system_volume.cpp`.
+
+### System-volume selection: full-pass rule for records, distinct "unavailable", mixed-line trust (w2r, 2026-12-12)
+
+- **A record selection is made only at the end of a probe-all pass, like
+  legacy adoption.** Before this, a self-consistent stick that probed alone
+  was Selected at once, and boot stopped probing once any FAT32 volume
+  existed, so a real disk that registered later never contradicted it.
+  Ruled out: selecting on each single probe and relying on a later
+  contradiction to revoke. A late single probe can now only revoke, fill in
+  a missing ESP or defer. Boot runs a late storage pass (new devices only,
+  then a full selection pass) at the end of device bring-up and on each
+  iteration of the deferred `peexec=` / `elfexec=` volume waits. There is
+  no hot-plug notification to hook (GAP in `fs/system_volume.h`).
+- **A selected ESP is held like the system volume.** It vanishing revokes
+  the selection. Ruled out: refilling the ESP slot from a later volume,
+  which would re-point the selection.
+- **"No trustworthy system volume" is not "no store".** When the selection
+  is Ambiguous, NoMatch or revoked, the TPM baseline store loads as an I/O
+  error (Error, integrity CHANGED, plus a WARN and a
+  `baseline=UNAVAILABLE ... possible-tampering` line), never as absent
+  (NoStore, UNPINNED). Ruled out: treating these like a machine with no
+  baseline. That would let a crafted stick turn a detection into a silent
+  first boot. A dedicated outcome and integrity value would need
+  `tpm_measure.h`, which this slice does not own. The I/O-error mapping
+  already fails closed, with or without `tpm.baseline=require`.
+- **A line any COM1 byte edited runs as Serial.** The keyboard and COM1
+  share one line buffer. Ruled out: deciding the channel by the task that
+  pressed Enter, which let a COM1-typed line run as Local after a local
+  Enter.
+- **Channel bindings are released by the scheduler's reaper** through the
+  abandonable-ownership ledger. Ruled out: reaping by enumerating live
+  tasks. `SchedEnumerate` misses Blocked tasks and tasks running on other
+  CPUs, so a live binding could be dropped. That would turn a Serial or
+  Remote line into Local.

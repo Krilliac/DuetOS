@@ -126,6 +126,14 @@ u32 BlockDeviceGeneration(u32)
 {
     return 1u;
 }
+bool BlockDeviceIsAlive(u32)
+{
+    return true;
+}
+bool BlockDeviceIsRamBacked(u32)
+{
+    return false;
+}
 bool BlockDeviceIsWritable(u32 handle)
 {
     return handle < kNumDisks && g_disks[handle].sector_count > 0;

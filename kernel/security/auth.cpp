@@ -7,6 +7,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
 #else
 #include <mutex>
@@ -84,8 +85,16 @@ constinit Session g_session = {};
 
 // Per-task input channels (AuthTaskChannelBind): drsh session tasks bind
 // Remote around each shell line. Protected by g_auth_lock.
+// Kernel build: a binding is also registered on the bound task's
+// abandonable-ownership ledger (sched.h), so a task killed mid-line has its
+// slot released by the reaper instead of leaking it (16 slots; a full table
+// refuses serial / remote lines). `abandon` is the first member, so the
+// standard-layout struct and its node are pointer-interconvertible.
 struct TaskChannel
 {
+#if !defined(DUETOS_HOST_TEST)
+    duetos::sched::AbandonableOwnershipNode abandon; // on the bound task's ledger while used
+#endif
     bool used;
     u64 task_id;
     AuthChannel channel;
@@ -1341,36 +1350,93 @@ AuthChannel AuthSessionChannel()
     return g_session.active ? g_session.channel : AuthChannel::Local;
 }
 
+#if !defined(DUETOS_HOST_TEST)
+namespace
+{
+
+// Reaper callback (sched.h): the bound task died with its binding held. Runs
+// outside g_sched_lock after the node was detached, so the slot is free to
+// clear. Task ids are never reused, so no live task can match it meanwhile.
+void ReleaseAbandonedTaskChannel(duetos::sched::AbandonableOwnershipNode* node)
+{
+    auto* tc = reinterpret_cast<TaskChannel*>(node);
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    *tc = TaskChannel{};
+}
+
+} // namespace
+#endif
+
 bool AuthTaskChannelBind(u64 task_id, AuthChannel channel)
 {
-    duetos::sync::SpinLockGuard guard(g_auth_lock);
-    TaskChannel* free_slot = nullptr;
-    for (TaskChannel& tc : g_task_channels)
-    {
-        if (tc.used && tc.task_id == task_id)
-        {
-            tc.channel = channel;
-            return true;
-        }
-        if (!tc.used && free_slot == nullptr)
-            free_slot = &tc;
-    }
-    if (free_slot == nullptr)
+#if !defined(DUETOS_HOST_TEST)
+    // Only the current task binds itself: the reaper ledger is per task.
+    if (task_id != duetos::sched::CurrentTaskId())
         return false;
-    free_slot->used = true;
-    free_slot->task_id = task_id;
-    free_slot->channel = channel;
+#endif
+    TaskChannel* claimed = nullptr;
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        TaskChannel* free_slot = nullptr;
+        for (TaskChannel& tc : g_task_channels)
+        {
+            if (tc.used && tc.task_id == task_id)
+            {
+                tc.channel = channel;
+                return true;
+            }
+            if (!tc.used && free_slot == nullptr)
+                free_slot = &tc;
+        }
+        if (free_slot == nullptr)
+            return false;
+        free_slot->used = true;
+        free_slot->task_id = task_id;
+        free_slot->channel = channel;
+        claimed = free_slot;
+    }
+#if !defined(DUETOS_HOST_TEST)
+    // Outside g_auth_lock (the ledger takes g_sched_lock). Only this task
+    // touches its own claimed slot until it is tracked.
+    claimed->abandon = duetos::sched::AbandonableOwnershipNode{nullptr, nullptr, nullptr, &ReleaseAbandonedTaskChannel};
+    if (!duetos::sched::SchedTrackCurrentAbandonableOwnership(&claimed->abandon))
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        *claimed = TaskChannel{};
+        return false;
+    }
+#else
+    (void)claimed;
+#endif
     return true;
 }
 
 void AuthTaskChannelUnbind(u64 task_id)
 {
-    duetos::sync::SpinLockGuard guard(g_auth_lock);
-    for (TaskChannel& tc : g_task_channels)
+    TaskChannel* bound = nullptr;
     {
-        if (tc.used && tc.task_id == task_id)
-            tc = TaskChannel{};
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        for (TaskChannel& tc : g_task_channels)
+        {
+            if (tc.used && tc.task_id == task_id)
+                bound = &tc;
+        }
+        if (bound == nullptr)
+            return; // idempotent
+#if defined(DUETOS_HOST_TEST)
+        *bound = TaskChannel{};
+        return;
+#endif
     }
+#if !defined(DUETOS_HOST_TEST)
+    // Leave the reaper ledger first (outside g_auth_lock), then free the
+    // slot. Untrack fails only when the caller is not the bound task; then
+    // the slot stays until that task unbinds or the reaper releases it.
+    if (!duetos::sched::SchedUntrackCurrentAbandonableOwnership(&bound->abandon))
+        return;
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    *bound = TaskChannel{};
+#endif
 }
 
 AuthChannel AuthTaskChannelOr(u64 task_id, AuthChannel fallback)
@@ -2168,18 +2234,84 @@ u32 AuthSnapshotEncodedSize()
     return duetos::security::PersistenceEncodedSize(1, payload);
 }
 
-bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, u8* out, u32 out_capacity, u32* out_len)
+namespace
 {
-    if (password == nullptr || out == nullptr)
+
+// Encode the account table into `plain` (kAuthMaxPayloadBytes). Caller holds
+// g_auth_lock, so the table the caller checked is the table encoded.
+bool EncodeSnapshotPlainLocked(u8* plain, u32* payload_out)
+{
+    const u32 n = CountActiveAccountsLocked();
+    if (n == 0)
     {
         return false;
     }
+    const u32 payload_bytes = ComputePayloadBytes(n);
+    if (payload_bytes > kAuthMaxPayloadBytes || payload_bytes > 0xFFFFu)
+    {
+        return false;
+    }
+
+    u32 off = 0;
+    for (u32 i = 0; i < 4; ++i)
+    {
+        plain[off++] = kAuthSnapshotMagic[i];
+    }
+    StoreU32LE(plain + off, kAuthSnapshotFormatVersion);
+    off += 4;
+    StoreU32LE(plain + off, n);
+    off += 4;
+    StoreU32LE(plain + off, kAccountSnapshotRecordBytes);
+    off += 4;
+    StoreU32LE(plain + off, 0);
+    off += 4;
+    StoreU32LE(plain + off, 0);
+    off += 4;
+
+    bool encode_ok = true;
+    for (u32 i = 0; i < kAuthMaxAccounts; ++i)
+    {
+        if (!g_accounts[i].in_use)
+        {
+            continue;
+        }
+        if (!EncodeAccount(g_accounts[i], plain + off))
+        {
+            encode_ok = false;
+            break;
+        }
+        off += kAccountSnapshotRecordBytes;
+    }
+    KASSERT(encode_ok && off == payload_bytes, "auth/persist", "payload encoder size drift");
+    *payload_out = payload_bytes;
+    return true;
+}
+
+// Seal an encoded payload (Argon2id; never under g_auth_lock).
+bool SealSnapshotPlain(const u8* plain, u32 payload_bytes, const char* password, const AuthSnapshotParams& params,
+                       u8* out, u32 out_capacity, u32* out_len)
+{
     const usize raw_pw_len = StrLen(password);
     if (raw_pw_len == 0 || raw_pw_len > static_cast<usize>(~u32{0}))
     {
         return false;
     }
-    const u32 pw_len = static_cast<u32>(raw_pw_len);
+    duetos::security::PersistenceParams pp{};
+    pp.memory_kib = params.memory_kib;
+    pp.time_cost = params.time_cost;
+    pp.parallelism = params.parallelism;
+    return duetos::security::PersistenceEncode(plain, 1, payload_bytes, password, static_cast<u32>(raw_pw_len), pp, out,
+                                               out_capacity, out_len);
+}
+
+} // namespace
+
+bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, u8* out, u32 out_capacity, u32* out_len)
+{
+    if (password == nullptr || out == nullptr || password[0] == '\0')
+    {
+        return false;
+    }
 
     // Heap-allocate plaintext staging buffer outside g_auth_lock so stack
     // frames stay well below 2 KiB and Argon2id scratch never crowds the stack.
@@ -2190,60 +2322,15 @@ bool AuthExportSnapshot(const char* password, const AuthSnapshotParams& params, 
     }
     ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
 
-    u32 n = 0;
     u32 payload_bytes = 0;
-    u32 off = 0;
-    bool encode_ok = true;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        n = CountActiveAccountsLocked();
-        if (n == 0)
+        if (!EncodeSnapshotPlainLocked(plain, &payload_bytes))
         {
             return false;
-        }
-        payload_bytes = ComputePayloadBytes(n);
-        if (payload_bytes > kAuthMaxPayloadBytes || payload_bytes > 0xFFFFu)
-        {
-            return false;
-        }
-
-        for (u32 i = 0; i < 4; ++i)
-        {
-            plain[off++] = kAuthSnapshotMagic[i];
-        }
-        StoreU32LE(plain + off, kAuthSnapshotFormatVersion);
-        off += 4;
-        StoreU32LE(plain + off, n);
-        off += 4;
-        StoreU32LE(plain + off, kAccountSnapshotRecordBytes);
-        off += 4;
-        StoreU32LE(plain + off, 0);
-        off += 4;
-        StoreU32LE(plain + off, 0);
-        off += 4;
-
-        for (u32 i = 0; i < kAuthMaxAccounts; ++i)
-        {
-            if (!g_accounts[i].in_use)
-            {
-                continue;
-            }
-            if (!EncodeAccount(g_accounts[i], plain + off))
-            {
-                encode_ok = false;
-                break;
-            }
-            off += kAccountSnapshotRecordBytes;
         }
     }
-    KASSERT(encode_ok && off == payload_bytes, "auth/persist", "payload encoder size drift");
-
-    duetos::security::PersistenceParams pp{};
-    pp.memory_kib = params.memory_kib;
-    pp.time_cost = params.time_cost;
-    pp.parallelism = params.parallelism;
-    return duetos::security::PersistenceEncode(plain, 1, payload_bytes, password, pw_len, pp, out, out_capacity,
-                                               out_len);
+    return SealSnapshotPlain(plain, payload_bytes, password, params, out, out_capacity, out_len);
 }
 
 bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
@@ -2390,6 +2477,24 @@ namespace
 bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authority)
 {
     AuthPersistMutexGuard persist_guard;
+
+    // Allocations first: nothing may allocate under g_auth_lock.
+    u8* plain = static_cast<u8*>(duetos::mm::KMalloc(kAuthMaxPayloadBytes));
+    if (plain == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree plain_guard{plain, kAuthMaxPayloadBytes};
+    // Heap-allocate the envelope buffer outside g_auth_lock so Argon2id's
+    // scratch chain never crowds the kernel task stack.
+    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
+    if (envelope == nullptr)
+    {
+        return false;
+    }
+    ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
+
+    u32 payload_bytes = 0;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
         if (g_persist_blocked && !replace_unreadable)
@@ -2397,10 +2502,10 @@ bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authorit
             return false; // keep the unreadable store as it is
         }
         // Replacement: the deciding check, made under the persist mutex so no
-        // other save interleaves between it and the write. What is written
-        // (the account table) does not depend on the session, so a session
-        // change after this point cannot change the effect the admin
-        // authorised.
+        // other save interleaves between it and the write, and under the same
+        // g_auth_lock hold as the account-table snapshot, so the table
+        // written is exactly the table present when the admin's authority
+        // was confirmed (no account change slips in between).
         if (authority != nullptr && !g_persist_blocked)
         {
             *authority->refusal = AuthReplaceResult::NotBlocked;
@@ -2413,9 +2518,13 @@ bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authorit
             *authority->refusal = AuthReplaceResult::SessionChanged;
             return false;
         }
+        if (!EncodeSnapshotPlainLocked(plain, &payload_bytes))
+        {
+            return false;
+        }
     }
 
-    const u32 needed = AuthSnapshotEncodedSize();
+    const u32 needed = duetos::security::PersistenceEncodedSize(1, payload_bytes);
     if (needed == 0 || needed > kAuthPersistedEnvelopeCap)
     {
         return false;
@@ -2426,21 +2535,12 @@ bool SavePersistedImpl(bool replace_unreadable, const ReplaceAuthority* authorit
     SnapshotBackend(&has_custom, &backend);
     const char* seal_key = ResolveSealKey(has_custom, backend);
 
-    // Heap-allocate the envelope buffer outside g_auth_lock so Argon2id's
-    // scratch chain never crowds the kernel task stack.
-    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kAuthPersistedEnvelopeCap));
-    if (envelope == nullptr)
-    {
-        return false;
-    }
-    ScopedZeroFree env_guard{envelope, kAuthPersistedEnvelopeCap};
-
     AuthSnapshotParams params{};
     params.memory_kib = 16;
     params.time_cost = 1;
     params.parallelism = 1;
     u32 written = 0;
-    bool ok = AuthExportSnapshot(seal_key, params, envelope, kAuthPersistedEnvelopeCap, &written);
+    bool ok = SealSnapshotPlain(plain, payload_bytes, seal_key, params, envelope, kAuthPersistedEnvelopeCap, &written);
     if (ok && written > 0 && written <= kAuthPersistedEnvelopeCap)
     {
         if (has_custom)

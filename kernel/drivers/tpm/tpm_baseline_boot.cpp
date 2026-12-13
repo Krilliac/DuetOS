@@ -29,6 +29,7 @@
 #include "drivers/tpm/tpm_crb.h"
 #include "fs/fat32.h"
 #include "fs/system_reserved.h"
+#include "fs/system_volume.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "util/result.h"
@@ -55,7 +56,14 @@ TpmStoreLoad LoadStore(void*, u8* buf, u32 cap, u32* out_len)
     *out_len = 0u;
     const auto* vol = FindDuetOsVolume();
     if (vol == nullptr)
-        return TpmStoreLoad::Absent;
+    {
+        // DuetOS volumes exist but none can be trusted (ambiguous / revoked
+        // selection): the store is unreadable, not absent. Absent would
+        // read as "no baseline" (NoStore, verdict UNPINNED), so a crafted
+        // stick could silence detection; IoError fails closed (Error ->
+        // boot integrity CHANGED). The initcall says why.
+        return fs::SystemVolumeUnavailable() ? TpmStoreLoad::IoError : TpmStoreLoad::Absent;
+    }
     fs::fat32::DirEntry entry{};
     if (!fs::fat32::Fat32LookupPath(vol, kTpmBaselineStoreFile, &entry))
         return TpmStoreLoad::Absent;
@@ -180,6 +188,14 @@ MappedEventLog MapFirmwareEventLog()
     ops.get_random = GetRandom;
     ops.event_log = log.bytes;
     ops.event_log_len = log.len;
+
+    if (fs::SystemVolumeUnavailable())
+    {
+        KLOG_WARN("drivers/tpm", "sealed baseline UNAVAILABLE: system volume selection ambiguous or revoked "
+                                 "(possible tampering); reporting a failed check, not \"no baseline\"");
+        arch::SerialWrite(
+            "[tpm-baseline] baseline=UNAVAILABLE system-volume=ambiguous-or-revoked possible-tampering\n");
+    }
 
     TpmSealedBaselineReport report{};
     const TpmSealedBaselineOutcome outcome = TpmRunSealedBaselineCheck(ops, provision, &g_scratch, &report, require);

@@ -41,22 +41,15 @@ using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
 
 // Which console the running line came from. Kernel shell lines only ever
-// run on kernel tasks (a user process cannot dispatch one), one per input:
-//   - a drsh session task binds itself Remote around each line
-//     (net/drsh/drsh_shell.cpp, AuthTaskChannelBind): the explicit binding
-//     wins;
-//   - the serial-input pump (core/serial_input.cpp, kernel task
-//     "serial-input", a name kernel code chose) runs ShellSubmit for a line
-//     ended on COM1: Serial;
-//   - every other feeder (PS/2 / HID keyboard reader, desktop) is Local.
+// run on kernel tasks (a user process cannot dispatch one), and every
+// non-local feeder binds its task around each line it runs
+// (security/auth.h AuthTaskChannelBind):
+//   - the serial-input pump (core/serial_input.cpp): Serial;
+//   - a drsh session task (net/drsh/drsh_shell.cpp): Remote;
+//   - unbound (PS/2 / HID keyboard reader, desktop): Local.
 duetos::core::AuthChannel ShellLineChannel()
 {
-    using duetos::core::AuthChannel;
-    const sched::Task* t = sched::CurrentTask();
-    const char* name = (t != nullptr) ? sched::TaskName(t) : nullptr;
-    const AuthChannel by_task =
-        (name != nullptr && StrEq(name, "serial-input")) ? AuthChannel::Serial : AuthChannel::Local;
-    return duetos::core::AuthTaskChannelOr(sched::CurrentTaskId(), by_task);
+    return duetos::core::AuthTaskChannelOr(sched::CurrentTaskId(), duetos::core::AuthChannel::Local);
 }
 
 const char* RoleName(AuthRole r)

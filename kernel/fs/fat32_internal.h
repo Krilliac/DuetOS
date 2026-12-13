@@ -368,7 +368,12 @@ enum class Fat32SelectionState : u8
 using Fat32SelectionHook = void (*)(bool full_pass);
 void Fat32SetSelectedVolumes(const Volume* system, const Volume* esp, Fat32SelectionState state);
 Fat32SelectionState Fat32SelectionStateNow();
+// An ESP was published with the current selection (it may no longer resolve).
+bool Fat32SelectionHasEsp();
 void Fat32SelectionRequestPass();
+// A probe-all pass (Fat32ProbeAllBlockDevices / Fat32ProbeNewBlockDevices)
+// already visited `block_handle` at its current device generation.
+bool Fat32ProbeAllSaw(u32 block_handle);
 bool Fat32IsSelectedHandle(u32 block_handle);
 void Fat32SetSelectionHook(Fat32SelectionHook fn);
 // Fat32ReservedSetSelectedHandles: fat32.cpp publishes the selected volumes'

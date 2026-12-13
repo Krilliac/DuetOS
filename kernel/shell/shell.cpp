@@ -146,6 +146,14 @@ using duetos::drivers::video::ConsoleWriteln;
 constinit bool g_redraw_suppressed = false;
 constinit duetos::drivers::video::ConsoleSessionId g_shell_session = duetos::drivers::video::kConsoleSessionDefault;
 constinit bool g_shell_self_test_passed = false;
+// Some COM1 byte edited the current line (ShellNoteSerialInput); read and
+// cleared at submit / discard. Atomic: the pump and keyboard tasks differ.
+constinit bool g_line_from_serial = false;
+// The same mark for each console session's parked line (session ids are
+// mux slot indices < kMaxMuxSessions), swapped by ShellSwitchSession so a
+// submit in one session never clears another session's mark. A slot left
+// set by a closed session only over-marks its next line (fails safe).
+constinit bool g_session_line_from_serial[duetos::drivers::video::kMaxMuxSessions] = {};
 
 static_assert(duetos::drivers::video::kMuxLineEditCap == kInputMax, "console_mux line cap must match shell kInputMax");
 static_assert(duetos::drivers::video::kMuxHistoryDepth == kHistoryCap,
@@ -271,8 +279,15 @@ void ShellBackspace()
     // Same reasoning as ShellFeedChar — no re-arm here.
 }
 
+void ShellNoteSerialInput()
+{
+    __atomic_store_n(&g_line_from_serial, true, __ATOMIC_RELEASE);
+}
+
 void ShellSubmit()
 {
+    // Provenance of this line (ShellNoteSerialInput); the next line starts clean.
+    const bool line_from_serial = __atomic_exchange_n(&g_line_from_serial, false, __ATOMIC_ACQ_REL);
     g_input[g_len] = '\0';
     ConsoleWriteChar('\n');
     // Expand a `!!` / `!N` reference BEFORE recording, so history
@@ -309,7 +324,27 @@ void ShellSubmit()
         HistoryPush(g_input);
     }
     g_history_cursor = 0;
+    // A line COM1 touched runs as Serial input even when a local Enter (an
+    // unbound keyboard / terminal / OSK task) submits it. A task already
+    // bound (the serial pump itself) keeps its binding.
+    using duetos::core::AuthChannel;
+    const u64 task_id = duetos::sched::CurrentTaskId();
+    bool bound_here = false;
+    if (line_from_serial && duetos::core::AuthTaskChannelOr(task_id, AuthChannel::Local) == AuthChannel::Local)
+    {
+        bound_here = duetos::core::AuthTaskChannelBind(task_id, AuthChannel::Serial);
+        if (!bound_here)
+        {
+            ConsoleWriteln("SHELL: INPUT CHANNEL TABLE FULL; LINE NOT RUN");
+            g_len = 0;
+            duetos::crypto::VolatileZero(g_input, kInputMax);
+            Prompt();
+            return;
+        }
+    }
     Dispatch(g_input);
+    if (bound_here)
+        duetos::core::AuthTaskChannelUnbind(task_id);
     g_len = 0;
     // Every line, not only secret-carrying ones: 256 bytes, once per Enter.
     duetos::crypto::VolatileZero(g_input, kInputMax);
@@ -421,6 +456,7 @@ void ShellInterruptLine()
     ConsoleWriteln("^C");
     g_len = 0;
     g_input[0] = '\0';
+    __atomic_store_n(&g_line_from_serial, false, __ATOMIC_RELEASE); // the line is gone
     g_redraw_suppressed = false;
     Prompt();
 }
@@ -444,9 +480,22 @@ duetos::drivers::video::ConsoleSessionId ShellActiveSession()
 
 bool ShellSwitchSession(duetos::drivers::video::ConsoleSessionId sid)
 {
+    const duetos::drivers::video::ConsoleSessionId prev_sid = ShellActiveSession();
     if (!ShellMuxSwitchLive(sid, LiveSessionView()))
     {
         return false;
+    }
+    // Park the outgoing line's serial mark with its session, resume the
+    // incoming session's.
+    using duetos::drivers::video::kMaxMuxSessions;
+    if (sid != prev_sid)
+    {
+        const bool incoming = sid < kMaxMuxSessions && g_session_line_from_serial[sid];
+        const bool outgoing = __atomic_exchange_n(&g_line_from_serial, incoming, __ATOMIC_ACQ_REL);
+        if (prev_sid < kMaxMuxSessions)
+        {
+            g_session_line_from_serial[prev_sid] = outgoing;
+        }
     }
     return duetos::drivers::video::ConsoleSetActiveSession(sid);
 }

@@ -1026,6 +1026,9 @@ constinit bool g_selection_pending = true;      // registry changed since the la
 constinit bool g_selection_full_wanted = false; // a deferred legacy adoption waits for a full pass
 constinit bool g_selection_running = false;
 constinit internal::Fat32SelectionHook g_selection_hook = nullptr;
+// Block device generation each handle had when a probe-all pass last
+// visited it (0 = never): the late storage pass probes only what changed.
+constinit u32 g_probe_all_seen_gen[drivers::storage::kBlockMaxDevices] = {};
 
 void NoteRegistryChangedForSelection()
 {
@@ -1066,9 +1069,30 @@ void Fat32ProbeAllBlockDevices()
     for (u32 h = 0; h < block_count; ++h)
     {
         (void)ProbeImpl(h, nullptr, /*run_selection=*/false);
+        if (h < drivers::storage::kBlockMaxDevices)
+            AtomicStoreRelease(&g_probe_all_seen_gen[h], drivers::storage::BlockDeviceGeneration(h));
     }
     // One selection run over every registered device (fs/system_volume.cpp
-    // registers the hook): the only place a legacy adoption may happen.
+    // registers the hook): the only place a selection may be made.
+    RunSelectionHook(/*full_pass=*/true);
+}
+
+void Fat32ProbeNewBlockDevices()
+{
+    KLOG_TRACE_SCOPE("fs/fat32", "Fat32ProbeNewBlockDevices");
+    const u32 block_count = drivers::storage::BlockDeviceCount();
+    for (u32 h = 0; h < block_count && h < drivers::storage::kBlockMaxDevices; ++h)
+    {
+        const u32 gen = drivers::storage::BlockDeviceGeneration(h);
+        if (gen == 0u || AtomicLoadAcquire(&g_probe_all_seen_gen[h]) == gen ||
+            !drivers::storage::BlockDeviceIsAlive(h) || drivers::storage::BlockDeviceIsRamBacked(h))
+            continue;
+        (void)ProbeImpl(h, nullptr, /*run_selection=*/false);
+        AtomicStoreRelease(&g_probe_all_seen_gen[h], gen);
+    }
+    // Every device not visited here was visited at its current generation
+    // by an earlier pass, so this is a full pass too. No-op when nothing
+    // was adopted or requested (RunSelectionHook checks).
     RunSelectionHook(/*full_pass=*/true);
 }
 
@@ -1282,6 +1306,19 @@ Fat32SelectionState Fat32SelectionStateNow()
     return static_cast<Fat32SelectionState>(AtomicLoadAcquire(&g_selection_state));
 }
 
+bool Fat32ProbeAllSaw(u32 block_handle)
+{
+    if (block_handle >= drivers::storage::kBlockMaxDevices)
+        return false;
+    const u32 gen = drivers::storage::BlockDeviceGeneration(block_handle);
+    return gen != 0u && AtomicLoadAcquire(&g_probe_all_seen_gen[block_handle]) == gen;
+}
+
+bool Fat32SelectionHasEsp()
+{
+    return AtomicLoadAcquire(&g_selected_esp) != kNoSelection;
+}
+
 void Fat32SelectionRequestPass()
 {
     AtomicStoreRelease(&g_selection_full_wanted, true);
@@ -1378,6 +1415,9 @@ bool Fat32ForgetVolume(u32 block_handle)
         AtomicStoreRelease(&g_selection_state, static_cast<u8>(internal::Fat32SelectionState::Unresolved));
         AtomicStoreRelease(&g_selection_pending, true);
         AtomicStoreRelease(&g_selection_full_wanted, false);
+        // The empty registry has seen no device: the next late pass probes all.
+        for (u32 h = 0; h < drivers::storage::kBlockMaxDevices; ++h)
+            AtomicStoreRelease(&g_probe_all_seen_gen[h], 0u);
         Fat32ReservedSetSelectedHandles(kNoSelectedHandle, kNoSelectedHandle);
         Fat32ReservedRegistryChanged();
         Fat32InvalidateFatCache(nullptr);

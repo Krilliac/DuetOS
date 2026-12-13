@@ -215,6 +215,7 @@
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/gpt.h"
+#include "fs/system_volume.h"
 #include "fs/installer.h"
 #include "fs/io_uring.h"
 #include "fs/ntfs.h"
@@ -3363,6 +3364,12 @@ void BootBringupDevices(bool force_net_smoke)
     // will actually grep for.
     duetos::diag::introspect::IntrospectComputeAndLog();
 
+    // Storage that registered after the FAT32 probe above (late controllers,
+    // a USB root disk once mass storage registers block devices) gets one
+    // more probe and a full system-volume selection pass, so it can still
+    // contradict or complete the selection (fs/system_volume.h).
+    duetos::fs::SystemVolumeLateStoragePass();
+
     // Sanity-check the tmpfs log sink — by now enough Info+ lines
     // have fired that /tmp/boot.log should be at its 512-byte cap.
     {
@@ -3417,6 +3424,10 @@ void PeexecDeferredTask(void*)
     const fat::Volume* v = nullptr;
     for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
     {
+        // Every iteration, also once volume 0 exists: a device registered
+        // since the last pass must still reach system-volume selection
+        // (fs/system_volume.h). Cheap when nothing is new.
+        duetos::fs::SystemVolumeLateStoragePass();
         v = fat::Fat32Volume(0);
         if (v != nullptr)
         {
@@ -3587,6 +3598,10 @@ void ElfexecDeferredTask(void*)
     const fat::Volume* v = nullptr;
     for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
     {
+        // Every iteration, also once volume 0 exists: a device registered
+        // since the last pass must still reach system-volume selection
+        // (fs/system_volume.h). Cheap when nothing is new.
+        duetos::fs::SystemVolumeLateStoragePass();
         v = fat::Fat32Volume(0);
         if (v == nullptr)
         {

@@ -100,6 +100,10 @@ bool BlockDeviceIsRamBacked(u32 handle)
 {
     return handle < kDisks && g_ram_backed[handle].load();
 }
+bool BlockDeviceIsAlive(u32 handle)
+{
+    return handle < kDisks;
+}
 bool BlockDevicePartitionOf(u32 handle, u32* parent_out, u64* first_lba_out)
 {
     if (handle > 2u)
@@ -724,8 +728,10 @@ void TestLateDevices()
 {
     duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
 
-    // (a) The stick with its own record is adopted and selected alone; the
-    // real (legacy) disk arrives later: revoked, never re-pointed.
+    // (a) Record selection waits for a probe-all pass, like legacy adoption:
+    // a self-consistent stick probing alone is never selected, so the real
+    // (legacy) disk probing next makes the pass Ambiguous, not revoked-after-
+    // a-wrong-selection.
     Reset();
     Format(0);
     Format(2);
@@ -733,7 +739,21 @@ void TestLateDevices()
     ForgeOwnRecord(Probe(2));
     (void)Fat32Shutdown();
     (void)Probe(2);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Unresolved);
+    (void)Probe(0);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Unresolved);
+    // The stick alone at the probe-all pass is selected; the real disk that
+    // registers later revokes it, never re-pointed.
+    (void)Fat32Shutdown();
+    std::vector<u8> real;
+    real.swap(g_disk[0]);
+    Fat32ProbeAllBlockDevices();
     EXPECT_EQ(HandleOf(Fat32SystemVolume()), 2u);
+    real.swap(g_disk[0]);
     (void)Probe(0);
     EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
@@ -741,7 +761,8 @@ void TestLateDevices()
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
 
     // (b) A recorded split install whose system volume enumerates late: the
-    // ESP alone is NoMatch (unresolved), the late system volume selects.
+    // ESP alone is NoMatch (unresolved); the late system volume probing alone
+    // defers to the next probe-all pass, which selects both.
     Reset();
     Format(0);
     Format(1);
@@ -751,16 +772,32 @@ void TestLateDevices()
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
     EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Unresolved);
     (void)Probe(1);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    Fat32ProbeAllBlockDevices();
     EXPECT_EQ(HandleOf(Fat32SystemVolume()), 1u);
     EXPECT_EQ(HandleOf(Fat32EspVolume()), 0u);
     // ...and in the other order the late ESP completes the selection.
     (void)Fat32Shutdown();
-    (void)Probe(1);
+    std::vector<u8> esp;
+    esp.swap(g_disk[0]);
+    Fat32ProbeAllBlockDevices();
     EXPECT_EQ(HandleOf(Fat32SystemVolume()), 1u);
     EXPECT_TRUE(Fat32EspVolume() == nullptr);
+    esp.swap(g_disk[0]);
     (void)Probe(0);
     EXPECT_EQ(HandleOf(Fat32SystemVolume()), 1u);
     EXPECT_EQ(HandleOf(Fat32EspVolume()), 0u);
+    // A selected ESP that vanishes revokes the selection; it is never
+    // refilled, even by the same volume coming back.
+    EXPECT_TRUE(Fat32ForgetVolume(0u));
+    esp.swap(g_disk[0]);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
+    esp.swap(g_disk[0]);
+    (void)Probe(0);
+    EXPECT_TRUE(Fat32EspVolume() == nullptr);
 
     // (c) Legacy adoption never happens from one device probing alone: it
     // waits for a probe-all pass, which sees every registered device.
@@ -794,6 +831,81 @@ void TestLateDevices()
     (void)Probe(2);
     EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    // (e) Boot's late storage pass (Fat32ProbeNewBlockDevices): a device
+    // that registers after the probe-all pass (here: re-registered with a
+    // new generation and a real recorded install on it) is probed and runs
+    // a full selection pass, which revokes the stick selected meanwhile.
+    Reset();
+    Format(0);
+    Format(2);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    ForgeOwnRecord(Probe(2));
+    (void)Fat32Shutdown();
+    std::vector<u8> usb_root;
+    usb_root.swap(g_disk[0]); // not registered yet
+    Fat32ProbeAllBlockDevices();
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 2u);
+    g_hook_calls.store(0);
+    Fat32ProbeNewBlockDevices(); // nothing new: no probe, no selection run
+    EXPECT_EQ(g_hook_calls.load(), 0);
+    usb_root.swap(g_disk[0]);
+    g_generation[0].store(2u); // registered
+    Fat32ProbeNewBlockDevices();
+    EXPECT_TRUE(VolumeOn(0) != nullptr);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
+}
+
+// Round B item 2: consumers must tell "no DuetOS volume" (no baseline) from
+// "DuetOS volumes, none trustworthy" (unavailable, possible tampering).
+void TestUnavailable()
+{
+    duetos::fs::fat32::internal::Fat32SetSelectionHook(&CountingHook);
+    using duetos::fs::SystemVolumeUnavailable;
+
+    Reset(); // no volumes at all
+    Fat32ProbeAllBlockDevices();
+    EXPECT_FALSE(SystemVolumeUnavailable());
+
+    Reset(); // a recorded install: selected
+    Format(0);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_EQ(HandleOf(Fat32SystemVolume()), 0u);
+    EXPECT_FALSE(SystemVolumeUnavailable());
+
+    Format(2); // a self-consistent stick beside it: ambiguous
+    ForgeOwnRecord(Probe(2));
+    (void)Fat32Shutdown();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(SystemVolumeUnavailable());
+
+    (void)Fat32Shutdown(); // selected, then contradicted: revoked
+    std::vector<u8> stick;
+    stick.swap(g_disk[2]);
+    Fat32ProbeAllBlockDevices();
+    EXPECT_FALSE(SystemVolumeUnavailable());
+    stick.swap(g_disk[2]);
+    (void)Probe(2);
+    EXPECT_TRUE(Fat32SelectionStateNow() == Fat32SelectionState::Revoked);
+    EXPECT_TRUE(SystemVolumeUnavailable());
+
+    Reset(); // records exist but none matches (copied record): unavailable
+    Format(0);
+    Format(3);
+    EXPECT_TRUE(duetos::fs::SystemVolumeRecordInstall(Probe(0), nullptr));
+    const std::vector<u8> copied = ReadRecordBytes(VolumeOn(0));
+    WriteRecordBytes(Probe(3), copied.data(), copied.size());
+    (void)Fat32Shutdown();
+    g_disk[0].clear();
+    Fat32ProbeAllBlockDevices();
+    EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    EXPECT_TRUE(SystemVolumeUnavailable());
 
     duetos::fs::fat32::internal::Fat32SetSelectionHook(nullptr);
 }
@@ -869,6 +981,7 @@ int main()
     TestForeignVolumeEfiWritable();
     TestRecordedStickBesideLegacyInstall();
     TestLateDevices();
+    TestUnavailable();
     TestGenerationAndRamDisk();
     TestTrailingDotSpaceReserved();
     (void)Fat32Shutdown();

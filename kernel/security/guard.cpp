@@ -51,6 +51,7 @@
 #include "drivers/video/framebuffer.h"
 #include "fs/fat32.h"
 #include "fs/system_reserved.h"
+#include "fs/system_volume.h"
 #include "fs/tmpfs.h"
 
 // Bounds of the kernel's read-only image (kernel/arch/x86_64/linker.ld).
@@ -648,6 +649,14 @@ void LoadDiskExceptions()
     if (vol == nullptr)
     {
         sync::AdaptiveMutexUnlock(g_persist_mutex);
+        if (fs::SystemVolumeUnavailable())
+        {
+            // DuetOS volumes exist but none can be trusted (ambiguous /
+            // revoked selection): say so, never "no exceptions".
+            KLOG_WARN("security/guard", "system volume UNAVAILABLE (ambiguous or revoked selection, possible "
+                                        "tampering): disk exceptions not loaded");
+            return;
+        }
         arch::SerialWrite("[guard] no DuetOS-owned FAT32 volume — disk exceptions not loaded\n");
         return;
     }

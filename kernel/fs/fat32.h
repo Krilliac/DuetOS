@@ -136,6 +136,13 @@ bool Fat32Probe(u32 block_handle, u32* out_index);
 /// unconditionally at boot (including Release builds).
 void Fat32ProbeAllBlockDevices();
 
+/// Probe-all restricted to block devices no probe-all pass has visited at
+/// their current device generation (registered or replaced since), RAM
+/// disks excluded (never system-volume candidates), then one full
+/// system-volume selection pass if anything changed. Cheap when nothing is
+/// new, so boot may call it repeatedly. Task context.
+void Fat32ProbeNewBlockDevices();
+
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
 /// volume (e.g. Windows ESP, Linux FAT, removable USB media) for
 /// interop reading. Deliberately bypasses the DuetOS ownership-marker

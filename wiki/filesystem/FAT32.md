@@ -77,10 +77,22 @@ one writable owned non-RAM volume whose record names its own GPT partition
 GUID. Probe order and removable vs fixed play no part: DuetOS may run from
 USB.
 
-Selection runs after every probe-all pass and after a single `Fat32Probe`
-adopts a new owned volume, so a device that enumerates late (USB, hotplug)
-is still considered. The state machine (`Fat32SelectionState`) works like
-this:
+A selection, from the records or by legacy adoption, is only made at the
+end of a probe-all pass, which sees every registered block device. A single
+`Fat32Probe` that adopts a new owned volume runs the decision again too,
+but there it can only revoke a selection, fill in a missing ESP, or defer
+to the next probe-all pass. So a self-consistent stick that probes alone is
+never selected before the real install's volumes are seen. Boot runs a
+probe-all once storage is up, then a late storage pass
+(`SystemVolumeLateStoragePass`: a GPT probe of whole disks and a
+`Fat32ProbeNewBlockDevices` probe of devices registered or replaced since
+the last probe-all, RAM disks excluded, then one full selection pass) at the
+end of device bring-up and on every iteration of the deferred
+`peexec=` / `elfexec=` volume waits. GAP: there is no hot-plug
+notification (no block-registration callback, and the AHCI / NVMe / SD
+reattach paths never call `Fat32Probe`), so a device registered after boot
+counts only when something probes it (shell `mount`, the installer). The
+state machine (`Fat32SelectionState`) works like this:
 
 - **Unresolved:** the decision is made again on the next adoption.
 - **Selected:** chosen from the install records.
@@ -113,12 +125,27 @@ A selection never moves to another volume.
   legacy evidence), or the selected volume vanishes: the selection is
   revoked. "Vanishes" covers a forgotten volume and a block device
   generation change, i.e. the device was replaced behind the same handle.
-  A missing ESP may still be filled in later.
+  A selected ESP is held the same way: it vanishing or being contradicted
+  revokes, it is never refilled. A missing ESP may still be filled in
+  later.
+- **Self-consistent stick before the real disk registers:** a stick with
+  its own record that is alone at the probe-all pass is selected until the
+  real install's disk is probed; then the contradiction revokes it. Like
+  the legacy trust window, sealing slice 4 closes this.
 - **Non-GPT media** (whole-device FAT32; there is no MBR partition parser):
   the record's install id is the only distinguishing value. Copying
   `SYSVOL.DAT` to another such stick forges it, and selection then turns
   ambiguous and picks nothing.
 - **RAM disks** (self-test scratch disks) are never candidates.
+
+`SystemVolumeUnavailable()` tells consumers of the system files apart from
+"no DuetOS volume": it is true when the latest decision was Ambiguous or
+NoMatch, or a selection was revoked or its volume vanished. Then the TPM
+sealed baseline loads its store as an I/O error (outcome Error, boot
+integrity CHANGED, with a `baseline=UNAVAILABLE ... possible-tampering`
+line and a WARN), never as absent (NoStore, UNPINNED), and GUARD.DAT
+loading logs "system volume UNAVAILABLE". Contract:
+`tools/test/test-sysvol-unavailable-contract.py`.
 
 Reserved names also match with trailing dots or spaces (`/EFI.`, `/boot `,
 `GUARD.DAT. `). Windows and UEFI firmware drop those, so the shapes name

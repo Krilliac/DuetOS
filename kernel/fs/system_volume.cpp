@@ -308,6 +308,24 @@ const fat32::Volume* RecordedEsp(const fat32::Volume* system, const SystemVolume
 // evidence must all sit on one disk; the system volume is the first
 // unrecorded candidate on that disk, the ESP the first one there holding
 // the boot-slot record. With no evidence anywhere, the first candidate.
+//
+// GAP: trust-on-first-use window for installs with no record anywhere. The
+// attacker needs physical access, a FAT32 stick with the public DuetOS
+// marker (serial 0xCAFEBABE + label) carrying a crafted GUARD.DAT /
+// TPMBASE.DAT, and a machine whose real install predates SYSVOL.DAT AND
+// whose real disk enumerates only after the first probe-all pass (a
+// late-attaching AHCI / NVMe / SD device; were it present, evidence on two
+// disks selects nothing). The stick is then adopted Provisional: until the
+// real disk appears (which revokes the selection), guard reads the
+// attacker's exception allowlist and the TPM baseline comes from the stick,
+// and the stick gains a record, so later boots with both present select
+// nothing (denial). If the real disk never appears, GRUB loaded the kernel
+// from the stick itself and the attacker already controls the boot. No
+// cheap close: the kernel learns nothing that names its boot volume (GRUB
+// finds it by fs-uuid / sentinel file, both shared by every DuetOS volume;
+// the Multiboot2 boot-device tag is BIOS-only). Revisit when the installer
+// passes the ESP partition GUID on the kernel cmdline, or when sealing
+// slice 4 binds the identity into the sealed key blob.
 Decision DecideLegacy(const fat32::Volume* first_candidate, u32 evidence_count, u32 evidence_disk,
                       bool evidence_on_several_disks)
 {
@@ -459,26 +477,35 @@ SystemVolumeSelectResult Recheck(Fat32SelectionState state)
 {
     const fat32::Volume* current = fat32::Fat32SystemVolume();
     const Decision d = (current != nullptr) ? Decide() : Decision{};
-    const bool same = current != nullptr && d.system == current &&
-                      (d.result == SystemVolumeSelectResult::Selected ||
-                       (state == Fat32SelectionState::Provisional && d.result == SystemVolumeSelectResult::Migrated));
+    bool same = current != nullptr && d.system == current &&
+                (d.result == SystemVolumeSelectResult::Selected ||
+                 (state == Fat32SelectionState::Provisional && d.result == SystemVolumeSelectResult::Migrated));
+    // A selected ESP is held like the system volume: it vanishing (forgotten,
+    // device replaced) or the registry now naming another one revokes, it is
+    // never refilled.
+    const bool had_esp = fat32::internal::Fat32SelectionHasEsp();
+    if (same && had_esp && (fat32::Fat32EspVolume() == nullptr || d.esp != fat32::Fat32EspVolume()))
+        same = false;
     if (!same)
     {
-        KLOG_WARN("fs/sysvol", "selected system volume gone or contradicted by a later volume; selecting none for "
-                               "the rest of this boot");
+        KLOG_WARN("fs/sysvol", "selected system volume / ESP gone or contradicted by a later volume; selecting none "
+                               "for the rest of this boot");
         fat32::internal::Fat32SetSelectedVolumes(nullptr, nullptr, Fat32SelectionState::Revoked);
         return SystemVolumeSelectResult::Revoked;
     }
-    // An ESP that appeared later may complete the selection (none -> some).
-    if (fat32::Fat32EspVolume() == nullptr && d.esp != nullptr)
+    // A missing ESP that appears later may complete the selection
+    // (none -> some, never some -> other).
+    if (!had_esp && d.esp != nullptr)
         fat32::internal::Fat32SetSelectedVolumes(current, d.esp, state);
     return state == Fat32SelectionState::Provisional ? SystemVolumeSelectResult::Migrated
                                                      : SystemVolumeSelectResult::Selected;
 }
 
-} // namespace
+// Result of the latest selection run (SystemVolumeUnavailable). Written by
+// the serialised selection run, read lock-free.
+constinit u8 g_last_result = static_cast<u8>(SystemVolumeSelectResult::NoOwnedVolumes);
 
-SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
+SystemVolumeSelectResult SelectImpl(bool full_pass)
 {
     const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
     if (state == Fat32SelectionState::Revoked)
@@ -490,6 +517,14 @@ SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
     switch (d.result)
     {
     case SystemVolumeSelectResult::Selected:
+        if (!full_pass)
+        {
+            // Record selection waits for a pass over every registered
+            // device too: a self-consistent stick probing alone must not be
+            // selected before the real install's volumes are seen.
+            fat32::internal::Fat32SelectionRequestPass();
+            return SystemVolumeSelectResult::Deferred;
+        }
         fat32::internal::Fat32SetSelectedVolumes(d.system, d.esp, Fat32SelectionState::Selected);
         KLOG_INFO("fs/sysvol", "system volume selected from its install record");
         return d.result;
@@ -520,7 +555,52 @@ SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
     return d.result;
 }
 
+} // namespace
+
+SystemVolumeSelectResult SystemVolumeSelect(bool full_pass)
+{
+    const SystemVolumeSelectResult r = SelectImpl(full_pass);
+    fat32::internal::AtomicStoreRelease(&g_last_result, static_cast<u8>(r));
+    return r;
+}
+
+bool SystemVolumeUnavailable()
+{
+    if (fat32::Fat32SystemVolume() != nullptr)
+        return false;
+    const Fat32SelectionState state = fat32::internal::Fat32SelectionStateNow();
+    if (state != Fat32SelectionState::Unresolved)
+        return true; // revoked, or a selected volume that vanished
+    const auto last = static_cast<SystemVolumeSelectResult>(fat32::internal::AtomicLoadAcquire(&g_last_result));
+    return last == SystemVolumeSelectResult::Ambiguous || last == SystemVolumeSelectResult::NoMatch;
+}
+
 #ifndef DUETOS_HOST_TEST
+void SystemVolumeLateStoragePass()
+{
+    // GPT-probe whole disks registered (or replaced) since the last probe-all
+    // pass, so their partition views exist for the FAT32 probe below. Not
+    // GptProbeAllBlockDevices: it would also probe the partition views and
+    // RAM disks created after its own pass, warning "not GPT" for each.
+    const u32 count = drivers::storage::BlockDeviceCount();
+    for (u32 h = 0; h < count; ++h)
+    {
+        if (fat32::internal::Fat32ProbeAllSaw(h) || !drivers::storage::BlockDeviceIsAlive(h) ||
+            drivers::storage::BlockDeviceIsRamBacked(h) || drivers::storage::BlockDeviceIsPartition(h))
+            continue;
+        bool known = false;
+        for (u32 d = 0; d < gpt::GptDiskCount() && !known; ++d)
+        {
+            const gpt::Disk* disk = gpt::GptDisk(d);
+            known = disk != nullptr && disk->block_handle == h;
+        }
+        u32 disk_index = 0;
+        if (!known)
+            (void)gpt::GptProbe(h, &disk_index);
+    }
+    fat32::Fat32ProbeNewBlockDevices();
+}
+
 namespace
 {
 

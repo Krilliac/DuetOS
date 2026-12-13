@@ -83,6 +83,14 @@ u32 BlockDeviceGeneration(u32)
 {
     return 1u;
 }
+bool BlockDeviceIsAlive(u32)
+{
+    return true;
+}
+bool BlockDeviceIsRamBacked(u32)
+{
+    return false;
+}
 bool BlockDeviceIsWritable(u32 handle)
 {
     return handle < kDisks && !g_disk[handle].empty() && !g_disk_read_only[handle].load();

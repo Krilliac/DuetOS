@@ -188,11 +188,16 @@ bool AuthSessionOnSerial(); // active session on Serial
 AuthChannel AuthSessionChannel();
 
 /// Per-task input channel. A kernel task that runs shell lines for a
-/// non-local input (a drsh session task: Remote) binds its task id for the
-/// duration of the line, so a command can tell where it was typed. False
-/// when the table is full (then the caller must not run the line).
-/// Unbind is idempotent. Lookup returns `fallback` for an unbound task.
-/// Thread affinity: any task context; IRQ-safe spinlock inside.
+/// non-local input (a drsh session task: Remote, the serial pump or a line
+/// COM1 edited: Serial) binds its task id for the duration of the line, so a
+/// command can tell where it was typed. False when the table is full or
+/// (kernel build) `task_id` is not the calling task's: then the caller must
+/// not run the line. A binding sits on the task's abandonable-ownership
+/// ledger, so the reaper releases it if the task dies mid-line. Unbind is
+/// idempotent and frees the slot only when called by the bound task.
+/// Lookup returns `fallback` for an unbound task.
+/// Thread affinity: task context (Bind/Unbind take g_sched_lock outside
+/// g_auth_lock); Lookup any context. IRQ-safe spinlock inside.
 bool AuthTaskChannelBind(u64 task_id, AuthChannel channel);
 void AuthTaskChannelUnbind(u64 task_id);
 AuthChannel AuthTaskChannelOr(u64 task_id, AuthChannel fallback);

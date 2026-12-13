@@ -238,7 +238,9 @@ as the admin-session check:
 
 The session's admin must then re-enter the password, and a wrong one counts
 toward lockout. Under the persist mutex, the same locked step that commits
-to the write re-checks that the session is unchanged.
+to the write re-checks that the session is unchanged, and that one
+`g_auth_lock` hold also takes the account-table snapshot that is written,
+so no account change slips in between the authority check and the export.
 
 Each session records the console it was opened on, set at the point of
 login:
@@ -246,10 +248,20 @@ login:
 - The COM1 login gate marks the session Serial.
 - Shell `login` / `su` pass the channel of the line they were typed on to
   `AuthLoginOn`.
-- drsh binds its session task as Remote around every line
-  (`AuthTaskChannelBind`).
-- Any other line is Serial when the `serial-input` pump submitted it, and
-  Local otherwise.
+- The `serial-input` pump binds its task as Serial around every line it
+  submits, and drsh binds its session task as Remote
+  (`AuthTaskChannelBind`). A feeder that cannot bind refuses the line.
+- The keyboard and COM1 share one line buffer. Every COM1 edit (character,
+  backspace, tab, history recall) marks the line (`ShellNoteSerialInput`),
+  and `ShellSubmit` runs a marked line bound as Serial even when a local
+  Enter submits it: a mixed line takes the lower trust. The mark is parked
+  with its console session on a session switch and cleared when the line
+  is submitted or discarded (Ctrl+C).
+- An unbound, unmarked line (keyboard, desktop) is Local. The shell reads
+  only the binding (`tools/test/test-auth-channel-binding-contract.py`).
+- A binding sits on the bound task's abandonable-ownership ledger
+  (`sched.h` `AbandonableOwnershipNode`), so a task killed mid-line has
+  its slot of the 16 released by the reaper. Only a task can bind itself.
 
 `AuthChangePassword` enforces its own rules for every caller: the new
 password must differ from the old one, and a wrong old password counts
