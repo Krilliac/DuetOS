@@ -44,21 +44,22 @@ These are approximate. Counts are confirmed + plausible.
 | DP-07 | Pre-existing flake: the cap-gate lazy-expiry lease self-test raced a TCG vCPU stall | 5f27617f | Host RED with a 1.5 ms stall; bringup-4cpu 6/6 |
 | DP-08 | Pre-existing flake and hazard: virtio-blk failed a write after 6 s while the descriptor still pointed at the caller's buffer (C-B3) | 0a2a6b49 | A QMP write throttle reproduces the failure on the old build and passes on the new |
 | DP-09 | TSan: the SPIR-V counter race; host-test include generators failed silently; a smoke gdb port clash | e5abbc59 | TSan 467/467 |
+| DP-10 | NVMe suspend-rollback lock bypass was global and hotplug could detach mid-resume | 5cce1076 | Bypass keyed on the resuming CPU and closed before `online`; HandleDetachController / NvmeReadSmartLog compiled verbatim in test_storage_nvme_cid_timeout_deep |
+| DP-13 | JS bump arena never freed per-call temporaries (~3,000 calls exhausted 256 KiB) | b1a8951e | Per-call arena scopes; 21/21 web/js host tests under ASan, also with release poison on; GAP: loops/top-level/super/CallFunction re-entry unscoped |
+| DP-19b/c | virtio-blk stayed down after a quiesce; polling busy-waited under req_lock | 5cce1076 | VirtioBlkTryReinit after a 1 s cool-down; yield-then-sleep polling; ClaimSlot/QuiesceDevice/TryReinit compiled verbatim in test_virtio_blk_dp19 |
 
 ## Follow-ups found during the fixes (OPEN)
 
 | ID | Area | Item |
 |---|---|---|
-| DP-10 | nvme | Suspend rollback calls ResumeController with the APs live, so its lock bypass is global; NvmeHotplugPoll can detach mid-resume. Pre-existing |
+| DP-19 (a, d, e) | virtio | Remaining from the review of 0a2a6b49: (a) no host seam for QuiesceDevice ordering beyond the verbatim test; (d) the self-test join budget of 90 s does not cover 16 sequential requests at 7 s; (e) check Design-Decisions no longer describes the quarantine. (b) and (c) fixed in 5cce1076 |
 | DP-11 | nvme | A TryOnly timeout during a ring-3 dump quiesces a live disk when admin.lock is busy |
 | DP-12 | diag | AccessLastMinidump reads g_buf without the claim; gdb and self-test dumps can FAIL when the device is busy |
-| DP-13 | web | The JS bump arena never frees per-call temporaries; about 3,000 loop iterations exhaust the 256 KiB per-tab arena |
 | DP-14 | graphics | Concurrent executions of the same module share Program I/O heaps; D2D per-owner quota (B-S24) deferred because test_d2d_dwrite_syscall_wave22 fills all slots with one pid |
 | DP-15 | linux | memfd seals: F_ADD_SEALS/F_GET_SEALS now return -EINVAL; real enforcement is GAP |
 | DP-16 | net | Native winsock is end-to-end on bare metal only; QEMU smoke skips DNS |
 | DP-17 | virtio | C-B4: wrong sector units when blk_size is 4096 |
 | DP-18 | tests | No ring-3 runtime probe of the return-RIP gate, because any `[task-kill]` line fails the boot verdict |
-| DP-19 | virtio | Review of 0a2a6b49 (PASS with IMPORTANT items): (a) the host test covers only VirtioBlkDecideWait, not QuiesceDevice ordering, so the C-B3 fix is proven only by the manual QMP throttle run; (b) after a quiesce the device stays down until a re-probe, so one 60 s stall makes the root disk return -1 until reboot (the old quarantine lost one slot); (c) polling mode busy-waits under req_lock for up to 60 s; (d) the self-test join budget of 90 s does not cover 16 sequential requests at 7 s; (e) Design-Decisions.md still describes the quarantine. Fix: re-init after quiesce, sleep-wait in polling mode, a host seam for QuiesceDevice ordering |
 | DP-24 | tests | e5abbc59 picks the gdb port before run.sh builds the ISO, and a pinned port collision now exits 2 instead of falling back. Better in practice; CI is unchanged |
 
 ## Design decisions (Nathan, 2026-12-10), not yet implemented
