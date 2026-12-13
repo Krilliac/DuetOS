@@ -310,6 +310,28 @@ live path.
   (`mousedown`/`mouseup`/`click`) and keyboard events route through the
   retained `JsDomContext`, and `passive: true` listeners enforce
   `preventDefault()` suppression.
+- **DOM bindings (type safety and limits):** every host object carries a
+  `JsHostKind` tag set through `ObjSetHost` (DOM node, classList, event,
+  privileged binding), and every DOM native reads `this` and node arguments
+  through checked accessors that also require the object to belong to the
+  native's own `DomCtx`; a wrong-kind or foreign object (`.call` / `.apply` /
+  `bind` with an event as an element, an element as an event, ...) throws
+  `TypeError: Illegal invocation` instead of reinterpreting one payload as
+  another (D-S1). Collections, text and attribute values have no fixed cap,
+  and the wrapper cache is a growable hash, so `x === x` holds for every node
+  (D-S20, D-S21). String *arguments* (selectors, attribute names, ids, tags,
+  class names, classList tokens, event types, a non-string `innerHTML`) go
+  through JS ToString at full length; they used to be cut to 64..256-byte
+  stack buffers, so a long id or selector matched a different set and a long
+  attribute name, token or event type aliased another. The listener table
+  (128 slots per page) compacts removed and fired-`once` tombstones, keeping
+  registration order, when the outermost dispatch starts and ends and when a
+  top-level registration finds it full. It never compacts while a dispatch is
+  walking the slots (`DomCtx::dispatchDepth`), so a listener added during a
+  dispatch never fires in that same dispatch. GAP: more than 128 *live*
+  listeners per page, or live listeners plus the tombstones made within one
+  dispatch filling the table, drops the registration. Regression test:
+  `tests/host/test_web_js_host_kind.cpp`.
 - **DOM:** `ParseHtmlFragment` seeds the element-specific *initial*
   insertion context (`table`/`tbody`/`thead`/`tfoot`/`tr`/`colgroup`/
   `select`), so `el.innerHTML = '<td>…'` on a `<tr>` parses correctly. It

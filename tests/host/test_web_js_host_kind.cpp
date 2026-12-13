@@ -14,8 +14,18 @@
  *         children) are not capped at 256 nodes, and textContent /
  *         setAttribute / classList are not capped at 1 KiB.
  *   s21 : wrapper identity holds past the first 256 wrapped nodes.
+ *   args: string ARGUMENTS (selectors, attribute names, ids, tags, class
+ *         names, classList tokens, event types, a non-string innerHTML) are
+ *         taken at full length. They used to be cut to 64..256-byte stack
+ *         buffers, so a long id / selector / token silently matched a
+ *         different set and a long attribute name or event type aliased
+ *         another one.
+ *   lst : removed and fired-`once` listener slots are reclaimed. The
+ *         128-slot table used to keep their tombstones forever, so 128
+ *         add/remove (or once) cycles over a page's life silently dropped
+ *         every later registration.
  *
- * Usage: test_web_js_host_kind [s1|s20|s21]   (no argument = all cases).
+ * Usage: test_web_js_host_kind [s1|s20|s21|args|lst]   (no argument = all cases).
  */
 
 #include <cstdio>
@@ -92,7 +102,6 @@ bool Contains(const char* hay, const char* needle)
 {
     return std::strstr(hay, needle) != nullptr;
 }
-
 
 // Run `script` in a FRESH context over `doc` (the JS engine's per-context
 // bump arena never reclaims temporaries, so each check gets its own budget;
@@ -336,6 +345,133 @@ void CaseS21()
         std::fprintf(stderr, "  console: %s\n", g_console);
     Check(ok, "s21: wrapper identity holds for all 300 nodes");
 }
+
+// ---- D-S20 (arguments): string arguments are not cut to a stack buffer ----
+
+// N is 300 chars (past the old 128 / 256-byte argument buffers), T is 100
+// lowercase chars (past the old 64-byte tag / event-type buffers).
+#define ARGS_STRS                                                                                                      \
+    "var N = 'abcdefghij'; N = N + N + N; N = N + N + N + N + N + N + N + N + N + N;"                                  \
+    "var T = 'abcdefghij'; T = T + T + T + T + T + T + T + T + T + T;"                                                 \
+    "var p = document.getElementById('p');"
+
+const ScriptCheck kArgChecks[] = {
+    {"args: long attribute name does not alias its 127-char prefix",
+     ARGS_STRS "p.setAttribute(N, 'v'); console.log('A ' + p.hasAttribute(N + 'x') + ' ' + p.getAttribute(N));",
+     "A false v"},
+    {"args: getElementById with a long id",
+     ARGS_STRS "p.id = N; console.log('B ' + (document.getElementById(N) === p));", "B true"},
+    {"args: querySelector / matches with a long selector",
+     ARGS_STRS "p.id = N; console.log('C ' + (document.querySelector('#' + N) === p) + ' ' + p.matches('#' + N) + ' ' +"
+               " document.querySelectorAll('#' + N).length);",
+     "C true true 1"},
+    {"args: getElementsByClassName / classList.contains with a long class",
+     ARGS_STRS "p.className = N; console.log('D ' + document.getElementsByClassName(N).length + ' ' +"
+               " p.classList.contains(N) + ' ' + p.classList.contains(N + 'x'));",
+     "D 1 true false"},
+    {"args: createElement keeps a long tag; tagName is not cut",
+     ARGS_STRS "var e = document.createElement(T); document.body.appendChild(e);"
+               "console.log('E ' + e.tagName.length + ' ' + document.getElementsByTagName(T).length + ' ' +"
+               " document.getElementsByTagName(T + 'x').length);",
+     "E 100 1 0"},
+    {"args: long event types do not alias",
+     ARGS_STRS "var hits = 0; p.addEventListener(T, function () { hits = hits + 1; });"
+               "p.dispatchEvent(T + 'x'); p.dispatchEvent(T); console.log('F ' + hits);",
+     "F 1"},
+    {"args: non-string innerHTML is not cut at 255",
+     ARGS_STRS "p.innerHTML = [N]; console.log('G ' + p.textContent.length);", "G 300"},
+};
+
+void CaseArgs()
+{
+    const char* html = "<html><body><p id='p'>x</p></body></html>";
+    for (const ScriptCheck& c : kArgChecks)
+    {
+        // A fresh DOM per check: earlier checks rename / re-class <p>.
+        Arena dom(g_dom, sizeof(g_dom));
+        Document* doc = ParseHtml(html, static_cast<u32>(std::strlen(html)), dom);
+        Check(doc != nullptr, "args: page parses");
+        if (doc == nullptr)
+            return;
+        const bool ok = RunFresh(doc, dom, c.script) && Contains(g_console, c.want);
+        if (!ok)
+            std::fprintf(stderr, "  want '%s', console '%s'\n", c.want, g_console);
+        Check(ok, c.name);
+    }
+}
+
+// ---- listener-table reclamation ----
+const ScriptCheck kListenerChecks[] = {
+    {"lst: 300 add/remove cycles do not exhaust the listener table",
+     "var p = document.getElementById('p'); var f = function () {};"
+     "for (var i = 0; i < 300; i++) { p.addEventListener('x', f); p.removeEventListener('x', f); }"
+     "var hits = 0; p.addEventListener('x', function () { hits = hits + 1; }); p.dispatchEvent('x');"
+     "console.log('L ' + hits);",
+     "L 1"},
+    // Two batches of 100 distinct once-listeners, each batch fired once (one
+    // dispatch per batch keeps the bump arena's per-dispatch cost out of it).
+    {"lst: fired once-listeners do not exhaust the listener table",
+     "var p = document.getElementById('p'); var n = 0; var o = {once: true};"
+     "for (var k = 0; k < 2; k++) {"
+     "  for (var i = 0; i < 100; i++) p.addEventListener('y', function () { n = n + 1; }, o);"
+     "  p.dispatchEvent('y'); }"
+     "console.log('M ' + n);",
+     "M 200"},
+    {"lst: reclaiming keeps live listeners in registration order",
+     "var p = document.getElementById('p'); var f = function () {}; var o = '';"
+     "p.addEventListener('z', function () { o = o + 'a'; });"
+     "for (var i = 0; i < 200; i++) { p.addEventListener('w', f); p.removeEventListener('w', f); }"
+     "p.addEventListener('z', function () { o = o + 'b'; }); p.dispatchEvent('z'); console.log('N ' + o);",
+     "N ab"},
+    // 300 add/remove cycles made INSIDE a listener over six dispatches (50
+    // per dispatch, well under the cap within any one dispatch). A listener
+    // added inside the handler on the fifth dispatch must fire on the sixth:
+    // the dispatch itself reclaims its tombstones, no top-level add needed.
+    {"lst: add/remove cycles inside a listener are reclaimed by the dispatch",
+     "var p = document.getElementById('p'); var f = function () {}; var hits = 0; var round = 0;"
+     "p.addEventListener('c', function () {"
+     "  round = round + 1;"
+     "  for (var i = 0; i < 50; i++) { p.addEventListener('w', f); p.removeEventListener('w', f); }"
+     "  if (round == 5) p.addEventListener('c', function () { hits = hits + 1; }); });"
+     "for (var k = 0; k < 6; k++) p.dispatchEvent('c');"
+     "console.log('P ' + round + ' ' + hits);",
+     "P 6 1"},
+    // Slots must not move while a dispatch walks them. A (first) removes 120
+    // dummies registered between it and B/C, then adds six listeners: five
+    // fill the table, the sixth finds it full mid-dispatch. B and C must fire
+    // exactly once and none of the new listeners may fire in this dispatch
+    // (compacting here would shift B, C and the new ones under the loop). On
+    // the next dispatch the five that fit fire; the sixth was dropped (GAP:
+    // a table full within one dispatch).
+    {"lst: no compaction while a dispatch walks the table",
+     "var p = document.getElementById('p'); var d = []; var b = 0; var c = 0; var e = 0; var armed = true;"
+     "p.addEventListener('g', function () {"
+     "  if (!armed) return; armed = false;"
+     "  for (var i = 0; i < 120; i++) p.removeEventListener('g', d[i]);"
+     "  for (var j = 0; j < 6; j++) p.addEventListener('g', function () { e = e + 1; }); });"
+     "for (var i = 0; i < 120; i++) { d[i] = function () {}; p.addEventListener('g', d[i]); }"
+     "p.addEventListener('g', function () { b = b + 1; }); p.addEventListener('g', function () { c = c + 1; });"
+     "p.dispatchEvent('g'); var s1 = b + ' ' + c + ' ' + e; p.dispatchEvent('g');"
+     "console.log('Q ' + s1 + ' ' + b + ' ' + c + ' ' + e);",
+     "Q 1 1 0 2 2 5"},
+};
+
+void CaseListeners()
+{
+    const char* html = "<html><body><p id='p'>x</p></body></html>";
+    for (const ScriptCheck& c : kListenerChecks)
+    {
+        Arena dom(g_dom, sizeof(g_dom));
+        Document* doc = ParseHtml(html, static_cast<u32>(std::strlen(html)), dom);
+        Check(doc != nullptr, "lst: page parses");
+        if (doc == nullptr)
+            return;
+        const bool ok = RunFresh(doc, dom, c.script) && Contains(g_console, c.want);
+        if (!ok)
+            std::fprintf(stderr, "  want '%s', console '%s'\n", c.want, g_console);
+        Check(ok, c.name);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -347,6 +483,10 @@ int main(int argc, char** argv)
         CaseS20();
     if (!only || std::strcmp(only, "s21") == 0)
         CaseS21();
+    if (!only || std::strcmp(only, "args") == 0)
+        CaseArgs();
+    if (!only || std::strcmp(only, "lst") == 0)
+        CaseListeners();
     if (g_failures)
     {
         std::fprintf(stderr, "web_js_host_kind: %d failure(s)\n", g_failures);
