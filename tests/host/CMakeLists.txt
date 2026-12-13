@@ -5939,6 +5939,8 @@ host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "bool DuetFsPro
 host_kernel_function(w2k_installer_duetfs_probe fs/installer.cpp "const fat32::Volume* FindBootSlotVolume" w2k_find_boot_slot_volume)
 # w2k (review): heartbeat persist retries re-persist the charged record.
 host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "::duetos::fs::updater::UpdateStatus BootSlotTransition" w2k_boot_slot_transition)
+host_kernel_function(w2k_boot_slot_accounting diag/heartbeat.cpp "bool BootSlotNoVolumeHandled" w2k_boot_slot_no_volume)
+host_kernel_function(w2k_boot_slot_accounting fs/installer.cpp "bool BootSlotLayoutPresent" w2k_boot_slot_layout_present)
 
 # w2r: sealing lane slice 1 - the system-reserved path gate inside the FAT32
 # mutators (fs/system_reserved.{h,cpp}, fs/fat32_reserved.cpp). Real FAT32 on

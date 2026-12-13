@@ -73,9 +73,15 @@ grep -q "slot=b bootslot_crash=before_storage" "${WORK}/grub.cfg" || { echo "${T
 grep -q "^duetos_tries=3$" "${WORK}/grubenv" || { echo "${TAG} FAIL: grubenv not at the budget"; exit 1; }
 
 # ---- 2. GRUB EFI image + GPT/FAT32 ESP -----------------------------------------
-grub-mkimage -O x86_64-efi -p /boot/grub -o "${WORK}/BOOTX64.EFI" \
-    part_gpt fat normal configfile loadenv test echo multiboot2 search search_fs_file search_fs_uuid boot \
-    || { echo "${TAG} grub-mkimage failed"; exit 2; }
+# The image the installer stages (kernel/CMakeLists.txt DUETOS_GRUB_EFI) when
+# the build made one; otherwise an equivalent one.
+if [[ -s "${BUILD_DIR}/kernel/grub-efi/BOOTX64.EFI" ]]; then
+    cp "${BUILD_DIR}/kernel/grub-efi/BOOTX64.EFI" "${WORK}/BOOTX64.EFI"
+else
+    grub-mkimage -O x86_64-efi -p /boot/grub -o "${WORK}/BOOTX64.EFI" \
+        part_gpt fat normal configfile loadenv test echo multiboot2 search search_fs_file search_fs_uuid boot \
+        all_video gfxterm || { echo "${TAG} grub-mkimage failed"; exit 2; }
+fi
 IMG="${WORK}/esp.img"
 IMG_MB=512
 truncate -s "${IMG_MB}M" "${IMG}"

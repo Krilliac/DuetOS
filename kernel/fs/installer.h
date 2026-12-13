@@ -15,17 +15,18 @@
  *      `kDuetCrashDumpTypeGuid` so the panic-time NVMe / AHCI dump
  *      path can find it via `GptFindCrashDumpRegion` instead of
  *      trusting the last 4 MiB of the namespace to be unused
- *   4. Stage BOOTX64.EFI (embedded blob) at the UEFI removable-
- *      media path, stage the embedded kernel ELF (when
+ *   4. Stage BOOTX64.EFI (an embedded GRUB x86_64-efi image) at the
+ *      UEFI removable-media path, stage the embedded kernel ELF (when
  *      DUETOS_INSTALLER_KERNEL_EMBED is ON) into the inactive A/B
  *      slot on the ESP with read-back validation, and persist the
  *      boot-slot state + generated grub.cfg (`PersistSlotState`)
  *   5. Mount ESP at /esp, system at /system
  *
- * This sequence does not install GRUB's BIOS/EFI boot images. The
- * embedded BOOTX64.EFI is the experimental direct loader and halts
- * after ELF-header validation. A supported bootable installation still
- * needs GRUB boot images plus the generated Multiboot2 configuration.
+ * Under UEFI the installed disk boots GRUB from the ESP, which reads the
+ * generated /boot/grub/grub.cfg (+ grubenv) and loads the kernel via
+ * Multiboot2 (tools/test/installer-uefi-boot-smoke.sh). The BIOS path is
+ * not installed: no i386-pc core image is written to the disk. A build
+ * without GRUB x86_64-efi tooling stages no boot loader (WARN).
  *
  * When the kernel-ELF embed is OFF, the slot staging is skipped
  * and the operator stages kernel bytes out-of-band (USB /
@@ -122,6 +123,7 @@ enum class Status : u32
     EspMountFailed = 8,
     SystemMountFailed = 9,
     EspGrubCfgWriteFailed = 10,
+    SystemVolumeRecordFailed = 11, // SYSVOL.DAT install record write (fs/system_volume.h)
 };
 
 const char* StatusName(Status s);
@@ -219,11 +221,20 @@ void InstallerSelfTest();
 /// when no writable ESP was selected (boot-slot state stays in RAM).
 const fat32::Volume* FindBootSlotVolume();
 
+/// True when any registered FAT32 volume carries `/boot/duetos-slot.cfg`.
+/// Tells a dev / ISO boot (no boot-slot layout anywhere: nothing to charge)
+/// apart from an install whose ESP the system-volume selection did not pick
+/// (ambiguous, no match, or a legacy ESP without the record at migration):
+/// there the record exists but must not be touched. Caller holds the FAT32
+/// best-effort bound (it does I/O); task context.
+bool BootSlotLayoutPresent();
+
 /// True when `/boot/grub/grub.cfg` on `vol` is exactly what
 /// `PersistSlotState(vol, state)` would write (or the volume manages no
-/// grub.cfg). False means the record and grub.cfg disagree -- e.g. a crash
-/// between the state-file commit and the grub.cfg regenerate -- and the
-/// caller should persist again to reconcile them.
+/// grub.cfg), and -- when `state` has no live loader counter -- so is
+/// `/boot/grub/grubenv`. False means the record and the GRUB files disagree
+/// -- e.g. a crash between the state-file commit and the grub.cfg / grubenv
+/// writes -- and the caller should persist again to reconcile them.
 bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state);
 
 /// Build the sibling staging path `<path>.tmp` into `out[0..out_cap)`.

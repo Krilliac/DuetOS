@@ -463,11 +463,10 @@ void CmdMkfsDuetfs(u32 argc, char** argv)
 // `install <handle> INSTALL` — run the disk-installer pipeline.
 // DESTRUCTIVE. Lays down a fresh GPT (ESP + system + crash-dump),
 // formats the ESP and system, generates /esp/boot/grub/grub.cfg,
-// stages the experimental direct UEFI loader and optional kernel bytes,
-// and mounts the new partitions at /esp + /system. It does not install
-// GRUB's BIOS/EFI boot images, so this is layout preparation rather than
-// a supported bootable installation. Admin-gated; requires the literal
-// "INSTALL" confirmation token to proceed.
+// stages GRUB's x86_64-efi image as the ESP's BOOTX64.EFI plus optional
+// kernel bytes, and mounts the new partitions at /esp + /system. The disk
+// boots under UEFI (GRUB -> Multiboot2); no BIOS boot image is written.
+// Admin-gated; requires the literal "INSTALL" confirmation token to proceed.
 void CmdInstall(u32 argc, char** argv)
 {
     namespace storage = duetos::drivers::storage;

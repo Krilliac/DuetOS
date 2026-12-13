@@ -415,6 +415,13 @@ enum class ProbeId : u8
     // value = the refused cpu_id.
     kSmpApRefused,
 
+    // A boot-slot record exists on some FAT32 volume but the system-volume
+    // selection picked no ESP (ambiguous, no match, or a legacy ESP without
+    // the record at migration). The attempt is left uncharged and the record
+    // untouched (diag/heartbeat.cpp BootSlotNoVolumeHandled). ArmedLog;
+    // value = 1.
+    kBootSlotEspUnselected,
+
     kCount, // sentinel
 };
 

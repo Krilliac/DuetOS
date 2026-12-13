@@ -480,9 +480,9 @@ message(STATUS "  LTO                  : ${DUETOS_LTO}")
 # the kernel's freestanding-ELF toolchain file. Phase B replaces
 # efi_main with a real ELF loader + multiboot2-shim handoff.
 #
-# Added BEFORE kernel/ so the kernel's ramfs embed-blob step can
-# depend on ${DUETOS_UEFI_EFI} (cached after this subdirectory is
-# processed) without a forward-reference.
+# The disk installer does NOT embed this loader: it stages a GRUB
+# x86_64-efi image as the ESP's BOOTX64.EFI (kernel/CMakeLists.txt,
+# DUETOS_GRUB_EFI), because this one halts after validating the kernel.
 #
 # aarch64 bring-up tier: everything above (flavor defines, git build
 # info, klog floors) is arch-neutral and shared; everything below is the

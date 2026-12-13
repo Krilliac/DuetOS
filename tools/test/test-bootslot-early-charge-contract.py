@@ -46,9 +46,14 @@ class EarlyCharge(unittest.TestCase):
         mount = devices.index("duetos::fs::fat32::Fat32ProbeAllBlockDevices();")
         charge = devices.index("duetos::core::BootSlotChargeEarly();")
         self.assertLess(mount, charge, "charge before the ESP is mounted cannot read the record")
-        # Nothing between the mount and the charge but comments.
+        # Nothing between the mount and the charge but comments (and the
+        # close of a scope wrapped around the probe).
         between = devices[mount + len("duetos::fs::fat32::Fat32ProbeAllBlockDevices();") : charge]
-        code = [ln for ln in between.splitlines() if ln.strip() and not ln.strip().startswith("//")]
+        code = [
+            ln
+            for ln in between.splitlines()
+            if ln.strip() and not ln.strip().startswith("//") and ln.strip() != "}"
+        ]
         self.assertEqual(code, [], f"work slipped in before the charge: {code}")
         # Everything an update could break later in boot runs after it.
         for later in ("GuardLoadDiskExceptions", "RegistryHiveLoad"):

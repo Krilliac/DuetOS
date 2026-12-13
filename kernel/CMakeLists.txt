@@ -567,22 +567,60 @@ add_custom_command(
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_WINKILL_HEADER}")
 
 # ----------------------------------------------------------------------------
-# UEFI loader bytes — embed BOOTX64.EFI into the kernel image so the
-# disk installer can copy it onto the freshly-formatted ESP. Same
-# embed pattern as windows-kill above; depends on the duetos-uefi
-# target output set by add_subdirectory(boot/uefi). DUETOS_UEFI_EFI
-# is cached by boot/uefi/CMakeLists.txt; that subdirectory is
-# processed before this one (see CMakeLists.txt at the repo root).
+# UEFI boot loader bytes for the disk installer: a GRUB x86_64-efi image
+# that the installer copies to the ESP's removable-media path
+# /EFI/BOOT/BOOTX64.EFI. The release boot contract is GRUB + Multiboot2
+# (boot/grub/grub.cfg); the installed disk follows it, and GRUB reads the
+# installer-generated /boot/grub/grub.cfg + grubenv from the ESP it was
+# loaded from (prefix /boot/grub, no device: GRUB's own boot partition).
+# Every module the generated grub.cfg uses is built in, so the image needs
+# no module directory on the ESP; all_video lets GRUB satisfy the kernel's
+# Multiboot2 framebuffer request.
+#
+# boot/uefi's BOOTX64.EFI (DUETOS_UEFI_EFI) is the EXPERIMENTAL direct
+# loader: it validates the kernel ELF header and halts, so it must never be
+# the firmware's boot file on an installed disk. It keeps its own
+# experimental smoke target.
+#
+# Without grub-mkimage / the x86_64-efi modules the blob is empty and the
+# installer stages no boot loader (it WARNs), the same graceful degrade as
+# the duetos-iso target.
 # ----------------------------------------------------------------------------
+find_program(GRUB_MKIMAGE grub-mkimage)
+set(DUETOS_GRUB_EFI_MODULE_DIR "/usr/lib/grub/x86_64-efi" CACHE PATH
+    "GRUB x86_64-efi module directory used to build the installer's BOOTX64.EFI")
+set(DUETOS_GRUB_EFI_MODULES
+    part_gpt fat normal configfile loadenv test echo search search_fs_file search_fs_uuid
+    multiboot2 boot all_video gfxterm)
+set(DUETOS_GRUB_EFI "${CMAKE_CURRENT_BINARY_DIR}/grub-efi/BOOTX64.EFI")
 set(DUETOS_BOOTX64_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated_bootx64_efi.h")
-add_custom_command(
-    OUTPUT "${DUETOS_BOOTX64_HEADER}"
-    COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
-            "${DUETOS_UEFI_EFI}" "${DUETOS_BOOTX64_HEADER}"
-            kBinBootX64EfiBytes --namespace "duetos::fs::generated"
-    DEPENDS "${DUETOS_UEFI_EFI}" "${DUETOS_EMBED_BLOB_SCRIPT}"
-    COMMENT "Embedding UEFI loader BOOTX64.EFI for the disk installer"
-    VERBATIM)
+if(GRUB_MKIMAGE AND EXISTS "${DUETOS_GRUB_EFI_MODULE_DIR}/moddep.lst")
+    add_custom_command(
+        OUTPUT "${DUETOS_GRUB_EFI}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/grub-efi"
+        COMMAND "${GRUB_MKIMAGE}" -O x86_64-efi -d "${DUETOS_GRUB_EFI_MODULE_DIR}" -p /boot/grub
+                -o "${DUETOS_GRUB_EFI}" ${DUETOS_GRUB_EFI_MODULES}
+        DEPENDS "${DUETOS_GRUB_EFI_MODULE_DIR}/moddep.lst"
+        COMMENT "Building GRUB x86_64-efi BOOTX64.EFI for the disk installer"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${DUETOS_BOOTX64_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
+                "${DUETOS_GRUB_EFI}" "${DUETOS_BOOTX64_HEADER}"
+                kBinBootX64EfiBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_GRUB_EFI}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding GRUB BOOTX64.EFI for the disk installer"
+        VERBATIM)
+else()
+    message(STATUS "installer GRUB EFI image disabled (grub-mkimage or ${DUETOS_GRUB_EFI_MODULE_DIR} not found).")
+    add_custom_command(
+        OUTPUT "${DUETOS_BOOTX64_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                "${DUETOS_BOOTX64_HEADER}" kBinBootX64EfiBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding empty BOOTX64.EFI stub (no GRUB x86_64-efi tooling)"
+        VERBATIM)
+endif()
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_BOOTX64_HEADER}")
 
 # Source-built Win32 smoke PE fixtures. These used to be checked-in

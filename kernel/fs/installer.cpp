@@ -177,7 +177,10 @@ bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes
         return false;
     // Drop BOOTX64.EFI bytes at the canonical UEFI removable-media path.
     // Explicit payload (e.g. from signed updater or InstallWithArtifacts)
-    // takes precedence; otherwise fall back to the build-embedded RAMFS blob.
+    // takes precedence; otherwise fall back to the build-embedded blob, a
+    // GRUB x86_64-efi image (kernel/CMakeLists.txt DUETOS_GRUB_EFI) that
+    // reads this ESP's /boot/grub/grub.cfg. Never the experimental
+    // boot/uefi loader, which halts after validating the kernel.
     const u8* efi_bytes = explicit_efi_bytes;
     u64 efi_len = explicit_efi_len;
     if ((efi_bytes == nullptr || efi_len == 0) && allow_ramfs_fallback)
@@ -316,6 +319,13 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
         core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: ESP boot-skeleton write failed");
         return false;
     }
+    if (!rep.efi_staged)
+    {
+        // Built without GRUB x86_64-efi tooling (empty blob): the layout is
+        // written but UEFI firmware has nothing to boot on this disk.
+        core::Log(core::LogLevel::Warn, "fs/installer",
+                  "StageBootArtifacts: no UEFI boot loader staged; the disk will not boot under UEFI");
+    }
 
     bs::State slot_state = bs::Default();
     slot_state.installed_epoch = initial_epoch;
@@ -440,6 +450,45 @@ const fat32::Volume* FindBootSlotVolume()
     return (esp != nullptr && !esp->read_only) ? esp : nullptr;
 }
 
+bool BootSlotLayoutPresent()
+{
+    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
+    {
+        const fat32::Volume* v = fat32::Fat32Volume(i);
+        fat32::DirEntry entry;
+        if (v != nullptr && fat32::Fat32LookupPath(v, boot_slot::kSlotStateFilePath, &entry) &&
+            (entry.attributes & 0x10) == 0)
+            return true;
+    }
+    return false;
+}
+
+namespace
+{
+
+// True when the file at `path` on `vol` holds exactly `want[0..want_len)`.
+bool FileEquals(const fat32::Volume* vol, const char* path, const u8* want, u64 want_len)
+{
+    fat32::DirEntry file;
+    if (!fat32::Fat32LookupPath(vol, path, &file) || file.size_bytes != want_len)
+        return false;
+    u8 chunk[256];
+    for (u64 off = 0; off < want_len; off += sizeof(chunk))
+    {
+        const u64 take = (want_len - off < sizeof(chunk)) ? (want_len - off) : sizeof(chunk);
+        if (fat32::Fat32ReadAt(vol, &file, off, chunk, take) != static_cast<i64>(take))
+            return false;
+        for (u64 i = 0; i < take; ++i)
+        {
+            if (chunk[i] != want[off + i])
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& state)
 {
     namespace bs = fs::boot_slot;
@@ -450,22 +499,20 @@ bool BootSlotGrubCfgCurrent(const fat32::Volume* vol, const boot_slot::State& st
     const u64 want_len = GenerateGrubCfg(state, nullptr, want, sizeof(want));
     if (want_len == 0)
         return true; // cannot generate one; rewriting would fail the same way
-    fat32::DirEntry cfg;
-    if (!fat32::Fat32LookupPath(vol, bs::kGrubCfgPath, &cfg) || cfg.size_bytes != want_len)
+    if (!FileEquals(vol, bs::kGrubCfgPath, want, want_len))
         return false;
-    u8 chunk[256];
-    for (u64 off = 0; off < want_len; off += sizeof(chunk))
-    {
-        const u64 take = (want_len - off < sizeof(chunk)) ? (want_len - off) : sizeof(chunk);
-        if (fat32::Fat32ReadAt(vol, &cfg, off, chunk, take) != static_cast<i64>(take))
-            return false;
-        for (u64 i = 0; i < take; ++i)
-        {
-            if (chunk[i] != want[off + i])
-                return false;
-        }
-    }
-    return true;
+    // With a live loader counter GRUB owns grubenv between persists (it
+    // decrements it), so only grub.cfg is compared. Without one, grubenv must
+    // be the counter-free block: a persist that died after grub.cfg would
+    // otherwise leave a stale counter for the next install to inherit.
+    const bool counter_live =
+        (state.pending == bs::Slot::kA || state.pending == bs::Slot::kB) && state.tries_remaining > 0;
+    if (counter_live)
+        return true;
+    u8 env[bs::kGrubEnvBytes];
+    if (bs::GrubEnvGenerate(state, env, sizeof(env)) != bs::kGrubEnvBytes)
+        return true;
+    return FileEquals(vol, bs::kGrubEnvPath, env, sizeof(env));
 }
 
 bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& state,
@@ -521,9 +568,10 @@ bool PersistSlotStateWithRoot(const fat32::Volume* vol, const boot_slot::State& 
         // budget on install, cleared on confirm / rollback, and re-synced to
         // the record after each charge (which already folded GRUB's lower
         // count in, so this never raises what GRUB left). Written after
-        // grub.cfg: a crash in between leaves the old block, which the
-        // generated script treats as "not 1..budget" -> active slot, or the
-        // record's pick when the old block has no counter.
+        // grub.cfg. A crash (or a failed write) in between leaves the old
+        // block; the generated script boots the pending slot only for a
+        // counter of 1..budget, so an old block without one (or with 0)
+        // boots the active slot, and that boot's charge persists again.
         u8 env[bs::kGrubEnvBytes];
         if (bs::GrubEnvGenerate(state, env, sizeof(env)) != bs::kGrubEnvBytes ||
             !WriteFileReplacing(vol, bs::kGrubEnvPath, env, sizeof(env)))
@@ -566,6 +614,8 @@ const char* StatusName(Status s)
         return "SystemMountFailed";
     case Status::EspGrubCfgWriteFailed:
         return "EspGrubCfgWriteFailed";
+    case Status::SystemVolumeRecordFailed:
+        return "SystemVolumeRecordFailed";
     }
     return "?";
 }
@@ -801,7 +851,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     if (!fs::SystemVolumeRecordInstall(esp_vol, use_duetfs_system ? nullptr : fat32::Fat32Volume(sys_vol_idx)))
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: system-volume install record write failed");
-        return Status::EspGrubCfgWriteFailed;
+        return Status::SystemVolumeRecordFailed;
     }
 
     const MountId esp_mount =

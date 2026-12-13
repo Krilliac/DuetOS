@@ -469,9 +469,11 @@ char EntryIndexChar(Slot s)
 // mounts, so a pending kernel that dies earlier (PCI, GPU, USB, storage init)
 // would never spend one; GRUB therefore counts attempts itself in
 // /boot/grub/grubenv (`duetos_tries`): the pending entry decrements it and
-// `save_env`s it BEFORE `multiboot2`, and the top level boots the active slot
-// once it reads anything but 1..budget. Empty (no or unreadable grubenv)
-// keeps the record's choice, with the kernel's charge as the only counter.
+// `save_env`s it BEFORE `multiboot2`, and the top level boots the pending
+// slot only while it reads 1..budget. Anything else, including no or an
+// unreadable grubenv, boots the active slot (fail safe: that boot's charge
+// re-persists the counter). Both commands name one fixed file on the device
+// grub.cfg came from, so an entry's `set root` cannot split them.
 //
 // grubenv is rewritten by GRUB, so it carries no kernel MAC: its only
 // authority is the try budget. It is consulted only to pick between the two
@@ -541,7 +543,6 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
     Slot first = state.active;
     if ((state.pending == Slot::kA || state.pending == Slot::kB) && state.tries_remaining > 0)
         first = state.pending;
-    const Slot second = Other(first);
 
     auto append_root_clause = [&](u64 p, const char* hint, const char* uuid, const char* sentinel_file) -> u64
     {
@@ -584,37 +585,39 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
                     "# do not hand-edit.\n"
                     "set timeout=3\n"
                     "set default=");
-    if (pos < buf_cap)
-        buf[pos++] = static_cast<u8>(EntryIndexChar(first));
-    pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"");
-    if (pos < buf_cap)
-        buf[pos++] = static_cast<u8>(EntryIndexChar(second));
-    pos = AppendStr(buf, buf_cap, pos, " 2\"\n");
-
-    // Pending install with budget left: let GRUB's own counter overrule the
-    // record's pick. Only values 1..budget keep the pending slot; 0, garbage
-    // or a value above the budget fall back to the active slot.
+    // With a pending install that has budget left, GRUB's own counter
+    // decides: the static default is the ACTIVE slot and only a counter of
+    // 1..budget switches to the pending one. A missing or unreadable
+    // counter (no grubenv, or a crash between the grub.cfg and grubenv
+    // writes of a persist) therefore boots the active slot, whose charge
+    // re-persists the counter; it can never loop on the pending slot.
     const bool loader_counts = (first != state.active);
     const u8 loader_budget = (state.tries_remaining > kGrubEnvTriesMax) ? kGrubEnvTriesMax : state.tries_remaining;
+    const Slot base = loader_counts ? state.active : first;
+    pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(base));
+    pos = AppendStr(buf, buf_cap, pos, "\nset fallback=\"");
+    pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(Other(base)));
+    pos = AppendStr(buf, buf_cap, pos, " 2\"\n");
     if (loader_counts)
     {
-        pos = AppendStr(buf, buf_cap, pos, "load_env -f ");
+        // One fixed file for load_env and save_env: the device grub.cfg was
+        // read from ($root at the top level), captured before any entry's
+        // `set root` / search can move $root elsewhere.
+        pos = AppendStr(buf, buf_cap, pos, "set duetos_env=\"(${root})");
         pos = AppendStr(buf, buf_cap, pos, kGrubEnvPath);
         pos = AppendStr(buf, buf_cap, pos,
-                        " duetos_tries\n"
-                        "if [ -n \"${duetos_tries}\" ]; then\n"
-                        "    set default=");
-        pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(state.active));
-        pos = AppendStr(buf, buf_cap, pos, "\n");
+                        "\"\n"
+                        "load_env -f \"${duetos_env}\" duetos_tries\n");
         for (u8 t = 1; t <= loader_budget; ++t)
         {
-            pos = AppendStr(buf, buf_cap, pos, "    if [ \"${duetos_tries}\" = \"");
+            pos = AppendStr(buf, buf_cap, pos, "if [ \"${duetos_tries}\" = \"");
             pos = AppendU64(buf, buf_cap, pos, t);
             pos = AppendStr(buf, buf_cap, pos, "\" ]; then set default=");
             pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(first));
-            pos = AppendStr(buf, buf_cap, pos, "; fi\n");
+            pos = AppendStr(buf, buf_cap, pos, "; set fallback=\"");
+            pos = AppendCh(buf, buf_cap, pos, EntryIndexChar(state.active));
+            pos = AppendStr(buf, buf_cap, pos, " 2\"; fi\n");
         }
-        pos = AppendStr(buf, buf_cap, pos, "fi\n");
     }
 
     const Slot order[2] = {Slot::kA, Slot::kB};
@@ -630,8 +633,8 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
         pos = append_root_clause(pos, esp_hint, esp_uuid, kSlotStateFilePath);
         if (loader_counts && s == first)
         {
-            // Spend one loader try (on the ESP root just set) before the
-            // kernel can die. Ascending order: each `if` sees the value
+            // Spend one loader try (in the file load_env read) before
+            // the kernel can die. Ascending order: each `if` sees the value
             // the previous one left, so exactly one decrement fires.
             for (u8 t = 1; t <= loader_budget; ++t)
             {
@@ -639,9 +642,7 @@ u64 GrubCfgGenerateWithRoot(const State& state, const GrubRootConfig* root_cfg, 
                 pos = AppendU64(buf, buf_cap, pos, t);
                 pos = AppendStr(buf, buf_cap, pos, "\" ]; then set duetos_tries=");
                 pos = AppendU64(buf, buf_cap, pos, static_cast<u64>(t - 1u));
-                pos = AppendStr(buf, buf_cap, pos, "; save_env -f ");
-                pos = AppendStr(buf, buf_cap, pos, kGrubEnvPath);
-                pos = AppendStr(buf, buf_cap, pos, " duetos_tries; fi\n");
+                pos = AppendStr(buf, buf_cap, pos, "; save_env -f \"${duetos_env}\" duetos_tries; fi\n");
             }
         }
         pos = AppendStr(buf, buf_cap, pos, "    multiboot2 ");

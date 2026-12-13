@@ -15863,8 +15863,12 @@ on any task).
 Two counters see a pending slot's boots.
 - GRUB keeps `duetos_tries` in `/boot/grub/grubenv`, a 1024-byte GRUB
   environment block. The generated pending menuentry decrements it and
-  `save_env`s it before `multiboot2`. The top level boots the active slot
-  once the value is not 1..budget.
+  `save_env`s it before `multiboot2`. The top level boots the pending slot
+  only while the value is 1..budget; the static default is the active
+  slot, so a missing counter (a crash between the grub.cfg and grubenv
+  writes of a persist) cannot loop on the pending slot. `load_env` and
+  `save_env` name one file, `(${root})/boot/grub/grubenv` captured at the
+  top level, so an entry's `set root` cannot split them.
 - The kernel charges the record (`/boot/duetos-slot.cfg`) once storage
   mounts. `BootBringupDevices` calls `core::BootSlotChargeEarly()` right
   after `Fat32ProbeAllBlockDevices`, which runs before the security state,
@@ -15885,6 +15889,17 @@ kernel MAC planned for `grub.cfg`, because GRUB rewrites it. Its only
 authority is the try budget: it chooses only between the record's two
 slots, and the fold only lowers.
 
+With no ESP selected but a slot record on some FAT32 volume (selection
+ambiguous or no match), the heartbeat leaves the attempt uncharged and the
+record untouched (WARN + `fs.boot_slot_esp_unselected` probe) instead of
+treating the boot as a dev boot.
+
+The installer stages GRUB, not `boot/uefi/BOOTX64.EFI`, as the ESP's
+`/EFI/BOOT/BOOTX64.EFI`: the kernel build runs `grub-mkimage -O
+x86_64-efi -p /boot/grub` with the modules the generated cfg needs built in
+and embeds the result. The experimental loader halts after validating the
+kernel ELF header, so before this a UEFI-installed disk never reached GRUB.
+
 Ruled out:
 - (A) Charging when the heartbeat starts, the original behaviour. Every
   failure before the end of boot looped forever.
@@ -15898,17 +15913,27 @@ Ruled out:
 - (D) GRUB arithmetic. GRUB script has none, so the generator emits one
   `if` per value and clamps the budget to `kGrubEnvTriesMax` (3, the
   install default).
+- (E) Ordering the persist writes instead (grubenv before grub.cfg while
+  pending). It fixes one window and leaves the next writer to get the
+  order right; the fail-safe default covers both orders.
+- (F) Reusing the ISO's GRUB (grub-mkrescue builds its EFI image inside
+  the ISO, not as a build artifact) or `grub-mkstandalone` (embeds a
+  memdisk the ESP layout does not need).
 
 Tests:
 - `tests/host/test_w2k_boot_slot_accounting.cpp`: runs the generated
-  `grub.cfg` through a GRUB-subset interpreter and checks the grubenv
-  bytes.
+  `grub.cfg` through a GRUB-subset interpreter that models devices (only
+  the one grub.cfg came from holds files), checks the grubenv bytes, and
+  drives every persist crash window and the unselected-ESP case.
 - `tools/test/test-bootslot-grubenv-contract.py` and
   `tools/test/test-bootslot-early-charge-contract.py`: the call order the
   design depends on.
 - Runtime: `tools/test/bootslot-early-charge-smoke.sh` (a panic right after
-  the charge) and `tools/test/bootslot-grubenv-smoke.sh` (the real GRUB
-  falls back after three pre-storage panics).
+  the charge), `tools/test/bootslot-grubenv-smoke.sh` (the real GRUB
+  falls back after three pre-storage panics, booting the build's GRUB
+  image) and `tools/test/installer-uefi-boot-smoke.sh` (install to a blank
+  disk under OVMF, remove the ISO, boot the disk; blocked by the issues in
+  Boot-Slots "Known Limits").
 
 ### System-reserved gate: every writable volume, /EFI included, cached identity verdicts (w2r review fixes, 2026-12-12)
 

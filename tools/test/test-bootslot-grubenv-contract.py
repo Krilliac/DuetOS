@@ -7,7 +7,9 @@ WHY
     GPU, USB, the storage drivers -- never spent a try and GRUB selected it
     forever. GRUB now keeps its own counter (`duetos_tries`) in grubenv: the
     generated pending menuentry decrements and save_env's it before
-    multiboot2, and the top level boots the active slot once it is spent.
+    multiboot2, and the top level boots the pending slot only while the
+    counter reads 1..budget (missing or spent: the active slot). load_env and
+    save_env name one fixed file on the device grub.cfg came from.
 
     The slot record stays the single source of truth. grubenv is a mirror the
     installer persist path rewrites (under the same SystemFileWriteScope as
@@ -45,7 +47,7 @@ class GrubEnvCounter(unittest.TestCase):
         cfg = persist.index("WriteFileReplacing(vol, bs::kGrubCfgPath")
         env = persist.index("WriteFileReplacing(vol, bs::kGrubEnvPath")
         self.assertLess(scope, cfg)
-        self.assertLess(cfg, env, "grubenv must follow grub.cfg (see the crash-window comment)")
+        self.assertLess(cfg, env, "grubenv follows grub.cfg (see the crash-window comment)")
         self.assertIn("bs::GrubEnvGenerate(state, env, sizeof(env)) != bs::kGrubEnvBytes", persist)
         self.assertLess(env, persist.index("fat32::Fat32Sync(vol)"))
 
@@ -56,11 +58,30 @@ class GrubEnvCounter(unittest.TestCase):
 
     def test_generator_spends_before_multiboot2(self) -> None:
         gen = body(BOOT_SLOT, "u64 GrubCfgGenerateWithRoot(")
-        self.assertIn('"load_env -f "', gen)
-        save = gen.index('"; save_env -f "')
+        self.assertIn(r'"load_env -f \"${duetos_env}\" duetos_tries\n"', gen)
+        save = gen.index(r'"; save_env -f \"${duetos_env}\" duetos_tries; fi\n"')
         boot = gen.index('"    multiboot2 "')
         self.assertLess(save, boot, "the try must be saved before the kernel is loaded")
         self.assertNotIn("// GAP: tries are charged only by the kernel", BOOT_SLOT)
+
+    def test_load_and_save_name_one_fixed_file(self) -> None:
+        # load_env runs before, save_env after an entry's `set root` /
+        # search; both must name the device grub.cfg came from, captured at
+        # the top level, or the decrements land on another disk.
+        gen = body(BOOT_SLOT, "u64 GrubCfgGenerateWithRoot(")
+        capture = gen.index(r'"set duetos_env=\"(${root})"')
+        self.assertLess(capture, gen.index('"load_env -f '))
+        self.assertNotRegex(gen, r'"(load|save)_env -f "\);\s*\n\s*pos = AppendStr\(buf, buf_cap, pos, kGrubEnvPath\)')
+
+    def test_missing_counter_boots_the_active_slot(self) -> None:
+        # Crash between the grub.cfg and grubenv writes of a persist: pending
+        # grub.cfg, counter-free grubenv. The static default must be the
+        # active slot so that window cannot loop on the pending one.
+        gen = body(BOOT_SLOT, "u64 GrubCfgGenerateWithRoot(")
+        self.assertIn("const Slot base = loader_counts ? state.active : first;", gen)
+        self.assertNotIn("if [ -n", gen)
+        current = body(INSTALLER, "bool BootSlotGrubCfgCurrent(")
+        self.assertIn("FileEquals(vol, bs::kGrubEnvPath, env, sizeof(env))", current)
 
     def test_grubenv_has_no_authority_beyond_the_budget(self) -> None:
         fold = body(BOOT_SLOT, "State BeginBootAttemptWithLoaderTries(")

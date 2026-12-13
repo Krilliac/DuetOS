@@ -19,6 +19,7 @@
 #include "log/klog.h"
 #include "core/boot_cmdline.h"
 #include "core/panic.h"
+#include "debug/probes.h"
 #include "diag/fault_react.h"
 #include "diag/fma/diagnose.h"
 #include "diag/fma/ereport.h"
@@ -51,10 +52,11 @@ constexpr u64 kTimerHz = 100;
 // grub.cfg so `set default` follows the record.
 //
 // Returns true when the step is done (persisted, nothing to persist, or
-// it cannot persist at all: no ESP layout, read-only ESP, unknown running
-// slot, or a write error that persisted across kBootSlotPersistAttempts
-// beats), false when it should be retried on the next beat (volume lock
-// contended, or a write error with retries left).
+// it cannot persist at all: no slot record anywhere, read-only ESP, unknown
+// running slot, or a write error that persisted across
+// kBootSlotPersistAttempts beats), false when it should be retried on the
+// next beat (volume lock contended, a write error with retries left, or a
+// slot record whose ESP the system-volume selection did not pick).
 constexpr u32 kBootSlotPersistAttempts = 3;
 
 // Set once this boot's attempt is charged (or cannot be charged at all);
@@ -92,6 +94,33 @@ constinit bool g_boot_attempt_charged = false;
     return rc;
 }
 
+// No ESP was selected for the boot-slot record. Returns true for a dev / ISO
+// boot (no volume carries a slot record: the state lives in RAM, nothing to
+// charge). Returns false -- not charged, not confirmable, retried on the next
+// beat and on the next boot -- when a slot record exists but the system-volume
+// selection did not pick its ESP (ambiguous, no match, a legacy ESP without the
+// record at migration, or a late device not yet re-selected); the record is
+// left untouched. The scan does FAT32 I/O, so it takes the same bounded lock as
+// the persist path: the heartbeat must never block on storage.
+bool BootSlotNoVolumeHandled()
+{
+    if (!::duetos::fs::fat32::Fat32BeginBestEffort(::duetos::fs::fat32::kFat32BestEffortTicks))
+        return false;
+    const bool layout_present = ::duetos::fs::installer::BootSlotLayoutPresent();
+    ::duetos::fs::fat32::Fat32EndBestEffort();
+    if (!layout_present)
+        return true;
+    static constinit bool s_unselected_logged = false;
+    if (!s_unselected_logged)
+    {
+        s_unselected_logged = true;
+        Log(LogLevel::Warn, "kheartbeat",
+            "boot-slot: slot record present but no ESP selected; attempt not charged, record untouched");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSlotEspUnselected, 1);
+    }
+    return false;
+}
+
 bool BootSlotStep(bool confirm_healthy)
 {
     namespace bs = ::duetos::fs::boot_slot;
@@ -120,6 +149,8 @@ bool BootSlotStep(bool confirm_healthy)
         LogWithValue(LogLevel::Warn, "kheartbeat", "boot-slot step: volume busy, retry next beat", confirm_healthy);
         return false;
     }
+    if (vol == nullptr && !BootSlotNoVolumeHandled())
+        return false;
     static constinit bool s_retry_pending = false;
     static constinit bs::State s_retry_state = {};
     static constinit u32 s_persist_failures = 0;

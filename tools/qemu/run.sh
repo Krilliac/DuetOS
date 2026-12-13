@@ -280,7 +280,14 @@ if [[ -z "${DUETOS_NO_SXS_FIXTURE:-}" \
 fi
 
 python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"
-python3 "${SCRIPT_DIR}/make-gpt-image.py" "${SATA_IMAGE}"
+# DUETOS_STAGE_SATA=0 keeps the caller's staged files off the SATA image, for
+# a fixture that must sit on exactly one disk (a boot-slot record on two
+# disks is ambiguous to the system-volume selection, fs/system_volume.cpp).
+if [[ "${DUETOS_STAGE_SATA:-1}" == "0" ]]; then
+    DUETOS_STAGE_FILES="" DUETOS_STAGE_DIRS="" python3 "${SCRIPT_DIR}/make-gpt-image.py" "${SATA_IMAGE}"
+else
+    python3 "${SCRIPT_DIR}/make-gpt-image.py" "${SATA_IMAGE}"
+fi
 
 # Raw scratch disk for virtio-blk (IRQ-driven completion +
 # multi-in-flight self-test). Deliberately NOT GPT-formatted: the

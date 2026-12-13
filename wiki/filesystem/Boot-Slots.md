@@ -163,21 +163,29 @@ mounted, so GRUB counts attempts too, in `/boot/grub/grubenv` (the
 1024-byte GRUB environment block, `duetos_tries=N`). While an install is
 pending with tries left, the generated `grub.cfg`:
 
-- runs `load_env -f /boot/grub/grubenv duetos_tries` at the top level
-  and boots the active slot unless the value is 1..budget (budget =
-  `min(tries_remaining, kGrubEnvTriesMax)`, 3); an empty value (no or
-  unreadable grubenv, e.g. an install from before the counter) keeps the
-  record's pick and leaves the kernel's charge as the only counter;
-- in the pending entry only, after setting the ESP root and before
-  `multiboot2`, decrements the value with one `if` per step (GRUB script
-  has no arithmetic; ascending order so exactly one fires) and
-  `save_env`s it.
+- sets the static `default` to the **active** slot, captures the device
+  grub.cfg was read from (`set duetos_env="(${root})/boot/grub/grubenv"`)
+  and runs `load_env -f "${duetos_env}" duetos_tries`; only a value of
+  1..budget (budget = `min(tries_remaining, kGrubEnvTriesMax)`, 3)
+  switches `default` to the pending slot. Anything else, including no or
+  an unreadable grubenv, boots the active slot (fail safe: that boot's
+  charge re-persists the counter, and the pending slot boots next);
+- in the pending entry only, before `multiboot2`, decrements the value
+  with one `if` per step (GRUB script has no arithmetic; ascending order
+  so exactly one fires) and `save_env -f "${duetos_env}"`s it. Both
+  commands name the same file: the entry's `set root` / `search` cannot
+  move the save onto another device.
 
 **One source of truth.** The record stays authoritative. grubenv is a
 mirror: `installer::PersistSlotStateWithRoot` rewrites it, after
 `grub.cfg` and under the same `SystemFileWriteScope`, on every
 slot-state persist: set to the budget on install, cleared on confirm or
-rollback, and re-synced after each charge. GRUB may only lower it
+rollback, and re-synced after each charge. Every crash window of that
+record → grub.cfg → grubenv sequence boots safely: a pending grub.cfg
+with the old, counter-free grubenv boots the active slot (above), and
+after a confirm or rollback the boot reconcile
+(`BootSlotGrubCfgCurrent`) also rewrites a stale grubenv whenever the
+record has no live counter. The host test drives each window. GRUB may only lower it
 between persists, and the charge folds that lower count back in with
 min(), so a boot both counters saw is charged once and a pre-storage
 death GRUB counted shows up in the record at the next boot that reaches
@@ -192,10 +200,22 @@ non-checksumming filesystem and firmware (BIOS/EFI) disk access, and
 rewrites the existing file in place without resizing it (GRUB manual,
 "Environment block"; `grub-core/commands/loadenv.c`). The DuetOS ESP is
 plain-GPT FAT; GRUB accepts several disjoint extents, so the file does
-not need to be contiguous. The installed ESP currently carries the
-experimental DuetOS `BOOTX64.EFI`, not GRUB, so the counter takes effect
-where GRUB boots the ESP. Runtime proof with the real GRUB:
-`tools/test/bootslot-grubenv-smoke.sh`.
+not need to be contiguous. The installer stages GRUB as the ESP's
+`/EFI/BOOT/BOOTX64.EFI` (see "Installer Integration"), so this runs on
+every UEFI-installed disk. Runtime proof with the real GRUB:
+`tools/test/bootslot-grubenv-smoke.sh` (the counter) and
+`tools/test/installer-uefi-boot-smoke.sh` (install, reboot from the disk).
+
+**No ESP selected.** The kernel charges only the ESP the system-volume
+selection picked (`installer::FindBootSlotVolume` →
+`fat32::Fat32EspVolume`). With none picked, the heartbeat asks
+`installer::BootSlotLayoutPresent` whether any FAT32 volume still carries
+`/boot/duetos-slot.cfg`. No: a dev / ISO boot, state in RAM, done. Yes
+(selection ambiguous, no match, a legacy ESP without the record at
+migration, a late device not yet re-selected): one WARN plus the
+`fs.boot_slot_esp_unselected` probe, the record is left untouched and the
+attempt is neither charged nor confirmed; the heartbeat retries each beat
+and the next boot starts over.
 
 **Running slot.** The running slot is the cmdline `slot=`, accepted only
 when it names the record's `active` or `pending` slot. Otherwise it is
@@ -266,8 +286,8 @@ the cfg is regenerated on every persist:
 
 ```
 set timeout=3
-set default=1            # entry of pending (install in flight) else active
-set fallback="0 2"       # the other slot, then the legacy entry
+`set default=0            # active slot (pending only via the grubenv counter)
+set fallback="1 2"       # the other slot, then the legacy entry
 menuentry "DuetOS (slot a)" {        # entry 0
     ... multiboot2 /boot/duetos-kernel-a.elf slot=a
 }
@@ -279,8 +299,9 @@ menuentry "DuetOS (legacy single-kernel, system partition)" {  # entry 2
 }
 ```
 
-`set default` points at `pending` while an install with
-`tries_remaining > 0` is in flight, otherwise `active`. The
+`set default` is the active slot; while an install with
+`tries_remaining > 0` is in flight, the counter script below switches it
+(and `fallback`) to the pending slot for each try GRUB has left. The
 `slot=a` / `slot=b` cmdline arg tells the boot-path accounting
 which slot the kernel actually booted from, so only that slot is
 charged an attempt or promoted. While an install is pending with tries
@@ -299,6 +320,22 @@ byte-for-byte read-back, then `BeginInstall` + `PersistSlotState`
 with the legacy system-partition kernel as the GRUB fallback
 chain's last resort. A failed stage/validate is non-fatal: the
 state stays `Default()` so GRUB never defaults to an empty slot.
+
+**The ESP boot file is GRUB.** `/EFI/BOOT/BOOTX64.EFI` (the firmware's
+removable-media path) is a GRUB x86_64-efi image the kernel build makes
+with `grub-mkimage -O x86_64-efi -p /boot/grub` (`kernel/CMakeLists.txt`,
+`DUETOS_GRUB_EFI`) and embeds as `kBinBootX64EfiBytes`; the installer
+writes it next to the generated `/boot/grub/grub.cfg` and `grubenv`. The
+modules the generated cfg needs are built in (part_gpt, fat, normal,
+configfile, loadenv, test, echo, search*, multiboot2, boot, all_video,
+gfxterm), so GRUB needs no module directory on the ESP. Until 2026-12-12
+the build embedded `boot/uefi/BOOTX64.EFI`, the experimental direct
+loader, which validates the kernel ELF header and halts: a UEFI-installed
+disk never reached GRUB or the kernel. `tools/test/bootslot-grubenv-smoke.sh`
+boots that same image under OVMF from an NVMe ESP with the generated
+grub.cfg. `tools/test/installer-uefi-boot-smoke.sh` drives the whole flow
+(install from a GRUB ISO onto a blank NVMe disk, remove the ISO, boot the
+disk); see Known Limits for what still stops it.
 
 ## Boot Self-Test
 
@@ -323,11 +360,25 @@ case to the self-test.
 
 ## Known Limits / GAPs
 
-- **The GRUB counter needs GRUB on the ESP.** The installer stages the
-  experimental DuetOS `BOOTX64.EFI`, so on an installed disk nothing
-  reads `grub.cfg` / `grubenv` yet; where GRUB boots the ESP, attempts
-  that die before storage mounts are counted by grubenv. Without a
-  usable grubenv only the kernel's post-mount charge counts.
+- **UEFI only; GRUB tooling needed at build time.** The installer stages
+  a GRUB x86_64-efi image; no BIOS core image is installed, so an
+  installed disk boots only under UEFI. A build host without
+  `grub-mkimage` + `/usr/lib/grub/x86_64-efi` embeds no loader: the
+  install then WARNs that the disk will not boot under UEFI.
+- **A shell install does not complete yet (2026-12-12).** In
+  `installer-uefi-boot-smoke.sh` the installer stages the GRUB image
+  (byte-identical to the build's), but: the Production policy's block
+  write guard refuses the protective-MBR write (the operator must run
+  `policy set lab` first); the runtime checker then flags the installer's
+  own GPT write as a bootkit and re-escalates to Production / Deny
+  mid-install, so the system-partition kernel write fails; and
+  `Fat32Format` sizes the FAT without the FAT32 halving step of the
+  Microsoft derivation, so the FAT covers about half the clusters and
+  mtools rejects the volume.
+- **Slot kernels must fit the 64 MiB ESP.** A debug kernel (~80 MB, ~58
+  MB stripped) does not fit twice, so a debug install boots the legacy
+  system-partition entry (the GRUB fallback chain's last resort);
+  release kernels fit.
 - **Root hints default to `(hd0,gpt1)` / `(hd0,gpt2)`.** `PersistSlotState`
   emits them with a `search --no-floppy --file` sentinel fallback
   (`GrubCfgGenerateWithRoot`); `--fs-uuid` search is used only when a
