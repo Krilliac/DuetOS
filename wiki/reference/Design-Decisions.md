@@ -16409,3 +16409,7 @@ Rejected alternatives:
 - **Streambuf vtable slots the DLL calls through typed pointers hold functions of exactly that type.** Generic `(void)` stubs in those slots are undefined behaviour (UBSan `-fsanitize=function`) and answered `'\0'` / a null `fpos*` where the base class answers eof / `pos_type(-1)`.
 
 (The "Not chosen: patching vcruntime140 from this lane" bullet is dropped, per the review nit.)
+
+### KernelTlbReclaimBarrier flushes its own CPU (2026-12-13)
+
+The kernel TLB reclamation barrier invalidates the range locally on the CPU it pins to, as well as sending a confirmed IPI to every ready peer. Ruled out: requiring every caller to hold a CriticalGuard across its UnmapPage loop and the barrier. The reaper's FreeKernelStack is preemptible and moved between CPUs between those two steps; the barrier skipped `self` as 'already flushed by UnmapPage' and left stale translations to freed, 0xDE-poisoned stack frames, which caused the intermittent `sched/reaper: stack canary corrupted` 0xdededededededede panic. A primitive that is correct only when every caller pins it is fragile, and the local flush costs len/4K invlpg on a non-hot path. Regression: the `tlb-migrate` probe in `[sched-reaper-race-selftest]`.

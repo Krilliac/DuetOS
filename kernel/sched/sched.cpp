@@ -76,6 +76,7 @@
 #include "security/guard.h"
 #include "mm/kheap.h"
 #include "mm/kstack.h"
+#include "mm/page.h"
 #include "mm/paging.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
@@ -12927,6 +12928,228 @@ void ReaperRaceChurnWorker(void* arg)
     }
 }
 
+// ---------------------------------------------------------------------------
+// TLB-reclaim migration probe.
+//
+// Regression for the reaper `stack canary corrupted` 0xdededededededede panic.
+// `FreeKernelStack` runs in the preemptible reaper: it clears the slot PTEs
+// with UnmapPage (which invalidates only the CPU it runs on) and then calls
+// KernelTlbReclaimBarrier (which pinned itself and used to skip `self`).
+// When the reaper migrated between the two, the barrier CPU kept a stale
+// translation (e.g. of a slot's canary page, cached by an earlier canary
+// read or SchedCheckTaskStacks) to frames that were then freed and
+// 0xDE-poisoned. Reaping the slot's next owner read the canary through it.
+//
+// The probe replays that interleaving deterministically with affinity pins:
+// cache va->old on CPU A, unmap on CPU B, run the barrier on CPU A, map
+// va->new on CPU B, then read va on CPU A. A correct barrier flushed A, so
+// the read walks the page tables and sees `new`; the old barrier left A
+// reading `old` through the stale entry. A kernel->kernel switch never
+// rewrites CR3, so the stale entry survives the migrations unless a user
+// task happens to run on A in between (then the old code can pass; the
+// fixed code always passes).
+// ---------------------------------------------------------------------------
+constexpr u64 kTlbMigrateMarkOld = 0x0DDF0DDF0DDF0DDFULL;
+constexpr u64 kTlbMigrateMarkNew = 0x4E3E4E3E4E3E4E3EULL;
+
+enum class TlbMigrateOutcome : u8
+{
+    Pending = 0,
+    Pass,
+    StaleTranslation,
+    SetupFailed,
+};
+
+struct TlbMigrateProbeState
+{
+    u32 cpu_a;
+    u32 cpu_b;
+    u64 observed;
+    u8 outcome; // TlbMigrateOutcome; published with release, read with acquire
+    u8 _pad[7];
+};
+
+constinit TlbMigrateProbeState g_tlb_migrate_probe{};
+
+// Hard-pin the current Task to `cpu_id` and yield until it runs there.
+// Once the mask is a single CPU, every placement path keeps it there.
+bool TlbMigratePinCurrentTo(u32 cpu_id)
+{
+    if (!SchedSetAffinity(CurrentTask(), cpu_id))
+    {
+        return false;
+    }
+    const u64 deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
+    for (;;)
+    {
+        cpu::PerCpu* here = cpu::CurrentCpu();
+        if (here != nullptr && here->cpu_id == cpu_id)
+        {
+            return true;
+        }
+        if (static_cast<i64>(SchedNowTicks() - deadline) >= 0)
+        {
+            return false;
+        }
+        SchedYield();
+    }
+}
+
+u64 TlbMigrateReadVa(uptr va)
+{
+    return *reinterpret_cast<const volatile u64*>(va);
+}
+
+// Runs steps 1-5 on the two pinned CPUs. `va_out` receives the probe VA once
+// reserved (0 before that) so the caller always tears it down.
+TlbMigrateOutcome TlbMigrateRunSteps(mm::PhysAddr old_frame, mm::PhysAddr new_frame, uptr* va_out)
+{
+    TlbMigrateProbeState* s = &g_tlb_migrate_probe;
+    if (!TlbMigratePinCurrentTo(s->cpu_a))
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    // MapMmio only reserves the VA here: swap its UC mapping for a WB
+    // kernel-data mapping before any access, so the frame never has a live
+    // UC alias next to its WB direct-map alias.
+    void* reserved = mm::MapMmio(old_frame, mm::kPageSize);
+    if (reserved == nullptr)
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    const uptr va = reinterpret_cast<uptr>(reserved);
+    *va_out = va;
+    {
+        cpu::CriticalGuard pin;
+        mm::UnmapPage(va);
+        mm::KernelTlbReclaimBarrier(va, mm::kPageSize);
+        mm::MapPage(va, old_frame, mm::kKernelData);
+    }
+
+    // 1. CPU A caches va -> old.
+    if (TlbMigrateReadVa(va) != kTlbMigrateMarkOld)
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    // 2. CPU B clears the PTE; UnmapPage invalidates only CPU B.
+    if (!TlbMigratePinCurrentTo(s->cpu_b))
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    mm::UnmapPage(va);
+    // 3. The barrier runs on CPU A (the reaper's migration shape).
+    if (!TlbMigratePinCurrentTo(s->cpu_a))
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    mm::KernelTlbReclaimBarrier(va, mm::kPageSize);
+    // 4. CPU B maps va -> new; MapPage invalidates only CPU B.
+    if (!TlbMigratePinCurrentTo(s->cpu_b))
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    mm::MapPage(va, new_frame, mm::kKernelData);
+    // 5. CPU A must now walk the page tables and see `new`.
+    if (!TlbMigratePinCurrentTo(s->cpu_a))
+    {
+        return TlbMigrateOutcome::SetupFailed;
+    }
+    s->observed = TlbMigrateReadVa(va);
+    return (s->observed == kTlbMigrateMarkNew) ? TlbMigrateOutcome::Pass : TlbMigrateOutcome::StaleTranslation;
+}
+
+void TlbMigrateProbeWorker(void*)
+{
+    TlbMigrateOutcome outcome = TlbMigrateOutcome::SetupFailed;
+    auto old_r = mm::AllocateFrame();
+    auto new_r = mm::AllocateFrame();
+    if (old_r && new_r)
+    {
+        const mm::PhysAddr old_frame = old_r.value();
+        const mm::PhysAddr new_frame = new_r.value();
+        auto* old_word = static_cast<u64*>(mm::PhysToVirt(old_frame));
+        auto* new_word = static_cast<u64*>(mm::PhysToVirt(new_frame));
+        *old_word = kTlbMigrateMarkOld;
+        *new_word = kTlbMigrateMarkNew;
+
+        uptr va = 0;
+        outcome = TlbMigrateRunSteps(old_frame, new_frame, &va);
+        if (va != 0)
+        {
+            // Pinned unmap + barrier: every CPU drops va before either frame
+            // returns to the allocator, even on a kernel with the old barrier.
+            cpu::CriticalGuard pin;
+            mm::UnmapPage(va);
+            mm::KernelTlbReclaimBarrier(va, mm::kPageSize);
+        }
+        // GAP: the MMIO arena is a bump allocator, so the probe's 4 KiB VA
+        // reservation is not returned — once per boot, by design of the arena.
+    }
+    if (old_r)
+    {
+        mm::FreeFrame(old_r.value());
+    }
+    if (new_r)
+    {
+        mm::FreeFrame(new_r.value());
+    }
+    __atomic_store_n(&g_tlb_migrate_probe.outcome, static_cast<u8>(outcome), __ATOMIC_RELEASE);
+}
+
+// Spawn the probe on two online CPUs and wait for its verdict. Returns true
+// on Pass, and on a single-CPU boot (nothing to migrate between; `*skipped`).
+bool RunTlbMigrateProbe(bool* skipped)
+{
+    *skipped = false;
+    const u32 online = OnlineCpuMask();
+    u32 picked = 0;
+    u32 cpus[2] = {0, 0};
+    for (u32 id = 0; id < 32u && picked < 2u; ++id)
+    {
+        if ((online & (1u << id)) != 0u)
+        {
+            cpus[picked++] = id;
+        }
+    }
+    if (picked < 2u)
+    {
+        *skipped = true;
+        return true;
+    }
+    g_tlb_migrate_probe.cpu_a = cpus[0];
+    g_tlb_migrate_probe.cpu_b = cpus[1];
+    g_tlb_migrate_probe.observed = 0;
+    __atomic_store_n(&g_tlb_migrate_probe.outcome, static_cast<u8>(TlbMigrateOutcome::Pending), __ATOMIC_RELEASE);
+
+    if (!SchedCreate(&TlbMigrateProbeWorker, nullptr, "tlb-migrate-probe").created)
+    {
+        return false;
+    }
+    const u64 deadline = SchedNowTicks() + kReaperRaceTimeoutTicks;
+    TlbMigrateOutcome outcome = TlbMigrateOutcome::Pending;
+    for (;;)
+    {
+        const u8 published = __atomic_load_n(&g_tlb_migrate_probe.outcome, __ATOMIC_ACQUIRE);
+        outcome = static_cast<TlbMigrateOutcome>(published);
+        if (outcome != TlbMigrateOutcome::Pending)
+        {
+            break;
+        }
+        if (static_cast<i64>(SchedNowTicks() - deadline) >= 0)
+        {
+            KLOG_WARN("sched/selftest", "tlb-migrate probe timed out");
+            return false;
+        }
+        SchedSleepTicks(1u);
+    }
+    if (outcome != TlbMigrateOutcome::Pass)
+    {
+        KLOG_WARN_V("sched/selftest", "tlb-migrate probe failed; outcome", static_cast<u64>(outcome));
+        KLOG_DEBUG_V("sched/selftest", "tlb-migrate observed value at probe va", g_tlb_migrate_probe.observed);
+    }
+    return outcome == TlbMigrateOutcome::Pass;
+}
+
 } // namespace
 
 void SchedReaperRaceSelfTest()
@@ -12995,6 +13218,11 @@ void SchedReaperRaceSelfTest()
     {
         env_ok = false;
     }
+
+    // 2b. The reaper's FreeKernelStack migrates freely between its unmap loop
+    //     and KernelTlbReclaimBarrier; prove the barrier flushes its own CPU.
+    bool tlb_migrate_skipped = false;
+    const bool tlb_migrate_ok = !env_ok || RunTlbMigrateProbe(&tlb_migrate_skipped);
 
     // 3. Live SMP churn: spawn/wake/sleep/yield/exit waves through
     //    `SchedExitTerminal` -> `SchedFinishTaskSwitch` -> `ReaperMain`.
@@ -13134,12 +13362,13 @@ void SchedReaperRaceSelfTest()
         }
     }
 
-    const bool all_ok = policy_ok && env_ok && churn_ok && reap_ok && slots_clean_ok;
+    const bool all_ok = policy_ok && env_ok && tlb_migrate_ok && churn_ok && reap_ok && slots_clean_ok;
     if (all_ok)
     {
         arch::SerialLineGuard line;
         arch::SerialWrite("[sched-reaper-race-selftest] PASS "
-                          "(policy + 32-task-churn + atomic-dying-slot + reaper-drain)\n");
+                          "(policy + 32-task-churn + atomic-dying-slot + reaper-drain");
+        arch::SerialWrite(tlb_migrate_skipped ? " + tlb-migrate skipped: 1 cpu)\n" : " + tlb-migrate)\n");
     }
     else
     {
@@ -13148,12 +13377,13 @@ void SchedReaperRaceSelfTest()
             arch::SerialWrite("[sched-reaper-race-selftest] FAIL");
             arch::SerialWrite(policy_ok ? "" : " [policy]");
             arch::SerialWrite(env_ok ? "" : " [env]");
+            arch::SerialWrite(tlb_migrate_ok ? "" : " [tlb-migrate]");
             arch::SerialWrite(churn_ok ? "" : " [churn]");
             arch::SerialWrite(reap_ok ? "" : " [reap]");
             arch::SerialWrite(slots_clean_ok ? "" : " [dying-slot]");
             arch::SerialWrite("\n");
         }
-        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x2201u);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, tlb_migrate_ok ? 0x2201u : 0x2202u);
     }
 }
 

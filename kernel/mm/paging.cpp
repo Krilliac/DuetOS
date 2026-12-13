@@ -982,6 +982,19 @@ void KernelTlbReclaimBarrier(uptr virt, u64 len)
         PanicPaging("KernelTlbReclaimBarrier: CPU limit exceeds target array", limit);
     }
 
+    // Invalidate the range on THIS CPU too, under the same pin as the peer
+    // snapshot. The caller's UnmapPage invalidated whichever CPU it happened
+    // to run on, and a preemptible caller (ReaperMain -> FreeKernelStack)
+    // can migrate between its unmap loop and this barrier. Skipping `self`
+    // on the assumption that the unmap already flushed it left the barrier
+    // CPU holding stale translations to frames about to be freed and
+    // 0xDE-poisoned: the reaper later read a reused slot's canary through
+    // one and panicked with 0xdededededededede. With the local flush here,
+    // every CPU (self + every ready peer) is flushed after the PTE clear,
+    // whatever CPU the unmap ran on.
+    KernelTlbRange range{.start = virt, .end = virt + len};
+    InvalidateKernelTlbRange(&range);
+
     u32 target_ids[acpi::kMaxCpus] = {};
     u32 target_count = 0;
     for (u32 id = 0; id < limit; ++id)
@@ -1010,7 +1023,6 @@ void KernelTlbReclaimBarrier(uptr virt, u64 len)
         PanicPaging("KernelTlbReclaimBarrier: ready peer with interrupts disabled", self_id);
     }
 
-    KernelTlbRange range{.start = virt, .end = virt + len};
     for (u32 target_index = 0; target_index < target_count; ++target_index)
     {
         const u32 id = target_ids[target_index];

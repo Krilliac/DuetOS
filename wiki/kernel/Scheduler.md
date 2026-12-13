@@ -415,6 +415,20 @@ must transition `Ready` and re-enqueue.
   and by masking local IRQs across xAPIC MMIO `ICR_HIGH`/`ICR_LOW`
   writes in `LapicSendIcr` (`kernel/arch/x86_64/lapic.cpp`) plus
   `SpinForCompletion` re-nudge (`kernel/cpu/ipi_call.cpp`).
+  The reaper is preemptible and migrates freely, so `FreeKernelStack`
+  can run its `UnmapPage` loop (which flushes only the CPU it runs on)
+  on one CPU and `mm::KernelTlbReclaimBarrier` on another. The barrier
+  used to skip its own CPU on the assumption that the unmap had already
+  flushed it, which left that CPU with stale translations to freed,
+  `0xDE`-poisoned stack frames. A reused slot's canary was later read
+  through one of them, which showed up as the intermittent
+  `sched/reaper: stack canary corrupted` panic with value
+  `0xdededededededede`. The barrier now also flushes the range on its
+  own CPU while pinned (`kernel/mm/paging.cpp`). The reaper-race
+  self-test includes a `tlb-migrate` probe that replays the migration
+  with affinity pins (cache on CPU A, unmap on B, barrier on A, remap on
+  B, read on A) and fails with `[tlb-migrate]` if the old barrier comes
+  back.
 - **MLFQ bands with behavioral aging and Bounded Priority Inheritance.** Four
   bands derived from `win32_priority_class` (`kernel/sched/mlfq_policy.h`) plus
   Wave 6 CPU-burn decay / interactive wake boost / starvation aging sweeps, and
