@@ -738,7 +738,8 @@ void TestLinuxOpenExclUsesRamVolCreateExclusive()
 
     // Non-exclusive O_CREAT still uses RamVolCreate.
     ResetFakes();
-    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/nonexcl", 0x40u | 0x1u, true, 0644), 7);
+    EXPECT_EQ(duetos::subsystems::linux::internal::OpenCanonicalPath(&proc, "/tmp/nonexcl", 0x40u | 0x1u, true, 0644),
+              7);
     EXPECT_EQ(g_excl_calls, 0);
     EXPECT_EQ(g_non_excl_create_calls, 1);
 }

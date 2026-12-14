@@ -954,8 +954,9 @@ bool ReadOnlyTierFd(core::Process* p, const core::Process::LinuxFd& snap)
                                snap.vfs_backing == core::Process::kLinuxFdBackingNtfs);
 }
 
-// Store `mode` on the RamVol node `rv_abs` (the only backend that keeps
-// permission bits). EPERM for a sealed node, ENOENT if it went away.
+// Store `mode` on the RamVol node `rv_abs` (RamVol and DuetFS keep permission
+// bits; DuetFS goes through DuetFsChmodPath). EPERM for a sealed node, ENOENT
+// if it went away.
 i64 RamVolChmodErrno(const char* rv_abs, u64 mode)
 {
     if (::duetos::security::CanaryCheck(rv_abs, "chmod"))
@@ -1158,8 +1159,9 @@ i64 MknodCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 mode)
 }
 
 // chown by path: the target must exist (stat); FAT32 / exFAT accept any
-// owner and keep none (ResolveModelessFatForMutation), everything else
-// follows ChownRequestError.
+// owner and keep none (ResolveModelessFatForMutation), the read-only ext4 /
+// NTFS tiers answer EROFS (StatIsReadOnlyTier), everything else follows
+// ChownRequestError.
 i64 ChownCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, u64 uid, u64 gid, bool follow_final)
 {
     if (!RequireFsWrite(p))
@@ -1201,10 +1203,12 @@ i64 TouchCanonicalAt(core::Process* p, i64 dirfd, u64 user_path, bool follow_fin
 } // namespace
 
 // chmod / fchmod / chown / fchown / lchown: a request takes effect (RamVol
-// stores permission bits), is a silent no-op (FAT32 / exFAT, vfat `quiet`;
-// see ResolveModelessFatForMutation), or fails rather than report success
-// for a change stat would contradict. Mutating metadata needs kCapFsWrite
-// and an existing target, like every other FS-mutation handler here.
+// and DuetFS store permission bits; DuetFS answers EROFS on a read-only
+// mount or device), is a silent no-op (FAT32 / exFAT, vfat `quiet`; see
+// ResolveModelessFatForMutation), answers EROFS (the read-only ext4 / NTFS
+// tiers, StatIsReadOnlyTier), or fails rather than report success for a
+// change stat would contradict. Mutating metadata needs kCapFsWrite and an
+// existing target, like every other FS-mutation handler here.
 i64 DoChmod(u64 user_path, u64 mode)
 {
     return ChmodCanonicalAt(core::CurrentProcess(), kAtFdCwd, user_path, mode, true);
