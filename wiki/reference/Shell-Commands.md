@@ -229,7 +229,7 @@ All write-side FAT operations are admin-gated.
 | `loadavg` | Task counts (total / ready) + CPUs | Instantaneous |
 | `nproc` | Online CPU count | |
 | `yield` | Force a scheduler yield | |
-| `kill <pid>`, `terminate <pid>` | Terminate a task by ID (admin) | |
+| `kill <tid>`, `terminate <tid>` | Terminate a task by ID (admin) | |
 | `resmon` | One-shot CPU + memory + box utilisation snapshot | |
 | `suspend <tid>` | Bump a task's NT-style suspend count (admin) | Lazy park at next schedule |
 | `resume <tid>` | Drop a task's suspend count; re-ready at zero (admin) | |

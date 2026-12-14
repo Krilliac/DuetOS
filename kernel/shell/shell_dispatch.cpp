@@ -239,7 +239,7 @@ void CmdHelp()
     ConsoleWriteln("  FREE         MEMORY USAGE (PHYS + HEAP)");
     ConsoleWriteln("  PS           LIST EVERY SCHEDULER TASK");
     ConsoleWriteln("  SPAWN KIND   LAUNCH A RING-3 TASK (hello/sandbox/jail/...)");
-    ConsoleWriteln("  KILL PID     TERMINATE A TASK BY ID (USE `ps` TO FIND PIDS)");
+    ConsoleWriteln("  KILL TID     TERMINATE A TASK BY ID (USE `ps` TO FIND TIDS)");
     ConsoleWriteln("  EXEC PATH    DRY-RUN ELF64 LOAD PLAN (PRE-SYS_SPAWN)");
     ConsoleWriteln("  READELF PATH PARSE AN ELF64 HEADER + PROGRAM HEADERS");
     ConsoleWriteln("  HEXDUMP PATH 16-BYTE ROWS OF HEX + ASCII");

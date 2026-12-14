@@ -63,11 +63,8 @@
 #define IDLE_CLOSE_TRIES 90 /* x IDLE_CLOSE_MS = 45 s, past netd's 30 s idle timeout */
 #define IDLE_CLOSE_MS 500
 
-/* SYS_SOCKET_OP readiness probe: kernel/syscall/syscall.h kSockOpPollEvents,
- * FD_* bits from kernel/net/socket.cpp SocketPollEvents. */
-#ifndef DUET_SOCKOP_POLL_EVENTS
-#define DUET_SOCKOP_POLL_EVENTS 14
-#endif
+/* FD_* bits from kernel/net/socket.cpp SocketPollEvents (queried via
+ * DUET_SOCKOP_POLL_EVENTS from duet/syscall.h). */
 #define PROBE_FD_READ 0x01u
 #define PROBE_FD_CLOSE 0x20u
 #define PROBE_SHUT_WR 1 /* SYS_SOCKET_OP SHUTDOWN `how`: kernel SocketShutdown */

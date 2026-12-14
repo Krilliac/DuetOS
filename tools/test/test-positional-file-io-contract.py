@@ -65,8 +65,20 @@ class PositionalFileIoContract(unittest.TestCase):
         self.assertIn("operation.KeepCursor();", function_body(FILE_ROUTE, "static u64 ReadForProcessImpl("))
         write = function_body(FILE_ROUTE, "static u64 WriteForProcessImpl(")
         self.assertIn("operation.KeepCursor();", write)
-        # No zero-filled holes: a start past EOF is refused, never clamped.
+        # No zero-filled holes: a start past EOF is refused, never clamped,
+        # and DuetFS / NTFS positional writes route through the atomic no-hole
+        # backend primitives (closing the check-then-write truncate race).
         self.assertIn("*position > HandleSize(h)", write)
+        self.assertRegex(
+            write,
+            r"\(position != nullptr\)\s*\?\s*duetfs_write_at_no_hole\(",
+            "positional DuetFS writes must route to duetfs_write_at_no_hole",
+        )
+        self.assertRegex(
+            write,
+            r"\(position != nullptr\)\s*\?\s*ntfs::NtfsWriteFileNoHole\(",
+            "positional NTFS writes must route to ntfs::NtfsWriteFileNoHole",
+        )
 
     def test_i386_overlapped_is_positional_and_lock_free(self) -> None:
         begin = function_body(K32_32_FS, "int Duet32OverlappedBegin(")

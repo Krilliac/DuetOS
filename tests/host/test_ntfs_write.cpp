@@ -786,11 +786,13 @@ void TestWriteFileNoHoleRefusesPastLiveEof()
     nw = 99;
     auto past = NtfsWriteFileNoHole(*v, fref, 10, "Z", 1, &nw);
     EXPECT_FALSE(static_cast<bool>(past));
-    EXPECT_EQ(past.error(), core::ErrorCode::InvalidArgument);
+    if (!static_cast<bool>(past))
+        EXPECT_EQ(past.error(), core::ErrorCode::InvalidArgument);
     EXPECT_EQ(nw, 0u);
     auto past_zero = NtfsWriteFileNoHole(*v, fref, 10, nullptr, 0, &nw);
     EXPECT_FALSE(static_cast<bool>(past_zero));
-    EXPECT_EQ(past_zero.error(), core::ErrorCode::InvalidArgument);
+    if (!static_cast<bool>(past_zero))
+        EXPECT_EQ(past_zero.error(), core::ErrorCode::InvalidArgument);
     ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c', 'd', 'e', 'f', 'G', 'H'});
 
     // Shrink to 3, then positional write at old offset 5 must fail without creating a hole.
@@ -798,7 +800,8 @@ void TestWriteFileNoHoleRefusesPastLiveEof()
     nw = 99;
     auto after_shrink = NtfsWriteFileNoHole(*v, fref, 5, "Q", 1, &nw);
     EXPECT_FALSE(static_cast<bool>(after_shrink));
-    EXPECT_EQ(after_shrink.error(), core::ErrorCode::InvalidArgument);
+    if (!static_cast<bool>(after_shrink))
+        EXPECT_EQ(after_shrink.error(), core::ErrorCode::InvalidArgument);
     EXPECT_EQ(nw, 0u);
     ReadAndAssertFileEquals(*v, fref, {'a', 'b', 'c'});
 
