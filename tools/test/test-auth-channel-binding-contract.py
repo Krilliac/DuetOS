@@ -607,7 +607,8 @@ class AuthChannelBindingContract(unittest.TestCase):
             # Rescan outcome (granted / refused) to expect.
             "apps/devicemgr.cpp": 3,
             "core/boot_tasks.cpp": 1,
-            "core/menu_dispatch.cpp": 1,
+            # MenuReboot, MenuShutdown (w3s-e3 E-S6), and case 63 DEBUGGER.
+            "core/menu_dispatch.cpp": 3,
             "drivers/video/desktop_icons.cpp": 1,
         }
         for rel, count in sites.items():
