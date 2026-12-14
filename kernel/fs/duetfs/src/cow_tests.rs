@@ -959,3 +959,163 @@ fn same_fs_handle_stays_clean_after_transient_commit_io_error() {
     assert_eq!(got_b, b_payload);
     assert_clean(&fs.fsck(false).expect("fsck after reusing same Fs handle"));
 }
+
+// Deep-pass A-B8: page-cache writeback of a DuetFS mapping goes through
+// write_in_place with the size it snapshotted; a truncate since then must
+// not be undone by re-extending the file.
+#[test]
+fn write_in_place_never_extends_past_live_size() {
+    let mut dev = VecBlockDev::new(128);
+    crate::mkfs::format(&mut dev).expect("mkfs");
+    let mut fs = Fs::open(&mut dev).expect("open");
+    let id = fs.create_file(ROOT_NODE_ID, b"mapped.bin").expect("create");
+    fs.write_at(id, 0, &pattern(2 * BLOCK_SIZE, 0x21))
+        .expect("initial write");
+    fs.truncate(id, 10).expect("truncate");
+    let page = [0x5Au8; BLOCK_SIZE];
+    // Directory node is rejected with NotAFile.
+    assert!(matches!(
+        fs.write_in_place(ROOT_NODE_ID, 0, &page),
+        Err(FsError::NotAFile)
+    ));
+    // Page 1 lies wholly past the live size: nothing is written.
+    assert_eq!(fs.write_in_place(id, BLOCK_SIZE as u32, &page).expect("past eof"), 0);
+    // Exact EOF: nothing is written.
+    assert_eq!(fs.write_in_place(id, 10, &page).expect("at eof"), 0);
+    // Page 0: only the 10 live bytes.
+    assert_eq!(fs.write_in_place(id, 0, &page).expect("in place"), 10);
+    assert_eq!(fs.read_node(id).expect("node").size_bytes, 10);
+    let mut got = [0u8; 10];
+    assert_eq!(fs.read_at(id, 0, &mut got).expect("read back") as usize, 10);
+    assert_eq!(got, [0x5Au8; 10]);
+    // Partial write starting mid-file clamps to the remaining live tail.
+    assert_eq!(fs.write_in_place(id, 6, &[0xA5u8; 16]).expect("mid clamp"), 4);
+    assert_eq!(fs.read_node(id).expect("node after mid").size_bytes, 10);
+    assert_eq!(fs.read_at(id, 0, &mut got).expect("read after mid") as usize, 10);
+    assert_eq!(&got[..6], &[0x5Au8; 6]);
+    assert_eq!(&got[6..10], &[0xA5u8; 4]);
+    assert_clean(&fs.fsck(false).expect("fsck"));
+
+    // Read-only volume rejects write_in_place with ReadOnly.
+    drop(fs);
+    dev.read_only = true;
+    let mut ro_fs = Fs::open(&mut dev).expect("open ro");
+    assert!(matches!(
+        ro_fs.write_in_place(id, 0, &[0x11u8; 4]),
+        Err(FsError::ReadOnly)
+    ));
+}
+
+#[test]
+fn ffi_write_in_place_clamps_and_enforces_ingress_bounds() {
+    let mut backing = VecBlockDev::new(128);
+    let desc = crate::ffi::DuetFsDevice {
+        cookie: (&mut backing as *mut VecBlockDev).cast(),
+        block_count: 128,
+        read_only: 0,
+        read: Some(vec_read),
+        write: Some(vec_write),
+    };
+    let path = b"/mapped_ffi.bin\0";
+    let init = pattern(2 * BLOCK_SIZE, 0x33);
+    let page = [0x6Cu8; BLOCK_SIZE];
+
+    unsafe {
+        assert_eq!(crate::ffi::duetfs_mkfs(&desc), 0);
+        let mut fid = 0u32;
+        assert_eq!(
+            crate::ffi::duetfs_create_path(&desc, path.as_ptr(), path.len(), NODE_KIND_FILE, &mut fid),
+            0
+        );
+        let mut wrote = 0usize;
+        assert_eq!(
+            crate::ffi::duetfs_write_at(&desc, fid, 0, init.as_ptr().cast(), init.len(), &mut wrote),
+            0
+        );
+        assert_eq!(wrote, init.len());
+        assert_eq!(crate::ffi::duetfs_truncate(&desc, fid, 10), 0);
+
+        // Past-EOF writeback succeeds with 0 written and does not extend.
+        wrote = 99;
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(
+                &desc,
+                fid,
+                BLOCK_SIZE as u32,
+                page.as_ptr().cast(),
+                page.len(),
+                &mut wrote
+            ),
+            0
+        );
+        assert_eq!(wrote, 0);
+
+        // High offset (u32::MAX) also returns STATUS_OK + 0 (no offset+len overflow error).
+        wrote = 99;
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(&desc, fid, u32::MAX, page.as_ptr().cast(), 16, &mut wrote),
+            0
+        );
+        assert_eq!(wrote, 0);
+
+        // Partial clamp at offset 0: writes exactly 10 bytes, size stays 10.
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(&desc, fid, 0, page.as_ptr().cast(), page.len(), &mut wrote),
+            0
+        );
+        assert_eq!(wrote, 10);
+
+        let mut size_bytes = 0u32;
+        assert_eq!(crate::ffi::duetfs_node_size(&desc, fid, &mut size_bytes), 0);
+        assert_eq!(size_bytes, 10);
+
+        let mut got = [0u8; 32];
+        let mut copied = 0usize;
+        assert_eq!(
+            crate::ffi::duetfs_read_file(&desc, fid, 0, got.as_mut_ptr().cast(), got.len(), &mut copied),
+            0
+        );
+        assert_eq!(copied, 10);
+        assert_eq!(&got[..10], &[0x6Cu8; 10]);
+
+        // Ingress bounds: null src with non-zero len, oversized src_max, overlapping out_written.
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(&desc, fid, 0, core::ptr::null(), 8, &mut wrote),
+            1
+        );
+        let too_big = (CRC_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE + 1;
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(&desc, fid, 0, page.as_ptr().cast(), too_big, &mut wrote),
+            1
+        );
+        let mut overlap = 0usize;
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(
+                &desc,
+                fid,
+                0,
+                (&overlap as *const usize).cast(),
+                core::mem::size_of::<usize>(),
+                &mut overlap
+            ),
+            1
+        );
+
+        // Read-only descriptor fails with kStatusReadOnly (11).
+        let ro_desc = crate::ffi::DuetFsDevice { read_only: 1, ..desc };
+        assert_eq!(
+            crate::ffi::duetfs_write_in_place(&ro_desc, fid, 0, page.as_ptr().cast(), 4, &mut wrote),
+            11
+        );
+
+        // Clean fsck after all operations.
+        let mut rep = crate::ffi::DuetFsFsckReport::default();
+        assert_eq!(crate::ffi::duetfs_fsck(&desc, 0, &mut rep), 0);
+        assert_eq!(rep.leaked_blocks, 0);
+        assert_eq!(rep.missing_blocks, 0);
+        assert_eq!(rep.orphan_nodes, 0);
+        assert_eq!(rep.bad_extents, 0);
+        assert_eq!(rep.block_crc_mismatch, 0);
+        assert_eq!(rep.link_count_mismatch, 0);
+    }
+}

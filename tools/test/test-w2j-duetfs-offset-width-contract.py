@@ -32,10 +32,11 @@ FILES = (
     "kernel/subsystems/linux/syscall_io.cpp",
     "kernel/subsystems/linux/syscall_file.cpp",
     "kernel/subsystems/linux/syscall_fs_mut.cpp",
+    "kernel/subsystems/linux/linux_file_mmap.cpp",
     "kernel/fs/file_route.cpp",
 )
 
-CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|write_at_no_hole|truncate)\s*\(")
+CALL_RE = re.compile(r"\bduetfs_(read_file|write_at|write_at_no_hole|write_in_place|truncate)\s*\(")
 CAST_RE = re.compile(r"static_cast<u32>\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)")
 GATES = ("LinuxRegularWriteClamp", "LinuxTruncateLengthError")
 

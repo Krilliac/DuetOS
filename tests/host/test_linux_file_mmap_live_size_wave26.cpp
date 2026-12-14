@@ -143,11 +143,11 @@ i64 Fat32WriteInPlace(const Volume*, const DirEntry* e, u64 offset, const void* 
 
 namespace duetos::fs::duetfs
 {
-extern "C" u32 duetfs_write_at(const Device*, u32, u32, const void*, usize, usize* out_written)
+extern "C" u32 duetfs_write_in_place(const Device*, u32, u32, const void*, usize, usize* out_written)
 {
     if (out_written != nullptr)
         *out_written = 0;
-    return 1; // not kStatusOk: DuetFS writes are not exercised here
+    return 1; // not kStatusOk: DuetFS writes are not exercised here (Rust test covers the clamp)
 }
 // Node generation of a DuetFS node id (fs/duetfs.h); every node is at its
 // first incarnation here.

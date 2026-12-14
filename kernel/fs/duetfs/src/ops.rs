@@ -949,6 +949,28 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         Ok(src_len)
     }
 
+    /// `write_at` that never extends the file: bytes at or past the node's
+    /// live size are dropped (a short write; 0 when `offset` is at or past
+    /// EOF). Page-cache writeback uses it so a truncate that completed after
+    /// the page was dirtied is never undone. The size check and the write
+    /// run inside one `Fs` (one FFI call under the metadata lock), so no
+    /// truncate can land between them.
+    pub fn write_in_place(&mut self, node_id: u32, offset: u32, src: &[u8]) -> FsResult<u32> {
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let node = self.read_node(node_id)?;
+        if node.kind != NODE_KIND_FILE {
+            return Err(FsError::NotAFile);
+        }
+        if offset >= node.size_bytes {
+            return Ok(0);
+        }
+        let room = (node.size_bytes - offset) as usize;
+        let len = src.len().min(room);
+        self.write_at(node_id, offset, &src[..len])
+    }
+
     pub fn create_file(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {
         self.create_child(parent_id, name, NODE_KIND_FILE, &[])
     }

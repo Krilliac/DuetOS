@@ -263,6 +263,15 @@ extern "C"
     u32 duetfs_write_at_no_hole(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max,
                                 usize* out_written);
 
+    /// duetfs_write_at that never extends the file: bytes at or past the
+    /// node's live size are not written (`*out_written` reports the short
+    /// count, 0 at/after EOF). The size check and the write happen under
+    /// one hold of the metadata lock, so a concurrent truncate is never
+    /// undone. Page-cache writeback entry (subsystems/linux/
+    /// linux_file_mmap.cpp).
+    u32 duetfs_write_in_place(const Device* dev, u32 node_id, u32 offset, const void* src, usize src_max,
+                              usize* out_written);
+
     /// Create a file (kind=kKindFile) or directory (kind=kKindDir)
     /// at `path`. The parent must already exist. On success writes
     /// the new node id to `*out_node_id`.
