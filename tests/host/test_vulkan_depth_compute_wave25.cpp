@@ -2022,6 +2022,111 @@ void TestSpirvComputeBarriersWorkgroupAndAtomics()
     CheckZeroLeaks(live_before);
 }
 
+// ShaderDispatchCompute group-count saturation. LocalSize 64x1x1; every
+// invocation atomically adds 1 to ssbo[0]. A dispatch whose group-count
+// product wraps u64 (2^31 * 2^31 * 2 * 64 == 0 mod 2^64) used to size the
+// invocation cap from the wrapped value; the saturating clamp keeps it at the
+// 65536-invocation cap, so exactly 65536 invocations must have run.
+SpirvBuilder BuildInvocationCounterCompute()
+{
+    SpirvBuilder b(64);
+    b.Op(kOpCapability, {1u});
+    b.Op(kOpMemoryModel, {0u, 1u});
+    b.Op(kOpEntryPoint, {5u, 4u, kMainWord0, kMainWord1});
+    b.Op(kOpExecutionMode, {4u, kExecModeLocalSize, 64u, 1u, 1u});
+    b.Op(kOpDecorate, {10u, kDecArrayStride, 4u});
+    b.Op(kOpDecorate, {11u, kDecBlock});
+    b.Op(kOpMemberDecorate, {11u, 0u, kDecOffset, 0u});
+    b.Op(kOpDecorate, {23u, kDecDescriptorSet, 0u});
+    b.Op(kOpDecorate, {23u, kDecBinding, 0u});
+    b.Op(kOpTypeVoid, {1u});
+    b.Op(kOpTypeFunction, {2u, 1u});
+    b.Op(kOpTypeInt, {6u, 32u, 0u});
+    b.Op(kOpConstant, {6u, 30u, 0u});
+    b.Op(kOpConstant, {6u, 31u, 1u});
+    b.Op(kOpConstant, {6u, 32u, 2u}); // Workgroup scope
+    b.Op(kOpTypeRuntimeArray, {10u, 6u});
+    b.Op(kOpTypeStruct, {11u, 10u});
+    b.Op(kOpTypePointer, {12u, kScStorageBuffer, 11u});
+    b.Op(kOpTypePointer, {13u, kScStorageBuffer, 6u});
+    b.Op(kOpVariable, {12u, 23u, kScStorageBuffer});
+    b.Op(kOpFunction, {1u, 4u, 0u, 2u});
+    b.Op(kOpLabel, {40u});
+    b.Op(kOpAccessChain, {13u, 50u, 23u, 30u, 30u});
+    b.Op(kOpAtomicIAdd, {6u, 54u, 50u, 32u, 30u, 31u});
+    b.Op(kOpReturn, {});
+    b.Op(kOpFunctionEnd, {});
+    return b;
+}
+
+void TestComputeDispatchGroupCountSaturates()
+{
+    const int64_t live_before = g_live_kmallocs.load(std::memory_order_relaxed);
+    constexpr u32 kInvocationCap = 65536u; // kMaxInvocationsPerDispatch
+    {
+        VkTestEnv env;
+        env.Init();
+
+        const auto cs_spv = BuildInvocationCounterCompute();
+        gfx::VkShaderModule cs_mod = 0;
+        gfx::VkPipelineLayout pl = 0;
+        gfx::VkPipeline cpipe = 0;
+        EXPECT_TRUE(gfx::VkCreateShaderModule(env.dev, cs_spv.Data(), cs_spv.ByteSize(), &cs_mod) ==
+                    gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkCreatePipelineLayout(env.dev, &pl) == gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkCreateComputePipeline(env.dev, pl, cs_mod, &cpipe) == gfx::VkResult::Success);
+
+        HostBuffer counter;
+        counter.Create(env.dev, 64u);
+
+        gfx::VkDescriptorSetLayout dsl = 0;
+        gfx::VkDescriptorPool dpool = 0;
+        gfx::VkDescriptorSet dset = 0;
+        const gfx::VkDescriptorSetLayoutBinding binding = {0u, gfx::VkDescriptorType::StorageBuffer, 1u, 0x20u};
+        const gfx::VkDescriptorPoolSize pool_size{gfx::VkDescriptorType::StorageBuffer, 1u};
+        EXPECT_TRUE(gfx::VkCreateDescriptorSetLayout(env.dev, 1u, &binding, &dsl) == gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkCreateDescriptorPool(env.dev, 1u, 1u, &pool_size, &dpool) == gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkAllocateDescriptorSets(env.dev, dpool, 1u, &dsl, &dset) == gfx::VkResult::Success);
+        EXPECT_TRUE(gfx::VkUpdateDescriptorSet(dset, 0u, gfx::VkDescriptorType::StorageBuffer, counter.buf) ==
+                    gfx::VkResult::Success);
+
+        // {gx, gy, gz}: the first wraps the u64 invocation product to 0; the
+        // second is the u32 maximum in every dimension.
+        const u32 dispatches[2][3] = {{0x80000000u, 0x80000000u, 2u}, {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+        for (const auto& d : dispatches)
+        {
+            const u32 zero[16]{};
+            counter.Upload(env.dev, zero, sizeof(zero));
+
+            gfx::VkCommandBuffer cb = 0;
+            EXPECT_TRUE(gfx::VkAllocateCommandBuffers(env.dev, env.pool, 1u, &cb) == gfx::VkResult::Success);
+            EXPECT_TRUE(gfx::VkBeginCommandBuffer(cb) == gfx::VkResult::Success);
+            EXPECT_TRUE(gfx::VkCmdBindPipeline(cb, gfx::VkPipelineBindPoint::Compute, cpipe) == gfx::VkResult::Success);
+            EXPECT_TRUE(gfx::VkCmdBindDescriptorSets(cb, gfx::VkPipelineBindPoint::Compute, pl, 0u, 1u, &dset) ==
+                        gfx::VkResult::Success);
+            EXPECT_TRUE(gfx::VkCmdDispatch(cb, d[0], d[1], d[2]) == gfx::VkResult::Success);
+            EXPECT_TRUE(gfx::VkEndCommandBuffer(cb) == gfx::VkResult::Success);
+            EXPECT_TRUE(gfx::VkQueueSubmit(env.queue, 1u, &cb, 0u) == gfx::VkResult::Success);
+
+            u32 got[16]{};
+            counter.Download(env.dev, got, sizeof(got));
+            // Bounded (never above the cap) and not zeroed by a wrapped cap.
+            EXPECT_EQ(got[0], kInvocationCap);
+            gfx::VkFreeCommandBuffers(env.dev, env.pool, 1u, &cb);
+        }
+
+        EXPECT_TRUE(gfx::VkFreeDescriptorSets(env.dev, dpool, 1u, &dset) == gfx::VkResult::Success);
+        gfx::VkDestroyDescriptorPool(env.dev, dpool);
+        gfx::VkDestroyDescriptorSetLayout(env.dev, dsl);
+        counter.Destroy(env.dev);
+        gfx::VkDestroyPipeline(env.dev, cpipe);
+        gfx::VkDestroyPipelineLayout(env.dev, pl);
+        gfx::VkDestroyShaderModule(env.dev, cs_mod);
+        env.Destroy();
+    }
+    CheckZeroLeaks(live_before);
+}
+
 } // namespace
 
 int main()
@@ -2031,5 +2136,6 @@ int main()
     TestColorBlendOpsAndFactors();
     TestHalfFloatAndMultiFormatRT();
     TestSpirvComputeBarriersWorkgroupAndAtomics();
+    TestComputeDispatchGroupCountSaturates();
     return duetos_host_test::finish_main("test_vulkan_depth_compute_wave25");
 }

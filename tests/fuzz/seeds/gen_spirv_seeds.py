@@ -152,10 +152,10 @@ def kill_frag() -> bytes:
     return m.blob()
 
 
-def array_loop_compute() -> bytes:
+def array_loop_compute(local: tuple = (2, 1, 1)) -> bytes:
     m = Module()
     m.prologue(EM_GLCOMPUTE, 90)
-    m.emit("ExecutionMode", 90, 17, 2, 1, 1)
+    m.emit("ExecutionMode", 90, 17, *local)
     m.scalars()
     m.emit("Constant", 4, 40, 0)
     m.emit("Constant", 4, 41, 1)
@@ -245,6 +245,8 @@ SEEDS = {
     "matrix_vertex.spv": matrix_vertex,
     "kill_frag.spv": kill_frag,
     "array_loop_compute.spv": array_loop_compute,
+    # 64-invocation workgroup: the fuzz-throughput regression seed.
+    "array_loop_compute_8x8x1.spv": lambda: array_loop_compute((8, 8, 1)),
     "nested_types.spv": nested_types,
     "shuffle_oob_frag.spv": shuffle_oob_frag,
 }

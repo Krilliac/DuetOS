@@ -57,6 +57,9 @@ if ! make all >/tmp/fuzz-all-build.log 2>&1; then
     exit 2
 fi
 
+# Stale exit-status files from an earlier run must not vouch for this one.
+rm -f /tmp/fuzz-all-*.rc
+
 mapfile -t HARNESSES < <(find build -maxdepth 1 -type f -name 'fuzz_*' -perm -u+x -printf '%f\n' | sort)
 if [ "${#HARNESSES[@]}" -eq 0 ]; then
     echo "fuzz-all: no harness binaries in build/" >&2
@@ -129,7 +132,13 @@ for h in "${HARNESSES[@]}"; do
         printf '%-14s %-8s %s\n' "${name}" "FAIL" "artifact: ${art}"
         fail=1
         failed+=("${name}")
-    elif rc=$(cat "/tmp/fuzz-all-${name}.rc" 2>/dev/null) && [ "${rc}" != "0" ]; then
+    elif ! rc=$(cat "/tmp/fuzz-all-${name}.rc" 2>/dev/null) || [ -z "${rc}" ]; then
+        # run_one writes the .rc last; none means the harness (or its
+        # subshell) was killed before it could, which is not a pass.
+        printf '%-14s %-8s %s\n' "${name}" "FAIL" "no exit status"
+        fail=1
+        failed+=("${name}")
+    elif [ "${rc}" != "0" ]; then
         printf '%-14s %-8s %s\n' "${name}" "FAIL" "exit ${rc}, no artifact"
         fail=1
         failed+=("${name}")
