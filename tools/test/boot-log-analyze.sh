@@ -61,6 +61,19 @@ cpus=$(grep -aoE 'cpus=0x0*[0-9a-f]+' "$LOG" | tail -1)
 smp=$(grep -aoE '\[smp\] online=[0-9]+/[0-9]+' "$LOG" | tail -1)
 echo "  accel=${accel:-n/a}  acpi_${cpus:-cpus=?}  ${smp:-[smp] online=?/? (sentinel absent)}"
 [ -n "$hyp" ] && echo "  $hyp"
+# Build-flavor banner (core/boot_bringup.cpp): " +selftests" is printed iff
+# the image was built with DUETOS_BOOT_SELFTESTS (on in debug presets and
+# release-audit, off in release / release-asserts). Without it the boot
+# self-tests and the umbrella sentinels keyed on them (Pass C, Pass D,
+# idiom-audit wave-1) are compiled out, so their absence is expected. A log
+# with no banner (truncated capture, foreign log) keeps the strict
+# expectation: only a positive "this flavor has no self-tests" relaxes it.
+flavor=$(g '\[boot\] DuetOS build flavor:' | tail -1 | sed 's/.*build flavor: *//' | tr -d '\r')
+selftests_built=1
+if [ -n "$flavor" ] && ! printf '%s' "$flavor" | grep -qE '(^| )\+selftests( |$)'; then
+    selftests_built=0
+fi
+echo "  flavor=${flavor:-? (banner absent)}  boot-selftests=$([ "$selftests_built" -eq 1 ] && echo expected || echo compiled-out)"
 
 hr
 echo "COMPLETION"
@@ -231,7 +244,9 @@ pc_umbrella=$(gc '\[pass-c-selftest\] PASS')
 pc_bold_loaded=$(gc 'chrome font bold .* loaded \+ registered')
 pc_bold_failed=$(gc 'chrome font bold load FAILED')
 echo "  chrome-text=${pc_chrome_text}  umbrella=${pc_umbrella}"
-if [ "$pc_umbrella" -eq 0 ]; then
+if [ "$pc_umbrella" -eq 0 ] && [ "$selftests_built" -eq 0 ]; then
+    echo "  (umbrella not expected: build flavor has no +selftests)"
+elif [ "$pc_umbrella" -eq 0 ]; then
     echo "  !! [pass-c-selftest] PASS missing (boot may have failed before umbrella, OR Pass C not wired)"
     rc=1
 fi
@@ -271,7 +286,9 @@ pd_widgets=$(gc '\[app-widgets-selftest\] PASS')
 pd_widgets_fail=$(gc '\[app-widgets-selftest\] FAIL')
 pd_umbrella=$(gc '\[pass-d-selftest\] PASS')
 echo "  app-widgets=${pd_widgets}  umbrella=${pd_umbrella}"
-if [ "$pd_umbrella" -eq 0 ]; then
+if [ "$pd_umbrella" -eq 0 ] && [ "$selftests_built" -eq 0 ]; then
+    echo "  (umbrella not expected: build flavor has no +selftests)"
+elif [ "$pd_umbrella" -eq 0 ]; then
     echo "  !! [pass-d-selftest] PASS missing (boot may have failed before umbrella, OR Pass D not wired)"
     rc=1
 fi
@@ -296,7 +313,9 @@ echo "IDIOM AUDIT (kernel/util wave-1)"
 # means either ResultSelfTest() regressed or the boot died before it ran.
 ia_wave1=$(gc '\[idiom-audit-selftest\] PASS \(wave-1\)')
 echo "  wave-1=${ia_wave1}"
-if [ "$ia_wave1" -eq 0 ]; then
+if [ "$ia_wave1" -eq 0 ] && [ "$selftests_built" -eq 0 ]; then
+    echo "  (sentinel not expected: build flavor has no +selftests)"
+elif [ "$ia_wave1" -eq 0 ]; then
     echo "  !! [idiom-audit-selftest] PASS (wave-1) sentinel missing (ResultSelfTest regressed OR boot died before it)"
     rc=1
 fi
