@@ -27,6 +27,7 @@
 
 #include "security/guard.h"
 #include "security/guard_boot_policy.h"
+#include "security/guard_exploit_load.h"
 
 #include "arch/x86_64/cpu.h"
 #include "security/event_ring.h"
@@ -129,6 +130,11 @@ constinit sync::SpinLock g_mitigation_lock = {};
 // Wave 25: Deep Per-Image Exploit Guard policy table (SHA-256 / basename keyed).
 constinit ExploitGuardTable g_exploit_table = {};
 constinit sync::SpinLock g_exploit_lock = {};
+// Private table for the self-test's Exploit Guard legs, so a runtime
+// `guard test` never installs rules in, or counts hits against, the live
+// table. g_exploit_selftest_lock is held for the whole time it is in use.
+constinit ExploitGuardTable g_exploit_selftest_table = {};
+constinit sync::SpinLock g_exploit_selftest_lock = {};
 
 // True once a cmdline-seeded exception is in force. `guard status`
 // and the boot log surface this so an operator can never mistake a
@@ -1333,6 +1339,13 @@ bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
     }
 }
 
+// A-S13 load-time Exploit Guard body over `table` (defined after the public
+// GuardCheck* wrappers). `lock` guards `table`, or is nullptr when the caller
+// already holds the table's lock. The boot self-test calls it on a private
+// table with report=false.
+bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mode, const char* host_name,
+                        const char* image_label, const u8* bytes, u64 size, bool is_dll, bool report);
+
 // A-S8 regression: the mode the guard boots in must refuse a Deny
 // verdict. Gates a Deny fixture through the LIVE global mode (no
 // override) with a short prompt timeout, so the default-deny-on-timeout
@@ -1602,39 +1615,93 @@ void MitigationSelfTest()
         return;
     }
 
-    // Wave 25: Deep ExploitGuard policy check (CFG bitmap, stack-pivot, unsigned DLL).
-    static CfgTargetBitmap cfg_bmp;
-    constexpr u64 kImgBase = 0x0000000140000000ULL;
-    const bool bmp_ok = cfg_bmp.Init(kImgBase, 0x4000ULL, 4u) && cfg_bmp.MarkValidTarget(kImgBase + 0x100ULL);
-    const char* const kEgName = "selftest-eg-app.exe";
-    const bool eg_set = GuardSetExploitPolicy(kEgName, nullptr, ExploitGuardPolicy::Strict());
+    // The Exploit Guard legs below run on a private table, not the live one:
+    // GuardSelfTest is reachable at runtime (`guard test` in the shell), so
+    // throw-away rules in the live table would apply to real spawns (and
+    // trip the unidentified-host fail-closed branch) and the legs' hits
+    // would land in the live audit counters. The private table and the CFG
+    // bitmap fixture are shared between concurrent runs, so
+    // g_exploit_selftest_lock is held while they are in use; nothing below
+    // sleeps or logs under it. The live guard mode is read once up front.
+    const Mode live_mode = GuardMode();
+    bool bmp_ok = false;
+    bool eg_set = false;
+    ExploitGuardQueryResult r_dll{};
+    ExploitGuardQueryResult r_cfg_ok{};
+    ExploitGuardQueryResult r_cfg_bad{};
+    ExploitGuardQueryResult r_sp_ok{};
+    ExploitGuardQueryResult r_sp_bad{};
+    bool load_rule_set = false;
+    bool host_ok = false;
+    bool disk_dll_ok = false;
+    bool tagged_dll_ok = false;
+    bool embedded_ok = false;
+    bool norule_ok = false;
+    u64 load_denies = 0;
+    {
+        sync::SpinLockGuard selftest_guard(g_exploit_selftest_lock);
+        ExploitGuardTable& eg = g_exploit_selftest_table;
+        eg.Clear();
 
-    ExploitGuardImageQuery q_dll{};
-    q_dll.image_name = kEgName;
-    q_dll.is_dll = true;
-    q_dll.is_signed = false;
-    q_dll.requests_wx_or_dynamic_code = true;
-    const ExploitGuardQueryResult r_dll = GuardCheckImagePolicy(q_dll);
-    const ExploitGuardQueryResult r_cfg_ok =
-        GuardValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x100ULL);
-    const ExploitGuardQueryResult r_cfg_bad =
-        GuardValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x120ULL);
+        // Wave 25: Deep ExploitGuard policy check (CFG bitmap, stack-pivot, unsigned DLL).
+        static CfgTargetBitmap cfg_bmp;
+        constexpr u64 kImgBase = 0x0000000140000000ULL;
+        bmp_ok = cfg_bmp.Init(kImgBase, 0x4000ULL, 4u) && cfg_bmp.MarkValidTarget(kImgBase + 0x100ULL);
+        const char* const kEgName = "selftest-eg-app.exe";
+        eg_set = eg.SetPolicy(kEgName, nullptr, ExploitGuardPolicy::Strict());
 
-    ThreadStackBounds sb{};
-    sb.stack_limit = 0x00007FF000000000ULL;
-    sb.stack_base = 0x00007FF000010000ULL;
-    sb.guard_size = 0x1000ULL;
-    ShadowStackCheckState ss{};
-    ss.expected_return_va = kImgBase + 0x100ULL;
-    ss.actual_return_va = kImgBase + 0x100ULL;
-    ss.ssp_limit = 0x00007FF100000000ULL;
-    ss.ssp_base = 0x00007FF100004000ULL;
-    ss.ssp = 0x00007FF100003FF0ULL;
-    ss.cet_active = true;
+        ExploitGuardImageQuery q_dll{};
+        q_dll.image_name = kEgName;
+        q_dll.is_dll = true;
+        q_dll.is_signed = false;
+        q_dll.requests_wx_or_dynamic_code = true;
+        r_dll = eg.CheckImagePolicy(q_dll);
+        r_cfg_ok = eg.ValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x100ULL);
+        r_cfg_bad = eg.ValidateIndirectCallTarget(kEgName, nullptr, &cfg_bmp, kImgBase + 0x120ULL);
 
-    const ExploitGuardQueryResult r_sp_ok = GuardCheckStackPivot(kEgName, nullptr, 0x00007FF00000F000ULL, sb, &ss);
-    const ExploitGuardQueryResult r_sp_bad = GuardCheckStackPivot(kEgName, nullptr, 0x0000000000400000ULL, sb, &ss);
-    (void)GuardRemoveExploitPolicyByBasename(kEgName);
+        ThreadStackBounds sb{};
+        sb.stack_limit = 0x00007FF000000000ULL;
+        sb.stack_base = 0x00007FF000010000ULL;
+        sb.guard_size = 0x1000ULL;
+        ShadowStackCheckState ss{};
+        ss.expected_return_va = kImgBase + 0x100ULL;
+        ss.actual_return_va = kImgBase + 0x100ULL;
+        ss.ssp_limit = 0x00007FF100000000ULL;
+        ss.ssp_base = 0x00007FF100004000ULL;
+        ss.ssp = 0x00007FF100003FF0ULL;
+        ss.cet_active = true;
+        // The private table has no ROP hook registered, so CheckStackPivot
+        // runs no foreign code under the lock.
+        r_sp_ok = eg.CheckStackPivot(kEgName, nullptr, 0x00007FF00000F000ULL, sb, &ss);
+        r_sp_bad = eg.CheckStackPivot(kEgName, nullptr, 0x0000000000400000ULL, sb, &ss);
+
+        // A-S13: the load-time body the PE loader's entry points run. A host
+        // with a block_unsigned_dll rule must refuse a disk-provenance DLL
+        // (counted as a deny, refused under Enforce) also when it is named
+        // by a launcher-tagged label, accept a kernel-embedded one, and a
+        // host with no rule must accept either.
+        eg.Clear();
+        static u8 disk_dll[64] = {'M', 'Z'};
+        static const u8 kEmbeddedDll[64] = {'M', 'Z'};
+        const char* const kLoadHost = "selftest-eg-load.exe";
+        const char* const kTaggedHost = "fat32-launch:SELFTEST-EG-LOAD.EXE";
+        ExploitGuardPolicy unsigned_block{};
+        unsigned_block.block_unsigned_dll = true;
+        load_rule_set = eg.SetPolicy(kLoadHost, nullptr, unsigned_block);
+        host_ok =
+            AdmitExploitLoadOn(eg, nullptr, live_mode, kLoadHost, kLoadHost, disk_dll, sizeof(disk_dll), false, false);
+        disk_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, kLoadHost, "selftest-disk.dll", disk_dll,
+                                         sizeof(disk_dll), true, false);
+        tagged_dll_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, kTaggedHost, "selftest-disk.dll", disk_dll,
+                                           sizeof(disk_dll), true, false);
+        embedded_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, kLoadHost, "selftest-embedded.dll", kEmbeddedDll,
+                                         sizeof(kEmbeddedDll), true, false);
+        load_denies = eg.AuditCounters().image_policy_denies;
+        (void)eg.RemovePolicyByBasename(kLoadHost);
+        norule_ok = AdmitExploitLoadOn(eg, nullptr, live_mode, "selftest-eg-norule.exe", "selftest-disk.dll", disk_dll,
+                                       sizeof(disk_dll), true, false);
+        eg.Clear();
+    }
 
     if (!bmp_ok || !eg_set || r_dll.allowed ||
         (r_dll.violation_mask & (kEgViolationDynamicCode | kEgViolationUnsignedDll)) !=
@@ -1647,8 +1714,18 @@ void MitigationSelfTest()
         return;
     }
 
+    const bool expect_disk_ok = live_mode != Mode::Enforce;
+    if (!load_rule_set || !host_ok || disk_dll_ok != expect_disk_ok || tagged_dll_ok != expect_disk_ok ||
+        !embedded_ok || load_denies != 2u || !norule_ok)
+    {
+        SerialWrite("[guard-mitigation-selftest] FAIL: load-time exploit-guard unsigned-DLL block\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 15);
+        return;
+    }
+
     SerialWrite("[guard-mitigation-selftest] PASS (PE32+ hardened compliant; weak PE caught 8/8 violations; "
-                "cert table without verified signature is unsigned; ExploitGuard CFG/stack-pivot/DLL verified)\n");
+                "cert table without verified signature is unsigned; ExploitGuard CFG/stack-pivot/DLL verified; "
+                "load-time unsigned-DLL block enforced)\n");
 }
 
 } // namespace
@@ -1813,6 +1890,8 @@ ExploitGuardQueryResult GuardCheckImagePolicy(const ExploitGuardImageQuery& quer
     return g_exploit_table.CheckImagePolicy(query);
 }
 
+// GAP: no production caller - the PE loader does not parse GuardCFFunctionTable into a CfgTargetBitmap
+// (and the 4096-target bitmap cap is too small for real images) - revisit with loader-published CFG metadata.
 ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, const u8* image_sha256,
                                                         const CfgTargetBitmap* bitmap, u64 target_va)
 {
@@ -1820,6 +1899,11 @@ ExploitGuardQueryResult GuardValidateIndirectCallTarget(const char* image_name, 
     return g_exploit_table.ValidateIndirectCallTarget(image_name, image_sha256, bitmap, target_va);
 }
 
+// GAP: no production caller - the hook point is the native/NT syscall dispatcher (kernel/syscall/, outside the
+// guard). Bounds exist for the PE main thread (Process::stack, user_stack_va) and Win32 threads
+// (Win32Thread::user_stack_va / stack_slot_lo), but Linux clone() threads run on caller-supplied stacks with no
+// recorded range and Win32 fibers legitimately switch RSP to heap stacks, so a check needs a per-task "current
+// stack" record that fiber switches update - revisit with that record and a syscall-entry hook.
 ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* image_sha256, u64 current_rsp,
                                              const ThreadStackBounds& bounds, const ShadowStackCheckState* shadow_state)
 {
@@ -1838,6 +1922,73 @@ ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* i
     const bool hook_ok = pre.hook(pre.shadow_snapshot, pre.hook_ctx);
     sync::SpinLockGuard guard(g_exploit_lock);
     return g_exploit_table.ApplyRopHookOutcome(pre, hook_ok);
+}
+
+namespace
+{
+
+// A-S13: shared body of the load-time Exploit Guard entry points. The
+// decision is guard_exploit_load.h's EvaluateExploitLoad (host-tested);
+// this wrapper supplies the lock, the kernel .rodata provenance test, the
+// mode and the reporting. It takes the table lock exactly once.
+bool AdmitExploitLoadOn(ExploitGuardTable& table, sync::SpinLock* lock, Mode mode, const char* host_name,
+                        const char* image_label, const u8* bytes, u64 size, bool is_dll, bool report)
+{
+    const bool kernel_provenance = GuardBytesWithin(bytes, size, _rodata_start, _rodata_end);
+    auto with_table = [&table, lock](auto&& fn)
+    {
+        if (lock == nullptr)
+        {
+            fn(table);
+            return;
+        }
+        sync::SpinLockGuard guard(*lock);
+        fn(table);
+    };
+    const ExploitLoadVerdict v =
+        EvaluateExploitLoad(with_table, host_name, bytes, size, is_dll, kernel_provenance, mode);
+
+    const char* host = host_name != nullptr ? host_name : "<unnamed>";
+    const char* label = image_label != nullptr ? image_label : host;
+    switch (v.action)
+    {
+    case ExploitLoadAction::Allow:
+        return true;
+    case ExploitLoadAction::AllowAdvisory:
+        if (report)
+            KLOG_WARN_S("security/guard", "exploit-guard advisory: would DENY load (mode=Advisory)", "image", label);
+        return true;
+    case ExploitLoadAction::Deny:
+    default:
+        // The boot self-test drives a deliberate deny; it must not log or
+        // publish an ImageRejected event on every clean boot.
+        if (!report)
+            return false;
+        KLOG_WARN_2V("security/guard", "exploit-guard DENY load", "violation_mask", v.result.violation_mask, "is_dll",
+                     is_dll ? 1u : 0u);
+        KLOG_WARN_S("security/guard", "exploit-guard DENY host", "host", host);
+        KLOG_WARN_S("security/guard", "exploit-guard DENY image", "image", label);
+        EventRingPublishKind(EventKind::ImageRejected, 0, static_cast<u64>(v.result.violation_mask), 0, label);
+        return false;
+    }
+}
+
+} // namespace
+
+// GAP: load-time rules are basename-keyed only - the loader never hashes the host image (a streamed PE has only
+// its header prefix in memory, and a runtime LoadLibrary knows the host only by the name recorded at spawn,
+// Process::exploit_guard_host), so a SHA-256-keyed rule never matches a load and renaming or copying the .exe
+// escapes a name rule - revisit with a streaming hash recorded on the Process at spawn.
+bool GuardAdmitHostImage(const char* host_name, const u8* bytes, u64 size)
+{
+    return AdmitExploitLoadOn(g_exploit_table, &g_exploit_lock, GuardMode(), host_name, host_name, bytes, size,
+                              /*is_dll=*/false, /*report=*/true);
+}
+
+bool GuardAdmitDllImage(const char* host_name, const char* dll_name, const u8* bytes, u64 size)
+{
+    return AdmitExploitLoadOn(g_exploit_table, &g_exploit_lock, GuardMode(), host_name, dll_name, bytes, size,
+                              /*is_dll=*/true, /*report=*/true);
 }
 
 bool Gate(const ImageDescriptor& desc)
@@ -2103,6 +2254,17 @@ void GuardInit()
     // duplicate. FindBootCmdline(0) reads the cache populated in
     // early boot — the low Multiboot mapping is long gone by now.
     GuardSeedExceptionsFromCmdline(duetos::core::FindBootCmdline(0));
+
+    // A-S13: the operator's per-image Exploit Guard rules
+    // (`guard-exploit=<image>:<profile>`), enforced at PE load by
+    // GuardAdmitHostImage / GuardAdmitDllImage.
+    auto install = [](const char* name, const ExploitGuardPolicy& policy)
+    { return GuardSetExploitPolicy(name, nullptr, policy); };
+    const ExploitGuardSeedStats eg = SeedExploitGuardFromCmdline(duetos::core::FindBootCmdline(0), install);
+    if (eg.installed != 0)
+        KLOG_INFO_V("security/guard", "cmdline-seeded exploit-guard rules in force (guard-exploit=)", eg.installed);
+    if (eg.rejected != 0)
+        KLOG_WARN_V("security/guard", "malformed or unknown guard-exploit= rules ignored", eg.rejected);
 }
 
 void GuardSelfTest()

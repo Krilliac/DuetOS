@@ -53,6 +53,7 @@
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
 #include "security/guard.h"
+#include "security/guard_exploit_load.h"
 #include "subsystems/win32/proc_env.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
 #include "subsystems/win32/thunks.h"
@@ -4203,9 +4204,55 @@ bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::Ad
 namespace
 {
 
+// A-S13: per-image Exploit Guard rules (`guard-exploit=`) for the process
+// being built. `host_name` is the spawn's Exploit Guard host name
+// (`ExploitGuardHostName`: the image's origin path when the spawner had one,
+// else its label); the guard keys the rule on the leaf after the last '/',
+// '\\' or ':'. The main image is checked against its own rule (strict
+// W^X, static mitigations); every DLL the spawner already mapped for it (the
+// kernel-embedded set, /LIB and side-by-side imports) is checked against the
+// same host rule, which adds the unsigned-DLL block. A refusal fails the
+// whole load; the spawner tears the address space down.
+bool ExploitGuardAdmitsLoadSet(const char* host_name, const u8* file, u64 file_len, const DllImage* dlls, u64 dll_count)
+{
+    if (!duetos::security::GuardAdmitHostImage(host_name, file, file_len))
+    {
+        arch::SerialWrite("[pe-loader] exploit guard refused image\n");
+        return false;
+    }
+    for (u64 i = 0; i < dll_count; ++i)
+    {
+        const DllImage& dll = dlls[i];
+        if (dll.file == nullptr || dll.file_len == 0)
+            continue;
+        // Label the DLL by its export-directory name when that string is
+        // NUL-terminated inside the file; otherwise the log names the host.
+        const char* label = nullptr;
+        const u64 name_off = dll.exports.name_file_off;
+        if (dll.has_exports && name_off != 0 && name_off < dll.file_len)
+        {
+            const u64 max_scan = (dll.file_len - name_off) < 256 ? (dll.file_len - name_off) : 256;
+            for (u64 k = 0; k < max_scan; ++k)
+            {
+                if (dll.file[name_off + k] == 0)
+                {
+                    label = reinterpret_cast<const char*>(dll.file + name_off);
+                    break;
+                }
+            }
+        }
+        if (!duetos::security::GuardAdmitDllImage(host_name, label, dll.file, dll.file_len))
+        {
+            arch::SerialWrite("[pe-loader] exploit guard refused DLL\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* stream_src, duetos::mm::AddressSpace* as,
                             const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
-                            u64 preloaded_dll_count, const char* cmdline)
+                            u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
 {
     KLOG_TRACE_SCOPE("pe-loader", "PeLoad");
     const bool streaming = (stream_src != nullptr);
@@ -4239,6 +4286,16 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     if (!duetos::security::Gate(gd))
     {
         arch::SerialWrite("[pe-loader] security guard blocked PE load\n");
+        return r;
+    }
+    // The Exploit Guard rule is keyed on the image itself: the spawn's host
+    // name (its origin path when the spawner read it from disk), else the
+    // spawner's label. SpawnPeCommon records the same name's identity on the
+    // Process for runtime LoadLibrary. A null name fails closed while any
+    // rule is installed.
+    const char* eg_host = ::duetos::security::ExploitGuardHostName(guard_host_name, program_name);
+    if (!ExploitGuardAdmitsLoadSet(eg_host, file, file_len, preloaded_dlls, preloaded_dll_count))
+    {
         return r;
     }
 
@@ -5063,18 +5120,19 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
 } // namespace
 
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
-                    u64 aslr_delta, const DllImage* preloaded_dlls, u64 preloaded_dll_count, const char* cmdline)
+                    u64 aslr_delta, const DllImage* preloaded_dlls, u64 preloaded_dll_count, const char* cmdline,
+                    const char* guard_host_name)
 {
     return PeLoadInternal(file, file_len, nullptr, as, program_name, aslr_delta, preloaded_dlls, preloaded_dll_count,
-                          cmdline);
+                          cmdline, guard_host_name);
 }
 
 PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, duetos::mm::AddressSpace* as,
                           const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
-                          u64 preloaded_dll_count, const char* cmdline)
+                          u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
 {
     return PeLoadInternal(hdr, hdr_len, &src, as, program_name, aslr_delta, preloaded_dlls, preloaded_dll_count,
-                          cmdline);
+                          cmdline, guard_host_name);
 }
 
 void PeLoadDrainIatMisses(Process* proc)

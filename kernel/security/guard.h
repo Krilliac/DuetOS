@@ -263,6 +263,28 @@ ExploitGuardQueryResult GuardCheckStackPivot(const char* image_name, const u8* i
                                              const ThreadStackBounds& bounds,
                                              const ShadowStackCheckState* shadow_state = nullptr);
 
+/// Load-time Exploit Guard check for a process's main PE image (A-S13).
+/// `host_name` is the spawn's Exploit Guard host name
+/// (`ExploitGuardHostName`: the image's origin path when it has one, else
+/// the spawner's label); the rule is looked up by its leaf after the last
+/// '/', '\\' or ':' (see `ExploitGuardHostIdentity`). Evaluates strict W^X and
+/// the rule's static mitigations and applies the live guard mode (Off and
+/// Advisory allow, Enforce refuses). With any rule installed, a host whose
+/// leaf cannot be normalized is refused. Returns false when the load must
+/// be refused.
+/// Context: task context (takes g_exploit_lock, a spinlock; may log).
+bool GuardAdmitHostImage(const char* host_name, const u8* bytes, u64 size);
+
+/// Load-time Exploit Guard check for one DLL about to join the process whose
+/// main image is `host_name` (same naming rule as `GuardAdmitHostImage`; a
+/// runtime LoadLibrary passes `Process::exploit_guard_host`, the identity
+/// the spawner recorded from that same host name):
+/// unsigned-DLL block (only kernel-embedded bytes count as signed), strict
+/// W^X, static mitigations. `dll_name` only labels log lines. Same mode
+/// handling and context as `GuardAdmitHostImage`. Returns false when the
+/// load must be refused.
+bool GuardAdmitDllImage(const char* host_name, const char* dll_name, const u8* bytes, u64 size);
+
 /// Boot-time self-test: synthesise a few fake images (clean ELF,
 /// packed-PE-mimic, suspect-name) and verify the Inspect verdicts.
 /// Prints PASS/FAIL to COM1.

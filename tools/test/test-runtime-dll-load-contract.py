@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import sys
 
 
@@ -111,6 +112,42 @@ def main() -> int:
     require("DllMain" in fixture and "DUETOS_CDLL2_FAIL" in fixture and "CustomAttachCount" in fixture, "customdll2 fixture missing DllMain lifecycle harness")
     require("/entry:DllMain" in builder, "build-customdll2.sh must link with /entry:DllMain")
     require("GET_MODULE_HANDLE_EX_FLAG_PIN" in smoke and "DUETOS_CDLL2_FAIL" in smoke, "module_smoke missing lifecycle/pin/rollback coverage")
+
+    # A-S13: runtime LoadLibrary is bound by the host's Exploit Guard rule,
+    # keyed on the identity SpawnPeCommon recorded from the SAME host name it
+    # handed to PeLoad - never on proc->name (the spawner's display label,
+    # which differs from the image file for menu / Files-app launches).
+    require(
+        "exe_src.host_image = proc->exploit_guard_host;" in body,
+        "side-by-side runtime load must carry the spawn-recorded Exploit Guard identity",
+    )
+    lib_guard = "GuardAdmitDllImage(proc->exploit_guard_host, kpath, bytes, len)"
+    require(lib_guard in body, "/lib runtime load must ask the host's Exploit Guard rule")
+    require(
+        body.index(lib_guard) < body.index("DllLoadResult dl = DllLoad"),
+        "/lib Exploit Guard check must precede the map",
+    )
+    for label_keyed in ("host_image = proc->name", "GuardAdmitDllImage(proc->name"):
+        require(label_keyed not in body, f"runtime Exploit Guard check keyed on the display label: {label_keyed}")
+    spawn = (ROOT / "kernel/proc/spawn.cpp").read_text(encoding="utf-8")
+    require(
+        "const char* const eg_host = ::duetos::security::ExploitGuardHostName(origin_path, name);" in spawn,
+        "SpawnPeCommon must derive one Exploit Guard host name from origin_path / label",
+    )
+    pe_calls = re.findall(r"\b(PeLoad(?:Stream)?)\((?:[^()]|\([^()]*\))*\)", spawn)
+    eg_calls = re.findall(r"\bPeLoad(?:Stream)?\((?:[^()]|\([^()]*\))*\beg_host\)", spawn)
+    require(
+        sorted(pe_calls) == ["PeLoad", "PeLoadStream"] and len(eg_calls) == 2,
+        "PeLoad and PeLoadStream must both receive the spawn's Exploit Guard host name",
+    )
+    require(
+        "RecordExploitGuardHostIdentity(eg_host, proc->exploit_guard_host)" in spawn,
+        "SpawnPeCommon must record the identity of the host name PeLoad checked",
+    )
+    require(
+        "ExploitGuardHostName(guard_host_name, program_name)" in loader,
+        "PeLoad must key the image set on the spawner-supplied Exploit Guard host name",
+    )
 
     print("[runtime-dll-load-contract] PASS (ASLR-aware serialized map -> bind -> publish + lifecycle contract)")
     return 0

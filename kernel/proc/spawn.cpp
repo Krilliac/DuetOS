@@ -48,6 +48,7 @@
 #include "mm/vdso_vvar.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "security/guard_exploit_load.h"
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
 #include "test/smoke_profile.h"
@@ -1969,10 +1970,15 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
 
     const DllImage* dll_array = preloaded_count > 0 ? preloaded_dlls : nullptr;
     spawn_trace("dll-preloaded");
+    // One Exploit Guard host name per process: origin_path (null for
+    // embedded blobs) keys the rule on the real file name rather than the
+    // launcher's display label. PeLoad checks the image set against it and
+    // the Process records its identity below for runtime LoadLibrary.
+    const char* const eg_host = ::duetos::security::ExploitGuardHostName(origin_path, name);
     const PeLoadResult r =
-        streaming
-            ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline)
-            : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline);
+        streaming ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count,
+                                 cmdline, eg_host)
+                  : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline, eg_host);
     spawn_trace("pe-loaded");
     if (!r.ok)
     {
@@ -2027,6 +2033,10 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             proc->sxs_dir[i] = sxs_src.dir[i];
         proc->sxs_dir[i] = '\0';
     }
+    // The Exploit Guard identity of the host name PeLoad just checked, so a
+    // runtime LoadLibrary resolves the same rule (Process::exploit_guard_host).
+    static_assert(sizeof(proc->exploit_guard_host) == ::duetos::security::kMaxImagePolicyNameLen);
+    (void)::duetos::security::RecordExploitGuardHostIdentity(eg_host, proc->exploit_guard_host);
     proc->user_rsp_init = r.stack_top - 0x48;
     proc->user_gs_base = r.teb_va;
     proc->user_is_pe32 = r.is_pe32;

@@ -846,6 +846,19 @@ struct Process
     u32 sxs_volume;
     char sxs_dir[40];
 
+    // Exploit Guard host identity (A-S13): the normalized leaf of the host
+    // name SpawnPeCommon handed to PeLoad (origin path, else spawn label),
+    // recorded by `security::RecordExploitGuardHostIdentity` and never
+    // mutated afterwards. Runtime LoadLibrary (`SYS_DLL_LOAD_FROM_PATH`)
+    // keys the host's `guard-exploit=` rule on THIS, not on `name` (the
+    // spawner's display label, which can differ from the image file and is
+    // cut to kNameCap), so spawn time and run time resolve the same rule.
+    // Empty when the host could not be identified (or the process was not
+    // spawned from a PE): runtime loads then fail closed while any rule is
+    // installed, exactly as the spawn-time check did. Size matches
+    // `security::kMaxImagePolicyNameLen` (static_assert in spawn.cpp).
+    char exploit_guard_host[64];
+
     // Win32 file-handle table — backs CreateFileW / ReadFile /
     // CloseHandle / SetFilePointerEx. Each slot is
     // tagged by `kind`: a Ramfs-backed slot stores a pointer to

@@ -189,7 +189,11 @@ struct PeMitigationInfo
     // No such verifier exists yet, so the extractor never sets it and
     // `block_unsigned` fails closed for every image.
     bool authenticode_verified = false;
-    u32 section_count = 0u;
+    u32 section_count = 0u; // section headers actually walked (bounded)
+    // IMAGE_FILE_HEADER.NumberOfSections. Greater than `section_count` when
+    // the walk stopped early (header past the buffer, or the
+    // kPeMaxSectionsWalked cap): the unwalked headers were never inspected.
+    u32 declared_section_count = 0u;
 };
 
 struct ElfMitigationInfo
@@ -449,6 +453,7 @@ struct PeSectionSpan
             info.has_wx_section = true;
     }
     info.section_count = walked_sections;
+    info.declared_section_count = num_sections;
 
     // Inspect Data Directories if the optional header contains NumberOfRvaAndSizes.
     const u32 num_dirs_off = is_pe32_plus ? 108u : 92u;

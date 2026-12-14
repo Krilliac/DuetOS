@@ -59,6 +59,109 @@ until an Authenticode verifier exists (`// GAP:` in
 table and the boot-mode parser are pinned by
 `tests/host/test_w2g_guard_policy.cpp`.
 
+## Per-process Exploit Guard rules at load time
+
+The per-image Exploit Guard table (`ExploitGuardTable`, keyed by the
+**host** process's main image, by case-insensitive basename) is enforced
+when a PE is loaded (deep-pass A-S13, 2026-12-13). Before this it was
+consulted only by self-tests, so a rule changed nothing.
+
+- **Source.** `guard-exploit=<image>:<profile>` on the kernel command
+  line, one rule per token. Profiles:
+  - `permissive`: nothing enforced.
+  - `signed-dlls`: the unsigned-DLL block alone. Only kernel-embedded
+    DLLs may join the process; the host image itself is not judged.
+  - `hardened`: strict W^X plus the Baseline static flags (NX, ASLR,
+    no W+X section).
+  - `strict`: everything, including the static `block_unsigned` flag.
+    With no Authenticode verifier that refuses **every disk image**
+    (a disk .exe as well as every disk DLL). A kernel-embedded image
+    passes the signature part and must still carry NX, ASLR, high
+    entropy VA, CFG and CET.
+  `GuardInit` seeds the rules after the stored exceptions. Malformed
+  tokens are counted and reported with a `[W]` line. With no token,
+  every process gets the `Permissive` default and nothing is refused.
+  `*` as the image sets the default rule for **every** process, so
+  `guard-exploit=*:strict` refuses every PE read from disk.
+- **Which name a rule matches.** `SpawnPeCommon` picks one host name
+  per process (`ExploitGuardHostName`): the image's origin path when the
+  spawner read it from disk (Start-menu shortcuts, Files-app FAT32
+  launches, `SpawnPeFromFat32`), otherwise the spawner's label. A menu
+  display label or a Files-app tag cut to 39 characters therefore never
+  decides the rule when a path exists.
+  The guard takes the leaf after the last `/`, `\` or `:`, so
+  `fat32-launch:GAME.EXE`, `ramfs-launch:game.exe`, `C:\Games\game.exe`
+  and `/APPS/GAME.EXE` all match `guard-exploit=game.exe:strict`. A
+  rule name containing `:` is rejected, because no host leaf can
+  contain one. Embedded images launched from the desktop menu or the
+  smoke harness carry no file name; their rule must name the spawn
+  label (for example `ring3-hello-pe`).
+- **Fail closed on unmatchable names.** While any rule is installed (or
+  the default rule enforces anything), a host whose leaf cannot be
+  normalized (empty, whitespace inside, 64 bytes or longer) is refused
+  under Enforce with violation bit `kEgViolationUnidentifiedHost`.
+- **Rename defeats a rule.** Rules are keyed by name only. Copying or
+  renaming the .exe escapes its rule. The table also accepts SHA-256
+  keys, but no load path hashes the host image (a streamed PE has only
+  its header prefix in memory, and a runtime `LoadLibrary` knows the
+  host only by the name recorded at spawn), so a digest rule never
+  matches a load. `// GAP:` at `GuardAdmitHostImage`.
+- **Spawn.** `PeLoad` / `PeLoadStream` call
+  `ExploitGuardAdmitsLoadSet` right after `Gate`. The main image is
+  checked against its own rule (strict W^X: no writable+executable
+  section, and a section table the walk could not finish counts as
+  W+X; the rule's static mitigation flags). Every DLL the spawner
+  already mapped (the kernel-embedded set, `/LIB`, side-by-side
+  imports) is checked against the same host rule, which adds the
+  unsigned-DLL block. One refusal fails the whole spawn.
+- **Runtime `LoadLibrary`.** After `PeLoad` succeeds, `SpawnPeCommon`
+  records the normalized leaf of that same host name in
+  `Process::exploit_guard_host` (`RecordExploitGuardHostIdentity`;
+  empty when it cannot be normalized). `SYS_DLL_LOAD_FROM_PATH` keys
+  the host rule on that record, never on `Process::name` (the display
+  label): the side-by-side branch sets `SxsSource::host_image` to it,
+  so `SxsLoadNamed` (through `SxsExploitGuardAdmits`) checks every DLL
+  it maps, transitive imports included; the ramfs `/lib` branch passes
+  its bytes to `GuardAdmitDllImage` and fails with last error 577
+  (`ERROR_INVALID_IMAGE_HASH`) on refusal. Spawn time and run time
+  therefore resolve the same rule, and an unidentified host fails
+  closed at run time exactly as it did at spawn.
+  `tools/test/test-runtime-dll-load-contract.py` pins those call
+  sites.
+- **Signed.** Only bytes inside the kernel's `.rodata` count as signed,
+  for the unsigned-DLL block and for the static `block_unsigned` flag
+  alike. With no Authenticode verifier, a `block_unsigned_dll` rule
+  (`signed-dlls`, `strict`) refuses every disk DLL.
+- **Mode.** The live guard mode applies: Enforce refuses (`[W]
+  exploit-guard DENY ...` plus an `ImageRejected` event), Advisory logs
+  `would DENY` and allows, Off allows. Each check takes the table lock
+  once, so the rule that decides which flags to evaluate is the rule
+  that judges them. A host with no enforcing rule is not parsed; with
+  one, the bounded PE header walk runs under the lock.
+- **Proof.** The `[guard-mitigation-selftest] PASS` line now ends with
+  `load-time unsigned-DLL block enforced`, covering a launcher-tagged
+  host name too. Its failure leg fires `kBootSelftestFail` with value
+  15. The Exploit Guard self-test legs run on a private table under
+  their own lock, because `guard test` re-runs them from the shell at
+  runtime: they never add rules to, or count hits in, the live table.
+  `tests/host/test_w3sa4_exploit_guard_load.cpp` runs the shared
+  decision (`EvaluateExploitLoad`) and compiles the real
+  `ExploitGuardAdmitsLoadSet` out of `pe_loader.cpp` and
+  `SxsExploitGuardAdmits` out of `sxs_dll.cpp`.
+
+Not wired yet, and marked `// GAP:` in `guard.cpp`:
+`GuardValidateIndirectCallTarget` (CFG) has no caller because the loader
+does not publish a CFG target bitmap from `GuardCFFunctionTable` (and
+the 4096-target bitmap is too small for real images).
+`GuardCheckStackPivot` has no caller because its hook point is the
+native/NT syscall dispatcher in `kernel/syscall/`. Stack bounds are
+recorded for the PE main thread (`Process::stack`, `user_stack_va`)
+and for Win32 threads (`user_stack_va`, `stack_slot_lo`). Linux
+`clone()` threads run on stacks the caller supplies, with no recorded
+range, and Win32 fibers legitimately move RSP onto heap stacks. A check
+therefore needs a per-task record of the current stack that fiber
+switches update.
+
 ## Image guard exceptions
 
 ### Identity

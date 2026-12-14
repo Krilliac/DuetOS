@@ -86,6 +86,7 @@
 #include "net/socket.h"
 #include "net/stack.h"
 #include "sched/sched.h"
+#include "security/guard.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/translation/translate.h"
 #include "subsystems/win32/gdi_dib.h"
@@ -5264,6 +5265,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)
                     exe_src.dir[di] = proc->sxs_dir[di];
                 exe_src.dir[di] = '\0';
+                // A-S13: bind this runtime load to the host's Exploit Guard
+                // rule, keyed on the identity recorded at spawn (not the
+                // display label in proc->name).
+                exe_src.host_image = proc->exploit_guard_host;
 
                 ::duetos::loader::SxsSource src = exe_src;
                 bool subdir_in_src = false;
@@ -5495,6 +5500,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // array.
         const u8* bytes = n->file_bytes;
         const u64 len = n->file_size;
+        // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
+        // as the same /LIB bytes are at spawn time; keyed on the identity
+        // recorded at spawn (not the display label in proc->name).
+        if (!::duetos::security::GuardAdmitDllImage(proc->exploit_guard_host, kpath, bytes, len))
+        {
+            arch::SerialWrite("[dll-load] exploit guard refused path=\"");
+            arch::SerialWrite(kpath);
+            arch::SerialWrite("\"\n");
+            constexpr u32 kErrorInvalidImageHash = 577;
+            (void)sched::SetCurrentTaskWin32LastError(kErrorInvalidImageHash);
+            frame->rax = 0;
+            return;
+        }
         const bool dyn = PeIsDynamicBase(bytes, len);
         const u64 want_size = PeImageSizeOf(bytes, len);
         const u64 want_pref = PePreferredBaseOf(bytes, len);

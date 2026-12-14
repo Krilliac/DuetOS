@@ -681,6 +681,22 @@ bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out)
     return true;
 }
 
+namespace
+{
+
+// A-S13: a runtime LoadLibrary (a source carrying `host_image`) is bound by
+// the host process's Exploit Guard rule: unsigned-DLL block, strict W^X,
+// static flags. Spawn-time sources leave host_image null because PeLoad
+// checks the whole pre-mapped DLL set against the host rule instead.
+bool SxsExploitGuardAdmits(const SxsSource& src, const char* path, const u8* bytes, u64 len)
+{
+    if (src.host_image == nullptr)
+        return true;
+    return security::GuardAdmitDllImage(src.host_image, path, bytes, len);
+}
+
+} // namespace
+
 u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::AddressSpace* as, const DllSet& set)
 {
     if (!src.valid || dll_name == nullptr || dll_name[0] == '\0' || as == nullptr)
@@ -759,6 +775,15 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
         SxsCacheRelease(bytes);
         SerialLineGuard guard;
         SerialWrite("[sxs] security guard blocked path=\"");
+        SerialWrite(path);
+        SerialWrite("\"\n");
+        return 0;
+    }
+    if (!SxsExploitGuardAdmits(src, path, bytes, len))
+    {
+        SxsCacheRelease(bytes);
+        SerialLineGuard guard;
+        SerialWrite("[sxs] exploit guard refused path=\"");
         SerialWrite(path);
         SerialWrite("\"\n");
         return 0;

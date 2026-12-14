@@ -7139,3 +7139,8 @@ target_sources(test_net_http_cookies_w3u_d5 PRIVATE "${CMAKE_SOURCE_DIR}/../../k
 host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "ParsedUrl ParseUrl" w3u_d5_browser_parse_url)
 host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "void OnSetCookie" w3u_d5_browser_on_set_cookie)
 host_kernel_function(net_http_cookies_w3u_d5 apps/browser.cpp "u32 BuildHopCookies" w3u_d5_browser_build_hop_cookies)
+# w3s-a4: A-S13 load-time Exploit Guard - per-image rules (guard-exploit=) checked at PE load: host image strict W^X + static flags, every pre-mapped DLL against the host rule incl. unsigned-DLL block (security/guard_exploit_load.h + real pe_loader.cpp ExploitGuardAdmitsLoadSet + real sxs_dll.cpp SxsExploitGuardAdmits); host identity is the leaf after the launcher tag.
+add_host_test(w3sa4_exploit_guard_load)
+target_compile_definitions(test_w3sa4_exploit_guard_load PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(w3sa4_exploit_guard_load loader/pe_loader.cpp "bool ExploitGuardAdmitsLoadSet" w3sa4_exploit_guard_admits_load_set)
+host_kernel_function(w3sa4_exploit_guard_load loader/sxs_dll.cpp "bool SxsExploitGuardAdmits" w3sa4_sxs_exploit_guard_admits)

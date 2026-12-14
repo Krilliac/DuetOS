@@ -16813,3 +16813,21 @@ A redirect-following HttpRequest takes its Cookie header from `HttpCookieProvide
 
 ### HTTP response cache does not store Vary responses (2026-12-13, lane w3u-d5)
 `HttpResponseCache` keeps no request headers, so a response with Vary is not cacheable (RFC 9111 allows not storing). Redirected final responses are not stored under the requested URL, and If-None-Match is never forwarded to a redirect target.
+
+### Exploit Guard rules are keyed by the host image and enforced at PE load and runtime LoadLibrary (deep-pass A-S13, 2026-12-13, lane w3s-a4)
+The per-image Exploit Guard table is consulted when a PE is loaded, not only by self-tests. A rule names the host process's main image by basename.
+- **One host name per process.** SpawnPeCommon derives one host name per process (`ExploitGuardHostName`: the image's origin path when it was read from disk, otherwise the spawner's label) and hands it to PeLoad. The guard keys the rule on the leaf after the last '/', '\' or ':'.
+- **Runtime uses the same key.** SpawnPeCommon records the normalized leaf of that same name on the Process (`Process::exploit_guard_host`). Runtime LoadLibrary (the SYS_DLL_LOAD_FROM_PATH side-by-side and /lib branches) keys on that record, so spawn time and run time always resolve the same rule.
+- **Fail closed.** While any rule is installed, a host whose leaf cannot be normalized is refused, at spawn and at run time alike.
+- **Signed means kernel-embedded.** Only bytes inside the kernel's .rodata count as signed, for block_unsigned_dll and for the static block_unsigned flag alike. With no Authenticode verifier, `signed-dlls` refuses every disk DLL and `strict` refuses every disk image. That is intended.
+- **Rules come only from the kernel command line** (`guard-exploit=<image>:<permissive|signed-dlls|hardened|strict>`). No guest syscall can add or relax one.
+- **Locking.** Each check resolves and evaluates the rule under one lock take.
+
+Rejected alternatives:
+(a) Keying the runtime check on Process::name. It is the spawner's display label, cut to 63 bytes, so it differs from the image for Start-menu and Files-app launches and fails open.
+(b) Keying the rule by each DLL's own name. That duplicates the static block_unsigned flag and cannot express 'this process loads only signed DLLs'.
+(c) Treating a certificate table as a signature. That is the A-S9 fail-open.
+(d) Digest-keyed load-time rules for now. A streamed PE has only its header prefix in memory, so a digest rule would silently miss those loads. Name rules are defeated by renaming or copying the exe, and that limit is documented.
+(e) Running the self-test's Exploit Guard legs on the live table. `guard test` re-runs them at runtime.
+
+CFG target validation and stack-pivot checks stay unwired. The loader publishes no CFG bitmap, and a stack-pivot check needs a per-task current-stack record and a syscall-entry hook.
