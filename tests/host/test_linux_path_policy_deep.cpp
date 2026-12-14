@@ -74,6 +74,7 @@ std::string g_dirfd_path; // path recorded on dirfd 3 (a state-11 directory fd)
 std::string g_opened;     // canonical path OpenCanonicalPath received
 u64 g_opened_flags = 0;   // flags OpenCanonicalPath received
 bool g_opened_follow = false;
+u64 g_opened_mode = 0;  // create mode OpenCanonicalPath received
 u32 g_open_calls = 0;   // OpenCanonicalPath calls
 u32 g_plain_openat = 0; // DoOpenat calls (openat2 with resolve == 0)
 
@@ -380,12 +381,13 @@ constexpr u8 kProcSelfMaps = 7;
 #include "lpp_match_virtual_dir.inc"
 
 // The open body: records what openat2 decided to open.
-[[maybe_unused]] i64 OpenCanonicalPath(core::Process*, const char* canon, u64 flags, bool follow_final)
+[[maybe_unused]] i64 OpenCanonicalPath(core::Process*, const char* canon, u64 flags, bool follow_final, u64 mode)
 {
     ++g_open_calls;
     g_opened = canon;
     g_opened_flags = flags;
     g_opened_follow = follow_final;
+    g_opened_mode = mode;
     return 9; // the fd number a successful open would bind
 }
 } // namespace
@@ -484,6 +486,7 @@ void Reset()
     g_opened.clear();
     g_opened_flags = 0;
     g_opened_follow = false;
+    g_opened_mode = 0;
     g_open_calls = 0;
     g_plain_openat = 0;
     g_ramvol_stat_calls = 0;
@@ -537,6 +540,12 @@ void TestOpenat2StructValidation()
     with_mode.mode = 010000; // beyond S_IALLUGO
     EXPECT_EQ(DoOpenat2(3, Addr("f"), Addr(&with_mode), 24), kEINVAL);
     EXPECT_EQ(g_open_calls + g_plain_openat, 0u);
+    // fu-modes (owner decision 2026-12-13): a valid create mode reaches the
+    // open body, where DuetFS stores it (it used to be dropped).
+    How create_mode{kO_CREAT, 0640, kBeneath, {}};
+    EXPECT_EQ(DoOpenat2(3, Addr("f"), Addr(&create_mode), 24), 9);
+    EXPECT_EQ(g_open_calls, 1u);
+    EXPECT_EQ(g_opened_mode, 0640ull);
 }
 
 // B-S20: RESOLVE_BENEATH never resolves outside the dirfd.

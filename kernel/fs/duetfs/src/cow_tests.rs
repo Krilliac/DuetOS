@@ -888,6 +888,7 @@ fn ffi_snapshot_cow_roundtrip_matches_boot_selftest() {
             node_id: 0,
             size_bytes: 0,
             child_count: 0,
+            mode: 0,
         };
         assert_eq!(
             crate::ffi::duetfs_lookup(&desc, post_path.as_ptr(), post_path.len(), &mut res),

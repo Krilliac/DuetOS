@@ -16,6 +16,11 @@
 //
 // All multi-byte integers are little-endian.
 //
+// 2026-12-13, still v9: `Node::mode_word` (the node's formerly reserved,
+// always-zero u32 at offset 28) stores POSIX permission bits. Zero reads
+// as the kind's default, so older v9 images need no conversion and an
+// older reader simply ignores the word. See `NODE_MODE_STORED`.
+//
 // v5 changes vs v3 (v3 → v4 was a fix-only bump that didn't ship a
 // public format; v5 is the first format-extending bump):
 //   - Journal at JOURNAL_LBA covers atomic metadata writes (every
@@ -328,6 +333,20 @@ pub const NODE_KIND_SYMLINK: u32 = 3;
 pub const ROOT_NODE_ID: u32 = 0;
 pub const INVALID_NODE_ID: u32 = 0xFFFFFFFFu32;
 
+// POSIX permission bits (owner decision 2026-12-13). `Node::mode_word`
+// (offset 28, the node's formerly reserved u32, which every writer left 0)
+// holds `NODE_MODE_STORED | (mode & NODE_MODE_PERM_MASK)` once a mode has
+// been set; 0 means "never set" and reads as the kind's default, so every
+// pre-existing v9 image keeps reporting 0644 / 0755 / 0777 with no version
+// bump. Bits outside STORED | PERM_MASK are invalid; symlinks never store
+// a mode (Linux has no symlink modes). The bits are metadata only: DuetOS
+// authority stays capability-based and nothing enforces them.
+pub const NODE_MODE_STORED: u32 = 0x8000_0000;
+pub const NODE_MODE_PERM_MASK: u32 = 0o7777;
+pub const NODE_MODE_DEFAULT_FILE: u32 = 0o644;
+pub const NODE_MODE_DEFAULT_DIR: u32 = 0o755;
+pub const NODE_MODE_DEFAULT_SYMLINK: u32 = 0o777;
+
 // Legacy v1..v9 single-block directory format: flat `[u32; 1024]` child node
 // IDs, with names taken from each child's `Node::name`. Read-only compatible;
 // transparently migrated to `DDIR` on first mutation.
@@ -600,7 +619,9 @@ pub struct Node {
     pub name_len: u32,
     pub parent_id: u32,
     pub link_count: u32, // hard-link refcount (1 at create; 0 unlinked)
-    pub reserved: u32,
+    /// Stored permission bits, see `NODE_MODE_STORED` (0 = never set,
+    /// the kind's default applies). Read through `mode()`.
+    pub mode_word: u32,
     pub name: [u8; NAME_MAX],
     pub extents: [Extent; MAX_INLINE_EXTENTS],
     /// v8 — single xattr block for this node. `xattr_extent.blocks ==
@@ -619,6 +640,7 @@ pub struct Node {
 }
 
 const _: () = assert!(core::mem::size_of::<Node>() == NODE_SIZE);
+const _: () = assert!(core::mem::offset_of!(Node, mode_word) == 28);
 const _: () = assert!(core::mem::offset_of!(Node, xattr_extent) == 160);
 const _: () = assert!(core::mem::offset_of!(Node, indirect_extent_block) == 168);
 const _: () = assert!(core::mem::size_of::<Superblock>() <= BLOCK_SIZE);
@@ -633,7 +655,7 @@ impl Node {
             name_len: 0,
             parent_id: INVALID_NODE_ID,
             link_count: 0,
-            reserved: 0,
+            mode_word: 0,
             name: [0u8; NAME_MAX],
             extents: [Extent { block: 0, blocks: 0 }; MAX_INLINE_EXTENTS],
             xattr_extent: Extent { block: 0, blocks: 0 },
@@ -655,6 +677,42 @@ impl Node {
         self.name[..name.len()].copy_from_slice(name);
         self.name_len = name.len() as u32;
         true
+    }
+
+    /// Permission bits a node of `kind` reports before any mode is stored.
+    pub const fn default_mode(kind: u32) -> u32 {
+        match kind {
+            NODE_KIND_DIR => NODE_MODE_DEFAULT_DIR,
+            NODE_KIND_SYMLINK => NODE_MODE_DEFAULT_SYMLINK,
+            _ => NODE_MODE_DEFAULT_FILE,
+        }
+    }
+
+    /// The node's permission bits (`0..=0o7777`): the stored mode, or the
+    /// kind's default when none was ever stored (pre-2026-12-13 nodes).
+    pub const fn mode(&self) -> u32 {
+        if self.mode_word & NODE_MODE_STORED != 0 {
+            self.mode_word & NODE_MODE_PERM_MASK
+        } else {
+            Self::default_mode(self.kind)
+        }
+    }
+
+    /// Store `mode & NODE_MODE_PERM_MASK` (file-type bits are not part of
+    /// the word; the kind field owns them).
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode_word = NODE_MODE_STORED | (mode & NODE_MODE_PERM_MASK);
+    }
+
+    /// True when `mode_word` is well formed for this node: 0, or
+    /// STORED | perm bits on a file / directory.
+    pub const fn mode_word_is_valid(&self) -> bool {
+        if self.mode_word == 0 {
+            return true;
+        }
+        self.mode_word & !(NODE_MODE_STORED | NODE_MODE_PERM_MASK) == 0
+            && self.mode_word & NODE_MODE_STORED != 0
+            && (self.kind == NODE_KIND_FILE || self.kind == NODE_KIND_DIR)
     }
 
     pub fn total_blocks(&self) -> u32 {

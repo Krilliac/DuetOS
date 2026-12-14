@@ -24,8 +24,8 @@ use crate::compress;
 use crate::crypto;
 use crate::format::{
     BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, MAX_TOTAL_BLOCKS, MIN_TOTAL_BLOCKS,
-    NAME_MAX, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_UNUSED, ROOT_NODE_ID, SALT_BYTES, SUPERBLOCK_LBA,
-    SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
+    NAME_MAX, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_UNUSED, NODE_MODE_PERM_MASK, ROOT_NODE_ID, SALT_BYTES,
+    SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, XATTR_NAME_MAX, XATTR_VALUE_MAX,
 };
 use crate::fs::{read_validated_superblock, Fs, FsError};
 use crate::journal::{self, ReplayView};
@@ -91,6 +91,10 @@ pub struct DuetFsLookupResult {
     pub node_id: u32,
     pub size_bytes: u32,
     pub child_count: u32,
+    /// Permission bits (`Node::mode`): the stored mode, else the kind's
+    /// default. Carried here so a stat resolves path and mode in one
+    /// `Fs::open` (0 on a miss).
+    pub mode: u32,
 }
 
 const KIND_MISS: u32 = u32::MAX;
@@ -373,6 +377,7 @@ pub unsafe extern "C" fn duetfs_lookup(
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     if !unsafe { ffi_write_optional(out, miss) } {
         return STATUS_INVALID;
@@ -395,6 +400,7 @@ pub unsafe extern "C" fn duetfs_lookup(
                 node_id: r.node_id,
                 size_bytes: r.node.size_bytes,
                 child_count: r.node.child_count,
+                mode: r.node.mode(),
             };
             if !unsafe { ffi_write_optional(out, result) } {
                 return STATUS_INVALID;
@@ -431,6 +437,7 @@ pub unsafe extern "C" fn duetfs_lookup_follow(
         node_id: 0,
         size_bytes: 0,
         child_count: 0,
+        mode: 0,
     };
     if !unsafe { ffi_write_optional(out, miss) } {
         return STATUS_INVALID;
@@ -453,6 +460,7 @@ pub unsafe extern "C" fn duetfs_lookup_follow(
                 node_id: r.node_id,
                 size_bytes: r.node.size_bytes,
                 child_count: r.node.child_count,
+                mode: r.node.mode(),
             };
             if !unsafe { ffi_write_optional(out, result) } {
                 return STATUS_INVALID;
@@ -742,6 +750,40 @@ pub unsafe extern "C" fn duetfs_create_path(
     kind: u32,
     out_node_id: *mut u32,
 ) -> c_uint {
+    unsafe { create_path_inner(desc, path, path_max, kind, None, out_node_id) }
+}
+
+/// `duetfs_create_path` whose new node carries `mode` (`0..=0o7777`) from the
+/// start (owner decision 2026-12-13: DuetFS stores POSIX modes). Mode bits
+/// outside 0o7777 are kStatusInvalid.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_create_path_mode(
+    desc: *const DuetFsDevice,
+    path: *const c_uchar,
+    path_max: usize,
+    kind: u32,
+    mode: u32,
+    out_node_id: *mut u32,
+) -> c_uint {
+    unsafe { create_path_inner(desc, path, path_max, kind, Some(mode), out_node_id) }
+}
+
+/// Shared body of `duetfs_create_path` / `duetfs_create_path_mode`.
+///
+/// # Safety
+/// As `duetfs_create_path`.
+unsafe fn create_path_inner(
+    desc: *const DuetFsDevice,
+    path: *const c_uchar,
+    path_max: usize,
+    kind: u32,
+    mode: Option<u32>,
+    out_node_id: *mut u32,
+) -> c_uint {
     if !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_node_id, 1)])
         || (!out_node_id.is_null() && ffi_ranges_overlap(path, path_max, out_node_id, 1) != Some(false))
     {
@@ -751,6 +793,9 @@ pub unsafe extern "C" fn duetfs_create_path(
         return STATUS_INVALID;
     }
     if kind != NODE_KIND_FILE && kind != NODE_KIND_DIR {
+        return STATUS_INVALID;
+    }
+    if matches!(mode, Some(m) if m & !NODE_MODE_PERM_MASK != 0) {
         return STATUS_INVALID;
     }
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
@@ -771,10 +816,10 @@ pub unsafe extern "C" fn duetfs_create_path(
         Ok(r) => r,
         Err(e) => return err_to_status(e),
     };
-    let res = if kind == NODE_KIND_FILE {
-        fs.create_file(parent.node_id, name)
-    } else {
-        fs.create_dir(parent.node_id, name)
+    let res = match mode {
+        Some(m) => fs.create_with_mode(parent.node_id, name, kind, m),
+        None if kind == NODE_KIND_FILE => fs.create_file(parent.node_id, name),
+        None => fs.create_dir(parent.node_id, name),
     };
     match res {
         Ok(id) => {
@@ -783,6 +828,96 @@ pub unsafe extern "C" fn duetfs_create_path(
             }
             STATUS_OK
         }
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// Permission bits (`0..=0o7777`) of `node_id`: the stored mode, or the
+/// kind's default (0644 file, 0755 directory, 0777 symlink) on a node that
+/// never had one stored. kStatusNotFound for an unused node.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_node_mode(desc: *const DuetFsDevice, node_id: u32, out_mode: *mut u32) -> c_uint {
+    if out_mode.is_null()
+        || !ffi_output_ranges_disjoint(&[ffi_range(desc, 1), ffi_optional_range(out_mode, 1)])
+        || !unsafe { ffi_write_optional(out_mode, 0) }
+    {
+        return STATUS_INVALID;
+    }
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.node_mode(node_id) {
+        Ok(mode) => {
+            if !unsafe { ffi_write_optional(out_mode, mode) } {
+                return STATUS_INVALID;
+            }
+            STATUS_OK
+        }
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// chmod by node id (fchmod): store `mode` (`0..=0o7777`) on a file or
+/// directory. kStatusReadOnly on a read-only device, kStatusNotFound for an
+/// unused node, kStatusInvalid for a symlink or bits outside 0o7777.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_set_mode(desc: *const DuetFsDevice, node_id: u32, mode: u32) -> c_uint {
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.set_mode(node_id, mode) {
+        Ok(()) => STATUS_OK,
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// chmod by path: resolve `path` following every symlink (POSIX chmod), then
+/// store `mode` as `duetfs_set_mode` does. Resolve and store are one call
+/// under the metadata lock, so the name cannot move to another node between.
+///
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_set_mode_path(
+    desc: *const DuetFsDevice,
+    path: *const c_uchar,
+    path_max: usize,
+    mode: u32,
+) -> c_uint {
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let path_scope = ();
+    let Some(path_bytes) = (unsafe { cstr_to_slice(path, path_max, &path_scope) }) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    let target = match fs.lookup_path_follow(path_bytes) {
+        Ok(r) => r,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.set_mode(target.node_id, mode) {
+        Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
 }
@@ -932,7 +1067,7 @@ pub struct DuetFsFsckReport {
 const _: () = {
     assert!(size_of::<DuetFsDevice>() == 32);
     assert!(align_of::<DuetFsDevice>() == 8);
-    assert!(size_of::<DuetFsLookupResult>() == 16);
+    assert!(size_of::<DuetFsLookupResult>() == 20);
     assert!(align_of::<DuetFsLookupResult>() == 4);
     assert!(size_of::<DuetFsDirEntry>() == 80);
     assert!(align_of::<DuetFsDirEntry>() == 4);

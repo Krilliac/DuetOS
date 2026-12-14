@@ -22,8 +22,8 @@ use crate::block_dev::{BlockBuf, BlockDevice};
 use crate::crc32::crc32;
 use crate::format::{
     blocks_for_bytes, Extent, IndirectExtentBlock, Node, BLOCK_SIZE, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED,
-    MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, ROOT_NODE_ID,
-    SYMLINK_TARGET_MAX,
+    MAX_INLINE_EXTENTS, MAX_TOTAL_EXTENTS, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
+    NODE_MODE_PERM_MASK, ROOT_NODE_ID, SYMLINK_TARGET_MAX,
 };
 use crate::fs::{Fs, FsError, FsResult};
 use crate::journal;
@@ -972,11 +972,52 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     pub fn create_file(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {
-        self.create_child(parent_id, name, NODE_KIND_FILE, &[])
+        self.create_child(parent_id, name, NODE_KIND_FILE, &[], None)
     }
 
     pub fn create_dir(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {
-        self.create_child(parent_id, name, NODE_KIND_DIR, &[])
+        self.create_child(parent_id, name, NODE_KIND_DIR, &[], None)
+    }
+
+    /// Create a file or directory whose node carries `mode`
+    /// (`0..=NODE_MODE_PERM_MASK`) from the start: the mode is in the node
+    /// before the dirent publishes it. Other kinds or mode bits: Invalid.
+    pub fn create_with_mode(&mut self, parent_id: u32, name: &[u8], kind: u32, mode: u32) -> FsResult<u32> {
+        if !matches!(kind, NODE_KIND_FILE | NODE_KIND_DIR) || mode & !NODE_MODE_PERM_MASK != 0 {
+            return Err(FsError::Invalid);
+        }
+        self.create_child(parent_id, name, kind, &[], Some(mode))
+    }
+
+    /// Permission bits of `node_id` (`Node::mode`): the stored mode, else the
+    /// kind's default. NotFound for an unused node.
+    pub fn node_mode(&self, node_id: u32) -> FsResult<u32> {
+        let node = self.read_node(node_id)?;
+        if node.kind == NODE_KIND_UNUSED {
+            return Err(FsError::NotFound);
+        }
+        Ok(node.mode())
+    }
+
+    /// chmod: store `mode` (`0..=NODE_MODE_PERM_MASK`) on a file or directory
+    /// through one journaled node write. The kind (file-type bits) never
+    /// changes. ReadOnly on a read-only device, NotFound for an unused node,
+    /// Invalid for a symlink (Linux has no symlink modes) or stray bits.
+    pub fn set_mode(&mut self, node_id: u32, mode: u32) -> FsResult<()> {
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        if mode & !NODE_MODE_PERM_MASK != 0 {
+            return Err(FsError::Invalid);
+        }
+        let mut node = self.read_node(node_id)?;
+        match node.kind {
+            NODE_KIND_FILE | NODE_KIND_DIR => {}
+            NODE_KIND_UNUSED => return Err(FsError::NotFound),
+            _ => return Err(FsError::Invalid),
+        }
+        node.set_mode(mode);
+        self.write_node(node_id, &node)
     }
 
     /// Create a symbolic link at parent/name pointing at `target`.
@@ -988,7 +1029,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
         // create_child writes the target block and size before it publishes
         // the node and the dirent, so no failure leaves an empty symlink.
-        self.create_child(parent_id, name, NODE_KIND_SYMLINK, target)
+        self.create_child(parent_id, name, NODE_KIND_SYMLINK, target, None)
     }
 
     /// Read the target of a symlink into `dst`. Returns bytes copied.

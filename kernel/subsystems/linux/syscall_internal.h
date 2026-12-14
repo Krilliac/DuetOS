@@ -61,6 +61,24 @@ inline constexpr i64 kENOTSOCK = -88;
 inline constexpr i64 kECONNREFUSED = -111;
 inline constexpr i64 kEINPROGRESS = -115;
 
+// File-mode creation mask of every Linux process: umask(2) reports 022.
+// GAP: umask(2) does not store a new mask (no per-process umask yet), so a
+// process that sets 077 still creates with 022 — revisit with a per-process
+// umask field inherited across fork / exec.
+inline constexpr u32 kLinuxUmask = 022;
+
+// Permission bits a filesystem that stores modes gives a node the Linux ABI
+// creates: the requested mode masked as Linux does (S_IALLUGO 07777 for
+// open(O_CREAT) / mknod; S_IRWXUGO | S_ISVTX 01777 for mkdir, which drops
+// setuid / setgid) and by the umask.
+inline constexpr u32 LinuxCreateModeBits(u64 requested_mode, bool is_dir)
+{
+    const u32 allowed = is_dir ? 01777u : 07777u;
+    return static_cast<u32>(requested_mode) & allowed & ~kLinuxUmask;
+}
+static_assert(LinuxCreateModeBits(0100666, false) == 0644);
+static_assert(LinuxCreateModeBits(07777, true) == 01755);
+
 // SysV IPC identifiers retain Linux's positive signed-int ABI while binding a
 // public id to one exact static-pool incarnation. All three v0 pools have eight
 // slots, so bits [2:0] hold the index, [4:3] hold a nonzero family tag, and
@@ -288,6 +306,15 @@ i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, 
 bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144);
 bool LinuxIsVirtualPath(const core::Process* p, const char* canon_path);
 i64 LinuxStatCanonicalPath(core::Process* p, const char* canon_path, bool follow_final_symlink, u8* out_stat_144);
+
+// Create gate for DuetFS (defined in syscall_fs_mut.cpp, consumed by mkdir /
+// mknod there and open(O_CREAT) in syscall_file.cpp): 0 when the mapping
+// and the device of mount `duet_handle` are writable, else the errno a
+// create of volume-relative `sub` fails with, in Linux's order -- the parent
+// walk's ENOENT / ENOTDIR / ELOOP, then EEXIST for an existing name when
+// `existing_is_eexist` (mkdir / mknod; open(O_CREAT) already knows the name
+// is absent), then EROFS.
+i64 LinuxDuetFsReadOnlyCreateError(u32 duet_handle, const char* sub, bool mapping_read_only, bool existing_is_eexist);
 
 // Memfd backing helpers (defined in extra_syscalls.cpp, consumed by
 // syscall_mm.cpp for MAP_SHARED/MAP_PRIVATE, syscall_io.cpp for read/write,

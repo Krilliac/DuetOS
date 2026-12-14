@@ -176,7 +176,8 @@ fn node_semantics_are_valid(
                 .all(|extent| extent.block == 0 && extent.blocks == 0)
             && node.xattr_extent.block == 0
             && node.xattr_extent.blocks == 0
-            && node.indirect_extent_block == 0;
+            && node.indirect_extent_block == 0
+            && node.mode_word == 0;
     }
 
     if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR | NODE_KIND_SYMLINK)
@@ -186,6 +187,7 @@ fn node_semantics_are_valid(
         || (id != root_node && node.name_len == 0)
         || (node.kind != NODE_KIND_DIR && node.child_count != 0)
         || (!matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR) && node.indirect_extent_block != 0)
+        || !node.mode_word_is_valid()
     {
         return false;
     }
@@ -279,8 +281,18 @@ fn node_semantics_are_valid(
     true
 }
 
+// Test-only: `Fs::open` calls made on this thread. Every FFI entry point
+// opens the volume once (superblock, journal check, bitmap and CRC table), so
+// mode_tests counts opens to pin what one stat costs.
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FS_OPENS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn open(dev: &'d mut D) -> FsResult<Self> {
+        #[cfg(test)]
+        FS_OPENS.with(|n| n.set(n.get() + 1));
         let (mut sb, layout) = read_validated_superblock(&*dev)?;
         // Legacy oversized single-CRC-block images (see
         // DiskLayout::from_superblock) mount at their effective span:

@@ -4,7 +4,9 @@
 // becomes reusable only when its LAST hard link goes, so only then may its
 // generation move: unlinking one of two links, or renaming over one of two
 // links, must leave the node -- and every fd of it through its other
-// names -- untouched.
+// names -- untouched. fchmod by node id (DuetFsSetModeTracked) checks the
+// fd's generation and stores the mode in one hold of the lock every
+// retirement takes, and never touches a retired id.
 
 #ifndef DUETOS_HOST_TEST
 #define DUETOS_HOST_TEST 1
@@ -32,9 +34,13 @@ struct FakeCrate
     std::map<std::string, u32> names;
     std::map<u32, u32> links;
     u32 link_count_calls = 0;
-    bool fail_ops = false; // unlink / rename fail with kStatusIo, changing nothing
+    bool fail_ops = false;    // unlink / rename fail with kStatusIo, changing nothing
+    std::map<u32, u32> modes; // duetfs_set_mode stores
+    u32 set_mode_calls = 0;
+    u32 set_mode_unlocked = 0; // set_mode calls made with no kernel mutex held
 };
 FakeCrate g_crate;
+u32 g_mutexes_held = 0; // sched::Mutex holds, across every mutex
 
 std::string PathOf(const u8* p, usize max)
 {
@@ -70,18 +76,24 @@ void KFree(void* ptr)
 
 namespace duetos::sched
 {
-void MutexLock(Mutex*) {}
-void MutexUnlock(Mutex*) {}
+void MutexLock(Mutex*)
+{
+    ++g_mutexes_held;
+}
+void MutexUnlock(Mutex*)
+{
+    --g_mutexes_held;
+}
 } // namespace duetos::sched
 
 namespace duetos::fs::duetfs
 {
 extern "C" u32 duetfs_lookup(const Device*, const u8* path, usize path_max, LookupResult* out)
 {
-    *out = LookupResult{kKindMiss, 0, 0, 0};
+    *out = LookupResult{kKindMiss, 0, 0, 0, 0};
     auto it = g_crate.names.find(PathOf(path, path_max));
     if (it != g_crate.names.end())
-        *out = LookupResult{kKindFile, it->second, 0, 0};
+        *out = LookupResult{kKindFile, it->second, 0, 0, 0644};
     return kStatusOk;
 }
 extern "C" u32 duetfs_unlink_path(const Device*, const u8* path, usize path_max)
@@ -112,6 +124,16 @@ extern "C" u32 duetfs_rename(const Device*, const u8* old_path, usize old_max, c
     g_crate.names[to] = id;
     return kStatusOk;
 }
+extern "C" u32 duetfs_set_mode(const Device*, u32 node_id, u32 mode)
+{
+    ++g_crate.set_mode_calls;
+    if (g_mutexes_held == 0)
+        ++g_crate.set_mode_unlocked;
+    if (g_crate.links.count(node_id) == 0)
+        return kStatusNotFound;
+    g_crate.modes[node_id] = mode;
+    return kStatusOk;
+}
 // Only defined by the fixed crate ABI; the earlier wrappers never call it.
 extern "C" [[maybe_unused]] u32 duetfs_node_link_count(const Device*, u32 node_id, u32* out_link_count)
 {
@@ -138,6 +160,7 @@ constinit sched::Mutex g_node_gens_lock{};
 #include "dfs_node_generation.inc"
 #include "dfs_unlink_path_tracked.inc"
 #include "dfs_rename_tracked.inc"
+#include "dfs_set_mode_tracked.inc"
 
 } // namespace duetos::fs::duetfs
 
@@ -232,6 +255,28 @@ void TestFailedUnlinkOrRenameDoesNotRetire()
     EXPECT_TRUE(DuetFsNodeGeneration(kMount, 23) != gen_h);
 }
 
+// fchmod of an fd: the store happens only while the fd's generation is
+// current, under the retirement lock; a retired id is kStatusIo, untouched.
+void TestSetModeTrackedChecksGenerationUnderTheLock()
+{
+    g_crate = FakeCrate{};
+    Link("/m", 31);
+    const u64 gen_at_open = DuetFsNodeGeneration(kMount, 31);
+    EXPECT_EQ(DuetFsSetModeTracked(&kDev, kMount, 31, gen_at_open, 0750), kStatusOk);
+    EXPECT_EQ(g_crate.modes[31], 0750u);
+    EXPECT_EQ(g_crate.set_mode_calls, 1u);
+    EXPECT_EQ(g_crate.set_mode_unlocked, 0u); // check and store in one hold
+    EXPECT_EQ(g_mutexes_held, 0u);
+    // The last name goes: the id retires, and the stale fd never reaches it,
+    // even after the id is linked again (reused by another file).
+    EXPECT_EQ(Unlink("/m"), kStatusOk);
+    Link("/other", 31);
+    EXPECT_EQ(DuetFsSetModeTracked(&kDev, kMount, 31, gen_at_open, 0700), kStatusIo);
+    EXPECT_EQ(g_crate.set_mode_calls, 1u);
+    EXPECT_EQ(g_crate.modes[31], 0750u);
+    EXPECT_EQ(g_mutexes_held, 0u);
+}
+
 } // namespace
 
 int main()
@@ -240,5 +285,6 @@ int main()
     TestRenameOverOneOfTwoLinksKeepsTheNode();
     TestRenameOntoAnotherLinkOfTheSameNode();
     TestFailedUnlinkOrRenameDoesNotRetire();
+    TestSetModeTrackedChecksGenerationUnderTheLock();
     return duetos_host_test::finish_main("fs_duetfs_link_generation_wave26");
 }

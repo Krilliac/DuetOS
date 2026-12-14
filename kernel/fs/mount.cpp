@@ -856,6 +856,8 @@ bool DuetFsLookup(u32 block_handle, const char* subpath, void* out_node)
     out->duetfs_kind = res.kind;
     out->duetfs_size_bytes = res.size_bytes;
     out->duetfs_child_count = res.child_count;
+    out->duetfs_mode = res.mode;
+    out->duetfs_mode_known = true;
     SetBackendPathCanonical(out, subpath);
     return true;
 }
@@ -884,6 +886,9 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
     if (VfsPathIsRootOrDotOnly(rel_path, rel_path_max))
     {
         *out = *root;
+        // The root node may be a long-lived copy (a process's jail root);
+        // its mode snapshot can predate a chmod, so readers re-read it.
+        out->duetfs_mode_known = false;
         return true;
     }
 
@@ -921,6 +926,8 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
         out->duetfs_kind = res.kind;
         out->duetfs_size_bytes = res.size_bytes;
         out->duetfs_child_count = res.child_count;
+        out->duetfs_mode = res.mode;
+        out->duetfs_mode_known = true;
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);
         return true;
     }
@@ -938,6 +945,8 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
     u32 cur_kind = root->duetfs_kind;
     u32 cur_size = root->duetfs_size_bytes;
     u32 cur_children = root->duetfs_child_count;
+    u32 cur_mode = 0;
+    bool cur_mode_known = false;
     const char* p = bounded;
     duetfs::DirEntry batch[8];
     while (*p != '\0')
@@ -994,6 +1003,7 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
                         cur_kind = batch[bi].kind;
                         cur_size = batch[bi].size_bytes;
                         cur_children = 0;
+                        cur_mode_known = false; // readdir carries no mode
                         found = true;
                         break;
                     }
@@ -1007,7 +1017,9 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
         }
     }
 
-    // Refresh child_count for directory leaves when joined path is available.
+    // Refresh child_count (and take the mode) for directory leaves when the
+    // joined path is available. File leaves leave the mode unknown rather
+    // than add a lookup to every open; a stat then reads it by node id.
     if (cur_kind == duetfs::kKindDir && joined[0] == '/')
     {
         duetfs::LookupResult res{};
@@ -1016,6 +1028,8 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
             res.node_id == cur_id)
         {
             cur_children = res.child_count;
+            cur_mode = res.mode;
+            cur_mode_known = true;
         }
     }
 
@@ -1026,6 +1040,8 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
     out->duetfs_kind = cur_kind;
     out->duetfs_size_bytes = cur_size;
     out->duetfs_child_count = cur_children;
+    out->duetfs_mode = cur_mode;
+    out->duetfs_mode_known = cur_mode_known;
     if (joined[0] == '/')
     {
         StrCopyCapped(out->backend_path, static_cast<u32>(sizeof(out->backend_path)), joined);

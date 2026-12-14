@@ -431,6 +431,7 @@ fn ffi_link_rename_readdir_roundtrip() {
             node_id: 0,
             size_bytes: 0,
             child_count: 0,
+            mode: 0,
         };
         assert_eq!(duetfs_lookup(&desc, alpha.as_ptr(), alpha.len(), &mut lr), 2); // NotFound
         assert_eq!(duetfs_lookup(&desc, beta.as_ptr(), beta.len(), &mut lr), 0);

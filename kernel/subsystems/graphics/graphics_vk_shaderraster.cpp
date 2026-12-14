@@ -2464,15 +2464,20 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         return false;
     const spirv::EntryPointRecord ep = cs->entry_points[0];
 
-    const u32 local_x = (ep.local_size_x > 0u) ? ep.local_size_x : 1u;
-    const u32 local_y = (ep.local_size_y > 0u) ? ep.local_size_y : 1u;
-    const u32 local_z = (ep.local_size_z > 0u) ? ep.local_size_z : 1u;
-    const u64 wg_invocations = static_cast<u64>(local_x) * local_y * local_z;
-    if (wg_invocations == 0u || wg_invocations > spirv::kMaxWorkgroupInvocations)
+    const u32 ep_local[3] = {ep.local_size_x, ep.local_size_y, ep.local_size_z};
+    u32 local_size[3] = {};
+    const u64 wg_invocations = spirv::ResolveWorkgroupSize(ep_local, local_size);
+    if (wg_invocations == 0u)
         return false;
 
-    const u64 total_invocations = static_cast<u64>(group_count_x) * group_count_y * group_count_z * wg_invocations;
+    // Saturate before the u64 product can wrap: three u32 group counts
+    // overflow it, and a wrapped total would mis-size `cap`. gx * gy fits u64;
+    // after clamping it to the cap, * gz (< 2^32) * wg (<= 64) stays < 2^55.
     constexpr u64 kMaxInvocationsPerDispatch = 65536;
+    u64 total_invocations = static_cast<u64>(group_count_x) * group_count_y;
+    if (total_invocations > kMaxInvocationsPerDispatch)
+        total_invocations = kMaxInvocationsPerDispatch;
+    total_invocations = total_invocations * group_count_z * wg_invocations;
     const u64 cap = (total_invocations < kMaxInvocationsPerDispatch) ? total_invocations : kMaxInvocationsPerDispatch;
     if (cap == 0)
         return false;
@@ -2481,7 +2486,6 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
     auto clear_cs_buffers = [&]() { ClearDescriptorSetsOnProgram(cs); };
 
     const u32 num_wg[3] = {group_count_x, group_count_y, group_count_z};
-    const u32 local_size[3] = {local_x, local_y, local_z};
     const char* entry_name = (ep.name[0] != '\0') ? ep.name : "main";
 
     u64 executed = 0;

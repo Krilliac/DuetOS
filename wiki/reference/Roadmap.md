@@ -1371,7 +1371,8 @@ the per-call wiring.
 > **CI wiring landed.** `.github/workflows/build.yml` now has a
 > `fuzz` job (sibling of `check-rust`/`build-debug`) that runs
 > `FUZZ_SECONDS=90 tools/test/fuzz-all.sh` on every push/PR,
-> uploading `crash-*` artifacts on failure. The optional cron
+> uploading `build/art/**` (each failing harness's input plus its
+> sanitizer log) on failure. The optional cron
 > long-run (`FUZZ_SECONDS=900` + persisted corpus cache) remains
 > a future follow-up, not a blocker.
 

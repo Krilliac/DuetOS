@@ -16,6 +16,13 @@
 //       reap, and no code copy retained when the Program does not build.
 //   S25 The OpKill result is reported per call (ExecuteEntryPointReportKill),
 //       not through a global shared by concurrent shader runs.
+//   F1  OpVectorShuffle component literals past the two source vectors'
+//       combined width read as 0 instead of indexing past the interpreter's
+//       16-word operand buffer (fuzz-all crash: stack overread / SEGV).
+//   F2  A compute LocalSize whose x*y*z wraps u64 (4294836226 * 17362 *
+//       247385 == 4 mod 2^64) is rejected by Parse() and by
+//       ExecuteComputeWorkgroup; it used to size 4 exec contexts and then
+//       seed x*y*z of them (heap-buffer-overflow write).
 
 #include "host_test_helper.h"
 
@@ -312,15 +319,21 @@ constexpr u16 kOpTypeStruct = 30;
 constexpr u16 kOpTypePointer = 32;
 constexpr u16 kOpTypeFunction = 33;
 constexpr u16 kOpConstant = 43;
+constexpr u16 kOpConstantComposite = 44;
 constexpr u16 kOpFunction = 54;
 constexpr u16 kOpFunctionEnd = 56;
 constexpr u16 kOpVariable = 59;
+constexpr u16 kOpStore = 62;
+constexpr u16 kOpDecorate = 71;
+constexpr u16 kOpVectorShuffle = 79;
 constexpr u16 kOpCompositeConstruct = 80;
 constexpr u16 kOpLabel = 248;
 constexpr u16 kOpKill = 252;
 constexpr u16 kOpReturn = 253;
 
+constexpr u32 kScOutput = 3;
 constexpr u32 kScPrivate = 6;
+constexpr u32 kDecorationLocation = 30;
 
 struct SpvBuilder
 {
@@ -833,6 +846,116 @@ void TestUnbuildableModuleKeepsNoCodeCopy()
     gfx::VkDestroyInstance(inst);
 }
 
+// ---------------------------------------------------------------------------
+// F1: OpVectorShuffle component literals.
+// ---------------------------------------------------------------------------
+
+// v1 = (1, 2), v2 = (3, 4); the vec4 Output at Location 0 receives
+// OpVectorShuffle v1 v2 {1, 2, lit2, 0xFFFFFFFF}. `lit2` indexes past
+// n1 + n2 = 4: 18 read b[16], the first word past the interpreter's u32[16] `b`,
+// and 0x3E000036 (the fuzzer's value) faulted far outside it.
+std::vector<u32> ShuffleModule(u32 lit2)
+{
+    SpvBuilder spv(64);
+    spv.Prologue(kFnMain);
+    spv.Emit(kOpDecorate, {20u, kDecorationLocation, 0u});
+    EmitScalarPrelude(spv);
+    spv.Emit(kOpTypeVector, {10u, 3u, 2u});
+    spv.Emit(kOpTypeVector, {11u, 3u, 4u});
+    spv.Emit(kOpTypePointer, {12u, kScOutput, 11u});
+    spv.Emit(kOpVariable, {12u, 20u, kScOutput});
+    for (u32 i = 0; i < 4; ++i)
+        spv.Emit(kOpConstant, {3u, 30u + i, FloatBits(1.0f + static_cast<float>(i))});
+    spv.Emit(kOpConstantComposite, {10u, 34u, 30u, 31u});
+    spv.Emit(kOpConstantComposite, {10u, 35u, 32u, 33u});
+    spv.Emit(kOpFunction, {1u, kFnMain, 0u, 2u});
+    spv.Emit(kOpLabel, {kLabelMain});
+    spv.Emit(kOpVectorShuffle, {11u, 40u, 34u, 35u, 1u, 2u, lit2, 0xFFFFFFFFu});
+    spv.Emit(kOpStore, {20u, 40u});
+    spv.Emit(kOpReturn, {});
+    spv.Emit(kOpFunctionEnd, {});
+    return spv.words;
+}
+
+void TestVectorShuffleIndexBounds()
+{
+    for (u32 lit2 : {3u, 4u, 18u, 0x3E000036u})
+    {
+        const std::vector<u32> words = ShuffleModule(lit2);
+        auto prog = std::make_unique<spirv::Program>();
+        EXPECT_TRUE(spirv::Parse(words.data(), static_cast<u32>(words.size()), prog.get()));
+        EXPECT_TRUE(spirv::ExecuteEntryPoint(prog.get(), "main"));
+        u32 out[4] = {0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+        EXPECT_TRUE(spirv::ReadOutputLocation(prog.get(), 0u, out, sizeof(out)));
+        EXPECT_EQ(out[0], FloatBits(2.0f));
+        EXPECT_EQ(out[1], FloatBits(3.0f));
+        // Literal 3 selects v2[1]; anything at or past n1 + n2 reads as 0.
+        EXPECT_EQ(out[2], (lit2 == 3u) ? FloatBits(4.0f) : 0u);
+        EXPECT_EQ(out[3], 0u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F2: compute LocalSize bounds.
+// ---------------------------------------------------------------------------
+
+constexpr u32 kWrapX = 4294836226u;
+constexpr u32 kWrapY = 17362u;
+constexpr u32 kWrapZ = 247385u;
+
+std::vector<u32> ComputeModule(u32 lx, u32 ly, u32 lz)
+{
+    SpvBuilder spv(100);
+    spv.Emit(kOpCapability, {1u});
+    spv.Emit(kOpMemoryModel, {0u, 1u});
+    spv.EmitEntryMain(spirv::execution_models::kGLCompute, kFnMain);
+    spv.Emit(kOpExecutionMode, {kFnMain, 17u, lx, ly, lz}); // LocalSize
+    EmitScalarPrelude(spv);
+    EmitEmptyMain(spv);
+    return spv.words;
+}
+
+bool RunWorkgroup(spirv::Program* prog, const u32 local[3])
+{
+    const u32 groups[3] = {1u, 1u, 1u};
+    const u32 group_id[3] = {0u, 0u, 0u};
+    return spirv::ExecuteComputeWorkgroup(prog, "main", groups, group_id, local);
+}
+
+void TestComputeLocalSizeBounds()
+{
+    // Parse: every dimension must be 1..kMaxWorkgroupInvocations.
+    EXPECT_TRUE(ParseWords(ComputeModule(4u, 2u, 1u)));
+    EXPECT_TRUE(ParseWords(ComputeModule(spirv::kMaxWorkgroupInvocations, 1u, 1u)));
+    const u32 bad_sizes[][3] = {{kWrapX, kWrapY, kWrapZ}, {0u, 1u, 1u}, {1u, 65u, 1u}, {1u, 1u, 0xFFFFFFFFu}};
+    for (const auto& b : bad_sizes)
+    {
+        const std::vector<u32> words = ComputeModule(b[0], b[1], b[2]);
+        auto prog = std::make_unique<spirv::Program>();
+        const bool parsed = spirv::Parse(words.data(), static_cast<u32>(words.size()), prog.get());
+        EXPECT_FALSE(parsed);
+        // Before the fix Parse() accepted these; drive the real dispatch
+        // shape so the old code's overflow shows up under ASan.
+        if (parsed && prog->entry_point_count > 0)
+        {
+            const spirv::EntryPointRecord& ep = prog->entry_points[0];
+            const u32 local[3] = {ep.local_size_x, ep.local_size_y, ep.local_size_z};
+            EXPECT_FALSE(RunWorkgroup(prog.get(), local));
+        }
+    }
+
+    // ExecuteComputeWorkgroup on its own: a valid module, a hostile size.
+    const std::vector<u32> words = ComputeModule(2u, 1u, 1u);
+    auto prog = std::make_unique<spirv::Program>();
+    EXPECT_TRUE(spirv::Parse(words.data(), static_cast<u32>(words.size()), prog.get()));
+    const u32 ok_local[3] = {2u, 1u, 1u};
+    EXPECT_TRUE(RunWorkgroup(prog.get(), ok_local));
+    const u32 wrap_local[3] = {kWrapX, kWrapY, kWrapZ};
+    EXPECT_FALSE(RunWorkgroup(prog.get(), wrap_local));
+    const u32 big_local[3] = {65u, 1u, 1u};
+    EXPECT_FALSE(RunWorkgroup(prog.get(), big_local));
+}
+
 } // namespace
 
 int main()
@@ -844,5 +967,7 @@ int main()
     TestKillFlagIsPerCall();
     TestShaderModuleQuota();
     TestUnbuildableModuleKeepsNoCodeCopy();
+    TestVectorShuffleIndexBounds();
+    TestComputeLocalSizeBounds();
     return ::duetos_host_test::finish_main("spirv_type_bounds");
 }

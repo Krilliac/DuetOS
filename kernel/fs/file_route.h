@@ -198,8 +198,12 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
 /// and `out_is_dir` (true when the entry is a directory). Mounted
 /// backends are gated by the caller's namespace root before backend
 /// dispatch. Returns false if the path doesn't exist or the volume
-/// isn't mounted / visible.
-bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* out_size, bool* out_is_dir);
+/// isn't mounted / visible. `out_read_only` (optional) is true for a
+/// DuetFS regular file whose stored mode lacks owner-write (0200), the
+/// one backend whose permission bits a Win32 FILE_ATTRIBUTE_READONLY can
+/// mirror (owner decision 2026-12-13); false everywhere else.
+bool StatPathForProcess(::duetos::core::Process* proc, const char* path, u64* out_size, bool* out_is_dir,
+                        bool* out_read_only = nullptr);
 
 /// Remove a file at `path`. v0 honours visible FAT32 and DuetFS
 /// mounts; everything else returns false (ramfs is read-only,

@@ -8,7 +8,9 @@
 // Each input is treated as a SPIR-V word stream (the magic word is forced
 // so every input reaches the passes). A module that Parse() accepts is then
 // run: every entry point through the single-invocation path, and the first
-// one also through a 2x1x1 compute workgroup and a 2x2 fragment quad. The
+// one also through a compute workgroup sized by its own OpExecutionMode
+// LocalSize (gated by ResolveWorkgroupSize, as ShaderDispatchCompute does,
+// then again with the raw triple) and a 2x2 fragment quad. The
 // interpreter's own step budget bounds each run.
 //
 // Built against the real kernel headers (no host_shim/), like fuzz_sdhci;
@@ -129,12 +131,31 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         }
         if (prog->entry_point_count > 0)
         {
-            const char* name = prog->entry_points[0].name;
+            const spirv::EntryPointRecord& ep = prog->entry_points[0];
+            const char* name = ep.name;
             const u32 groups[3] = {1u, 1u, 1u};
             const u32 group_id[3] = {0u, 0u, 0u};
-            const u32 local[3] = {2u, 1u, 1u};
+            // Size the workgroup from the module's own LocalSize through the
+            // same gate the real dispatcher (ShaderDispatchCompute) uses, so
+            // guest-chosen sizes reach ExecuteComputeWorkgroup.
+            const u32 ep_local[3] = {ep.local_size_x, ep.local_size_y, ep.local_size_z};
+            u32 local[3] = {};
+            const bool size_valid = spirv::ResolveWorkgroupSize(ep_local, local) != 0u;
+            if (size_valid)
+            {
+                spirv::ResetIO(prog);
+                (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, local);
+            }
+            // And a raw triple: ExecuteComputeWorkgroup must refuse an
+            // oversized or wrapping size on its own. When the module size is
+            // valid the raw triple would just re-run the same (up to 64
+            // invocation) workgroup and cost ~100x throughput, so probe the
+            // rejection path with a fixed size whose u64 product wraps to a
+            // small value (only a real product check rejects it); an invalid
+            // module size is itself the raw triple under test.
+            const u32 hostile[3] = {4294836226u, 17362u, 247385u}; // x*y*z == 4 mod 2^64
             spirv::ResetIO(prog);
-            (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, local);
+            (void)spirv::ExecuteComputeWorkgroup(prog, name, groups, group_id, size_valid ? hostile : ep_local);
 
             spirv::QuadFragmentInputs in[4]{};
             spirv::QuadFragmentOutputs out[4]{};

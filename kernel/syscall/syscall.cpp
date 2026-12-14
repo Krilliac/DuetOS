@@ -3342,8 +3342,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         u64 size = 0;
         bool is_dir = false;
+        bool read_only = false;
         Process* caller = CurrentProcess();
-        if (!fs::routing::StatPathForProcess(caller, kpath, &size, &is_dir))
+        if (!fs::routing::StatPathForProcess(caller, kpath, &size, &is_dir, &read_only))
         {
             constexpr u64 kStatusObjectNameNotFound = 0xC0000034ULL;
             frame->rax = kStatusObjectNameNotFound;
@@ -3356,7 +3357,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
         //   [24..32) ChangeTime      — 0
         //   [32..40) AllocationSize  — page-rounded size
         //   [40..48) EndOfFile       — file size
-        //   [48..52) FileAttributes  — 0x10 directory, else 0x80 normal
+        //   [48..52) FileAttributes  — 0x10 directory; 0x01 read-only for a
+        //                              DuetFS file without owner-write
+        //                              (mode & 0200 == 0); else 0x80 normal
         //   [52..56) Reserved        — 0
         u8 buf[kFileBasicInfoBytes];
         for (u32 i = 0; i < kFileBasicInfoBytes; ++i)
@@ -3366,7 +3369,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             buf[32 + i] = static_cast<u8>((alloc_size >> (i * 8)) & 0xFF);
         for (u32 i = 0; i < 8; ++i)
             buf[40 + i] = static_cast<u8>((size >> (i * 8)) & 0xFF);
-        const u32 attrs = is_dir ? 0x10u : 0x80u;
+        const u32 attrs = is_dir ? 0x10u : (read_only ? 0x01u : 0x80u);
         for (u32 i = 0; i < 4; ++i)
             buf[48 + i] = static_cast<u8>((attrs >> (i * 8)) & 0xFF);
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_out), buf, kFileBasicInfoBytes))

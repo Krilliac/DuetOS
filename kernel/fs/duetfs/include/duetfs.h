@@ -100,6 +100,13 @@ inline constexpr u32 kDirentBlockMagic = 0x52494444u; // "DDIR" little-endian
 inline constexpr u32 kDirentSlotsPerBlock = 56;
 inline constexpr u32 kDirMaxChildren = kMaxTotalExtents * kDirentSlotsPerBlock;
 inline constexpr u32 kSymlinkTargetMax = 1024;
+// POSIX permission bits stored per node (owner decision 2026-12-13; mirrors
+// NODE_MODE_* in format.rs). A node with no stored mode reports its kind's
+// default. Metadata only: authority stays capability-based.
+inline constexpr u32 kModePermMask = 07777;
+inline constexpr u32 kModeDefaultFile = 0644;
+inline constexpr u32 kModeDefaultDir = 0755;
+inline constexpr u32 kModeDefaultSymlink = 0777;
 
 // ----------------------------------------------------------------
 // Status codes
@@ -154,8 +161,12 @@ struct LookupResult
     u32 node_id;
     u32 size_bytes;
     u32 child_count;
+    // Permission bits (0..=kModePermMask): the stored mode, else the kind's
+    // default. Returned with the lookup so a stat is one volume open; 0 on
+    // a miss.
+    u32 mode;
 };
-static_assert(sizeof(LookupResult) == 16);
+static_assert(sizeof(LookupResult) == 20);
 static_assert(alignof(LookupResult) == 4);
 inline constexpr u32 kKindMiss = 0xFFFFFFFFu;
 
@@ -276,6 +287,29 @@ extern "C"
     /// at `path`. The parent must already exist. On success writes
     /// the new node id to `*out_node_id`.
     u32 duetfs_create_path(const Device* dev, const u8* path, usize path_max, u32 kind, u32* out_node_id);
+
+    /// `duetfs_create_path` whose new node carries `mode` (permission bits,
+    /// 0..=kModePermMask) from the start; the node is never visible with
+    /// another mode. Bits outside kModePermMask are kStatusInvalid.
+    u32 duetfs_create_path_mode(const Device* dev, const u8* path, usize path_max, u32 kind, u32 mode,
+                                u32* out_node_id);
+
+    /// Permission bits (0..=kModePermMask) of `node_id` into `*out_mode`: the
+    /// stored mode, or kModeDefault* for the node's kind when none was ever
+    /// stored (every pre-2026-12-13 node). kStatusNotFound for an unused
+    /// node. `out_mode` must be non-null.
+    u32 duetfs_node_mode(const Device* dev, u32 node_id, u32* out_mode);
+
+    /// chmod by node id: store `mode` (0..=kModePermMask) on a file or
+    /// directory in one journaled node write; the kind never changes.
+    /// kStatusReadOnly on a read-only device, kStatusNotFound for an unused
+    /// node, kStatusInvalid for a symlink or bits outside kModePermMask.
+    u32 duetfs_set_mode(const Device* dev, u32 node_id, u32 mode);
+
+    /// chmod by path: resolve `path` following every symlink, then store
+    /// `mode` as duetfs_set_mode does. One call under the metadata lock, so
+    /// the name cannot move to another node between resolve and store.
+    u32 duetfs_set_mode_path(const Device* dev, const u8* path, usize path_max, u32 mode);
 
     /// Remove `path`. Refuses to remove a non-empty directory
     /// (kStatusDirNotEmpty) or a missing path (kStatusNotFound).

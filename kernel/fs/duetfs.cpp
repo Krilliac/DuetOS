@@ -1180,6 +1180,17 @@ u64 DuetFsNodeGeneration(u32 mount_handle, u32 node_id)
     return gen;
 }
 
+u32 DuetFsNodeModeOr(u32 mount_handle, u32 node_id, u32 fallback)
+{
+    const Device dev = DeviceForMountHandle(mount_handle);
+    if (dev.read == nullptr)
+        return fallback;
+    u32 mode = 0;
+    if (duetfs_node_mode(&dev, node_id, &mode) != kStatusOk)
+        return fallback;
+    return mode;
+}
+
 u32 DuetFsUnlinkPathTracked(const Device* dev, u32 mount_handle, const u8* path, usize path_max)
 {
     sched::MutexLock(&g_tracked_unlink_lock);
@@ -1216,6 +1227,19 @@ u32 DuetFsRenameTracked(const Device* dev, u32 mount_handle, const u8* old_path,
     // The replaced target is retired only after the rename succeeded.
     if (st == kStatusOk && retire)
         (void)RetireNode(mount_handle, victim);
+    sched::MutexUnlock(&g_tracked_unlink_lock);
+    return st;
+}
+
+u32 DuetFsSetModeTracked(const Device* dev, u32 mount_handle, u32 node_id, u64 generation, u32 mode)
+{
+    // Every retirement runs under g_tracked_unlink_lock, so holding it across
+    // the generation check and the store keeps the id from being retired (and
+    // reused by another file) in between.
+    sched::MutexLock(&g_tracked_unlink_lock);
+    u32 st = kStatusIo;
+    if (DuetFsNodeGeneration(mount_handle, node_id) == generation)
+        st = duetfs_set_mode(dev, node_id, mode);
     sched::MutexUnlock(&g_tracked_unlink_lock);
     return st;
 }

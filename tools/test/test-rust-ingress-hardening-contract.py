@@ -139,7 +139,11 @@ class RustIngressHardeningContract(unittest.TestCase):
             "duetfs_read_file",
             "duetfs_readdir",
             "duetfs_write_at",
-            "duetfs_create_path",
+            # duetfs_create_path and duetfs_create_path_mode (DuetFS mode
+            # storage, owner decision 2026-12-13) share create_path_inner,
+            # which carries the range checks; both must delegate to it.
+            "create_path_inner",
+            "duetfs_node_mode",
             "duetfs_fsck",
             "duetfs_create_symlink",
             "duetfs_readlink",
@@ -149,6 +153,8 @@ class RustIngressHardeningContract(unittest.TestCase):
             "duetfs_block_read",
         ):
             self.assertIn("ffi_output_ranges_disjoint", function_body(self.ffi, name), name)
+        for name in ("duetfs_create_path", "duetfs_create_path_mode"):
+            self.assertIn("create_path_inner(", function_body(self.ffi, name), name)
         for name in (
             "duetfs_kdf_argon2id",
             "duetfs_xts_encrypt_block",
@@ -257,7 +263,7 @@ class RustIngressHardeningContract(unittest.TestCase):
     def test_duetfs_layout_and_resource_constants_are_paired(self) -> None:
         pairs = {
             "DuetFsDevice": ("Device", 32, 8),
-            "DuetFsLookupResult": ("LookupResult", 16, 4),
+            "DuetFsLookupResult": ("LookupResult", 20, 4),  # + mode (fu-modes review)
             "DuetFsDirEntry": ("DirEntry", 80, 4),
             "DuetFsFsckReport": ("FsckReport", 32, 4),
         }

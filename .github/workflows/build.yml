@@ -271,6 +271,7 @@ jobs:
           python3 tools/test/test-bootslot-early-charge-contract.py
           python3 tools/test/test-bootslot-grubenv-contract.py
           python3 tools/test/test-grub-default-entry-contract.py
+          python3 tools/test/test-grub-heap-headroom-contract.py
           python3 tools/test/test-hid-report-limits-contract.py
           python3 tools/test/test-iommu-vtd-init-contract.py
           python3 tools/test/test-irq-vector-free-contract.py
@@ -495,14 +496,22 @@ jobs:
         run: rustup show
       - name: Fuzz everything (CI gate)
         run: FUZZ_SECONDS=90 tools/test/fuzz-all.sh
+      # fuzz-all.sh writes each harness's crash/timeout/oom/leak input
+      # under tests/fuzz/build/art/<name>/ and, for a failing harness,
+      # copies its libFuzzer + sanitizer log there as fuzz.log. Upload
+      # the whole tree so a red gate always carries the reproducer and
+      # the stack trace (the old tests/fuzz/build/crash-* glob predated
+      # the per-harness artifact_prefix and matched nothing).
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-crashes
+          if-no-files-found: warn
           path: |
-            tests/fuzz/build/crash-*
+            tests/fuzz/build/art/**
             tests/fuzz/corpus/*/crash-*
+          retention-days: 7
 
   # Build-flavor matrix: each non-default preset that exposes a
   # distinct build axis (asserts, full audit, LTO, fast-debug).

@@ -1904,8 +1904,9 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         // Most v0 callers want the "old umask" return — Linux
         // contract is "always returns the previous value, never
         // -1". Default umask is 022, which matches what musl's
-        // CRT expects on a fresh system.
-        rv = 022;
+        // CRT expects on a fresh system. The create paths of filesystems
+        // that store modes (DuetFS) apply the same mask (kLinuxUmask).
+        rv = kLinuxUmask;
         break;
     // SysV shared memory + semaphores — real implementations in
     // sysv_ipc.cpp.

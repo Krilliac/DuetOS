@@ -374,6 +374,15 @@ module with `result_id ≥ 512` was a guest-driven OOB write into kernel
 `.bss`. See [Design-Decisions](../reference/Design-Decisions.md)
 (2026-06-17).
 
+Literal operands that index the executor's 16-word operand buffers are
+bounded the same way: `OpCompositeExtract` / `OpCompositeInsert` /
+`OpVector{Extract,Insert}Dynamic` compare against the loaded component
+count, and `OpVectorShuffle` reads a component literal past the two
+sources' combined width (or the `0xFFFFFFFF` undef literal) as 0. The
+unbounded shuffle read was a fuzz-all crash (stack overread of the
+second source buffer); `test_spirv_type_bounds` F1 and the
+`shuffle_oob_frag` fuzz seed pin it.
+
 Float math goes through [`util/soft_float.{h,cpp}`](../../kernel/util/soft_float.h) —
 an IEEE 754 binary32 implementation in pure integer code, because
 the kernel is compiled `-mno-sse -mno-sse2` and cannot link any
@@ -456,6 +465,16 @@ boot.
   `gl_GlobalInvocationId`, `gl_LocalInvocationIndex`.
 - 65k-invocation cap per dispatch protects against pathological
   `dispatch(1024,1024,1024)` runs.
+- Compute modules whose `LocalSize` has any dimension of 0 or above
+  `kMaxWorkgroupInvocations` (64) fail `Parse()`. `vkCreateShaderModule`
+  still returns Success with a handle in that case: it only marks the
+  module `build_failed` and bumps `g_spirv_program_build_failures`, so
+  the failure surfaces at dispatch, where there is no Program. `Parse()`
+  checks each dimension on its own, so a module such as 8x8x2 (product
+  128) parses; `ShaderDispatchCompute` rejects it via
+  `ResolveWorkgroupSize`. The group-count product is
+  saturated before it can wrap u64, so a huge `gx*gy*gz` still runs
+  at most the 65k-invocation cap (test: `TestComputeDispatchGroupCountSaturates`).
 
 **Per-pixel varying interpolation** (v2):
 
